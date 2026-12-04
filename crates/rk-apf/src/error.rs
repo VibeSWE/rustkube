@@ -160,6 +160,55 @@ impl ApfError {
             (HEADER_RETRY_AFTER, self.0.retry_after_secs.to_string()),
         ]
     }
+
+    /// Builds a `429 Too Many Requests` [`http::Response`] carrying
+    /// `X-Kubernetes-PF-FlowSchema-UID`, `X-Kubernetes-PF-PriorityLevel-UID`,
+    /// and `Retry-After` headers with the caller-supplied `body`.
+    #[must_use]
+    pub fn into_http_response<B>(&self, body: B) -> http::Response<B> {
+        let mut resp = http::Response::new(body);
+        *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        self.write_http_headers(resp.headers_mut());
+        resp
+    }
+
+    /// Builds a `429 Too Many Requests` [`http::Response<String>`] formatted as
+    /// a Kubernetes `v1.Status` JSON payload with `Content-Type: application/json`,
+    /// `Retry-After`, and both APF UID response headers.
+    #[must_use]
+    pub fn to_status_json_response(&self) -> http::Response<String> {
+        let escaped_detail = escape_json_str(&self.0.detail);
+        let body = format!(
+            "{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Failure\",\"message\":\"Too Many Requests: {escaped_detail}\",\"reason\":\"TooManyRequests\",\"details\":{{\"retryAfterSeconds\":{}}},\"code\":429}}",
+            self.0.retry_after_secs
+        );
+        let mut resp = self.into_http_response(body);
+        resp.headers_mut().insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        resp
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use core::fmt::Write as _;
+                #[allow(clippy::let_underscore_must_use)]
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 impl fmt::Display for ApfError {

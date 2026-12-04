@@ -1,28 +1,31 @@
 //! Top-level [`ApfController`], immutable [`ApfSnapshot`], atomic
-//! [`SnapshotStore`] hot-reloading, and ergonomic [`ApfController::handle`]
-//! middleware surface.
+//! [`SnapshotStore`] hot-reloading, and ergonomic [`ApfController::handle`] /
+//! [`ApfController::admit_http_request`] middleware surfaces.
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use rk_api_flowcontrol::{
     FlowSchema, FlowSchemaStatus, PriorityLevelConfiguration, PriorityLevelConfigurationStatus,
 };
+use rk_client_api::Identity;
 
 use crate::bootstrap::{bootstrap_flow_schemas, bootstrap_priority_level_configurations};
 use crate::classifier::CompiledClassifier;
-use crate::error::ApfError;
-use crate::fqsr::{ApfConfig, Permit, PriorityLevelStats, QueueSetPool};
+use crate::error::{ApfError, RejectReason};
+use crate::fqsr::{ApfConfig, LevelAtomics, Permit, PriorityLevelStats, QueueSetPool};
 use crate::metrics::{ApfMetrics, ApfMetricsSnapshot};
 use crate::request::{Classification, RequestInfo, WorkEstimate};
 
 /// Immutable compiled APF snapshot combining the [`CompiledClassifier`],
-/// priority-level [`QueueSetPool`], and snapshot generation number.
+/// persistent priority-level [`LevelAtomics`] handles, and snapshot generation
+/// number.
 #[derive(Debug)]
 pub struct ApfSnapshot {
     generation: u64,
     classifier: CompiledClassifier,
+    level_handles: Vec<Arc<LevelAtomics>>,
     pool: Arc<QueueSetPool>,
 }
 
@@ -69,8 +72,8 @@ impl ApfSnapshot {
 ///
 /// Readers clone a single `Arc` under a read lock held only for the pointer copy
 /// (never across classification or `.await`), and replaced snapshots are dropped
-/// outside the write lock while in-flight requests safely finish on their
-/// captured [`QueueSetPool`] `Arc`.
+/// outside the write lock while in-flight requests safely finish on the
+/// persistent [`QueueSetPool`].
 #[derive(Debug)]
 pub struct SnapshotStore {
     current: RwLock<Arc<ApfSnapshot>>,
@@ -134,17 +137,19 @@ impl<T> Handled<T> {
 }
 
 /// API Priority and Fairness (APF) controller managing live-reloadable
-/// `FlowSchema` classification, shuffle-sharded FQSR, seat borrowing, and
-/// watch-init seat permits.
+/// `FlowSchema` classification, persistent shuffle-sharded FQSR, dynamic seat
+/// borrowing, and watch-init seat permits.
 #[derive(Debug)]
 pub struct ApfController {
     config: ApfConfig,
     metrics: Arc<ApfMetrics>,
+    pool: Arc<QueueSetPool>,
     store: SnapshotStore,
+    reload_lock: Mutex<()>,
 }
 
 impl ApfController {
-    /// Constructs a controller preloaded with all Kubernetes v1.37 mandatory &
+    /// Constructs a controller preloaded with all Kubernetes v1.37.3 mandatory &
     /// suggested bootstrap `FlowSchema` and `PriorityLevelConfiguration` objects.
     #[must_use]
     pub fn with_bootstrap(config: ApfConfig) -> Self {
@@ -163,42 +168,55 @@ impl ApfController {
     ) -> Self {
         let metrics = Arc::new(ApfMetrics::new(config.apiserver_metrics.clone()));
         let classifier = CompiledClassifier::compile(flow_schemas, priority_levels);
-        let pool = QueueSetPool::new(classifier.priority_levels(), &config, Arc::clone(&metrics));
+        let (pool, level_handles) =
+            QueueSetPool::new(classifier.priority_levels(), &config, Arc::clone(&metrics));
         let snapshot = Arc::new(ApfSnapshot {
             generation: 1,
             classifier,
-            pool,
+            level_handles,
+            pool: Arc::clone(&pool),
         });
         Self {
             config,
             metrics,
+            pool,
             store: SnapshotStore::new(snapshot),
+            reload_lock: Mutex::new(()),
         }
     }
 
     /// Atomically compiles and publishes a new APF snapshot from updated
     /// `FlowSchema` and `PriorityLevelConfiguration` sets.
     ///
-    /// In-flight requests retain their existing [`Permit`] / [`QueueSetPool`]
-    /// safely without leaking seats; new requests immediately classify and
-    /// queue against the new snapshot. Returns the new snapshot generation.
+    /// Serialized via an internal reload mutex so concurrent reloads ALWAYS
+    /// publish strictly increasing generations. Reconfigures the persistent
+    /// [`QueueSetPool`] in place — preserving active seat occupancy and queued
+    /// waiters on retained priority levels while keeping in-flight permits of
+    /// removed priority levels counted against the shared global pool until
+    /// released.
     pub fn reload(
         &self,
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
     ) -> u64 {
-        let classifier = CompiledClassifier::compile(flow_schemas, priority_levels);
-        let pool = QueueSetPool::new(
-            classifier.priority_levels(),
-            &self.config,
-            Arc::clone(&self.metrics),
-        );
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let prev = self.store.load();
+        let classifier = CompiledClassifier::compile_with_prev(
+            flow_schemas,
+            priority_levels,
+            prev.classifier.flow_schema_statuses(),
+            prev.classifier.priority_level_statuses(),
+        );
+        let level_handles = self.pool.reconfigure(classifier.priority_levels());
         let next_gen = prev.generation.saturating_add(1);
         let next = Arc::new(ApfSnapshot {
             generation: next_gen,
             classifier,
-            pool,
+            level_handles,
+            pool: Arc::clone(&self.pool),
         });
         let old = self.store.swap(next);
         drop(old);
@@ -243,7 +261,7 @@ impl ApfController {
     /// Returns point-in-time concurrency and queue stats for priority level `name`.
     #[must_use]
     pub fn level_stats(&self, name: &str) -> Option<PriorityLevelStats> {
-        self.store.load().level_stats(name)
+        self.pool.level_stats(name)
     }
 
     /// Captures a snapshot of all APF observability counters.
@@ -264,7 +282,61 @@ impl ApfController {
     pub async fn acquire(&self, req: &RequestInfo, work: WorkEstimate) -> Result<Permit, ApfError> {
         let snap = self.store.load();
         let classification = snap.classifier.classify(req);
-        snap.pool.acquire(classification, work).await
+        let Some(level) = snap
+            .level_handles
+            .get(classification.priority_level_index)
+            .cloned()
+        else {
+            self.metrics.record_rejected(RejectReason::ConcurrencyLimit);
+            return Err(ApfError::rejected(
+                RejectReason::ConcurrencyLimit,
+                self.config.default_retry_after_secs,
+                classification,
+                "priority level handle missing in snapshot",
+            ));
+        };
+        snap.pool.acquire(level, classification, work).await
+    }
+
+    /// Clean HTTP integration helper mapping an incoming [`http::Request`] +
+    /// authenticated [`Identity`] + [`WorkEstimate`] to either an admitted
+    /// `(Permit, http::HeaderMap)` (carrying `X-Kubernetes-PF-FlowSchema-UID`
+    /// and `X-Kubernetes-PF-PriorityLevel-UID`) or a ready-to-send `429 Too
+    /// Many Requests` Kubernetes `Status` JSON [`http::Response<String>`]
+    /// carrying `Retry-After` and both PF UID headers.
+    ///
+    /// # Errors
+    /// Returns a `429 Too Many Requests` [`http::Response<String>`] on rejection.
+    pub async fn admit_http_request<B>(
+        &self,
+        req: &http::Request<B>,
+        identity: &Identity,
+        work: WorkEstimate,
+    ) -> Result<(Permit, http::HeaderMap), http::Response<String>> {
+        let info = RequestInfo::from_http_request(req, identity);
+        self.admit_request(&info, work).await
+    }
+
+    /// Clean HTTP integration helper for callers that already parsed a
+    /// [`RequestInfo`]: returns either `(Permit, http::HeaderMap)` with APF
+    /// response headers or a `429 Too Many Requests` Kubernetes `Status` JSON
+    /// [`http::Response<String>`].
+    ///
+    /// # Errors
+    /// Returns a `429 Too Many Requests` [`http::Response<String>`] on rejection.
+    pub async fn admit_request(
+        &self,
+        req: &RequestInfo,
+        work: WorkEstimate,
+    ) -> Result<(Permit, http::HeaderMap), http::Response<String>> {
+        match self.acquire(req, work).await {
+            Ok(permit) => {
+                let mut headers = http::HeaderMap::new();
+                permit.write_http_headers(&mut headers);
+                Ok((permit, headers))
+            }
+            Err(err) => Err(err.to_status_json_response()),
+        }
     }
 
     /// Executes async handler `f` under APF concurrency control.
@@ -273,8 +345,10 @@ impl ApfController {
     /// * Runs `f(&permit).await` so the handler may inspect headers or release
     ///   watch-init seats early via [`Permit::finish_watch_init`].
     /// * If `work` specifies a non-zero tail phase (`final_seats > 0` and
-    ///   `additional_latency > 0`), transitions the permit to `final_seats` and
-    ///   holds those seats for `additional_latency` asynchronously after `f`
+    ///   `additional_latency > 0`), charges main-phase service duration, caps
+    ///   `final_seats` to currently held seats (extending `additional_latency`
+    ///   proportionally to preserve total seat-time work), transitions the
+    ///   permit to `final_seats`, and holds those seats asynchronously after `f`
     ///   completes; otherwise releases all seats immediately upon return.
     ///
     /// # Errors
@@ -326,19 +400,21 @@ impl ApfController {
 }
 
 fn finalize_permit(permit: Permit, work: WorkEstimate) {
-    if !work.has_tail_phase() || permit.classification().is_exempt || permit.seats_held() == 0 {
+    let held = permit.seats_held();
+    if !work.has_tail_phase() || permit.classification().is_exempt || held == 0 {
         drop(permit);
         return;
     }
-    permit.transition_to_final_seats(work.final_seats);
-    if permit.seats_held() == 0 {
+    permit.mark_main_phase_finished();
+    let (tail_seats, tail_delay) = work.capped_tail(held);
+    permit.transition_to_final_seats(tail_seats);
+    if permit.seats_held() == 0 || tail_delay.is_zero() {
         drop(permit);
         return;
     }
-    let delay = work.additional_latency;
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(tail_delay).await;
             drop(permit);
         });
     } else {

@@ -19,7 +19,8 @@ use rk_api_flowcontrol::{
 use rk_api_meta::ObjectMeta;
 use rk_client_api::{
     GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_MASTERS, GROUP_SYSTEM_NODES,
-    GROUP_SYSTEM_UNAUTHENTICATED, USER_KUBE_CONTROLLER_MANAGER, USER_KUBE_SCHEDULER,
+    GROUP_SYSTEM_SERVICE_ACCOUNTS, GROUP_SYSTEM_UNAUTHENTICATED, USER_KUBE_CONTROLLER_MANAGER,
+    USER_KUBE_SCHEDULER,
 };
 
 use crate::hash::deterministic_uid;
@@ -82,10 +83,6 @@ pub const FS_EXEMPT: &str = "exempt";
 pub const FS_PROBES: &str = "probes";
 /// Suggested bootstrap `FlowSchema` `system-leader-election`.
 pub const FS_SYSTEM_LEADER_ELECTION: &str = "system-leader-election";
-/// Suggested bootstrap `FlowSchema` `endpoint-controller`.
-pub const FS_ENDPOINT_CONTROLLER: &str = "endpoint-controller";
-/// Suggested bootstrap `FlowSchema` `workload-leader-election`.
-pub const FS_WORKLOAD_LEADER_ELECTION: &str = "workload-leader-election";
 /// Suggested bootstrap `FlowSchema` `system-node-high`.
 pub const FS_SYSTEM_NODE_HIGH: &str = "system-node-high";
 /// Suggested bootstrap `FlowSchema` `system-nodes`.
@@ -115,13 +112,27 @@ pub fn priority_level_uid(name: &str) -> String {
     deterministic_uid("PriorityLevelConfiguration", name)
 }
 
+/// Returns the mandatory `exempt` `PriorityLevelConfiguration` (upstream
+/// `MandatoryPriorityLevelConfigurationExempt`).
+#[must_use]
+pub fn mandatory_exempt_priority_level() -> PriorityLevelConfiguration {
+    exempt_plc(PL_EXEMPT, 0, 0, true)
+}
+
+/// Returns the mandatory `catch-all` `PriorityLevelConfiguration` (upstream
+/// `MandatoryPriorityLevelConfigurationCatchAll`, 5 nominal concurrency shares).
+#[must_use]
+pub fn mandatory_catch_all_priority_level() -> PriorityLevelConfiguration {
+    limited_reject_plc(PL_CATCH_ALL, 5, 0, None, true)
+}
+
 /// Returns the 2 mandatory bootstrap `PriorityLevelConfiguration` objects
 /// (`exempt`, `catch-all`).
 #[must_use]
 pub fn mandatory_priority_level_configurations() -> Vec<PriorityLevelConfiguration> {
     vec![
-        exempt_plc(PL_EXEMPT, 0, 0, false),
-        limited_reject_plc(PL_CATCH_ALL, 5, 0, None, false),
+        mandatory_exempt_priority_level(),
+        mandatory_catch_all_priority_level(),
     ]
 }
 
@@ -148,37 +159,49 @@ pub fn bootstrap_priority_level_configurations() -> Vec<PriorityLevelConfigurati
     all
 }
 
+/// Returns the mandatory `exempt` `FlowSchema` (upstream `MandatoryFlowSchemaExempt`).
+#[must_use]
+pub fn mandatory_exempt_flow_schema() -> FlowSchema {
+    flow_schema(
+        FS_EXEMPT,
+        PL_EXEMPT,
+        1,
+        None,
+        vec![match_all_rules(vec![group_subject(GROUP_SYSTEM_MASTERS)])],
+        true,
+    )
+}
+
+/// Returns the mandatory `catch-all` `FlowSchema` (upstream
+/// `MandatoryFlowSchemaCatchAll`, `ByUser` distinguisher).
+#[must_use]
+pub fn mandatory_catch_all_flow_schema() -> FlowSchema {
+    flow_schema(
+        FS_CATCH_ALL,
+        PL_CATCH_ALL,
+        10_000,
+        Some(DISTINGUISHER_BY_USER),
+        vec![match_all_rules(all_authenticated_and_unauthenticated())],
+        true,
+    )
+}
+
 /// Returns the 2 mandatory bootstrap `FlowSchema` objects (`exempt`, `catch-all`).
 #[must_use]
 pub fn mandatory_flow_schemas() -> Vec<FlowSchema> {
     vec![
-        flow_schema(
-            FS_EXEMPT,
-            PL_EXEMPT,
-            1,
-            None,
-            vec![match_all_rules(vec![group_subject(GROUP_SYSTEM_MASTERS)])],
-            false,
-        ),
-        flow_schema(
-            FS_CATCH_ALL,
-            PL_CATCH_ALL,
-            10_000,
-            None,
-            vec![match_all_rules(all_authenticated_and_unauthenticated())],
-            false,
-        ),
+        mandatory_exempt_flow_schema(),
+        mandatory_catch_all_flow_schema(),
     ]
 }
 
-/// Returns the 11 suggested bootstrap `FlowSchema` objects.
+/// Returns the 9 suggested bootstrap `FlowSchema` objects matching upstream
+/// Kubernetes v1.37.3 `SuggestedFlowSchemas`.
 #[must_use]
 pub fn suggested_flow_schemas() -> Vec<FlowSchema> {
     vec![
         fs_probes(),
         fs_system_leader_election(),
-        fs_endpoint_controller(),
-        fs_workload_leader_election(),
         fs_system_node_high(),
         fs_system_nodes(),
         fs_kube_controller_manager(),
@@ -219,86 +242,13 @@ fn fs_system_leader_election() -> FlowSchema {
                 user_subject(USER_KUBE_SCHEDULER),
                 sa_subject("kube-system", "*"),
             ]),
-            resource_rules: vec![
-                resource_rule(
-                    &["get", "create", "update"],
-                    &["coordination.k8s.io"],
-                    &["leases"],
-                    false,
-                    &["kube-system"],
-                ),
-                resource_rule(
-                    &["get", "create", "update"],
-                    &[""],
-                    &["endpoints", "configmaps"],
-                    false,
-                    &["kube-system"],
-                ),
-            ],
-            non_resource_rules: Vec::new(),
-        }],
-        true,
-    )
-}
-
-fn fs_endpoint_controller() -> FlowSchema {
-    flow_schema(
-        FS_ENDPOINT_CONTROLLER,
-        PL_WORKLOAD_HIGH,
-        150,
-        Some(DISTINGUISHER_BY_USER),
-        vec![PolicyRulesWithSubjects {
-            subjects: Some(vec![
-                user_subject(USER_KUBE_CONTROLLER_MANAGER),
-                sa_subject("kube-system", "endpoint-controller"),
-                sa_subject("kube-system", "endpointslice-controller"),
-            ]),
-            resource_rules: vec![
-                resource_rule(
-                    &["get", "create", "update"],
-                    &[""],
-                    &["endpoints"],
-                    false,
-                    &["*"],
-                ),
-                resource_rule(
-                    &["get", "create", "update", "delete"],
-                    &["discovery.k8s.io"],
-                    &["endpointslices"],
-                    false,
-                    &["*"],
-                ),
-            ],
-            non_resource_rules: Vec::new(),
-        }],
-        true,
-    )
-}
-
-fn fs_workload_leader_election() -> FlowSchema {
-    flow_schema(
-        FS_WORKLOAD_LEADER_ELECTION,
-        PL_LEADER_ELECTION,
-        200,
-        Some(DISTINGUISHER_BY_USER),
-        vec![PolicyRulesWithSubjects {
-            subjects: Some(vec![sa_subject("*", "*")]),
-            resource_rules: vec![
-                resource_rule(
-                    &["get", "create", "update"],
-                    &["coordination.k8s.io"],
-                    &["leases"],
-                    false,
-                    &["*"],
-                ),
-                resource_rule(
-                    &["get", "create", "update"],
-                    &[""],
-                    &["endpoints", "configmaps"],
-                    false,
-                    &["*"],
-                ),
-            ],
+            resource_rules: vec![resource_rule(
+                &["get", "create", "update"],
+                &["coordination.k8s.io"],
+                &["leases"],
+                false,
+                &["*"],
+            )],
             non_resource_rules: Vec::new(),
         }],
         true,
@@ -314,15 +264,8 @@ fn fs_system_node_high() -> FlowSchema {
         vec![PolicyRulesWithSubjects {
             subjects: Some(vec![group_subject(GROUP_SYSTEM_NODES)]),
             resource_rules: vec![
-                resource_rule(&["*"], &[""], &["nodes", "nodes/status"], true, &[]),
-                resource_rule(&["*"], &[""], &["pods", "pods/status"], false, &["*"]),
-                resource_rule(
-                    &["*"],
-                    &["coordination.k8s.io"],
-                    &["leases"],
-                    false,
-                    &["kube-node-lease"],
-                ),
+                resource_rule(&["*"], &[""], &["nodes", "nodes/status"], true, &["*"]),
+                resource_rule(&["*"], &["coordination.k8s.io"], &["leases"], false, &["*"]),
             ],
             non_resource_rules: Vec::new(),
         }],
@@ -382,7 +325,9 @@ fn fs_service_accounts() -> FlowSchema {
         PL_WORKLOAD_LOW,
         9_000,
         Some(DISTINGUISHER_BY_USER),
-        vec![match_all_rules(vec![sa_subject("*", "*")])],
+        vec![match_all_rules(vec![group_subject(
+            GROUP_SYSTEM_SERVICE_ACCOUNTS,
+        )])],
         true,
     )
 }
@@ -398,7 +343,8 @@ fn fs_global_default() -> FlowSchema {
     )
 }
 
-/// Returns all 13 mandatory + suggested bootstrap `FlowSchema` objects.
+/// Returns all 11 mandatory + suggested bootstrap `FlowSchema` objects matching
+/// upstream Kubernetes v1.37.3.
 #[must_use]
 pub fn bootstrap_flow_schemas() -> Vec<FlowSchema> {
     let mut all = mandatory_flow_schemas();

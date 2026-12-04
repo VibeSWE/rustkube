@@ -25,8 +25,17 @@ pub const DEFAULT_OBJECTS_PER_SEAT: u64 = 100;
 /// (matches upstream `kube-apiserver` `maximumSeats = 10`).
 pub const DEFAULT_MAX_LIST_SEATS: u32 = 10;
 
-/// Default watchers per seat for mutating request watch-fanout estimation.
-pub const DEFAULT_WATCHERS_PER_SEAT: u64 = 50;
+/// Default watchers per seat for mutating request watch-fanout estimation
+/// (matches upstream `kube-apiserver` `watchesPerSeat = 10.0`).
+pub const DEFAULT_WATCHERS_PER_SEAT: u64 = 10;
+
+/// Default maximum tail seats charged to a single mutating request
+/// (matches upstream `kube-apiserver` `MaximumMutatingSeatsLimit = 10`).
+pub const DEFAULT_MAX_MUTATING_SEATS: u32 = 10;
+
+/// Default additional tail duration per mutating watch-fanout seat
+/// (matches upstream `kube-apiserver` `eventAdditionalDuration = 5ms`).
+pub const DEFAULT_EVENT_ADDITIONAL_DURATION: Duration = Duration::from_millis(5);
 
 /// Request metadata evaluated by the APF [`crate::classifier::CompiledClassifier`].
 ///
@@ -157,6 +166,147 @@ impl RequestInfo {
         self.path = path.into();
         self
     }
+
+    /// Parses an [`http::Request`] and authenticated [`Identity`] into a
+    /// Kubernetes APF [`RequestInfo`].
+    ///
+    /// Recognizes standard core (`/api/<version>/...`), named-group
+    /// (`/apis/<group>/<version>/...`), and non-resource URLs (`/healthz`,
+    /// `/readyz`, `/livez`, `/metrics`, `/openapi/...`, discovery roots),
+    /// mapping HTTP methods + `?watch=true`/`?watch=1` to canonical Kubernetes
+    /// verbs.
+    #[must_use]
+    pub fn from_http_request<B>(req: &http::Request<B>, identity: &Identity) -> Self {
+        Self::from_http_parts(req.method().as_str(), req.uri(), identity)
+    }
+
+    /// Parses an HTTP method, URI, and authenticated [`Identity`] into a
+    /// Kubernetes APF [`RequestInfo`].
+    #[must_use]
+    pub fn from_http_parts(method: &str, uri: &http::Uri, identity: &Identity) -> Self {
+        let path = uri.path();
+        let query = uri.query().unwrap_or("");
+        let is_watch = query_is_watch(query);
+
+        if let Some((api_group, rest)) = split_k8s_api_path(path) {
+            let mut segments = rest.split('/').filter(|s| !s.is_empty());
+            let mut namespace = String::new();
+            let mut resource = String::new();
+            let mut name = String::new();
+            let mut subresource = String::new();
+
+            if let Some(first) = segments.next() {
+                if first == "namespaces" {
+                    if let Some(ns) = segments.next() {
+                        if let Some(res) = segments.next() {
+                            namespace = ns.to_owned();
+                            resource = res.to_owned();
+                            if let Some(obj_name) = segments.next() {
+                                name = obj_name.to_owned();
+                                if let Some(sub) = segments.next() {
+                                    subresource = sub.to_owned();
+                                }
+                            }
+                        } else {
+                            // `/api/v1/namespaces/<ns>` targets the `namespaces` resource itself.
+                            resource = first.to_owned();
+                            name = ns.to_owned();
+                        }
+                    } else {
+                        resource = first.to_owned();
+                    }
+                } else {
+                    resource = first.to_owned();
+                    if let Some(obj_name) = segments.next() {
+                        name = obj_name.to_owned();
+                        if let Some(sub) = segments.next() {
+                            subresource = sub.to_owned();
+                        }
+                    }
+                }
+            }
+
+            if !resource.is_empty() {
+                let verb = map_resource_verb(method, !name.is_empty(), is_watch).to_owned();
+                return Self {
+                    user: identity.username.clone(),
+                    groups: identity.groups.clone(),
+                    verb,
+                    api_group: api_group.to_owned(),
+                    resource,
+                    subresource,
+                    namespace,
+                    name,
+                    is_resource_request: true,
+                    path: path.to_owned(),
+                };
+            }
+        }
+
+        Self {
+            user: identity.username.clone(),
+            groups: identity.groups.clone(),
+            verb: method.to_ascii_lowercase(),
+            api_group: String::new(),
+            resource: String::new(),
+            subresource: String::new(),
+            namespace: String::new(),
+            name: String::new(),
+            is_resource_request: false,
+            path: path.to_owned(),
+        }
+    }
+}
+
+fn split_k8s_api_path(path: &str) -> Option<(&str, &str)> {
+    if let Some(after_api) = path.strip_prefix("/api/") {
+        let (_version, rest) = after_api.split_once('/')?;
+        return Some(("", rest));
+    }
+    if let Some(after_apis) = path.strip_prefix("/apis/") {
+        let (group, after_group) = after_apis.split_once('/')?;
+        let (_version, rest) = after_group.split_once('/')?;
+        return Some((group, rest));
+    }
+    None
+}
+
+fn query_is_watch(query: &str) -> bool {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "watch" && (v.eq_ignore_ascii_case("true") || v == "1") {
+                return true;
+            }
+        } else if pair == "watch" {
+            return true;
+        }
+    }
+    false
+}
+
+fn map_resource_verb(method: &str, has_name: bool, is_watch: bool) -> &'static str {
+    match method {
+        "GET" | "HEAD" => {
+            if is_watch {
+                "watch"
+            } else if has_name {
+                "get"
+            } else {
+                "list"
+            }
+        }
+        "POST" => "create",
+        "PUT" => "update",
+        "PATCH" => "patch",
+        "DELETE" => {
+            if has_name {
+                "delete"
+            } else {
+                "deletecollection"
+            }
+        }
+        _ => "get",
+    }
 }
 
 /// Estimated server concurrency cost for a single API request (upstream
@@ -266,29 +416,82 @@ impl WorkEstimate {
     }
 
     /// Estimates concurrency seats for a mutating request that will fan out
-    /// watch events to `watcher_count` watchers over `additional_latency`.
+    /// watch events to `watcher_count` watchers over `additional_latency`
+    /// (matching upstream `mutating_work_estimator.go:102`: tail starts at
+    /// `10` watchers, `10` watchers per seat, capped at `10` seats with
+    /// proportional tail-duration extension to preserve total seat-time work).
     #[inline]
     #[must_use]
     pub const fn for_mutating(watcher_count: u64, additional_latency: Duration) -> Self {
-        if watcher_count == 0 || additional_latency.is_zero() {
-            return Self::single();
-        }
-        let ceil =
-            watcher_count.saturating_add(DEFAULT_WATCHERS_PER_SEAT - 1) / DEFAULT_WATCHERS_PER_SEAT;
-        let final_seats = if ceil >= DEFAULT_MAX_LIST_SEATS as u64 {
-            DEFAULT_MAX_LIST_SEATS
-        } else if ceil == 0 {
+        Self::for_mutating_with_config(
+            watcher_count,
+            DEFAULT_WATCHERS_PER_SEAT,
+            DEFAULT_MAX_MUTATING_SEATS,
+            additional_latency,
+        )
+    }
+
+    /// Estimates concurrency seats for a mutating request with explicit
+    /// `watchers_per_seat` and `max_seats` parameters.
+    ///
+    /// When `ceil(watcher_count / watchers_per_seat)` exceeds `max_seats`,
+    /// `final_seats` is capped to `max_seats` and `additional_latency` is
+    /// scaled proportionally (`additional_latency * raw_seats / final_seats`)
+    /// so total seat-time work is preserved.
+    #[inline]
+    #[must_use]
+    pub const fn for_mutating_with_config(
+        watcher_count: u64,
+        watchers_per_seat: u64,
+        max_seats: u32,
+        additional_latency: Duration,
+    ) -> Self {
+        let denom = if watchers_per_seat == 0 {
             1
         } else {
+            watchers_per_seat
+        };
+        if watcher_count < denom || additional_latency.is_zero() {
+            return Self::single();
+        }
+        let cap = if max_seats == 0 { 1 } else { max_seats };
+        let raw_seats = watcher_count.saturating_add(denom - 1) / denom;
+        let (final_seats, scaled_latency) = if raw_seats > cap as u64 {
+            let scaled = scale_duration_ratio(additional_latency, raw_seats, cap as u64);
+            (cap, scaled)
+        } else {
             #[allow(clippy::cast_possible_truncation)]
-            {
-                ceil as u32
-            }
+            let s = raw_seats as u32;
+            (s, additional_latency)
         };
         Self {
             initial_seats: 1,
             final_seats,
-            additional_latency,
+            additional_latency: scaled_latency,
+        }
+    }
+
+    /// Returns `(effective_final_seats, effective_additional_latency)` after
+    /// capping `final_seats` to `max_tail_seats` (`>= 1`) and proportionally
+    /// extending `additional_latency` so total seat-time work is preserved
+    /// (matching upstream `queueset.go:827-832`).
+    #[inline]
+    #[must_use]
+    pub const fn capped_tail(self, max_tail_seats: u32) -> (u32, Duration) {
+        if !self.has_tail_phase() {
+            return (0, Duration::ZERO);
+        }
+        let cap = if max_tail_seats == 0 {
+            1
+        } else {
+            max_tail_seats
+        };
+        if self.final_seats > cap {
+            let scaled =
+                scale_duration_ratio(self.additional_latency, self.final_seats as u64, cap as u64);
+            (cap, scaled)
+        } else {
+            (self.final_seats, self.additional_latency)
         }
     }
 
@@ -322,6 +525,26 @@ impl WorkEstimate {
     pub const fn has_tail_phase(self) -> bool {
         self.final_seats > 0 && !self.additional_latency.is_zero()
     }
+}
+
+const fn scale_duration_ratio(base: Duration, num: u64, den: u64) -> Duration {
+    if den == 0 || num == 0 {
+        return Duration::ZERO;
+    }
+    let total_nanos = base.as_nanos().saturating_mul(num as u128);
+    let per_seat_nanos = total_nanos / (den as u128);
+    let secs_u128 = per_seat_nanos / 1_000_000_000;
+    let secs = if secs_u128 > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            secs_u128 as u64
+        }
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let subsec = (per_seat_nanos % 1_000_000_000) as u32;
+    Duration::new(secs, subsec)
 }
 
 /// Output of classifying a [`RequestInfo`] against a compiled APF snapshot.

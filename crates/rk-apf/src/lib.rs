@@ -7,12 +7,11 @@
 //!
 //! * [`bootstrap`]: all 8 mandatory & suggested `PriorityLevelConfiguration`s
 //!   (`exempt`, `catch-all`, `system`, `node-high`, `leader-election`,
-//!   `workload-high`, `workload-low`, `global-default`) and all 13 bootstrap
+//!   `workload-high`, `workload-low`, `global-default`) and all 11 bootstrap
 //!   `FlowSchema`s (`exempt`, `probes`, `system-leader-election`,
-//!   `endpoint-controller`, `workload-leader-election`, `system-node-high`,
-//!   `system-nodes`, `kube-controller-manager`, `kube-scheduler`,
-//!   `kube-system-service-accounts`, `service-accounts`, `global-default`,
-//!   `catch-all`) with deterministic RFC 4122 UIDs.
+//!   `system-node-high`, `system-nodes`, `kube-controller-manager`,
+//!   `kube-scheduler`, `kube-system-service-accounts`, `service-accounts`,
+//!   `global-default`, `catch-all`) with deterministic RFC 4122 UIDs.
 //! * [`classifier`]: compiles `FlowSchema` + `PriorityLevelConfiguration` sets
 //!   ordered by `(matchingPrecedence, name)`, evaluates `Dangling` and
 //!   `FlowSchemaReference` status conditions, matches subjects / resource rules
@@ -56,14 +55,15 @@ pub use rk_api_flowcontrol;
 pub use bootstrap::{
     AUTOUPDATE_ANNOTATION, CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE,
     CONDITION_STATUS_FALSE, CONDITION_STATUS_TRUE, DISTINGUISHER_BY_NAMESPACE,
-    DISTINGUISHER_BY_USER, FS_CATCH_ALL, FS_ENDPOINT_CONTROLLER, FS_EXEMPT, FS_GLOBAL_DEFAULT,
-    FS_KUBE_CONTROLLER_MANAGER, FS_KUBE_SCHEDULER, FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES,
-    FS_SERVICE_ACCOUNTS, FS_SYSTEM_LEADER_ELECTION, FS_SYSTEM_NODE_HIGH, FS_SYSTEM_NODES,
-    FS_WORKLOAD_LEADER_ELECTION, LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL,
-    PL_EXEMPT, PL_GLOBAL_DEFAULT, PL_LEADER_ELECTION, PL_NODE_HIGH, PL_SYSTEM, PL_WORKLOAD_HIGH,
-    PL_WORKLOAD_LOW, PRIORITY_LEVEL_TYPE_EXEMPT, PRIORITY_LEVEL_TYPE_LIMITED, REASON_FOUND,
-    REASON_NOT_FOUND, REASON_REFERENCED, REASON_UNREFERENCED, bootstrap_flow_schemas,
-    bootstrap_priority_level_configurations, flow_schema_uid, mandatory_flow_schemas,
+    DISTINGUISHER_BY_USER, FS_CATCH_ALL, FS_EXEMPT, FS_GLOBAL_DEFAULT, FS_KUBE_CONTROLLER_MANAGER,
+    FS_KUBE_SCHEDULER, FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES, FS_SERVICE_ACCOUNTS,
+    FS_SYSTEM_LEADER_ELECTION, FS_SYSTEM_NODE_HIGH, FS_SYSTEM_NODES, LIMIT_RESPONSE_QUEUE,
+    LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT, PL_GLOBAL_DEFAULT, PL_LEADER_ELECTION,
+    PL_NODE_HIGH, PL_SYSTEM, PL_WORKLOAD_HIGH, PL_WORKLOAD_LOW, PRIORITY_LEVEL_TYPE_EXEMPT,
+    PRIORITY_LEVEL_TYPE_LIMITED, REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED,
+    REASON_UNREFERENCED, bootstrap_flow_schemas, bootstrap_priority_level_configurations,
+    flow_schema_uid, mandatory_catch_all_flow_schema, mandatory_catch_all_priority_level,
+    mandatory_exempt_flow_schema, mandatory_exempt_priority_level, mandatory_flow_schemas,
     mandatory_priority_level_configurations, priority_level_uid, suggested_flow_schemas,
     suggested_priority_level_configurations,
 };
@@ -82,7 +82,8 @@ pub use fqsr::{
 pub use hash::{deterministic_uid, flow_hash};
 pub use metrics::{ApfMetrics, ApfMetricsSnapshot};
 pub use request::{
-    Classification, DEFAULT_MAX_LIST_SEATS, DEFAULT_OBJECTS_PER_SEAT, DEFAULT_WATCHERS_PER_SEAT,
+    Classification, DEFAULT_EVENT_ADDITIONAL_DURATION, DEFAULT_MAX_LIST_SEATS,
+    DEFAULT_MAX_MUTATING_SEATS, DEFAULT_OBJECTS_PER_SEAT, DEFAULT_WATCHERS_PER_SEAT,
     HEADER_FLOW_SCHEMA_UID, HEADER_PRIORITY_LEVEL_UID, HEADER_RETRY_AFTER, RequestInfo,
     WorkEstimate,
 };

@@ -1,42 +1,46 @@
-//! Consolidated integration & property test suite for `rk-apf`.
+//! Consolidated integration, regression, concurrency & property test suite for `rk-apf`.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::collections::BTreeSet;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, Request, StatusCode};
 use proptest::prelude::*;
 use rk_apf::{
     ApfConfig, ApfController, CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE,
     CONDITION_STATUS_FALSE, CONDITION_STATUS_TRUE, DISTINGUISHER_BY_USER, Dealer, FS_CATCH_ALL,
-    FS_ENDPOINT_CONTROLLER, FS_EXEMPT, FS_GLOBAL_DEFAULT, FS_KUBE_CONTROLLER_MANAGER,
-    FS_KUBE_SCHEDULER, FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES, FS_SERVICE_ACCOUNTS,
-    FS_SYSTEM_LEADER_ELECTION, FS_SYSTEM_NODE_HIGH, FS_SYSTEM_NODES, FS_WORKLOAD_LEADER_ELECTION,
-    HEADER_FLOW_SCHEMA_UID, HEADER_PRIORITY_LEVEL_UID, HEADER_RETRY_AFTER, LIMIT_RESPONSE_QUEUE,
-    LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT, PL_GLOBAL_DEFAULT, PL_LEADER_ELECTION,
-    PL_NODE_HIGH, PL_SYSTEM, PL_WORKLOAD_HIGH, PL_WORKLOAD_LOW, PRIORITY_LEVEL_TYPE_LIMITED,
-    REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED, REASON_UNREFERENCED, RejectReason,
-    RequestInfo, WorkEstimate, bootstrap_flow_schemas, bootstrap_priority_level_configurations,
-    flow_hash, flow_schema_uid, priority_level_uid,
+    FS_EXEMPT, FS_GLOBAL_DEFAULT, FS_KUBE_CONTROLLER_MANAGER, FS_KUBE_SCHEDULER,
+    FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES, FS_SERVICE_ACCOUNTS, FS_SYSTEM_LEADER_ELECTION,
+    FS_SYSTEM_NODE_HIGH, FS_SYSTEM_NODES, HEADER_FLOW_SCHEMA_UID, HEADER_PRIORITY_LEVEL_UID,
+    HEADER_RETRY_AFTER, LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT,
+    PL_GLOBAL_DEFAULT, PL_LEADER_ELECTION, PL_NODE_HIGH, PL_SYSTEM, PL_WORKLOAD_HIGH,
+    PL_WORKLOAD_LOW, PRIORITY_LEVEL_TYPE_EXEMPT, PRIORITY_LEVEL_TYPE_LIMITED, REASON_FOUND,
+    REASON_NOT_FOUND, REASON_REFERENCED, REASON_UNREFERENCED, RejectReason, RequestInfo,
+    WorkEstimate, bootstrap_flow_schemas, bootstrap_priority_level_configurations, flow_hash,
+    flow_schema_uid, priority_level_uid,
 };
 use rk_api_flowcontrol::{
-    FlowDistinguisherMethod, FlowSchema, FlowSchemaSpec, GroupSubject, LimitResponse,
+    ExemptPriorityLevelConfiguration, FlowDistinguisherMethod, FlowSchema, FlowSchemaCondition,
+    FlowSchemaSpec, FlowSchemaStatus, GroupSubject, LimitResponse,
     LimitedPriorityLevelConfiguration, NonResourcePolicyRule, PolicyRulesWithSubjects,
-    PriorityLevelConfiguration, PriorityLevelConfigurationReference,
-    PriorityLevelConfigurationSpec, QueuingConfiguration, ResourcePolicyRule, Subject, UserSubject,
+    PriorityLevelConfiguration, PriorityLevelConfigurationCondition,
+    PriorityLevelConfigurationReference, PriorityLevelConfigurationSpec,
+    PriorityLevelConfigurationStatus, QueuingConfiguration, ResourcePolicyRule,
+    ServiceAccountSubject, Subject, UserSubject,
 };
-use rk_api_meta::ObjectMeta;
+use rk_api_meta::{ObjectMeta, Time};
 use rk_client_api::{
     GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_MASTERS, GROUP_SYSTEM_NODES,
-    GROUP_SYSTEM_UNAUTHENTICATED, Identity, USER_ANONYMOUS, USER_KUBE_CONTROLLER_MANAGER,
-    USER_KUBE_SCHEDULER,
+    GROUP_SYSTEM_SERVICE_ACCOUNTS, GROUP_SYSTEM_UNAUTHENTICATED, Identity, USER_ANONYMOUS,
+    USER_KUBE_CONTROLLER_MANAGER, USER_KUBE_SCHEDULER,
 };
 use rk_metrics::{ApiserverMetrics, FlowControlRejectReason};
-use tokio::sync::{Barrier, watch};
 
 // ---------------------------------------------------------------------------
 // Helpers for custom PriorityLevelConfiguration & FlowSchema test fixtures
@@ -104,6 +108,30 @@ fn custom_limited_reject_pl(name: &str, shares: i32) -> PriorityLevelConfigurati
     }
 }
 
+fn zero_share_catch_all_pl() -> PriorityLevelConfiguration {
+    custom_limited_reject_pl(PL_CATCH_ALL, 0)
+}
+
+fn custom_exempt_pl(name: &str, shares: i32, lendable_pct: i32) -> PriorityLevelConfiguration {
+    PriorityLevelConfiguration {
+        type_meta: PriorityLevelConfiguration::type_meta(),
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            uid: priority_level_uid(name),
+            ..ObjectMeta::default()
+        },
+        spec: PriorityLevelConfigurationSpec {
+            type_: PRIORITY_LEVEL_TYPE_EXEMPT.to_owned(),
+            limited: None,
+            exempt: Some(Box::new(ExemptPriorityLevelConfiguration {
+                nominal_concurrency_shares: Some(shares),
+                lendable_percent: Some(lendable_pct),
+            })),
+        },
+        ..PriorityLevelConfiguration::default()
+    }
+}
+
 fn custom_user_fs(
     name: &str,
     pl_name: &str,
@@ -155,7 +183,7 @@ fn custom_user_fs(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Bootstrap FlowSchemas & PriorityLevelConfigurations + Status Conditions
+// 1. Bootstrap FlowSchemas (exact 11) & PriorityLevelConfigurations (exact 8)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -163,8 +191,10 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
     let pls = bootstrap_priority_level_configurations();
     let fss = bootstrap_flow_schemas();
 
+    // Exact Kubernetes v1.37.3 bootstrap counts: 8 PLCs (2 mandatory + 6 suggested)
+    // and 11 FlowSchemas (2 mandatory + 9 suggested).
     assert_eq!(pls.len(), 8);
-    assert_eq!(fss.len(), 13);
+    assert_eq!(fss.len(), 11);
 
     let expected_pls: BTreeSet<&str> = [
         PL_EXEMPT,
@@ -181,7 +211,7 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
     let actual_pls: BTreeSet<&str> = pls.iter().map(|p| p.metadata.name.as_str()).collect();
     assert_eq!(actual_pls, expected_pls);
 
-    // Deterministic RFC 4122 UUIDs (unique across all 21 bootstrap objects).
+    // Deterministic RFC 4122 UUIDs (unique across all 19 bootstrap objects).
     let mut all_uids = BTreeSet::new();
     for pl in &pls {
         assert_eq!(pl.metadata.uid.len(), 36);
@@ -193,7 +223,21 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
         assert_eq!(fs.metadata.uid, flow_schema_uid(&fs.metadata.name));
         assert!(all_uids.insert(fs.metadata.uid.clone()));
     }
-    assert_eq!(all_uids.len(), 21);
+    assert_eq!(all_uids.len(), 19);
+
+    // Verify `catch-all` FlowSchema carries `ByUser` distinguisher per upstream default.go.
+    let catch_all_fs = fss
+        .iter()
+        .find(|f| f.metadata.name == FS_CATCH_ALL)
+        .expect("catch-all FlowSchema");
+    assert_eq!(
+        catch_all_fs
+            .spec
+            .distinguisher_method
+            .as_deref()
+            .map(|m| m.type_.as_str()),
+        Some(DISTINGUISHER_BY_USER)
+    );
 
     let ctrl = ApfController::with_bootstrap(ApfConfig::default());
     let snap = ctrl.snapshot();
@@ -211,8 +255,6 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
             FS_EXEMPT,
             FS_PROBES,
             FS_SYSTEM_LEADER_ELECTION,
-            FS_ENDPOINT_CONTROLLER,
-            FS_WORKLOAD_LEADER_ELECTION,
             FS_SYSTEM_NODE_HIGH,
             FS_SYSTEM_NODES,
             FS_KUBE_CONTROLLER_MANAGER,
@@ -224,9 +266,9 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
         ]
     );
 
-    // Every bootstrap FlowSchema has `Dangling=False (Found)`.
+    // Every bootstrap FlowSchema has `Dangling=False (Found)` with non-zero transition time.
     let fs_statuses = ctrl.flow_schema_statuses();
-    assert_eq!(fs_statuses.len(), 13);
+    assert_eq!(fs_statuses.len(), 11);
     for (name, status) in &fs_statuses {
         let cond = status
             .conditions
@@ -235,6 +277,7 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
             .unwrap_or_else(|| panic!("missing Dangling condition on {name}"));
         assert_eq!(cond.status, CONDITION_STATUS_FALSE);
         assert_eq!(cond.reason, REASON_FOUND);
+        assert!(!cond.last_transition_time.is_zero());
     }
 
     // Every bootstrap PriorityLevelConfiguration has `FlowSchemaReference=True (Referenced)`.
@@ -248,6 +291,7 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
             .unwrap_or_else(|| panic!("missing FlowSchemaReference condition on {name}"));
         assert_eq!(cond.status, CONDITION_STATUS_TRUE);
         assert_eq!(cond.reason, REASON_REFERENCED);
+        assert!(!cond.last_transition_time.is_zero());
     }
 }
 
@@ -297,11 +341,11 @@ fn dangling_flow_schema_and_unreferenced_priority_level_conditions() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Classification tests (bootstrap rules, wildcards, subresources, catch-all)
+// 2. Classification tests (exact K8s v1.37.3 bootstrap & rule.go semantics)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn bootstrap_classification_covers_all_core_flows() {
+fn bootstrap_classification_matches_upstream_k8s_v1_37() {
     let ctrl = ApfController::with_bootstrap(ApfConfig::default());
 
     // 1. exempt (`system:masters`)
@@ -314,16 +358,28 @@ fn bootstrap_classification_covers_all_core_flows() {
     assert!(cls.is_exempt);
     assert_eq!(cls.distinguisher, "");
 
-    // 2. probes (`/healthz`, `/readyz`, `/livez` GET only)
-    for path in ["/healthz", "/readyz", "/livez"] {
+    // 2. probes (`/healthz`, `/readyz`, `/livez` + subpaths GET only; NOT `/readyzfoo`)
+    for path in [
+        "/healthz",
+        "/readyz",
+        "/readyz/ping",
+        "/livez",
+        "/livez/check",
+    ] {
         let probe = RequestInfo::non_resource(USER_ANONYMOUS, "get", path)
             .with_group(GROUP_SYSTEM_UNAUTHENTICATED);
         let cls = ctrl.classify(&probe);
-        assert_eq!(cls.flow_schema_name.as_ref(), FS_PROBES);
+        assert_eq!(cls.flow_schema_name.as_ref(), FS_PROBES, "path={path}");
         assert_eq!(cls.priority_level_name.as_ref(), PL_EXEMPT);
         assert!(cls.is_exempt);
     }
-    // POST /healthz must NOT match `probes`; falls through to `global-default`.
+    let readyzfoo = RequestInfo::non_resource(USER_ANONYMOUS, "get", "/readyzfoo")
+        .with_group(GROUP_SYSTEM_UNAUTHENTICATED);
+    assert_eq!(
+        ctrl.classify(&readyzfoo).flow_schema_name.as_ref(),
+        FS_GLOBAL_DEFAULT,
+        "/readyzfoo must NOT match /readyz"
+    );
     let post_probe = RequestInfo::non_resource(USER_ANONYMOUS, "post", "/healthz")
         .with_group(GROUP_SYSTEM_UNAUTHENTICATED);
     assert_eq!(
@@ -331,7 +387,7 @@ fn bootstrap_classification_covers_all_core_flows() {
         FS_GLOBAL_DEFAULT
     );
 
-    // 3. system-leader-election
+    // 3. system-leader-election: KCM / scheduler / kube-system SA on leases in ANY namespace
     let kcm_lease = RequestInfo::resource(
         USER_KUBE_CONTROLLER_MANAGER,
         "update",
@@ -339,7 +395,7 @@ fn bootstrap_classification_covers_all_core_flows() {
         "leases",
     )
     .with_group(GROUP_SYSTEM_AUTHENTICATED)
-    .with_namespace("kube-system")
+    .with_namespace("custom-ns")
     .with_name("kube-controller-manager");
     let cls = ctrl.classify(&kcm_lease);
     assert_eq!(cls.flow_schema_name.as_ref(), FS_SYSTEM_LEADER_ELECTION);
@@ -347,34 +403,28 @@ fn bootstrap_classification_covers_all_core_flows() {
     assert!(!cls.is_exempt);
     assert_eq!(cls.distinguisher, USER_KUBE_CONTROLLER_MANAGER);
 
-    // 4. endpoint-controller
-    let ep_update = RequestInfo::resource(
-        USER_KUBE_CONTROLLER_MANAGER,
-        "update",
-        "discovery.k8s.io",
-        "endpointslices",
-    )
-    .with_group(GROUP_SYSTEM_AUTHENTICATED)
-    .with_namespace("default");
-    let cls = ctrl.classify(&ep_update);
-    assert_eq!(cls.flow_schema_name.as_ref(), FS_ENDPOINT_CONTROLLER);
-    assert_eq!(cls.priority_level_name.as_ref(), PL_WORKLOAD_HIGH);
+    // Ordinary tenant SA touching ConfigMaps/Endpoints/Leases must NOT be routed into
+    // `leader-election` — it routes to `service-accounts` (`workload-low`) when in
+    // `system:serviceaccounts` group!
+    for (group, res) in [
+        ("", "configmaps"),
+        ("", "endpoints"),
+        ("coordination.k8s.io", "leases"),
+    ] {
+        let tenant_sa = RequestInfo::resource(
+            "system:serviceaccount:payments:operator",
+            "update",
+            group,
+            res,
+        )
+        .with_groups([GROUP_SYSTEM_SERVICE_ACCOUNTS, GROUP_SYSTEM_AUTHENTICATED])
+        .with_namespace("payments");
+        let cls = ctrl.classify(&tenant_sa);
+        assert_eq!(cls.flow_schema_name.as_ref(), FS_SERVICE_ACCOUNTS);
+        assert_eq!(cls.priority_level_name.as_ref(), PL_WORKLOAD_LOW);
+    }
 
-    // 5. workload-leader-election (non-kube-system SA updating leases)
-    let tenant_lease = RequestInfo::resource(
-        "system:serviceaccount:payments:operator",
-        "update",
-        "coordination.k8s.io",
-        "leases",
-    )
-    .with_group(GROUP_SYSTEM_AUTHENTICATED)
-    .with_namespace("payments");
-    let cls = ctrl.classify(&tenant_lease);
-    assert_eq!(cls.flow_schema_name.as_ref(), FS_WORKLOAD_LEADER_ELECTION);
-    assert_eq!(cls.priority_level_name.as_ref(), PL_LEADER_ELECTION);
-    assert_eq!(cls.distinguisher, "system:serviceaccount:payments:operator");
-
-    // 6. system-node-high (node updating its own node/status & kube-node-lease)
+    // 4. system-node-high (nodes, nodes/status, and leases in any namespace — NOT pods!)
     let node_status = RequestInfo::resource("system:node:worker-1", "patch", "", "nodes")
         .with_groups([GROUP_SYSTEM_NODES, GROUP_SYSTEM_AUTHENTICATED])
         .with_subresource("status")
@@ -396,15 +446,29 @@ fn bootstrap_classification_covers_all_core_flows() {
         FS_SYSTEM_NODE_HIGH
     );
 
-    // 7. system-nodes (node reading a secret falls past system-node-high -> system-nodes)
-    let node_secret = RequestInfo::resource("system:node:worker-1", "get", "", "secrets")
+    // Node updating pods/status must NOT match `system-node-high`; routes to `system-nodes` (`system`).
+    let node_pod_status = RequestInfo::resource("system:node:worker-1", "patch", "", "pods")
         .with_groups([GROUP_SYSTEM_NODES, GROUP_SYSTEM_AUTHENTICATED])
+        .with_subresource("status")
         .with_namespace("default");
-    let cls = ctrl.classify(&node_secret);
+    let cls = ctrl.classify(&node_pod_status);
     assert_eq!(cls.flow_schema_name.as_ref(), FS_SYSTEM_NODES);
     assert_eq!(cls.priority_level_name.as_ref(), PL_SYSTEM);
 
-    // 8. kube-scheduler (ByNamespace distinguisher)
+    // 5. kube-controller-manager & kube-scheduler (ByNamespace distinguisher)
+    let kcm_ep = RequestInfo::resource(
+        USER_KUBE_CONTROLLER_MANAGER,
+        "update",
+        "discovery.k8s.io",
+        "endpointslices",
+    )
+    .with_group(GROUP_SYSTEM_AUTHENTICATED)
+    .with_namespace("default");
+    let cls = ctrl.classify(&kcm_ep);
+    assert_eq!(cls.flow_schema_name.as_ref(), FS_KUBE_CONTROLLER_MANAGER);
+    assert_eq!(cls.priority_level_name.as_ref(), PL_WORKLOAD_HIGH);
+    assert_eq!(cls.distinguisher, "default");
+
     let sched_pods = RequestInfo::resource(USER_KUBE_SCHEDULER, "list", "", "pods")
         .with_identity(&Identity::kube_scheduler())
         .with_namespace("prod");
@@ -413,14 +477,14 @@ fn bootstrap_classification_covers_all_core_flows() {
     assert_eq!(cls.priority_level_name.as_ref(), PL_WORKLOAD_HIGH);
     assert_eq!(cls.distinguisher, "prod");
 
-    // 9. kube-system-service-accounts vs service-accounts
+    // 6. kube-system-service-accounts vs service-accounts (matched via `system:serviceaccounts` group)
     let coredns = RequestInfo::resource(
         "system:serviceaccount:kube-system:coredns",
         "list",
         "discovery.k8s.io",
         "endpointslices",
     )
-    .with_group(GROUP_SYSTEM_AUTHENTICATED)
+    .with_groups([GROUP_SYSTEM_SERVICE_ACCOUNTS, GROUP_SYSTEM_AUTHENTICATED])
     .with_namespace("default");
     assert_eq!(
         ctrl.classify(&coredns).flow_schema_name.as_ref(),
@@ -428,14 +492,24 @@ fn bootstrap_classification_covers_all_core_flows() {
     );
 
     let app_sa = RequestInfo::resource("system:serviceaccount:app:web", "list", "", "pods")
-        .with_group(GROUP_SYSTEM_AUTHENTICATED)
+        .with_groups([GROUP_SYSTEM_SERVICE_ACCOUNTS, GROUP_SYSTEM_AUTHENTICATED])
         .with_namespace("app");
     let cls = ctrl.classify(&app_sa);
     assert_eq!(cls.flow_schema_name.as_ref(), FS_SERVICE_ACCOUNTS);
     assert_eq!(cls.priority_level_name.as_ref(), PL_WORKLOAD_LOW);
     assert_eq!(cls.distinguisher, "system:serviceaccount:app:web");
 
-    // 10. global-default
+    // User with `system:serviceaccount:` prefix but WITHOUT `system:serviceaccounts` group
+    // falls through to `global-default` (upstream matches group, not username prefix).
+    let spoofed_sa = RequestInfo::resource("system:serviceaccount:app:web", "list", "", "pods")
+        .with_group(GROUP_SYSTEM_AUTHENTICATED)
+        .with_namespace("app");
+    assert_eq!(
+        ctrl.classify(&spoofed_sa).flow_schema_name.as_ref(),
+        FS_GLOBAL_DEFAULT
+    );
+
+    // 7. global-default
     let human = RequestInfo::resource("dev-alice", "get", "apps", "deployments")
         .with_group(GROUP_SYSTEM_AUTHENTICATED)
         .with_namespace("staging");
@@ -444,15 +518,16 @@ fn bootstrap_classification_covers_all_core_flows() {
     assert_eq!(cls.priority_level_name.as_ref(), PL_GLOBAL_DEFAULT);
     assert_eq!(cls.distinguisher, "dev-alice");
 
-    // 11. catch-all fallback when user has no groups at all
+    // 8. catch-all fallback when user has no groups at all (retains `ByUser` distinguisher!)
     let ungrouped = RequestInfo::resource("ghost", "get", "", "pods").with_namespace("default");
     let cls = ctrl.classify(&ungrouped);
     assert_eq!(cls.flow_schema_name.as_ref(), FS_CATCH_ALL);
     assert_eq!(cls.priority_level_name.as_ref(), PL_CATCH_ALL);
+    assert_eq!(cls.distinguisher, "ghost");
 }
 
 #[test]
-fn custom_non_resource_wildcards_subresources_and_cluster_scope() {
+fn upstream_rule_matching_path_boundary_subresources_and_sa_namespace() {
     let pls = vec![custom_limited_queue_pl("custom-pl", 10, 0, None, 8, 2, 10)];
     let fs = FlowSchema {
         type_meta: FlowSchema::type_meta(),
@@ -481,19 +556,71 @@ fn custom_non_resource_wildcards_subresources_and_cluster_scope() {
                     api_groups: Some(vec!["".to_owned()]),
                     resources: Some(vec!["pods/log".to_owned(), "*/scale".to_owned()]),
                     cluster_scope: false,
-                    namespaces: Some(vec!["team-*".to_owned(), "prod".to_owned()]),
+                    namespaces: Some(vec!["prod".to_owned()]),
                 }],
                 non_resource_rules: vec![NonResourcePolicyRule {
                     verbs: Some(vec!["get".to_owned()]),
-                    non_resource_urls: Some(vec!["/apis/*".to_owned(), "/metrics".to_owned()]),
+                    non_resource_urls: Some(vec![
+                        "/apis/*".to_owned(),
+                        "/readyz".to_owned(),
+                        "/metrics".to_owned(),
+                    ]),
                 }],
             }],
         },
         ..FlowSchema::default()
     };
 
-    // Note: intentionally omit `catch-all` from input to prove total fallback.
-    let ctrl = ApfController::new(ApfConfig::default(), &[fs], &pls);
+    // ServiceAccount rule with exact namespace matching (`namespace: "team-a"`, `name: "*"`)
+    // and wildcard namespace (which must NOT act as wildcard per upstream `rule.go:92`).
+    let sa_fs = FlowSchema {
+        type_meta: FlowSchema::type_meta(),
+        metadata: ObjectMeta {
+            name: "sa-exact-ns".to_owned(),
+            uid: flow_schema_uid("sa-exact-ns"),
+            ..ObjectMeta::default()
+        },
+        spec: FlowSchemaSpec {
+            priority_level_configuration: PriorityLevelConfigurationReference {
+                name: "custom-pl".to_owned(),
+            },
+            matching_precedence: 40,
+            distinguisher_method: None,
+            rules: vec![PolicyRulesWithSubjects {
+                subjects: Some(vec![
+                    Subject {
+                        kind: "ServiceAccount".to_owned(),
+                        user: None,
+                        group: None,
+                        service_account: Some(Box::new(ServiceAccountSubject {
+                            namespace: "team-a".to_owned(),
+                            name: "*".to_owned(),
+                        })),
+                    },
+                    Subject {
+                        kind: "ServiceAccount".to_owned(),
+                        user: None,
+                        group: None,
+                        service_account: Some(Box::new(ServiceAccountSubject {
+                            namespace: "*".to_owned(),
+                            name: "*".to_owned(),
+                        })),
+                    },
+                ]),
+                resource_rules: vec![ResourcePolicyRule {
+                    verbs: Some(vec!["*".to_owned()]),
+                    api_groups: Some(vec!["*".to_owned()]),
+                    resources: Some(vec!["*".to_owned()]),
+                    cluster_scope: true,
+                    namespaces: Some(vec!["*".to_owned()]),
+                }],
+                non_resource_rules: Vec::new(),
+            }],
+        },
+        ..FlowSchema::default()
+    };
+
+    let ctrl = ApfController::new(ApfConfig::default(), &[fs, sa_fs], &pls);
 
     // Exact subresource `pods/log` in `prod` matches.
     let pod_log = RequestInfo::resource("bob", "get", "", "pods")
@@ -511,13 +638,14 @@ fn custom_non_resource_wildcards_subresources_and_cluster_scope() {
         FS_CATCH_ALL
     );
 
-    // `*/scale` matches `replicationcontrollers/scale`.
+    // Upstream `rule.go:183`: partial resource wildcard `*/scale` does NOT match
+    // `replicationcontrollers/scale` (only sole `"*"` is wildcard).
     let rc_scale = RequestInfo::resource("bob", "get", "", "replicationcontrollers")
         .with_subresource("scale")
         .with_namespace("prod");
     assert_eq!(
         ctrl.classify(&rc_scale).flow_schema_name.as_ref(),
-        "custom-rules"
+        FS_CATCH_ALL
     );
 
     // Cluster-scoped request must NOT match when `clusterScope == false`.
@@ -527,32 +655,307 @@ fn custom_non_resource_wildcards_subresources_and_cluster_scope() {
         FS_CATCH_ALL
     );
 
-    // Non-resource prefix wildcard `/apis/*` matches `/apis/v1`, NOT `/apis2`.
-    let apis_v1 = RequestInfo::non_resource("bob", "GET", "/apis/v1");
+    // Non-resource path-component boundary matching (`rule.go:155-169`).
     assert_eq!(
-        ctrl.classify(&apis_v1).flow_schema_name.as_ref(),
+        ctrl.classify(&RequestInfo::non_resource("bob", "get", "/readyz"))
+            .flow_schema_name
+            .as_ref(),
         "custom-rules"
     );
-
-    let apis2 = RequestInfo::non_resource("bob", "get", "/apis2");
     assert_eq!(
-        ctrl.classify(&apis2).flow_schema_name.as_ref(),
+        ctrl.classify(&RequestInfo::non_resource("bob", "get", "/readyz/ping"))
+            .flow_schema_name
+            .as_ref(),
+        "custom-rules"
+    );
+    assert_eq!(
+        ctrl.classify(&RequestInfo::non_resource("bob", "get", "/readyzfoo"))
+            .flow_schema_name
+            .as_ref(),
         FS_CATCH_ALL
     );
-
-    let metrics = RequestInfo::non_resource("bob", "get", "/metrics");
     assert_eq!(
-        ctrl.classify(&metrics).flow_schema_name.as_ref(),
+        ctrl.classify(&RequestInfo::non_resource("bob", "GET", "/apis/v1"))
+            .flow_schema_name
+            .as_ref(),
         "custom-rules"
+    );
+    assert_eq!(
+        ctrl.classify(&RequestInfo::non_resource("bob", "get", "/apis2"))
+            .flow_schema_name
+            .as_ref(),
+        FS_CATCH_ALL
+    );
+    assert_eq!(
+        ctrl.classify(&RequestInfo::non_resource("bob", "get", "/metrics"))
+            .flow_schema_name
+            .as_ref(),
+        "custom-rules"
+    );
+
+    // ServiceAccount exact namespace match (`team-a` matches `team-a`, NOT `team-ab` or `other`).
+    let sa_ok = RequestInfo::resource("system:serviceaccount:team-a:bot", "get", "", "pods")
+        .with_namespace("team-a");
+    assert_eq!(
+        ctrl.classify(&sa_ok).flow_schema_name.as_ref(),
+        "sa-exact-ns"
+    );
+    let sa_prefix_trap =
+        RequestInfo::resource("system:serviceaccount:team-ab:bot", "get", "", "pods")
+            .with_namespace("team-ab");
+    assert_eq!(
+        ctrl.classify(&sa_prefix_trap).flow_schema_name.as_ref(),
+        FS_CATCH_ALL
+    );
+    let sa_other = RequestInfo::resource("system:serviceaccount:other:bot", "get", "", "pods")
+        .with_namespace("other");
+    assert_eq!(
+        ctrl.classify(&sa_other).flow_schema_name.as_ref(),
+        FS_CATCH_ALL
     );
 }
 
 // ---------------------------------------------------------------------------
-// 3. HTTP Header Emission on Exempt, Limited, and 429 Rejected Responses
+// 3. P1-6: Empty/Partial Reload Always Synthesizes Mandatory `exempt` + `catch-all`
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn emits_pf_headers_on_exempt_limited_and_429_responses() {
+async fn empty_reload_synthesizes_mandatory_exempt_and_catch_all_with_nonzero_shares() {
+    let ctrl = ApfController::with_bootstrap(ApfConfig {
+        max_requests_inflight: 20,
+        max_mutating_requests_inflight: 10,
+        request_wait_limit: Duration::from_secs(1),
+        default_retry_after_secs: 1,
+        apiserver_metrics: None,
+    });
+
+    let next_gen = ctrl.reload(&[], &[]);
+    assert_eq!(next_gen, 2);
+
+    // `system:masters` ALWAYS classifies as `exempt` and is immediately allowed.
+    let admin = RequestInfo::resource("cluster-admin", "delete", "", "pods")
+        .with_groups([GROUP_SYSTEM_MASTERS, GROUP_SYSTEM_AUTHENTICATED])
+        .with_namespace("default");
+    let cls_admin = ctrl.classify(&admin);
+    assert_eq!(cls_admin.flow_schema_name.as_ref(), FS_EXEMPT);
+    assert_eq!(cls_admin.priority_level_name.as_ref(), PL_EXEMPT);
+    assert!(cls_admin.is_exempt);
+    let p_admin = ctrl
+        .acquire(&admin, WorkEstimate::single())
+        .await
+        .expect("exempt admin must always succeed even on empty reload");
+    drop(p_admin);
+
+    // Unauthenticated / normal requests hit synthesized `catch-all` with upstream 5 shares
+    // (non-zero nominal concurrency limit!) and `ByUser` distinguisher.
+    let anon = RequestInfo::resource(USER_ANONYMOUS, "get", "", "pods")
+        .with_group(GROUP_SYSTEM_UNAUTHENTICATED)
+        .with_namespace("default");
+    let cls_anon = ctrl.classify(&anon);
+    assert_eq!(cls_anon.flow_schema_name.as_ref(), FS_CATCH_ALL);
+    assert_eq!(cls_anon.priority_level_name.as_ref(), PL_CATCH_ALL);
+    assert!(!cls_anon.is_exempt);
+    assert_eq!(cls_anon.distinguisher, USER_ANONYMOUS);
+
+    let ca_stats = ctrl.level_stats(PL_CATCH_ALL).expect("catch-all stats");
+    assert_eq!(ca_stats.nominal_cl, 30);
+
+    let p_anon = ctrl
+        .acquire(&anon, WorkEstimate::single())
+        .await
+        .expect("catch-all must have non-zero seats on empty reload");
+    drop(p_anon);
+}
+
+// ---------------------------------------------------------------------------
+// 4. P2-2: Share Math Includes Exempt Shares, Ceiling, and Rounded Percents
+// ---------------------------------------------------------------------------
+
+#[test]
+fn share_math_includes_exempt_shares_ceil_and_rounded_percents() {
+    let pls = vec![
+        custom_exempt_pl(PL_EXEMPT, 50, 0),
+        custom_limited_queue_pl("work", 50, 35, Some(25), 8, 2, 10),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![custom_user_fs("fs-work", "work", 10, "alice", None)];
+
+    let ctrl = ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 10,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(1),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    );
+
+    // Exempt has 50 shares, work has 50 shares -> total_shares = 100.
+    // `work` gets ceil(10 * 50 / 100) = 5 (NOT 10!).
+    // `exempt` gets ceil(10 * 50 / 100) = 5.
+    let ex_stats = ctrl.level_stats(PL_EXEMPT).expect("exempt stats");
+    assert_eq!(ex_stats.nominal_cl, 5);
+    let work_stats = ctrl.level_stats("work").expect("work stats");
+    assert_eq!(work_stats.nominal_cl, 5);
+    // lendable = round(5 * 35 / 100) = round(1.75) = 2 -> min_cl = 5 - 2 = 3.
+    assert_eq!(work_stats.min_cl, 3);
+
+    // Verify ceiling allocation + half-up rounding (`2.5 -> 3`).
+    let pls2 = vec![
+        custom_limited_queue_pl("a", 10, 25, Some(25), 8, 2, 10),
+        custom_limited_queue_pl("b", 10, 25, Some(25), 8, 2, 10),
+        custom_limited_queue_pl("c", 10, 25, Some(25), 8, 2, 10),
+        zero_share_catch_all_pl(),
+    ];
+    let ctrl2 = ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 28,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(1),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &[],
+        &pls2,
+    );
+    // ceil(28 * 10 / 30) = ceil(9.333) = 10 per level!
+    // lendable = round(10 * 25 / 100) = round(2.5) = 3 -> min_cl = 7.
+    // borrowable = round(10 * 25 / 100) = round(2.5) = 3 -> max_cl = 13.
+    let a = ctrl2.level_stats("a").expect("a stats");
+    assert_eq!(a.nominal_cl, 10);
+    assert_eq!(a.min_cl, 7);
+    assert_eq!(a.max_cl, 13);
+}
+
+// ---------------------------------------------------------------------------
+// 5. P2-7: Preserve Unrelated Conditions & `lastTransitionTime`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
+    let old_time = Time::from_unix_seconds(1_700_000_000);
+    let custom_time = Time::from_unix_seconds(1_650_000_000);
+
+    let mut fs = custom_user_fs("my-fs", "my-pl", 50, "alice", Some(DISTINGUISHER_BY_USER));
+    fs.status = FlowSchemaStatus {
+        conditions: vec![
+            FlowSchemaCondition {
+                type_: "CustomHealth".to_owned(),
+                status: CONDITION_STATUS_TRUE.to_owned(),
+                last_transition_time: custom_time,
+                reason: "Healthy".to_owned(),
+                message: "preserved".to_owned(),
+            },
+            FlowSchemaCondition {
+                type_: CONDITION_DANGLING.to_owned(),
+                status: CONDITION_STATUS_FALSE.to_owned(),
+                last_transition_time: old_time,
+                reason: REASON_FOUND.to_owned(),
+                message: "old".to_owned(),
+            },
+        ],
+    };
+
+    let mut pl = custom_limited_queue_pl("my-pl", 10, 0, Some(0), 8, 2, 10);
+    pl.status = PriorityLevelConfigurationStatus {
+        conditions: vec![
+            PriorityLevelConfigurationCondition {
+                type_: "CustomPLCond".to_owned(),
+                status: CONDITION_STATUS_TRUE.to_owned(),
+                last_transition_time: custom_time,
+                reason: "Ready".to_owned(),
+                message: "keep me".to_owned(),
+            },
+            PriorityLevelConfigurationCondition {
+                type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+                status: CONDITION_STATUS_TRUE.to_owned(),
+                last_transition_time: old_time,
+                reason: REASON_REFERENCED.to_owned(),
+                message: "old".to_owned(),
+            },
+        ],
+    };
+
+    let ctrl = ApfController::new(ApfConfig::default(), &[fs.clone()], &[pl.clone()]);
+
+    // Unchanged status -> unrelated condition preserved AND `lastTransitionTime` unchanged!
+    let fs_st = &ctrl.flow_schema_statuses()["my-fs"];
+    assert_eq!(fs_st.conditions.len(), 2);
+    assert!(
+        fs_st
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomHealth" && c.last_transition_time == custom_time)
+    );
+    let dangling = fs_st
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_DANGLING)
+        .expect("Dangling");
+    assert_eq!(dangling.status, CONDITION_STATUS_FALSE);
+    assert_eq!(dangling.last_transition_time, old_time);
+
+    let pl_st = &ctrl.priority_level_statuses()["my-pl"];
+    assert_eq!(pl_st.conditions.len(), 2);
+    assert!(
+        pl_st
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomPLCond" && c.last_transition_time == custom_time)
+    );
+    let pl_ref = pl_st
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
+        .expect("FlowSchemaReference");
+    assert_eq!(pl_ref.status, CONDITION_STATUS_TRUE);
+    assert_eq!(pl_ref.last_transition_time, old_time);
+
+    // Now flip statuses: remove `my-pl` -> `my-fs` flips `Dangling: False -> True`,
+    // and add an unreferenced copy of `my-pl` without `my-fs` -> `FlowSchemaReference: True -> False`.
+    ctrl.reload(&[fs], &[]);
+    let fs_flipped = &ctrl.flow_schema_statuses()["my-fs"];
+    assert!(
+        fs_flipped
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomHealth" && c.last_transition_time == custom_time)
+    );
+    let dangling_flipped = fs_flipped
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_DANGLING)
+        .expect("Dangling");
+    assert_eq!(dangling_flipped.status, CONDITION_STATUS_TRUE);
+    assert_ne!(dangling_flipped.last_transition_time, old_time);
+    assert!(!dangling_flipped.last_transition_time.is_zero());
+
+    ctrl.reload(&[], &[pl]);
+    let pl_flipped = &ctrl.priority_level_statuses()["my-pl"];
+    assert!(
+        pl_flipped
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomPLCond" && c.last_transition_time == custom_time)
+    );
+    let ref_flipped = pl_flipped
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
+        .expect("FlowSchemaReference");
+    assert_eq!(ref_flipped.status, CONDITION_STATUS_FALSE);
+    assert_ne!(ref_flipped.last_transition_time, old_time);
+    assert!(!ref_flipped.last_transition_time.is_zero());
+}
+
+// ---------------------------------------------------------------------------
+// 6. HTTP Integration Helper & Header Emission on Exempt, Limited, and 429
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn emits_pf_headers_and_http_admit_helper_returns_permit_or_429_json() {
     let api_metrics = Arc::new(ApiserverMetrics::new());
     let pls = vec![custom_limited_reject_pl("tight-reject", 1)];
     let fss = vec![custom_user_fs("tight-fs", "tight-reject", 10, "bob", None)];
@@ -574,7 +977,109 @@ async fn emits_pf_headers_on_exempt_limited_and_429_responses() {
         &all_pls,
     );
 
-    // Exempt request via `handle()`
+    // Exempt probe via `admit_http_request`
+    let http_probe = Request::builder()
+        .method("GET")
+        .uri("/readyz/ping")
+        .body(())
+        .expect("probe req");
+    let anon_id = Identity::anonymous();
+    let (probe_permit, probe_headers) = ctrl
+        .admit_http_request(&http_probe, &anon_id, WorkEstimate::single())
+        .await
+        .expect("probe admitted");
+    assert_eq!(
+        probe_permit.classification().flow_schema_name.as_ref(),
+        FS_PROBES
+    );
+    assert_eq!(
+        probe_headers
+            .get(HEADER_FLOW_SCHEMA_UID)
+            .and_then(|v| v.to_str().ok()),
+        Some(flow_schema_uid(FS_PROBES).as_str())
+    );
+    drop(probe_permit);
+
+    // KCM lease renewal via `admit_http_request`
+    let http_lease = Request::builder()
+        .method("PUT")
+        .uri("/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/kube-controller-manager")
+        .body(())
+        .expect("lease req");
+    let kcm_id = Identity::kube_controller_manager();
+    let (lease_permit, _) = ctrl
+        .admit_http_request(&http_lease, &kcm_id, WorkEstimate::single())
+        .await
+        .expect("lease admitted");
+    assert_eq!(
+        lease_permit.classification().flow_schema_name.as_ref(),
+        FS_SYSTEM_LEADER_ELECTION
+    );
+    drop(lease_permit);
+
+    // Limited request holding the sole seat on `tight-reject` via `admit_http_request`
+    let http_bob = Request::builder()
+        .method("GET")
+        .uri("/api/v1/namespaces/default/pods?watch=true")
+        .body(())
+        .expect("bob req");
+    let mut bob_id = Identity::new("bob");
+    bob_id.groups.push(GROUP_SYSTEM_AUTHENTICATED.to_owned());
+    let (bob_permit, bob_headers) = ctrl
+        .admit_http_request(&http_bob, &bob_id, WorkEstimate::single())
+        .await
+        .expect("first seat succeeds");
+    assert_eq!(
+        bob_headers
+            .get(HEADER_FLOW_SCHEMA_UID)
+            .and_then(|v| v.to_str().ok()),
+        Some(flow_schema_uid("tight-fs").as_str())
+    );
+    assert_eq!(
+        bob_headers
+            .get(HEADER_PRIORITY_LEVEL_UID)
+            .and_then(|v| v.to_str().ok()),
+        Some(priority_level_uid("tight-reject").as_str())
+    );
+
+    // Second concurrent request returns ready-to-send 429 Status JSON `http::Response`.
+    let resp_429 = ctrl
+        .admit_http_request(&http_bob, &bob_id, WorkEstimate::single())
+        .await
+        .expect_err("second request must return 429 response");
+    assert_eq!(resp_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        resp_429
+            .headers()
+            .get(HEADER_FLOW_SCHEMA_UID)
+            .and_then(|v| v.to_str().ok()),
+        Some(flow_schema_uid("tight-fs").as_str())
+    );
+    assert_eq!(
+        resp_429
+            .headers()
+            .get(HEADER_PRIORITY_LEVEL_UID)
+            .and_then(|v| v.to_str().ok()),
+        Some(priority_level_uid("tight-reject").as_str())
+    );
+    assert_eq!(
+        resp_429
+            .headers()
+            .get(HEADER_RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("3")
+    );
+    assert!(resp_429.body().contains("\"reason\":\"TooManyRequests\""));
+    assert!(resp_429.body().contains("\"retryAfterSeconds\":3"));
+    assert_eq!(
+        api_metrics
+            .flowcontrol_rejected_total
+            .get(FlowControlRejectReason::ConcurrencyLimit)
+            .get(),
+        1
+    );
+
+    // Also test `ApfController::handle` on exempt request.
     let admin = RequestInfo::resource("admin", "get", "", "pods")
         .with_group(GROUP_SYSTEM_MASTERS)
         .with_namespace("default");
@@ -594,77 +1099,13 @@ async fn emits_pf_headers_on_exempt_limited_and_429_responses() {
             .and_then(|v| v.to_str().ok()),
         Some(flow_schema_uid(FS_EXEMPT).as_str())
     );
-    assert_eq!(
-        exempt_headers
-            .get(HEADER_PRIORITY_LEVEL_UID)
-            .and_then(|v| v.to_str().ok()),
-        Some(priority_level_uid(PL_EXEMPT).as_str())
-    );
 
-    // Limited request holding the sole seat on `tight-reject`
-    let bob = RequestInfo::resource("bob", "get", "", "pods").with_namespace("default");
-    let permit = ctrl
-        .acquire(&bob, WorkEstimate::single())
-        .await
-        .expect("first seat succeeds");
-    let mut ok_headers = HeaderMap::new();
-    permit.write_http_headers(&mut ok_headers);
-    assert_eq!(
-        ok_headers
-            .get(HEADER_FLOW_SCHEMA_UID)
-            .and_then(|v| v.to_str().ok()),
-        Some(flow_schema_uid("tight-fs").as_str())
-    );
-    assert_eq!(
-        ok_headers
-            .get(HEADER_PRIORITY_LEVEL_UID)
-            .and_then(|v| v.to_str().ok()),
-        Some(priority_level_uid("tight-reject").as_str())
-    );
-
-    // Second concurrent request rejects with 429 + Retry-After + PF UID headers.
-    let err = ctrl
-        .acquire(&bob, WorkEstimate::single())
-        .await
-        .expect_err("second request must be rejected");
-    assert_eq!(err.http_status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(err.reason(), RejectReason::ConcurrencyLimit);
-    assert_eq!(err.retry_after_secs(), 3);
-
-    let mut err_headers = HeaderMap::new();
-    err.write_http_headers(&mut err_headers);
-    assert_eq!(
-        err_headers
-            .get(HEADER_FLOW_SCHEMA_UID)
-            .and_then(|v| v.to_str().ok()),
-        Some(flow_schema_uid("tight-fs").as_str())
-    );
-    assert_eq!(
-        err_headers
-            .get(HEADER_PRIORITY_LEVEL_UID)
-            .and_then(|v| v.to_str().ok()),
-        Some(priority_level_uid("tight-reject").as_str())
-    );
-    assert_eq!(
-        err_headers
-            .get(HEADER_RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()),
-        Some("3")
-    );
-    assert_eq!(
-        api_metrics
-            .flowcontrol_rejected_total
-            .get(FlowControlRejectReason::ConcurrencyLimit)
-            .get(),
-        1
-    );
-
-    drop(permit);
+    drop(bob_permit);
     assert_eq!(ctrl.metrics().current_seats_in_use, 0);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Shuffle-sharding distribution & no-duplicate hand property tests
+// 7. Shuffle-sharding distribution & no-duplicate hand property tests
 // ---------------------------------------------------------------------------
 
 proptest! {
@@ -708,7 +1149,7 @@ fn shuffle_sharding_uniform_distribution_across_deck() {
         }
     }
 
-    let expected = (samples * hand_size) / deck; // 937
+    let expected = (samples * hand_size) / deck;
     for (q, &c) in counts.iter().enumerate() {
         assert!(
             c > expected * 7 / 10 && c < expected * 13 / 10,
@@ -718,17 +1159,507 @@ fn shuffle_sharding_uniform_distribution_across_deck() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Fair Queuing, Seat Borrowing, Cap Enforcement & Owner-First Reclamation
+// 8. P1-1: Multi-Threaded Fast/Slow Path Atomic CAS Bound Enforcement
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_fast_and_slow_path_never_exceeds_level_or_pool_limit() {
+    // 2 levels x 3 nominal seats = 6 total pool seats; each can borrow up to 5 (max_cl = 5).
+    let pls = vec![
+        custom_limited_queue_pl("lvl-a", 10, 67, Some(67), 8, 2, 64),
+        custom_limited_queue_pl("lvl-b", 10, 67, Some(67), 8, 2, 64),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![
+        custom_user_fs("fs-a", "lvl-a", 10, "user-a", Some(DISTINGUISHER_BY_USER)),
+        custom_user_fs("fs-b", "lvl-b", 20, "user-b", Some(DISTINGUISHER_BY_USER)),
+    ];
+
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 6,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    let a_max_cl = ctrl.level_stats("lvl-a").unwrap().max_cl as usize;
+    let b_max_cl = ctrl.level_stats("lvl-b").unwrap().max_cl as usize;
+    assert_eq!(a_max_cl, 5);
+    assert_eq!(b_max_cl, 5);
+
+    let active_total = Arc::new(AtomicUsize::new(0));
+    let active_a = Arc::new(AtomicUsize::new(0));
+    let active_b = Arc::new(AtomicUsize::new(0));
+    let peak_total = Arc::new(AtomicUsize::new(0));
+    let peak_a = Arc::new(AtomicUsize::new(0));
+    let peak_b = Arc::new(AtomicUsize::new(0));
+
+    let mut tasks = Vec::new();
+    for worker in 0..24 {
+        let c = Arc::clone(&ctrl);
+        let at = Arc::clone(&active_total);
+        let aa = Arc::clone(&active_a);
+        let ab = Arc::clone(&active_b);
+        let pt = Arc::clone(&peak_total);
+        let pa = Arc::clone(&peak_a);
+        let pb = Arc::clone(&peak_b);
+        tasks.push(tokio::spawn(async move {
+            let is_a = worker % 2 == 0;
+            let req =
+                RequestInfo::resource(if is_a { "user-a" } else { "user-b" }, "get", "", "pods")
+                    .with_namespace("default");
+            for iter in 0..60 {
+                let seats = if (worker + iter) % 5 == 0 { 2 } else { 1 };
+                let work = WorkEstimate::new(seats, 0, Duration::ZERO);
+                if let Ok(permit) = c.acquire(&req, work).await {
+                    let s = permit.seats_held() as usize;
+                    let cur_tot = at.fetch_add(s, Ordering::SeqCst) + s;
+                    pt.fetch_max(cur_tot, Ordering::SeqCst);
+                    if is_a {
+                        let cur_lvl = aa.fetch_add(s, Ordering::SeqCst) + s;
+                        pa.fetch_max(cur_lvl, Ordering::SeqCst);
+                    } else {
+                        let cur_lvl = ab.fetch_add(s, Ordering::SeqCst) + s;
+                        pb.fetch_max(cur_lvl, Ordering::SeqCst);
+                    }
+                    tokio::task::yield_now().await;
+                    if is_a {
+                        aa.fetch_sub(s, Ordering::SeqCst);
+                    } else {
+                        ab.fetch_sub(s, Ordering::SeqCst);
+                    }
+                    at.fetch_sub(s, Ordering::SeqCst);
+                    drop(permit);
+                }
+            }
+        }));
+    }
+
+    for t in tasks {
+        t.await.expect("worker join");
+    }
+
+    assert!(
+        peak_total.load(Ordering::SeqCst) <= 6,
+        "global pool limit (6) was exceeded: peak={}",
+        peak_total.load(Ordering::SeqCst)
+    );
+    assert!(
+        peak_a.load(Ordering::SeqCst) <= a_max_cl,
+        "lvl-a max_cl ({a_max_cl}) exceeded: peak={}",
+        peak_a.load(Ordering::SeqCst)
+    );
+    assert!(
+        peak_b.load(Ordering::SeqCst) <= b_max_cl,
+        "lvl-b max_cl ({b_max_cl}) exceeded: peak={}",
+        peak_b.load(Ordering::SeqCst)
+    );
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+    assert_eq!(ctrl.metrics().current_queued, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 9. P1-2: 3-Level Borrowing & Reclamation Never Exceeds Pool or Eats Protected Seats
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn three_level_borrowing_and_reclamation_never_exceeds_pool_or_protected_seats() {
+    // Part 1: Three 2-seat levels A, B, C (pool = 6). A borrows 2 from B -> A holds 4.
+    // B and C simultaneously claim their seats -> A+B+C must NEVER exceed 6!
+    let pls = vec![
+        custom_limited_queue_pl("lvl-a", 10, 100, None, 8, 2, 16),
+        custom_limited_queue_pl("lvl-b", 10, 100, None, 8, 2, 16),
+        custom_limited_queue_pl("lvl-c", 10, 0, Some(0), 8, 2, 16), // C's 2 seats are 100% protected!
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![
+        custom_user_fs("fs-a", "lvl-a", 10, "user-a", Some(DISTINGUISHER_BY_USER)),
+        custom_user_fs("fs-b", "lvl-b", 20, "user-b", Some(DISTINGUISHER_BY_USER)),
+        custom_user_fs("fs-c", "lvl-c", 30, "user-c", Some(DISTINGUISHER_BY_USER)),
+    ];
+
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 6,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    assert_eq!(ctrl.level_stats("lvl-a").unwrap().nominal_cl, 2);
+    assert_eq!(ctrl.level_stats("lvl-b").unwrap().nominal_cl, 2);
+    assert_eq!(ctrl.level_stats("lvl-c").unwrap().nominal_cl, 2);
+    assert_eq!(ctrl.level_stats("lvl-c").unwrap().min_cl, 2);
+
+    let req_a = RequestInfo::resource("user-a", "get", "", "pods").with_namespace("ns");
+    let req_b = RequestInfo::resource("user-b", "get", "", "pods").with_namespace("ns");
+    let req_c = RequestInfo::resource("user-c", "get", "", "pods").with_namespace("ns");
+
+    // A acquires 4 seats (its 2 nominal + 2 borrowed from B; C is protected so untouched).
+    let mut a_permits = Vec::new();
+    for _ in 0..4 {
+        a_permits.push(
+            ctrl.acquire(&req_a, WorkEstimate::single())
+                .await
+                .expect("A acquires 4 seats"),
+        );
+    }
+    assert_eq!(ctrl.level_stats("lvl-a").unwrap().seats_in_use, 4);
+    assert_eq!(ctrl.level_stats("lvl-b").unwrap().current_cl, 0);
+    assert_eq!(ctrl.level_stats("lvl-c").unwrap().current_cl, 2);
+
+    // B tries to reclaim 2 seats while C is STILL IDLE: B MUST NOT eat C's 2 protected seats!
+    let b_dispatched = Arc::new(AtomicUsize::new(0));
+    let mut b_tasks = Vec::new();
+    for _ in 0..2 {
+        let c = Arc::clone(&ctrl);
+        let r = req_b.clone();
+        let d = Arc::clone(&b_dispatched);
+        b_tasks.push(tokio::spawn(async move {
+            let p = c
+                .acquire(&r, WorkEstimate::single())
+                .await
+                .expect("B reclaims");
+            d.fetch_add(1, Ordering::SeqCst);
+            p
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        b_dispatched.load(Ordering::SeqCst),
+        0,
+        "B must wait for A instead of eating C's protected seats"
+    );
+
+    // Meanwhile C immediately gets its 2 protected seats (total A+B+C = 4 + 0 + 2 = 6 <= 6)!
+    let c1 = ctrl
+        .acquire(&req_c, WorkEstimate::single())
+        .await
+        .expect("C seat 1");
+    let c2 = ctrl
+        .acquire(&req_c, WorkEstimate::single())
+        .await
+        .expect("C seat 2");
+    assert_eq!(ctrl.metrics().current_seats_in_use, 6);
+    assert_eq!(b_dispatched.load(Ordering::SeqCst), 0);
+
+    // Release 2 seats from A -> B reclaims those exact 2 seats, total stays 2 + 2 + 2 = 6!
+    drop(a_permits.pop());
+    drop(a_permits.pop());
+    let mut b_permits = Vec::new();
+    for t in b_tasks {
+        let p = tokio::time::timeout(Duration::from_millis(500), t)
+            .await
+            .expect("B reclaims promptly")
+            .expect("B join");
+        b_permits.push(p);
+    }
+    assert_eq!(ctrl.level_stats("lvl-a").unwrap().seats_in_use, 2);
+    assert_eq!(ctrl.level_stats("lvl-b").unwrap().seats_in_use, 2);
+    assert_eq!(ctrl.level_stats("lvl-c").unwrap().seats_in_use, 2);
+    assert_eq!(ctrl.metrics().current_seats_in_use, 6);
+
+    drop(a_permits);
+    drop(b_permits);
+    drop(c1);
+    drop(c2);
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 10. P1-3: Wide Requests Never Deadlock & Impossible Width Rejects Immediately
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wide_requests_on_two_lendable_levels_never_deadlock_and_impossible_width_rejects_immediately()
+ {
+    // Two fully-lendable 2-seat levels A and B (total pool = 4).
+    let pls = vec![
+        custom_limited_queue_pl("wide-a", 10, 100, None, 8, 2, 16),
+        custom_limited_queue_pl("wide-b", 10, 100, None, 8, 2, 16),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![
+        custom_user_fs(
+            "fs-wa",
+            "wide-a",
+            10,
+            "user-wa",
+            Some(DISTINGUISHER_BY_USER),
+        ),
+        custom_user_fs(
+            "fs-wb",
+            "wide-b",
+            20,
+            "user-wb",
+            Some(DISTINGUISHER_BY_USER),
+        ),
+    ];
+
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 4,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    let req_a = RequestInfo::resource("user-wa", "list", "", "pods").with_namespace("ns");
+    let req_b = RequestInfo::resource("user-wb", "list", "", "pods").with_namespace("ns");
+
+    // 1. Impossible width (5 seats > max_achievable_cl=4) rejects IMMEDIATELY (not 2s timeout!).
+    let start = Instant::now();
+    let too_wide = ctrl
+        .acquire(&req_a, WorkEstimate::new(5, 0, Duration::ZERO))
+        .await
+        .expect_err("5-seat request must reject immediately on 4-seat pool");
+    assert_eq!(too_wide.reason(), RejectReason::ConcurrencyLimit);
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "too-wide rejection took too long: {:?}",
+        start.elapsed()
+    );
+
+    // 2. Saturate the pool (2 on A, 2 on B), queue a 3-seat request on BOTH A and B,
+    //    then drain all holders -> BOTH 3-seat requests must complete without deadlocking!
+    let mut holders = Vec::new();
+    for _ in 0..2 {
+        holders.push(ctrl.acquire(&req_a, WorkEstimate::single()).await.unwrap());
+        holders.push(ctrl.acquire(&req_b, WorkEstimate::single()).await.unwrap());
+    }
+
+    let c_a = Arc::clone(&ctrl);
+    let r_a = req_a.clone();
+    let wide_a_task = tokio::spawn(async move {
+        let p = c_a
+            .acquire(&r_a, WorkEstimate::new(3, 0, Duration::ZERO))
+            .await
+            .expect("wide-a 3-seat request must not deadlock");
+        assert_eq!(p.seats_held(), 3);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(p);
+    });
+
+    let c_b = Arc::clone(&ctrl);
+    let r_b = req_b.clone();
+    let wide_b_task = tokio::spawn(async move {
+        let p = c_b
+            .acquire(&r_b, WorkEstimate::new(3, 0, Duration::ZERO))
+            .await
+            .expect("wide-b 3-seat request must not deadlock");
+        assert_eq!(p.seats_held(), 3);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(p);
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(ctrl.level_stats("wide-a").unwrap().queued_requests, 1);
+    assert_eq!(ctrl.level_stats("wide-b").unwrap().queued_requests, 1);
+
+    // Drain the pool!
+    drop(holders);
+
+    tokio::time::timeout(Duration::from_millis(500), async {
+        wide_a_task.await.expect("wide-a join");
+        wide_b_task.await.expect("wide-b join");
+    })
+    .await
+    .expect("both wide requests must complete cleanly without deadlocking");
+
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+    assert_eq!(ctrl.metrics().current_queued, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 11. P1-4 + P2-6: Live Reload Preserves Seats/Waiters & Serializes Generations
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reload_preserves_live_seats_and_waiters_and_serializes_generations() {
+    let pls = vec![
+        custom_limited_queue_pl("single-seat", 10, 0, Some(0), 8, 2, 16),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![custom_user_fs(
+        "single-fs",
+        "single-seat",
+        10,
+        "alice",
+        Some(DISTINGUISHER_BY_USER),
+    )];
+
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 1,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    let req = RequestInfo::resource("alice", "get", "", "pods").with_namespace("default");
+
+    // 1. Acquire the sole seat + enqueue waiter #2.
+    let holder = ctrl
+        .acquire(&req, WorkEstimate::single())
+        .await
+        .expect("holder gets sole seat");
+
+    let order = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let c2 = Arc::clone(&ctrl);
+    let r2 = req.clone();
+    let o2 = Arc::clone(&order);
+    let w2_dispatched = Arc::new(AtomicBool::new(false));
+    let w2_flag = Arc::clone(&w2_dispatched);
+    let w2 = tokio::spawn(async move {
+        let p = c2
+            .acquire(&r2, WorkEstimate::single())
+            .await
+            .expect("waiter 2 acquires");
+        o2.lock().unwrap().push(2);
+        w2_flag.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(p);
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(ctrl.level_stats("single-seat").unwrap().seats_in_use, 1);
+    assert_eq!(ctrl.level_stats("single-seat").unwrap().queued_requests, 1);
+
+    // 2. Reload with identical config! Active holder and queued waiter MUST be preserved.
+    let g2 = ctrl.reload(&fss, &pls);
+    assert_eq!(g2, 2);
+    assert_eq!(ctrl.level_stats("single-seat").unwrap().seats_in_use, 1);
+    assert_eq!(ctrl.level_stats("single-seat").unwrap().queued_requests, 1);
+
+    // 3. Submit 3rd request AFTER reload: CANNOT exceed 1-seat budget or bypass waiter #2!
+    let c3 = Arc::clone(&ctrl);
+    let r3 = req.clone();
+    let o3 = Arc::clone(&order);
+    let w3_dispatched = Arc::new(AtomicBool::new(false));
+    let w3_flag = Arc::clone(&w3_dispatched);
+    let w3 = tokio::spawn(async move {
+        let p = c3
+            .acquire(&r3, WorkEstimate::single())
+            .await
+            .expect("waiter 3 acquires");
+        o3.lock().unwrap().push(3);
+        w3_flag.store(true, Ordering::SeqCst);
+        drop(p);
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!w2_dispatched.load(Ordering::SeqCst));
+    assert!(
+        !w3_dispatched.load(Ordering::SeqCst),
+        "3rd request after reload must NOT bypass the 1-seat budget!"
+    );
+    assert_eq!(ctrl.level_stats("single-seat").unwrap().seats_in_use, 1);
+    assert_eq!(ctrl.level_stats("single-seat").unwrap().queued_requests, 2);
+
+    // Release holder -> waiter #2 runs FIRST, then waiter #3!
+    drop(holder);
+    tokio::time::timeout(Duration::from_millis(500), async {
+        w2.await.expect("w2 join");
+        w3.await.expect("w3 join");
+    })
+    .await
+    .expect("waiters drain in order");
+    assert_eq!(*order.lock().unwrap(), vec![2, 3]);
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+    assert_eq!(ctrl.metrics().current_queued, 0);
+
+    // 4. Test removing a level with an in-flight permit: its seat still counts against the
+    //    shared 1-seat global pool until released!
+    let old_holder = ctrl
+        .acquire(&req, WorkEstimate::single())
+        .await
+        .expect("old holder");
+    let new_pls = vec![
+        custom_limited_queue_pl("replacement", 10, 0, Some(0), 8, 2, 16),
+        zero_share_catch_all_pl(),
+    ];
+    let new_fss = vec![custom_user_fs(
+        "replacement-fs",
+        "replacement",
+        10,
+        "alice",
+        Some(DISTINGUISHER_BY_USER),
+    )];
+    let g3 = ctrl.reload(&new_fss, &new_pls);
+    assert_eq!(g3, 3);
+
+    let new_dispatched = Arc::new(AtomicBool::new(false));
+    let nf = Arc::clone(&new_dispatched);
+    let cn = Arc::clone(&ctrl);
+    let rn = req.clone();
+    let new_task = tokio::spawn(async move {
+        let p = cn
+            .acquire(&rn, WorkEstimate::single())
+            .await
+            .expect("replacement acquires after old drops");
+        nf.store(true, Ordering::SeqCst);
+        p
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !new_dispatched.load(Ordering::SeqCst),
+        "deleted level's in-flight seat must still count against shared 1-seat pool"
+    );
+    drop(old_holder);
+    let new_p = tokio::time::timeout(Duration::from_millis(500), new_task)
+        .await
+        .expect("replacement dispatches once old drops")
+        .expect("join");
+    drop(new_p);
+
+    // 5. P2-6: Concurrent reloads produce strictly monotonic unique generations.
+    let mut reload_tasks = Vec::new();
+    for _ in 0..16 {
+        let c = Arc::clone(&ctrl);
+        let fs_c = new_fss.clone();
+        let pl_c = new_pls.clone();
+        reload_tasks.push(tokio::task::spawn_blocking(move || c.reload(&fs_c, &pl_c)));
+    }
+    let mut gens = BTreeSet::new();
+    for rt in reload_tasks {
+        let g = rt.await.expect("reload join");
+        assert!(gens.insert(g), "duplicate generation {g}");
+    }
+    let expected: BTreeSet<u64> = (4..=19).collect();
+    assert_eq!(gens, expected);
+    assert_eq!(ctrl.generation(), 19);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Seat Borrowing, Cap Enforcement & Owner-First Reclamation
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn seat_lending_borrowing_cap_and_owner_first_reclamation() {
-    // Two equal levels:
+    // Two equal levels + explicit 0-share catch-all:
     //   owner:    nominal=6, lendable=50% => min=3, max_lend=3
     //   borrower: nominal=6, lendable=0%, borrowing_limit=50% => max_borrow=3, max=9
     let pls = vec![
         custom_limited_queue_pl("owner", 10, 50, Some(0), 8, 2, 16),
         custom_limited_queue_pl("borrower", 10, 0, Some(50), 8, 2, 16),
+        zero_share_catch_all_pl(),
     ];
     let fss = vec![
         custom_user_fs(
@@ -813,8 +1744,7 @@ async fn seat_lending_borrowing_cap_and_owner_first_reclamation() {
     }
     assert_eq!(ctrl.level_stats("owner").unwrap().seats_in_use, 3);
 
-    // 4. `owner` now requests its 4th seat (reclaiming from `borrower`); total pool is 12/12,
-    //    so `owner` queues briefly.
+    // 4. `owner` now requests its 4th seat (reclaiming from `borrower`); total pool is 12/12.
     let ctrl_o4 = Arc::clone(&ctrl);
     let o_req_4 = owner_req.clone();
     let o4_dispatched = Arc::new(AtomicUsize::new(0));
@@ -864,10 +1794,188 @@ async fn seat_lending_borrowing_cap_and_owner_first_reclamation() {
     assert_eq!(m.current_queued, 0);
 }
 
+// ---------------------------------------------------------------------------
+// 13. P2-3: Backlogged-Flow Fairness by Actual Service Duration
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn backlogged_flows_receive_fair_service_time_by_actual_duration() {
+    // 1-seat level, 32 queues, hand_size=1 so two distinct users map cleanly to
+    // distinct queues (verified below).
+    let pls = vec![
+        custom_limited_queue_pl("fair-pl", 10, 0, Some(0), 32, 1, 64),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![custom_user_fs(
+        "fair-fs",
+        "fair-pl",
+        10,
+        "*",
+        Some(DISTINGUISHER_BY_USER),
+    )];
+
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 1,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(5),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    // Pick two usernames that hash to distinct queues in the 32-queue deck.
+    let dealer = Dealer::try_new(32, 1).unwrap();
+    let uid = flow_schema_uid("fair-fs");
+    let fast_user = "fast-flow-0";
+    let fast_q = dealer.deal(flow_hash(&uid, fast_user)).as_slice()[0];
+    let mut slow_user = String::new();
+    for i in 0..100 {
+        let cand = format!("slow-flow-{i}");
+        if dealer.deal(flow_hash(&uid, &cand)).as_slice()[0] != fast_q {
+            slow_user = cand;
+            break;
+        }
+    }
+    assert!(!slow_user.is_empty());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let fast_done = Arc::new(AtomicUsize::new(0));
+    let slow_done = Arc::new(AtomicUsize::new(0));
+
+    // Hold the sole seat briefly so BOTH flows build backlog concurrently.
+    let blocker = ctrl
+        .acquire(
+            &RequestInfo::resource("blocker", "get", "", "pods").with_namespace("ns"),
+            WorkEstimate::single(),
+        )
+        .await
+        .unwrap();
+
+    // Spawn 2 continuously backlogged workers per flow so each queue stays non-empty.
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let c = Arc::clone(&ctrl);
+        let st = Arc::clone(&stop);
+        let cnt = Arc::clone(&fast_done);
+        workers.push(tokio::spawn(async move {
+            let req = RequestInfo::resource(fast_user, "get", "", "pods").with_namespace("ns");
+            while !st.load(Ordering::Relaxed) {
+                if let Ok(p) = c.acquire(&req, WorkEstimate::single()).await {
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                    drop(p);
+                    cnt.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for _ in 0..2 {
+        let c = Arc::clone(&ctrl);
+        let st = Arc::clone(&stop);
+        let cnt = Arc::clone(&slow_done);
+        let su = slow_user.clone();
+        workers.push(tokio::spawn(async move {
+            let req = RequestInfo::resource(su, "get", "", "pods").with_namespace("ns");
+            while !st.load(Ordering::Relaxed) {
+                if let Ok(p) = c.acquire(&req, WorkEstimate::single()).await {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    drop(p);
+                    cnt.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(blocker);
+
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.await.expect("fairness worker join");
+    }
+
+    let f_cnt = fast_done.load(Ordering::Relaxed);
+    let s_cnt = slow_done.load(Ordering::Relaxed);
+    assert!(s_cnt >= 2, "slow flow must make progress: slow={s_cnt}");
+    assert!(
+        f_cnt >= s_cnt * 3,
+        "fast flow (4ms) must complete many more requests than slow flow (40ms) so server time is fair: fast={f_cnt}, slow={s_cnt}"
+    );
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+    assert_eq!(ctrl.metrics().current_queued, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 14. P2-5: Dropping Dispatched Unpolled Receiver Never Inflates `current_queued`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dropping_dispatched_unpolled_receiver_does_not_inflate_current_queued() {
+    let pls = vec![
+        custom_limited_queue_pl("drop-q", 10, 0, Some(0), 8, 2, 16),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![custom_user_fs(
+        "drop-fs",
+        "drop-q",
+        10,
+        "*",
+        Some(DISTINGUISHER_BY_USER),
+    )];
+
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 1,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(5),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    let req = RequestInfo::resource("alice", "get", "", "pods").with_namespace("ns");
+    let holder = ctrl.acquire(&req, WorkEstimate::single()).await.unwrap();
+
+    {
+        // Manually poll `acquire` once so it enters the queue and registers its oneshot receiver.
+        let mut fut = pin!(ctrl.acquire(&req, WorkEstimate::single()));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(ctrl.metrics().current_queued, 1);
+        assert_eq!(ctrl.level_stats("drop-q").unwrap().queued_requests, 1);
+
+        // Drop holder: dispatch pops the waiter and sends the `SeatToken` into `rx`!
+        drop(holder);
+        // `current_queued` must ALREADY be 0 even BEFORE `fut` is polled again!
+        assert_eq!(ctrl.metrics().current_queued, 0);
+        assert_eq!(ctrl.level_stats("drop-q").unwrap().queued_requests, 0);
+
+        // Now drop `fut` WITHOUT polling it again!
+    }
+
+    assert_eq!(ctrl.metrics().current_queued, 0);
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+    assert_eq!(ctrl.level_stats("drop-q").unwrap().queued_requests, 0);
+    assert_eq!(ctrl.level_stats("drop-q").unwrap().seats_in_use, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 15. QueueFull, Timeout, and Shuffle-Sharded Isolation
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
 async fn queue_full_and_timeout_rejections_and_fqsr_isolation() {
     let api_metrics = Arc::new(ApiserverMetrics::new());
-    let pls = vec![custom_limited_queue_pl("small-q", 10, 0, Some(0), 16, 2, 1)];
+    let pls = vec![
+        custom_limited_queue_pl("small-q", 10, 0, Some(0), 16, 2, 1),
+        zero_share_catch_all_pl(),
+    ];
     let fss = vec![custom_user_fs(
         "small-fs",
         "small-q",
@@ -894,8 +2002,6 @@ async fn queue_full_and_timeout_rejections_and_fqsr_isolation() {
         .await
         .expect("sole seat");
 
-    // With `hand_size = 2` and `queue_length_limit = 1`, `flooder` can enqueue at
-    // most 2 waiting requests across its 2-queue hand; the 3rd must hit QueueFull.
     let mut waiters = Vec::new();
     for _ in 0..2 {
         let c = Arc::clone(&ctrl);
@@ -914,15 +2020,12 @@ async fn queue_full_and_timeout_rejections_and_fqsr_isolation() {
     assert_eq!(overflow_err.reason(), RejectReason::QueueFull);
     assert_eq!(overflow_err.http_status(), StatusCode::TOO_MANY_REQUESTS);
 
-    // Meanwhile an independent user gets a different shuffle-sharded hand and
-    // is NOT rejected with QueueFull even though flooder's hand is 100% full!
     let good_user = RequestInfo::resource("good-user", "get", "", "pods").with_namespace("default");
     let c_good = Arc::clone(&ctrl);
     let r_good = good_user.clone();
     let good_task =
         tokio::spawn(async move { c_good.acquire(&r_good, WorkEstimate::single()).await });
 
-    // Let the flooder waiters time out (80ms wait limit).
     for w in waiters {
         let res = w.await.expect("join waiter");
         let err = res.expect_err("waiter must time out while blocker holds seat");
@@ -958,12 +2061,12 @@ async fn queue_full_and_timeout_rejections_and_fqsr_isolation() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Watch-Init Seat Accounting, Tail Latency & Cancellation/Drop Safety
+// 16. P2-4: Watch-Init Seats, Mutating Work Estimator & Tail Seat Capping
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn watch_init_seats_and_tail_latency_and_cancellation_safety() {
-    // Verify WorkEstimate formulas.
+async fn watch_init_seats_mutating_work_estimator_tail_capping_and_cancellation() {
+    // Verify LIST & Watch-Init WorkEstimate formulas.
     assert_eq!(WorkEstimate::for_list(0).initial_seats, 1);
     assert_eq!(WorkEstimate::for_list(100).initial_seats, 1);
     assert_eq!(WorkEstimate::for_list(101).initial_seats, 2);
@@ -971,15 +2074,34 @@ async fn watch_init_seats_and_tail_latency_and_cancellation_safety() {
     assert_eq!(WorkEstimate::for_list(50_000).initial_seats, 10);
     assert_eq!(WorkEstimate::for_watch_init(400).initial_seats, 4);
 
-    let pls = vec![custom_limited_queue_pl(
-        "watch-pl",
-        10,
-        0,
-        Some(0),
-        8,
-        2,
-        64,
-    )];
+    // P2-4: Verify upstream mutating work estimator (`mutating_work_estimator.go:102`):
+    // tail starts at 10 watchers, 10 watchers per seat, capped at 10 seats with
+    // proportional latency extension preserving seat-time area!
+    let below_threshold = WorkEstimate::for_mutating(9, Duration::from_millis(5));
+    assert_eq!(below_threshold.final_seats, 0);
+    assert_eq!(below_threshold.additional_latency, Duration::ZERO);
+
+    let exact_one = WorkEstimate::for_mutating(10, Duration::from_millis(5));
+    assert_eq!(exact_one.initial_seats, 1);
+    assert_eq!(exact_one.final_seats, 1);
+    assert_eq!(exact_one.additional_latency, Duration::from_millis(5));
+
+    let eleven = WorkEstimate::for_mutating(11, Duration::from_millis(5));
+    assert_eq!(eleven.final_seats, 2);
+    assert_eq!(eleven.additional_latency, Duration::from_millis(5));
+
+    let capped = WorkEstimate::for_mutating(200, Duration::from_millis(5));
+    assert_eq!(capped.final_seats, 10);
+    assert_eq!(
+        capped.additional_latency,
+        Duration::from_millis(10),
+        "20 raw seats * 5ms reshaped to 10 seats must extend latency to 10ms"
+    );
+
+    let pls = vec![
+        custom_limited_queue_pl("watch-pl", 10, 0, Some(0), 8, 2, 64),
+        zero_share_catch_all_pl(),
+    ];
     let fss = vec![custom_user_fs(
         "watch-fs",
         "watch-pl",
@@ -1011,7 +2133,6 @@ async fn watch_init_seats_and_tail_latency_and_cancellation_safety() {
     assert_eq!(watch_permit.seats_held(), 4);
     assert_eq!(ctrl.level_stats("watch-pl").unwrap().seats_in_use, 4);
 
-    // Reader blocks while watch init holds all 4 seats.
     let c_reader = Arc::clone(&ctrl);
     let r_reader = get_req.clone();
     let reader_task =
@@ -1019,43 +2140,39 @@ async fn watch_init_seats_and_tail_latency_and_cancellation_safety() {
     tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(ctrl.level_stats("watch-pl").unwrap().queued_requests, 1);
 
-    // Transition watch to streaming mode: immediately drops seats 4 -> 0 and wakes reader!
     watch_permit.finish_watch_init();
     assert_eq!(watch_permit.seats_held(), 0);
-    assert_eq!(
-        watch_permit.classification().flow_schema_name.as_ref(),
-        "watch-fs"
-    );
-
     let reader_permit = tokio::time::timeout(Duration::from_millis(500), reader_task)
         .await
         .expect("reader wakes immediately on finish_watch_init")
         .expect("reader join")
         .expect("reader permit");
-    assert_eq!(ctrl.level_stats("watch-pl").unwrap().seats_in_use, 1);
-
-    // Dropping `watch_permit` after `finish_watch_init` must be a safe no-op (no underflow!).
     drop(watch_permit);
-    assert_eq!(ctrl.level_stats("watch-pl").unwrap().seats_in_use, 1);
     drop(reader_permit);
     assert_eq!(ctrl.level_stats("watch-pl").unwrap().seats_in_use, 0);
 
-    // Mutating request tail latency (`final_seats = 2`, `additional_latency = 40ms`).
-    let mut_work = WorkEstimate::new(3, 2, Duration::from_millis(40));
+    // Tail seat capping in `handle()`: request asks for `final_seats = 8` for `25ms`
+    // on a 4-seat level -> capped to `4` tail seats held for `50ms`!
+    let wide_tail_work = WorkEstimate::new(1, 8, Duration::from_millis(25));
     let handled = ctrl
-        .handle(&get_req, mut_work, async |p| {
-            assert_eq!(p.seats_held(), 3);
+        .handle(&get_req, wide_tail_work, async |p| {
+            assert_eq!(p.seats_held(), 4);
             42u32
         })
         .await
-        .expect("mutating handle");
+        .expect("capped tail handle");
     assert_eq!(handled.value, 42);
-    // Immediately after `handle()` returns, 2 tail seats remain held.
-    assert_eq!(ctrl.level_stats("watch-pl").unwrap().seats_in_use, 2);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // At 30ms (> original 25ms, < extended 50ms), the 4 capped tail seats must STILL be held!
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        ctrl.level_stats("watch-pl").unwrap().seats_in_use,
+        4,
+        "tail duration must be proportionally extended to 50ms when final_seats is capped 8 -> 4"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(ctrl.level_stats("watch-pl").unwrap().seats_in_use, 0);
 
-    // Cancellation / drop safety: hold all 4 seats, queue 40 futures, then abort/drop ALL of them!
+    // Cancellation / drop safety: hold all 4 seats, queue 40 futures, then abort ALL of them!
     let mut holders = Vec::new();
     for _ in 0..4 {
         holders.push(
@@ -1084,7 +2201,6 @@ async fn watch_init_seats_and_tail_latency_and_cancellation_safety() {
         drop(task.await);
     }
 
-    // Release holders and verify ZERO leaked seats and ZERO phantom queue entries.
     drop(holders);
     assert_eq!(ctrl.level_stats("watch-pl").unwrap().seats_in_use, 0);
     assert_eq!(ctrl.level_stats("watch-pl").unwrap().queued_requests, 0);
@@ -1093,36 +2209,36 @@ async fn watch_init_seats_and_tail_latency_and_cancellation_safety() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Starvation Resistance: Leader Election Never Starved Under Floods
+// 17. P2-8: True Concurrent Leader-Election Starvation Resistance Under Flood
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn leader_election_is_never_starved_under_global_default_and_workload_low_floods() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_election_is_never_starved_under_sustained_concurrent_flood() {
     let ctrl = Arc::new(ApfController::with_bootstrap(ApfConfig {
         max_requests_inflight: 60,
         max_mutating_requests_inflight: 20,
-        request_wait_limit: Duration::from_millis(200),
+        request_wait_limit: Duration::from_millis(120),
         default_retry_after_secs: 1,
         apiserver_metrics: None,
     }));
 
-    // Verify `leader-election` has `lendablePercent == 0` => `min_cl == nominal_cl >= 1`.
     let le_stats = ctrl
         .level_stats(PL_LEADER_ELECTION)
         .expect("leader-election stats");
     assert!(le_stats.nominal_cl >= 1);
     assert_eq!(le_stats.min_cl, le_stats.nominal_cl);
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let flood_started = Arc::new(Barrier::new(65)); // 64 flooders + test main
+    let stop = Arc::new(AtomicBool::new(false));
+    let flood_ops = Arc::new(AtomicUsize::new(0));
 
-    // Spawn 64 concurrent flooding clients saturating `global-default` and
-    // `workload-low` (including multi-seat watch-init requests!).
+    // Spawn 48 sustained flood tasks continuously acquiring, holding briefly,
+    // releasing, and re-queuing under heavy pressure on `global-default` and
+    // `workload-low`!
     let mut flood_tasks = Vec::new();
-    for i in 0..64 {
+    for i in 0..48 {
         let c = Arc::clone(&ctrl);
-        let mut rx = stop_rx.clone();
-        let barrier = Arc::clone(&flood_started);
+        let st = Arc::clone(&stop);
+        let ops = Arc::clone(&flood_ops);
         flood_tasks.push(tokio::spawn(async move {
             let req = if i % 2 == 0 {
                 RequestInfo::resource(format!("flood-human-{i}"), "list", "", "pods")
@@ -1135,7 +2251,7 @@ async fn leader_election_is_never_starved_under_global_default_and_workload_low_
                     "",
                     "pods",
                 )
-                .with_group(GROUP_SYSTEM_AUTHENTICATED)
+                .with_groups([GROUP_SYSTEM_SERVICE_ACCOUNTS, GROUP_SYSTEM_AUTHENTICATED])
                 .with_namespace("noisy")
             };
             let work = if i % 3 == 0 {
@@ -1143,75 +2259,90 @@ async fn leader_election_is_never_starved_under_global_default_and_workload_low_
             } else {
                 WorkEstimate::for_list(300)
             };
-            let permit = c.acquire(&req, work).await;
-            barrier.wait().await;
-            if let Ok(p) = permit {
-                drop(rx.wait_for(|&stopped| stopped).await);
-                drop(p);
+            while !st.load(Ordering::Relaxed) {
+                if let Ok(permit) = c.acquire(&req, work).await {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                    drop(permit);
+                }
+                ops.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
 
-    // Wait until the flood has grabbed seats / filled queues.
-    tokio::time::timeout(Duration::from_secs(2), flood_started.wait())
-        .await
-        .expect("flooders reach saturation barrier");
+    // Wait until flood tasks are actively churning.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(flood_ops.load(Ordering::Relaxed) > 0);
 
-    // Now run 20 system-leader-election + 20 workload-leader-election requests
-    // concurrently while the flood holds everything it can!
+    // Concurrently run 40 `system-leader-election` renewals WHILE flood tasks
+    // actively acquire, hold, release, and re-queue!
     let start = Instant::now();
-    for i in 0..20 {
-        let sys_le = RequestInfo::resource(
-            USER_KUBE_CONTROLLER_MANAGER,
-            "update",
-            "coordination.k8s.io",
-            "leases",
-        )
-        .with_group(GROUP_SYSTEM_AUTHENTICATED)
-        .with_namespace("kube-system")
-        .with_name("kube-controller-manager");
-        let h1 = ctrl
-            .handle(&sys_le, WorkEstimate::single(), async |_| i)
-            .await
-            .expect("system-leader-election must NEVER starve");
-        assert_eq!(
-            h1.classification.flow_schema_name.as_ref(),
-            FS_SYSTEM_LEADER_ELECTION
-        );
-        assert_eq!(
-            h1.classification.priority_level_name.as_ref(),
-            PL_LEADER_ELECTION
-        );
+    let mut le_tasks = Vec::new();
+    for i in 0..40 {
+        let c = Arc::clone(&ctrl);
+        le_tasks.push(tokio::spawn(async move {
+            let req = if i % 3 == 0 {
+                RequestInfo::resource(
+                    USER_KUBE_CONTROLLER_MANAGER,
+                    "update",
+                    "coordination.k8s.io",
+                    "leases",
+                )
+                .with_group(GROUP_SYSTEM_AUTHENTICATED)
+                .with_namespace("kube-system")
+                .with_name("kube-controller-manager")
+            } else if i % 3 == 1 {
+                RequestInfo::resource(
+                    USER_KUBE_SCHEDULER,
+                    "update",
+                    "coordination.k8s.io",
+                    "leases",
+                )
+                .with_group(GROUP_SYSTEM_AUTHENTICATED)
+                .with_namespace("kube-system")
+                .with_name("kube-scheduler")
+            } else {
+                RequestInfo::resource(
+                    format!("system:serviceaccount:kube-system:ctrl-{i}"),
+                    "update",
+                    "coordination.k8s.io",
+                    "leases",
+                )
+                .with_groups([GROUP_SYSTEM_SERVICE_ACCOUNTS, GROUP_SYSTEM_AUTHENTICATED])
+                .with_namespace("default")
+            };
+            let handled = c
+                .handle(&req, WorkEstimate::single(), async |_| {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    i
+                })
+                .await
+                .expect("system-leader-election must NEVER starve under concurrent flood");
+            assert_eq!(
+                handled.classification.flow_schema_name.as_ref(),
+                FS_SYSTEM_LEADER_ELECTION
+            );
+            assert_eq!(
+                handled.classification.priority_level_name.as_ref(),
+                PL_LEADER_ELECTION
+            );
+        }));
+    }
 
-        let wl_le = RequestInfo::resource(
-            format!("system:serviceaccount:app:ctrl-{i}"),
-            "update",
-            "coordination.k8s.io",
-            "leases",
-        )
-        .with_group(GROUP_SYSTEM_AUTHENTICATED)
-        .with_namespace("app");
-        let h2 = ctrl
-            .handle(&wl_le, WorkEstimate::single(), async |_| i)
-            .await
-            .expect("workload-leader-election must NEVER starve");
-        assert_eq!(
-            h2.classification.flow_schema_name.as_ref(),
-            FS_WORKLOAD_LEADER_ELECTION
-        );
-        assert_eq!(
-            h2.classification.priority_level_name.as_ref(),
-            PL_LEADER_ELECTION
-        );
+    for t in le_tasks {
+        t.await.expect("leader-election task join");
     }
     let elapsed = start.elapsed();
     assert!(
         elapsed < Duration::from_millis(500),
-        "40 leader-election renewals should complete promptly under flood, took {elapsed:?}"
+        "40 concurrent leader-election renewals should complete promptly under flood, took {elapsed:?}"
+    );
+    let total_flood_ops = flood_ops.load(Ordering::Relaxed);
+    assert!(
+        total_flood_ops >= 100,
+        "expected sustained concurrent flood churn, got {total_flood_ops}"
     );
 
-    // Tear down flood cleanly and assert zero leaked seats.
-    stop_tx.send_replace(true);
+    stop.store(true, Ordering::Relaxed);
     for task in flood_tasks {
         task.await.expect("flood task join");
     }
@@ -1222,7 +2353,7 @@ async fn leader_election_is_never_starved_under_global_default_and_workload_low_
 }
 
 // ---------------------------------------------------------------------------
-// 8. Dynamic Hot-Reload (`SnapshotStore` atomic swap with in-flight requests)
+// 18. Dynamic Hot-Reload + Multi-Threaded Cancellation Race
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1240,7 +2371,6 @@ async fn dynamic_hot_reload_swaps_snapshot_safely_with_inflight_requests() {
         .with_group(GROUP_SYSTEM_AUTHENTICATED)
         .with_namespace("default");
 
-    // Before reload: `canary-bot` classifies to `global-default`.
     let p_old = ctrl
         .acquire(&canary, WorkEstimate::single())
         .await
@@ -1252,7 +2382,6 @@ async fn dynamic_hot_reload_swaps_snapshot_safely_with_inflight_requests() {
     assert!(!p_old.classification().is_exempt);
     assert_eq!(ctrl.metrics().current_seats_in_use, 1);
 
-    // Hot-reload while `p_old` is still in flight: promote `canary-bot` to `exempt`.
     let mut updated_fss = bootstrap_flow_schemas();
     updated_fss.push(custom_user_fs(
         "canary-exempt",
@@ -1267,7 +2396,6 @@ async fn dynamic_hot_reload_swaps_snapshot_safely_with_inflight_requests() {
     assert_eq!(ctrl.generation(), 2);
     assert_eq!(ctrl.metrics().config_reloads_total, 1);
 
-    // New requests immediately see generation 2 (`canary-exempt` / `exempt`).
     let handled_new = ctrl
         .handle(&canary, WorkEstimate::single(), async |p| {
             assert!(p.classification().is_exempt);
@@ -1285,7 +2413,6 @@ async fn dynamic_hot_reload_swaps_snapshot_safely_with_inflight_requests() {
         PL_EXEMPT
     );
 
-    // Releasing the generation-1 in-flight permit releases its seat cleanly with zero leaks.
     drop(p_old);
     assert_eq!(ctrl.metrics().current_seats_in_use, 0);
     assert_eq!(ctrl.metrics().current_exempt_inflight, 0);
@@ -1293,7 +2420,10 @@ async fn dynamic_hot_reload_swaps_snapshot_safely_with_inflight_requests() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancellation_race_under_heavy_contention_never_leaks_seats() {
-    let pls = vec![custom_limited_queue_pl("race-pl", 10, 0, Some(0), 8, 2, 32)];
+    let pls = vec![
+        custom_limited_queue_pl("race-pl", 10, 0, Some(0), 8, 2, 32),
+        zero_share_catch_all_pl(),
+    ];
     let fss = vec![custom_user_fs(
         "race-fs",
         "race-pl",

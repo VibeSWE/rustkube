@@ -4,20 +4,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use rk_api_flowcontrol::{
     FlowSchema, FlowSchemaCondition, FlowSchemaStatus, NonResourcePolicyRule,
     PolicyRulesWithSubjects, PriorityLevelConfiguration, PriorityLevelConfigurationCondition,
     PriorityLevelConfigurationStatus, ResourcePolicyRule, Subject,
 };
+use rk_api_meta::Time;
 use rk_client_api::SERVICE_ACCOUNT_USER_PREFIX;
 
 use crate::bootstrap::{
     CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE, CONDITION_STATUS_FALSE,
     CONDITION_STATUS_TRUE, DISTINGUISHER_BY_NAMESPACE, DISTINGUISHER_BY_USER, FS_CATCH_ALL,
-    LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PRIORITY_LEVEL_TYPE_EXEMPT,
-    REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED, REASON_UNREFERENCED, flow_schema_uid,
-    priority_level_uid,
+    FS_EXEMPT, LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT,
+    PRIORITY_LEVEL_TYPE_EXEMPT, REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED,
+    REASON_UNREFERENCED, flow_schema_uid, mandatory_catch_all_flow_schema,
+    mandatory_catch_all_priority_level, mandatory_exempt_flow_schema,
+    mandatory_exempt_priority_level, priority_level_uid,
 };
 use crate::hash::flow_hash;
 use crate::request::{Classification, RequestInfo};
@@ -163,6 +167,7 @@ pub struct CompiledClassifier {
     flow_schemas: Vec<CompiledFlowSchema>,
     fallback_schema_name: Arc<str>,
     fallback_schema_uid: Arc<str>,
+    fallback_distinguisher: DistinguisherMode,
     fallback_pl_index: usize,
     flow_schema_statuses: BTreeMap<String, FlowSchemaStatus>,
     priority_level_statuses: BTreeMap<String, PriorityLevelConfigurationStatus>,
@@ -170,12 +175,48 @@ pub struct CompiledClassifier {
 
 impl CompiledClassifier {
     /// Compiles `FlowSchema` and `PriorityLevelConfiguration` objects into an
-    /// immutable classifier sorted by `(matchingPrecedence, name)` and computes
+    /// immutable classifier sorted by `(matchingPrecedence, name)`, always
+    /// synthesizing missing mandatory `exempt` and `catch-all` levels and
+    /// schemas (matching upstream Kubernetes `apf_controller.go`), and computes
     /// `Dangling` and `FlowSchemaReference` status conditions.
     #[must_use]
     pub fn compile(
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
+    ) -> Self {
+        Self::compile_at(
+            flow_schemas,
+            priority_levels,
+            None,
+            None,
+            current_meta_time(),
+        )
+    }
+
+    /// Compiles a new snapshot carrying forward previous `lastTransitionTime`
+    /// when a condition's `status` is unchanged across reloads.
+    #[must_use]
+    pub(crate) fn compile_with_prev(
+        flow_schemas: &[FlowSchema],
+        priority_levels: &[PriorityLevelConfiguration],
+        prev_fs_statuses: &BTreeMap<String, FlowSchemaStatus>,
+        prev_pl_statuses: &BTreeMap<String, PriorityLevelConfigurationStatus>,
+    ) -> Self {
+        Self::compile_at(
+            flow_schemas,
+            priority_levels,
+            Some(prev_fs_statuses),
+            Some(prev_pl_statuses),
+            current_meta_time(),
+        )
+    }
+
+    fn compile_at(
+        flow_schemas: &[FlowSchema],
+        priority_levels: &[PriorityLevelConfiguration],
+        prev_fs_statuses: Option<&BTreeMap<String, FlowSchemaStatus>>,
+        prev_pl_statuses: Option<&BTreeMap<String, PriorityLevelConfigurationStatus>>,
+        now: Time,
     ) -> Self {
         let mut pl_map: BTreeMap<String, &PriorityLevelConfiguration> = BTreeMap::new();
         for pl in priority_levels {
@@ -184,7 +225,7 @@ impl CompiledClassifier {
             }
         }
 
-        let mut compiled_pls = Vec::with_capacity(pl_map.len() + 1);
+        let mut compiled_pls = Vec::with_capacity(pl_map.len() + 2);
         let mut pl_indices: BTreeMap<String, usize> = BTreeMap::new();
         for (name, pl) in &pl_map {
             let idx = compiled_pls.len();
@@ -192,7 +233,20 @@ impl CompiledClassifier {
             pl_indices.insert(name.clone(), idx);
         }
 
-        let fallback_pl_index = ensure_fallback_priority_level(&mut compiled_pls, &mut pl_indices);
+        // Upstream `apf_controller.go:691-697`: always supply missing mandatory
+        // `exempt` and `catch-all` PriorityLevelConfigurations.
+        let exempt_pl_index = ensure_mandatory_priority_level(
+            &mut compiled_pls,
+            &mut pl_indices,
+            PL_EXEMPT,
+            mandatory_exempt_priority_level,
+        );
+        let fallback_pl_index = ensure_mandatory_priority_level(
+            &mut compiled_pls,
+            &mut pl_indices,
+            PL_CATCH_ALL,
+            mandatory_catch_all_priority_level,
+        );
 
         let mut fs_map: BTreeMap<String, &FlowSchema> = BTreeMap::new();
         for fs in flow_schemas {
@@ -201,23 +255,31 @@ impl CompiledClassifier {
             }
         }
 
-        let (active_schemas, flow_schema_statuses, referenced_pls, fallback_schema_uid) =
-            compile_flow_schemas(&fs_map, &pl_map, &pl_indices);
-        let priority_level_statuses = build_priority_level_statuses(&pl_map, &referenced_pls);
+        let bundle = compile_flow_schemas(
+            &fs_map,
+            &pl_map,
+            &pl_indices,
+            exempt_pl_index,
+            fallback_pl_index,
+            prev_fs_statuses,
+            now,
+        );
+        let priority_level_statuses =
+            build_priority_level_statuses(&pl_map, &bundle.referenced_pls, prev_pl_statuses, now);
 
         Self {
             priority_levels: compiled_pls,
-            flow_schemas: active_schemas,
+            flow_schemas: bundle.active_schemas,
             fallback_schema_name: Arc::from(FS_CATCH_ALL),
-            fallback_schema_uid: fallback_schema_uid
-                .unwrap_or_else(|| Arc::from(flow_schema_uid(FS_CATCH_ALL))),
+            fallback_schema_uid: bundle.fallback_schema_uid,
+            fallback_distinguisher: bundle.fallback_distinguisher,
             fallback_pl_index,
-            flow_schema_statuses,
+            flow_schema_statuses: bundle.flow_schema_statuses,
             priority_level_statuses,
         }
     }
 
-    /// Returns all compiled priority levels.
+    /// Returns all compiled priority levels (including synthesized mandatory levels).
     #[inline]
     #[must_use]
     pub fn priority_levels(&self) -> &[CompiledPriorityLevel] {
@@ -225,14 +287,15 @@ impl CompiledClassifier {
     }
 
     /// Returns all active (non-dangling) compiled `FlowSchema`s in matching order
-    /// `(matchingPrecedence, name)`.
+    /// `(matchingPrecedence, name)` (including synthesized mandatory schemas).
     #[inline]
     #[must_use]
     pub fn flow_schemas(&self) -> &[CompiledFlowSchema] {
         &self.flow_schemas
     }
 
-    /// Returns computed `FlowSchemaStatus` (`Dangling` condition) per `FlowSchema` name.
+    /// Returns computed `FlowSchemaStatus` (`Dangling` condition) per configured
+    /// `FlowSchema` name.
     #[inline]
     #[must_use]
     pub fn flow_schema_statuses(&self) -> &BTreeMap<String, FlowSchemaStatus> {
@@ -240,7 +303,7 @@ impl CompiledClassifier {
     }
 
     /// Returns computed `PriorityLevelConfigurationStatus` (`FlowSchemaReference`
-    /// condition) per priority level name.
+    /// condition) per configured priority level name.
     #[inline]
     #[must_use]
     pub fn priority_level_statuses(&self) -> &BTreeMap<String, PriorityLevelConfigurationStatus> {
@@ -281,13 +344,14 @@ impl CompiledClassifier {
                     false,
                 )
             };
-        let hash = flow_hash(&self.fallback_schema_uid, "");
+        let distinguisher = compute_distinguisher(self.fallback_distinguisher, req);
+        let hash = flow_hash(&self.fallback_schema_uid, &distinguisher);
         Classification {
             flow_schema_name: Arc::clone(&self.fallback_schema_name),
             flow_schema_uid: Arc::clone(&self.fallback_schema_uid),
             priority_level_name: pl_name,
             priority_level_uid: pl_uid,
-            distinguisher: String::new(),
+            distinguisher,
             flow_hash: hash,
             is_exempt,
             priority_level_index: self.fallback_pl_index,
@@ -295,90 +359,114 @@ impl CompiledClassifier {
     }
 }
 
-fn ensure_fallback_priority_level(
+fn current_meta_time() -> Time {
+    Time::from_system_time(SystemTime::now()).truncate_to_seconds()
+}
+
+fn ensure_mandatory_priority_level(
     compiled_pls: &mut Vec<CompiledPriorityLevel>,
     pl_indices: &mut BTreeMap<String, usize>,
+    name: &str,
+    build: fn() -> PriorityLevelConfiguration,
 ) -> usize {
-    if let Some(&idx) = pl_indices.get(PL_CATCH_ALL) {
+    if let Some(&idx) = pl_indices.get(name) {
         return idx;
     }
-    // Synthesize a zero-share fallback `catch-all` so omitting `catch-all`
-    // from custom configs never distorts nominal shares of explicit levels.
-    let compiled = CompiledPriorityLevel {
-        name: Arc::from(PL_CATCH_ALL),
-        uid: Arc::from(priority_level_uid(PL_CATCH_ALL)),
-        kind: CompiledPriorityLevelKind::Limited {
-            nominal_shares: 0,
-            lendable_percent: 0,
-            borrowing_limit_percent: None,
-            limit_response: CompiledLimitResponse::Reject,
-        },
-    };
+    let proto = build();
+    let compiled = compile_priority_level(&proto);
     let idx = compiled_pls.len();
     compiled_pls.push(compiled);
-    pl_indices.insert(PL_CATCH_ALL.to_owned(), idx);
+    pl_indices.insert(name.to_owned(), idx);
     idx
 }
 
-type CompiledFlowSchemasBundle = (
-    Vec<CompiledFlowSchema>,
-    BTreeMap<String, FlowSchemaStatus>,
-    BTreeSet<String>,
-    Option<Arc<str>>,
-);
+struct CompiledFlowSchemasBundle {
+    active_schemas: Vec<CompiledFlowSchema>,
+    flow_schema_statuses: BTreeMap<String, FlowSchemaStatus>,
+    referenced_pls: BTreeSet<String>,
+    fallback_schema_uid: Arc<str>,
+    fallback_distinguisher: DistinguisherMode,
+}
 
+#[allow(clippy::too_many_arguments)]
 fn compile_flow_schemas(
     fs_map: &BTreeMap<String, &FlowSchema>,
     pl_map: &BTreeMap<String, &PriorityLevelConfiguration>,
     pl_indices: &BTreeMap<String, usize>,
+    exempt_pl_index: usize,
+    catch_all_pl_index: usize,
+    prev_fs_statuses: Option<&BTreeMap<String, FlowSchemaStatus>>,
+    now: Time,
 ) -> CompiledFlowSchemasBundle {
     let mut referenced_pls: BTreeSet<String> = BTreeSet::new();
     let mut flow_schema_statuses: BTreeMap<String, FlowSchemaStatus> = BTreeMap::new();
-    let mut active_schemas: Vec<CompiledFlowSchema> = Vec::with_capacity(fs_map.len());
+    let mut active_schemas: Vec<CompiledFlowSchema> = Vec::with_capacity(fs_map.len() + 2);
+    let mut have_exempt_fs = false;
+    let mut have_catch_all_fs = false;
     let mut fallback_schema_uid: Option<Arc<str>> = None;
+    let mut fallback_distinguisher = DistinguisherMode::ByUser;
 
     for (name, fs) in fs_map {
         let target_pl = fs.spec.priority_level_configuration.name.as_str();
-        if pl_map.contains_key(target_pl) {
-            referenced_pls.insert(target_pl.to_owned());
-            flow_schema_statuses.insert(
-                name.clone(),
-                FlowSchemaStatus {
-                    conditions: vec![FlowSchemaCondition {
-                        type_: CONDITION_DANGLING.to_owned(),
-                        status: CONDITION_STATUS_FALSE.to_owned(),
-                        reason: REASON_FOUND.to_owned(),
-                        message: format!(
-                            "This FlowSchema references the PriorityLevelConfiguration object named \"{target_pl}\" and it exists"
-                        ),
-                        ..FlowSchemaCondition::default()
-                    }],
-                },
-            );
+        let exists = pl_map.contains_key(target_pl);
 
+        let (desired_status, desired_reason, desired_message) = if exists {
+            referenced_pls.insert(target_pl.to_owned());
+            (
+                CONDITION_STATUS_FALSE,
+                REASON_FOUND,
+                format!(
+                    "This FlowSchema references the PriorityLevelConfiguration object named \"{target_pl}\" and it exists"
+                ),
+            )
+        } else {
+            (
+                CONDITION_STATUS_TRUE,
+                REASON_NOT_FOUND,
+                format!(
+                    "This FlowSchema references the PriorityLevelConfiguration object named \"{target_pl}\" but there is no such object"
+                ),
+            )
+        };
+
+        let status = merge_flow_schema_condition(
+            &fs.status,
+            prev_fs_statuses.and_then(|m| m.get(name)),
+            desired_status,
+            desired_reason,
+            desired_message,
+            now,
+        );
+        flow_schema_statuses.insert(name.clone(), status);
+
+        if exists {
             if let Some(&pl_index) = pl_indices.get(target_pl) {
                 let compiled = compile_flow_schema(fs, pl_index);
+                if name == FS_EXEMPT {
+                    have_exempt_fs = true;
+                }
                 if name == FS_CATCH_ALL {
+                    have_catch_all_fs = true;
                     fallback_schema_uid = Some(Arc::clone(&compiled.uid));
+                    fallback_distinguisher = compiled.distinguisher;
                 }
                 active_schemas.push(compiled);
             }
-        } else {
-            flow_schema_statuses.insert(
-                name.clone(),
-                FlowSchemaStatus {
-                    conditions: vec![FlowSchemaCondition {
-                        type_: CONDITION_DANGLING.to_owned(),
-                        status: CONDITION_STATUS_TRUE.to_owned(),
-                        reason: REASON_NOT_FOUND.to_owned(),
-                        message: format!(
-                            "This FlowSchema references the PriorityLevelConfiguration object named \"{target_pl}\" but there is no such object"
-                        ),
-                        ..FlowSchemaCondition::default()
-                    }],
-                },
-            );
         }
+    }
+
+    // Upstream `apf_controller.go:786-792`: always synthesize missing mandatory
+    // `exempt` and `catch-all` FlowSchemas.
+    if !have_exempt_fs {
+        let proto = mandatory_exempt_flow_schema();
+        active_schemas.push(compile_flow_schema(&proto, exempt_pl_index));
+    }
+    if !have_catch_all_fs {
+        let proto = mandatory_catch_all_flow_schema();
+        let compiled = compile_flow_schema(&proto, catch_all_pl_index);
+        fallback_schema_uid = Some(Arc::clone(&compiled.uid));
+        fallback_distinguisher = compiled.distinguisher;
+        active_schemas.push(compiled);
     }
 
     // Upstream Kubernetes sorting order: `(matchingPrecedence, name)` ascending.
@@ -388,49 +476,146 @@ fn compile_flow_schemas(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    (
+    CompiledFlowSchemasBundle {
         active_schemas,
         flow_schema_statuses,
         referenced_pls,
-        fallback_schema_uid,
-    )
+        fallback_schema_uid: fallback_schema_uid
+            .unwrap_or_else(|| Arc::from(flow_schema_uid(FS_CATCH_ALL))),
+        fallback_distinguisher,
+    }
+}
+
+fn merge_flow_schema_condition(
+    input_status: &FlowSchemaStatus,
+    prev_status: Option<&FlowSchemaStatus>,
+    desired_status: &str,
+    desired_reason: &str,
+    desired_message: String,
+    now: Time,
+) -> FlowSchemaStatus {
+    let mut conditions = input_status.conditions.clone();
+    let existing_pos = conditions
+        .iter()
+        .position(|c| c.type_ == CONDITION_DANGLING);
+
+    if let Some(pos) = existing_pos {
+        if let Some(cond) = conditions.get_mut(pos) {
+            if cond.status != desired_status {
+                cond.status = desired_status.to_owned();
+                cond.last_transition_time = now;
+            } else if cond.last_transition_time.is_zero() {
+                cond.last_transition_time = now;
+            }
+            cond.reason = desired_reason.to_owned();
+            cond.message = desired_message;
+        }
+    } else {
+        let prev_cond =
+            prev_status.and_then(|s| s.conditions.iter().find(|c| c.type_ == CONDITION_DANGLING));
+        let transition_time = match prev_cond {
+            Some(prev) if prev.status == desired_status && !prev.last_transition_time.is_zero() => {
+                prev.last_transition_time
+            }
+            _ => now,
+        };
+        conditions.push(FlowSchemaCondition {
+            type_: CONDITION_DANGLING.to_owned(),
+            status: desired_status.to_owned(),
+            last_transition_time: transition_time,
+            reason: desired_reason.to_owned(),
+            message: desired_message,
+        });
+    }
+
+    FlowSchemaStatus { conditions }
 }
 
 fn build_priority_level_statuses(
     pl_map: &BTreeMap<String, &PriorityLevelConfiguration>,
     referenced_pls: &BTreeSet<String>,
+    prev_pl_statuses: Option<&BTreeMap<String, PriorityLevelConfigurationStatus>>,
+    now: Time,
 ) -> BTreeMap<String, PriorityLevelConfigurationStatus> {
     let mut statuses = BTreeMap::new();
-    for name in pl_map.keys() {
-        let condition = if referenced_pls.contains(name) {
-            PriorityLevelConfigurationCondition {
-                type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
-                status: CONDITION_STATUS_TRUE.to_owned(),
-                reason: REASON_REFERENCED.to_owned(),
-                message: format!(
+    for (name, pl) in pl_map {
+        let (desired_status, desired_reason, desired_message) = if referenced_pls.contains(name) {
+            (
+                CONDITION_STATUS_TRUE,
+                REASON_REFERENCED,
+                format!(
                     "PriorityLevelConfiguration \"{name}\" is referenced by at least one FlowSchema"
                 ),
-                ..PriorityLevelConfigurationCondition::default()
-            }
+            )
         } else {
-            PriorityLevelConfigurationCondition {
-                type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
-                status: CONDITION_STATUS_FALSE.to_owned(),
-                reason: REASON_UNREFERENCED.to_owned(),
-                message: format!(
+            (
+                CONDITION_STATUS_FALSE,
+                REASON_UNREFERENCED,
+                format!(
                     "PriorityLevelConfiguration \"{name}\" is not referenced by any FlowSchema"
                 ),
-                ..PriorityLevelConfigurationCondition::default()
-            }
+            )
         };
-        statuses.insert(
-            name.clone(),
-            PriorityLevelConfigurationStatus {
-                conditions: vec![condition],
-            },
+
+        let status = merge_priority_level_condition(
+            &pl.status,
+            prev_pl_statuses.and_then(|m| m.get(name)),
+            desired_status,
+            desired_reason,
+            desired_message,
+            now,
         );
+        statuses.insert(name.clone(), status);
     }
     statuses
+}
+
+fn merge_priority_level_condition(
+    input_status: &PriorityLevelConfigurationStatus,
+    prev_status: Option<&PriorityLevelConfigurationStatus>,
+    desired_status: &str,
+    desired_reason: &str,
+    desired_message: String,
+    now: Time,
+) -> PriorityLevelConfigurationStatus {
+    let mut conditions = input_status.conditions.clone();
+    let existing_pos = conditions
+        .iter()
+        .position(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE);
+
+    if let Some(pos) = existing_pos {
+        if let Some(cond) = conditions.get_mut(pos) {
+            if cond.status != desired_status {
+                cond.status = desired_status.to_owned();
+                cond.last_transition_time = now;
+            } else if cond.last_transition_time.is_zero() {
+                cond.last_transition_time = now;
+            }
+            cond.reason = desired_reason.to_owned();
+            cond.message = desired_message;
+        }
+    } else {
+        let prev_cond = prev_status.and_then(|s| {
+            s.conditions
+                .iter()
+                .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
+        });
+        let transition_time = match prev_cond {
+            Some(prev) if prev.status == desired_status && !prev.last_transition_time.is_zero() => {
+                prev.last_transition_time
+            }
+            _ => now,
+        };
+        conditions.push(PriorityLevelConfigurationCondition {
+            type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+            status: desired_status.to_owned(),
+            last_transition_time: transition_time,
+            reason: desired_reason.to_owned(),
+            message: desired_message,
+        });
+    }
+
+    PriorityLevelConfigurationStatus { conditions }
 }
 
 fn compile_priority_level(pl: &PriorityLevelConfiguration) -> CompiledPriorityLevel {
@@ -596,13 +781,13 @@ fn compile_subject(subj: &Subject) -> Option<CompiledSubject> {
 
 fn compile_resource_rule(rule: &ResourcePolicyRule) -> CompiledResourceRule {
     let verbs = rule.verbs.clone().unwrap_or_default();
-    let any_verb = verbs.iter().any(|v| v == "*");
+    let any_verb = is_singleton_wildcard(&verbs);
     let api_groups = rule.api_groups.clone().unwrap_or_default();
-    let any_api_group = api_groups.iter().any(|g| g == "*");
+    let any_api_group = is_singleton_wildcard(&api_groups);
     let resources = rule.resources.clone().unwrap_or_default();
-    let any_resource = resources.iter().any(|r| r == "*");
+    let any_resource = is_singleton_wildcard(&resources);
     let namespaces = rule.namespaces.clone().unwrap_or_default();
-    let any_namespace = namespaces.iter().any(|ns| ns == "*");
+    let any_namespace = is_singleton_wildcard(&namespaces);
 
     CompiledResourceRule {
         verbs,
@@ -619,7 +804,7 @@ fn compile_resource_rule(rule: &ResourcePolicyRule) -> CompiledResourceRule {
 
 fn compile_non_resource_rule(rule: &NonResourcePolicyRule) -> CompiledNonResourceRule {
     let verbs = rule.verbs.clone().unwrap_or_default();
-    let any_verb = verbs.iter().any(|v| v == "*");
+    let any_verb = is_singleton_wildcard(&verbs);
     let urls = rule.non_resource_urls.clone().unwrap_or_default();
     let any_url = urls.iter().any(|u| u == "*");
 
@@ -629,6 +814,13 @@ fn compile_non_resource_rule(rule: &NonResourcePolicyRule) -> CompiledNonResourc
         urls,
         any_url,
     }
+}
+
+/// Upstream `rule.go:containsString`: wildcard `"*"` applies when it is the
+/// sole element (enforced by API validation).
+#[inline]
+fn is_singleton_wildcard(list: &[String]) -> bool {
+    list.len() == 1 && list.first().is_some_and(|v| v == "*")
 }
 
 fn schema_matches(schema: &CompiledFlowSchema, req: &RequestInfo) -> bool {
@@ -653,31 +845,51 @@ fn policy_rule_matches(rule: &CompiledPolicyRule, req: &RequestInfo) -> bool {
     }
 }
 
+/// Upstream `rule.go:matchesSubject`.
 fn subject_matches(subject: &CompiledSubject, req: &RequestInfo) -> bool {
     match subject {
         CompiledSubject::User(name) => name == "*" || name == &req.user,
         CompiledSubject::Group(group) => group == "*" || req.groups.iter().any(|g| g == group),
         CompiledSubject::ServiceAccount { namespace, name } => {
-            let Some((sa_ns, sa_name)) = parse_service_account_username(&req.user) else {
-                return false;
-            };
-            (namespace == "*" || namespace == sa_ns) && (name == "*" || name == sa_name)
+            if name == "*" {
+                service_account_matches_namespace(namespace, &req.user)
+            } else {
+                service_account_matches_username(namespace, name, &req.user)
+            }
         }
     }
 }
 
-/// Parses `system:serviceaccount:<namespace>:<name>`.
-fn parse_service_account_username(user: &str) -> Option<(&str, &str)> {
-    let rest = user.strip_prefix(SERVICE_ACCOUNT_USER_PREFIX)?;
-    let (ns, name) = rest.split_once(':')?;
-    if ns.is_empty() || name.is_empty() || name.contains(':') {
-        return None;
-    }
-    Some((ns, name))
+/// Upstream `rule.go:serviceAccountMatchesNamespace`: checks exact
+/// `system:serviceaccount:<namespace>:` prefix (no `namespace == "*"` wildcard).
+fn service_account_matches_namespace(namespace: &str, username: &str) -> bool {
+    let Some(rest) = username.strip_prefix(SERVICE_ACCOUNT_USER_PREFIX) else {
+        return false;
+    };
+    let Some(after_ns) = rest.strip_prefix(namespace) else {
+        return false;
+    };
+    after_ns.starts_with(':')
 }
 
+/// Upstream `serviceaccount.MatchesUsername`: exact match against
+/// `system:serviceaccount:<namespace>:<name>`.
+fn service_account_matches_username(namespace: &str, name: &str, username: &str) -> bool {
+    let Some(rest) = username.strip_prefix(SERVICE_ACCOUNT_USER_PREFIX) else {
+        return false;
+    };
+    let Some(after_ns) = rest.strip_prefix(namespace) else {
+        return false;
+    };
+    let Some(after_sep) = after_ns.strip_prefix(':') else {
+        return false;
+    };
+    after_sep == name
+}
+
+/// Upstream `rule.go:matchesResourcePolicyRule`.
 fn resource_rule_matches(rule: &CompiledResourceRule, req: &RequestInfo) -> bool {
-    if !rule.any_verb && !rule.verbs.iter().any(|v| v.eq_ignore_ascii_case(&req.verb)) {
+    if !rule.any_verb && !rule.verbs.iter().any(|v| v == &req.verb) {
         return false;
     }
     if !rule.any_api_group && !rule.api_groups.iter().any(|g| g == &req.api_group) {
@@ -698,20 +910,21 @@ fn resource_rule_matches(rule: &CompiledResourceRule, req: &RequestInfo) -> bool
     }
 }
 
+/// Upstream `rule.go:matchPolicyRuleResource` (`rsJoin` + `containsString`):
+/// exact match on `resource` (when `subresource` is empty) or
+/// `"{resource}/{subresource}"` (when non-empty). Wildcard `"*"` is handled at
+/// the rule-list level (`any_resource`).
 fn resource_pattern_matches(pattern: &str, resource: &str, subresource: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
     if subresource.is_empty() {
         return pattern == resource;
     }
-    if let Some((pat_res, pat_sub)) = pattern.split_once('/') {
-        let res_ok = pat_res == "*" || pat_res == resource;
-        let sub_ok = pat_sub == "*" || pat_sub == subresource;
-        res_ok && sub_ok
-    } else {
-        false
-    }
+    let Some(after_res) = pattern.strip_prefix(resource) else {
+        return false;
+    };
+    let Some(after_slash) = after_res.strip_prefix('/') else {
+        return false;
+    };
+    after_slash == subresource
 }
 
 fn non_resource_rule_matches(rule: &CompiledNonResourceRule, req: &RequestInfo) -> bool {
@@ -726,19 +939,27 @@ fn non_resource_rule_matches(rule: &CompiledNonResourceRule, req: &RequestInfo) 
         .any(|pattern| non_resource_url_matches(pattern, &req.path))
 }
 
-/// Upstream Kubernetes APF non-resource URL matcher:
+/// Upstream `rule.go:matchPolicyRuleNonResourceURL`:
 /// * `"*"` matches every path.
 /// * Exact match (`pattern == path`).
-/// * Prefix wildcard ending in `"*"` (e.g. `"/apis/*"` matches `"/apis/v1"` and
-///   `"/apis/"`, `"/healthz*"` matches `"/healthz"` and `"/healthz/ping"`).
+/// * Otherwise strip trailing `"*"`, ensure a trailing `"/"` path-component
+///   boundary, and check prefix match (`"/readyz"` matches `"/readyz"` and
+///   `"/readyz/ping"`, NOT `"/readyzfoo"`; `"/apis/*"` matches `"/apis/v1"`
+///   and `"/apis/"`, NOT `"/apis2"`).
 fn non_resource_url_matches(pattern: &str, path: &str) -> bool {
     if pattern == "*" || pattern == path {
         return true;
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return path.starts_with(prefix);
+    if pattern.is_empty() {
+        return false;
     }
-    false
+    let prefix = pattern.strip_suffix('*').unwrap_or(pattern);
+    if prefix.ends_with('/') {
+        path.starts_with(prefix)
+    } else {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 fn compute_distinguisher(mode: DistinguisherMode, req: &RequestInfo) -> String {
