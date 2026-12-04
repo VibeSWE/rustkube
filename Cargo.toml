@@ -44,9 +44,10 @@ members = [
     "crates/rk-wal-spike",
     "crates/rustkube-oci",
 ]
-# Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim) and `rk-raft-spike`
-# (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`) out of
-# default workspace builds while keeping `cargo test -p <crate>` working.
+# Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
+# (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
+# superseded Phase-0 spikes (`rk-apigen-spike` -> replaced by xtask-apigen + rk-api-meta)
+# out of default workspace builds while keeping `cargo test -p <crate>` working.
 default-members = [
     "crates/rk-metrics",
     "crates/rk-store-api",
@@ -59,7 +60,6 @@ default-members = [
     "crates/rk-stream",
     "crates/xtask",
     "crates/rk-cni",
-    "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
     "crates/rk-wal-spike",

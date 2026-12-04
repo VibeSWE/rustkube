@@ -487,7 +487,7 @@
   title: ObjectMeta, Quantity, LabelSelector, Status, ListMeta
   phase: 1
   track: '03'
-  status: in-progress
+  status: done
   depends_on:
   - xtask-apigen
   soft_after: []
@@ -503,12 +503,13 @@
   - neon
   - astra
   owner: opus-5.5 (wave-2)
+  notes: "Landed in 6f85429 (0 normal deps, forbid(unsafe_code), 12,758 Go v0.37.3 differential cases w/ 0 unexpected mismatches, Quantity/Time/MicroTime/Duration/IntOrString/FieldsV1/RawExtension/Any, bounded RFC 8949 CBOR-to-JSON, 14 Status builders, LabelSelector::matches); rk-apigen-spike retired from default-members & Tier-1 CI."
 - id: rk-api-core
   kind: crate
   title: Phase-1 API groups (core, apps, coordination, rbac, discovery, events, authn/authz reviews)
   phase: 1
   track: '03'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -522,13 +523,14 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-3)
   notes: Several crates (rk-api-core, -apps, -coordination, -rbac, -discovery, -events) collapsed into one node because they land together.
 - id: rk-client-api
   kind: crate
   title: RkClient trait, Identity, WatchEvent, Error
   phase: 1
   track: '10'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -542,6 +544,7 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-3)
 - id: rk-wire
   kind: crate
   title: URL parser, content negotiation, JSON + protobuf codecs, watch framing, Table
