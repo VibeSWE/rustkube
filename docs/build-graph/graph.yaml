@@ -618,7 +618,7 @@
   title: SharedInformer hub with indexes
   phase: 1
   track: '06'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-client-api
   - rk-meta-soa
@@ -635,6 +635,7 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-4)
 - id: rk-scheduler-core
   kind: crate
   title: Scheduler framework, queues and core plugins
@@ -1152,7 +1153,7 @@
   title: Local CA bootstrap, x509 and bound ServiceAccount tokens
   phase: 1
   track: '04'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-core
   soft_after: []
@@ -1167,12 +1168,13 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-4)
 - id: rk-authz-rbac
   kind: crate
   title: Pre-indexed RBAC authorizer
   phase: 1
   track: '04'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-core
   soft_after:
@@ -1188,13 +1190,14 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-4)
   notes: The census RBAC objects make a free differential test against K3s SubjectAccessReview.
 - id: rk-admission-builtin
   kind: crate
   title: Built-in admission (NamespaceLifecycle, ServiceAccount, defaults, Priority)
   phase: 1
   track: '04'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-core
   soft_after: []
@@ -1207,6 +1210,7 @@
   dogfood: none
   proposed_by:
   - fable
+  owner: neon-4 (wave-4)
 - id: rk-apiserver-core
   kind: crate
   title: API server request pipeline and built-in resource registry
@@ -1261,7 +1265,7 @@
   title: JSON Patch, JSON Merge Patch, Strategic Merge Patch
   phase: 1
   track: '02'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-core
   soft_after:
@@ -1277,6 +1281,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-4)
   notes: Split from SSA because kubectl edit/label/scale/rollout and Helm 3 need only this half.
 - id: rk-ssa-apply
   kind: crate
@@ -1829,7 +1834,7 @@
   title: Schema-typed, cost-budgeted CEL engine
   phase: 2
   track: '03'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-schema
   soft_after: []
@@ -1844,6 +1849,7 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-4)
 - id: test-k3s-crd-corpus-offline
   kind: test-gate
   title: All 28 CRDs and their CRs validate offline
