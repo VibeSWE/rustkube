@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provision an ephemeral `large` gboat cloud sandbox by round-robining across
-# the warm rustkube-dev-v3-{a,b,c} snapshot trio (with automatic retry on
+# the warm rustkube-dev-v4-{a,b,c} snapshot trio (with automatic retry on
 # rate-limit/clone errors and bare fallback if all snapshots fail).
 #
 # Prints ONLY the created sandbox ID on stdout (all diagnostics go to stderr)
@@ -11,7 +11,7 @@ GBOAT_TYPE="${GBOAT_TYPE:-large}"
 GBOAT_TTL="${GBOAT_TTL:-1200}"
 GBOAT_NAME="${GBOAT_NAME:-}"
 GBOAT_WAIT_TIMEOUT="${GBOAT_WAIT_TIMEOUT:-300}"
-GBOAT_SNAPSHOTS="${GBOAT_SNAPSHOTS:-rustkube-dev-v3-a rustkube-dev-v3-b rustkube-dev-v3-c}"
+GBOAT_SNAPSHOTS="${GBOAT_SNAPSHOTS:-rustkube-dev-v4-a rustkube-dev-v4-b rustkube-dev-v4-c}"
 GBOAT_NO_FALLBACK="${GBOAT_NO_FALLBACK:-0}"
 EXPLICIT_FROM=""
 
@@ -24,7 +24,7 @@ Options:
   --ttl <seconds>          Auto-stop TTL in seconds (default: $GBOAT_TTL or 1200)
   --name, -n <name>        Sandbox name (default: $GBOAT_NAME or auto)
   --wait-timeout <secs>    Readiness timeout in seconds (default: 300)
-  --from <snapshot>        Use an explicit snapshot first instead of the v3 trio
+  --from <snapshot>        Use an explicit snapshot first instead of the v4 trio
   --no-fallback            Do not fall back to a bare --no-snapshots VM if all snapshots fail
   -h, --help               Show this help
 
