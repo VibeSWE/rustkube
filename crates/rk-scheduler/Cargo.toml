@@ -12,9 +12,11 @@ publish.workspace = true
 rk-api-apps.workspace = true
 rk-api-core.workspace = true
 rk-api-meta.workspace = true
+rk-api-storage.workspace = true
 rk-client-api.workspace = true
 rk-informer.workspace = true
 rk-scheduler-core.workspace = true
+rk-volume-binding.workspace = true
 rk-wire.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 

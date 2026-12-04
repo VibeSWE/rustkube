@@ -1,0 +1,723 @@
+//! Track 09 storage end-to-end: the real `rk-scheduler` (`VolumeBinding`)
+//! plus the PV binder, protection and attach/detach controllers against
+//! the fake API server.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use rk_api_core::{
+    CSIPersistentVolumeSource, Node, NodeCondition, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeClaim,
+    PersistentVolumeClaimVolumeSource, Pod, Taint, Volume, VolumeNodeAffinity,
+};
+use rk_api_meta::{ObjectMeta, Quantity};
+use rk_api_storage::{
+    CSIDriver, CSINode, CSINodeDriver, StorageClass, VolumeAttachment, VolumeNodeResources,
+};
+use rk_controller_manager::{ControllerManagerConfig, ControllerName};
+use rk_informer::ShutdownController;
+use rk_scheduler::{Scheduler, SchedulerOptions, VolumeBindingOptions};
+use rk_volume_binding::{
+    ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, ANN_STORAGE_PROVISIONER,
+    PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, TAINT_OUT_OF_SERVICE,
+    csi_unique_volume_name, has_annotation, volume_attachment_name,
+};
+
+use super::fake::{FAKE_NODE, FakeServer};
+use super::{base_config, consistently, eventually, labels, make_ns, meta, start, stop};
+
+const ZONE: &str = "topology.kubernetes.io/zone";
+const DRIVER: &str = "csi.example.com";
+
+fn q(s: &str) -> Quantity {
+    s.parse().unwrap()
+}
+
+fn storage_config(controllers: &[ControllerName]) -> ControllerManagerConfig {
+    base_config(controllers)
+}
+
+fn class(name: &str, mode: &str, provisioner: &str) -> StorageClass {
+    StorageClass {
+        metadata: meta("", name),
+        provisioner: provisioner.to_owned(),
+        volume_binding_mode: Some(mode.to_owned()),
+        ..StorageClass::default()
+    }
+}
+
+fn pv(name: &str, size: &str, class: &str, zone: Option<&str>) -> PersistentVolume {
+    let mut pv = PersistentVolume {
+        metadata: meta("", name),
+        ..PersistentVolume::default()
+    };
+    pv.spec.capacity = Some(BTreeMap::from([("storage".to_owned(), q(size))]));
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    class.clone_into(&mut pv.spec.storage_class_name);
+    "Retain".clone_into(&mut pv.spec.persistent_volume_reclaim_policy);
+    pv.spec.persistent_volume_source.csi = Some(Box::new(CSIPersistentVolumeSource {
+        driver: DRIVER.to_owned(),
+        volume_handle: format!("handle-{name}"),
+        ..CSIPersistentVolumeSource::default()
+    }));
+    if let Some(z) = zone {
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: ZONE.to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec![z.to_owned()],
+                    }],
+                    ..NodeSelectorTerm::default()
+                }]),
+            })),
+        }));
+    }
+    pv
+}
+
+fn pvc(ns: &str, name: &str, size: &str, class: &str) -> PersistentVolumeClaim {
+    let mut c = PersistentVolumeClaim {
+        metadata: meta(ns, name),
+        ..PersistentVolumeClaim::default()
+    };
+    c.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    c.spec.resources.requests = Some(BTreeMap::from([("storage".to_owned(), q(size))]));
+    c.spec.storage_class_name = Some(class.to_owned());
+    c
+}
+
+fn pod_with_claims(ns: &str, name: &str, claims: &[&str]) -> Pod {
+    let mut p = Pod {
+        metadata: meta(ns, name),
+        ..Pod::default()
+    };
+    p.spec.containers = Some(vec![rk_api_core::Container {
+        name: "c".to_owned(),
+        image: "busybox".to_owned(),
+        ..rk_api_core::Container::default()
+    }]);
+    p.spec.volumes = claims
+        .iter()
+        .map(|c| {
+            let mut v = Volume {
+                name: format!("v-{c}"),
+                ..Volume::default()
+            };
+            v.volume_source.persistent_volume_claim =
+                Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: (*c).to_owned(),
+                    read_only: false,
+                }));
+            v
+        })
+        .collect();
+    p
+}
+
+/// A schedulable node (allocatable, `Ready`, zone label).
+fn node(name: &str, zone: &str, ready: bool) -> Node {
+    let mut n = Node {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            labels: Some(labels(&[(ZONE, zone), ("kubernetes.io/hostname", name)])),
+            ..ObjectMeta::default()
+        },
+        ..Node::default()
+    };
+    let res = BTreeMap::from([
+        ("cpu".to_owned(), q("8")),
+        ("memory".to_owned(), q("16Gi")),
+        ("pods".to_owned(), q("110")),
+    ]);
+    n.status.capacity = Some(res.clone());
+    n.status.allocatable = Some(res);
+    n.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: if ready { "True" } else { "False" }.to_owned(),
+        ..NodeCondition::default()
+    }];
+    n
+}
+
+/// Replaces `name`'s status / labels with [`node`]'s.
+fn put_node(server: &FakeServer, name: &str, zone: &str, ready: bool) {
+    let want = node(name, zone, ready);
+    match server.get::<Node>("", name) {
+        Some(mut cur) => {
+            cur.metadata.labels.clone_from(&want.metadata.labels);
+            let cur = server.update_now(cur);
+            let mut st = cur;
+            st.status = want.status;
+            server.update_status_now(st);
+        }
+        None => {
+            let created = server.create_now(want.clone());
+            let mut st = created;
+            st.status = want.status;
+            server.update_status_now(st);
+        }
+    }
+}
+
+fn pv_of(server: &FakeServer, name: &str) -> Option<PersistentVolume> {
+    server.get::<PersistentVolume>("", name)
+}
+
+fn pvc_of(server: &FakeServer, ns: &str, name: &str) -> Option<PersistentVolumeClaim> {
+    server.get::<PersistentVolumeClaim>(ns, name)
+}
+
+fn scheduler_options() -> SchedulerOptions {
+    SchedulerOptions {
+        volume_binding: Some(VolumeBindingOptions {
+            bind_timeout: Duration::from_secs(20),
+            poll_interval: Duration::from_millis(50),
+            score_weight: 0,
+        }),
+        // The fake serves no ReplicationControllers / StatefulSets.
+        default_spread: false,
+        ..SchedulerOptions::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exit criterion 1: WaitForFirstConsumer binds after scheduling
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wffc_claim_binds_only_after_scheduling_on_the_volume_node() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "wffc").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z2", true);
+    server.create_now(class(
+        "local",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    ));
+    // Too small, wrong zone, and the right one (only reachable on node-b).
+    server.create_now(pv("pv-small", "1Gi", "local", Some("z2")));
+    server.create_now(pv("pv-z1", "5Gi", "local", Some("z9")));
+    server.create_now(pv("pv-b", "10Gi", "local", Some("z2")));
+    server.create_now(pvc("wffc", "data", "5Gi", "local"));
+
+    let h = start(
+        &server,
+        storage_config(&[
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+        ]),
+    )
+    .await;
+    eventually(&server, "wffc", "WFFC claim Pending + protected", || {
+        pvc_of(&server, "wffc", "data").is_some_and(|c| {
+            c.status.phase == "Pending"
+                && c.metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == PVC_PROTECTION_FINALIZER)
+        })
+    })
+    .await;
+    consistently(
+        "WFFC claim stays unbound without a consumer",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "wffc", "data").is_some_and(|c| c.spec.volume_name.is_empty())
+                && pv_of(&server, "pv-b").is_some_and(|p| p.spec.claim_ref.is_none())
+        },
+    )
+    .await;
+
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
+    server.create_now(pod_with_claims("wffc", "app", &["data"]));
+
+    eventually(&server, "wffc", "pod scheduled to node-b", || {
+        server
+            .get::<Pod>("wffc", "app")
+            .is_some_and(|p| p.spec.node_name == "node-b")
+    })
+    .await;
+    let claim = pvc_of(&server, "wffc", "data").unwrap();
+    assert_eq!(
+        claim.spec.volume_name, "pv-b",
+        "smallest feasible PV on the chosen node"
+    );
+    assert!(has_annotation(&claim.metadata, ANN_BIND_COMPLETED));
+    assert!(has_annotation(&claim.metadata, ANN_BOUND_BY_CONTROLLER));
+    eventually(&server, "wffc", "claim + volume Bound", || {
+        pvc_of(&server, "wffc", "data").is_some_and(|c| c.status.phase == "Bound")
+            && pv_of(&server, "pv-b").is_some_and(|p| p.status.phase == "Bound")
+    })
+    .await;
+    let vol = pv_of(&server, "pv-b").unwrap();
+    let r = vol.spec.claim_ref.as_deref().unwrap();
+    assert_eq!((r.namespace.as_str(), r.name.as_str()), ("wffc", "data"));
+    assert_eq!(r.uid, claim.metadata.uid, "claimRef carries the claim UID");
+    assert!(
+        vol.metadata
+            .finalizers
+            .iter()
+            .any(|f| f == PV_PROTECTION_FINALIZER)
+    );
+    for other in ["pv-small", "pv-z1"] {
+        assert!(
+            pv_of(&server, other).unwrap().spec.claim_ref.is_none(),
+            "{other} untouched"
+        );
+    }
+
+    stop_sched.shutdown();
+    sched_task.await.unwrap().unwrap();
+    stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wffc_dynamic_provisioning_hands_off_with_selected_node() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "dyn").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    server.create_now(class("fast", "WaitForFirstConsumer", DRIVER));
+    server.create_now(pvc("dyn", "data", "1Gi", "fast"));
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
+    server.create_now(pod_with_claims("dyn", "app", &["data"]));
+
+    // Scheduler PreBind stamps `selected-node`; the binder hands off.
+    eventually(
+        &server,
+        "dyn",
+        "selected-node + provisioner hand-off",
+        || {
+            pvc_of(&server, "dyn", "data").is_some_and(|c| {
+                rk_volume_binding::annotation(&c.metadata, ANN_SELECTED_NODE) == Some(FAKE_NODE)
+                    && rk_volume_binding::annotation(&c.metadata, ANN_STORAGE_PROVISIONER)
+                        == Some(DRIVER)
+            })
+        },
+    )
+    .await;
+    assert!(
+        server
+            .get::<Pod>("dyn", "app")
+            .unwrap()
+            .spec
+            .node_name
+            .is_empty(),
+        "the pod binds only once provisioning completed"
+    );
+    // The external provisioner creates a pre-bound PV; the binder completes.
+    let claim = pvc_of(&server, "dyn", "data").unwrap();
+    let mut made = pv("pvc-dyn", "1Gi", "fast", Some("z1"));
+    made.spec.claim_ref = Some(Box::new(ObjectReference {
+        kind: "PersistentVolumeClaim".to_owned(),
+        namespace: "dyn".to_owned(),
+        name: "data".to_owned(),
+        uid: claim.metadata.uid.clone(),
+        api_version: "v1".to_owned(),
+        ..ObjectReference::default()
+    }));
+    made.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DYNAMICALLY_PROVISIONED.to_owned(),
+        DRIVER.to_owned(),
+    )]));
+    "Delete".clone_into(&mut made.spec.persistent_volume_reclaim_policy);
+    server.create_now(made);
+    eventually(&server, "dyn", "pod bound after provisioning", || {
+        server
+            .get::<Pod>("dyn", "app")
+            .is_some_and(|p| p.spec.node_name == FAKE_NODE)
+            && pvc_of(&server, "dyn", "data").is_some_and(|c| c.spec.volume_name == "pvc-dyn")
+    })
+    .await;
+    stop_sched.shutdown();
+    sched_task.await.unwrap().unwrap();
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// PV binder: static binding, reclaim, UID safety
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binder_static_binding_reclaim_and_recreated_claim_safety() {
+    let server = FakeServer::new();
+    make_ns(&server, "bind").await;
+    server.create_now(class("std", "Immediate", "kubernetes.io/no-provisioner"));
+    server.create_now(pv("big", "100Gi", "std", None));
+    server.create_now(pv("fit", "10Gi", "std", None));
+    let mut recycle = pv("recycle", "1Gi", "other", None);
+    "Recycle".clone_into(&mut recycle.spec.persistent_volume_reclaim_policy);
+    server.create_now(recycle);
+    let h = start(
+        &server,
+        storage_config(&[
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+        ]),
+    )
+    .await;
+    eventually(&server, "bind", "volumes Available", || {
+        ["big", "fit", "recycle"]
+            .iter()
+            .all(|n| pv_of(&server, n).is_some_and(|p| p.status.phase == "Available"))
+    })
+    .await;
+    server.create_now(pvc("bind", "c1", "8Gi", "std"));
+    eventually(
+        &server,
+        "bind",
+        "c1 bound to the smallest sufficient PV",
+        || {
+            pvc_of(&server, "bind", "c1")
+                .is_some_and(|c| c.status.phase == "Bound" && c.spec.volume_name == "fit")
+                && pv_of(&server, "fit").is_some_and(|p| p.status.phase == "Bound")
+        },
+    )
+    .await;
+    let c1 = pvc_of(&server, "bind", "c1").unwrap();
+    assert_eq!(
+        c1.status.capacity.as_ref().and_then(|c| c.get("storage")),
+        Some(&q("10Gi"))
+    );
+    assert!(pv_of(&server, "big").unwrap().spec.claim_ref.is_none());
+
+    // Deleting the claim releases (Retain) the volume; protection lets the
+    // unused claim go.
+    server.delete_now::<PersistentVolumeClaim>("bind", "c1");
+    eventually(&server, "bind", "fit Released", || {
+        pvc_of(&server, "bind", "c1").is_none()
+            && pv_of(&server, "fit").is_some_and(|p| p.status.phase == "Released")
+    })
+    .await;
+    // A recreated claim with the same name (new UID) never inherits it.
+    let mut again = pvc("bind", "c1", "8Gi", "std");
+    "fit".clone_into(&mut again.spec.volume_name);
+    server.create_now(again);
+    consistently(
+        "recreated claim does not bind the Released PV",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "bind", "c1").is_some_and(|c| c.status.phase != "Bound")
+                && pv_of(&server, "fit").is_some_and(|p| p.status.phase == "Released")
+        },
+    )
+    .await;
+
+    // Recycle is rejected.
+    let mut c2 = pvc("bind", "c2", "1Gi", "other");
+    c2.spec.storage_class_name = Some("other".to_owned());
+    server.create_now(c2);
+    eventually(&server, "bind", "c2 bound to recycle", || {
+        pvc_of(&server, "bind", "c2").is_some_and(|c| c.status.phase == "Bound")
+    })
+    .await;
+    server.delete_now::<PersistentVolumeClaim>("bind", "c2");
+    eventually(&server, "bind", "Recycle → Failed", || {
+        pv_of(&server, "recycle")
+            .is_some_and(|p| p.status.phase == "Failed" && p.status.reason == "VolumeFailedRecycle")
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Exit criterion 3: PVC / PV protection finalizers
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protection_finalizers_hold_in_use_claims_and_bound_volumes() {
+    let server = FakeServer::new();
+    make_ns(&server, "prot").await;
+    server.create_now(class("std", "Immediate", "kubernetes.io/no-provisioner"));
+    server.create_now(pv("vol", "1Gi", "std", None));
+    server.create_now(pvc("prot", "data", "1Gi", "std"));
+    let h = start(
+        &server,
+        storage_config(&[
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+        ]),
+    )
+    .await;
+    eventually(&server, "prot", "bound + both finalizers", || {
+        pvc_of(&server, "prot", "data").is_some_and(|c| {
+            c.status.phase == "Bound"
+                && c.metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == PVC_PROTECTION_FINALIZER)
+        }) && pv_of(&server, "vol").is_some_and(|p| {
+            p.metadata
+                .finalizers
+                .iter()
+                .any(|f| f == PV_PROTECTION_FINALIZER)
+        })
+    })
+    .await;
+    // Running pod (instant kubelet) uses the claim.
+    server.create_now(pod_with_claims("prot", "user", &["data"]));
+    // A bound volume survives deletion while bound.
+    server.delete_now::<PersistentVolume>("", "vol");
+    server.delete_now::<PersistentVolumeClaim>("prot", "data");
+    consistently(
+        "in-use claim and bound volume are held",
+        Duration::from_millis(500),
+        || {
+            pvc_of(&server, "prot", "data").is_some_and(|c| c.metadata.deletion_timestamp.is_some())
+                && pv_of(&server, "vol").is_some_and(|p| p.metadata.deletion_timestamp.is_some())
+        },
+    )
+    .await;
+    server.delete_now::<Pod>("prot", "user");
+    eventually(
+        &server,
+        "prot",
+        "claim then volume released and removed",
+        || pvc_of(&server, "prot", "data").is_none() && pv_of(&server, "vol").is_none(),
+    )
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Exit criterion 2: VolumeAttachment lifecycle
+// ---------------------------------------------------------------------------
+
+/// Pre-bound CSI volume `name` + claim `name` in `ns`.
+fn bound_pair(server: &FakeServer, ns: &str, name: &str, driver: &str) {
+    let claim = server.create_now(pvc(ns, name, "1Gi", "std"));
+    let mut v = pv(name, "1Gi", "std", None);
+    driver.clone_into(
+        &mut v
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_deref_mut()
+            .unwrap()
+            .driver,
+    );
+    v.spec.claim_ref = Some(Box::new(ObjectReference {
+        namespace: ns.to_owned(),
+        name: name.to_owned(),
+        uid: claim.metadata.uid.clone(),
+        ..ObjectReference::default()
+    }));
+    server.create_now(v);
+    let mut c = claim;
+    name.clone_into(&mut c.spec.volume_name);
+    c.metadata.annotations = Some(BTreeMap::from([(
+        ANN_BIND_COMPLETED.to_owned(),
+        "yes".to_owned(),
+    )]));
+    server.update_now(c);
+}
+
+fn va_name(name: &str, driver: &str, node: &str) -> String {
+    volume_attachment_name(&format!("handle-{name}"), driver, node)
+}
+
+fn attachments(server: &FakeServer) -> Vec<VolumeAttachment> {
+    server.list::<VolumeAttachment>(None)
+}
+
+/// External attacher: mark `name` attached.
+fn mark_attached(server: &FakeServer, name: &str) {
+    let mut va = server.get::<VolumeAttachment>("", name).unwrap();
+    va.status.attached = true;
+    server.update_status_now(va);
+}
+
+fn set_in_use(server: &FakeServer, node: &str, names: &[String]) {
+    let mut n = server.get::<Node>("", node).unwrap();
+    n.status.volumes_in_use = names.to_vec();
+    server.update_status_now(n);
+}
+
+fn ad_config() -> ControllerManagerConfig {
+    let mut cfg = storage_config(&[ControllerName::AttachDetach]);
+    cfg.max_wait_for_unmount = Duration::from_millis(600);
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn volume_attachment_lifecycle_attach_report_safe_detach() {
+    let server = FakeServer::new();
+    make_ns(&server, "ad").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    server.create_now(CSIDriver {
+        metadata: meta("", "noattach.example.com"),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(false),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    bound_pair(&server, "ad", "vol", DRIVER);
+    bound_pair(&server, "ad", "nfs", "noattach.example.com");
+    let h = start(&server, ad_config()).await;
+    // Instant kubelet schedules the pod onto FAKE_NODE.
+    server.create_now(pod_with_claims("ad", "app", &["vol", "nfs"]));
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "ad", "VolumeAttachment created", || {
+        attachments(&server).iter().any(|va| {
+            va.metadata.name == name
+                && va.spec.attacher == DRIVER
+                && va.spec.node_name == FAKE_NODE
+                && va.spec.source.persistent_volume_name.as_deref() == Some("vol")
+        })
+    })
+    .await;
+    assert_eq!(
+        attachments(&server).len(),
+        1,
+        "attachRequired=false is skipped"
+    );
+
+    mark_attached(&server, &name);
+    let unique = csi_unique_volume_name(DRIVER, "handle-vol");
+    eventually(
+        &server,
+        "ad",
+        "Node.status.volumesAttached reported",
+        || {
+            server
+                .get::<Node>("", FAKE_NODE)
+                .is_some_and(|n| n.status.volumes_attached.iter().any(|v| v.name == unique))
+        },
+    )
+    .await;
+
+    // Kubelet still mounts it: never detach from a healthy node.
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&unique));
+    server.delete_now::<Pod>("ad", "app");
+    consistently(
+        "in-use volume stays attached",
+        Duration::from_millis(900),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+    // Unmounted → detached, report cleared.
+    set_in_use(&server, FAKE_NODE, &[]);
+    eventually(&server, "ad", "detached + report cleared", || {
+        attachments(&server).is_empty()
+            && server
+                .get::<Node>("", FAKE_NODE)
+                .is_some_and(|n| n.status.volumes_attached.is_empty())
+    })
+    .await;
+    stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_detach_force_detach_limits_and_restart_rebuild() {
+    let server = FakeServer::new();
+    make_ns(&server, "ad2").await;
+    put_node(&server, FAKE_NODE, "z1", false);
+    put_node(&server, "node-oos", "z1", true);
+    // FAKE_NODE's driver accepts a single attachment.
+    server.create_now(CSINode {
+        metadata: meta("", FAKE_NODE),
+        spec: rk_api_storage::CSINodeSpec {
+            drivers: Some(vec![CSINodeDriver {
+                name: DRIVER.to_owned(),
+                node_id: FAKE_NODE.to_owned(),
+                allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                ..CSINodeDriver::default()
+            }]),
+        },
+        ..CSINode::default()
+    });
+    for v in ["a", "b", "c"] {
+        bound_pair(&server, "ad2", v, DRIVER);
+    }
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_with_claims("ad2", "p", &["a", "b"]));
+    eventually(&server, "ad2", "one attachment (CSINode limit 1)", || {
+        attachments(&server).len() == 1
+    })
+    .await;
+    consistently("limit holds", Duration::from_millis(300), || {
+        attachments(&server).len() == 1
+    })
+    .await;
+    let first = attachments(&server).remove(0).metadata.name;
+
+    // Unready node + volume in use: forced after max_wait_for_unmount.
+    let in_use: Vec<String> = ["a", "b"]
+        .iter()
+        .map(|v| csi_unique_volume_name(DRIVER, &format!("handle-{v}")))
+        .collect();
+    set_in_use(&server, FAKE_NODE, &in_use);
+    stop(h).await;
+    server.delete_now::<Pod>("ad2", "p");
+    // Restart: desired / actual state are rebuilt from live objects.
+    let h = start(&server, ad_config()).await;
+    consistently(
+        "not before the unmount timeout",
+        Duration::from_millis(250),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == first)
+        },
+    )
+    .await;
+    eventually(
+        &server,
+        "ad2",
+        "force-detached from the unready node",
+        || attachments(&server).is_empty(),
+    )
+    .await;
+
+    // Out-of-service taint: immediate force detach from a Ready node.
+    let mut p = pod_with_claims("ad2", "q", &["c"]);
+    "node-oos".clone_into(&mut p.spec.node_name);
+    server.create_now(p);
+    let c_name = va_name("c", DRIVER, "node-oos");
+    eventually(&server, "ad2", "attached on node-oos", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == c_name)
+    })
+    .await;
+    set_in_use(
+        &server,
+        "node-oos",
+        &[csi_unique_volume_name(DRIVER, "handle-c")],
+    );
+    let mut n = server.get::<Node>("", "node-oos").unwrap();
+    n.spec.taints = vec![Taint {
+        key: TAINT_OUT_OF_SERVICE.to_owned(),
+        value: "nodeshutdown".to_owned(),
+        effect: "NoExecute".to_owned(),
+        ..Taint::default()
+    }];
+    server.update_now(n);
+    server.delete_now::<Pod>("ad2", "q");
+    eventually(&server, "ad2", "out-of-service force detach", || {
+        attachments(&server).is_empty()
+    })
+    .await;
+    stop(h).await;
+}

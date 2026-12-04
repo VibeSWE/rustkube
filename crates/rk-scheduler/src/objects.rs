@@ -1,14 +1,18 @@
 //! [`ResourceObject`] newtypes over the generated types the scheduler watches
 //! (`Pod`, `Node`, `Namespace`, plus the `Service` / `ReplicationController` /
 //! `apps/v1` `ReplicaSet` / `StatefulSet` sources of the system-default
-//! topology-spread selector) and writes (`Binding`, `Event`), encoded with
+//! topology-spread selector, and the Track 09 `VolumeBinding` inputs
+//! `PersistentVolumeClaim` / `PersistentVolume` / `StorageClass` /
+//! `CSINode` / `CSIDriver` / `CSIStorageCapacity`) and writes (`Binding`,
+//! `Event`, PreBind PV / PVC updates), encoded with
 //! `rk-wire` (Kubernetes protobuf envelope or JSON).
 
 use rk_api_apps::apps_v1::{ReplicaSet, StatefulSet};
 use rk_api_core::core_v1::{ReplicationController, Service};
-use rk_api_core::{Binding, Event, Namespace, Node, Pod};
+use rk_api_core::{Binding, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_api_meta::schema::Message;
+use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -178,5 +182,55 @@ typed_object!(
     "v1",
     "statefulsets",
     "StatefulSet",
+    true
+);
+core_object!(
+    /// `core/v1` `PersistentVolumeClaim` (`persistentvolumeclaims`).
+    PvcObject(PersistentVolumeClaim),
+    "persistentvolumeclaims",
+    "PersistentVolumeClaim",
+    true
+);
+core_object!(
+    /// `core/v1` `PersistentVolume` (`persistentvolumes`, cluster-scoped).
+    PvObject(PersistentVolume),
+    "persistentvolumes",
+    "PersistentVolume",
+    false
+);
+typed_object!(
+    /// `storage.k8s.io/v1` `StorageClass` (`storageclasses`).
+    StorageClassObject(StorageClass),
+    "storage.k8s.io",
+    "v1",
+    "storageclasses",
+    "StorageClass",
+    false
+);
+typed_object!(
+    /// `storage.k8s.io/v1` `CSINode` (`csinodes`).
+    CsiNodeObject(CSINode),
+    "storage.k8s.io",
+    "v1",
+    "csinodes",
+    "CSINode",
+    false
+);
+typed_object!(
+    /// `storage.k8s.io/v1` `CSIDriver` (`csidrivers`).
+    CsiDriverObject(CSIDriver),
+    "storage.k8s.io",
+    "v1",
+    "csidrivers",
+    "CSIDriver",
+    false
+);
+typed_object!(
+    /// `storage.k8s.io/v1` `CSIStorageCapacity` (`csistoragecapacities`).
+    CsiStorageCapacityObject(CSIStorageCapacity),
+    "storage.k8s.io",
+    "v1",
+    "csistoragecapacities",
+    "CSIStorageCapacity",
     true
 );

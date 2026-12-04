@@ -20,6 +20,10 @@
 //!   (`RunFilterPluginsWithNominatedPods`), `percentageOfNodesToScore`
 //!   round-robin, weighted sum, rotating deterministic tie-breaking and an
 //!   upstream-format [`Diagnosis`] (`0/N nodes are available: ...`).
+//! * [`NodeExtension`]: statically dispatched out-of-kernel Filter / Score
+//!   hook ([`GenericScheduler::schedule_pod_with`]) for the Track 09
+//!   `NodeVolumeLimits` / `VolumeBinding` plugins driven by `rk-scheduler`
+//!   (the kernel stays zero-dependency).
 //! * [`ScheduleScratch`]: reusable per-cycle buffers; steady-state cycles and
 //!   assume/forget perform **zero heap allocations** (`tests/alloc.rs`).
 //!
@@ -43,6 +47,7 @@
 pub mod cycle;
 pub mod diagnosis;
 pub mod error;
+pub mod extension;
 pub mod info;
 pub mod input;
 pub mod intern;
@@ -60,6 +65,7 @@ pub use diagnosis::{
     PluginSet,
 };
 pub use error::{Error, ErrorKind};
+pub use extension::{ExtVerdict, NoExtension, NodeExtension};
 pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PodInfo, ResourceVec};
 pub use input::{
     ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput,

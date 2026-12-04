@@ -26,6 +26,13 @@
 //! * **[`gc::GarbageCollector`]:** UID dependency graph, Background /
 //!   Foreground / Orphan propagation, UID-mismatch-safe quorum checks, and
 //!   cycle-safe traversal.
+//! * **[`storage`] (Track 09, opt-in):**
+//!   [`storage::PersistentVolumeController`] (PV/PVC binder, reclaim,
+//!   provisioning hand-off), [`storage::PvcProtectionController`] /
+//!   [`storage::PvProtectionController`] (in-use protection finalizers) and
+//!   [`storage::AttachDetachController`] (CSI `VolumeAttachment`s, safe
+//!   detach, `volumesAttached`, CSINode limits), sharing `rk-volume-binding`
+//!   with the scheduler's `VolumeBinding` plugin.
 //! * **[`manager::ControllerManager`]:** unified runner with shared
 //!   informers, optional fenced leader election, per-controller graceful
 //!   shutdown, and `--dry-run`.
@@ -54,6 +61,7 @@ pub mod resource;
 pub mod rootca;
 pub mod serviceaccount;
 pub mod sink;
+pub mod storage;
 pub mod util;
 
 pub use deployment::DeploymentController;
@@ -70,4 +78,8 @@ pub use resource::{ApiKind, Kube};
 pub use rootca::RootCaPublisher;
 pub use serviceaccount::ServiceAccountController;
 pub use sink::{DeleteCollectionSink, FencedCollectionWriteClient, ManagerWriteSink, NoFencing};
+pub use storage::{
+    AttachDetachController, PersistentVolumeController, PvProtectionController,
+    PvcProtectionController,
+};
 pub use util::ControllerContext;

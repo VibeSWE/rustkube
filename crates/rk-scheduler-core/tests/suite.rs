@@ -1714,3 +1714,98 @@ fn r4_allocatable_pods_is_exact_i128_through_filter() {
     assert_eq!(chosen(&s, &r), None);
     assert!(message(&s, &r).contains("Too many pods"));
 }
+
+// ============================================================================
+// Out-of-kernel NodeExtension (Track 09 VolumeBinding / NodeVolumeLimits)
+// ============================================================================
+
+mod extension {
+    use super::*;
+    use rk_scheduler_core::{ExtVerdict, NodeExtension, NodeId, PluginSet};
+
+    /// Rejects `deny` (with `reason`) and scores `bonus` by name.
+    struct Ext {
+        deny: &'static str,
+        reason: FailReason,
+        bonus: &'static str,
+        filtered: Vec<String>,
+    }
+
+    impl NodeExtension for Ext {
+        fn active(&self) -> bool {
+            true
+        }
+
+        fn filter(&mut self, _node: NodeId, name: &str) -> ExtVerdict {
+            self.filtered.push(name.to_owned());
+            if name == self.deny {
+                ExtVerdict::fail(self.reason)
+            } else {
+                ExtVerdict::PASS
+            }
+        }
+
+        fn score(&mut self, _node: NodeId, name: &str) -> i64 {
+            if name == self.bonus { 1_000 } else { 0 }
+        }
+    }
+
+    fn with_ext(snap: &mut ClusterSnapshot, pod: &PodInput, ext: &mut Ext) -> Run {
+        let info = snap.compile_pod(pod).unwrap();
+        let mut scratch = ScheduleScratch::new();
+        let mut sched = GenericScheduler::new(SchedulerConfig::default());
+        let outcome = sched.schedule_pod_with(snap, &info, &mut scratch, ext);
+        Run { outcome, scratch }
+    }
+
+    fn pod() -> PodInput {
+        PodInput::new("ns", "p").request(100, 64 * MI)
+    }
+
+    #[test]
+    fn extension_filters_after_fit_scores_and_diagnoses() {
+        let mut snap = snap_with(&[node("a"), node("b"), NodeInput::new("tiny", 10, MI, 110)]);
+        let mut ext = Ext {
+            deny: "a",
+            reason: FailReason::VolumeNodeConflict,
+            bonus: "b",
+            filtered: Vec::new(),
+        };
+        let r = with_ext(&mut snap, &pod(), &mut ext);
+        assert_eq!(chosen(&snap, &r).as_deref(), Some("b"));
+        assert!(
+            !ext.filtered.iter().any(|n| n == "tiny"),
+            "runs only after NodeResourcesFit"
+        );
+
+        // Deny every feasible node: upstream-format diagnosis + plugin set.
+        let mut ext = Ext {
+            deny: "b",
+            reason: FailReason::MaxVolumeCountExceeded,
+            bonus: "",
+            filtered: Vec::new(),
+        };
+        let mut snap = snap_with(&[node("b")]);
+        let r = with_ext(&mut snap, &pod(), &mut ext);
+        assert!(matches!(r.outcome, ScheduleOutcome::Unschedulable));
+        let msg = message(&snap, &r);
+        assert_eq!(
+            msg,
+            "0/1 nodes are available: 1 node(s) exceed max volume count."
+        );
+        assert_eq!(
+            r.scratch.diagnosis().failed_plugins(),
+            PluginSet::of(&[Plugin::NodeVolumeLimits])
+        );
+        let v =
+            ExtVerdict::fail(FailReason::VolumeBindConflict).with(FailReason::VolumeNodeConflict);
+        assert_eq!(
+            v.reasons().collect::<Vec<_>>(),
+            vec![
+                FailReason::VolumeNodeConflict,
+                FailReason::VolumeBindConflict
+            ]
+        );
+        assert!(!v.is_pass() && ExtVerdict::PASS.is_pass());
+    }
+}

@@ -19,6 +19,11 @@
 //!   reports dropped) and emits `Scheduled` / `FailedScheduling` Events.
 //! * [`defaults`]: system-default `PodTopologySpread` selector sources.
 //! * [`translate`]: `core/v1` → kernel input translation.
+//! * [`volume`]: the opt-in (`SchedulerOptions::volume_binding`)
+//!   `VolumeBinding` + `NodeVolumeLimits` plugins (Track 09) over
+//!   `rk-volume-binding`: PreFilter, a statically dispatched kernel
+//!   Filter / Score extension, Reserve / Unreserve (assume cache) and the
+//!   async PreBind run before `pods/binding`.
 //! * [`objects`]: `ResourceObject` newtypes encoded via `rk-wire`.
 
 #![forbid(unsafe_code)]
@@ -31,11 +36,13 @@ pub mod report;
 mod rv;
 pub mod scheduler;
 pub mod translate;
+pub mod volume;
 
 pub use defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 pub use objects::{
-    BindingObject, EventObject, NamespaceObject, NodeObject, PodObject, ReplicaSetObject,
-    ReplicationControllerObject, ServiceObject, StatefulSetObject,
+    BindingObject, CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, EventObject,
+    NamespaceObject, NodeObject, PodObject, PvObject, PvcObject, ReplicaSetObject,
+    ReplicationControllerObject, ServiceObject, StatefulSetObject, StorageClassObject,
 };
 pub use queue::{
     BackoffPolicy, Clock, ClusterEvent, FakeClock, PoppedPod, QueueLocation, QueueStats,
@@ -48,3 +55,6 @@ pub use scheduler::{
     UnschedulableReport, WatchConfirmedBind,
 };
 pub use translate::{DEFAULT_SCHEDULER_NAME, node_to_input, pod_key, pod_to_input, quantity_milli};
+pub use volume::{
+    VolumeBindingOptions, VolumeEvent, VolumeFilter, VolumeState, bind_pod_volumes, verdict_of,
+};

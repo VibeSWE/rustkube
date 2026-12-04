@@ -1,0 +1,87 @@
+//! Statically dispatched out-of-kernel Filter / Score extension point.
+//!
+//! The kernel stays zero-dependency: plugins whose state lives outside the
+//! interned [`crate::ClusterSnapshot`] (Track 09 `VolumeBinding` /
+//! `NodeVolumeLimits`, driven by `rk-scheduler` over `rk-volume-binding`)
+//! plug in through a generic [`NodeExtension`] passed to
+//! [`crate::GenericScheduler::schedule_pod_with`]. The call is monomorphized
+//! (no `&dyn` per node); [`crate::GenericScheduler::schedule_pod`] uses
+//! [`NoExtension`], whose inactive `filter` / `score` compile away, so the
+//! zero-allocation hot path is unchanged.
+
+use crate::diagnosis::FailReason;
+use crate::snapshot::NodeId;
+
+/// Extension Filter verdict: a set of [`FailReason`]s (empty = feasible).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct ExtVerdict(u32);
+
+const _: () = assert!(core::mem::size_of::<ExtVerdict>() == 4);
+const _: () = assert!(FailReason::ALL.len() <= 32);
+
+impl ExtVerdict {
+    /// Feasible.
+    pub const PASS: Self = Self(0);
+
+    /// Verdict failing with `reason`.
+    #[must_use]
+    pub const fn fail(reason: FailReason) -> Self {
+        Self(1 << (reason as u8))
+    }
+
+    /// Adds `reason`.
+    #[must_use]
+    pub const fn with(self, reason: FailReason) -> Self {
+        Self(self.0 | (1 << (reason as u8)))
+    }
+
+    /// `true` when feasible.
+    #[must_use]
+    pub const fn is_pass(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Reasons, in [`FailReason`] order.
+    pub fn reasons(self) -> impl Iterator<Item = FailReason> {
+        FailReason::ALL
+            .into_iter()
+            .filter(move |r| self.0 & (1 << (*r as u8)) != 0)
+    }
+}
+
+/// Out-of-kernel plugin(s) evaluated inside the scheduling cycle.
+///
+/// `filter` runs for every node that passed `NodeResourcesFit` (upstream
+/// default-profile position of `NodeVolumeLimits` / `VolumeBinding`) and
+/// before `PodTopologySpread` / `InterPodAffinity`; with nominated pods it
+/// runs once per pass, so implementations should memoize per node. `score`
+/// returns the already-weighted contribution added to a feasible node's
+/// total (only when scoring runs, i.e. more than one feasible node).
+pub trait NodeExtension {
+    /// `false` skips the extension for this cycle (upstream PreFilter `Skip`).
+    fn active(&self) -> bool;
+
+    /// Filter verdict for `node` (`name` is its node name).
+    fn filter(&mut self, node: NodeId, name: &str) -> ExtVerdict;
+
+    /// Weighted score contribution for a feasible `node`.
+    fn score(&mut self, _node: NodeId, _name: &str) -> i64 {
+        0
+    }
+}
+
+/// The empty extension (plain kernel cycle).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoExtension;
+
+impl NodeExtension for NoExtension {
+    #[inline]
+    fn active(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn filter(&mut self, _node: NodeId, _name: &str) -> ExtVerdict {
+        ExtVerdict::PASS
+    }
+}

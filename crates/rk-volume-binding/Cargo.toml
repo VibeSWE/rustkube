@@ -1,0 +1,24 @@
+[package]
+name = "rk-volume-binding"
+description = "Tier 1 (Track 09): pure, zero-async VolumeBinding library shared by the scheduler plugin and the PV/PVC binder — upstream-exact PV matching, WaitForFirstConsumer topology, assume cache, CSI volume limits and VolumeAttachment naming."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1: API types only (Track 09 §5 `rk-volume-binding`), zero async runtime,
+# zero I/O. `ring` is the workspace's single crypto stack (ADR-020) and only
+# provides SHA-256 for upstream-compatible `VolumeAttachment` names.
+[dependencies]
+rk-api-core.workspace = true
+rk-api-meta.workspace = true
+rk-api-storage.workspace = true
+ring = "0.17"
+
+[[test]]
+name = "suite"
+path = "tests/suite/mod.rs"
+
+[lints]
+workspace = true

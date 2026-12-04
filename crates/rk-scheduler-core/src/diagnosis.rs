@@ -23,17 +23,26 @@ pub enum Plugin {
     PodTopologySpread = 6,
     /// `InterPodAffinity`.
     InterPodAffinity = 7,
+    /// `VolumeBinding` (out-of-kernel [`crate::NodeExtension`]).
+    VolumeBinding = 8,
+    /// `NodeVolumeLimits` (CSI `allocatable.count`, out-of-kernel
+    /// [`crate::NodeExtension`]).
+    NodeVolumeLimits = 9,
 }
 
 impl Plugin {
-    /// All plugins in Filter order.
-    pub const ALL: [Self; 8] = [
+    /// All plugins in Filter order (upstream default profile:
+    /// `NodeResourcesFit`, `NodeVolumeLimits`, `VolumeBinding`,
+    /// `PodTopologySpread`, `InterPodAffinity`).
+    pub const ALL: [Self; 10] = [
         Self::NodeName,
         Self::NodeUnschedulable,
         Self::TaintToleration,
         Self::NodeAffinity,
         Self::NodePorts,
         Self::NodeResourcesFit,
+        Self::NodeVolumeLimits,
+        Self::VolumeBinding,
         Self::PodTopologySpread,
         Self::InterPodAffinity,
     ];
@@ -50,6 +59,8 @@ impl Plugin {
             Self::NodeResourcesFit => "NodeResourcesFit",
             Self::PodTopologySpread => "PodTopologySpread",
             Self::InterPodAffinity => "InterPodAffinity",
+            Self::VolumeBinding => "VolumeBinding",
+            Self::NodeVolumeLimits => "NodeVolumeLimits",
         }
     }
 
@@ -145,9 +156,19 @@ pub enum FailReason {
     AntiAffinityRulesNotMatch = 12,
     /// `interpodaffinity.ErrReasonExistingAntiAffinityRulesNotMatch`.
     ExistingAntiAffinityRulesNotMatch = 13,
+    /// `volumebinding.ErrReasonNodeConflict`.
+    VolumeNodeConflict = 14,
+    /// `volumebinding.ErrReasonBindConflict`.
+    VolumeBindConflict = 15,
+    /// `volumebinding.ErrReasonNotEnoughSpace`.
+    VolumeNotEnoughSpace = 16,
+    /// `volumebinding.ErrReasonPVNotExist`.
+    VolumePvNotExist = 17,
+    /// `nodevolumelimits.ErrReasonMaxVolumeCountExceeded`.
+    MaxVolumeCountExceeded = 18,
 }
 
-const REASON_COUNT: usize = 14;
+const REASON_COUNT: usize = 19;
 
 impl FailReason {
     /// All reasons.
@@ -166,6 +187,11 @@ impl FailReason {
         Self::AffinityRulesNotMatch,
         Self::AntiAffinityRulesNotMatch,
         Self::ExistingAntiAffinityRulesNotMatch,
+        Self::VolumeNodeConflict,
+        Self::VolumeBindConflict,
+        Self::VolumeNotEnoughSpace,
+        Self::VolumePvNotExist,
+        Self::MaxVolumeCountExceeded,
     ];
 
     /// Upstream status reason string.
@@ -192,6 +218,13 @@ impl FailReason {
             Self::ExistingAntiAffinityRulesNotMatch => {
                 "node(s) didn't satisfy existing pods anti-affinity rules"
             }
+            Self::VolumeNodeConflict => "node(s) had volume node affinity conflict",
+            Self::VolumeBindConflict => "node(s) didn't find available persistent volumes to bind",
+            Self::VolumeNotEnoughSpace => "node(s) did not have enough free storage",
+            Self::VolumePvNotExist => {
+                "node(s) unavailable due to one or more pvc(s) bound to non-existent pv(s)"
+            }
+            Self::MaxVolumeCountExceeded => "node(s) exceed max volume count",
         }
     }
 
@@ -212,6 +245,11 @@ impl FailReason {
             Self::AffinityRulesNotMatch
             | Self::AntiAffinityRulesNotMatch
             | Self::ExistingAntiAffinityRulesNotMatch => Plugin::InterPodAffinity,
+            Self::VolumeNodeConflict
+            | Self::VolumeBindConflict
+            | Self::VolumeNotEnoughSpace
+            | Self::VolumePvNotExist => Plugin::VolumeBinding,
+            Self::MaxVolumeCountExceeded => Plugin::NodeVolumeLimits,
         }
     }
 }
@@ -266,6 +304,15 @@ impl Diagnosis {
             *c += 1;
         }
         self.failed.insert(reason.plugin());
+    }
+
+    /// Records every reason of an extension verdict (upstream appends each
+    /// `Status` reason to the per-node histogram).
+    #[inline]
+    pub(crate) fn record_verdict(&mut self, verdict: crate::extension::ExtVerdict) {
+        for r in verdict.reasons() {
+            self.record(r);
+        }
     }
 
     #[inline]

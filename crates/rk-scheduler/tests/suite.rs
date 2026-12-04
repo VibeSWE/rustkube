@@ -3538,3 +3538,294 @@ fn r5_unrepresentable_assume_ttl_is_rejected() {
     assert!(ok.validate().is_ok());
     assert!(Scheduler::new(client, ok).is_ok());
 }
+
+// ============================================================================
+// VolumeBinding / NodeVolumeLimits (Track 09)
+// ============================================================================
+
+mod volume_binding {
+    use super::*;
+    use rk_api_core::core_v1::{
+        CSIPersistentVolumeSource, ObjectReference, PersistentVolume, PersistentVolumeClaim,
+        PersistentVolumeClaimVolumeSource, Volume, VolumeNodeAffinity,
+    };
+    use rk_api_storage::{CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeNodeResources};
+    use rk_scheduler::{
+        CsiNodeObject, PvObject, PvcObject, StorageClassObject, VolumeBindingOptions, VolumeEvent,
+    };
+    use rk_volume_binding::{ANN_BIND_COMPLETED, ANN_SELECTED_NODE, annotation};
+
+    const ZONE: &str = "topology.kubernetes.io/zone";
+    const DRIVER: &str = "csi.example.com";
+
+    fn vcore() -> Core {
+        let opts = SchedulerOptions {
+            volume_binding: Some(VolumeBindingOptions::default()),
+            ..SchedulerOptions::default()
+        };
+        SchedulerCore::new(&opts, FakeClock::new())
+    }
+
+    fn class(name: &str, mode: &str, provisioner: &str) -> StorageClass {
+        StorageClass {
+            provisioner: provisioner.to_owned(),
+            volume_binding_mode: Some(mode.to_owned()),
+            metadata: rk_api_meta::ObjectMeta {
+                name: name.to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            ..StorageClass::default()
+        }
+    }
+
+    fn pv(name: &str, size: &str, class: &str, zone: &str) -> PersistentVolume {
+        let mut pv = PersistentVolume::default();
+        pv.metadata.name = name.to_owned();
+        pv.metadata.uid = format!("uid-pv-{name}");
+        pv.metadata.resource_version = next_rv();
+        pv.spec.capacity = Some(qmap(&[("storage", size)]));
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        class.clone_into(&mut pv.spec.storage_class_name);
+        pv.spec.persistent_volume_source.csi = Some(Box::new(CSIPersistentVolumeSource {
+            driver: DRIVER.to_owned(),
+            volume_handle: format!("h-{name}"),
+            ..CSIPersistentVolumeSource::default()
+        }));
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: ZONE.to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec![zone.to_owned()],
+                    }],
+                    match_fields: Vec::new(),
+                }]),
+            })),
+        }));
+        pv.status.phase = "Available".to_owned();
+        pv
+    }
+
+    fn pvc(name: &str, size: &str, class: &str) -> PersistentVolumeClaim {
+        let mut c = PersistentVolumeClaim::default();
+        c.metadata.namespace = "ns".to_owned();
+        c.metadata.name = name.to_owned();
+        c.metadata.uid = format!("uid-pvc-{name}");
+        c.metadata.resource_version = next_rv();
+        c.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        c.spec.resources.requests = Some(qmap(&[("storage", size)]));
+        c.spec.storage_class_name = Some(class.to_owned());
+        c.status.phase = "Pending".to_owned();
+        c
+    }
+
+    /// `claim` pre-bound (`volumeName` + `bind-completed`) to `vol`.
+    fn bound(
+        mut claim: PersistentVolumeClaim,
+        vol: &mut PersistentVolume,
+    ) -> PersistentVolumeClaim {
+        claim.spec.volume_name.clone_from(&vol.metadata.name);
+        claim.metadata.annotations = Some(smap(&[(ANN_BIND_COMPLETED, "yes")]));
+        claim.status.phase = "Bound".to_owned();
+        vol.spec.claim_ref = Some(Box::new(ObjectReference {
+            namespace: "ns".to_owned(),
+            name: claim.metadata.name.clone(),
+            uid: claim.metadata.uid.clone(),
+            ..ObjectReference::default()
+        }));
+        vol.status.phase = "Bound".to_owned();
+        claim
+    }
+
+    fn with_claims(mut p: Pod, claims: &[&str]) -> Pod {
+        p.spec.volumes = claims
+            .iter()
+            .map(|c| {
+                let mut v = Volume {
+                    name: format!("v-{c}"),
+                    ..Volume::default()
+                };
+                v.volume_source.persistent_volume_claim =
+                    Some(Box::new(PersistentVolumeClaimVolumeSource {
+                        claim_name: (*c).to_owned(),
+                        read_only: false,
+                    }));
+                v
+            })
+            .collect();
+        p
+    }
+
+    fn add_pv(c: &mut Core, v: PersistentVolume) {
+        c.on_volume_event(&VolumeEvent::Pv(added(PvObject(v))));
+    }
+
+    fn add_pvc(c: &mut Core, v: PersistentVolumeClaim) {
+        c.on_volume_event(&VolumeEvent::Pvc(added(PvcObject(v))));
+    }
+
+    fn add_class(c: &mut Core, v: StorageClass) {
+        c.on_volume_event(&VolumeEvent::StorageClass(added(StorageClassObject(v))));
+    }
+
+    fn zoned(c: &mut Core) {
+        add_node(c, label_node(node("a1", "4", "8Gi"), ZONE, "a"));
+        add_node(c, label_node(node("b1", "4", "8Gi"), ZONE, "b"));
+        add_class(
+            c,
+            class(
+                "wffc",
+                "WaitForFirstConsumer",
+                "kubernetes.io/no-provisioner",
+            ),
+        );
+    }
+
+    #[test]
+    fn wffc_filter_reserve_assumes_and_two_pods_never_share_a_volume() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("c1", "5Gi", "wffc"));
+        add_pvc(&mut c, pvc("c2", "5Gi", "wffc"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p1", "100m", "64Mi"), &["c1"]),
+        );
+        let req = match c.schedule_one() {
+            Some(CycleOutcome::Bind(r)) => r,
+            other => panic!("expected bind, got {other:?}"),
+        };
+        assert_eq!(req.node, "b1", "only the volume's zone is feasible");
+        let plan = req.volumes.clone().expect("a VolumeBinding plan");
+        assert_eq!(plan.static_bindings.len(), 1);
+        assert_eq!(plan.static_bindings[0].0.metadata.name, "pv-b");
+        let binder = c.volume_state().unwrap().binder();
+        assert!(binder.pv_is_assumed("pv-b"));
+
+        // The second claim must not reuse the assumed volume.
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p2", "100m", "64Mi"), &["c2"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("didn't find available persistent volumes to bind")
+                || msg.contains("volume node affinity conflict"),
+            "{msg}"
+        );
+
+        // A failed bind (PreBind / binding error) unreserves the volume.
+        let done = c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Failed, None);
+        assert_eq!(done, BindCompletion::Applied);
+        assert!(!c.volume_state().unwrap().binder().pv_is_assumed("pv-b"));
+    }
+
+    #[test]
+    fn wffc_dynamic_provisioning_assumes_selected_node() {
+        let mut c = vcore();
+        add_node(&mut c, label_node(node("a1", "4", "8Gi"), ZONE, "a"));
+        add_class(&mut c, class("fast", "WaitForFirstConsumer", DRIVER));
+        add_pvc(&mut c, pvc("d", "1Gi", "fast"));
+        add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["d"]));
+        let req = match c.schedule_one() {
+            Some(CycleOutcome::Bind(r)) => r,
+            other => panic!("expected bind, got {other:?}"),
+        };
+        let plan = req.volumes.clone().expect("plan");
+        assert_eq!(plan.provisions.len(), 1);
+        assert_eq!(
+            annotation(&plan.provisions[0].metadata, ANN_SELECTED_NODE),
+            Some("a1")
+        );
+        assert!(c.volume_state().unwrap().binder().pvc_is_assumed("ns", "d"));
+    }
+
+    #[test]
+    fn prefilter_rejects_missing_and_unbound_immediate_claims() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "lost", "100m", "64Mi"), &["nope"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("persistentvolumeclaim \"nope\" not found"),
+            "{msg}"
+        );
+        assert!(msg.starts_with("0/2 nodes are available"), "{msg}");
+
+        add_class(
+            &mut c,
+            class("imm", "Immediate", "kubernetes.io/no-provisioner"),
+        );
+        add_pvc(&mut c, pvc("i", "1Gi", "imm"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "imm", "100m", "64Mi"), &["i"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("pod has unbound immediate PersistentVolumeClaims"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn bound_claims_follow_pv_affinity_and_csinode_limits() {
+        let mut c = vcore();
+        zoned(&mut c);
+        let mut v1 = pv("v1", "1Gi", "wffc", "a");
+        let mut v2 = pv("v2", "1Gi", "wffc", "a");
+        let c1 = bound(pvc("b1", "1Gi", "wffc"), &mut v1);
+        let c2 = bound(pvc("b2", "1Gi", "wffc"), &mut v2);
+        add_pv(&mut c, v1);
+        add_pv(&mut c, v2);
+        add_pvc(&mut c, c1);
+        add_pvc(&mut c, c2);
+        // Node a1 accepts a single attachment of the driver.
+        c.on_volume_event(&VolumeEvent::CsiNode(added(CsiNodeObject(CSINode {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "a1".to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: "a1".to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        }))));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "one", "100m", "64Mi"), &["b1"]),
+        );
+        assert_eq!(cycle(&mut c).as_deref(), Some("a1"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "two", "100m", "64Mi"), &["b2"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
+        assert!(msg.contains("volume node affinity conflict"), "{msg}");
+    }
+
+    #[test]
+    fn disabled_volume_binding_keeps_the_plain_kernel_path() {
+        let (mut c, _clock) = core();
+        add_node(&mut c, node("n", "4", "8Gi"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p", "100m", "64Mi"), &["any"]),
+        );
+        assert!(c.volume_state().is_none());
+        assert_eq!(cycle(&mut c).as_deref(), Some("n"));
+    }
+}

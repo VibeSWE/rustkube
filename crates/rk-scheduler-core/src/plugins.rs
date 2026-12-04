@@ -13,10 +13,11 @@
 
 use crate::cycle::{ResourceScoringStrategy, reserve_capped};
 use crate::diagnosis::{Diagnosis, FailReason};
+use crate::extension::NodeExtension;
 use crate::info::{HostPort, NodeInfo, PodInfo, SpreadConstraint};
 use crate::intern::{Interner, Sym};
 use crate::selector::{AffinityTerm, LabelSelector, Labels};
-use crate::snapshot::{ClusterSnapshot, NodeSlot};
+use crate::snapshot::{ClusterSnapshot, NodeId, NodeSlot};
 
 /// `fwk.MaxNodeScore`.
 pub const MAX_NODE_SCORE: i64 = 100;
@@ -343,12 +344,13 @@ impl PreFilterState {
 /// only if **both** pass, so a lower-priority pod can never take capacity
 /// reserved for a nominated pod (nor rely on it for affinity).
 #[inline]
-pub(crate) fn filter_node(
+pub(crate) fn filter_node<E: NodeExtension>(
     cy: &Cycle<'_>,
     pre: &PreFilterState,
-    slot: &NodeSlot,
+    (slot_idx, slot): (u32, &NodeSlot),
     node: &NodeInfo,
     diag: &mut Diagnosis,
+    ext: &mut E,
 ) -> bool {
     // NodeName / NodeUnschedulable / TaintToleration / NodeAffinity and the
     // existing-pod NodePorts check are identical in both passes.
@@ -357,23 +359,24 @@ pub(crate) fn filter_node(
         return false;
     }
     if let Some(nom) = cy.nominees_on(node) {
-        if !filter_rest(cy, pre, slot, node, Some(nom), diag) {
+        if !filter_rest(cy, pre, (slot_idx, slot), node, Some(nom), diag, ext) {
             return false;
         }
     }
-    filter_rest(cy, pre, slot, node, None, diag)
+    filter_rest(cy, pre, (slot_idx, slot), node, None, diag, ext)
 }
 
 /// `NodePorts` (nominees) + `NodeResourcesFit` + `PodTopologySpread` +
 /// `InterPodAffinity` for one pass.
 #[inline]
-fn filter_rest(
+fn filter_rest<E: NodeExtension>(
     cy: &Cycle<'_>,
     pre: &PreFilterState,
-    slot: &NodeSlot,
+    (slot_idx, slot): (u32, &NodeSlot),
     node: &NodeInfo,
     nom: Option<Nominees<'_>>,
     diag: &mut Diagnosis,
+    ext: &mut E,
 ) -> bool {
     if let Some(nom) = nom {
         let conflict = nom.iter().any(|n| {
@@ -388,6 +391,16 @@ fn filter_rest(
     }
     if !filter_fit(cy.pod, slot, node, nom, diag) {
         return false;
+    }
+    if ext.active() {
+        // `NodeVolumeLimits` / `VolumeBinding` (upstream default-profile
+        // position: after `NodeResourcesFit`, before `PodTopologySpread`).
+        let id = NodeId(slot_idx);
+        let verdict = ext.filter(id, cy.snap.node_name(id).unwrap_or(""));
+        if !verdict.is_pass() {
+            diag.record_verdict(verdict);
+            return false;
+        }
     }
     let reason = filter_spread(cy, pre, node, nom).or_else(|| filter_interpod(cy, pre, node, nom));
     if let Some(r) = reason {

@@ -39,6 +39,9 @@
 #     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
 #   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
 #     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
+#   Tier 1 (storage binding library, zero async runtime / zero I/O):
+#     crates/rk-volume-binding shared VolumeBinding library (Track 09): PV matching, WFFC topology,
+#                           assume cache, CSI limits, VolumeAttachment naming
 #   Tier 2 (scheduler, hot kernel + async framework):
 #     crates/rk-scheduler-core hot opt-level=3 kernel: interned incremental ClusterSnapshot,
 #                           assume/forget, full-scan oracle, static-dispatch Filter/Score plugins,
@@ -115,6 +118,7 @@ members = [
     "crates/rk-controller-runtime",
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
+    "crates/rk-volume-binding",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
@@ -198,6 +202,7 @@ default-members = [
     "crates/rk-controller-runtime",
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
+    "crates/rk-volume-binding",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
@@ -281,6 +286,7 @@ rk-informer = { path = "crates/rk-informer" }
 rk-workqueue = { path = "crates/rk-workqueue" }
 rk-controller-runtime = { path = "crates/rk-controller-runtime" }
 rk-scheduler-core = { path = "crates/rk-scheduler-core" }
+rk-volume-binding = { path = "crates/rk-volume-binding" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }

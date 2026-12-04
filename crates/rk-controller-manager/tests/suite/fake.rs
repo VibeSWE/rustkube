@@ -24,12 +24,14 @@ use std::time::Duration;
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Namespace, Node, Pod, PodCondition, PodIP, Secret, Service, ServiceAccount,
+    ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition, PodIP,
+    Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use rk_client_api::mock::{MockWatchHandle, MockWatchStream};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
@@ -122,6 +124,12 @@ obj_impl!(ConfigMap,);
 obj_impl!(Secret,);
 obj_impl!(ServiceAccount,);
 obj_impl!(EndpointSlice,);
+obj_impl!(PersistentVolume, status);
+obj_impl!(PersistentVolumeClaim, status);
+obj_impl!(StorageClass,);
+obj_impl!(CSINode, spec);
+obj_impl!(CSIDriver, spec);
+obj_impl!(VolumeAttachment, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -479,6 +487,45 @@ impl FakeServer {
         );
         reg("coordination.k8s.io", "leases", decode_box::<Lease>, true);
         reg("batch", "jobs", decode_generic, true);
+        // Track 09 storage kinds (+ what the scheduler writes / watches).
+        reg(
+            "",
+            "persistentvolumes",
+            decode_box::<PersistentVolume>,
+            false,
+        );
+        reg(
+            "",
+            "persistentvolumeclaims",
+            decode_box::<PersistentVolumeClaim>,
+            true,
+        );
+        reg(
+            "storage.k8s.io",
+            "storageclasses",
+            decode_box::<StorageClass>,
+            false,
+        );
+        reg("storage.k8s.io", "csinodes", decode_box::<CSINode>, false);
+        reg(
+            "storage.k8s.io",
+            "csidrivers",
+            decode_box::<CSIDriver>,
+            false,
+        );
+        reg(
+            "storage.k8s.io",
+            "volumeattachments",
+            decode_box::<VolumeAttachment>,
+            false,
+        );
+        reg(
+            "storage.k8s.io",
+            "csistoragecapacities",
+            decode_generic,
+            true,
+        );
+        reg("", "events", decode_generic, true);
         let server = Self {
             state: Arc::new(Mutex::new(State {
                 rv: 1,
@@ -953,6 +1000,53 @@ impl FakeServer {
     }
 
     /// Synchronous typed update (for use inside hooks).
+    /// Turns the instant kubelet (auto-bind + `Running` on pod create) on/off.
+    pub(crate) fn set_kubelet(&self, on: bool) {
+        self.kubelet.store(on, Ordering::SeqCst);
+    }
+
+    /// Synchronous typed `/status` update (no `resourceVersion` check).
+    pub(crate) fn update_status_now<T: ApiKind>(&self, mut obj: T) -> T
+    where
+        Kube<T>: Obj,
+    {
+        let target = ObjectRef::new(
+            Kube::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(obj.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+            obj.meta().name.clone(),
+        );
+        obj.meta_mut().resource_version.clear();
+        let incoming: Box<dyn Obj> = Box::new(Kube::new(obj));
+        let raw = plain(self.do_update(&target, incoming, Some(&Subresource::Status), false, None))
+            .unwrap();
+        Kube::<T>::decode(&raw.body).unwrap().0
+    }
+
+    /// `pods/<name>/binding`: sets `spec.nodeName` once (`409` when bound).
+    fn bind_pod(&self, target: &ObjectRef, body: &EncodedBody) -> Result<RawObject, ClientError> {
+        let binding = rk_scheduler::BindingObject::decode(body)?;
+        let ns = scope_ns(&target.namespace).unwrap_or_default();
+        let Some(mut pod) = self.get::<Pod>(&ns, &target.name) else {
+            return Err(not_found(&format!("pods {:?}", target.name)));
+        };
+        if !binding.0.metadata.uid.is_empty() && binding.0.metadata.uid != pod.metadata.uid {
+            return Err(conflict("binding UID precondition failed".to_owned()));
+        }
+        if !pod.spec.node_name.is_empty() {
+            return Err(conflict(format!(
+                "pod {} is already assigned to node {:?}",
+                target.name, pod.spec.node_name
+            )));
+        }
+        pod.spec.node_name.clone_from(&binding.0.target.name);
+        let out = self.update_now(pod);
+        Ok(RawObject::from_body(encode_kube(&Kube::new(out))))
+    }
+
     pub(crate) fn update_now<T: ApiKind>(&self, obj: T) -> T
     where
         Kube<T>: Obj,
@@ -2082,11 +2176,14 @@ impl RkClient for FakeServer {
     async fn create_subresource(
         &self,
         _ctx: &RequestContext,
-        _target: &ObjectRef,
-        _subresource: &Subresource,
-        _body: EncodedBody,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
+        if target.gvr.resource == "pods" && matches!(subresource, Subresource::Binding) {
+            return self.bind_pod(target, &body);
+        }
         Err(status_err(
             405,
             "MethodNotAllowed",

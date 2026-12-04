@@ -3,6 +3,7 @@
 //! weighted sum -> deterministic host selection.
 
 use crate::diagnosis::{Diagnosis, ERR_REASON_NODE_AFFINITY_CONFLICT, Plugin};
+use crate::extension::{NoExtension, NodeExtension};
 use crate::info::PodInfo;
 use crate::plugins::{
     Cycle, NUM_SCORE_PLUGINS, PreFilterState, PreScoreState, ScorePlugin, default_normalize,
@@ -286,6 +287,20 @@ impl GenericScheduler {
         pod: &PodInfo,
         scratch: &mut ScheduleScratch,
     ) -> ScheduleOutcome {
+        self.schedule_pod_with(snap, pod, scratch, &mut NoExtension)
+    }
+
+    /// [`Self::schedule_pod`] with an out-of-kernel [`NodeExtension`]
+    /// (e.g. `VolumeBinding`) filtering after `NodeResourcesFit` and adding
+    /// its weighted score. Statically dispatched; the kernel itself performs
+    /// no allocation beyond what `ext` does.
+    pub fn schedule_pod_with<E: NodeExtension>(
+        &mut self,
+        snap: &ClusterSnapshot,
+        pod: &PodInfo,
+        scratch: &mut ScheduleScratch,
+        ext: &mut E,
+    ) -> ScheduleOutcome {
         let n = snap.live.len();
         let num_all = u32::try_from(n).unwrap_or(u32::MAX);
         scratch.reset(num_all);
@@ -311,7 +326,7 @@ impl GenericScheduler {
             strategy: self.config.scoring_strategy,
         };
         scratch.pre.compute(&cy);
-        let evaluated = self.find_feasible(&cy, scratch, num_all);
+        let evaluated = self.find_feasible(&cy, scratch, num_all, ext);
         let feasible = u32::try_from(scratch.feasible.len()).unwrap_or(u32::MAX);
         let Some(&first) = scratch.feasible.first() else {
             return ScheduleOutcome::Unschedulable;
@@ -329,7 +344,7 @@ impl GenericScheduler {
             // runs, i.e. more than one feasible node).
             return ScheduleOutcome::Error(ScheduleError::InvalidPreferredNodeAffinity);
         }
-        self.score(&cy, scratch);
+        self.score(&cy, scratch, ext);
         let (node, score) = select_host(snap, scratch, &mut self.last_tie);
         ScheduleOutcome::Scheduled(ScheduleResult {
             node,
@@ -339,11 +354,12 @@ impl GenericScheduler {
         })
     }
 
-    fn find_feasible(
+    fn find_feasible<E: NodeExtension>(
         &mut self,
         cy: &Cycle<'_>,
         scratch: &mut ScheduleScratch,
         num_all: u32,
+        ext: &mut E,
     ) -> u32 {
         let live = &cy.snap.live;
         let to_find = num_feasible_nodes_to_find(self.config.percentage_of_nodes_to_score, num_all);
@@ -359,7 +375,14 @@ impl GenericScheduler {
             let Some(info) = slot.info.as_ref() else {
                 continue;
             };
-            if filter_node(cy, &scratch.pre, slot, info, &mut scratch.diagnosis) {
+            if filter_node(
+                cy,
+                &scratch.pre,
+                (slot_idx, slot),
+                info,
+                &mut scratch.diagnosis,
+                ext,
+            ) {
                 scratch.feasible.push(slot_idx);
                 if scratch.feasible.len() >= to_find {
                     break;
@@ -370,7 +393,7 @@ impl GenericScheduler {
         u32::try_from(processed).unwrap_or(u32::MAX)
     }
 
-    fn score(&self, cy: &Cycle<'_>, scratch: &mut ScheduleScratch) {
+    fn score<E: NodeExtension>(&self, cy: &Cycle<'_>, scratch: &mut ScheduleScratch, ext: &mut E) {
         scratch.prescore.compute(cy, &scratch.feasible);
         for (pos, &slot_idx) in scratch.feasible.iter().enumerate() {
             let row = cy
@@ -412,6 +435,13 @@ impl GenericScheduler {
                 .map(|(s, w)| s.saturating_mul(*w))
                 .fold(0i64, i64::saturating_add);
             scratch.totals.push(total);
+        }
+        if ext.active() {
+            for (&slot, total) in scratch.feasible.iter().zip(scratch.totals.iter_mut()) {
+                let id = NodeId(slot);
+                let extra = ext.score(id, cy.snap.node_name(id).unwrap_or(""));
+                *total = total.saturating_add(extra);
+            }
         }
     }
 }
