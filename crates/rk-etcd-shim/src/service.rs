@@ -685,6 +685,7 @@ pub fn serve_on_listener<S: KvStore>(
                             let routes = routes.clone();
                             let mut conn_stop = stop_rx.clone();
                             conn_tasks.retain(|h| !h.is_finished());
+                            // PERF-ALLOW(spawn-in-loop): TCP accept loop spawns one connection task per accepted socket
                             conn_tasks.push(tokio::spawn(async move {
                                 let mut builder = AutoBuilder::new(TokioExecutor::new());
                                 builder.http1().timer(TokioTimer::new());
@@ -712,6 +713,7 @@ pub fn serve_on_listener<S: KvStore>(
                             }));
                         }
                         Err(_) => {
+                            // PERF-ALLOW(fast-polling-timer): transient TcpListener::accept error backoff, not a steady-state polling loop
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     }

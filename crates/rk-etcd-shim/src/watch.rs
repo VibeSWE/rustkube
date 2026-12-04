@@ -602,6 +602,7 @@ async fn run_watcher<S: KvStore>(
     mut progress_rx: mpsc::Receiver<ProgressBarrier>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
+    // PERF-ALLOW(fast-polling-timer): lower-bound safety clamp on caller-configured watch progress interval (default 10s)
     let mut interval = tokio::time::interval(progress_interval.max(Duration::from_millis(50)));
     // Consume the immediate first tick so periodic progress fires after one full interval.
     interval.tick().await;

@@ -1515,7 +1515,7 @@ fn unpaginated_fresh_head_reads_never_lock_pin_table() {
     assert_eq!(s.stats().pins, 4);
     // Any pin-table access from a reader would now block.
     let held = lock(&s.core.pins);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(4);
     let readers: Vec<_> = (0..4)
         .map(|_| {
             let (s, tx) = (s.clone(), tx.clone());

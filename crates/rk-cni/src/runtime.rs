@@ -726,7 +726,9 @@ impl CniRuntime {
             return Ok(());
         }
         if errors.len() == 1 {
-            return Err(errors.remove(0));
+            if let Some(err) = errors.pop() {
+                return Err(err);
+            }
         }
         let combined = errors
             .iter()

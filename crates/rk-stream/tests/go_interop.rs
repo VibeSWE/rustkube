@@ -71,7 +71,7 @@ fn go_harness() -> Option<PathBuf> {
 
 /// Collect a child's stdout lines on a thread, echoing them for the test log.
 fn lines_of(stdout: std::process::ChildStdout) -> std_mpsc::Receiver<String> {
-    let (tx, rx) = std_mpsc::channel();
+    let (tx, rx) = std_mpsc::sync_channel(256);
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             println!("[go] {line}");

@@ -12,6 +12,9 @@
 //!   * `siphash-internal-key`
 //!   * `hot-loop-alloc`
 //!   * `unbounded-tls-scratch`
+//!   * `tokio-builder-uncapped`
+//!   * `blocking-io-in-async`
+//!   * `vec-front-shift`
 //! * **WARN (advisory only — exits `0` unless `--strict` is passed):**
 //!   * `inline-cold-error-format`
 //!   * `dyn-in-hot-loop`
@@ -28,6 +31,11 @@
 //!   * `hot-crate-missing-alloc-test`
 //!   * `hot-crate-missing-size-guard`
 //!   * `agents-md-line-budget`
+//!   * `fast-polling-timer`
+//!   * `spawn-in-loop`
+//!   * `unbounded-os-thread-stack`
+//!   * `bytes-slice-retention`
+//!   * `macro-and-log-bloat`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -99,6 +107,22 @@ pub enum PerfRuleId {
     HotCrateMissingSizeGuard,
     /// Root `AGENTS.md` missing or exceeding the 80-line budget.
     AgentsMdLineBudget,
+    /// `Builder::new_multi_thread()` without both `.worker_threads(...)` and `.max_blocking_threads(...)`.
+    TokioBuilderUncapped,
+    /// Blocking `std::fs::`, `std::thread::sleep`, `.sync_all()`, or `.sync_data()` inside `async fn` / `async` block.
+    BlockingIoInAsync,
+    /// O(N) front-shift `.remove(0)` or `.insert(0, ...)` in production code.
+    VecFrontShift,
+    /// Sub-second `interval(` / `sleep(` (`from_millis(<1000)`, `from_micros(`, `from_nanos(`) polling timer.
+    FastPollingTimer,
+    /// `tokio::spawn(` inside a `for`/`while`/`loop` body.
+    SpawnInLoop,
+    /// Bare `std::thread::spawn` / `thread::spawn` without explicit `.stack_size(...)` via `thread::Builder`.
+    UnboundedOsThreadStack,
+    /// `Bytes::slice` / `Bytes::slice_ref` in a storage/cache/index crate without a detach or capacity check.
+    BytesSliceRetention,
+    /// `#[derive(Serialize/Deserialize)]` or `tracing::*!(...?...)` Debug-formatting in a hot `opt-level = 3` crate.
+    MacroAndLogBloat,
     /// Optional `--asm` check finding bounds-check panic calls inside hot release kernels.
     AsmBoundsCheck,
     /// Optional `--llvm-lines` check finding bloated generic families.
@@ -132,6 +156,14 @@ impl PerfRuleId {
             Self::HotCrateMissingAllocTest => "hot-crate-missing-alloc-test",
             Self::HotCrateMissingSizeGuard => "hot-crate-missing-size-guard",
             Self::AgentsMdLineBudget => "agents-md-line-budget",
+            Self::TokioBuilderUncapped => "tokio-builder-uncapped",
+            Self::BlockingIoInAsync => "blocking-io-in-async",
+            Self::VecFrontShift => "vec-front-shift",
+            Self::FastPollingTimer => "fast-polling-timer",
+            Self::SpawnInLoop => "spawn-in-loop",
+            Self::UnboundedOsThreadStack => "unbounded-os-thread-stack",
+            Self::BytesSliceRetention => "bytes-slice-retention",
+            Self::MacroAndLogBloat => "macro-and-log-bloat",
             Self::AsmBoundsCheck => "asm-bounds-check",
             Self::LlvmLinesBloat => "llvm-lines-bloat",
             Self::TypeSizeAudit => "type-size-audit",
@@ -146,7 +178,10 @@ impl PerfRuleId {
             | Self::UnhoistedMultiIndexLoop
             | Self::SiphashInternalKey
             | Self::HotLoopAlloc
-            | Self::UnboundedTlsScratch => Severity::Error,
+            | Self::UnboundedTlsScratch
+            | Self::TokioBuilderUncapped
+            | Self::BlockingIoInAsync
+            | Self::VecFrontShift => Severity::Error,
             Self::InlineColdErrorFormat
             | Self::DynInHotLoop
             | Self::LargeGenericFn
@@ -162,6 +197,11 @@ impl PerfRuleId {
             | Self::HotCrateMissingAllocTest
             | Self::HotCrateMissingSizeGuard
             | Self::AgentsMdLineBudget
+            | Self::FastPollingTimer
+            | Self::SpawnInLoop
+            | Self::UnboundedOsThreadStack
+            | Self::BytesSliceRetention
+            | Self::MacroAndLogBloat
             | Self::AsmBoundsCheck
             | Self::LlvmLinesBloat
             | Self::TypeSizeAudit => Severity::Warn,
@@ -1708,6 +1748,13 @@ fn analyze_lexed_file(
     check_siphash_internal_key(&mut ctx);
     check_unbounded_tls_scratch(&mut ctx);
     check_tokio_sync_lock(&mut ctx);
+    check_tokio_builder_uncapped(&mut ctx);
+    check_blocking_io_in_async(&mut ctx);
+    check_vec_front_shift(&mut ctx);
+    check_fast_polling_timer(&mut ctx);
+    check_unbounded_os_thread_stack(&mut ctx);
+    check_bytes_slice_retention(&mut ctx);
+    check_macro_and_log_bloat(&mut ctx);
     check_functions(&mut ctx);
     check_structs(&mut ctx);
     check_loops(&mut ctx);
@@ -2916,14 +2963,12 @@ fn file_has_size_assert(tokens: &[Token], struct_name: &str) -> bool {
 }
 
 // ============================================================================
-// Loops (Hot Crates): Rules 1b (`unhoisted-multi-index-loop`), 3a (`dyn-in-hot-loop`),
+// Loops: `spawn-in-loop` (all crates) + Hot-Crate Loop Rules:
+//   1b (`unhoisted-multi-index-loop`), 3a (`dyn-in-hot-loop`),
 //   4b (`hot-loop-alloc`), 4d (`self-field-aliasing-loop`), 6b (`arc-clone-in-loop`)
 // ============================================================================
 
 fn check_loops(ctx: &mut FileCtx<'_>) {
-    if !ctx.krate.is_hot {
-        return;
-    }
     let tokens = &ctx.lexed.tokens;
     let matching = &ctx.lexed.matching;
 
@@ -2957,24 +3002,98 @@ fn check_loops(ctx: &mut FileCtx<'_>) {
                     continue;
                 };
 
-                // Rule 1b: `unhoisted-multi-index-loop` for `for <var> in 0..`
-                if kw == "for" {
-                    let enclosing_start = block_stack.last().copied().unwrap_or(0);
-                    check_unhoisted_multi_index_loop(
-                        ctx,
-                        i,
-                        body_open,
-                        body_close,
-                        enclosing_start,
-                    );
-                }
+                // System Rule 6: `spawn-in-loop` (all crates, advisory WARN)
+                check_spawn_in_loop_body(ctx, loop_line, body_open, body_close);
 
-                // Rules 3a, 4b, 4d, 6b inside the loop body
-                check_hot_loop_body(ctx, loop_line, body_open, body_close);
+                if ctx.krate.is_hot {
+                    // Rule 1b: `unhoisted-multi-index-loop` for `for <var> in 0..`
+                    if kw == "for" {
+                        let enclosing_start = block_stack.last().copied().unwrap_or(0);
+                        check_unhoisted_multi_index_loop(
+                            ctx,
+                            i,
+                            body_open,
+                            body_close,
+                            enclosing_start,
+                        );
+                    }
+
+                    // Rules 3a, 4b, 4d, 6b inside the loop body
+                    check_hot_loop_body(ctx, loop_line, body_open, body_close);
+                }
             }
             _ => {}
         }
         i += 1;
+    }
+}
+
+fn check_spawn_in_loop_body(
+    ctx: &mut FileCtx<'_>,
+    loop_line: usize,
+    body_open: usize,
+    body_close: usize,
+) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = body_open + 1;
+
+    while i < body_close {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        // Skip nested loops — each loop is checked in its own outer pass to avoid duplicates.
+        if tokens[i].kind == TokKind::Ident
+            && matches!(tokens[i].text.as_str(), "for" | "while" | "loop")
+            && !(tokens[i].text == "for" && is_impl_or_hrtb_for(tokens, i))
+        {
+            if let Some(nested_open) = find_loop_body_open(tokens, matching, i) {
+                if let Some(nested_close) = matching[nested_open] {
+                    i = nested_close + 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(advance) = match_tokio_spawn_call(tokens, i) {
+            ctx.emit(
+                PerfRuleId::SpawnInLoop,
+                tokens[i].line,
+                Some(loop_line),
+                "`tokio::spawn(...)` inside a loop risks unbounded task storms; bound concurrency with a `JoinSet`/worker pool or suppress TCP accept loops with `// PERF-ALLOW(spawn-in-loop): <reason>`".to_owned(),
+            );
+            i += advance;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn match_tokio_spawn_call(tokens: &[Token], i: usize) -> Option<usize> {
+    if tokens[i].kind != TokKind::Ident || tokens[i].text != "tokio" {
+        return None;
+    }
+    if tokens.get(i + 1).is_none_or(|t| t.text != "::") {
+        return None;
+    }
+    let spawn_idx = if tokens.get(i + 2).is_some_and(|t| t.text == "spawn") {
+        i + 2
+    } else if tokens.get(i + 2).is_some_and(|t| t.text == "task")
+        && tokens.get(i + 3).is_some_and(|t| t.text == "::")
+        && tokens.get(i + 4).is_some_and(|t| t.text == "spawn")
+    {
+        i + 4
+    } else {
+        return None;
+    };
+    let after_spawn = skip_optional_turbofish(tokens, spawn_idx + 1);
+    if tokens
+        .get(after_spawn)
+        .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        Some(after_spawn - i + 1)
+    } else {
+        None
     }
 }
 
@@ -3639,6 +3758,1052 @@ fn match_lock_scope_alloc(tokens: &[Token], i: usize) -> Option<&'static str> {
 }
 
 // ============================================================================
+// System Rule 2: tokio-builder-uncapped (ERROR)
+// ============================================================================
+
+fn check_tokio_builder_uncapped(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "Builder"
+            && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+            && tokens
+                .get(i + 2)
+                .is_some_and(|t| t.text == "new_multi_thread")
+            && tokens
+                .get(i + 3)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            let Some(close_paren) = matching[i + 3] else {
+                i += 1;
+                continue;
+            };
+            let (has_workers, has_max_blocking, chain_end) =
+                scan_tokio_builder_chain(tokens, matching, close_paren + 1);
+            let missing = match (has_workers, has_max_blocking) {
+                (false, false) => Some("`.worker_threads(...)` and `.max_blocking_threads(...)`"),
+                (false, true) => Some("`.worker_threads(...)`"),
+                (true, false) => Some("`.max_blocking_threads(...)`"),
+                (true, true) => None,
+            };
+            if let Some(missing) = missing {
+                let stmt_line = find_stmt_start_line(tokens, i);
+                ctx.emit(
+                    PerfRuleId::TokioBuilderUncapped,
+                    tokens[i].line,
+                    Some(stmt_line),
+                    format!(
+                        "`Builder::new_multi_thread()` must explicitly chain {missing} (avoids Tokio's uncapped 512-thread blocking pool default)"
+                    ),
+                );
+            }
+            i = chain_end.max(close_paren + 1);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn scan_tokio_builder_chain(
+    tokens: &[Token],
+    matching: &[Option<usize>],
+    start: usize,
+) -> (bool, bool, usize) {
+    let mut has_workers = false;
+    let mut has_max_blocking = false;
+    let mut j = start;
+    while j < tokens.len() {
+        match tokens[j].kind {
+            TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                if let Some(close) = matching[j] {
+                    j = close + 1;
+                    continue;
+                }
+                break;
+            }
+            TokKind::CloseParen | TokKind::CloseBracket | TokKind::CloseBrace => break,
+            TokKind::Punct if matches!(tokens[j].text.as_str(), ";" | ",") => break,
+            TokKind::Punct if tokens[j].text == "." => {
+                if let Some(method) = tokens.get(j + 1) {
+                    if tokens
+                        .get(j + 2)
+                        .is_some_and(|t| t.kind == TokKind::OpenParen)
+                    {
+                        if method.text == "worker_threads" {
+                            has_workers = true;
+                        } else if method.text == "max_blocking_threads" {
+                            has_max_blocking = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    (has_workers, has_max_blocking, j)
+}
+
+// ============================================================================
+// System Rule 3: blocking-io-in-async (ERROR)
+// ============================================================================
+
+fn check_blocking_io_in_async(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let (imports_std_fs, imports_std_thread) =
+        detect_std_module_imports(tokens, &ctx.lexed.in_test);
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        let mut first_attr_line = None;
+        let mut cur = i;
+        if is_outer_attr_start(tokens, cur) {
+            first_attr_line = Some(tokens[cur].line);
+            while is_outer_attr_start(tokens, cur) {
+                let Some(close) = matching[cur + 1] else {
+                    break;
+                };
+                cur = close + 1;
+            }
+        }
+        if let Some((fn_idx, is_async)) = skip_fn_qualifiers_with_async(tokens, matching, cur) {
+            if is_async {
+                if let Some((body_open, body_close)) = find_fn_body_braces(tokens, matching, fn_idx)
+                {
+                    let anchor = first_attr_line.unwrap_or(tokens[fn_idx].line);
+                    scan_blocking_io_in_async_body(
+                        ctx,
+                        body_open + 1,
+                        body_close,
+                        anchor,
+                        imports_std_fs,
+                        imports_std_thread,
+                    );
+                    i = body_close + 1;
+                    continue;
+                }
+            }
+            i = fn_idx + 1;
+            continue;
+        }
+        // Also catch `async { ... }` / `async move { ... }` blocks outside an `async fn`.
+        if tokens[i].kind == TokKind::Ident && tokens[i].text == "async" {
+            let brace_idx = if tokens.get(i + 1).is_some_and(|t| t.text == "move") {
+                i + 2
+            } else {
+                i + 1
+            };
+            if tokens
+                .get(brace_idx)
+                .is_some_and(|t| t.kind == TokKind::OpenBrace)
+            {
+                if let Some(body_close) = matching[brace_idx] {
+                    let anchor = first_attr_line.unwrap_or(tokens[i].line);
+                    scan_blocking_io_in_async_body(
+                        ctx,
+                        brace_idx + 1,
+                        body_close,
+                        anchor,
+                        imports_std_fs,
+                        imports_std_thread,
+                    );
+                    i = body_close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scan_blocking_io_in_async_body(
+    ctx: &mut FileCtx<'_>,
+    start: usize,
+    end: usize,
+    anchor: usize,
+    imports_std_fs: bool,
+    imports_std_thread: bool,
+) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut k = start;
+
+    while k < end {
+        if ctx.lexed.in_test[k] {
+            k += 1;
+            continue;
+        }
+        // Skip nested non-async `fn` bodies inside the `async fn`.
+        if tokens[k].kind == TokKind::Ident
+            && tokens[k].text == "fn"
+            && tokens.get(k + 1).is_some_and(|t| t.kind == TokKind::Ident)
+            && !is_fn_preceded_by_async(tokens, k)
+        {
+            if let Some((_, fn_close)) = find_fn_body_braces(tokens, matching, k) {
+                k = fn_close + 1;
+                continue;
+            }
+        }
+        // Skip `spawn_blocking(...)` closures — offloading to the blocking pool is the intended fix.
+        if tokens[k].kind == TokKind::Ident && tokens[k].text == "spawn_blocking" {
+            let paren = skip_optional_turbofish(tokens, k + 1);
+            if tokens
+                .get(paren)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+            {
+                if let Some(close) = matching[paren] {
+                    k = close + 1;
+                    continue;
+                }
+            }
+        }
+        if let Some((label, line, step)) =
+            match_blocking_io_op(tokens, k, imports_std_fs, imports_std_thread)
+        {
+            ctx.emit(
+                PerfRuleId::BlockingIoInAsync,
+                line,
+                Some(anchor),
+                format!(
+                    "blocking operation `{label}` inside `async` context stalls Tokio worker threads; offload to a dedicated WAL thread or bounded `spawn_blocking` pool"
+                ),
+            );
+            k += step;
+            continue;
+        }
+        k += 1;
+    }
+}
+
+fn match_blocking_io_op(
+    tokens: &[Token],
+    k: usize,
+    imports_std_fs: bool,
+    imports_std_thread: bool,
+) -> Option<(&'static str, usize, usize)> {
+    // `std::fs::...`
+    if tokens[k].kind == TokKind::Ident
+        && tokens[k].text == "std"
+        && tokens.get(k + 1).is_some_and(|t| t.text == "::")
+        && tokens.get(k + 2).is_some_and(|t| t.text == "fs")
+        && tokens.get(k + 3).is_some_and(|t| t.text == "::")
+    {
+        return Some(("std::fs::*", tokens[k].line, 4));
+    }
+    // `fs::...` when `use std::fs` is imported (not preceded by `::` or `.`)
+    if imports_std_fs
+        && tokens[k].kind == TokKind::Ident
+        && tokens[k].text == "fs"
+        && tokens.get(k + 1).is_some_and(|t| t.text == "::")
+        && (k == 0 || !matches!(tokens[k - 1].text.as_str(), "::" | "."))
+    {
+        return Some(("std::fs::*", tokens[k].line, 2));
+    }
+    // `std::thread::sleep(`
+    if tokens[k].kind == TokKind::Ident
+        && tokens[k].text == "std"
+        && tokens.get(k + 1).is_some_and(|t| t.text == "::")
+        && tokens.get(k + 2).is_some_and(|t| t.text == "thread")
+        && tokens.get(k + 3).is_some_and(|t| t.text == "::")
+        && tokens.get(k + 4).is_some_and(|t| t.text == "sleep")
+        && tokens
+            .get(k + 5)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return Some(("std::thread::sleep", tokens[k].line, 5));
+    }
+    // `thread::sleep(` when `use std::thread` is imported
+    if imports_std_thread
+        && tokens[k].kind == TokKind::Ident
+        && tokens[k].text == "thread"
+        && tokens.get(k + 1).is_some_and(|t| t.text == "::")
+        && tokens.get(k + 2).is_some_and(|t| t.text == "sleep")
+        && tokens
+            .get(k + 3)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        && (k == 0 || !matches!(tokens[k - 1].text.as_str(), "::" | "."))
+    {
+        return Some(("std::thread::sleep", tokens[k].line, 3));
+    }
+    // `.sync_all()` / `.sync_data()` unless immediately `.await`-ed (async `tokio::fs::File`)
+    if tokens[k].text == "."
+        && tokens
+            .get(k + 1)
+            .is_some_and(|t| matches!(t.text.as_str(), "sync_all" | "sync_data"))
+        && tokens
+            .get(k + 2)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        && tokens
+            .get(k + 3)
+            .is_some_and(|t| t.kind == TokKind::CloseParen)
+    {
+        let awaited = tokens.get(k + 4).is_some_and(|t| t.text == ".")
+            && tokens.get(k + 5).is_some_and(|t| t.text == "await");
+        if !awaited {
+            let label = if tokens[k + 1].text == "sync_all" {
+                ".sync_all()"
+            } else {
+                ".sync_data()"
+            };
+            return Some((label, tokens[k + 1].line, 4));
+        }
+    }
+    None
+}
+
+fn detect_std_module_imports(tokens: &[Token], in_test: &[bool]) -> (bool, bool) {
+    let mut std_fs = false;
+    let mut std_thread = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if in_test[i] {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident && tokens[i].text == "use" {
+            let end = find_semi(tokens, i);
+            let slice = &tokens[i + 1..end];
+            if slice_imports_std_module(slice, "fs") {
+                std_fs = true;
+            }
+            if slice_imports_std_module(slice, "thread") {
+                std_thread = true;
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    (std_fs, std_thread)
+}
+
+fn slice_imports_std_module(slice: &[Token], module: &str) -> bool {
+    if !slice
+        .windows(2)
+        .any(|w| w[0].kind == TokKind::Ident && w[0].text == "std" && w[1].text == "::")
+    {
+        return false;
+    }
+    for (idx, tok) in slice.iter().enumerate() {
+        if tok.kind == TokKind::Ident && tok.text == module {
+            let next = slice.get(idx + 1).map(|t| t.text.as_str());
+            let renamed_away =
+                next == Some("as") && slice.get(idx + 2).is_some_and(|t| t.text != module);
+            if renamed_away {
+                continue;
+            }
+            // Matches `use std::fs;`, `use std::{fs, ...};`, or `use std::fs::{self, ...};`
+            if matches!(next, None | Some("," | "}" | "as")) {
+                return true;
+            }
+            if next == Some("::")
+                && slice
+                    .get(idx + 2)
+                    .is_some_and(|t| t.kind == TokKind::OpenBrace)
+            {
+                let rest = &slice[idx + 3..];
+                if rest
+                    .iter()
+                    .any(|t| t.kind == TokKind::Ident && t.text == "self")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn skip_fn_qualifiers_with_async(
+    tokens: &[Token],
+    matching: &[Option<usize>],
+    start: usize,
+) -> Option<(usize, bool)> {
+    let mut i = start;
+    let mut is_async = false;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.kind != TokKind::Ident {
+            return None;
+        }
+        match tok.text.as_str() {
+            "pub" => {
+                i += 1;
+                if tokens.get(i).is_some_and(|t| t.kind == TokKind::OpenParen) {
+                    i = matching[i]? + 1;
+                }
+            }
+            "async" => {
+                is_async = true;
+                i += 1;
+            }
+            "default" | "const" | "unsafe" => i += 1,
+            "extern" => {
+                i += 1;
+                if tokens.get(i).is_some_and(|t| t.kind == TokKind::Str) {
+                    i += 1;
+                }
+            }
+            "fn" => {
+                if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::Ident) {
+                    return Some((i, is_async));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_fn_preceded_by_async(tokens: &[Token], fn_idx: usize) -> bool {
+    let mut j = fn_idx;
+    while j > 0 {
+        j -= 1;
+        let t = &tokens[j];
+        if t.kind == TokKind::Ident && t.text == "async" {
+            return true;
+        }
+        if t.kind == TokKind::Ident && matches!(t.text.as_str(), "unsafe" | "const" | "extern") {
+            continue;
+        }
+        if t.kind == TokKind::Str && j > 0 && tokens[j - 1].text == "extern" {
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn find_fn_body_braces(
+    tokens: &[Token],
+    matching: &[Option<usize>],
+    fn_idx: usize,
+) -> Option<(usize, usize)> {
+    let mut cur = fn_idx + 2;
+    if tokens.get(cur).is_some_and(|t| t.text == "<") {
+        cur = find_matching_angle(tokens, cur)? + 1;
+    }
+    if !tokens
+        .get(cur)
+        .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return None;
+    }
+    cur = matching[cur]? + 1;
+    while cur < tokens.len() {
+        match tokens[cur].kind {
+            TokKind::OpenBrace => {
+                let close = matching[cur]?;
+                return Some((cur, close));
+            }
+            TokKind::Punct if tokens[cur].text == ";" => return None,
+            TokKind::OpenParen | TokKind::OpenBracket => {
+                cur = matching[cur]? + 1;
+            }
+            _ => cur += 1,
+        }
+    }
+    None
+}
+
+// ============================================================================
+// System Rule 4: vec-front-shift (ERROR)
+// ============================================================================
+
+fn check_vec_front_shift(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+
+    for i in 0..tokens.len() {
+        if ctx.lexed.in_test[i] || tokens[i].text != "." {
+            continue;
+        }
+        let Some(method) = tokens.get(i + 1) else {
+            continue;
+        };
+        if method.kind != TokKind::Ident || !matches!(method.text.as_str(), "remove" | "insert") {
+            continue;
+        }
+        if !tokens
+            .get(i + 2)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            continue;
+        }
+        let Some(close) = matching[i + 2] else {
+            continue;
+        };
+        let inner = &tokens[i + 3..close];
+        let is_front_shift = if method.text == "remove" {
+            inner.len() == 1 && is_zero_int_literal(&inner[0])
+        } else {
+            inner.len() >= 2 && is_zero_int_literal(&inner[0]) && inner[1].text == ","
+        };
+        if is_front_shift {
+            let op = if method.text == "remove" {
+                ".remove(0)"
+            } else {
+                ".insert(0, ...)"
+            };
+            let stmt_line = find_stmt_start_line(tokens, i);
+            ctx.emit(
+                PerfRuleId::VecFrontShift,
+                method.line,
+                Some(stmt_line),
+                format!(
+                    "`{op}` shifts every remaining element in O(N); use `VecDeque` or `swap_remove(0)` (for map keys `0`, suppress with `// PERF-ALLOW(vec-front-shift): <reason>`)"
+                ),
+            );
+        }
+    }
+}
+
+fn is_zero_int_literal(tok: &Token) -> bool {
+    tok.kind == TokKind::Number && parse_u128_literal(&tok.text) == Some(0)
+}
+
+fn parse_u128_literal(raw: &str) -> Option<u128> {
+    let mut s = raw;
+    for suffix in [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped;
+            break;
+        }
+    }
+    let clean = s.replace('_', "");
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        u128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        u128::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        u128::from_str_radix(oct, 8).ok()
+    } else {
+        clean.parse::<u128>().ok()
+    }
+}
+
+// ============================================================================
+// System Rule 5: fast-polling-timer (WARN)
+// ============================================================================
+
+fn check_fast_polling_timer(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+
+    for i in 0..tokens.len() {
+        if ctx.lexed.in_test[i] {
+            continue;
+        }
+        if tokens[i].kind != TokKind::Ident
+            || !matches!(
+                tokens[i].text.as_str(),
+                "interval" | "interval_at" | "sleep"
+            )
+        {
+            continue;
+        }
+        if i > 0 && matches!(tokens[i - 1].text.as_str(), "fn" | ".") {
+            continue;
+        }
+        if !tokens
+            .get(i + 1)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            continue;
+        }
+        let Some(close) = matching[i + 1] else {
+            continue;
+        };
+        let call_name = tokens[i].text.as_str();
+        let stmt_line = find_stmt_start_line(tokens, i);
+        for k in i + 2..close {
+            if tokens[k].kind != TokKind::Ident {
+                continue;
+            }
+            let ctor = tokens[k].text.as_str();
+            if !matches!(ctor, "from_millis" | "from_micros" | "from_nanos") {
+                continue;
+            }
+            if !tokens
+                .get(k + 1)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+            {
+                continue;
+            }
+            let Some(arg_close) = matching[k + 1] else {
+                continue;
+            };
+            let arg = &tokens[k + 2..arg_close];
+            if is_sub_second_duration(ctor, arg) {
+                ctx.emit(
+                    PerfRuleId::FastPollingTimer,
+                    tokens[k].line,
+                    Some(stmt_line),
+                    format!(
+                        "`{call_name}(...{ctor}(...))` uses a sub-second timer (< 1s) that wakes the CPU and degrades idle C-states; prefer event-driven notifications or >= 1s intervals"
+                    ),
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn is_sub_second_duration(ctor: &str, arg: &[Token]) -> bool {
+    let literal = if arg.len() == 1 && arg[0].kind == TokKind::Number {
+        parse_u128_literal(&arg[0].text)
+    } else {
+        None
+    };
+    match ctor {
+        "from_millis" => literal.is_some_and(|v| v < 1_000),
+        "from_micros" => literal.is_none_or(|v| v < 1_000_000),
+        "from_nanos" => literal.is_none_or(|v| v < 1_000_000_000),
+        _ => false,
+    }
+}
+
+// ============================================================================
+// System Rule 7: unbounded-os-thread-stack (WARN)
+// ============================================================================
+
+fn check_unbounded_os_thread_stack(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        let match_info = if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "std"
+            && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+            && tokens.get(i + 2).is_some_and(|t| t.text == "thread")
+            && tokens.get(i + 3).is_some_and(|t| t.text == "::")
+            && tokens.get(i + 4).is_some_and(|t| t.text == "spawn")
+        {
+            Some((i + 4, "std::thread::spawn"))
+        } else if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "thread"
+            && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+            && tokens.get(i + 2).is_some_and(|t| t.text == "spawn")
+            && (i == 0 || !matches!(tokens[i - 1].text.as_str(), "::" | "."))
+        {
+            Some((i + 2, "thread::spawn"))
+        } else {
+            None
+        };
+
+        if let Some((spawn_idx, label)) = match_info {
+            let after = skip_optional_turbofish(tokens, spawn_idx + 1);
+            if tokens
+                .get(after)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+            {
+                let stmt_line = find_stmt_start_line(tokens, i);
+                ctx.emit(
+                    PerfRuleId::UnboundedOsThreadStack,
+                    tokens[spawn_idx].line,
+                    Some(stmt_line),
+                    format!(
+                        "`{label}(...)` allocates Linux's default 8 MiB OS thread stack; use `std::thread::Builder::new().name(...).stack_size(...).spawn(...)`"
+                    ),
+                );
+                i = after + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+// ============================================================================
+// System Rule 8: bytes-slice-retention (WARN)
+// ============================================================================
+
+fn is_storage_cache_index_crate(name: &str) -> bool {
+    name.starts_with("rk-store-")
+        || name == "rk-wal"
+        || name.starts_with("rk-wal-")
+        || name.starts_with("rk-mvcc")
+        || name == "rk-cacher"
+        || name.starts_with("rk-raft-store")
+        || name == "rk-meta-soa"
+        || name == "rk-etcd-shim"
+}
+
+fn check_bytes_slice_retention(ctx: &mut FileCtx<'_>) {
+    if !is_storage_cache_index_crate(&ctx.krate.name) {
+        return;
+    }
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+
+    let has_any_slice = tokens.iter().enumerate().any(|(idx, t)| {
+        !ctx.lexed.in_test[idx]
+            && t.kind == TokKind::Ident
+            && matches!(t.text.as_str(), "slice" | "slice_ref")
+    });
+    if !has_any_slice {
+        return;
+    }
+
+    let fn_bodies = collect_fn_body_ranges(tokens, matching, &ctx.lexed.in_test);
+
+    for i in 0..tokens.len() {
+        if ctx.lexed.in_test[i] || tokens[i].text != "." {
+            continue;
+        }
+        let Some(method) = tokens.get(i + 1) else {
+            continue;
+        };
+        if method.kind != TokKind::Ident || !matches!(method.text.as_str(), "slice" | "slice_ref") {
+            continue;
+        }
+        if !tokens
+            .get(i + 2)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            continue;
+        }
+        let Some(close) = matching[i + 2] else {
+            continue;
+        };
+
+        if slice_call_immediately_detaches(tokens, close) {
+            continue;
+        }
+        if let Some((body_open, body_close)) = enclosing_fn_body(&fn_bodies, i) {
+            if body_has_bytes_detach_or_capacity_check(&tokens[body_open + 1..body_close]) {
+                continue;
+            }
+        }
+
+        let op = if method.text == "slice" {
+            ".slice(...)"
+        } else {
+            ".slice_ref(...)"
+        };
+        let stmt_line = find_stmt_start_line(tokens, i);
+        ctx.emit(
+            PerfRuleId::BytesSliceRetention,
+            method.line,
+            Some(stmt_line),
+            format!(
+                "`Bytes::{op}` in `{}` can pin a large backing buffer (e.g. 512 KiB WAL/frame slab) in memory; detach via `Bytes::copy_from_slice` / `.to_vec()`, guard on capacity, or justify with `// PERF-ALLOW(bytes-slice-retention): <reason>`",
+                ctx.krate.name
+            ),
+        );
+    }
+}
+
+fn collect_fn_body_ranges(
+    tokens: &[Token],
+    matching: &[Option<usize>],
+    in_test: &[bool],
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for i in 0..tokens.len() {
+        if in_test[i] {
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "fn"
+            && tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::Ident)
+        {
+            if let Some(pair) = find_fn_body_braces(tokens, matching, i) {
+                ranges.push(pair);
+            }
+        }
+    }
+    ranges
+}
+
+fn enclosing_fn_body(ranges: &[(usize, usize)], idx: usize) -> Option<(usize, usize)> {
+    // Pick the innermost enclosing function body containing `idx`.
+    ranges
+        .iter()
+        .copied()
+        .filter(|&(open, close)| open < idx && idx < close)
+        .min_by_key(|&(open, close)| close - open)
+}
+
+fn slice_call_immediately_detaches(tokens: &[Token], close_paren: usize) -> bool {
+    let mut cur = close_paren + 1;
+    // Skip optional `.as_ref()` before `.to_vec()`
+    if tokens.get(cur).is_some_and(|t| t.text == ".")
+        && tokens.get(cur + 1).is_some_and(|t| t.text == "as_ref")
+        && tokens
+            .get(cur + 2)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        && tokens
+            .get(cur + 3)
+            .is_some_and(|t| t.kind == TokKind::CloseParen)
+    {
+        cur += 4;
+    }
+    tokens.get(cur).is_some_and(|t| t.text == ".")
+        && tokens.get(cur + 1).is_some_and(|t| t.text == "to_vec")
+        && tokens
+            .get(cur + 2)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+}
+
+fn body_has_bytes_detach_or_capacity_check(body: &[Token]) -> bool {
+    for (idx, tok) in body.iter().enumerate() {
+        if tok.kind != TokKind::Ident {
+            continue;
+        }
+        if tok.text == "copy_from_slice" || tok.text == "is_unique" {
+            return true;
+        }
+        if tok.text.to_ascii_lowercase().contains("detach") {
+            return true;
+        }
+        if tok.text == "capacity"
+            && idx > 0
+            && body[idx - 1].text == "."
+            && body
+                .get(idx + 1)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ============================================================================
+// System Rule 9: macro-and-log-bloat (WARN)
+// ============================================================================
+
+fn check_macro_and_log_bloat(ctx: &mut FileCtx<'_>) {
+    if !ctx.krate.is_hot {
+        return;
+    }
+    check_hot_crate_serde_derive(ctx);
+    check_hot_crate_tracing_debug(ctx);
+}
+
+fn check_hot_crate_serde_derive(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] || !is_outer_attr_start(tokens, i) {
+            i += 1;
+            continue;
+        }
+        let first_attr_line = tokens[i].line;
+        let mut cur = i;
+        while is_outer_attr_start(tokens, cur) {
+            let Some(close) = matching[cur + 1] else {
+                break;
+            };
+            let inner = &tokens[cur + 2..close];
+            let (has_ser, has_de) = attr_derives_serde(inner, tokens, matching, cur + 2);
+            let traits = match (has_ser, has_de) {
+                (true, true) => Some("Serialize, Deserialize"),
+                (true, false) => Some("Serialize"),
+                (false, true) => Some("Deserialize"),
+                (false, false) => None,
+            };
+            if let Some(traits) = traits {
+                ctx.emit(
+                    PerfRuleId::MacroAndLogBloat,
+                    tokens[cur].line,
+                    Some(first_attr_line),
+                    format!(
+                        "`#[derive({traits})]` in hot `opt-level = 3` crate `{}` inflates compile time and `.text` size; keep serde derives in cold wire/adapter crates",
+                        ctx.krate.name
+                    ),
+                );
+            }
+            cur = close + 1;
+        }
+        i = cur.max(i + 1);
+    }
+}
+
+fn attr_derives_serde(
+    inner: &[Token],
+    all_tokens: &[Token],
+    matching: &[Option<usize>],
+    inner_offset: usize,
+) -> (bool, bool) {
+    let mut has_ser = false;
+    let mut has_de = false;
+    for (rel, tok) in inner.iter().enumerate() {
+        if tok.kind == TokKind::Ident
+            && tok.text == "derive"
+            && inner
+                .get(rel + 1)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            let abs_open = inner_offset + rel + 1;
+            if let Some(abs_close) = matching[abs_open] {
+                for item in &all_tokens[abs_open + 1..abs_close] {
+                    if item.kind == TokKind::Ident {
+                        if item.text == "Serialize" {
+                            has_ser = true;
+                        } else if item.text == "Deserialize" {
+                            has_de = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (has_ser, has_de)
+}
+
+fn check_hot_crate_tracing_debug(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let imports_tracing = detect_tracing_imports(tokens, &ctx.lexed.in_test);
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        let matched = if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "tracing"
+            && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+            && tokens.get(i + 2).is_some_and(|t| t.kind == TokKind::Ident)
+            && tokens.get(i + 3).is_some_and(|t| t.text == "!")
+        {
+            Some((i + 2, i + 4))
+        } else if imports_tracing
+            && tokens[i].kind == TokKind::Ident
+            && matches!(
+                tokens[i].text.as_str(),
+                "trace" | "debug" | "info" | "warn" | "error" | "event"
+            )
+            && (i == 0 || !matches!(tokens[i - 1].text.as_str(), "::" | "."))
+            && tokens.get(i + 1).is_some_and(|t| t.text == "!")
+        {
+            Some((i, i + 2))
+        } else {
+            None
+        };
+
+        if let Some((macro_idx, open_idx)) = matched {
+            if tokens.get(open_idx).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace
+                )
+            }) {
+                if let Some(close_idx) = matching[open_idx] {
+                    let args = &tokens[open_idx + 1..close_idx];
+                    if tracing_args_use_debug_fmt(args) {
+                        let macro_name = tokens[macro_idx].text.as_str();
+                        let stmt_line = find_stmt_start_line(tokens, i);
+                        ctx.emit(
+                            PerfRuleId::MacroAndLogBloat,
+                            tokens[macro_idx].line,
+                            Some(stmt_line),
+                            format!(
+                                "`tracing::{macro_name}!(...?...)` pulls `fmt::Debug` formatting into hot `opt-level = 3` crate `{}`; log scalar fields (`id = ...`, `%name`) instead",
+                                ctx.krate.name
+                            ),
+                        );
+                    }
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn detect_tracing_imports(tokens: &[Token], in_test: &[bool]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if in_test[i] {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident && tokens[i].text == "use" {
+            let end = find_semi(tokens, i);
+            let slice = &tokens[i + 1..end];
+            if slice
+                .windows(2)
+                .any(|w| w[0].kind == TokKind::Ident && w[0].text == "tracing" && w[1].text == "::")
+            {
+                return true;
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn tracing_args_use_debug_fmt(args: &[Token]) -> bool {
+    let mut depth = 0usize;
+    for (idx, tok) in args.iter().enumerate() {
+        match tok.kind {
+            TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => depth += 1,
+            TokKind::CloseParen | TokKind::CloseBracket | TokKind::CloseBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            TokKind::Punct if depth == 0 && tok.text == "?" => {
+                let valid_before = idx == 0 || matches!(args[idx - 1].text.as_str(), "," | "=");
+                let valid_after = args.get(idx + 1).is_some_and(|t| {
+                    t.kind == TokKind::Ident
+                        || t.kind == TokKind::OpenParen
+                        || matches!(t.text.as_str(), "&" | "*")
+                });
+                if valid_before && valid_after {
+                    return true;
+                }
+            }
+            TokKind::Str
+                if depth == 0 && (tok.text.contains(":?}") || tok.text.contains(":#?}")) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// ============================================================================
 // Optional Deep Checks: `--asm`, `--llvm-lines`, `--type-sizes`
 // ============================================================================
 
@@ -4116,6 +5281,29 @@ fn join_tokens(tokens: &[Token]) -> String {
     out
 }
 
+fn skip_optional_turbofish(tokens: &[Token], mut idx: usize) -> usize {
+    if tokens.get(idx).is_some_and(|t| t.text == "::")
+        && tokens.get(idx + 1).is_some_and(|t| t.text == "<")
+    {
+        if let Some(end) = find_matching_angle(tokens, idx + 1) {
+            idx = end + 1;
+        }
+    }
+    idx
+}
+
+fn find_stmt_start_line(tokens: &[Token], idx: usize) -> usize {
+    let mut j = idx;
+    while j > 0 {
+        let prev = &tokens[j - 1];
+        if prev.text == ";" || prev.kind == TokKind::OpenBrace || prev.kind == TokKind::CloseBrace {
+            return tokens[j].line;
+        }
+        j -= 1;
+    }
+    tokens.first().map_or(1, |t| t.line)
+}
+
 fn is_rust_keyword(s: &str) -> bool {
     matches!(
         s,
@@ -4155,4 +5343,190 @@ fn is_rust_keyword(s: &str) -> bool {
             | "where"
             | "while"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(name: &str, is_hot: bool) -> CrateMeta {
+        CrateMeta {
+            name: name.to_owned(),
+            dir: PathBuf::from(format!("crates/{name}")),
+            is_hot,
+            is_shipped: true,
+        }
+    }
+
+    fn has(findings: &[Finding], rule: PerfRuleId) -> bool {
+        findings.iter().any(|f| f.rule == rule)
+    }
+
+    #[test]
+    fn parse_u128_literal_handles_radix_suffixes_and_underscores() {
+        assert_eq!(parse_u128_literal("0"), Some(0));
+        assert_eq!(parse_u128_literal("0_usize"), Some(0));
+        assert_eq!(parse_u128_literal("0x00"), Some(0));
+        assert_eq!(parse_u128_literal("999u64"), Some(999));
+        assert_eq!(parse_u128_literal("1_000"), Some(1_000));
+        assert_eq!(parse_u128_literal("0b1010"), Some(10));
+        assert_eq!(parse_u128_literal("0o10"), Some(8));
+        assert_eq!(parse_u128_literal("not_a_num"), None);
+    }
+
+    #[test]
+    fn storage_cache_index_crate_classification() {
+        for matched in [
+            "rk-store-api",
+            "rk-store-raft",
+            "rk-wal",
+            "rk-wal-nvme",
+            "rk-mvcc-cacher",
+            "rk-cacher",
+            "rk-raft-store",
+            "rk-raft-store-v2",
+            "rk-meta-soa",
+            "rk-etcd-shim",
+        ] {
+            assert!(
+                is_storage_cache_index_crate(matched),
+                "expected `{matched}` to be classified as storage/cache/index crate"
+            );
+        }
+        for other in [
+            "rk-stream",
+            "rk-metrics",
+            "rk-cni",
+            "rk-mount",
+            "rk-projected",
+            "xtask",
+        ] {
+            assert!(
+                !is_storage_cache_index_crate(other),
+                "expected `{other}` NOT to be classified as storage/cache/index crate"
+            );
+        }
+    }
+
+    #[test]
+    fn system_perf_rules_unit_smoke() {
+        let cold = meta("rk-cold", false);
+        let hot = meta("rk-meta-soa", true);
+        let path = Path::new("src/lib.rs");
+
+        // 2. tokio-builder-uncapped
+        assert_eq!(PerfRuleId::TokioBuilderUncapped.severity(), Severity::Error);
+        assert!(has(
+            &lint_source_snippet(
+                "fn f() { let _ = tokio::runtime::Builder::new_multi_thread().build(); }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::TokioBuilderUncapped
+        ));
+        assert!(!has(
+            &lint_source_snippet(
+                "fn f() { let _ = Builder::new_multi_thread().worker_threads(2).max_blocking_threads(8).build(); }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::TokioBuilderUncapped
+        ));
+
+        // 3. blocking-io-in-async
+        assert_eq!(PerfRuleId::BlockingIoInAsync.severity(), Severity::Error);
+        assert!(has(
+            &lint_source_snippet(
+                "async fn f() { let _ = std::fs::read(\"x\"); }",
+                &cold,
+                path
+            ),
+            PerfRuleId::BlockingIoInAsync
+        ));
+        assert!(!has(
+            &lint_source_snippet(
+                "async fn f(file: tokio::fs::File) { let _ = file.sync_all().await; }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::BlockingIoInAsync
+        ));
+
+        // 4. vec-front-shift
+        assert_eq!(PerfRuleId::VecFrontShift.severity(), Severity::Error);
+        assert!(has(
+            &lint_source_snippet("fn f(v: &mut Vec<u8>) { v.remove(0); }", &cold, path),
+            PerfRuleId::VecFrontShift
+        ));
+        assert!(!has(
+            &lint_source_snippet("fn f(v: &mut Vec<u8>) { v.swap_remove(0); }", &cold, path),
+            PerfRuleId::VecFrontShift
+        ));
+
+        // 5. fast-polling-timer
+        assert_eq!(PerfRuleId::FastPollingTimer.severity(), Severity::Warn);
+        assert!(has(
+            &lint_source_snippet(
+                "async fn f() { tokio::time::sleep(Duration::from_millis(50)).await; }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::FastPollingTimer
+        ));
+        assert!(!has(
+            &lint_source_snippet(
+                "async fn f() { tokio::time::sleep(Duration::from_millis(1000)).await; }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::FastPollingTimer
+        ));
+
+        // 6. spawn-in-loop
+        assert_eq!(PerfRuleId::SpawnInLoop.severity(), Severity::Warn);
+        assert!(has(
+            &lint_source_snippet(
+                "fn f() { for _ in 0..4 { tokio::spawn(async {}); } }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::SpawnInLoop
+        ));
+
+        // 7. unbounded-os-thread-stack
+        assert_eq!(
+            PerfRuleId::UnboundedOsThreadStack.severity(),
+            Severity::Warn
+        );
+        assert!(has(
+            &lint_source_snippet("fn f() { std::thread::spawn(|| {}); }", &cold, path),
+            PerfRuleId::UnboundedOsThreadStack
+        ));
+
+        // 8. bytes-slice-retention
+        assert_eq!(PerfRuleId::BytesSliceRetention.severity(), Severity::Warn);
+        assert!(has(
+            &lint_source_snippet(
+                "fn f(b: &Bytes) -> Bytes { b.slice(0..4) }",
+                &meta("rk-wal", false),
+                path,
+            ),
+            PerfRuleId::BytesSliceRetention
+        ));
+
+        // 9. macro-and-log-bloat
+        assert_eq!(PerfRuleId::MacroAndLogBloat.severity(), Severity::Warn);
+        assert!(has(
+            &lint_source_snippet("#[derive(Serialize)]\nstruct S { x: u32 }\n", &hot, path,),
+            PerfRuleId::MacroAndLogBloat
+        ));
+        assert!(has(
+            &lint_source_snippet(
+                "fn f(pod: &Pod) { tracing::debug!(?pod, \"ok\"); }",
+                &hot,
+                path,
+            ),
+            PerfRuleId::MacroAndLogBloat
+        ));
+    }
 }

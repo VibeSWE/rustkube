@@ -1512,3 +1512,723 @@ struct CountingAlloc;
     );
     assert!(rep_ok.is_ok(true));
 }
+
+// ============================================================================
+// System Rule 1: ban-unbounded-channels (clippy.toml disallowed-methods)
+// ============================================================================
+
+#[test]
+fn rule_ban_unbounded_channels() {
+    let root = repo_root();
+    let clippy_toml = fs::read_to_string(root.join("clippy.toml")).expect("read clippy.toml");
+    assert!(
+        clippy_toml.contains("disallowed-methods"),
+        "clippy.toml must configure `disallowed-methods`"
+    );
+    assert!(
+        clippy_toml.contains("tokio::sync::mpsc::unbounded_channel"),
+        "clippy.toml must ban tokio::sync::mpsc::unbounded_channel"
+    );
+    assert!(
+        clippy_toml.contains("std::sync::mpsc::channel"),
+        "clippy.toml must ban std::sync::mpsc::channel"
+    );
+    assert!(
+        clippy_toml.contains("reason ="),
+        "disallowed-methods entries must include clear reason strings"
+    );
+
+    let root_cargo = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    assert!(
+        root_cargo.contains("disallowed_methods = \"deny\""),
+        "root Cargo.toml must set `disallowed_methods = \"deny\"`"
+    );
+    let metrics_cargo = fs::read_to_string(root.join("crates/rk-metrics/Cargo.toml"))
+        .expect("read crates/rk-metrics/Cargo.toml");
+    assert!(
+        metrics_cargo.contains("disallowed_methods = \"deny\""),
+        "crates/rk-metrics/Cargo.toml must mirror `disallowed_methods = \"deny\"`"
+    );
+
+    // End-to-end check with clippy-driver when available: positive trigger, negative
+    // bounded `sync_channel`, and explicit `#[allow(clippy::disallowed_methods)]`.
+    let clippy_bin = std::env::var_os("RUSTC")
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(|d| d.join("clippy-driver")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("clippy-driver"));
+    if Command::new(&clippy_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let ws = TempWorkspace::new("ban-unbounded-channels");
+        let bad = ws.write(
+            "bad.rs",
+            "#![deny(clippy::disallowed_methods)]\npub fn f() { let _ = std::sync::mpsc::channel::<u32>(); }\n",
+        );
+        let good = ws.write(
+            "good.rs",
+            "#![deny(clippy::disallowed_methods)]\npub fn f() { let _ = std::sync::mpsc::sync_channel::<u32>(1); }\n",
+        );
+        let allowed = ws.write(
+            "allowed.rs",
+            "#![deny(clippy::disallowed_methods)]\n#[allow(clippy::disallowed_methods)]\npub fn f() { let _ = std::sync::mpsc::channel::<u32>(); }\n",
+        );
+
+        let run_clippy = |src: &Path, out: &str| {
+            Command::new(&clippy_bin)
+                .env("CLIPPY_CONF_DIR", &root)
+                .args(["--edition=2024", "--crate-type=lib"])
+                .arg(src)
+                .arg("-o")
+                .arg(ws.root.join(out))
+                .output()
+                .expect("run clippy-driver")
+        };
+
+        let bad_out = run_clippy(&bad, "bad.rlib");
+        assert!(
+            !bad_out.status.success(),
+            "std::sync::mpsc::channel must be denied by clippy.toml"
+        );
+        let stderr = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            stderr.contains("std::sync::mpsc::channel"),
+            "expected disallowed_methods diagnostic, got:\n{stderr}"
+        );
+
+        let good_out = run_clippy(&good, "good.rlib");
+        assert!(
+            good_out.status.success(),
+            "bounded sync_channel must pass: {}",
+            String::from_utf8_lossy(&good_out.stderr)
+        );
+
+        let allowed_out = run_clippy(&allowed, "allowed.rlib");
+        assert!(
+            allowed_out.status.success(),
+            "explicit #[allow(clippy::disallowed_methods)] must suppress: {}",
+            String::from_utf8_lossy(&allowed_out.stderr)
+        );
+    }
+}
+
+// ============================================================================
+// System Rule 2: tokio-builder-uncapped (ERROR)
+// ============================================================================
+
+#[test]
+fn rule_tokio_builder_uncapped() {
+    assert_eq!(PerfRuleId::TokioBuilderUncapped.severity(), Severity::Error);
+
+    // Positive: missing both, missing max_blocking_threads, missing worker_threads
+    let missing_both = r#"
+        fn start() {
+            let _rt = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+        }
+    "#;
+    assert!(has_rule(
+        &lint(missing_both, &cold_shipped_crate()),
+        PerfRuleId::TokioBuilderUncapped
+    ));
+
+    let missing_blocking = r#"
+        fn start() {
+            let _rt = Builder::new_multi_thread().worker_threads(4).enable_all().build();
+        }
+    "#;
+    assert!(has_rule(
+        &lint(missing_blocking, &cold_shipped_crate()),
+        PerfRuleId::TokioBuilderUncapped
+    ));
+
+    let missing_workers = r#"
+        fn start() {
+            let _rt = Builder::new_multi_thread().max_blocking_threads(16).build();
+        }
+    "#;
+    assert!(has_rule(
+        &lint(missing_workers, &cold_shipped_crate()),
+        PerfRuleId::TokioBuilderUncapped
+    ));
+
+    // Negative: both `.worker_threads(` and `.max_blocking_threads(` explicitly chained
+    let capped = r#"
+        fn start() {
+            let _rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .max_blocking_threads(16)
+                .enable_all()
+                .build();
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(capped, &cold_shipped_crate()),
+        PerfRuleId::TokioBuilderUncapped
+    ));
+
+    // Suppressed with non-empty reason (empty reason rejected)
+    let empty_sup = r#"
+        fn start() {
+            // PERF-ALLOW(tokio-builder-uncapped):
+            let _rt = Builder::new_multi_thread().build();
+        }
+    "#;
+    assert!(has_rule(
+        &lint(empty_sup, &cold_shipped_crate()),
+        PerfRuleId::TokioBuilderUncapped
+    ));
+
+    let suppressed = r#"
+        fn start() {
+            // PERF-ALLOW(tokio-builder-uncapped): benchmark harness uses full machine threads
+            let _rt = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &cold_shipped_crate()),
+        PerfRuleId::TokioBuilderUncapped
+    ));
+
+    // Skipped in #[cfg(test)]
+    let in_test = r#"
+        #[cfg(test)]
+        mod tests {
+            fn rt() { let _ = tokio::runtime::Builder::new_multi_thread().build(); }
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(in_test, &cold_shipped_crate()),
+        PerfRuleId::TokioBuilderUncapped
+    ));
+}
+
+// ============================================================================
+// System Rule 3: blocking-io-in-async (ERROR)
+// ============================================================================
+
+#[test]
+fn rule_blocking_io_in_async() {
+    assert_eq!(PerfRuleId::BlockingIoInAsync.severity(), Severity::Error);
+
+    // Positive: std::fs::, std::thread::sleep, .sync_all(), .sync_data() in async fn
+    let bad = r#"
+        use std::fs;
+        use std::thread;
+        async fn serve(f: &std::fs::File) {
+            let _ = std::fs::read("a");
+            let _ = fs::write("b", b"x");
+            std::thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_secs(1));
+            let _ = f.sync_all();
+            let _ = f.sync_data();
+        }
+    "#;
+    let hits = lint(bad, &cold_shipped_crate())
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::BlockingIoInAsync)
+        .count();
+    assert_eq!(hits, 6, "all 6 blocking-io-in-async patterns must trigger");
+
+    // Positive: async move block
+    let bad_block = r#"
+        fn spawn_bad() {
+            let _fut = async move {
+                let _ = std::fs::read_to_string("cfg.toml");
+            };
+        }
+    "#;
+    assert!(has_rule(
+        &lint(bad_block, &cold_shipped_crate()),
+        PerfRuleId::BlockingIoInAsync
+    ));
+
+    // Negative: sync fn, async tokio::fs::File::sync_all().await, spawn_blocking offload
+    let safe = r#"
+        fn sync_helper(f: &std::fs::File) {
+            let _ = std::fs::read("a");
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = f.sync_all();
+        }
+
+        async fn async_safe(tf: &tokio::fs::File) {
+            let _ = tokio::fs::read("a").await;
+            let _ = tf.sync_all().await;
+            let _ = tf.sync_data().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::read("a");
+                std::thread::sleep(Duration::from_secs(1));
+            })
+            .await;
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(safe, &cold_shipped_crate()),
+        PerfRuleId::BlockingIoInAsync
+    ));
+
+    // Suppressed both inline and on async fn
+    let suppressed = r#"
+        // PERF-ALLOW(blocking-io-in-async): one-time startup config load before serving
+        async fn boot() {
+            let _ = std::fs::read("boot.toml");
+        }
+
+        async fn flush(f: &std::fs::File) {
+            // PERF-ALLOW(blocking-io-in-async): graceful shutdown drain
+            let _ = f.sync_all();
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &cold_shipped_crate()),
+        PerfRuleId::BlockingIoInAsync
+    ));
+}
+
+// ============================================================================
+// System Rule 4: vec-front-shift (ERROR)
+// ============================================================================
+
+#[test]
+fn rule_vec_front_shift() {
+    assert_eq!(PerfRuleId::VecFrontShift.severity(), Severity::Error);
+
+    let bad = r#"
+        fn shift(v: &mut Vec<u32>) {
+            let _ = v.remove(0);
+            let _ = v.remove(0usize);
+            v.insert(0, 42);
+        }
+    "#;
+    let hits = lint(bad, &cold_shipped_crate())
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::VecFrontShift)
+        .count();
+    assert_eq!(hits, 3);
+
+    // Negative: swap_remove(0), pop_front(), map.remove(&0), non-zero index
+    let safe = r#"
+        fn ok(v: &mut Vec<u32>, q: &mut VecDeque<u32>, m: &mut BTreeMap<u32, u32>) {
+            let _ = v.swap_remove(0);
+            let _ = q.pop_front();
+            let _ = m.remove(&0);
+            let _ = v.remove(1);
+            v.insert(1, 99);
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(safe, &cold_shipped_crate()),
+        PerfRuleId::VecFrontShift
+    ));
+
+    // Suppressed for non-Vec map keyed by 0 (empty reason rejected)
+    let empty_sup = r#"
+        fn map_put(m: &mut BTreeMap<u32, u32>) {
+            // PERF-ALLOW(vec-front-shift):
+            m.insert(0, 1);
+        }
+    "#;
+    assert!(has_rule(
+        &lint(empty_sup, &cold_shipped_crate()),
+        PerfRuleId::VecFrontShift
+    ));
+
+    let suppressed = r#"
+        fn map_put(m: &mut BTreeMap<u32, u32>) {
+            // PERF-ALLOW(vec-front-shift): BTreeMap keyed by u32 0, not a Vec
+            m.insert(0, 1);
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &cold_shipped_crate()),
+        PerfRuleId::VecFrontShift
+    ));
+
+    // Skipped in #[cfg(test)]
+    let in_test = r#"
+        #[cfg(test)]
+        mod tests {
+            fn t(v: &mut Vec<u8>) { v.remove(0); v.insert(0, 1); }
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(in_test, &cold_shipped_crate()),
+        PerfRuleId::VecFrontShift
+    ));
+}
+
+// ============================================================================
+// System Rule 5: fast-polling-timer (WARN)
+// ============================================================================
+
+#[test]
+fn rule_fast_polling_timer() {
+    assert_eq!(PerfRuleId::FastPollingTimer.severity(), Severity::Warn);
+
+    let bad = r#"
+        async fn poll(us: u64) {
+            let _iv = tokio::time::interval(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sleep(Duration::from_micros(500)).await;
+            sleep(Duration::from_micros(us)).await;
+            interval(Duration::from_nanos(100));
+        }
+    "#;
+    let hits = lint(bad, &cold_shipped_crate())
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::FastPollingTimer)
+        .count();
+    assert_eq!(hits, 5);
+
+    // Negative: >= 1s intervals/sleeps, Duration::from_secs, dynamic from_millis
+    let safe = r#"
+        async fn slow(ms: u64) {
+            let _iv = tokio::time::interval(Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            tokio::time::sleep(Duration::from_micros(1_000_000)).await;
+            tokio::time::sleep(Duration::from_nanos(1_000_000_000)).await;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(safe, &cold_shipped_crate()),
+        PerfRuleId::FastPollingTimer
+    ));
+
+    // Suppressed
+    let suppressed = r#"
+        async fn backoff() {
+            // PERF-ALLOW(fast-polling-timer): transient accept error backoff
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &cold_shipped_crate()),
+        PerfRuleId::FastPollingTimer
+    ));
+}
+
+// ============================================================================
+// System Rule 6: spawn-in-loop (WARN)
+// ============================================================================
+
+#[test]
+fn rule_spawn_in_loop() {
+    assert_eq!(PerfRuleId::SpawnInLoop.severity(), Severity::Warn);
+
+    let bad = r#"
+        async fn fanout(xs: &[u32]) {
+            for &x in xs {
+                tokio::spawn(async move { let _ = x; });
+            }
+            let mut n = 0;
+            while n < 4 {
+                tokio::task::spawn(async {});
+                n += 1;
+            }
+            loop {
+                for _ in 0..2 {
+                    tokio::spawn(async {});
+                }
+                break;
+            }
+        }
+    "#;
+    // Nested loop must emit exactly 1 finding (total 3 across the 3 spawn sites).
+    let hits = lint(bad, &cold_shipped_crate())
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::SpawnInLoop)
+        .count();
+    assert_eq!(hits, 3);
+
+    // Negative: spawn outside loop
+    let outside = r#"
+        fn start() {
+            tokio::spawn(async {});
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(outside, &cold_shipped_crate()),
+        PerfRuleId::SpawnInLoop
+    ));
+
+    // Suppressed (both on spawn line and loop header)
+    let suppressed = r#"
+        async fn accept_loop() {
+            loop {
+                // PERF-ALLOW(spawn-in-loop): TCP accept loop spawns one task per connection
+                tokio::spawn(async {});
+                break;
+            }
+            // PERF-ALLOW(spawn-in-loop): fixed startup worker pool (4 workers)
+            for _ in 0..4 {
+                tokio::spawn(async {});
+            }
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &cold_shipped_crate()),
+        PerfRuleId::SpawnInLoop
+    ));
+}
+
+// ============================================================================
+// System Rule 7: unbounded-os-thread-stack (WARN)
+// ============================================================================
+
+#[test]
+fn rule_unbounded_os_thread_stack() {
+    assert_eq!(
+        PerfRuleId::UnboundedOsThreadStack.severity(),
+        Severity::Warn
+    );
+
+    let bad = r#"
+        use std::thread;
+        fn launch() {
+            std::thread::spawn(|| {});
+            thread::spawn(|| {});
+        }
+    "#;
+    let hits = lint(bad, &cold_shipped_crate())
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::UnboundedOsThreadStack)
+        .count();
+    assert_eq!(hits, 2);
+
+    // Negative: explicit thread::Builder::new().stack_size(...).spawn(...) & Command::spawn()
+    let safe = r#"
+        use std::thread;
+        fn launch() {
+            let _ = thread::Builder::new()
+                .name("wal".to_owned())
+                .stack_size(256 * 1024)
+                .spawn(|| {});
+            let _ = std::process::Command::new("true").spawn();
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(safe, &cold_shipped_crate()),
+        PerfRuleId::UnboundedOsThreadStack
+    ));
+
+    // Suppressed
+    let suppressed = r#"
+        fn launch() {
+            // PERF-ALLOW(unbounded-os-thread-stack): recursive parser needs default stack
+            std::thread::spawn(|| {});
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &cold_shipped_crate()),
+        PerfRuleId::UnboundedOsThreadStack
+    ));
+}
+
+// ============================================================================
+// System Rule 8: bytes-slice-retention (WARN)
+// ============================================================================
+
+#[test]
+fn rule_bytes_slice_retention() {
+    assert_eq!(PerfRuleId::BytesSliceRetention.severity(), Severity::Warn);
+
+    let storage_crate = CrateMeta {
+        name: "rk-wal".to_owned(),
+        dir: PathBuf::from("crates/rk-wal"),
+        is_hot: false,
+        is_shipped: true,
+    };
+    let non_storage_crate = CrateMeta {
+        name: "rk-stream".to_owned(),
+        dir: PathBuf::from("crates/rk-stream"),
+        is_hot: false,
+        is_shipped: true,
+    };
+
+    let bad = r#"
+        fn extract(buf: &Bytes, sub: &[u8]) -> (Bytes, Bytes) {
+            (buf.slice(0..16), buf.slice_ref(sub))
+        }
+    "#;
+    let hits = lint(bad, &storage_crate)
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::BytesSliceRetention)
+        .count();
+    assert_eq!(hits, 2);
+
+    // Negative: non-storage crate is exempt
+    assert!(!has_rule(
+        &lint(bad, &non_storage_crate),
+        PerfRuleId::BytesSliceRetention
+    ));
+
+    // Negative: detached via `.to_vec()`, `copy_from_slice`, or `.capacity()` check
+    let safe = r#"
+        fn detached_vec(buf: &Bytes) -> Bytes {
+            Bytes::from(buf.slice(0..16).to_vec())
+        }
+
+        fn guarded_copy(buf: &Bytes) -> Bytes {
+            if buf.len() > 64 {
+                return Bytes::copy_from_slice(&buf[0..16]);
+            }
+            buf.slice(0..16)
+        }
+
+        fn guarded_capacity(buf: &Bytes) -> Bytes {
+            if buf.capacity() > 4096 {
+                return buf.slice(0..16);
+            }
+            buf.slice(0..16)
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(safe, &storage_crate),
+        PerfRuleId::BytesSliceRetention
+    ));
+
+    // Suppressed
+    let suppressed = r#"
+        fn view(buf: &Bytes) -> Bytes {
+            // PERF-ALLOW(bytes-slice-retention): transient view dropped before frame returns
+            buf.slice(0..16)
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &storage_crate),
+        PerfRuleId::BytesSliceRetention
+    ));
+}
+
+// ============================================================================
+// System Rule 9: macro-and-log-bloat (WARN)
+// ============================================================================
+
+#[test]
+fn rule_macro_and_log_bloat() {
+    assert_eq!(PerfRuleId::MacroAndLogBloat.severity(), Severity::Warn);
+
+    // Positive: serde derives + tracing::*!(...?...) in hot crate
+    let bad = r#"
+        use tracing::debug;
+
+        #[derive(Debug, Serialize, Deserialize)]
+        struct HotPayload { id: u64 }
+
+        #[cfg_attr(feature = "json", derive(serde::Serialize))]
+        struct CfgPayload { id: u64 }
+
+        fn log_hot(pod: &HotPayload) {
+            tracing::debug!(?pod, "scheduled");
+            tracing::info!(pod = ?pod, "updated");
+            tracing::trace!(?pod);
+            tracing::warn!("pod={:?}", pod);
+            tracing::error!(?pod, "failed");
+            debug!(?pod, "imported");
+        }
+    "#;
+    let hits = lint(bad, &hot_crate())
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::MacroAndLogBloat)
+        .count();
+    assert_eq!(
+        hits, 8,
+        "2 serde derives + 6 tracing Debug logs must trigger"
+    );
+
+    // Negative: cold crate is exempt
+    assert!(!has_rule(
+        &lint(bad, &cold_shipped_crate()),
+        PerfRuleId::MacroAndLogBloat
+    ));
+
+    // Negative: non-serde derives, scalar/Display tracing, try `?` operator, URL `?`
+    let safe = r#"
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        struct HotRow { id: u64 }
+
+        fn log_clean(id: u64, name: &str) -> Result<(), ()> {
+            tracing::debug!(id, name = %name, "scheduled");
+            tracing::info!(n = count()?, "counted");
+            tracing::warn!("url=/api/v1/pods?watch=true");
+            Ok(())
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(safe, &hot_crate()),
+        PerfRuleId::MacroAndLogBloat
+    ));
+
+    // Suppressed
+    let suppressed = r#"
+        // PERF-ALLOW(macro-and-log-bloat): cold diagnostic dump struct
+        #[derive(Serialize, Deserialize)]
+        struct Dump { id: u64 }
+
+        fn log_sup(d: &Dump) {
+            // PERF-ALLOW(macro-and-log-bloat): guarded behind cold error branch
+            tracing::error!(?d, "fatal");
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(suppressed, &hot_crate()),
+        PerfRuleId::MacroAndLogBloat
+    ));
+
+    // Skipped in #[cfg(test)]
+    let in_test = r#"
+        #[cfg(test)]
+        mod tests {
+            #[derive(Serialize, Deserialize)]
+            struct Fixture { id: u64 }
+            fn t(f: &Fixture) { tracing::debug!(?f, "fixture"); }
+        }
+    "#;
+    assert!(!has_rule(
+        &lint(in_test, &hot_crate()),
+        PerfRuleId::MacroAndLogBloat
+    ));
+}
+
+#[test]
+fn cli_enforces_new_blocking_system_rules_and_strict_advisories() {
+    let ws = TempWorkspace::new("sys-rules-cli");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/rk-sys-err"]
+"#,
+    );
+    ws.write(
+        "crates/rk-sys-err/Cargo.toml",
+        "[package]\nname = \"rk-sys-err\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws.write(
+        "crates/rk-sys-err/src/lib.rs",
+        r#"
+pub fn bad_rt() {
+    let _ = tokio::runtime::Builder::new_multi_thread().build();
+}
+pub async fn bad_io() {
+    let _ = std::fs::read("x");
+}
+pub fn bad_vec(v: &mut Vec<u8>) {
+    let _ = v.remove(0);
+}
+"#,
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["perf-lint", "--root"])
+        .arg(&ws.root)
+        .output()
+        .expect("run perf-lint on sys-rules-cli");
+    assert!(!out.status.success(), "blocking system rules must fail CLI");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("tokio-builder-uncapped"));
+    assert!(stderr.contains("blocking-io-in-async"));
+    assert!(stderr.contains("vec-front-shift"));
+}
