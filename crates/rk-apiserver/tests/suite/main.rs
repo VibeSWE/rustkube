@@ -37,6 +37,10 @@
 //!   resourceVersions checked against the merge input, Service `/status`
 //!   finalization, `/scale` namespace / ownership / timestamps, upstream
 //!   `/status` metadata strategies, escaped `managedFields: []`).
+//! * [`discovery_openapi`] — legacy + aggregated (v2) discovery and OpenAPI
+//!   v2 / v3 serving: negotiation, ETag / `304`, gzip, gnostic protobuf,
+//!   `?hash=` caching, `openapi.gz` bundles, live catalog invalidation and
+//!   non-resource RBAC.
 
 #![allow(
     clippy::unwrap_used,
@@ -55,6 +59,7 @@
 mod common;
 mod compat;
 mod conformance;
+mod discovery_openapi;
 mod http;
 mod loopback;
 mod r3;

@@ -41,6 +41,8 @@ fn send_as(
         identity: id,
         user_agent,
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     }));
     let RestReply::Response(r) = reply else {
         panic!("unexpected streaming reply");
@@ -437,6 +439,8 @@ fn managed_fields_survive_protobuf() {
         identity: &admin(),
         user_agent: "",
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     }));
     let RestReply::Response(r) = r else {
         panic!("unexpected reply");

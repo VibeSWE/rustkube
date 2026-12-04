@@ -14,6 +14,10 @@
 //!   (`status`, `scale`, `binding`, `eviction` with PDBs,
 //!   `namespaces/finalize`). Authentication, authorization and admission
 //!   are pluggable and allow-all by default.
+//! * [`catalog`] — the live served-API catalog (generation-stamped
+//!   snapshots) behind legacy [`discovery`], KEP-3352 [`aggregated`]
+//!   discovery and [`openapi`] v2 / v3 (built-in or an external
+//!   `openapi.gz` bundle, ETag / `304`, gzip, gnostic protobuf).
 //! * [`rest`] — the transport-neutral REST layer (routing, negotiation of
 //!   JSON / protobuf / Table / `PartialObjectMetadata`, `fieldValidation`,
 //!   PATCH) shared by the in-process [`loopback::LoopbackClient`]
@@ -32,12 +36,16 @@
 )]
 
 pub mod admission;
+pub mod aggregated;
 pub mod alloc;
 pub mod auth;
+pub mod catalog;
 pub mod discovery;
 pub mod error;
+pub mod httpcache;
 pub mod kind;
 pub mod loopback;
+pub mod openapi;
 pub mod patch;
 pub mod pipeline;
 pub mod rbac;
@@ -54,10 +62,14 @@ pub use auth::{
     BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
     ImpersonationRequest,
 };
+pub use catalog::{
+    ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo, SubresourceInfo, VersionInfo,
+};
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
 pub use kind::ApiKind;
 pub use loopback::{LoopbackClient, LoopbackWatch};
+pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
     ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, SystemClock, UpdateMode,
     WriteOpts,

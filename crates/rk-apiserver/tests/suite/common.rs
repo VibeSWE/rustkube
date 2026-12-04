@@ -124,6 +124,8 @@ where
         identity: &id,
         user_agent: "",
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     }))
 }
 
@@ -148,6 +150,8 @@ where
         identity: id,
         user_agent: "",
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     }))
 }
 

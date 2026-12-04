@@ -29,6 +29,7 @@ use rk_wire::{
     WireFormat,
 };
 
+use crate::aggregated::{self, Root, RootChoice};
 use crate::auth::{AuthzAttributes, check};
 use crate::discovery::{self, Health};
 use crate::error::{ApiError, ApiResult};
@@ -67,6 +68,12 @@ pub struct RestRequest<'a> {
     /// Return LIST / DELETECOLLECTION results as individually encoded items
     /// ([`RestReply::List`]) instead of one `<Kind>List` (Loopback).
     pub raw_items: bool,
+    /// `If-None-Match` (`""` = absent): conditional GET of discovery and
+    /// OpenAPI documents.
+    pub if_none_match: &'a str,
+    /// `Accept-Encoding` (`""` = absent): gzip content-coding of large
+    /// discovery / OpenAPI documents.
+    pub accept_encoding: &'a str,
 }
 
 /// A complete (non-streaming) response.
@@ -84,6 +91,9 @@ pub struct RestResponse {
     pub resource_version: String,
     /// The body is a `metav1.Status`.
     pub is_status: bool,
+    /// Extra response headers (`ETag`, `Vary`, `Cache-Control`,
+    /// `Content-Encoding`, `Location`, `Expires`).
+    pub headers: Vec<(&'static str, String)>,
 }
 
 /// One individually encoded list item.
@@ -782,7 +792,22 @@ where
         self.authorize_path(info, req)?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
+                if let Some(r) = read_only(info, req) {
+                    return Ok(r);
+                }
                 return Ok(text(200, discovery::version_json(), "application/json"));
+            }
+            NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3 => {
+                if let Some(r) = read_only(info, req) {
+                    return Ok(r);
+                }
+                let snap = self.catalog.snapshot();
+                let r = if info.non_resource == NonResourcePath::OpenApiV2 {
+                    crate::openapi::serve_v2(&snap, req)?
+                } else {
+                    crate::openapi::serve_v3(&snap, info.path, req)?
+                };
+                return Ok(RestReply::Response(r));
             }
             NonResourcePath::Healthz => (Health::Healthz, "/healthz"),
             NonResourcePath::Livez => (Health::Livez, "/livez"),
@@ -794,18 +819,52 @@ where
         Ok(text(code, body, "text/plain; charset=utf-8"))
     }
 
+    /// Legacy and (for `/api`, `/apis`) KEP-3352 aggregated discovery over
+    /// the current catalog snapshot; every response varies on `Accept`.
     fn discovery(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
         self.authorize_path(info, req)?;
-        let n = negotiate(req.accept, EndpointKind::Other)?;
-        let pretty = n.pretty() || info.query.pretty();
-        match (info.api_prefix, info.api_group, info.api_version) {
-            ("api", _, "") => message_reply(n, pretty, 200, &discovery::api_versions()),
-            ("api", _, v) => message_reply(n, pretty, 200, &discovery::resource_list("", v)?),
-            ("apis", "", _) => message_reply(n, pretty, 200, &discovery::group_list()),
-            ("apis", g, "") => message_reply(n, pretty, 200, &discovery::group(g)?),
-            ("apis", g, v) => message_reply(n, pretty, 200, &discovery::resource_list(g, v)?),
-            _ => Err(ApiError::route_not_found()),
+        if let Some(r) = read_only(info, req) {
+            return Ok(r);
         }
+        let snap = self.catalog.snapshot();
+        let root = match (info.api_prefix, info.api_group, info.api_version) {
+            ("api", _, "") => Some(Root::Api),
+            ("apis", "", _) => Some(Root::Apis),
+            _ => None,
+        };
+        let n = match root {
+            Some(root) => match aggregated::negotiate_root(req.accept)? {
+                RootChoice::AggregatedJson => {
+                    return Ok(RestReply::Response(aggregated::serve(
+                        &snap, root, false, req,
+                    )));
+                }
+                RootChoice::AggregatedProtobuf => {
+                    return Ok(RestReply::Response(aggregated::serve(
+                        &snap, root, true, req,
+                    )));
+                }
+                RootChoice::Legacy(n) => n,
+            },
+            None => negotiate(req.accept, EndpointKind::Other)?,
+        };
+        let pretty = n.pretty() || info.query.pretty();
+        let mut reply = match (info.api_prefix, info.api_group, info.api_version) {
+            ("api", _, "") => message_reply(n, pretty, 200, &discovery::api_versions_of(&snap)),
+            ("api", _, v) => {
+                message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, "", v)?)
+            }
+            ("apis", "", _) => message_reply(n, pretty, 200, &discovery::group_list_of(&snap)),
+            ("apis", g, "") => message_reply(n, pretty, 200, &discovery::group_of(&snap, g)?),
+            ("apis", g, v) => {
+                message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, g, v)?)
+            }
+            _ => Err(ApiError::route_not_found()),
+        }?;
+        if let RestReply::Response(r) = &mut reply {
+            r.headers.push(("Vary", "Accept".to_owned()));
+        }
+        Ok(reply)
     }
 
     async fn resource(
@@ -1036,6 +1095,7 @@ where
             warnings,
             resource_version: obj.meta().resource_version.clone(),
             is_status: false,
+            headers: Vec::new(),
         }))
     }
 
@@ -1367,6 +1427,35 @@ where
     }
 }
 
+/// Whether PATCH accepts server-side apply (`application/apply-patch+yaml`).
+/// The OpenAPI patch contract is derived from [`PATCH_MEDIA_TYPES`], so it can
+/// never advertise more than [`patch_kind`] accepts.
+pub const SERVER_SIDE_APPLY: bool = true;
+
+/// Every PATCH `Content-Type` [`patch_kind`] accepts, in upstream
+/// OpenAPI `consumes` order.
+pub const PATCH_MEDIA_TYPES: [&str; 4] = [
+    "application/json-patch+json",
+    "application/merge-patch+json",
+    "application/strategic-merge-patch+json",
+    "application/apply-patch+yaml",
+];
+
+/// `405 Method Not Allowed` (`Allow: GET, HEAD`) for the read-only
+/// discovery, `/version` and OpenAPI documents, decided **after**
+/// authorization so an unauthorized caller still gets `403`.
+fn read_only(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> Option<RestReply> {
+    if matches!(req.method, Method::Get | Method::Head) {
+        return None;
+    }
+    let mut r = error_response(
+        req.accept,
+        &ApiError::method_not_supported(crate::error::gr("", ""), info.verb.as_str()),
+    );
+    r.headers.push(("Allow", "GET, HEAD".to_owned()));
+    Some(RestReply::Response(r))
+}
+
 /// Parses a non-empty decimal `u64` resourceVersion (upstream
 /// `APIObjectVersioner.ObjectResourceVersion`, `api_object_versioner.go:83`:
 /// `strconv.ParseUint(version, 10, 64)` — ASCII digits only, no `+`/`-`).
@@ -1497,5 +1586,19 @@ mod tests {
             let err = check_apply_rv(cm, "cm", Some(bad), Revision(7)).unwrap_err();
             assert_eq!(err.code(), 409, "{bad}: {err:?}");
         }
+    }
+
+    #[test]
+    fn patch_contract_matches_handler() {
+        for ct in PATCH_MEDIA_TYPES {
+            assert!(patch_kind(ct).is_ok(), "{ct}");
+        }
+        assert_eq!(
+            patch_kind("application/apply-patch+yaml").is_ok(),
+            SERVER_SIDE_APPLY
+        );
+        assert!(PATCH_MEDIA_TYPES.contains(&"application/apply-patch+yaml"));
+        assert!(patch_kind("application/apply-patch+cbor").is_err());
+        assert!(!PATCH_MEDIA_TYPES.contains(&"application/apply-patch+cbor"));
     }
 }

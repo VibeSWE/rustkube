@@ -34,6 +34,8 @@ rk-authz-eval.workspace = true
 rk-ssa.workspace = true
 bytes.workspace = true
 base64 = "0.22"
+# `openapi.gz` bundles (bounded decompression) + gzip content-coding.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ring = "0.17"
 serde_json.workspace = true
 # HTTP/1.1 + HTTP/2 ingress (already locked via rk-etcd-shim / rustkube-oci).

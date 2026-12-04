@@ -202,6 +202,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// commit (fairness only: cross-pipeline safety comes from the atomic
     /// conditional `batch_txn`, see [`crate::alloc`]).
     pub(crate) svc_alloc: tokio::sync::Mutex<()>,
+    /// Served-API catalog behind discovery and OpenAPI.
+    pub(crate) catalog: crate::catalog::ApiCatalog,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -307,7 +309,22 @@ impl<S: KvStore> ApiPipeline<S> {
             rng: SystemRandom::new(),
             ready: AtomicBool::new(true),
             svc_alloc: tokio::sync::Mutex::new(()),
+            catalog: crate::catalog::ApiCatalog::builtin(),
         }
+    }
+
+    /// Serves OpenAPI from an external `openapi.gz` bundle (pruned to the
+    /// served catalog).
+    #[must_use]
+    pub fn with_openapi_bundle(self, bundle: crate::openapi::OpenApiBundle) -> Self {
+        self.catalog.set_openapi_bundle(Some(bundle));
+        self
+    }
+
+    /// The live served-API catalog (install / uninstall group-versions to
+    /// update discovery and OpenAPI; ETags rotate automatically).
+    pub fn catalog(&self) -> &crate::catalog::ApiCatalog {
+        &self.catalog
     }
 
     /// Replaces the configuration.

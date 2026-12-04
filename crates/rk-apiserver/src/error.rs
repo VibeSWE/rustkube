@@ -343,6 +343,15 @@ impl ApiError {
     }
 }
 
+impl Clone for ApiError {
+    fn clone(&self) -> Self {
+        Self(Box::new(Inner {
+            status: self.0.status.clone(),
+            race: self.0.race,
+        }))
+    }
+}
+
 impl fmt::Debug for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiError")

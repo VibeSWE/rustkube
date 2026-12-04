@@ -204,6 +204,8 @@ where
             identity,
             user_agent: &ctx.user_agent,
             raw_items,
+            if_none_match: "",
+            accept_encoding: "",
         };
         self.pipeline.handle(&req).await
     }

@@ -268,6 +268,8 @@ pub(crate) fn poll_once_then_drop<S: KvStore>(
         identity: &id,
         user_agent: "",
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     };
     let fut = pin!(a.handle(&r));
     let mut cx = Context::from_waker(Waker::noop());

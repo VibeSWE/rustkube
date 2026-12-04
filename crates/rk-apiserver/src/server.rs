@@ -16,6 +16,16 @@
 //! * Watch frames are sent with backpressure, but every `send` races the
 //!   watch deadline (`timeoutSeconds`) and server shutdown, so a stalled
 //!   client can never pin the pump task.
+//! * Discovery / OpenAPI documents answer `If-None-Match` with `304` and
+//!   carry their `ETag` / `Vary` / `Cache-Control` / `Content-Encoding`
+//!   headers ([`RestResponse::headers`](crate::rest::RestResponse)).
+//! * List-valued request headers (`Accept`, `Accept-Encoding`,
+//!   `If-None-Match`) sent as several field lines are combined with `, `
+//!   (RFC 9110 §5.3) before negotiation.
+//! * `HEAD` answers carry the `Content-Length` of the `GET` representation
+//!   but an empty body ([`ResBody::Empty`], so no DATA frame is ever sent
+//!   over HTTP/2); `304 Not Modified` has no body and no synthesized
+//!   `Content-Length: 0`.
 //! * Graceful shutdown flips `/readyz` to failing (upstream
 //!   `[-]shutdown failed: reason withheld`, `500`) while `/livez` and
 //!   `/healthz` stay `200`, stops accepting and drains every connection
@@ -113,13 +123,17 @@ impl TlsConfig {
     }
 }
 
-/// Response body: a complete buffer or a bounded watch-frame channel.
+/// Response body: a complete buffer, a bounded watch-frame channel, or no
+/// body at all.
 #[derive(Debug)]
 pub enum ResBody {
     /// Complete body (taken on first poll).
     Full(Option<Bytes>),
     /// Streamed watch frames.
     Stream(mpsc::Receiver<Bytes>),
+    /// No body, and no exact size hint: hyper neither sends DATA nor
+    /// synthesizes `Content-Length` (`HEAD`, `304`).
+    Empty,
 }
 
 impl Body for ResBody {
@@ -133,18 +147,19 @@ impl Body for ResBody {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::Empty => Poll::Ready(None),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, Self::Full(None))
+        matches!(self, Self::Full(None) | Self::Empty)
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
-            Self::Stream(_) => SizeHint::default(),
+            Self::Stream(_) | Self::Empty => SizeHint::default(),
         }
     }
 }
@@ -382,6 +397,25 @@ fn header(req: &Request<Incoming>, name: http::header::HeaderName) -> &str {
         .unwrap_or("")
 }
 
+/// A list-valued header (`#element` ABNF): every field line joined with
+/// `, ` (RFC 9110 §5.3); non-visible-ASCII lines are skipped.
+fn header_list(req: &Request<Incoming>, name: &http::header::HeaderName) -> String {
+    let mut out = String::new();
+    for v in req.headers().get_all(name) {
+        let Ok(v) = v.to_str() else {
+            continue;
+        };
+        if v.trim().is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(v);
+    }
+    out
+}
+
 /// `Warning: 299 - "<text>"` value.
 fn warning_value(msg: &str) -> Option<HeaderValue> {
     let mut v = String::with_capacity(msg.len() + 10);
@@ -400,11 +434,36 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&v).ok()
 }
 
-fn full(r: RestResponse) -> Response<ResBody> {
-    let mut resp = Response::new(ResBody::Full(Some(Bytes::from(r.body))));
+/// Converts a pipeline response; `head` answers a `HEAD` request (body
+/// dropped, the `GET` representation's `Content-Length` kept). **Every**
+/// response of [`handle`] — early authentication (`401`), impersonation
+/// (`403`) and body-read errors included — goes through here, so a `HEAD`
+/// never sends a body (no HTTP/2 DATA frame) whatever its status.
+fn build(r: RestResponse, head: bool) -> Response<ResBody> {
+    let not_modified = r.code == 304;
+    let len = r.body.len();
+    let body = if not_modified || head {
+        ResBody::Empty
+    } else {
+        ResBody::Full(Some(Bytes::from(r.body)))
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let h = resp.headers_mut();
-    h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
+    if head && !not_modified && r.code != 204 {
+        h.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    if !r.content_type.is_empty() {
+        h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
+    }
+    for (name, value) in &r.headers {
+        if let (Ok(n), Ok(v)) = (
+            http::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            h.append(n, v);
+        }
+    }
     // At most as many `Warning` headers as the decoders retain diagnostics.
     for w in r.warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
         if let Some(v) = warning_value(w) {
@@ -468,9 +527,12 @@ where
         .uri()
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
-    let accept = header(&req, http::header::ACCEPT).to_owned();
+    let head = method == Method::Head;
+    let accept = header_list(&req, &http::header::ACCEPT);
     let content_type = header(&req, CONTENT_TYPE).to_owned();
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
+    let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
+    let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
     let authorization = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -488,10 +550,13 @@ where
         // non-ASCII UTF-8 (`Renée`) is accepted like Go's string headers;
         // `HeaderValue::to_str` would reject it.
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            return full(error_response(
-                &accept,
-                &ApiError::bad_request(format!("invalid {name} header value")),
-            ));
+            return build(
+                error_response(
+                    &accept,
+                    &ApiError::bad_request(format!("invalid {name} header value")),
+                ),
+                head,
+            );
         };
         imp.add_header(name, v);
     }
@@ -503,13 +568,13 @@ where
         Ok(i) if imp.is_empty() => i,
         Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
             Ok(i) => i,
-            Err(e) => return full(error_response(&accept, &e)),
+            Err(e) => return build(error_response(&accept, &e), head),
         },
-        Err(e) => return full(error_response(&accept, &e)),
+        Err(e) => return build(error_response(&accept, &e), head),
     };
     let body = match read_body(req).await {
         Ok(b) => b,
-        Err(e) => return full(error_response(&accept, &e)),
+        Err(e) => return build(error_response(&accept, &e), head),
     };
     let rest = RestRequest {
         method,
@@ -520,13 +585,18 @@ where
         identity: &identity,
         user_agent: &user_agent,
         raw_items: false,
+        if_none_match: &if_none_match,
+        accept_encoding: &accept_encoding,
     };
     match shared.pipeline.handle(&rest).await {
-        RestReply::Response(r) => full(r),
-        RestReply::List(_) => full(error_response(
-            &accept,
-            &ApiError::internal("unexpected raw list"),
-        )),
+        RestReply::Response(r) => build(r, head),
+        RestReply::List(_) => build(
+            error_response(&accept, &ApiError::internal("unexpected raw list")),
+            head,
+        ),
+        // `HEAD` never streams: the watch is dropped (cancelling it) and
+        // only its headers are sent, so no DATA frame is ever emitted.
+        RestReply::Watch(w) if head => watch_headers(w.content_type, ResBody::Empty),
         RestReply::Watch(w) => stream_watch(w, &shared),
     }
 }
@@ -535,7 +605,13 @@ fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<Re
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
     tokio::spawn(pump(w, tx, shared.bookmark_interval, shared.stop.clone()));
-    let mut resp = Response::new(ResBody::Stream(rx));
+    watch_headers(ct, ResBody::Stream(rx))
+}
+
+/// A `200` watch response carrying `body` (the event stream, or nothing
+/// for `HEAD`).
+fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
+    let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
     resp.headers_mut().insert(

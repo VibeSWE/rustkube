@@ -313,6 +313,10 @@ fn routing_and_negotiation_are_zero_alloc() {
     let accepts = [
         "application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json",
         "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json;q=0.9",
+        r#"application/json;note="a;q=0;b";as="Tab\le";g=meta.k8s.io;v="v\1""#,
+        "application/json;sv=v9, application/json",
+        "application/json;q=1;sv=v9, application/vnd.kubernetes.protobuf;q=0.5",
+        "application/json;q=0.9;as=Table;g=meta.k8s.io;v=v1;pretty=1",
         "text/html, application/xhtml+xml, */*;q=0.8",
         "application/vnd.kubernetes.protobuf, */*",
         "",

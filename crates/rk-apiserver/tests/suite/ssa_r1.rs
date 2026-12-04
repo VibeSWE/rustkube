@@ -158,6 +158,8 @@ where
         identity: id,
         user_agent: "kubectl/v1.37.3 (linux/amd64)",
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     }));
     let RestReply::Response(r) = reply else {
         panic!("unexpected streaming reply");
