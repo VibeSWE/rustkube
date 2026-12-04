@@ -310,7 +310,9 @@ pub fn rv_string(rev: Revision) -> String {
 #[cold]
 #[inline(never)]
 fn invalid_rv(raw: &str, detail: &str) -> ApiError {
-    ApiError::bad_request(format!("resourceVersion: Invalid value: {raw:?}: {detail}"))
+    ApiError::bad_request(format!(
+        "resourceVersion: Invalid value: {raw:?}: strconv.ParseUint: parsing {raw:?}: {detail}"
+    ))
 }
 
 /// Parses a client `resourceVersion` (`""` = unset).
@@ -2122,19 +2124,15 @@ mod tests {
         assert_eq!(parse_rv("").unwrap(), None);
         let bad = parse_rv("notanumber").unwrap_err();
         assert_eq!(bad.code(), 400);
-        assert!(
-            bad.message().contains(r#"Invalid value: "notanumber""#),
-            "unexpected invalid RV diagnostic: {}",
-            bad.message()
+        assert_eq!(
+            bad.message(),
+            r#"resourceVersion: Invalid value: "notanumber": strconv.ParseUint: parsing "notanumber": invalid syntax"#,
         );
         let overflow = parse_rv("99999999999999999999999999").unwrap_err();
         assert_eq!(overflow.code(), 400);
-        assert!(
-            overflow
-                .message()
-                .contains(r#"Invalid value: "99999999999999999999999999""#),
-            "unexpected overflow RV diagnostic: {}",
-            overflow.message()
+        assert_eq!(
+            overflow.message(),
+            r#"resourceVersion: Invalid value: "99999999999999999999999999": strconv.ParseUint: parsing "99999999999999999999999999": value out of range"#,
         );
     }
 

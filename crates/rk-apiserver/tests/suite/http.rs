@@ -1934,9 +1934,26 @@ fn watch_invalid_resource_version_matches_upstream_diagnostic() {
         assert_eq!(st["kind"], "Status");
         assert_eq!(st["code"], 400);
         let msg = st["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains(r#"Invalid value: "notanumber""#),
-            "expected upstream Invalid value diagnostic, got: {msg:?}"
+        assert_eq!(
+            msg,
+            r#"resourceVersion: Invalid value: "notanumber": strconv.ParseUint: parsing "notanumber": invalid syntax"#,
+        );
+
+        let (code_ovf, _, body_ovf) = c
+            .req(
+                "GET",
+                &format!("{CMS}?watch=1&timeoutSeconds=3&resourceVersion=99999999999999999999999999"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code_ovf, 400);
+        let st_ovf: Value = serde_json::from_slice(&body_ovf).unwrap();
+        assert_eq!(st_ovf["kind"], "Status");
+        assert_eq!(st_ovf["code"], 400);
+        assert_eq!(
+            st_ovf["message"].as_str().unwrap_or(""),
+            r#"resourceVersion: Invalid value: "99999999999999999999999999": strconv.ParseUint: parsing "99999999999999999999999999": value out of range"#,
         );
         srv.shutdown().await;
     });

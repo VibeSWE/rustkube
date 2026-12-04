@@ -537,6 +537,57 @@ def _non_bookmark_events(events: list[dict]) -> list[dict]:
     return [e for e in events if e.get("type") != "BOOKMARK"]
 
 
+def _is_initial_events_end(event: object) -> bool:
+    if not isinstance(event, dict) or event.get("type") != "BOOKMARK":
+        return False
+    obj = event.get("object")
+    if not isinstance(obj, dict):
+        return False
+    meta = obj.get("metadata")
+    if not isinstance(meta, dict):
+        return False
+    ann = meta.get("annotations")
+    return isinstance(ann, dict) and ann.get(INITIAL_EVENTS_END) == "true"
+
+
+def _assert_watchlist_initial_events(events: list[dict], expected_names: set[str], label: str) -> int:
+    """Strictly verify WatchList ordering and completeness:
+    - First `len(expected_names)` events are strictly `ADDED` for the exact seeded object set.
+    - Event immediately following them (`index == len(expected_names)`) is the unique
+      `BOOKMARK` annotated `k8s.io/initial-events-end=true`.
+    - Any subsequent events are strictly optional progress `BOOKMARK`s (never seeded `ADDED`s).
+    - The end bookmark RV is >= every initial `ADDED` RV.
+    """
+    want_end_idx = len(expected_names)
+    end_indices = [i for i, e in enumerate(events) if _is_initial_events_end(e)]
+    expect(
+        len(end_indices) == 1 and end_indices[0] == want_end_idx,
+        f"{label}: expected unique initial-events-end BOOKMARK at index {want_end_idx}, got indices {end_indices} in: {events}",
+    )
+    before = events[:want_end_idx]
+    after = events[want_end_idx + 1 :]
+    expect(
+        all(e.get("type") == "ADDED" for e in before),
+        f"{label}: events before initial-events-end bookmark must all be ADDED, got: {before}",
+    )
+    names = [e["object"]["metadata"]["name"] for e in before]
+    expect(
+        len(names) == len(expected_names) and set(names) == expected_names,
+        f"{label}: expected exact initial ADDED set {sorted(expected_names)}, got {names} (all={events})",
+    )
+    expect(
+        all(e.get("type") == "BOOKMARK" and not _is_initial_events_end(e) for e in after),
+        f"{label}: unexpected non-progress events after initial-events-end bookmark: {after}",
+    )
+    max_added_rv = max(int(e["object"]["metadata"]["resourceVersion"]) for e in before)
+    end_bm_rv = int(events[want_end_idx]["object"]["metadata"]["resourceVersion"])
+    expect(
+        end_bm_rv >= max_added_rv,
+        f"{label}: initial-events-end bookmark RV {end_bm_rv} < max initial ADDED RV {max_added_rv}",
+    )
+    return end_bm_rv
+
+
 def _strictly_increasing_rvs(events: list[dict]) -> list[int]:
     rvs: list[int] = []
     for e in events:
@@ -894,11 +945,52 @@ class Runner:
         rvs1 = _strictly_increasing_rvs(evs1)
         expect(rvs1[0] == int(rv2) and all(rv > int(rv1) for rv in rvs1), f"rv1 resume leaked pre-rv1 event: {rvs1}")
 
-        # 3. `kubectl get -w` automatic list -> watch resume from list RV with zero duplicate initial events.
-        expect(
-            self.run_kubectl("create", "-n", self.ns, "-f", "-", stdin=_cm("res-auto", {"step": "0"}, labels={"res": "auto"})).returncode == 0,
-            "create res-auto",
+        # 3. `kubectl get -w` automatic list -> watch resume from exact collection snapshot RV (not object RV).
+        r_auto = self.run_kubectl(
+            "create",
+            "-n",
+            self.ns,
+            "-f",
+            "-",
+            "-o",
+            "json",
+            stdin=_cm("res-auto", {"step": "0"}, labels={"res": "auto"}),
         )
+        expect(r_auto.returncode == 0, f"create res-auto: {r_auto.stderr}")
+        res_auto_rv = json.loads(r_auto.stdout)["metadata"]["resourceVersion"]
+        expect(bool(res_auto_rv) and res_auto_rv.isdigit(), f"bad res-auto RV: {res_auto_rv!r}")
+
+        # Advance the collection RV with an unrelated write so collection snapshot RV > res-auto object RV.
+        r_bump = self.run_kubectl(
+            "create",
+            "-n",
+            self.ns,
+            "-f",
+            "-",
+            "-o",
+            "json",
+            stdin=_cm("res-auto-bump", {"bump": "1"}, labels={"res": "unrelated"}),
+        )
+        expect(r_bump.returncode == 0, f"create res-auto-bump: {r_bump.stderr}")
+        bump_rv = json.loads(r_bump.stdout)["metadata"]["resourceVersion"]
+        expect(
+            bool(bump_rv) and bump_rv.isdigit() and int(bump_rv) > int(res_auto_rv),
+            f"expected bump_rv ({bump_rv}) > res_auto_rv ({res_auto_rv})",
+        )
+
+        # Capture the exact collection snapshot RV returned by LIST for res=auto.
+        r_snap = self.run_kubectl("get", "--raw", f"/api/v1/namespaces/{self.ns}/configmaps?labelSelector=res%3Dauto")
+        expect(r_snap.returncode == 0, f"snapshot LIST for res=auto failed: {r_snap.stderr}")
+        snap_doc = json.loads(r_snap.stdout)
+        expected_collection_rv = snap_doc["metadata"]["resourceVersion"]
+        expect(
+            bool(expected_collection_rv)
+            and expected_collection_rv.isdigit()
+            and int(expected_collection_rv) >= int(bump_rv)
+            and int(expected_collection_rv) > int(res_auto_rv),
+            f"collection snapshot RV ({expected_collection_rv!r}) must be > res_auto_rv ({res_auto_rv!r}) and >= bump_rv ({bump_rv!r})",
+        )
+
         self.server.clear_requests()
         with self.start_bg(
             "auto-resume",
@@ -914,8 +1006,21 @@ class Runner:
             "json",
         ) as bg:
             watch_req = self.server.wait_for_watch_request(f"/api/v1/namespaces/{self.ns}/configmaps")
+            reqs_auto = self.server.get_requests()
+            list_seen = any(
+                q.get("method") == "GET"
+                and q.get("status") == 200
+                and f"/api/v1/namespaces/{self.ns}/configmaps" in urlsplit(q["target"]).path
+                and not any(v.lower() in ("1", "true") for v in (parse_qs(urlsplit(q["target"]).query).get("watch") or []))
+                for q in reqs_auto
+            )
+            expect(list_seen, f"expected initial LIST GET before WATCH in /requests, got: {reqs_auto}")
             watch_rv = (parse_qs(urlsplit(watch_req["target"]).query).get("resourceVersion") or [""])[0]
-            expect(bool(watch_rv) and watch_rv.isdigit() and int(watch_rv) > 0, f"kubectl get -w did not resume from list RV: {watch_req}")
+            expect(
+                watch_rv == expected_collection_rv and watch_rv != res_auto_rv and int(watch_rv) > int(res_auto_rv),
+                f"kubectl get -w must resume from exact collection snapshot RV {expected_collection_rv!r} "
+                f"(!= object RV {res_auto_rv!r}), got {watch_rv!r} in {watch_req}",
+            )
             expect(
                 self.run_kubectl("patch", "configmap", "res-auto", "-n", self.ns, "--type=merge", "-p", '{"data":{"step":"1"}}').returncode == 0,
                 "patch res-auto",
@@ -928,7 +1033,7 @@ class Runner:
         expect([e["type"] for e in evs_auto] == ["ADDED", "MODIFIED", "DELETED"], f"auto list->watch wrong events: {evs_auto}")
         expect([e["object"]["data"]["step"] for e in evs_auto] == ["0", "1", "1"], f"auto list->watch wrong data: {evs_auto}")
         _strictly_increasing_rvs(evs_auto)
-        return f"resume rv0={rv0} (3 evs), rv1={rv1} (2 evs, 0 dupes), auto list->watch rv={watch_rv} OK"
+        return f"resume rv0={rv0} (3 evs), rv1={rv1} (2 evs, 0 dupes), auto list->watch rv={watch_rv} (obj_rv={res_auto_rv}) OK"
 
     def test_04_watch_410_expired_compacted_rv(self) -> str:
         # Create an object, capture stale_rv, advance head RV strictly past it, then compact to head!
@@ -1256,21 +1361,7 @@ class Runner:
         r_wl = self.run_kubectl("get", "--raw", wl_path, timeout=20)
         expect(r_wl.returncode == 0, f"WatchList raw watch failed: {r_wl.stderr}")
         evs = parse_watch_body(r_wl.stdout)
-        added = [e for e in evs if e.get("type") == "ADDED"]
-        end_bms = [
-            e
-            for e in evs
-            if e.get("type") == "BOOKMARK"
-            and (e["object"].get("metadata", {}).get("annotations") or {}).get(INITIAL_EVENTS_END) == "true"
-        ]
-        expect(
-            len(added) == 2 and {e["object"]["metadata"]["name"] for e in added} == {"wl-a", "wl-b"},
-            f"WatchList expected ADDED wl-a & wl-b, got: {added}",
-        )
-        expect(len(end_bms) == 1 and evs.index(end_bms[0]) == 2, f"WatchList initial-events-end bookmark misplaced: {evs}")
-        max_added_rv = max(int(e["object"]["metadata"]["resourceVersion"]) for e in added)
-        end_bm_rv = int(end_bms[0]["object"]["metadata"]["resourceVersion"])
-        expect(end_bm_rv >= max_added_rv, f"initial-events-end bookmark RV {end_bm_rv} < max initial ADDED RV {max_added_rv}")
+        end_bm_rv = _assert_watchlist_initial_events(evs, {"wl-a", "wl-b"}, "WatchList")
 
         # 2. WatchList validation errors: missing allowWatchBookmarks or missing resourceVersionMatch=NotOlderThan -> 422.
         r_no_bm = self.run_kubectl(
@@ -1345,10 +1436,55 @@ class Runner:
             f"unexpected protobuf watch content-type: {pb_res.headers}",
         )
         pb_events = (pb_res.data.get("body") or {}).get("events") or []
-        pb_added = [e for e in pb_events if e.get("type") == "ADDED"]
-        pb_bm = [e for e in pb_events if e.get("type") == "BOOKMARK"]
-        expect(len(pb_added) == 2 and len(pb_bm) >= 1, f"unexpected protobuf watch events: {pb_events}")
+        _assert_watchlist_initial_events(pb_events, {"wl-a", "wl-b"}, "Protobuf WatchList")
         return f"WatchList (end RV {end_bm_rv}) + 422 guards + progress bookmarks ({start_rv}->{max(bm_rvs)}) + protobuf watch OK"
+
+    def test_10_invalid_resource_version_diagnostics(self) -> str:
+        # Non-numeric RV: HTTP 400 with exact upstream strconv.ParseUint invalid syntax diagnostic.
+        self.server.clear_requests()
+        r_bad = self.run_kubectl(
+            "get",
+            "--raw",
+            f"/api/v1/namespaces/{self.ns}/configmaps?watch=1&timeoutSeconds=2&resourceVersion=notanumber",
+            timeout=15,
+        )
+        expect(r_bad.returncode != 0, f"expected nonzero exit for invalid RV, got out={r_bad.stdout!r}")
+        want_bad = 'resourceVersion: Invalid value: "notanumber": strconv.ParseUint: parsing "notanumber": invalid syntax'
+        expect(want_bad in r_bad.stderr, f"expected {want_bad!r} in stderr, got: {r_bad.stderr!r}")
+        reqs_bad = self.server.get_requests()
+        expect(
+            any(
+                q["method"] == "GET"
+                and q["status"] == 400
+                and parse_qs(urlsplit(q["target"]).query).get("resourceVersion") == ["notanumber"]
+                for q in reqs_bad
+            ),
+            f"expected HTTP 400 for invalid RV in /requests, got: {reqs_bad}",
+        )
+
+        # Overflow RV: HTTP 400 with exact upstream strconv.ParseUint value out of range diagnostic.
+        big_rv = "99999999999999999999999999"
+        self.server.clear_requests()
+        r_ovf = self.run_kubectl(
+            "get",
+            "--raw",
+            f"/api/v1/namespaces/{self.ns}/configmaps?watch=1&timeoutSeconds=2&resourceVersion={big_rv}",
+            timeout=15,
+        )
+        expect(r_ovf.returncode != 0, f"expected nonzero exit for overflow RV, got out={r_ovf.stdout!r}")
+        want_ovf = f'resourceVersion: Invalid value: "{big_rv}": strconv.ParseUint: parsing "{big_rv}": value out of range'
+        expect(want_ovf in r_ovf.stderr, f"expected {want_ovf!r} in stderr, got: {r_ovf.stderr!r}")
+        reqs_ovf = self.server.get_requests()
+        expect(
+            any(
+                q["method"] == "GET"
+                and q["status"] == 400
+                and parse_qs(urlsplit(q["target"]).query).get("resourceVersion") == [big_rv]
+                for q in reqs_ovf
+            ),
+            f"expected HTTP 400 for overflow RV in /requests, got: {reqs_ovf}",
+        )
+        return "invalid syntax + value out of range upstream strconv.ParseUint diagnostics (HTTP 400) OK"
 
     def run_all(self) -> bool:
         tests = [
@@ -1361,6 +1497,7 @@ class Runner:
             ("wait-for-jsonpath", self.test_07_wait_for_jsonpath),
             ("wait-for-delete-create-and-timeout", self.test_08_wait_for_delete_create_and_timeout),
             ("watchlist-bookmarks-and-protobuf-watch", self.test_09_watchlist_bookmarks_and_protobuf_watch),
+            ("invalid-resource-version-diagnostics", self.test_10_invalid_resource_version_diagnostics),
         ]
         for name, fn in tests:
             self.check(name, fn)

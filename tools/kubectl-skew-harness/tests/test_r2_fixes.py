@@ -351,6 +351,73 @@ class StrictWatch410(unittest.TestCase):
         self.assertFalse(w._bookmark_checks(http_res(b"BOOKMARK"), ctx)[0])
 
 
+class StrictWatchListOrdering(unittest.TestCase):
+    @staticmethod
+    def _added(name: str, rv: str) -> dict:
+        return {"type": "ADDED", "object": {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"name": name, "resourceVersion": rv}}}
+
+    @staticmethod
+    def _progress_bm(rv: str) -> dict:
+        return {"type": "BOOKMARK", "object": {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"resourceVersion": rv}}}
+
+    @staticmethod
+    def _end_bm(rv: str) -> dict:
+        return {
+            "type": "BOOKMARK",
+            "object": {
+                "kind": "ConfigMap",
+                "apiVersion": "v1",
+                "metadata": {"resourceVersion": rv, "annotations": {w.INITIAL_EVENTS_END: "true"}},
+            },
+        }
+
+    def test_accepts_exact_seeded_added_then_end_bookmark_and_trailing_progress(self):
+        good = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12")]
+        ok, desc = w._initial_events_end(Res(0, data=good), None)
+        self.assertTrue(ok)
+        self.assertEqual(desc, "2 initial ADDED events then a BOOKMARK annotated k8s.io/initial-events-end=true")
+        self.assertTrue(w._bookmark_covers_initial(Res(0, data=good), None)[0])
+
+        # Reverse order of seeded objects + optional progress bookmark after end bookmark is valid.
+        good_rev = [self._added("w3b", "11"), self._added("w3a", "10"), self._end_bm("11"), self._progress_bm("15")]
+        self.assertTrue(w._initial_events_end(Res(0, data=good_rev), None)[0])
+        self.assertTrue(w._bookmark_covers_initial(Res(0, data=good_rev), None)[0])
+
+    def test_rejects_added_after_end_bookmark_and_interleaved_progress(self):
+        # Exact P1-1 regression: ADDED w3a, progress bookmark, end bookmark, then ADDED w3b.
+        repro = [self._added("w3a", "10"), self._progress_bm("11"), self._end_bm("12"), self._added("w3b", "13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=repro), None)[0])
+
+        # Extra ADDED after the end bookmark must also be rejected.
+        extra_after = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12"), self._added("w3c", "13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=extra_after), None)[0])
+
+        # Duplicate seeded object (missing w3b) or wrong object name before end bookmark.
+        dup_before = [self._added("w3a", "10"), self._added("w3a", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=dup_before), None)[0])
+        wrong_name = [self._added("w3a", "10"), self._added("w3x", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=wrong_name), None)[0])
+
+        # Progress bookmark before initial events shifts end bookmark off index 2.
+        early_bm = [self._progress_bm("9"), self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=early_bm), None)[0])
+
+        # Duplicate end bookmark or non-bookmark event after end bookmark.
+        dup_end = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12"), self._end_bm("13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=dup_end), None)[0])
+        mod_after = [
+            self._added("w3a", "10"),
+            self._added("w3b", "11"),
+            self._end_bm("12"),
+            {"type": "MODIFIED", "object": {"kind": "ConfigMap", "metadata": {"name": "w3a", "resourceVersion": "13"}}},
+        ]
+        self.assertFalse(w._initial_events_end(Res(0, data=mod_after), None)[0])
+
+        # End bookmark RV older than initial ADDED RV fails _bookmark_covers_initial.
+        stale_bm = [self._added("w3a", "10"), self._added("w3b", "12"), self._end_bm("11")]
+        self.assertFalse(w._bookmark_covers_initial(Res(0, data=stale_bm), None)[0])
+
+
 # ---- 4. process groups -------------------------------------------------------------------
 
 LEADER_EXITS = 'sleep 60 & echo $! > "$1"; exit 0'
