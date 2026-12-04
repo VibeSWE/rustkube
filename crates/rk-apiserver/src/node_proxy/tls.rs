@@ -84,14 +84,26 @@ pub struct NodeProxyConfig {
     pub backend_ca: Vec<CertificateDer<'static>>,
     /// Bound on TCP connect + TLS handshake to any upstream.
     pub dial_timeout: Duration,
-    /// Bound on waiting for the upstream response head.
+    /// Bound on waiting for the upstream response head, counted from the
+    /// moment the request body has been fully uploaded (at once for
+    /// bodiless requests).
     pub response_header_timeout: Duration,
+    /// Longest gap between two request-body frames while a proxied request
+    /// body is being uploaded (a stalled upload fails with a `502`-class
+    /// error instead of pinning the upstream connection).
+    pub upload_idle_timeout: Duration,
+    /// Upgraded tunnels (exec / attach / port-forward / proxied upgrades,
+    /// spliced or translated) without a single byte in either direction for
+    /// this long are torn down (kubelet `--streaming-connection-idle-timeout`
+    /// default: 4h).
+    pub tunnel_idle_timeout: Duration,
     /// Most response header fields accepted from an upstream.
     pub max_response_headers: usize,
     /// Largest upstream response head (bytes).
     pub max_response_head_bytes: usize,
     /// Allow proxying (`pods|services|nodes/proxy`) to non-global-unicast
-    /// addresses (loopback, link-local, …). Upstream refuses them
+    /// addresses (loopback, link-local, …) and to `spec.hostNetwork` pods
+    /// (whose "pod IP" is a node address). Both are refused by default
     /// (`address not allowed`); only single-host development and test
     /// clusters should set this.
     pub allow_non_global_unicast: bool,
@@ -104,6 +116,8 @@ impl Default for NodeProxyConfig {
             backend_ca: Vec::new(),
             dial_timeout: Duration::from_secs(10),
             response_header_timeout: Duration::from_secs(60),
+            upload_idle_timeout: Duration::from_secs(120),
+            tunnel_idle_timeout: Duration::from_secs(4 * 60 * 60),
             max_response_headers: 100,
             max_response_head_bytes: 64 * 1024,
             allow_non_global_unicast: false,

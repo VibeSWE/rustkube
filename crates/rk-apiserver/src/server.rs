@@ -273,9 +273,13 @@ where
     }
 
     /// Serves the connect subresources through `proxy` (otherwise they are
-    /// `404`, like any unknown subresource).
+    /// `404`, like any unknown subresource) and advertises them —
+    /// `pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
+    /// `nodes/proxy` — in legacy and aggregated discovery and OpenAPI
+    /// ([`ApiCatalog::set_connect_subresources`](crate::catalog::ApiCatalog::set_connect_subresources)).
     #[must_use]
     pub fn with_node_proxy(mut self, proxy: Arc<NodeProxy>) -> Self {
+        self.pipeline.catalog().set_connect_subresources(true);
         self.node_proxy = Some(proxy);
         self
     }

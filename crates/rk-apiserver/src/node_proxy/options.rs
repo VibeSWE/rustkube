@@ -2,7 +2,7 @@
 //! `PodPortForwardOptions` query decoding and validation, and their kubelet
 //! query encodings (upstream `pod.LogLocation` / `streamParams`).
 
-use rk_api_meta::Status;
+use rk_api_meta::{Status, Time};
 
 use super::route::hex;
 use crate::error::{ApiError, ApiResult};
@@ -70,6 +70,11 @@ impl Query {
         Ok(Self { pairs })
     }
 
+    /// Whether `key` appears at all (upstream `len(url.Query()[key]) != 0`).
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.pairs.iter().any(|(k, _)| k == key)
+    }
+
     fn get(&self, key: &str) -> Option<&str> {
         self.pairs
             .iter()
@@ -84,15 +89,13 @@ impl Query {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Go `strconv.ParseBool` (absent → `false`).
-    fn bool(&self, key: &str) -> ApiResult<bool> {
-        match self.get(key) {
-            Some("1" | "t" | "T" | "true" | "True" | "TRUE") => Ok(true),
-            None | Some("0" | "f" | "F" | "false" | "False" | "FALSE") => Ok(false),
-            Some(v) => Err(ApiError::bad_request(format!(
-                "invalid boolean value {v:?} for query parameter {key:?}"
-            ))),
-        }
+    /// Upstream query-parameter conversion
+    /// (`runtime.Convert_Slice_string_To_bool`): absent, `0` or `false`
+    /// (any case) is `false`; anything else — including a presence-only
+    /// flag (`?follow`, `?follow=`) — is `true`. Only the first value counts.
+    fn bool(&self, key: &str) -> bool {
+        self.get(key)
+            .is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
     }
 
     fn int(&self, key: &str) -> ApiResult<Option<i64>> {
@@ -159,35 +162,50 @@ pub(crate) struct LogOptions {
     previous: bool,
     timestamps: bool,
     since_seconds: Option<i64>,
-    since_time: Option<String>,
+    since_time: Option<Time>,
     tail_lines: Option<i64>,
     limit_bytes: Option<i64>,
 }
 
 impl LogOptions {
-    /// Decodes and validates (upstream `ValidatePodLogOptions`) the query.
+    /// Decodes and validates (upstream `ValidatePodLogOptions`, with
+    /// `PodLogsQuerySplitStreams` off) the query.
     ///
     /// `insecureSkipTLSVerifyBackend=true` is refused: kubelet serving
-    /// certificates are always verified.
+    /// certificates are always verified. `sinceTime` is decoded like a
+    /// `metav1.Time` query parameter (`time.Parse(time.RFC3339, …)`, `400`
+    /// when malformed); an explicit `stream` is a `422` (`stream:
+    /// Forbidden: may not be specified`).
     pub(crate) fn parse(q: &Query, pod: &str) -> ApiResult<Self> {
-        if q.bool("insecureSkipTLSVerifyBackend")? {
+        if q.bool("insecureSkipTLSVerifyBackend") {
             return Err(ApiError::bad_request(
                 "insecureSkipTLSVerifyBackend is not supported: kubelet serving certificates are always verified",
             ));
         }
+        let since_time = match q.get("sinceTime").filter(|v| !v.is_empty()) {
+            Some(t) => Some(Time::parse(t).map_err(|_bad| {
+                ApiError::bad_request(format!(
+                    "invalid sinceTime {t:?}: expected RFC 3339 (time.RFC3339)"
+                ))
+            })?),
+            None => None,
+        };
         let o = Self {
             container: q.container(),
-            follow: q.bool("follow")?,
-            previous: q.bool("previous")?,
-            timestamps: q.bool("timestamps")?,
+            follow: q.bool("follow"),
+            previous: q.bool("previous"),
+            timestamps: q.bool("timestamps"),
             since_seconds: q.int("sinceSeconds")?,
-            since_time: q
-                .get("sinceTime")
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned),
+            since_time,
             tail_lines: q.int("tailLines")?,
             limit_bytes: q.int("limitBytes")?,
         };
+        if q.has("stream") {
+            return Err(invalid_log_options(
+                pod,
+                "stream: Forbidden: may not be specified",
+            ));
+        }
         if o.tail_lines.is_some_and(|n| n < 0) {
             return Err(invalid_log_options(
                 pod,
@@ -212,13 +230,6 @@ impl LogOptions {
                 "at most one of `sinceTime` or `sinceSeconds` may be specified",
             ));
         }
-        if let Some(t) = &o.since_time {
-            if !is_rfc3339(t) {
-                return Err(ApiError::bad_request(format!(
-                    "invalid sinceTime {t:?}: expected RFC 3339"
-                )));
-            }
-        }
         Ok(o)
     }
 
@@ -238,7 +249,10 @@ impl LogOptions {
             push_param(&mut q, "sinceSeconds", &n.to_string());
         }
         if let Some(t) = &self.since_time {
-            push_param(&mut q, "sinceTime", t);
+            // Upstream `opts.SinceTime.Format(time.RFC3339)` (UTC seconds).
+            let mut buf = Vec::with_capacity(20);
+            t.write_rfc3339(&mut buf);
+            push_param(&mut q, "sinceTime", &String::from_utf8_lossy(&buf));
         }
         if let Some(n) = self.tail_lines {
             push_param(&mut q, "tailLines", &n.to_string());
@@ -247,43 +261,6 @@ impl LogOptions {
             push_param(&mut q, "limitBytes", &n.to_string());
         }
         q
-    }
-}
-
-/// `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` shape check.
-fn is_rfc3339(t: &str) -> bool {
-    let b = t.as_bytes();
-    let digits = |r: core::ops::Range<usize>| {
-        b.get(r)
-            .is_some_and(|s| !s.is_empty() && s.iter().all(u8::is_ascii_digit))
-    };
-    let at = |i: usize, c: u8| b.get(i) == Some(&c);
-    if !(digits(0..4) && at(4, b'-') && digits(5..7) && at(7, b'-') && digits(8..10)) {
-        return false;
-    }
-    if !(matches!(b.get(10), Some(b'T' | b't')) && digits(11..13) && at(13, b':')) {
-        return false;
-    }
-    if !(digits(14..16) && at(16, b':') && digits(17..19)) {
-        return false;
-    }
-    let mut i = 19;
-    if at(i, b'.') {
-        i += 1;
-        let start = i;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    match b.get(i) {
-        Some(b'Z' | b'z') => i + 1 == b.len(),
-        Some(b'+' | b'-') => {
-            digits(i + 1..i + 3) && at(i + 3, b':') && digits(i + 4..i + 6) && i + 6 == b.len()
-        }
-        _ => false,
     }
 }
 
@@ -305,10 +282,10 @@ impl StreamOptions {
         let mut o = Self {
             container: q.container(),
             command: Vec::new(),
-            stdin: q.bool("stdin")?,
-            stdout: q.bool("stdout")?,
-            stderr: q.bool("stderr")?,
-            tty: q.bool("tty")?,
+            stdin: q.bool("stdin"),
+            stdout: q.bool("stdout"),
+            stderr: q.bool("stderr"),
+            tty: q.bool("tty"),
         };
         if !(o.stdin || o.stdout || o.stderr) {
             return Err(ApiError::bad_request(
@@ -329,6 +306,16 @@ impl StreamOptions {
             }
         }
         Ok(o)
+    }
+
+    /// The channel set of this exchange (stream translation).
+    pub(crate) const fn channels(&self) -> rk_stream::StreamOptions {
+        rk_stream::StreamOptions {
+            stdin: self.stdin,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            tty: self.tty,
+        }
     }
 
     /// Kubelet `/exec` / `/attach` query (`input`, `output`, `error`,
@@ -356,7 +343,7 @@ impl StreamOptions {
 /// for SPDY, where ports travel in stream headers).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PortForwardOptions {
-    ports: Vec<u16>,
+    pub(crate) ports: Vec<u16>,
 }
 
 impl PortForwardOptions {
@@ -421,16 +408,35 @@ mod tests {
         );
         let o = LogOptions::parse(&q("sinceTime=2024-01-02T03%3A04%3A05Z"), "p").unwrap();
         assert_eq!(o.kubelet_query(), "sinceTime=2024-01-02T03%3A04%3A05Z");
-        assert!(LogOptions::parse(&q("sinceTime=2024-01-02T03:04:05.5%2B01:00"), "p").is_ok());
+        // Offsets are normalised to UTC seconds, like `Format(time.RFC3339)`.
+        let o = LogOptions::parse(&q("sinceTime=2024-01-02T03:04:05.5%2B01:00"), "p").unwrap();
+        assert_eq!(o.kubelet_query(), "sinceTime=2024-01-02T02%3A04%3A05Z");
+        // Presence-only and non-`false` values are `true`
+        // (`Convert_Slice_string_To_bool`); `0` / `false` are `false`.
+        for (raw, follow) in [
+            ("follow", true),
+            ("follow=", true),
+            ("follow=maybe", true),
+            ("follow=TRUE", true),
+            ("follow=0", false),
+            ("follow=FaLsE", false),
+            ("", false),
+        ] {
+            let o = LogOptions::parse(&q(raw), "p").unwrap();
+            assert_eq!(o.follow, follow, "{raw}");
+        }
         for (raw, code) in [
             ("tailLines=-1", 422),
             ("limitBytes=0", 422),
             ("sinceSeconds=0", 422),
             ("sinceSeconds=5&sinceTime=2024-01-02T03:04:05Z", 422),
+            ("stream=All", 422),
+            ("stream=", 422),
             ("sinceTime=yesterday", 400),
-            ("follow=maybe", 400),
+            ("sinceTime=2024-01-02", 400),
             ("tailLines=x", 400),
             ("insecureSkipTLSVerifyBackend=true", 400),
+            ("insecureSkipTLSVerifyBackend", 400),
             ("a=%zz", 400),
         ] {
             let e = Query::parse(raw)
@@ -438,6 +444,14 @@ mod tests {
                 .unwrap_err();
             assert_eq!(e.code(), code, "{raw}");
         }
+        let e = LogOptions::parse(&q("stream=Stdout"), "p").unwrap_err();
+        assert_eq!(
+            e.message(),
+            "PodLogOptions \"p\" is invalid: stream: Forbidden: may not be specified"
+        );
+        assert!(q("dryRun=All&x=1").has("dryRun"));
+        assert!(q("dryRun").has("dryRun"));
+        assert!(!q("dryrun=All").has("dryRun"));
     }
 
     #[test]
@@ -463,6 +477,9 @@ mod tests {
                 .code(),
             400
         );
+        // Presence-only flags (`?stdout`) are `true`.
+        let p = StreamOptions::parse(&q("stdout&command=ls"), true).unwrap();
+        assert_eq!(p.kubelet_query(), "output=1&command=ls");
         let a = StreamOptions::parse(&q("stdout=1&container=x&command=ignored"), false).unwrap();
         assert_eq!(a.kubelet_query(), "output=1");
         assert_eq!(a.container.as_deref(), Some("x"));

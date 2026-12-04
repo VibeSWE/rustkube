@@ -5,10 +5,16 @@
 //!   `Proxy-Connection`, `TE`, `Trailer(s)`, `Transfer-Encoding`, `Upgrade`)
 //!   never cross the proxy; a legitimate upgrade re-adds exactly
 //!   `Connection: Upgrade` + the validated `Upgrade` token.
-//! * The caller's API-server credentials (`Authorization`) and
-//!   impersonation headers (`Impersonate-*`) are consumed by the API server
-//!   (upstream `WithAuthentication` / `WithImpersonation` delete them) and
-//!   never reach a kubelet, pod or service.
+//! * The caller's API-server credentials (`Authorization`), impersonation
+//!   headers (`Impersonate-*`) and front-proxy identity headers
+//!   (`X-Remote-User`, `X-Remote-Group`, `X-Remote-Extra-*`) are consumed by
+//!   the API server (upstream `WithAuthentication` / `WithImpersonation` /
+//!   the request-header authenticator delete them) and never reach a
+//!   kubelet, pod or service — a backend trusting the front-proxy protocol
+//!   can never be handed a caller-chosen identity.
+//! * Browser CORS policy headers (`Access-Control-Allow-*`) of a proxied
+//!   backend never reach the client (upstream `removeCORSHeaders`): a pod
+//!   cannot widen the API server origin's CORS policy.
 //! * Proxied paths are cleaned like Go `path.Join` (`.` / `..`, including
 //!   their percent-encoded forms, can never climb above the proxy root;
 //!   encoded `/` / `\` and control bytes are refused).
@@ -35,6 +41,19 @@ const HOP_BY_HOP: [&str; 10] = [
 
 /// Every impersonation header starts with this lower-case prefix.
 const IMPERSONATE_PREFIX: &str = "impersonate-";
+/// Front-proxy (`--requestheader-*`) identity headers (lower-case).
+const REMOTE_IDENTITY: [&str; 2] = ["x-remote-user", "x-remote-group"];
+/// Front-proxy extra-attribute headers start with this lower-case prefix.
+const REMOTE_EXTRA_PREFIX: &str = "x-remote-extra-";
+
+/// Backend CORS policy headers removed from proxied responses (upstream
+/// `upgradeaware.go` `removeCORSHeaders`).
+pub const CORS_RESPONSE_HEADERS: [&str; 4] = [
+    "access-control-allow-credentials",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-allow-origin",
+];
 
 /// Whether `name` is a static hop-by-hop field.
 #[must_use]
@@ -61,17 +80,49 @@ pub fn strip_hop_by_hop(h: &mut HeaderMap) {
     }
 }
 
-/// Removes the caller's API-server credentials and impersonation headers.
+/// Whether `name` (lower-case, as [`HeaderName`] stores it) carries a
+/// caller identity the API server already consumed.
+fn is_identity_header(name: &str) -> bool {
+    name.starts_with(IMPERSONATE_PREFIX)
+        || name.starts_with(REMOTE_EXTRA_PREFIX)
+        || REMOTE_IDENTITY.contains(&name)
+}
+
+/// Removes the caller's API-server credentials, impersonation headers and
+/// front-proxy identity headers (`X-Remote-User`, `X-Remote-Group`,
+/// `X-Remote-Extra-*`; header names are case-insensitive).
 pub fn strip_credentials(h: &mut HeaderMap) {
     h.remove(header::AUTHORIZATION);
-    let imp: Vec<HeaderName> = h
+    let identity: Vec<HeaderName> = h
         .keys()
-        .filter(|k| k.as_str().starts_with(IMPERSONATE_PREFIX))
+        .filter(|k| is_identity_header(k.as_str()))
         .cloned()
         .collect();
-    for k in imp {
+    for k in identity {
         h.remove(k);
     }
+}
+
+/// Removes the backend's CORS policy headers ([`CORS_RESPONSE_HEADERS`]).
+pub fn strip_cors(h: &mut HeaderMap) {
+    for n in CORS_RESPONSE_HEADERS {
+        h.remove(n);
+    }
+}
+
+/// Upstream `proxyRedirectsforRootPath`: a plain `GET` / `HEAD` of the bare
+/// proxy root (`…/proxy`, empty suffix) is answered with a `301` to
+/// `…/proxy/`, keeping the raw query. Returns the `Location`.
+#[must_use]
+pub fn root_redirect(request_path: &str, raw_query: Option<&str>) -> String {
+    let mut loc = String::with_capacity(request_path.len() + 2 + raw_query.map_or(0, str::len));
+    loc.push_str(request_path);
+    loc.push('/');
+    if let Some(q) = raw_query.filter(|q| !q.is_empty()) {
+        loc.push('?');
+        loc.push_str(q);
+    }
+    loc
 }
 
 /// The comma-separated tokens of every `name` field line (lower-cased).
@@ -175,7 +226,9 @@ fn decoded_dots(seg: &str) -> ApiResult<Dots> {
 
 /// Rewrites a backend `Location` so redirects stay inside the proxy:
 /// an absolute path, or an absolute URL whose authority is the backend's,
-/// becomes `prefix` + path (+ query); other origins are left untouched.
+/// becomes `prefix` + path (+ query / fragment, also when they follow the
+/// authority directly: `http://backend?x=1` → `prefix/?x=1`); other origins
+/// are left untouched.
 #[must_use]
 pub fn rewrite_location(
     loc: &HeaderValue,
@@ -195,10 +248,14 @@ pub fn rewrite_location(
         if !authority.eq_ignore_ascii_case(backend_authority) {
             return None;
         }
-        if path.starts_with('/') { path } else { "/" }
+        path
     };
-    let mut out = String::with_capacity(prefix.len() + path.len());
+    let mut out = String::with_capacity(prefix.len() + path.len() + 1);
     out.push_str(prefix.trim_end_matches('/'));
+    if !path.starts_with('/') {
+        // `?query` / `#fragment` right after the authority: the root path.
+        out.push('/');
+    }
     out.push_str(path);
     HeaderValue::from_str(&out).ok()
 }
@@ -221,6 +278,11 @@ mod tests {
             ("authorization", "Bearer api-server-token"),
             ("impersonate-user", "root"),
             ("impersonate-extra-scopes", "x"),
+            ("x-remote-user", "system:admin"),
+            ("x-remote-group", "system:masters"),
+            ("x-remote-extra-scopes", "all"),
+            ("x-remote-extra-", "empty-suffix"),
+            ("x-remote-userx", "not-an-identity-header"),
             ("accept", "text/html"),
             ("cookie", "a=b"),
         ] {
@@ -230,7 +292,34 @@ mod tests {
         strip_credentials(&mut h);
         let mut left: Vec<_> = h.keys().map(HeaderName::as_str).collect();
         left.sort_unstable();
-        assert_eq!(left, ["accept", "cookie"]);
+        assert_eq!(left, ["accept", "cookie", "x-remote-userx"]);
+    }
+
+    #[test]
+    fn strips_backend_cors_policy() {
+        let mut h = HeaderMap::new();
+        for (k, v) in [
+            ("access-control-allow-origin", "*"),
+            ("access-control-allow-credentials", "true"),
+            ("access-control-allow-headers", "authorization"),
+            ("access-control-allow-methods", "DELETE"),
+            ("access-control-expose-headers", "x-kept"),
+            ("content-type", "text/html"),
+        ] {
+            h.append(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        strip_cors(&mut h);
+        let mut left: Vec<_> = h.keys().map(HeaderName::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["access-control-expose-headers", "content-type"]);
+    }
+
+    #[test]
+    fn root_redirect_keeps_the_query() {
+        let p = "/api/v1/namespaces/ns/pods/web/proxy";
+        assert_eq!(root_redirect(p, None), format!("{p}/"));
+        assert_eq!(root_redirect(p, Some("")), format!("{p}/"));
+        assert_eq!(root_redirect(p, Some("a=1&b=2")), format!("{p}/?a=1&b=2"));
     }
 
     #[test]
@@ -269,6 +358,18 @@ mod tests {
         assert_eq!(
             r("http://10.0.0.1:8080").unwrap(),
             "/api/v1/namespaces/ns/pods/web:8080/proxy/"
+        );
+        assert_eq!(
+            r("http://10.0.0.1:8080?next=%2Fa#frag").unwrap(),
+            "/api/v1/namespaces/ns/pods/web:8080/proxy/?next=%2Fa#frag"
+        );
+        assert_eq!(
+            r("http://10.0.0.1:8080#top").unwrap(),
+            "/api/v1/namespaces/ns/pods/web:8080/proxy/#top"
+        );
+        assert_eq!(
+            r("/a/b?c=d#e").unwrap(),
+            "/api/v1/namespaces/ns/pods/web:8080/proxy/a/b?c=d#e"
         );
         assert!(r("https://example.com/a").is_none());
         assert!(r("//evil.example/a").is_none());

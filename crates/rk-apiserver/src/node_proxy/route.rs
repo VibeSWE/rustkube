@@ -84,6 +84,28 @@ impl ProxyKind {
         matches!(self, Self::PodExec | Self::PodAttach | Self::PodPortForward)
     }
 
+    /// Every subresource but `pods/log` is a `rest.Connecter`: `dryRun` is
+    /// refused and `CONNECT` admission runs (upstream `ConnectResource`).
+    #[must_use]
+    pub const fn is_connect(self) -> bool {
+        !matches!(self, Self::PodLog)
+    }
+
+    /// Kind of the decoded options object (`CONNECT` admission object,
+    /// discovery kind).
+    #[must_use]
+    pub const fn options_kind(self) -> &'static str {
+        match self {
+            Self::PodLog => "PodLogOptions",
+            Self::PodExec => "PodExecOptions",
+            Self::PodAttach => "PodAttachOptions",
+            Self::PodPortForward => "PodPortForwardOptions",
+            Self::PodProxy => "PodProxyOptions",
+            Self::ServiceProxy => "ServiceProxyOptions",
+            Self::NodeProxy => "NodeProxyOptions",
+        }
+    }
+
     /// `pods|services|nodes/proxy`.
     #[must_use]
     pub const fn is_proxy(self) -> bool {

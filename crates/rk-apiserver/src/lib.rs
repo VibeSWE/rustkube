@@ -61,6 +61,7 @@ pub mod ssa;
 pub mod subresource;
 pub mod watch;
 
+pub use admission::AdmissionPlugin;
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
     BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
@@ -73,7 +74,7 @@ pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
 pub use kind::ApiKind;
 pub use loopback::{LoopbackClient, LoopbackWatch};
-pub use node_proxy::{KubeletClientConfig, NodeProxy, NodeProxyConfig};
+pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
     ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, SystemClock, UpdateMode,

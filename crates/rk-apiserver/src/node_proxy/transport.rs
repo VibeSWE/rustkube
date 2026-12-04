@@ -1,18 +1,30 @@
 //! Upstream connections: bounded dial (TCP + verified TLS), one-shot HTTP/1.1
 //! client exchanges with upgrade support, the streaming response body, and
 //! the bidirectional upgraded-tunnel splice.
+//!
+//! Deadlines:
+//!
+//! * **dial** — TCP connect + TLS handshake ([`Dialer::dial`]);
+//! * **upload idle** — the longest gap between two request-body frames
+//!   while the body is being sent ([`UploadBody`]);
+//! * **response header** — starts only once the request body has been fully
+//!   uploaded (a slow, steady upload is not a slow backend), or at once for
+//!   bodiless requests ([`Dialer::send`]);
+//! * **tunnel idle** — an upgraded tunnel with no byte in either direction
+//!   for this long is torn down ([`Activity`], [`idle_watchdog`]).
 
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -28,8 +40,11 @@ use tokio_rustls::client::TlsStream;
 use super::target::{Host, Upstream, Via, is_global_unicast};
 use crate::error::{ApiError, ApiResult};
 
+/// Upstream request-body error.
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Upstream request body.
-pub(crate) type ReqBody = BoxBody<Bytes, hyper::Error>;
+pub(crate) type ReqBody = BoxBody<Bytes, BoxError>;
 
 /// Smallest `max_buf_size` hyper accepts.
 const MIN_HEAD_BYTES: usize = 8192;
@@ -178,6 +193,7 @@ pub(crate) struct Dialer {
     pub(crate) backend: Option<TlsConnector>,
     pub(crate) dial_timeout: Duration,
     pub(crate) header_timeout: Duration,
+    pub(crate) upload_idle_timeout: Duration,
     pub(crate) max_headers: usize,
     pub(crate) max_head_bytes: usize,
     pub(crate) allow_non_global_unicast: bool,
@@ -246,8 +262,11 @@ impl Dialer {
             .map_err(|_elapsed| bad_gateway("dial timeout"))?
     }
 
-    /// Dials `up` and sends one request (upgrades enabled), bounded by the
-    /// response-header timeout. The returned guard owns the connection task.
+    /// Dials `up` and sends one request (upgrades enabled). The
+    /// response-header deadline starts once the request body is fully
+    /// uploaded (at once for bodiless requests); while uploading, every gap
+    /// between body frames is bounded by the upload idle timeout instead.
+    /// The returned guard owns the connection task.
     pub(crate) async fn send(
         &self,
         up: &Upstream,
@@ -269,11 +288,198 @@ impl Dialer {
                 _cancelled = cancel => {}
             }
         });
-        let resp = tokio::time::timeout(self.header_timeout, sender.send_request(req))
-            .await
-            .map_err(|_elapsed| gateway_timeout("response headers"))?
-            .map_err(bad_gateway)?;
+        let (parts, body) = req.into_parts();
+        let uploaded = body.is_end_stream();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let body = UploadBody::new(
+            body,
+            self.upload_idle_timeout,
+            (!uploaded).then_some(done_tx),
+        );
+        let fut = sender.send_request(Request::from_parts(parts, BodyExt::boxed(body)));
+        tokio::pin!(fut);
+        let early = if uploaded {
+            None
+        } else {
+            // A dropped sender (hyper discarded the body) also ends the upload.
+            tokio::select! {
+                r = &mut fut => Some(r),
+                _uploaded = done_rx => None,
+            }
+        };
+        let resp = match early {
+            Some(r) => r,
+            None => tokio::time::timeout(self.header_timeout, &mut fut)
+                .await
+                .map_err(|_elapsed| gateway_timeout("response headers"))?,
+        }
+        .map_err(bad_gateway)?;
         Ok((resp, ConnGuard { _cancel: guard }))
+    }
+}
+
+/// A request body that reports when it has been fully uploaded and bounds
+/// the gap between two frames by `idle` (a stalled upload fails the
+/// request instead of pinning the upstream connection).
+pub(crate) struct UploadBody {
+    inner: ReqBody,
+    idle: Duration,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    done: Option<oneshot::Sender<()>>,
+}
+
+impl UploadBody {
+    pub(crate) fn new(inner: ReqBody, idle: Duration, done: Option<oneshot::Sender<()>>) -> Self {
+        Self {
+            inner,
+            idle,
+            timer: None,
+            done,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.timer = None;
+        if let Some(d) = self.done.take() {
+            let _sent = d.send(());
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn upload_stalled(idle: Duration) -> BoxError {
+    format!("request body upload stalled for more than {idle:?}").into()
+}
+
+impl Body for UploadBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(f))) => {
+                this.timer = None;
+                if this.inner.is_end_stream() {
+                    this.finish();
+                }
+                Poll::Ready(Some(Ok(f)))
+            }
+            Poll::Ready(other) => {
+                this.finish();
+                Poll::Ready(other)
+            }
+            Poll::Pending => {
+                let idle = this.idle;
+                let t = this
+                    .timer
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+                if t.as_mut().poll(cx).is_ready() {
+                    this.finish();
+                    return Poll::Ready(Some(Err(upload_stalled(idle))));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Last-traffic clock shared by both directions of one tunnel.
+#[derive(Debug)]
+pub(crate) struct Activity {
+    base: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    fn last(&self) -> Instant {
+        self.base + Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
+    }
+}
+
+/// Resolves once `a` saw no traffic for `idle`.
+pub(crate) async fn idle_watchdog(a: &Activity, idle: Duration) {
+    loop {
+        let deadline = a.last() + idle;
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
+/// An I/O object whose successful reads (including EOF) and writes touch an
+/// [`Activity`] clock.
+pub(crate) struct Tracked<T> {
+    inner: T,
+    activity: Arc<Activity>,
+}
+
+impl<T> Tracked<T> {
+    pub(crate) const fn new(inner: T, activity: Arc<Activity>) -> Self {
+        Self { inner, activity }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Tracked<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) {
+            this.activity.touch();
+        }
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Tracked<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            this.activity.touch();
+        }
+        r
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -286,19 +492,25 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<Option<Instant>>) {
 /// Splices an upgraded client connection and an upgraded upstream
 /// connection with bounded (`tokio::io::copy`, 8 KiB) buffers:
 ///
-/// * client EOF → upstream write half shut down (half-close), the upstream
-///   → client direction keeps flowing until the upstream finishes;
-/// * upstream EOF → client write half shut down and the tunnel ends;
-/// * any I/O error, or server shutdown, ends the tunnel at once.
+/// * orderly EOF in **either** direction shuts down the opposite write half
+///   (half-close) while the remaining direction keeps flowing; the tunnel
+///   ends once both directions finished;
+/// * any I/O error, server shutdown, or `idle` without a byte in either
+///   direction ends the tunnel at once.
 ///
 /// Dropping both halves closes both sockets: nothing outlives the task.
-pub(crate) async fn splice<A, B>(client: A, upstream: B, mut stop: watch::Receiver<Option<Instant>>)
-where
+pub(crate) async fn splice<A, B>(
+    client: A,
+    upstream: B,
+    mut stop: watch::Receiver<Option<Instant>>,
+    idle: Duration,
+) where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut ur, mut uw) = tokio::io::split(upstream);
+    let activity = Activity::new();
+    let (mut cr, mut cw) = tokio::io::split(Tracked::new(client, Arc::clone(&activity)));
+    let (mut ur, mut uw) = tokio::io::split(Tracked::new(upstream, Arc::clone(&activity)));
     let up = async move {
         let r = tokio::io::copy(&mut cr, &mut uw).await;
         drop(uw.shutdown().await);
@@ -309,9 +521,10 @@ where
         drop(cw.shutdown().await);
         r
     };
-    tokio::pin!(up, down);
-    let mut up_done = false;
-    loop {
+    let watchdog = idle_watchdog(&activity, idle);
+    tokio::pin!(up, down, watchdog);
+    let (mut up_done, mut down_done) = (false, false);
+    while !(up_done && down_done) {
         tokio::select! {
             r = &mut up, if !up_done => {
                 if r.is_err() {
@@ -319,8 +532,144 @@ where
                 }
                 up_done = true;
             }
-            _r = &mut down => break,
+            r = &mut down, if !down_done => {
+                if r.is_err() {
+                    break;
+                }
+                down_done = true;
+            }
             () = stopped(&mut stop) => break,
+            () = &mut watchdog => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    fn no_stop() -> (
+        watch::Sender<Option<Instant>>,
+        watch::Receiver<Option<Instant>>,
+    ) {
+        watch::channel(None)
+    }
+
+    /// Orderly EOF of one side keeps the other direction flowing, in both
+    /// orders, and the tunnel ends once both are done.
+    #[tokio::test]
+    async fn half_close_preserves_the_remaining_direction() {
+        for client_first in [true, false] {
+            let (client, mut client_peer) = duplex(1024);
+            let (upstream, mut upstream_peer) = duplex(1024);
+            let (_tx, stop) = no_stop();
+            let task = tokio::spawn(splice(client, upstream, stop, Duration::from_secs(30)));
+            if client_first {
+                client_peer.write_all(b"req").await.unwrap();
+                client_peer.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                upstream_peer.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"req");
+                // The upstream still answers after the client's half-close.
+                upstream_peer.write_all(b"late-answer").await.unwrap();
+                upstream_peer.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                client_peer.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"late-answer");
+            } else {
+                upstream_peer.write_all(b"banner").await.unwrap();
+                upstream_peer.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                client_peer.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"banner");
+                // The client may still upload after the upstream's half-close.
+                client_peer.write_all(b"late-upload").await.unwrap();
+                client_peer.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                upstream_peer.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"late-upload");
+            }
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// A silent tunnel is torn down after the idle deadline; traffic keeps
+    /// it alive.
+    #[tokio::test]
+    async fn idle_tunnels_are_torn_down() {
+        let (client, mut client_peer) = duplex(1024);
+        let (upstream, mut upstream_peer) = duplex(1024);
+        let (_tx, stop) = no_stop();
+        let task = tokio::spawn(splice(client, upstream, stop, Duration::from_millis(500)));
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            client_peer.write_all(b"x").await.unwrap();
+            let mut b = [0_u8; 1];
+            upstream_peer.read_exact(&mut b).await.unwrap();
+        }
+        assert!(!task.is_finished());
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        // Both sockets were closed by the torn-down tunnel.
+        let mut rest = Vec::new();
+        assert_eq!(client_peer.read_to_end(&mut rest).await.unwrap(), 0);
+    }
+
+    /// A body fed frame by frame from a channel.
+    struct ChanBody(tokio::sync::mpsc::Receiver<Bytes>);
+
+    impl Body for ChanBody {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            self.get_mut()
+                .0
+                .poll_recv(cx)
+                .map(|o| o.map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    /// The upload body reports completion and fails a stalled upload.
+    #[tokio::test]
+    async fn upload_body_signals_completion_and_bounds_stalls() {
+        // Stalled upload: no frame for longer than the idle bound.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let mut body = UploadBody::new(
+            BodyExt::boxed(ChanBody(rx)),
+            Duration::from_millis(200),
+            Some(done_tx),
+        );
+        tx.send(Bytes::from_static(b"a")).await.unwrap();
+        let f = body.frame().await.unwrap().unwrap();
+        assert_eq!(f.into_data().unwrap(), "a");
+        assert!(done_rx.try_recv().is_err());
+        let e = body.frame().await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("stalled"), "{e}");
+        assert!(done_rx.try_recv().is_ok());
+
+        // Completed upload: the end of the body signals completion.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let mut body = UploadBody::new(
+            BodyExt::boxed(ChanBody(rx)),
+            Duration::from_millis(200),
+            Some(done_tx),
+        );
+        tx.send(Bytes::from_static(b"b")).await.unwrap();
+        drop(tx);
+        assert!(body.frame().await.unwrap().is_ok());
+        assert!(body.frame().await.is_none());
+        assert!(done_rx.try_recv().is_ok());
     }
 }

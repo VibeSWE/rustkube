@@ -9,7 +9,8 @@ use rk_api_discovery::EndpointSlice;
 use rk_store_api::KvStore;
 
 use crate::error::{ApiError, ApiResult, gr};
-use crate::pipeline::ApiPipeline;
+use crate::pipeline::{ApiPipeline, decode_stored};
+use crate::registry;
 
 /// `kubernetes.io/service-name` EndpointSlice label.
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
@@ -81,6 +82,27 @@ pub(crate) fn is_global_unicast(ip: IpAddr) -> bool {
     }
 }
 
+/// The default destination restriction refuses `spec.hostNetwork` pods:
+/// their "pod IP" is the node's address, so `pods/proxy` / `services/proxy`
+/// would otherwise reach node-host listeners (the kubelet, node-local
+/// daemons) through the pod proxy. `allow` is the explicit
+/// [`NodeProxyConfig::allow_non_global_unicast`](super::NodeProxyConfig)
+/// override.
+pub(crate) fn guard_host_network(pod: &Pod, allow: bool) -> ApiResult<()> {
+    if pod.spec.host_network && !allow {
+        return Err(host_network_refused(&pod.metadata.name));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn host_network_refused(pod: &str) -> ApiError {
+    ApiError::bad_request(format!(
+        "address not allowed: pod {pod:?} uses the host network (spec.hostNetwork); proxying to node-host listeners is refused"
+    ))
+}
+
 /// The stored Pod (`404 pods "name" not found`).
 pub(crate) async fn get_pod<S: KvStore>(
     p: &ApiPipeline<S>,
@@ -140,14 +162,30 @@ pub(crate) fn node_of(pod: &Pod) -> ApiResult<&str> {
     Ok(n)
 }
 
-/// Upstream `GetConnectionInfo`: the preferred `status.addresses` entry and
-/// `status.daemonEndpoints.kubeletEndpoint.port` (else `default_port`).
+/// `Node.status.declaredFeatures` entry of kubelets that terminate
+/// WebSocket exec / attach / port-forward themselves (upstream
+/// `ExtendWebSocketsToKubelet`); every other kubelet is assumed to speak
+/// SPDY/3.1 only.
+pub const KUBELET_WEBSOCKETS_FEATURE: &str = "ExtendWebSocketsToKubelet";
+
+/// A kubelet's address, port and declared streaming capability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KubeletEndpoint {
+    pub(crate) host: Host,
+    pub(crate) port: u16,
+    /// The node declares [`KUBELET_WEBSOCKETS_FEATURE`].
+    pub(crate) websockets: bool,
+}
+
+/// Upstream `GetConnectionInfo`: the preferred `status.addresses` entry,
+/// `status.daemonEndpoints.kubeletEndpoint.port` (else `default_port`) and
+/// the node's declared features.
 pub(crate) async fn kubelet_endpoint<S: KvStore>(
     p: &ApiPipeline<S>,
     node_name: &str,
     preferred: &[String],
     default_port: u16,
-) -> ApiResult<(Host, u16)> {
+) -> ApiResult<KubeletEndpoint> {
     let node = p
         .lookup::<Node>("", node_name)
         .await?
@@ -174,7 +212,16 @@ pub(crate) async fn kubelet_endpoint<S: KvStore>(
         .ok()
         .filter(|&p| p != 0)
         .unwrap_or(default_port);
-    Ok((Host::parse(&host.address), port))
+    let websockets = node
+        .status
+        .declared_features
+        .iter()
+        .any(|f| f == KUBELET_WEBSOCKETS_FEATURE);
+    Ok(KubeletEndpoint {
+        host: Host::parse(&host.address),
+        port,
+        websockets,
+    })
 }
 
 /// Primary pod IP (`status.podIPs[0]`, else `status.podIP`).
@@ -226,11 +273,22 @@ pub(crate) fn pod_proxy_target(pod: &Pod, scheme: &str, port: &str) -> ApiResult
 /// port of that number (its name keys the EndpointSlice port), a name (or
 /// `""`) is used directly; a random ready endpoint whose address belongs to
 /// a pod in the namespace is chosen (`503` when there is none).
+///
+/// * Only the Service's own slices are decoded: a stored slice whose bytes
+///   cannot contain the `kubernetes.io/service-name: <name>` label (both
+///   strings must appear verbatim in the protobuf) is skipped undecoded, and
+///   the label is checked exactly after decoding.
+/// * Dual-stack: endpoints of the Service's primary IP family
+///   (`spec.ipFamilies[0]`) are tried first, the other family only when no
+///   primary-family endpoint qualifies.
+/// * Unless `allow_host_network`, endpoints backed by `spec.hostNetwork`
+///   pods are refused (see [`guard_host_network`]).
 pub(crate) async fn service_target<S: KvStore>(
     p: &ApiPipeline<S>,
     ns: &str,
     name: &str,
     port: &str,
+    allow_host_network: bool,
 ) -> ApiResult<(IpAddr, u16)> {
     let svc = p
         .lookup::<Service>(ns, name)
@@ -248,16 +306,12 @@ pub(crate) async fn service_target<S: KvStore>(
             })?,
         Err(_) => port.to_owned(),
     };
-    let slices: Vec<EndpointSlice> = p.list_all::<EndpointSlice>(ns).await?;
-    let mut candidates: Vec<(IpAddr, u16, String)> = Vec::new();
+    let primary = svc.spec.ip_families.first().map(String::as_str);
+    let slices = service_slices(p, ns, name).await?;
+    // (primary family, address, port, pod)
+    let mut candidates: Vec<(bool, IpAddr, u16, String)> = Vec::new();
     for s in &slices {
-        let owned = s
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|l| l.get(SERVICE_NAME_LABEL))
-            .is_some_and(|v| v == name);
-        if !owned || s.address_type == "FQDN" {
+        if s.address_type == "FQDN" {
             continue;
         }
         let Some(sp) = s
@@ -292,33 +346,96 @@ pub(crate) async fn service_target<S: KvStore>(
                 continue;
             };
             if tr.kind == "Pod" && tr.namespace == ns && !tr.name.is_empty() {
-                candidates.push((addr, num, tr.name.clone()));
+                let is_primary = primary.is_none_or(|f| f == family_of(addr));
+                candidates.push((is_primary, addr, num, tr.name.clone()));
             }
         }
     }
-    let n = candidates.len();
-    let start = random_index(n);
-    for i in 0..n {
-        let Some((addr, num, pod_name)) = candidates.get((start + i) % n) else {
-            continue;
-        };
-        // Upstream `isValidAddress`: only proxy to addresses that are pods.
-        let Some(pod) = p.lookup::<Pod>(ns, pod_name).await? else {
-            continue;
-        };
-        let owns = pod.status.pod_ip.parse::<IpAddr>().ok() == Some(*addr)
-            || pod
-                .status
-                .pod_ips
-                .iter()
-                .any(|pi| pi.ip.parse::<IpAddr>().ok() == Some(*addr));
-        if owns {
-            return Ok((*addr, *num));
+    let mut host_network_only = false;
+    for want_primary in [true, false] {
+        let group: Vec<&(bool, IpAddr, u16, String)> =
+            candidates.iter().filter(|c| c.0 == want_primary).collect();
+        let n = group.len();
+        let start = random_index(n);
+        for i in 0..n {
+            let Some(&&(_, addr, num, ref pod_name)) = group.get((start + i) % n) else {
+                continue;
+            };
+            // Upstream `isValidAddress`: only proxy to addresses that are pods.
+            let Some(pod) = p.lookup::<Pod>(ns, pod_name).await? else {
+                continue;
+            };
+            let owns = pod.status.pod_ip.parse::<IpAddr>().ok() == Some(addr)
+                || pod
+                    .status
+                    .pod_ips
+                    .iter()
+                    .any(|pi| pi.ip.parse::<IpAddr>().ok() == Some(addr));
+            if !owns {
+                continue;
+            }
+            if guard_host_network(&pod, allow_host_network).is_err() {
+                host_network_only = true;
+                continue;
+            }
+            return Ok((addr, num));
         }
+    }
+    if host_network_only {
+        return Err(ApiError::bad_request(format!(
+            "address not allowed: every ready endpoint of service {name:?} is a host-network pod (spec.hostNetwork); proxying to node-host listeners is refused"
+        )));
     }
     Err(ApiError::unavailable(format!(
         "no endpoints available for service {name:?}"
     )))
+}
+
+/// `IPv4` / `IPv6` (`spec.ipFamilies` vocabulary).
+const fn family_of(ip: IpAddr) -> &'static str {
+    match ip {
+        IpAddr::V4(_) => "IPv4",
+        IpAddr::V6(_) => "IPv6",
+    }
+}
+
+/// Whether `needle` occurs in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The EndpointSlices labelled `kubernetes.io/service-name: <service>` in
+/// `ns`. Entries are pre-filtered on their raw bytes (the label key and the
+/// service name must both occur in the encoding), so the other services'
+/// slices are never decoded; survivors are decoded and matched exactly.
+async fn service_slices<S: KvStore>(
+    p: &ApiPipeline<S>,
+    ns: &str,
+    service: &str,
+) -> ApiResult<Vec<EndpointSlice>> {
+    let (entries, _rev) = p
+        .list_entries(&registry::ENDPOINTSLICES.collection_prefix(ns), None)
+        .await
+        .map_err(|e| ApiError::store(gr("discovery.k8s.io", "endpointslices"), "", &e))?;
+    let mut out = Vec::new();
+    for e in &entries {
+        if !(contains(&e.value, SERVICE_NAME_LABEL.as_bytes())
+            && contains(&e.value, service.as_bytes()))
+        {
+            continue;
+        }
+        let s: EndpointSlice = decode_stored(e)?;
+        let owned = s
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(SERVICE_NAME_LABEL))
+            .is_some_and(|v| v == service);
+        if owned {
+            out.push(s);
+        }
+    }
+    Ok(out)
 }
 
 fn random_index(n: usize) -> usize {
@@ -420,6 +537,36 @@ mod tests {
             pod_proxy_target(&pod(&[("a", &[])]), "https", "").unwrap(),
             (ip, 443)
         );
+    }
+
+    #[test]
+    fn host_network_pods_are_refused_unless_allowed() {
+        let mut p = pod(&[("a", &[])]);
+        assert!(guard_host_network(&p, false).is_ok());
+        p.spec.host_network = true;
+        let e = guard_host_network(&p, false).unwrap_err();
+        assert_eq!(e.code(), 400);
+        assert!(
+            e.message().starts_with("address not allowed"),
+            "{}",
+            e.message()
+        );
+        assert!(guard_host_network(&p, true).is_ok());
+    }
+
+    #[test]
+    fn byte_prefilter_and_families() {
+        assert!(contains(
+            b"xxkubernetes.io/service-nameyy",
+            SERVICE_NAME_LABEL.as_bytes()
+        ));
+        assert!(!contains(
+            b"kubernetes.io/service",
+            SERVICE_NAME_LABEL.as_bytes()
+        ));
+        assert!(contains(b"abc", b""));
+        assert_eq!(family_of("10.0.0.1".parse().unwrap()), "IPv4");
+        assert_eq!(family_of("fd00::1".parse().unwrap()), "IPv6");
     }
 
     #[test]
