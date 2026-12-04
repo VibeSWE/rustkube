@@ -18,12 +18,12 @@ use rk_apf::{
     FS_EXEMPT, FS_GLOBAL_DEFAULT, FS_KUBE_CONTROLLER_MANAGER, FS_KUBE_SCHEDULER,
     FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES, FS_SERVICE_ACCOUNTS, FS_SYSTEM_LEADER_ELECTION,
     FS_SYSTEM_NODE_HIGH, FS_SYSTEM_NODES, HEADER_FLOW_SCHEMA_UID, HEADER_PRIORITY_LEVEL_UID,
-    HEADER_RETRY_AFTER, LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT,
-    PL_GLOBAL_DEFAULT, PL_LEADER_ELECTION, PL_NODE_HIGH, PL_SYSTEM, PL_WORKLOAD_HIGH,
-    PL_WORKLOAD_LOW, PRIORITY_LEVEL_TYPE_EXEMPT, PRIORITY_LEVEL_TYPE_LIMITED, REASON_FOUND,
-    REASON_NOT_FOUND, REASON_REFERENCED, REASON_UNREFERENCED, RejectReason, RequestInfo,
-    WorkEstimate, bootstrap_flow_schemas, bootstrap_priority_level_configurations, flow_hash,
-    flow_schema_uid, priority_level_uid,
+    HEADER_RETRY_AFTER, LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, MAX_PACKED_SEATS,
+    PL_CATCH_ALL, PL_EXEMPT, PL_GLOBAL_DEFAULT, PL_LEADER_ELECTION, PL_NODE_HIGH, PL_SYSTEM,
+    PL_WORKLOAD_HIGH, PL_WORKLOAD_LOW, PRIORITY_LEVEL_TYPE_EXEMPT, PRIORITY_LEVEL_TYPE_LIMITED,
+    REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED, REASON_UNREFERENCED, RejectReason,
+    RequestInfo, WorkEstimate, bootstrap_flow_schemas, bootstrap_priority_level_configurations,
+    flow_hash, flow_schema_uid, priority_level_uid,
 };
 use rk_api_flowcontrol::{
     ExemptPriorityLevelConfiguration, FlowDistinguisherMethod, FlowSchema, FlowSchemaCondition,
@@ -675,10 +675,17 @@ fn upstream_rule_matching_path_boundary_subresources_and_sa_namespace() {
         FS_CATCH_ALL
     );
     assert_eq!(
-        ctrl.classify(&RequestInfo::non_resource("bob", "GET", "/apis/v1"))
+        ctrl.classify(&RequestInfo::non_resource("bob", "get", "/apis/v1"))
             .flow_schema_name
             .as_ref(),
         "custom-rules"
+    );
+    // Non-resource verbs are matched case-sensitively (`rule.go:containsString`).
+    assert_eq!(
+        ctrl.classify(&RequestInfo::non_resource("bob", "GET", "/apis/v1"))
+            .flow_schema_name
+            .as_ref(),
+        FS_CATCH_ALL
     );
     assert_eq!(
         ctrl.classify(&RequestInfo::non_resource("bob", "get", "/apis2"))
@@ -2472,4 +2479,570 @@ async fn cancellation_race_under_heavy_contention_never_leaks_seats() {
     assert_eq!(m.current_seats_in_use, 0);
     assert_eq!(m.current_queued, 0);
     assert_eq!(m.current_borrowed_seats, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 19. R3 P1 & P2 Regression Suite
+// ---------------------------------------------------------------------------
+
+fn custom_limited_reject_pl_with_borrow(
+    name: &str,
+    shares: i32,
+    lendable_pct: i32,
+    borrow_limit_pct: Option<i32>,
+) -> PriorityLevelConfiguration {
+    PriorityLevelConfiguration {
+        type_meta: PriorityLevelConfiguration::type_meta(),
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            uid: priority_level_uid(name),
+            ..ObjectMeta::default()
+        },
+        spec: PriorityLevelConfigurationSpec {
+            type_: PRIORITY_LEVEL_TYPE_LIMITED.to_owned(),
+            limited: Some(Box::new(LimitedPriorityLevelConfiguration {
+                nominal_concurrency_shares: Some(shares),
+                limit_response: LimitResponse {
+                    type_: LIMIT_RESPONSE_REJECT.to_owned(),
+                    queuing: None,
+                },
+                lendable_percent: Some(lendable_pct),
+                borrowing_limit_percent: borrow_limit_pct,
+            })),
+            exempt: None,
+        },
+        ..PriorityLevelConfiguration::default()
+    }
+}
+
+/// R3 P1-1: Unmet protected minimums (`current_cl < min_cl`) MUST be restored
+/// from `unassigned_cl` before any level is allowed to borrow unassigned seats.
+#[tokio::test]
+async fn r3_p1_1_unmet_protected_minimums_restored_before_borrowing_from_unassigned() {
+    // 3-seat pool: `catch-all` owns 1 non-lendable seat, `retiring` owns 2 non-lendable seats.
+    let initial_pls = vec![
+        custom_limited_reject_pl_with_borrow(PL_CATCH_ALL, 1, 0, Some(0)),
+        custom_limited_reject_pl_with_borrow("retiring", 2, 0, Some(0)),
+    ];
+    let initial_fss = vec![custom_user_fs(
+        "retiring-fs",
+        "retiring",
+        10,
+        "retirer",
+        None,
+    )];
+    let ctrl = ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 3,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_millis(200),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &initial_fss,
+        &initial_pls,
+    );
+
+    let req_ret = RequestInfo::resource("retirer", "get", "", "pods").with_namespace("default");
+    let r1 = ctrl
+        .acquire(&req_ret, WorkEstimate::single())
+        .await
+        .expect("retiring permit 1");
+    let r2 = ctrl
+        .acquire(&req_ret, WorkEstimate::single())
+        .await
+        .expect("retiring permit 2");
+    assert_eq!(
+        ctrl.level_stats("retiring").expect("retiring").seats_in_use,
+        2
+    );
+
+    // Reload replacing `retiring` with `level-a` and `level-b`, each owning 1
+    // non-lendable protected seat and allowed to borrow.
+    let reloaded_pls = vec![
+        custom_limited_reject_pl_with_borrow(PL_CATCH_ALL, 1, 0, Some(0)),
+        custom_limited_reject_pl_with_borrow("level-a", 1, 0, None),
+        custom_limited_reject_pl_with_borrow("level-b", 1, 0, None),
+    ];
+    let reloaded_fss = vec![
+        custom_user_fs("fs-a", "level-a", 10, "user-a", None),
+        custom_user_fs("fs-b", "level-b", 11, "user-b", None),
+    ];
+    ctrl.reload(&reloaded_fss, &reloaded_pls);
+    assert_eq!(ctrl.quiescing_level_count(), 1);
+    assert_eq!(ctrl.level_stats("level-a").expect("level-a").current_cl, 0);
+    assert_eq!(ctrl.level_stats("level-b").expect("level-b").current_cl, 0);
+
+    // Release both retiring permits -> seats return to unassigned_cl and MUST
+    // restore both A's and B's protected minimums (`min_cl = 1`) before A can borrow!
+    drop(r1);
+    drop(r2);
+    assert_eq!(ctrl.quiescing_level_count(), 0);
+
+    let req_a = RequestInfo::resource("user-a", "get", "", "pods").with_namespace("default");
+    let req_b = RequestInfo::resource("user-b", "get", "", "pods").with_namespace("default");
+
+    // A submits 2 successive 1-seat requests: A1 gets A's protected seat; A2
+    // must NOT steal B's protected seat!
+    let a1 = ctrl
+        .acquire(&req_a, WorkEstimate::single())
+        .await
+        .expect("A1 must acquire A's protected seat");
+    let a2 = ctrl.acquire(&req_a, WorkEstimate::single()).await;
+    assert!(
+        a2.is_err(),
+        "A2 must not steal B's protected minimum seat from unassigned_cl"
+    );
+
+    // B submits 1 request -> MUST succeed immediately (never 429!).
+    let b1 = ctrl
+        .acquire(&req_b, WorkEstimate::single())
+        .await
+        .expect("B must NEVER receive 429 and must get its protected seat");
+
+    drop(a1);
+    drop(b1);
+    let m = ctrl.metrics();
+    assert_eq!(m.current_seats_in_use, 0);
+    assert_eq!(m.current_borrowed_seats, 0);
+    assert_eq!(m.current_queued, 0);
+}
+
+/// R3 P1-2: Quiescing levels MUST preserve dispatch capacity for already-queued
+/// waiters so they drain cleanly as active holders release, then clean up.
+#[tokio::test]
+async fn r3_p1_2_quiescing_level_drains_queued_waiter_then_cleans_up() {
+    let initial_pls = vec![
+        custom_limited_reject_pl_with_borrow(PL_CATCH_ALL, 1, 0, Some(0)),
+        custom_limited_queue_pl("level-x", 1, 0, Some(0), 4, 2, 4),
+    ];
+    let initial_fss = vec![custom_user_fs(
+        "fs-x",
+        "level-x",
+        10,
+        "user-x",
+        Some(DISTINGUISHER_BY_USER),
+    )];
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 2,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &initial_fss,
+        &initial_pls,
+    ));
+
+    let req_x = RequestInfo::resource("user-x", "get", "", "pods").with_namespace("default");
+    let holder = ctrl
+        .acquire(&req_x, WorkEstimate::single())
+        .await
+        .expect("active holder on level-x");
+
+    let c2 = Arc::clone(&ctrl);
+    let req_waiter = req_x.clone();
+    let waiter = tokio::spawn(async move { c2.acquire(&req_waiter, WorkEstimate::single()).await });
+
+    // Wait until waiter is queued on `level-x`.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ctrl
+        .level_stats("level-x")
+        .is_some_and(|s| s.queued_requests == 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "waiter failed to enqueue on level-x"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Reload removing `level-x` (surviving `catch-all` is non-lendable with 2 seats).
+    let reloaded_pls = vec![custom_limited_reject_pl_with_borrow(
+        PL_CATCH_ALL,
+        2,
+        0,
+        Some(0),
+    )];
+    ctrl.reload(&[], &reloaded_pls);
+    assert_eq!(ctrl.quiescing_level_count(), 1);
+    assert!(ctrl.level_stats("level-x").is_none());
+
+    // Release the active holder -> already-queued waiter MUST dispatch cleanly!
+    drop(holder);
+    let waiter_permit = tokio::time::timeout(Duration::from_millis(500), waiter)
+        .await
+        .expect("quiescing waiter must dispatch promptly, not time out")
+        .expect("waiter task join")
+        .expect("already-queued waiter must acquire permit, not 429");
+    assert_eq!(
+        waiter_permit.classification().priority_level_name.as_ref(),
+        "level-x"
+    );
+    assert_eq!(ctrl.quiescing_level_count(), 1);
+
+    // Drop the drained waiter's permit -> quiescing level is cleaned up immediately!
+    drop(waiter_permit);
+    assert_eq!(ctrl.quiescing_level_count(), 0);
+    let m = ctrl.metrics();
+    assert_eq!(m.current_seats_in_use, 0);
+    assert_eq!(m.current_queued, 0);
+    assert_eq!(m.current_borrowed_seats, 0);
+}
+
+/// R3 P1-3: Enqueuing a newly eligible head into another shard when the level
+/// has an idle seat MUST dispatch immediately without waiting for release/cancel/reload.
+#[tokio::test]
+async fn r3_p1_3_enqueue_immediately_dispatches_newly_eligible_head_into_idle_seat() {
+    let pls = vec![
+        custom_limited_queue_pl("donor", 1, 100, Some(0), 4, 1, 4),
+        custom_limited_queue_pl("target", 1, 0, None, 16, 1, 8),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![
+        custom_user_fs("donor-fs", "donor", 10, "donor-user", None),
+        custom_user_fs("target-fs", "target", 20, "*", Some(DISTINGUISHER_BY_USER)),
+    ];
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 2,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(5),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    // Occupy `donor`'s 1 seat so `target` cannot borrow (leaving `target` with 1 idle seat).
+    let req_donor =
+        RequestInfo::resource("donor-user", "get", "", "pods").with_namespace("default");
+    let donor_permit = ctrl
+        .acquire(&req_donor, WorkEstimate::single())
+        .await
+        .expect("donor seat");
+
+    // Pick two usernames that land in distinct shards of `Dealer(16, 1)`.
+    let dealer = Dealer::new_clamped(16, 1);
+    let target_fs_uid = flow_schema_uid("target-fs");
+    let wide_user = "wide-requester";
+    let wide_shard = dealer.deal(flow_hash(&target_fs_uid, wide_user)).as_slice()[0];
+    let narrow_user = (0..100)
+        .map(|i| format!("narrow-requester-{i}"))
+        .find(|u| dealer.deal(flow_hash(&target_fs_uid, u)).as_slice()[0] != wide_shard)
+        .expect("distinct shard user");
+
+    // Enqueue a 2-seat request on `target`; it blocks on busy `donor`, leaving 1 idle seat.
+    let c2 = Arc::clone(&ctrl);
+    let req_wide = RequestInfo::resource(wide_user, "list", "", "pods").with_namespace("default");
+    let wide_task = tokio::spawn(async move {
+        c2.acquire(&req_wide, WorkEstimate::new(2, 0, Duration::ZERO))
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ctrl
+        .level_stats("target")
+        .is_some_and(|s| s.queued_requests == 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "2-seat request failed to enqueue"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(ctrl.level_stats("target").expect("target").seats_in_use, 0);
+
+    // Enqueue a 1-seat request in a different shard -> MUST dispatch IMMEDIATELY!
+    let req_narrow =
+        RequestInfo::resource(narrow_user, "get", "", "pods").with_namespace("default");
+    let narrow_permit = tokio::time::timeout(
+        Duration::from_millis(200),
+        ctrl.acquire(&req_narrow, WorkEstimate::single()),
+    )
+    .await
+    .expect("1-seat request in distinct shard must dispatch immediately on enqueue")
+    .expect("1-seat permit");
+    assert_eq!(ctrl.level_stats("target").expect("target").seats_in_use, 1);
+
+    // Releasing narrow + donor unblocks the 2-seat request cleanly.
+    drop(narrow_permit);
+    drop(donor_permit);
+    let wide_permit = tokio::time::timeout(Duration::from_millis(500), wide_task)
+        .await
+        .expect("wide request must dispatch once donor is free")
+        .expect("wide join")
+        .expect("wide permit");
+    drop(wide_permit);
+
+    let m = ctrl.metrics();
+    assert_eq!(m.current_seats_in_use, 0);
+    assert_eq!(m.current_queued, 0);
+    assert_eq!(m.current_borrowed_seats, 0);
+}
+
+/// R3 P2: Synthesized `catch-all` appended after sorting, case-sensitive
+/// non-resource verbs, `/api/v1/namespaces/<ns>/{finalize,status}` parsing,
+/// and status `lastTransitionTime` consulting previous snapshot.
+#[test]
+fn r3_p2_classifier_ordering_non_resource_case_namespace_subresources_and_status_time() {
+    // 1. Synthesized `catch-all` appended AFTER configured schemas even at precedence 10000.
+    let late_pl = custom_limited_reject_pl("late-pl", 10);
+    let late_fs = custom_user_fs("zzz-late", "late-pl", 10_000, "late-user", None);
+    let ctrl = ApfController::new(ApfConfig::default(), &[late_fs], &[late_pl]);
+    let late_req = RequestInfo::resource("late-user", "get", "", "pods").with_namespace("default");
+    let cls = ctrl.classify(&late_req);
+    assert_eq!(cls.flow_schema_name.as_ref(), "zzz-late");
+    assert_eq!(cls.priority_level_name.as_ref(), "late-pl");
+
+    // 2. Non-resource verbs are compared case-sensitively ("GET" does NOT match "get").
+    let nr_pl = custom_limited_reject_pl("nr-pl", 10);
+    let mut nr_fs = custom_user_fs("nr-upper", "nr-pl", 10, "*", None);
+    nr_fs.spec.rules[0].resource_rules.clear();
+    nr_fs.spec.rules[0].non_resource_rules = vec![NonResourcePolicyRule {
+        verbs: Some(vec!["GET".to_owned()]),
+        non_resource_urls: Some(vec!["/custom".to_owned()]),
+    }];
+    let nr_ctrl = ApfController::new(ApfConfig::default(), &[nr_fs], &[nr_pl]);
+    let id = Identity::new("alice").with_group(GROUP_SYSTEM_AUTHENTICATED);
+    let http_req = Request::builder()
+        .method("GET")
+        .uri("/custom")
+        .body(())
+        .expect("req");
+    let parsed = RequestInfo::from_http_request(&http_req, &id);
+    assert_eq!(parsed.verb, "get");
+    assert_eq!(
+        nr_ctrl.classify(&parsed).flow_schema_name.as_ref(),
+        FS_CATCH_ALL
+    );
+
+    // 3. `PUT /api/v1/namespaces/<ns>/finalize` and `/status` parse as `namespaces` subresources.
+    let fin_req = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/namespaces/demo/finalize")
+        .body(())
+        .expect("fin req");
+    let fin = RequestInfo::from_http_request(&fin_req, &id);
+    assert!(fin.is_resource_request);
+    assert_eq!(fin.api_group, "");
+    assert_eq!(fin.resource, "namespaces");
+    assert_eq!(fin.name, "demo");
+    assert_eq!(fin.subresource, "finalize");
+    assert_eq!(fin.namespace, "");
+    assert_eq!(fin.verb, "update");
+
+    let st_req = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/namespaces/demo/status")
+        .body(())
+        .expect("st req");
+    let st = RequestInfo::from_http_request(&st_req, &id);
+    assert_eq!(st.resource, "namespaces");
+    assert_eq!(st.name, "demo");
+    assert_eq!(st.subresource, "status");
+    assert_eq!(st.namespace, "");
+    assert_eq!(st.verb, "update");
+
+    // 4. Reload consults previous snapshot's `lastTransitionTime` when computed
+    // status matches previous snapshot even if input object carries stale status.
+    let pl_ref = custom_limited_reject_pl("ref-pl", 10);
+    let mut fs_with_stale_status = custom_user_fs("ref-fs", "ref-pl", 10, "alice", None);
+    let fixed_t0 = Time::parse("2025-01-02T03:04:05Z").expect("fixed time");
+    fs_with_stale_status.status = FlowSchemaStatus {
+        conditions: vec![FlowSchemaCondition {
+            type_: CONDITION_DANGLING.to_owned(),
+            status: CONDITION_STATUS_FALSE.to_owned(),
+            last_transition_time: fixed_t0,
+            reason: REASON_FOUND.to_owned(),
+            message: String::new(),
+        }],
+    };
+    let mut pl_with_stale_status = pl_ref;
+    pl_with_stale_status.status = PriorityLevelConfigurationStatus {
+        conditions: vec![PriorityLevelConfigurationCondition {
+            type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+            status: CONDITION_STATUS_TRUE.to_owned(),
+            last_transition_time: fixed_t0,
+            reason: REASON_REFERENCED.to_owned(),
+            message: String::new(),
+        }],
+    };
+    let st_ctrl = ApfController::new(
+        ApfConfig::default(),
+        &[fs_with_stale_status.clone()],
+        &[pl_with_stale_status.clone()],
+    );
+    // Mutate input objects' status to stale contradictory values (as if status
+    // wasn't persisted back to etcd yet) and reload: prev snapshot's `fixed_t0`
+    // MUST still be preserved!
+    fs_with_stale_status.status.conditions[0].status = CONDITION_STATUS_TRUE.to_owned();
+    fs_with_stale_status.status.conditions[0].last_transition_time = Time::default();
+    pl_with_stale_status.status.conditions[0].status = CONDITION_STATUS_FALSE.to_owned();
+    pl_with_stale_status.status.conditions[0].last_transition_time = Time::default();
+    st_ctrl.reload(&[fs_with_stale_status], &[pl_with_stale_status]);
+
+    let fs_cond = &st_ctrl.flow_schema_statuses()["ref-fs"].conditions[0];
+    assert_eq!(fs_cond.status, CONDITION_STATUS_FALSE);
+    assert_eq!(fs_cond.last_transition_time, fixed_t0);
+    let pl_cond = &st_ctrl.priority_level_statuses()["ref-pl"].conditions[0];
+    assert_eq!(pl_cond.status, CONDITION_STATUS_TRUE);
+    assert_eq!(pl_cond.last_transition_time, fixed_t0);
+}
+
+/// R3 P2: Exempt lendable seats contribute to borrowable pool, `MAX_PACKED_SEATS`
+/// clamps concurrency limit, per-permit borrowed accounting never goes negative
+/// across reload, and queued mutating tail seats are re-capped at dispatch.
+#[tokio::test]
+async fn r3_p2_exempt_lendable_packed_clamp_per_permit_borrowed_and_tail_recap() {
+    // 1. `MAX_PACKED_SEATS` clamp.
+    let huge_cfg = ApfConfig {
+        max_requests_inflight: u32::MAX,
+        max_mutating_requests_inflight: u32::MAX,
+        ..ApfConfig::default()
+    };
+    assert_eq!(huge_cfg.total_concurrency_limit(), MAX_PACKED_SEATS);
+    let huge_ctrl = ApfController::with_bootstrap(huge_cfg);
+    let p_huge = huge_ctrl
+        .acquire(
+            &RequestInfo::resource("alice", "get", "", "pods")
+                .with_group(GROUP_SYSTEM_AUTHENTICATED)
+                .with_namespace("default"),
+            WorkEstimate::single(),
+        )
+        .await
+        .expect("clamped huge config permit");
+    drop(p_huge);
+    assert_eq!(huge_ctrl.metrics().current_seats_in_use, 0);
+
+    // 2. Exempt lendable seats contribute to `total_pool` and `total_lendable_all`.
+    let exempt_lend_pls = vec![
+        custom_exempt_pl(PL_EXEMPT, 5, 100),
+        custom_limited_reject_pl_with_borrow("borrower", 5, 0, None),
+        zero_share_catch_all_pl(),
+    ];
+    let exempt_lend_fss = vec![custom_user_fs("b-fs", "borrower", 10, "bob", None)];
+    let ex_ctrl = ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 10,
+            max_mutating_requests_inflight: 0,
+            ..ApfConfig::default()
+        },
+        &exempt_lend_fss,
+        &exempt_lend_pls,
+    );
+    let req_bob = RequestInfo::resource("bob", "get", "", "pods").with_namespace("default");
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        held.push(
+            ex_ctrl
+                .acquire(&req_bob, WorkEstimate::single())
+                .await
+                .expect("borrower should borrow all 5 exempt lendable seats"),
+        );
+    }
+    assert!(
+        ex_ctrl
+            .acquire(&req_bob, WorkEstimate::single())
+            .await
+            .is_err()
+    );
+    drop(held);
+    assert_eq!(ex_ctrl.metrics().current_seats_in_use, 0);
+    assert_eq!(ex_ctrl.metrics().current_borrowed_seats, 0);
+
+    // 3. Per-permit borrowed seat tracking never drives `current_borrowed_seats`
+    // negative when dropping a pre-reload nominal permit after nominal shrinks to 0.
+    let shrink_pls = vec![
+        custom_limited_queue_pl("shrink-pl", 2, 0, Some(0), 4, 2, 4),
+        zero_share_catch_all_pl(),
+    ];
+    let shrink_fss = vec![custom_user_fs("shrink-fs", "shrink-pl", 10, "carol", None)];
+    let s_ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 2,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &shrink_fss,
+        &shrink_pls,
+    ));
+    let req_carol = RequestInfo::resource("carol", "create", "", "pods").with_namespace("default");
+    let pre_reload_nominal = s_ctrl
+        .acquire(&req_carol, WorkEstimate::single())
+        .await
+        .expect("pre-reload nominal permit");
+    // Remove `shrink-pl` so its `nominal_cl` becomes 0, then drop the pre-reload nominal permit.
+    s_ctrl.reload(&[], &[custom_limited_reject_pl(PL_CATCH_ALL, 2)]);
+    drop(pre_reload_nominal);
+    assert_eq!(
+        s_ctrl.metrics().current_borrowed_seats,
+        0,
+        "dropping a pre-reload nominal permit must never drive current_borrowed_seats negative"
+    );
+
+    // 4. Tail seat cap re-evaluated at dispatch after reload shrinks `max_achievable`.
+    let tail_pls = vec![
+        custom_limited_queue_pl("tail-pl", 3, 0, Some(0), 4, 2, 4),
+        zero_share_catch_all_pl(),
+    ];
+    let tail_fss = vec![custom_user_fs("tail-fs", "tail-pl", 10, "dave", None)];
+    let t_ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 3,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &tail_fss,
+        &tail_pls,
+    ));
+    let req_dave = RequestInfo::resource("dave", "create", "", "pods").with_namespace("default");
+    // Hold 2 of 3 seats so a 3-seat mutating tail request queues.
+    let h1 = t_ctrl
+        .acquire(&req_dave, WorkEstimate::single())
+        .await
+        .expect("h1");
+    let h2 = t_ctrl
+        .acquire(&req_dave, WorkEstimate::single())
+        .await
+        .expect("h2");
+    let c_tail = Arc::clone(&t_ctrl);
+    let r_tail = req_dave.clone();
+    let tail_work = WorkEstimate::new(1, 3, Duration::from_millis(10));
+    let tail_task = tokio::spawn(async move { c_tail.acquire(&r_tail, tail_work).await });
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while t_ctrl
+        .level_stats("tail-pl")
+        .is_some_and(|s| s.queued_requests == 0)
+    {
+        assert!(Instant::now() < deadline, "tail request failed to enqueue");
+        tokio::task::yield_now().await;
+    }
+
+    // Reload shrinking `tail-pl` from 3 seats down to 1 seat (`catch-all` gets 2).
+    let shrunk_pls = vec![
+        custom_limited_queue_pl("tail-pl", 1, 0, Some(0), 4, 2, 4),
+        custom_limited_reject_pl(PL_CATCH_ALL, 2),
+    ];
+    t_ctrl.reload(&tail_fss, &shrunk_pls);
+
+    // Release both holders -> queued tail request re-caps tail seats from 3 -> 1 and dispatches!
+    drop(h1);
+    drop(h2);
+    let tail_permit = tokio::time::timeout(Duration::from_millis(500), tail_task)
+        .await
+        .expect("re-capped tail request must dispatch promptly")
+        .expect("tail task join")
+        .expect("tail permit");
+    assert_eq!(tail_permit.seats_held(), 1);
+    drop(tail_permit);
+    assert_eq!(t_ctrl.metrics().current_seats_in_use, 0);
+    assert_eq!(t_ctrl.metrics().current_queued, 0);
 }

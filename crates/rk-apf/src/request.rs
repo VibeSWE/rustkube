@@ -199,13 +199,24 @@ impl RequestInfo {
                 if first == "namespaces" {
                     if let Some(ns) = segments.next() {
                         if let Some(res) = segments.next() {
-                            namespace = ns.to_owned();
-                            resource = res.to_owned();
                             if let Some(obj_name) = segments.next() {
+                                namespace = ns.to_owned();
+                                resource = res.to_owned();
                                 name = obj_name.to_owned();
                                 if let Some(sub) = segments.next() {
                                     subresource = sub.to_owned();
                                 }
+                            } else if api_group.is_empty() && (res == "status" || res == "finalize")
+                            {
+                                // `/api/v1/namespaces/<ns>/status` and
+                                // `/api/v1/namespaces/<ns>/finalize` target
+                                // subresources of the `namespaces` resource.
+                                resource = first.to_owned();
+                                name = ns.to_owned();
+                                subresource = res.to_owned();
+                            } else {
+                                namespace = ns.to_owned();
+                                resource = res.to_owned();
                             }
                         } else {
                             // `/api/v1/namespaces/<ns>` targets the `namespaces` resource itself.

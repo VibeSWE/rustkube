@@ -264,6 +264,13 @@ impl ApfController {
         self.pool.level_stats(name)
     }
 
+    /// Returns the number of quiescing (removed) priority levels still draining
+    /// in-flight permits or already-queued waiters.
+    #[must_use]
+    pub fn quiescing_level_count(&self) -> usize {
+        self.pool.quiescing_level_count()
+    }
+
     /// Captures a snapshot of all APF observability counters.
     #[must_use]
     pub fn metrics(&self) -> ApfMetricsSnapshot {

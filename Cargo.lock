@@ -1600,6 +1600,7 @@ dependencies = [
  "hyper-util",
  "ring",
  "rk-admission",
+ "rk-apf",
  "rk-api-apps",
  "rk-api-autoscaling",
  "rk-api-coordination",

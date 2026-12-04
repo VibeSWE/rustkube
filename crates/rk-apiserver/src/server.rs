@@ -47,6 +47,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use rk_apf::{ApfConfig, ApfController, ApfError, RequestInfo as ApfRequestInfo, WorkEstimate};
 use rk_store_api::KvStore;
 use rk_wire::{EventType, Method, WireFormat};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -167,6 +168,7 @@ impl Body for ResBody {
 struct Shared<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
+    apf: Arc<ApfController>,
     bookmark_interval: Duration,
     /// `Some(drain deadline)` once shutdown started.
     stop: watch::Receiver<Option<Instant>>,
@@ -176,6 +178,7 @@ struct Shared<S: KvStore> {
 pub struct ApiServer<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
+    apf: Arc<ApfController>,
     tls: Option<Arc<rustls::ServerConfig>>,
     bookmark_interval: Duration,
 }
@@ -226,12 +229,13 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    /// Plain-HTTP server with anonymous authentication.
+    /// Plain-HTTP server with anonymous authentication and bootstrap APF.
     #[must_use]
     pub fn new(pipeline: Arc<ApiPipeline<S>>) -> Self {
         Self {
             pipeline,
             authn: Arc::new(AnonymousAuthenticator),
+            apf: Arc::new(ApfController::with_bootstrap(ApfConfig::default())),
             tls: None,
             bookmark_interval: BOOKMARK_INTERVAL,
         }
@@ -241,6 +245,13 @@ where
     #[must_use]
     pub fn with_authenticator(mut self, authn: impl Authenticator + 'static) -> Self {
         self.authn = Arc::new(authn);
+        self
+    }
+
+    /// Custom API Priority and Fairness (APF) controller.
+    #[must_use]
+    pub fn with_apf(mut self, apf: Arc<ApfController>) -> Self {
+        self.apf = apf;
         self
     }
 
@@ -271,6 +282,7 @@ where
         let shared = Arc::new(Shared {
             pipeline: Arc::clone(&self.pipeline),
             authn: self.authn,
+            apf: self.apf,
             bookmark_interval: self.bookmark_interval,
             stop: stop_rx,
         });
@@ -509,6 +521,28 @@ fn too_large() -> ApiError {
     ))
 }
 
+#[cold]
+#[inline(never)]
+fn apf_rejected_response(err: &ApfError, head: bool) -> Response<ResBody> {
+    let json_resp = err.to_status_json_response();
+    let (parts, body_str) = json_resp.into_parts();
+    let bytes = Bytes::from(body_str);
+    let len = bytes.len();
+    let body = if head {
+        ResBody::Empty
+    } else {
+        ResBody::Full(Some(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = parts.status;
+    *resp.headers_mut() = parts.headers;
+    if head {
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    resp
+}
+
 /// Every impersonation header (`Impersonate-User`, `-Uid`, `-Group`,
 /// `-Extra-*`) starts with this (lower-cased) prefix.
 const IMPERSONATE_PREFIX: &str = "impersonate-";
@@ -572,9 +606,18 @@ where
         },
         Err(e) => return build(error_response(&accept, &e), head),
     };
+    let apf_req = ApfRequestInfo::from_http_parts(req.method().as_str(), req.uri(), &identity);
+    let permit = match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
+        Ok(p) => p,
+        Err(err) => return apf_rejected_response(&err, head),
+    };
     let body = match read_body(req).await {
         Ok(b) => b,
-        Err(e) => return build(error_response(&accept, &e), head),
+        Err(e) => {
+            let mut resp = build(error_response(&accept, &e), head);
+            permit.write_http_headers(resp.headers_mut());
+            return resp;
+        }
     };
     let rest = RestRequest {
         method,
@@ -589,15 +632,33 @@ where
         accept_encoding: &accept_encoding,
     };
     match shared.pipeline.handle(&rest).await {
-        RestReply::Response(r) => build(r, head),
-        RestReply::List(_) => build(
-            error_response(&accept, &ApiError::internal("unexpected raw list")),
-            head,
-        ),
+        RestReply::Response(r) => {
+            let mut resp = build(r, head);
+            permit.write_http_headers(resp.headers_mut());
+            resp
+        }
+        RestReply::List(_) => {
+            let mut resp = build(
+                error_response(&accept, &ApiError::internal("unexpected raw list")),
+                head,
+            );
+            permit.write_http_headers(resp.headers_mut());
+            resp
+        }
         // `HEAD` never streams: the watch is dropped (cancelling it) and
         // only its headers are sent, so no DATA frame is ever emitted.
-        RestReply::Watch(w) if head => watch_headers(w.content_type, ResBody::Empty),
-        RestReply::Watch(w) => stream_watch(w, &shared),
+        RestReply::Watch(w) if head => {
+            permit.finish_watch_init();
+            let mut resp = watch_headers(w.content_type, ResBody::Empty);
+            permit.write_http_headers(resp.headers_mut());
+            resp
+        }
+        RestReply::Watch(w) => {
+            permit.finish_watch_init();
+            let mut resp = stream_watch(w, &shared);
+            permit.write_http_headers(resp.headers_mut());
+            resp
+        }
     }
 }
 

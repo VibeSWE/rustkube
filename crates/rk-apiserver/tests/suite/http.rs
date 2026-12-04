@@ -666,3 +666,319 @@ fn utf8_impersonation_header_values_are_accepted() {
         srv.shutdown().await;
     });
 }
+
+/// Token authenticator for live HTTP APF tests (`admin-token` -> `system:masters`
+/// exempt; `bob-token` -> regular authenticated user `bob`).
+struct ApfTestAuthn;
+
+impl rk_apiserver::Authenticator for ApfTestAuthn {
+    fn authenticate<'a>(
+        &'a self,
+        creds: &'a rk_apiserver::Credentials<'a>,
+    ) -> core::pin::Pin<
+        Box<
+            dyn core::future::Future<Output = rk_apiserver::ApiResult<rk_client_api::Identity>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let auth = creds.authorization.map(str::to_owned);
+        Box::pin(async move {
+            match auth.as_deref() {
+                Some("Bearer admin-token") => Ok(rk_client_api::Identity::new("admin")
+                    .with_group(rk_client_api::GROUP_SYSTEM_MASTERS)
+                    .with_group(rk_client_api::GROUP_SYSTEM_AUTHENTICATED)),
+                Some("Bearer bob-token") => Ok(rk_client_api::Identity::new("bob")
+                    .with_group(rk_client_api::GROUP_SYSTEM_AUTHENTICATED)),
+                _ => Ok(rk_client_api::Identity::anonymous()),
+            }
+        })
+    }
+}
+
+/// R1 P1-7: Live HTTP APF enforcement on `rk-apiserver` — verifies exempt
+/// (`system:masters`), regular limited user, watch-init seat release, and
+/// saturated `429 Too Many Requests` with `Retry-After` + PF UID headers.
+#[test]
+fn apf_live_http_headers_exempt_limited_watch_and_429_retry_after() {
+    use rk_apf::rk_api_flowcontrol::{
+        FlowSchema, FlowSchemaSpec, LimitResponse, LimitedPriorityLevelConfiguration,
+        NonResourcePolicyRule, PolicyRulesWithSubjects, PriorityLevelConfiguration,
+        PriorityLevelConfigurationReference, PriorityLevelConfigurationSpec, ResourcePolicyRule,
+        Subject, UserSubject,
+    };
+    use rk_api_meta::ObjectMeta;
+
+    let bob_pl = PriorityLevelConfiguration {
+        type_meta: PriorityLevelConfiguration::type_meta(),
+        metadata: ObjectMeta {
+            name: "bob-pl".to_owned(),
+            uid: rk_apf::priority_level_uid("bob-pl"),
+            ..ObjectMeta::default()
+        },
+        spec: PriorityLevelConfigurationSpec {
+            type_: rk_apf::PRIORITY_LEVEL_TYPE_LIMITED.to_owned(),
+            limited: Some(Box::new(LimitedPriorityLevelConfiguration {
+                nominal_concurrency_shares: Some(1),
+                limit_response: LimitResponse {
+                    type_: rk_apf::LIMIT_RESPONSE_REJECT.to_owned(),
+                    queuing: None,
+                },
+                lendable_percent: Some(0),
+                borrowing_limit_percent: Some(0),
+            })),
+            exempt: None,
+        },
+        ..PriorityLevelConfiguration::default()
+    };
+    let zero_catch_all = PriorityLevelConfiguration {
+        type_meta: PriorityLevelConfiguration::type_meta(),
+        metadata: ObjectMeta {
+            name: rk_apf::PL_CATCH_ALL.to_owned(),
+            uid: rk_apf::priority_level_uid(rk_apf::PL_CATCH_ALL),
+            ..ObjectMeta::default()
+        },
+        spec: PriorityLevelConfigurationSpec {
+            type_: rk_apf::PRIORITY_LEVEL_TYPE_LIMITED.to_owned(),
+            limited: Some(Box::new(LimitedPriorityLevelConfiguration {
+                nominal_concurrency_shares: Some(0),
+                limit_response: LimitResponse {
+                    type_: rk_apf::LIMIT_RESPONSE_REJECT.to_owned(),
+                    queuing: None,
+                },
+                lendable_percent: Some(0),
+                borrowing_limit_percent: Some(0),
+            })),
+            exempt: None,
+        },
+        ..PriorityLevelConfiguration::default()
+    };
+    let bob_fs = FlowSchema {
+        type_meta: FlowSchema::type_meta(),
+        metadata: ObjectMeta {
+            name: "bob-fs".to_owned(),
+            uid: rk_apf::flow_schema_uid("bob-fs"),
+            ..ObjectMeta::default()
+        },
+        spec: FlowSchemaSpec {
+            priority_level_configuration: PriorityLevelConfigurationReference {
+                name: "bob-pl".to_owned(),
+            },
+            matching_precedence: 50,
+            distinguisher_method: None,
+            rules: vec![PolicyRulesWithSubjects {
+                subjects: Some(vec![Subject {
+                    kind: "User".to_owned(),
+                    user: Some(Box::new(UserSubject {
+                        name: "bob".to_owned(),
+                    })),
+                    group: None,
+                    service_account: None,
+                }]),
+                resource_rules: vec![ResourcePolicyRule {
+                    verbs: Some(vec!["*".to_owned()]),
+                    api_groups: Some(vec!["*".to_owned()]),
+                    resources: Some(vec!["*".to_owned()]),
+                    cluster_scope: true,
+                    namespaces: Some(vec!["*".to_owned()]),
+                }],
+                non_resource_rules: vec![NonResourcePolicyRule {
+                    verbs: Some(vec!["*".to_owned()]),
+                    non_resource_urls: Some(vec!["*".to_owned()]),
+                }],
+            }],
+        },
+        ..FlowSchema::default()
+    };
+
+    let apf = Arc::new(rk_apf::ApfController::new(
+        rk_apf::ApfConfig {
+            max_requests_inflight: 1,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_millis(100),
+            default_retry_after_secs: 2,
+            apiserver_metrics: None,
+        },
+        &[rk_apf::mandatory_exempt_flow_schema(), bob_fs],
+        &[
+            rk_apf::mandatory_exempt_priority_level(),
+            bob_pl,
+            zero_catch_all,
+        ],
+    ));
+
+    rt().block_on(async {
+        let srv = ApiServer::new(Arc::new(ApiPipeline::new(MvccCacher::new())))
+            .with_authenticator(ApfTestAuthn)
+            .with_apf(Arc::clone(&apf))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. Exempt `system:masters` request carries exact exempt PF UID headers.
+        let (code, hdrs, _) = c
+            .req(
+                "GET",
+                CMS,
+                &[
+                    ("authorization", "Bearer admin-token"),
+                    ("accept", "application/json"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            hdrs.get("x-kubernetes-pf-flowschema-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::flow_schema_uid(rk_apf::FS_EXEMPT).as_str())
+        );
+        assert_eq!(
+            hdrs.get("x-kubernetes-pf-prioritylevel-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::priority_level_uid(rk_apf::PL_EXEMPT).as_str())
+        );
+
+        // 2. Regular authenticated user `bob` carries exact `bob-fs` / `bob-pl` UIDs.
+        let (code, hdrs, _) = c
+            .req(
+                "GET",
+                CMS,
+                &[
+                    ("authorization", "Bearer bob-token"),
+                    ("accept", "application/json"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            hdrs.get("x-kubernetes-pf-flowschema-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::flow_schema_uid("bob-fs").as_str())
+        );
+        assert_eq!(
+            hdrs.get("x-kubernetes-pf-prioritylevel-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::priority_level_uid("bob-pl").as_str())
+        );
+
+        // 3. Watch response carries PF UID headers AND releases watch-init seat
+        //    so a concurrent request by `bob` still succeeds on the 1-seat level.
+        let watch_resp = c
+            .open(
+                "GET",
+                &format!("{CMS}?watch=true&timeoutSeconds=5"),
+                &[
+                    ("authorization", "Bearer bob-token"),
+                    ("accept", "application/json"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(watch_resp.status().as_u16(), 200);
+        assert_eq!(
+            watch_resp
+                .headers()
+                .get("x-kubernetes-pf-flowschema-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::flow_schema_uid("bob-fs").as_str())
+        );
+        assert_eq!(
+            watch_resp
+                .headers()
+                .get("x-kubernetes-pf-prioritylevel-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::priority_level_uid("bob-pl").as_str())
+        );
+        let (code, _, _) = c
+            .req(
+                "GET",
+                CMS,
+                &[
+                    ("authorization", "Bearer bob-token"),
+                    ("accept", "application/json"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "open watch must not hold APF seat after init");
+        drop(watch_resp);
+
+        // 4. Saturate `bob-pl`'s single seat -> live HTTP request gets 429 with
+        //    Retry-After, both PF UID headers, and K8s Status JSON payload.
+        let bob_req = rk_apf::RequestInfo::resource("bob", "list", "", "configmaps")
+            .with_namespace("default");
+        let held = apf
+            .acquire(&bob_req, rk_apf::WorkEstimate::single())
+            .await
+            .expect("occupy bob-pl single seat");
+
+        let (code, hdrs, body) = c
+            .req(
+                "GET",
+                CMS,
+                &[
+                    ("authorization", "Bearer bob-token"),
+                    ("accept", "application/json"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 429);
+        assert_eq!(
+            hdrs.get("retry-after").and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert_eq!(
+            hdrs.get("x-kubernetes-pf-flowschema-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::flow_schema_uid("bob-fs").as_str())
+        );
+        assert_eq!(
+            hdrs.get("x-kubernetes-pf-prioritylevel-uid")
+                .and_then(|v| v.to_str().ok()),
+            Some(rk_apf::priority_level_uid("bob-pl").as_str())
+        );
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["reason"], "TooManyRequests");
+        assert_eq!(status["code"], 429);
+        assert_eq!(status["details"]["retryAfterSeconds"], 2);
+
+        // Exempt `system:masters` still succeeds while `bob-pl` is saturated.
+        let (code, _, _) = c
+            .req(
+                "GET",
+                CMS,
+                &[
+                    ("authorization", "Bearer admin-token"),
+                    ("accept", "application/json"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+
+        // Releasing the seat restores `bob`'s access immediately.
+        drop(held);
+        let (code, _, _) = c
+            .req(
+                "GET",
+                CMS,
+                &[
+                    ("authorization", "Bearer bob-token"),
+                    ("accept", "application/json"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+
+        srv.shutdown().await;
+    });
+}

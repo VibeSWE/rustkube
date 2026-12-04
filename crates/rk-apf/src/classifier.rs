@@ -461,13 +461,6 @@ fn compile_flow_schemas(
         let proto = mandatory_exempt_flow_schema();
         active_schemas.push(compile_flow_schema(&proto, exempt_pl_index));
     }
-    if !have_catch_all_fs {
-        let proto = mandatory_catch_all_flow_schema();
-        let compiled = compile_flow_schema(&proto, catch_all_pl_index);
-        fallback_schema_uid = Some(Arc::clone(&compiled.uid));
-        fallback_distinguisher = compiled.distinguisher;
-        active_schemas.push(compiled);
-    }
 
     // Upstream Kubernetes sorting order: `(matchingPrecedence, name)` ascending.
     active_schemas.sort_by(|a, b| {
@@ -475,6 +468,16 @@ fn compile_flow_schemas(
             .cmp(&b.matching_precedence)
             .then_with(|| a.name.cmp(&b.name))
     });
+
+    // Append synthesized mandatory `catch-all` AFTER sorting configured schemas
+    // so it never shadows a configured schema with `matchingPrecedence >= 10000`.
+    if !have_catch_all_fs {
+        let proto = mandatory_catch_all_flow_schema();
+        let compiled = compile_flow_schema(&proto, catch_all_pl_index);
+        fallback_schema_uid = Some(Arc::clone(&compiled.uid));
+        fallback_distinguisher = compiled.distinguisher;
+        active_schemas.push(compiled);
+    }
 
     CompiledFlowSchemasBundle {
         active_schemas,
@@ -499,9 +502,19 @@ fn merge_flow_schema_condition(
         .iter()
         .position(|c| c.type_ == CONDITION_DANGLING);
 
+    let prev_cond =
+        prev_status.and_then(|s| s.conditions.iter().find(|c| c.type_ == CONDITION_DANGLING));
+    let prev_matching_time = prev_cond.and_then(|prev| {
+        (prev.status == desired_status && !prev.last_transition_time.is_zero())
+            .then_some(prev.last_transition_time)
+    });
+
     if let Some(pos) = existing_pos {
         if let Some(cond) = conditions.get_mut(pos) {
-            if cond.status != desired_status {
+            if let Some(prev_time) = prev_matching_time {
+                cond.status = desired_status.to_owned();
+                cond.last_transition_time = prev_time;
+            } else if cond.status != desired_status {
                 cond.status = desired_status.to_owned();
                 cond.last_transition_time = now;
             } else if cond.last_transition_time.is_zero() {
@@ -511,18 +524,10 @@ fn merge_flow_schema_condition(
             cond.message = desired_message;
         }
     } else {
-        let prev_cond =
-            prev_status.and_then(|s| s.conditions.iter().find(|c| c.type_ == CONDITION_DANGLING));
-        let transition_time = match prev_cond {
-            Some(prev) if prev.status == desired_status && !prev.last_transition_time.is_zero() => {
-                prev.last_transition_time
-            }
-            _ => now,
-        };
         conditions.push(FlowSchemaCondition {
             type_: CONDITION_DANGLING.to_owned(),
             status: desired_status.to_owned(),
-            last_transition_time: transition_time,
+            last_transition_time: prev_matching_time.unwrap_or(now),
             reason: desired_reason.to_owned(),
             message: desired_message,
         });
@@ -583,9 +588,22 @@ fn merge_priority_level_condition(
         .iter()
         .position(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE);
 
+    let prev_cond = prev_status.and_then(|s| {
+        s.conditions
+            .iter()
+            .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
+    });
+    let prev_matching_time = prev_cond.and_then(|prev| {
+        (prev.status == desired_status && !prev.last_transition_time.is_zero())
+            .then_some(prev.last_transition_time)
+    });
+
     if let Some(pos) = existing_pos {
         if let Some(cond) = conditions.get_mut(pos) {
-            if cond.status != desired_status {
+            if let Some(prev_time) = prev_matching_time {
+                cond.status = desired_status.to_owned();
+                cond.last_transition_time = prev_time;
+            } else if cond.status != desired_status {
                 cond.status = desired_status.to_owned();
                 cond.last_transition_time = now;
             } else if cond.last_transition_time.is_zero() {
@@ -595,21 +613,10 @@ fn merge_priority_level_condition(
             cond.message = desired_message;
         }
     } else {
-        let prev_cond = prev_status.and_then(|s| {
-            s.conditions
-                .iter()
-                .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-        });
-        let transition_time = match prev_cond {
-            Some(prev) if prev.status == desired_status && !prev.last_transition_time.is_zero() => {
-                prev.last_transition_time
-            }
-            _ => now,
-        };
         conditions.push(PriorityLevelConfigurationCondition {
             type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
             status: desired_status.to_owned(),
-            last_transition_time: transition_time,
+            last_transition_time: prev_matching_time.unwrap_or(now),
             reason: desired_reason.to_owned(),
             message: desired_message,
         });
@@ -928,7 +935,7 @@ fn resource_pattern_matches(pattern: &str, resource: &str, subresource: &str) ->
 }
 
 fn non_resource_rule_matches(rule: &CompiledNonResourceRule, req: &RequestInfo) -> bool {
-    if !rule.any_verb && !rule.verbs.iter().any(|v| v.eq_ignore_ascii_case(&req.verb)) {
+    if !rule.any_verb && !rule.verbs.iter().any(|v| v == &req.verb) {
         return false;
     }
     if rule.any_url {

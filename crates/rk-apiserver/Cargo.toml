@@ -31,6 +31,7 @@ rk-authn.workspace = true
 # RBAC `escalate` / `bind` storage checks + schema-driven PATCH engines.
 rk-authz.workspace = true
 rk-authz-eval.workspace = true
+rk-apf.workspace = true
 rk-ssa.workspace = true
 bytes.workspace = true
 base64 = "0.22"

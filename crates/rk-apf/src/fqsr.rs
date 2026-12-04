@@ -42,7 +42,9 @@ const QUEUED_SHIFT: u32 = 44;
 const CL_SHIFT: u32 = 22;
 const FIELD_22_MASK: u64 = (1u64 << 22) - 1;
 const FIELD_20_MASK: u64 = (1u64 << 20) - 1;
-const MAX_SEATS_FIELD: u32 = (1u32 << 22) - 1;
+/// Maximum representable concurrency seats in the 22-bit packed atomic field (`4_194_303`).
+pub const MAX_PACKED_SEATS: u32 = (1u32 << 22) - 1;
+const MAX_SEATS_FIELD: u32 = MAX_PACKED_SEATS;
 const MAX_QUEUED_FIELD: u32 = (1u32 << 20) - 1;
 
 /// Configuration for [`crate::ApfController`].
@@ -74,14 +76,20 @@ impl Default for ApfConfig {
 
 impl ApfConfig {
     /// Total concurrency limit (`max_requests_inflight + max_mutating_requests_inflight`,
-    /// clamped to `>= 1`).
+    /// clamped to `1..=MAX_PACKED_SEATS` so packed atomic seat accounting never truncates).
     #[inline]
     #[must_use]
     pub const fn total_concurrency_limit(&self) -> u32 {
         let sum = self
             .max_requests_inflight
             .saturating_add(self.max_mutating_requests_inflight);
-        if sum == 0 { 1 } else { sum }
+        if sum == 0 {
+            1
+        } else if sum > MAX_PACKED_SEATS {
+            MAX_PACKED_SEATS
+        } else {
+            sum
+        }
     }
 }
 
@@ -330,18 +338,21 @@ struct SeatToken {
     pool: Arc<QueueSetPool>,
     level: Arc<LevelAtomics>,
     seats: u32,
+    borrowed_seats: u32,
     queue_charge: Option<QueueCharge>,
 }
 
 impl SeatToken {
     fn into_permit(mut self, classification: Classification) -> Permit {
         let seats = core::mem::replace(&mut self.seats, 0);
+        let borrowed = core::mem::replace(&mut self.borrowed_seats, 0);
         let queue_charge = self.queue_charge.take();
         Permit {
             pool: Arc::clone(&self.pool),
             level: Arc::clone(&self.level),
             classification,
             seats_held: AtomicU32::new(seats),
+            borrowed_held: AtomicU32::new(borrowed),
             is_exempt: false,
             queue_charge,
             service_charged: AtomicBool::new(false),
@@ -353,8 +364,10 @@ impl Drop for SeatToken {
     fn drop(&mut self) {
         if self.seats > 0 {
             let seats = core::mem::replace(&mut self.seats, 0);
+            let borrowed = core::mem::replace(&mut self.borrowed_seats, 0);
             let charge = self.queue_charge.take();
-            self.pool.release_seats(&self.level, seats, false, charge);
+            self.pool
+                .release_seats(&self.level, seats, borrowed, false, charge);
         }
     }
 }
@@ -364,6 +377,7 @@ struct QueuedEntry {
     id: u64,
     seats: u32,
     initial_seats: u32,
+    raw_final_seats: u32,
     work_units: f64,
     arrival_r: f64,
     enqueued_at: Instant,
@@ -484,6 +498,21 @@ impl LevelQueueState {
             .and_then(|q| q.entries.front())
             .map(|e| e.seats)
     }
+
+    fn max_queued_entry_seats(&self) -> u32 {
+        let LevelQueueMode::Queue { queues, .. } = &self.mode else {
+            return 0;
+        };
+        let mut max_seats = 0u32;
+        for q in queues {
+            for e in &q.entries {
+                if e.seats > max_seats {
+                    max_seats = e.seats;
+                }
+            }
+        }
+        max_seats
+    }
 }
 
 #[derive(Debug)]
@@ -591,10 +620,18 @@ impl QueueSetPool {
                     if shrink == 0 || entry.atomics.is_exempt {
                         continue;
                     }
-                    if quiescing_only && !entry.atomics.quiescing.load(Ordering::Acquire) {
+                    let is_quiescing = entry.atomics.quiescing.load(Ordering::Acquire);
+                    if quiescing_only && !is_quiescing {
                         continue;
                     }
-                    shrink -= entry.atomics.try_shrink_cl(shrink, 0);
+                    // Preserve at least 1 draining seat for a quiescing level that
+                    // still has already-queued waiters so it can drain cleanly.
+                    let floor = if is_quiescing && entry.atomics.queued() > 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    shrink -= entry.atomics.try_shrink_cl(shrink, floor);
                 }
             }
             if shrink > 0 {
@@ -607,7 +644,11 @@ impl QueueSetPool {
                 continue;
             }
             let floor = if entry.atomics.quiescing.load(Ordering::Acquire) {
-                0
+                if entry.atomics.queued() > 0 {
+                    entry.atomics.max_cl.load(Ordering::Acquire)
+                } else {
+                    0
+                }
             } else {
                 entry.atomics.nominal_cl.load(Ordering::Acquire)
             };
@@ -619,6 +660,14 @@ impl QueueSetPool {
                 }
             }
         }
+
+        // Clean up already-drained quiescing levels first so their seats enter
+        // `unassigned_cl` before restoring active levels.
+        self.cleanup_drained_quiescing_locked(guard);
+
+        // P1-1: Restore every active level's protected minimum (`min_cl`) BEFORE
+        // topping up lendable nominal seats.
+        self.restore_unmet_minimums_locked(guard, None);
 
         for entry in &guard.levels {
             if entry.atomics.is_exempt || entry.atomics.quiescing.load(Ordering::Acquire) {
@@ -633,7 +682,9 @@ impl QueueSetPool {
                 }
             }
         }
+    }
 
+    fn cleanup_drained_quiescing_locked(&self, guard: &mut PoolState) {
         guard.levels.retain(|entry| {
             if !entry.atomics.quiescing.load(Ordering::Acquire) {
                 return true;
@@ -655,10 +706,47 @@ impl QueueSetPool {
         });
     }
 
+    /// Distributes `unassigned_cl` to any active (non-quiescing, non-exempt)
+    /// level whose `current_cl < min_cl`, restoring protected minimums before
+    /// any borrower can claim unassigned seats.
+    fn restore_unmet_minimums_locked(&self, pool_state: &PoolState, skip_idx: Option<usize>) {
+        if self.unassigned_cl.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for (idx, entry) in pool_state.levels.iter().enumerate() {
+            if skip_idx == Some(idx)
+                || entry.atomics.is_exempt
+                || entry.atomics.quiescing.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let min_cl = entry.atomics.min_cl.load(Ordering::Acquire);
+            let cur_cl = entry.atomics.current_cl();
+            if cur_cl < min_cl {
+                let give = self.take_unassigned_cl(min_cl - cur_cl);
+                if give > 0 {
+                    entry.atomics.add_cl(give);
+                }
+                if self.unassigned_cl.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
     pub(crate) fn level_stats(&self, name: &str) -> Option<PriorityLevelStats> {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let idx = guard.find_active_by_name(name)?;
         guard.levels.get(idx).map(|e| e.atomics.stats())
+    }
+
+    pub(crate) fn quiescing_level_count(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .levels
+            .iter()
+            .filter(|e| e.atomics.quiescing.load(Ordering::Acquire))
+            .count()
     }
 
     /// Acquires a [`Permit`] for a classified request, using the lock-free CAS
@@ -679,6 +767,7 @@ impl QueueSetPool {
                 level,
                 classification,
                 seats_held: AtomicU32::new(1),
+                borrowed_held: AtomicU32::new(0),
                 is_exempt: true,
                 queue_charge: None,
                 service_charged: AtomicBool::new(false),
@@ -707,6 +796,11 @@ impl QueueSetPool {
 
         // P2-4: cap tail seats to `max_achievable` (tail latency is extended
         // proportionally by `WorkEstimate::capped_tail` in `finalize_permit`).
+        let raw_final_seats = if work.has_tail_phase() {
+            work.final_seats
+        } else {
+            0
+        };
         let (effective_final, effective_latency) = work.capped_tail(max_achievable);
         let seats = initial_seats.max(effective_final);
 
@@ -718,6 +812,7 @@ impl QueueSetPool {
                 level,
                 classification,
                 seats_held: AtomicU32::new(seats),
+                borrowed_held: AtomicU32::new(borrowed_delta),
                 is_exempt: false,
                 queue_charge: None,
                 service_charged: AtomicBool::new(false),
@@ -734,6 +829,7 @@ impl QueueSetPool {
             classification.flow_hash,
             seats,
             initial_seats,
+            raw_final_seats,
             work_units,
             enqueued_at,
             tx,
@@ -762,9 +858,13 @@ impl QueueSetPool {
     async fn await_queued_permit(
         &self,
         mut ticket: QueueTicket,
-        rx: oneshot::Receiver<SeatToken>,
+        mut rx: oneshot::Receiver<SeatToken>,
         classification: Classification,
     ) -> Result<Permit, ApfError> {
+        if let Ok(token) = rx.try_recv() {
+            ticket.disarm();
+            return Ok(token.into_permit(classification));
+        }
         let wait_limit = self.request_wait_limit;
         match tokio::time::timeout(wait_limit, rx).await {
             Ok(Ok(token)) => {
@@ -836,11 +936,19 @@ impl QueueSetPool {
         flow_hash: u64,
         seats: u32,
         initial_seats: u32,
+        raw_final_seats: u32,
         work_units: f64,
         enqueued_at: Instant,
         tx: oneshot::Sender<SeatToken>,
     ) -> EnqueueOutcome {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if level.quiescing.load(Ordering::Acquire) {
+            return EnqueueOutcome::Rejected(
+                RejectReason::ConcurrencyLimit,
+                "priority level is quiescing",
+            );
+        }
 
         let Some(level_idx) = guard.find_by_id(level.id) else {
             return EnqueueOutcome::Rejected(
@@ -859,6 +967,7 @@ impl QueueSetPool {
                     pool: Arc::clone(self),
                     level: Arc::clone(level),
                     seats,
+                    borrowed_seats: borrowed_delta,
                     queue_charge: None,
                 });
             }
@@ -892,21 +1001,58 @@ impl QueueSetPool {
                     pool: Arc::clone(self),
                     level: Arc::clone(level),
                     seats,
+                    borrowed_seats: borrowed_delta,
                     queue_charge: None,
                 });
             }
         }
 
-        self.enqueue_locked(
+        let outcome = self.enqueue_locked(
             &mut guard,
             level_idx,
             flow_hash,
             seats,
             initial_seats,
+            raw_final_seats,
             work_units,
             enqueued_at,
             tx,
-        )
+        );
+
+        // P1-3: after inserting a new entry into its shard queue, immediately
+        // attempt dispatch on this level so a newly eligible head that fits
+        // idle seats (e.g. a 1-seat arrival in another shard behind a blocked
+        // 2-seat head) dispatches right away without waiting for a release.
+        if matches!(outcome, EnqueueOutcome::Queued { .. }) {
+            const ENQUEUE_DISPATCH_CAP: usize = 8;
+            let mut batch: [Option<(oneshot::Sender<SeatToken>, SeatToken)>; ENQUEUE_DISPATCH_CAP] =
+                core::array::from_fn(|_| None);
+            let mut batch_len = 0usize;
+            while batch_len < ENQUEUE_DISPATCH_CAP {
+                let Some(dispatched) =
+                    self.try_dispatch_one_from_level(&mut guard, level_idx, enqueued_at, false)
+                else {
+                    break;
+                };
+                if let Some(slot) = batch.get_mut(batch_len) {
+                    *slot = Some(dispatched);
+                    batch_len += 1;
+                }
+            }
+            drop(guard);
+            for item in batch.iter_mut().take(batch_len) {
+                if let Some((dispatched_tx, token)) = item.take() {
+                    if let Err(returned_token) = dispatched_tx.send(token) {
+                        drop(returned_token);
+                    }
+                }
+            }
+            if batch_len == ENQUEUE_DISPATCH_CAP {
+                self.dispatch_waiters();
+            }
+        }
+
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -917,6 +1063,7 @@ impl QueueSetPool {
         flow_hash: u64,
         seats: u32,
         initial_seats: u32,
+        raw_final_seats: u32,
         work_units: f64,
         enqueued_at: Instant,
         tx: oneshot::Sender<SeatToken>,
@@ -932,11 +1079,7 @@ impl QueueSetPool {
             );
         };
 
-        let effective_cl = entry
-            .atomics
-            .current_cl()
-            .max(entry.atomics.nominal_cl.load(Ordering::Acquire))
-            .max(1);
+        let effective_cl = entry.atomics.current_cl().max(1);
         entry.qstate.advance_virtual_time(enqueued_at, effective_cl);
 
         let chosen = match &mut entry.qstate.mode {
@@ -974,6 +1117,7 @@ impl QueueSetPool {
                             id: entry_id,
                             seats,
                             initial_seats,
+                            raw_final_seats,
                             work_units,
                             arrival_r: *virtual_time,
                             enqueued_at,
@@ -1027,7 +1171,12 @@ impl QueueSetPool {
         if level.is_exempt {
             return None;
         }
+        // P1-1: distribute any unassigned seats to active levels with unmet
+        // protected minimums (`current_cl < min_cl`) before claiming seats.
+        self.restore_unmet_minimums_locked(pool_state, None);
+
         let nominal_cl = level.nominal_cl.load(Ordering::Acquire);
+        let min_cl = level.min_cl.load(Ordering::Acquire);
         let max_cl = level.max_cl.load(Ordering::Acquire);
 
         loop {
@@ -1072,10 +1221,12 @@ impl QueueSetPool {
 
             // Need `deficit` additional `current_cl` seats from unassigned pool or donors.
             let is_wide_or_borrow = next_in_use > nominal_cl;
+            let own_min_deficit = min_cl.saturating_sub(current_cl).min(deficit);
             let gathered = self.gather_cl_locked(
                 pool_state,
                 level_idx,
                 deficit,
+                own_min_deficit,
                 is_wide_or_borrow,
                 !own_nominal_only,
             );
@@ -1111,18 +1262,46 @@ impl QueueSetPool {
         pool_state: &PoolState,
         target_idx: usize,
         deficit: u32,
+        own_min_deficit: u32,
         allow_deadlock_break: bool,
         allow_borrowing_from_nominal: bool,
     ) -> GatheredSeats {
         let mut gathered = GatheredSeats::default();
         let mut need = deficit;
 
-        // Pass A: unassigned pool capacity first.
-        let from_unassigned = self.take_unassigned_cl(need);
+        // P1-1: restore any other active level's unmet protected minimums from
+        // `unassigned_cl` first, and reserve `sum_other_unmet_min_cl` so a
+        // borrower can NEVER claim seats owed to another level's `min_cl`.
+        self.restore_unmet_minimums_locked(pool_state, Some(target_idx));
+        let mut sum_other_unmet_min_cl = 0u32;
+        for (idx, entry) in pool_state.levels.iter().enumerate() {
+            if idx == target_idx
+                || entry.atomics.is_exempt
+                || entry.atomics.quiescing.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let min_cl = entry.atomics.min_cl.load(Ordering::Acquire);
+            let cur_cl = entry.atomics.current_cl();
+            sum_other_unmet_min_cl =
+                sum_other_unmet_min_cl.saturating_add(min_cl.saturating_sub(cur_cl));
+        }
+
+        // Pass A: unassigned pool capacity first (honoring other levels' unmet `min_cl`).
+        let mut from_unassigned = 0u32;
+        if own_min_deficit > 0 {
+            let take = self.take_unassigned_cl(own_min_deficit.min(need));
+            from_unassigned = from_unassigned.saturating_add(take);
+            need -= take;
+        }
+        if need > 0 {
+            let take = self.take_unassigned_cl_leaving(need, sum_other_unmet_min_cl);
+            from_unassigned = from_unassigned.saturating_add(take);
+            need -= take;
+        }
         if from_unassigned > 0 {
             gathered.from_unassigned = from_unassigned;
             gathered.total = gathered.total.saturating_add(from_unassigned);
-            need -= from_unassigned;
         }
         if need == 0 {
             return gathered;
@@ -1137,6 +1316,10 @@ impl QueueSetPool {
                 continue;
             }
             let floor = if entry.atomics.quiescing.load(Ordering::Acquire) {
+                if entry.atomics.queued() > 0 {
+                    // Preserve draining capacity for already-queued waiters on a quiescing level.
+                    continue;
+                }
                 0
             } else {
                 entry.atomics.nominal_cl.load(Ordering::Acquire)
@@ -1156,7 +1339,10 @@ impl QueueSetPool {
             if need == 0 {
                 break;
             }
-            if idx == target_idx || entry.atomics.is_exempt {
+            if idx == target_idx
+                || entry.atomics.is_exempt
+                || entry.atomics.quiescing.load(Ordering::Acquire)
+            {
                 continue;
             }
             let nominal = entry.atomics.nominal_cl.load(Ordering::Acquire);
@@ -1187,7 +1373,10 @@ impl QueueSetPool {
             if need == 0 {
                 break;
             }
-            if idx == target_idx || entry.atomics.is_exempt {
+            if idx == target_idx
+                || entry.atomics.is_exempt
+                || entry.atomics.quiescing.load(Ordering::Acquire)
+            {
                 continue;
             }
             let nominal = entry.atomics.nominal_cl.load(Ordering::Acquire);
@@ -1228,12 +1417,17 @@ impl QueueSetPool {
     }
 
     fn take_unassigned_cl(&self, max_need: u32) -> u32 {
+        self.take_unassigned_cl_leaving(max_need, 0)
+    }
+
+    fn take_unassigned_cl_leaving(&self, max_need: u32, reserve: u32) -> u32 {
         if max_need == 0 {
             return 0;
         }
         let mut cur = self.unassigned_cl.load(Ordering::Acquire);
         loop {
-            let take = cur.min(max_need);
+            let avail = cur.saturating_sub(reserve);
+            let take = avail.min(max_need);
             if take == 0 {
                 return 0;
             }
@@ -1282,11 +1476,7 @@ impl QueueSetPool {
         let Some(entry) = pool_state.levels.get_mut(level_idx) else {
             return;
         };
-        let effective_cl = entry
-            .atomics
-            .current_cl()
-            .max(entry.atomics.nominal_cl.load(Ordering::Acquire))
-            .max(1);
+        let effective_cl = entry.atomics.current_cl().max(1);
         entry.qstate.advance_virtual_time(now, effective_cl);
 
         if let LevelQueueMode::Queue { queues, .. } = &mut entry.qstate.mode {
@@ -1339,16 +1529,18 @@ impl QueueSetPool {
         self: &Arc<Self>,
         level: &Arc<LevelAtomics>,
         seats: u32,
+        borrowed_seats: u32,
         is_exempt: bool,
         queue_charge: Option<QueueCharge>,
     ) {
-        self.release_seats_inner(level, seats, is_exempt, queue_charge, true);
+        self.release_seats_inner(level, seats, borrowed_seats, is_exempt, queue_charge, true);
     }
 
     fn release_seats_inner(
         self: &Arc<Self>,
         level: &Arc<LevelAtomics>,
         seats: u32,
+        borrowed_seats: u32,
         is_exempt: bool,
         queue_charge: Option<QueueCharge>,
         charge_service_duration: bool,
@@ -1358,19 +1550,30 @@ impl QueueSetPool {
         }
 
         if is_exempt {
-            level.packed_state.fetch_sub(1, Ordering::AcqRel);
+            let prev = level.packed_state.fetch_sub(1, Ordering::AcqRel);
             self.metrics.record_exempt_exit();
+            if prev <= 1 && level.quiescing.load(Ordering::Acquire) {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                self.cleanup_drained_quiescing_locked(&mut guard);
+            }
             return;
         }
 
         let nominal = level.nominal_cl.load(Ordering::Acquire);
+        let max_cl = level.max_cl.load(Ordering::Acquire);
         let mut cur = level.packed_state.load(Ordering::Acquire);
-        let (prev_queued, prev_in_use, freed_cl) = loop {
+        let (prev_queued, freed_cl) = loop {
             let (q, cl, in_use) = unpack_state(cur);
             let new_in_use = in_use.saturating_sub(seats);
             let is_quiescing = level.quiescing.load(Ordering::Acquire);
             let new_cl = if is_quiescing {
-                new_in_use
+                if q > 0 {
+                    // P1-2: preserve draining capacity while already-queued
+                    // waiters remain on a quiescing level.
+                    cl.min(max_cl).max(new_in_use)
+                } else {
+                    new_in_use
+                }
             } else if cl > nominal {
                 // Immediately release idle borrowed `current_cl` back to pool so
                 // reclaiming owners win without fast-path stealing.
@@ -1386,7 +1589,7 @@ impl QueueSetPool {
                 Ordering::SeqCst,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break (q, in_use, freed),
+                Ok(_) => break (q, freed),
                 Err(obs) => cur = obs,
             }
         };
@@ -1395,12 +1598,7 @@ impl QueueSetPool {
             self.return_cl_to_pool(freed_cl);
         }
 
-        let new_in_use = prev_in_use.saturating_sub(seats);
-        let old_borrowed = prev_in_use.saturating_sub(nominal);
-        let new_borrowed = new_in_use.saturating_sub(nominal);
-        let released_borrowed = old_borrowed.saturating_sub(new_borrowed);
-
-        self.metrics.record_seats_released(seats, released_borrowed);
+        self.metrics.record_seats_released(seats, borrowed_seats);
 
         if let Some(charge) = queue_charge {
             let now = Instant::now();
@@ -1480,6 +1678,9 @@ impl QueueSetPool {
         batch: &mut [Option<(oneshot::Sender<SeatToken>, SeatToken)>; N],
         now: Instant,
     ) -> usize {
+        self.cleanup_drained_quiescing_locked(guard);
+        self.restore_unmet_minimums_locked(guard, None);
+
         let num_levels = guard.levels.len();
         if num_levels == 0 {
             return 0;
@@ -1544,6 +1745,9 @@ impl QueueSetPool {
             }
         }
 
+        self.cleanup_drained_quiescing_locked(guard);
+        self.restore_unmet_minimums_locked(guard, None);
+
         batch_len
     }
 
@@ -1555,8 +1759,7 @@ impl QueueSetPool {
         own_nominal_only: bool,
     ) -> Option<(oneshot::Sender<SeatToken>, SeatToken)> {
         let level_arc = Arc::clone(&pool_state.levels.get(level_idx)?.atomics);
-        let nominal_cl = level_arc.nominal_cl.load(Ordering::Acquire);
-        let effective_cl = level_arc.current_cl().max(nominal_cl).max(1);
+        let effective_cl = level_arc.current_cl().max(1);
 
         {
             let entry = pool_state.levels.get_mut(level_idx)?;
@@ -1574,38 +1777,60 @@ impl QueueSetPool {
             select_dispatch_queue(&entry.qstate)
         }?;
 
-        let head_seats = {
+        let (head_initial, head_raw_final, head_enqueued_seats) = {
             let entry = pool_state.levels.get(level_idx)?;
             match &entry.qstate.mode {
                 LevelQueueMode::Queue { queues, .. } => queues
                     .get(best_q)
                     .and_then(|q| q.entries.front())
-                    .map(|e| e.seats),
+                    .map(|e| (e.initial_seats, e.raw_final_seats, e.seats)),
                 _ => None,
             }
         }?;
 
-        let borrowed_delta =
-            self.try_claim_seats_locked(pool_state, level_idx, head_seats, true, own_nominal_only)?;
+        // Re-evaluate tail seat cap against current level limits at dispatch time
+        // so live reloads shrinking concurrency don't strand queued mutating requests.
+        let seat_cap = if level_arc.quiescing.load(Ordering::Acquire) {
+            level_arc.max_cl.load(Ordering::Acquire)
+        } else {
+            level_arc
+                .max_achievable_cl
+                .load(Ordering::Acquire)
+                .min(level_arc.max_cl.load(Ordering::Acquire))
+        };
+        let dispatch_seats = if head_raw_final > 0 && seat_cap > 0 {
+            head_initial.max(head_raw_final.min(seat_cap))
+        } else {
+            head_enqueued_seats
+        };
 
-        let popped = pop_selected_head(pool_state, level_idx, best_q)?;
+        let borrowed_delta = self.try_claim_seats_locked(
+            pool_state,
+            level_idx,
+            dispatch_seats,
+            true,
+            own_nominal_only,
+        )?;
+
+        let popped = pop_selected_head(pool_state, level_idx, best_q, dispatch_seats)?;
 
         self.total_waiting.fetch_sub(1, Ordering::SeqCst);
         // P2-5: decrement `current_queued` atomically when popped from queue.
         self.metrics
             .record_dequeue(now.saturating_duration_since(popped.enqueued_at));
         self.metrics
-            .record_limited_dispatch(popped.seats, borrowed_delta);
+            .record_limited_dispatch(dispatch_seats, borrowed_delta);
 
         let token = SeatToken {
             pool: Arc::clone(self),
             level: level_arc,
-            seats: popped.seats,
+            seats: dispatch_seats,
+            borrowed_seats: borrowed_delta,
             queue_charge: Some(QueueCharge {
                 queue_idx: best_q,
                 dispatched_at: now,
                 initial_seats: popped.initial_seats,
-                total_seats: popped.seats,
+                total_seats: dispatch_seats,
             }),
         };
         Some((popped.tx, token))
@@ -1701,6 +1926,7 @@ pub struct Permit {
     level: Arc<LevelAtomics>,
     classification: Classification,
     seats_held: AtomicU32,
+    borrowed_held: AtomicU32,
     is_exempt: bool,
     queue_charge: Option<QueueCharge>,
     service_charged: AtomicBool,
@@ -1739,6 +1965,28 @@ impl Permit {
         self.seats_held.load(Ordering::Acquire)
     }
 
+    fn take_borrowed(&self, max_take: u32) -> u32 {
+        if max_take == 0 {
+            return 0;
+        }
+        let mut cur = self.borrowed_held.load(Ordering::Acquire);
+        loop {
+            let take = cur.min(max_take);
+            if take == 0 {
+                return 0;
+            }
+            match self.borrowed_held.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return take,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
     /// Immediately releases all **watch-init seats** (`seats_held -> 0`) once a
     /// watch transitions from its initial snapshot/LIST phase into streaming.
     ///
@@ -1746,10 +1994,12 @@ impl Permit {
     pub fn finish_watch_init(&self) {
         let prev = self.seats_held.swap(0, Ordering::AcqRel);
         if prev > 0 {
+            let prev_borrowed = self.borrowed_held.swap(0, Ordering::AcqRel);
             let should_charge = !self.service_charged.swap(true, Ordering::AcqRel);
             self.pool.release_seats_inner(
                 &self.level,
                 prev,
+                prev_borrowed,
                 self.is_exempt,
                 self.queue_charge,
                 should_charge,
@@ -1789,6 +2039,11 @@ impl Permit {
             ) {
                 Ok(_) => {
                     let delta = cur - final_seats;
+                    let released_borrowed = if final_seats == 0 {
+                        self.borrowed_held.swap(0, Ordering::AcqRel)
+                    } else {
+                        self.take_borrowed(delta)
+                    };
                     // Do not release queue executing_count yet if `final_seats > 0`;
                     // the final `Drop` will settle queue seat tracking.
                     let charge = if final_seats == 0 {
@@ -1798,8 +2053,14 @@ impl Permit {
                     };
                     let should_charge =
                         final_seats == 0 && !self.service_charged.swap(true, Ordering::AcqRel);
-                    self.pool
-                        .release_seats_inner(&self.level, delta, false, charge, should_charge);
+                    self.pool.release_seats_inner(
+                        &self.level,
+                        delta,
+                        released_borrowed,
+                        false,
+                        charge,
+                        should_charge,
+                    );
                     return;
                 }
                 Err(observed) => cur = observed,
@@ -1813,10 +2074,13 @@ impl Drop for Permit {
         let remaining = *self.seats_held.get_mut();
         if remaining > 0 {
             *self.seats_held.get_mut() = 0;
+            let remaining_borrowed = *self.borrowed_held.get_mut();
+            *self.borrowed_held.get_mut() = 0;
             let should_charge = !self.service_charged.swap(true, Ordering::AcqRel);
             self.pool.release_seats_inner(
                 &self.level,
                 remaining,
+                remaining_borrowed,
                 self.is_exempt,
                 self.queue_charge,
                 should_charge,
@@ -1841,7 +2105,8 @@ impl ReconfigurePlan {
         let other_lendable = self.total_lendable_all.saturating_sub(max_lendable);
         let max_achievable = nominal_cl
             .saturating_add(max_borrowable.min(other_lendable))
-            .min(self.new_total_pool);
+            .min(self.new_total_pool)
+            .min(MAX_PACKED_SEATS);
         (nominal_cl, max_lendable, max_borrowable, max_achievable)
     }
 }
@@ -1851,37 +2116,53 @@ fn build_reconfigure_plan(
     server_total_limit: u32,
 ) -> ReconfigurePlan {
     let nominal_limits = compute_nominal_limits(compiled_levels, server_total_limit);
-    let new_total_pool: u32 = compiled_levels
-        .iter()
-        .zip(&nominal_limits)
-        .filter(|(pl, _)| !pl.is_exempt())
-        .map(|(_, &n)| n)
-        .fold(0u32, u32::saturating_add);
 
     let mut lendables = vec![0u32; compiled_levels.len()];
     let mut borrowables = vec![0u32; compiled_levels.len()];
     let mut total_lendable_all = 0u32;
+    let mut new_total_pool = 0u32;
+
+    // Include both limited nominal seats and exempt lendable seats in the
+    // shared pool and `total_lendable_all`.
+    for (idx, (pl, &nominal_cl)) in compiled_levels.iter().zip(&nominal_limits).enumerate() {
+        match pl.kind {
+            CompiledPriorityLevelKind::Exempt {
+                lendable_percent, ..
+            } => {
+                let max_lendable = mul_percent_round(nominal_cl, lendable_percent).min(nominal_cl);
+                if let Some(slot) = lendables.get_mut(idx) {
+                    *slot = max_lendable;
+                }
+                total_lendable_all = total_lendable_all.saturating_add(max_lendable);
+                new_total_pool = new_total_pool.saturating_add(max_lendable);
+            }
+            CompiledPriorityLevelKind::Limited {
+                lendable_percent, ..
+            } => {
+                let max_lendable = mul_percent_round(nominal_cl, lendable_percent).min(nominal_cl);
+                if let Some(slot) = lendables.get_mut(idx) {
+                    *slot = max_lendable;
+                }
+                total_lendable_all = total_lendable_all.saturating_add(max_lendable);
+                new_total_pool = new_total_pool.saturating_add(nominal_cl);
+            }
+        }
+    }
 
     for (idx, (pl, &nominal_cl)) in compiled_levels.iter().zip(&nominal_limits).enumerate() {
         if let CompiledPriorityLevelKind::Limited {
-            lendable_percent,
             borrowing_limit_percent,
             ..
         } = pl.kind
         {
-            let max_lendable = mul_percent_round(nominal_cl, lendable_percent).min(nominal_cl);
             let max_borrow_cap = new_total_pool.saturating_sub(nominal_cl);
             let max_borrowable = match borrowing_limit_percent {
                 None => max_borrow_cap,
                 Some(pct) => mul_percent_round(nominal_cl, pct).min(max_borrow_cap),
             };
-            if let Some(slot) = lendables.get_mut(idx) {
-                *slot = max_lendable;
-            }
             if let Some(slot) = borrowables.get_mut(idx) {
                 *slot = max_borrowable;
             }
-            total_lendable_all = total_lendable_all.saturating_add(max_lendable);
         }
     }
 
@@ -1972,10 +2253,27 @@ fn reconfigure_levels_locked(
 }
 
 fn mark_quiescing(entry: &mut LevelEntry) {
-    entry.atomics.quiescing.store(true, Ordering::Release);
+    if entry.atomics.quiescing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let prev_nominal = entry.atomics.nominal_cl.load(Ordering::Acquire);
+    let prev_max = entry.atomics.max_cl.load(Ordering::Acquire);
+    // P1-2: preserve dispatch capacity (`>= 1` / previous nominal up to draining
+    // completion) so already-queued waiters drain cleanly while `quiescing = true`
+    // and `max_achievable_cl = 0` close the level to all new arrivals.
+    let drain_cl = if entry.atomics.is_exempt {
+        0
+    } else {
+        let max_queued = entry.qstate.max_queued_entry_seats();
+        prev_nominal
+            .max(max_queued)
+            .max(1)
+            .min(prev_max.max(prev_nominal).max(1))
+            .min(MAX_PACKED_SEATS)
+    };
     entry.atomics.nominal_cl.store(0, Ordering::Release);
     entry.atomics.min_cl.store(0, Ordering::Release);
-    entry.atomics.max_cl.store(0, Ordering::Release);
+    entry.atomics.max_cl.store(drain_cl, Ordering::Release);
     entry.atomics.max_lendable.store(0, Ordering::Release);
     entry.atomics.max_borrowable.store(0, Ordering::Release);
     entry.atomics.max_achievable_cl.store(0, Ordering::Release);
@@ -2006,7 +2304,10 @@ fn update_level_limits(
         }
         CompiledPriorityLevelKind::Limited { .. } => {
             let min_cl = nominal_cl.saturating_sub(max_lendable);
-            let max_cl = nominal_cl.saturating_add(max_borrowable).min(total_pool);
+            let max_cl = nominal_cl
+                .saturating_add(max_borrowable)
+                .min(total_pool)
+                .min(MAX_PACKED_SEATS);
             atomics.nominal_cl.store(nominal_cl, Ordering::Release);
             atomics.min_cl.store(min_cl, Ordering::Release);
             atomics.max_cl.store(max_cl, Ordering::Release);
@@ -2016,7 +2317,7 @@ fn update_level_limits(
                 .store(max_borrowable, Ordering::Release);
             atomics
                 .max_achievable_cl
-                .store(max_achievable, Ordering::Release);
+                .store(max_achievable.min(MAX_PACKED_SEATS), Ordering::Release);
         }
     }
 }
@@ -2131,7 +2432,10 @@ fn build_level_runtime(
         }
         CompiledPriorityLevelKind::Limited { limit_response, .. } => {
             let min_cl = nominal_cl.saturating_sub(max_lendable);
-            let max_cl = nominal_cl.saturating_add(max_borrowable).min(total_pool);
+            let max_cl = nominal_cl
+                .saturating_add(max_borrowable)
+                .min(total_pool)
+                .min(MAX_PACKED_SEATS);
 
             let mode = match limit_response {
                 CompiledLimitResponse::Reject => LevelQueueMode::Reject,
@@ -2202,7 +2506,7 @@ pub(crate) fn compute_nominal_limits(
         return result;
     }
 
-    let total_cl = u64::from(server_total_limit.max(1));
+    let total_cl = u64::from(server_total_limit.clamp(1, MAX_PACKED_SEATS));
     for (idx, pl) in levels.iter().enumerate() {
         let s = match pl.kind {
             CompiledPriorityLevelKind::Exempt { nominal_shares, .. }
@@ -2214,7 +2518,9 @@ pub(crate) fn compute_nominal_limits(
         let num = total_cl.saturating_mul(u64::from(s));
         let ceil = num.div_ceil(total_shares);
         if let Some(slot) = result.get_mut(idx) {
-            *slot = u32::try_from(ceil).unwrap_or(u32::MAX);
+            *slot = u32::try_from(ceil)
+                .unwrap_or(MAX_PACKED_SEATS)
+                .min(MAX_PACKED_SEATS);
         }
     }
 
@@ -2253,6 +2559,7 @@ fn pop_selected_head(
     pool_state: &mut PoolState,
     level_idx: usize,
     best_q: usize,
+    dispatch_seats: u32,
 ) -> Option<QueuedEntry> {
     let level_entry = pool_state.levels.get_mut(level_idx)?;
     let entry = match &mut level_entry.qstate.mode {
@@ -2270,7 +2577,7 @@ fn pop_selected_head(
             // optimistic total work without discarding accumulated priority.
             vq.virtual_start += entry.work_units;
             vq.executing_count = vq.executing_count.saturating_add(1);
-            vq.seats_in_use = vq.seats_in_use.saturating_add(entry.seats);
+            vq.seats_in_use = vq.seats_in_use.saturating_add(dispatch_seats);
             vq.bound_next_dispatch();
             if q_len > 0 {
                 *robin_index = (best_q + 1) % q_len;

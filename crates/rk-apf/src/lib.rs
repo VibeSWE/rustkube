@@ -77,7 +77,8 @@ pub use controller::{ApfController, ApfSnapshot, Handled, SnapshotStore};
 pub use error::{ApfError, RejectReason};
 pub use fqsr::{
     ApfConfig, DEFAULT_MAX_MUTATING_REQUESTS_INFLIGHT, DEFAULT_MAX_REQUESTS_INFLIGHT,
-    DEFAULT_REQUEST_WAIT_LIMIT, DEFAULT_RETRY_AFTER_SECS, Permit, PriorityLevelStats, SeatGuard,
+    DEFAULT_REQUEST_WAIT_LIMIT, DEFAULT_RETRY_AFTER_SECS, MAX_PACKED_SEATS, Permit,
+    PriorityLevelStats, SeatGuard,
 };
 pub use hash::{deterministic_uid, flow_hash};
 pub use metrics::{ApfMetrics, ApfMetricsSnapshot};
