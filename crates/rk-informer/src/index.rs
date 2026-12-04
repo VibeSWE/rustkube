@@ -1,0 +1,434 @@
+//! Secondary index definitions and `rk-meta-soa` Bloom-accelerated label index.
+//!
+//! Supports arbitrary named secondary index functions (such as `spec.nodeName`,
+//! `owner_uid`, or `pvc_by_volume`) alongside an epoch-swept [`rk_meta_soa::HotMetaTable`]
+//! for Bloom-filtered Kubernetes label-selector queries with bounded memory.
+
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use rk_client_api::ResourceObject;
+use rk_meta_soa::{
+    FLAG_HAS_FINALIZERS, FLAG_TERMINATING, HotMetaTable, LabelSelector, ObjectMeta as SoaMeta,
+    SymbolTable,
+};
+
+use crate::error::InformerError;
+use crate::key::ObjectKey;
+
+/// Built-in secondary index name for owner reference UIDs (`metadata.ownerReferences[*].uid`).
+pub const INDEX_BY_OWNER_UID: &str = "owner_uid";
+
+/// Built-in namespace index name (also directly accessible via [`crate::Lister::list_namespace`]).
+pub const INDEX_BY_NAMESPACE: &str = "namespace";
+
+/// Multi-valued key extractor for a secondary index.
+///
+/// Implementations push zero, one, or more index values for `&T` into `out`
+/// (which the caller clears and reuses across objects).
+pub type IndexFunc<T> = Arc<dyn Fn(&T, &mut Vec<String>) + Send + Sync>;
+
+/// Named secondary index definition registered on a [`crate::SharedIndexInformer`].
+pub struct IndexDef<T> {
+    name: Arc<str>,
+    func: IndexFunc<T>,
+}
+
+impl<T> Clone for IndexDef<T> {
+    fn clone(&self) -> Self {
+        Self {
+            name: Arc::clone(&self.name),
+            func: Arc::clone(&self.func),
+        }
+    }
+}
+
+impl<T> fmt::Debug for IndexDef<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexDef")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: 'static> IndexDef<T> {
+    /// Defines a multi-valued secondary index with `name` and extractor `func`.
+    pub fn new(
+        name: impl AsRef<str>,
+        func: impl Fn(&T, &mut Vec<String>) + Send + Sync + 'static,
+    ) -> Result<Self, InformerError> {
+        let name = name.as_ref();
+        if name.is_empty() {
+            return Err(InformerError::invalid_config(
+                "secondary index name must not be empty",
+            ));
+        }
+        Ok(Self {
+            name: Arc::from(name),
+            func: Arc::new(func),
+        })
+    }
+
+    /// Defines a single-valued secondary index (e.g. `spec.nodeName`).
+    pub fn single(
+        name: impl AsRef<str>,
+        func: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
+    ) -> Result<Self, InformerError> {
+        Self::new(name, move |obj, out| {
+            if let Some(val) = func(obj) {
+                out.push(val);
+            }
+        })
+    }
+
+    /// Index name.
+    #[inline]
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[inline]
+    pub(crate) fn name_arc(&self) -> &Arc<str> {
+        &self.name
+    }
+
+    #[inline]
+    pub(crate) fn extract(&self, obj: &T, out: &mut Vec<String>) {
+        out.clear();
+        (self.func)(obj, out);
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+}
+
+impl<T: ResourceObject> IndexDef<T> {
+    /// Built-in [`INDEX_BY_OWNER_UID`] index extracting every non-empty
+    /// `metadata.ownerReferences[*].uid`.
+    #[must_use]
+    pub fn by_owner_uid() -> Self {
+        Self {
+            name: Arc::from(INDEX_BY_OWNER_UID),
+            func: Arc::new(|obj, out| {
+                for owner in &obj.metadata().owner_references {
+                    if !owner.uid.is_empty() {
+                        out.push(owner.uid.clone());
+                    }
+                }
+            }),
+        }
+    }
+}
+
+/// Shared immutable reverse map published inside a snapshot for one named index.
+pub(crate) type SnapshotReverseIndex = BTreeMap<Arc<str>, Arc<BTreeSet<ObjectKey>>>;
+
+/// Mutable writer-side state for one registered secondary index.
+pub(crate) struct RegisteredIndex<T> {
+    def: IndexDef<T>,
+    /// ObjectKey -> current interned index values (enables O(k log M) update/delete).
+    forward: BTreeMap<ObjectKey, Vec<Arc<str>>>,
+    /// Index value -> CoW set of ObjectKeys (shared directly with read snapshots).
+    reverse: Arc<SnapshotReverseIndex>,
+}
+
+impl<T: 'static> RegisteredIndex<T> {
+    pub(crate) fn new(def: IndexDef<T>) -> Self {
+        Self {
+            def,
+            forward: BTreeMap::new(),
+            reverse: Arc::new(BTreeMap::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn def(&self) -> &IndexDef<T> {
+        &self.def
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_reverse(&self) -> Arc<SnapshotReverseIndex> {
+        Arc::clone(&self.reverse)
+    }
+
+    /// Updates index entries for `key` using pre-extracted, sorted, deduplicated
+    /// `values` (computed outside `store.writer`).
+    pub(crate) fn upsert_extracted(&mut self, key: &ObjectKey, values: &[String]) {
+        // Fast path: if index values did not change, avoid touching `reverse` at all.
+        if let Some(prev) = self.forward.get(key) {
+            if prev.len() == values.len()
+                && prev
+                    .iter()
+                    .zip(values.iter())
+                    .all(|(a, b)| a.as_ref() == b.as_str())
+            {
+                return;
+            }
+        }
+
+        let reverse = Arc::make_mut(&mut self.reverse);
+        if let Some(old_vals) = self.forward.remove(key) {
+            remove_from_reverse(reverse, key, &old_vals);
+        }
+        if values.is_empty() {
+            return;
+        }
+        let mut new_vals = Vec::with_capacity(values.len());
+        for raw in values {
+            let val_arc = intern_reverse_key(reverse, raw.as_str());
+            let bucket = reverse
+                .entry(Arc::clone(&val_arc))
+                .or_insert_with(|| Arc::new(BTreeSet::new()));
+            Arc::make_mut(bucket).insert(key.clone());
+            new_vals.push(val_arc);
+        }
+        self.forward.insert(key.clone(), new_vals);
+    }
+
+    /// Removes `key` from this secondary index.
+    pub(crate) fn remove(&mut self, key: &ObjectKey) {
+        let Some(old_vals) = self.forward.remove(key) else {
+            return;
+        };
+        let reverse = Arc::make_mut(&mut self.reverse);
+        remove_from_reverse(reverse, key, &old_vals);
+    }
+
+    /// Rebuilds this index atomically from pre-extracted `(key, values)` pairs
+    /// computed outside `store.writer` (used when registering a new index).
+    pub(crate) fn rebuild_from_extracted<'a>(
+        &mut self,
+        entries: impl Iterator<Item = (&'a ObjectKey, &'a [String])>,
+    ) {
+        let mut next_forward: BTreeMap<ObjectKey, Vec<Arc<str>>> = BTreeMap::new();
+        let mut next_reverse: SnapshotReverseIndex = BTreeMap::new();
+
+        for (key, values) in entries {
+            if values.is_empty() {
+                continue;
+            }
+            let mut vals = Vec::with_capacity(values.len());
+            for raw in values {
+                let val_arc = intern_reverse_key(&next_reverse, raw.as_str());
+                let bucket = next_reverse
+                    .entry(Arc::clone(&val_arc))
+                    .or_insert_with(|| Arc::new(BTreeSet::new()));
+                Arc::make_mut(bucket).insert(key.clone());
+                vals.push(val_arc);
+            }
+            next_forward.insert(key.clone(), vals);
+        }
+
+        self.forward = next_forward;
+        self.reverse = Arc::new(next_reverse);
+    }
+
+    /// Rebuilds this index atomically during a relist without invoking the
+    /// extractor closure: keys whose previous `Arc<T>` was retained reuse their
+    /// existing forward entries, while new/modified keys use `precomputed`.
+    pub(crate) fn rebuild_from_relist(
+        &mut self,
+        next_keys: impl Iterator<Item = (ObjectKey, bool)>,
+        precomputed: &BTreeMap<ObjectKey, Vec<String>>,
+    ) {
+        let mut next_forward: BTreeMap<ObjectKey, Vec<Arc<str>>> = BTreeMap::new();
+        let mut next_reverse: SnapshotReverseIndex = BTreeMap::new();
+
+        for (key, retained_old) in next_keys {
+            if retained_old {
+                let Some(existing_vals) = self.forward.get(&key) else {
+                    continue;
+                };
+                if existing_vals.is_empty() {
+                    continue;
+                }
+                let mut vals = Vec::with_capacity(existing_vals.len());
+                for existing in existing_vals {
+                    let val_arc = intern_reverse_key(&next_reverse, existing.as_ref());
+                    let bucket = next_reverse
+                        .entry(Arc::clone(&val_arc))
+                        .or_insert_with(|| Arc::new(BTreeSet::new()));
+                    Arc::make_mut(bucket).insert(key.clone());
+                    vals.push(val_arc);
+                }
+                next_forward.insert(key, vals);
+            } else {
+                let Some(values) = precomputed.get(&key) else {
+                    continue;
+                };
+                if values.is_empty() {
+                    continue;
+                }
+                let mut vals = Vec::with_capacity(values.len());
+                for raw in values {
+                    let val_arc = intern_reverse_key(&next_reverse, raw.as_str());
+                    let bucket = next_reverse
+                        .entry(Arc::clone(&val_arc))
+                        .or_insert_with(|| Arc::new(BTreeSet::new()));
+                    Arc::make_mut(bucket).insert(key.clone());
+                    vals.push(val_arc);
+                }
+                next_forward.insert(key, vals);
+            }
+        }
+
+        self.forward = next_forward;
+        self.reverse = Arc::new(next_reverse);
+    }
+}
+
+fn intern_reverse_key(reverse: &SnapshotReverseIndex, raw: &str) -> Arc<str> {
+    if let Some((existing, _)) = reverse.get_key_value(raw) {
+        Arc::clone(existing)
+    } else {
+        Arc::from(raw)
+    }
+}
+
+fn remove_from_reverse(reverse: &mut SnapshotReverseIndex, key: &ObjectKey, vals: &[Arc<str>]) {
+    for val in vals {
+        let mut empty = false;
+        if let Some(bucket) = reverse.get_mut(val) {
+            let set = Arc::make_mut(bucket);
+            set.remove(key);
+            empty = set.is_empty();
+        }
+        if empty {
+            reverse.remove(val);
+        }
+    }
+}
+
+/// Minimum symbol growth / removals before triggering an epoch mark-and-sweep pass.
+const SWEEP_EVERY: usize = 1024;
+
+/// Single-type `rk-meta-soa` metadata index for Bloom-accelerated label selection
+/// with bounded epoch-swept symbol reclamation.
+pub(crate) struct SoaMetaIndex {
+    syms: SymbolTable,
+    table: HotMetaTable,
+    sweep_at: usize,
+    removals_since_sweep: usize,
+}
+
+impl SoaMetaIndex {
+    pub(crate) fn new() -> Self {
+        let syms = SymbolTable::new();
+        let sweep_at = syms.len() + SWEEP_EVERY;
+        Self {
+            syms,
+            table: HotMetaTable::new(),
+            sweep_at,
+            removals_since_sweep: 0,
+        }
+    }
+
+    pub(crate) fn upsert_meta(&mut self, ns: &str, name: &str, meta: &rk_api_meta::ObjectMeta) {
+        let labels_owned: Vec<(&str, &str)> = meta
+            .labels
+            .as_ref()
+            .map(|m| m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+            .unwrap_or_default();
+        let mod_rev = meta.resource_version.parse::<u64>().unwrap_or(0);
+        let uid_lo = fnv1a_64(meta.uid.as_bytes());
+        let mut flags = 0u16;
+        if meta.deletion_timestamp.is_some() {
+            flags |= FLAG_TERMINATING;
+        }
+        if !meta.finalizers.is_empty() {
+            flags |= FLAG_HAS_FINALIZERS;
+        }
+        let soa = SoaMeta {
+            gvk: 0,
+            namespace: ns,
+            name,
+            labels: &labels_owned,
+            mod_rev,
+            uid_lo,
+            node_or_owner: 0,
+            flags,
+            payload_ref: 0,
+        };
+        let _ = self.table.upsert(&mut self.syms, &soa);
+        self.maybe_sweep();
+    }
+
+    pub(crate) fn remove_meta(&mut self, ns: &str, name: &str) {
+        if self.table.remove(&self.syms, 0, ns, name).is_some() {
+            self.removals_since_sweep = self.removals_since_sweep.saturating_add(1);
+            self.maybe_sweep();
+        }
+    }
+
+    pub(crate) fn rebuild_from<'a, T: ResourceObject + 'a>(
+        &mut self,
+        items: impl Iterator<Item = (&'a ObjectKey, &'a Arc<T>)>,
+    ) {
+        self.syms = SymbolTable::new();
+        self.table = HotMetaTable::new();
+        self.removals_since_sweep = 0;
+        for (key, obj) in items {
+            self.upsert_meta(key.namespace(), key.name(), obj.metadata());
+        }
+        self.sweep_at = self.syms.len().saturating_add(SWEEP_EVERY);
+    }
+
+    /// Evaluates `selector` over the SoA Bloom + label columns and returns
+    /// matching `(namespace, name)` pairs.
+    pub(crate) fn select_keys(
+        &self,
+        namespace: Option<&str>,
+        selector: &LabelSelector,
+    ) -> Vec<(String, String)> {
+        let (indices, _stats) = self.table.select(&self.syms, Some(0), namespace, selector);
+        let rows = self.table.rows();
+        let mut keys = Vec::new();
+        for idx in indices {
+            if let Some(row) = rows.get(idx) {
+                let ns = self.syms.resolve(row.ns).unwrap_or("");
+                let name = self.syms.resolve(row.name).unwrap_or("");
+                keys.push((ns.to_owned(), name.to_owned()));
+            }
+        }
+        keys
+    }
+
+    /// Approximate heap bytes owned by the SoA metadata table.
+    #[must_use]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.table.memory_bytes()
+    }
+
+    /// Number of currently live interned symbols in the `SymbolTable`.
+    #[must_use]
+    pub(crate) fn live_symbols(&self) -> usize {
+        self.syms.len()
+    }
+
+    fn maybe_sweep(&mut self) {
+        let row_threshold = self.table.len().max(SWEEP_EVERY);
+        if self.syms.len() < self.sweep_at && self.removals_since_sweep < row_threshold {
+            return;
+        }
+        self.syms.advance_epoch();
+        self.table.mark_symbols(&mut self.syms);
+        let _ = self.syms.sweep();
+        self.table.maintain();
+        self.removals_since_sweep = 0;
+        let growth = self.syms.len().max(SWEEP_EVERY);
+        self.sweep_at = self.syms.len().saturating_add(growth);
+    }
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}

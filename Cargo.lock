@@ -1575,6 +1575,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-informer"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+ "rk-client-api",
+ "rk-meta-soa",
+ "tokio",
+]
+
+[[package]]
 name = "rk-meta-soa"
 version = "0.0.1"
 
