@@ -530,7 +530,7 @@
   title: RkClient trait, Identity, WatchEvent, Error
   phase: 1
   track: '10'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -545,6 +545,7 @@
   - neon
   - astra
   owner: neon-4 (wave-3)
+  notes: "Landed in d402999 (Tier-0 bytes+rk-api-meta only, 0 async/rk-store deps, RPITIT RkClient w/ GAT TypedWatch<T> zero-serde loopback forwarding, TransportClient<L,R>, 8 B ClientError w/ StorageReadError & 19 upstream reasons, CBOR tag 55799 + k8s\\0 Protobuf + JSON Status codec, KEP-3157 WatchOptions, structural MockClient, 28/28 nextest, MSRV 1.85.0)."
 - id: rk-wire
   kind: crate
   title: URL parser, content negotiation, JSON + protobuf codecs, watch framing, Table
