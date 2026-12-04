@@ -1771,15 +1771,19 @@ dependencies = [
 name = "rk-controller-manager"
 version = "0.0.1"
 dependencies = [
+ "rk-admission",
  "rk-api-apps",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-meta",
+ "rk-api-storage",
  "rk-client-api",
  "rk-controller-runtime",
  "rk-informer",
+ "rk-scheduler",
  "rk-ssa",
+ "rk-volume-binding",
  "rk-wire",
  "tokio",
 ]
@@ -2092,9 +2096,11 @@ dependencies = [
  "rk-api-apps",
  "rk-api-core",
  "rk-api-meta",
+ "rk-api-storage",
  "rk-client-api",
  "rk-informer",
  "rk-scheduler-core",
+ "rk-volume-binding",
  "rk-wire",
  "tokio",
 ]
@@ -2144,6 +2150,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "rk-volume-binding"
+version = "0.0.1"
+dependencies = [
+ "ring",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-api-storage",
 ]
 
 [[package]]

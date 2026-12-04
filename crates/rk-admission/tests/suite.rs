@@ -709,6 +709,137 @@ fn taint_nodes_by_condition_adds_not_ready_taint_idempotently() {
     assert_eq!(obj, snap);
 }
 
+/// `StorageObjectInUseProtection`: protection finalizers on PVC / PV Create
+/// only (idempotent), opt-in (never part of `AdmissionConfig::all`).
+#[test]
+fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
+    use rk_admission::plugins::storage_object_in_use_protection::{
+        PLUGIN_NAME, PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, finalizer_for,
+    };
+    assert_eq!(
+        BuiltinPlugin::StorageObjectInUseProtection.as_str(),
+        PLUGIN_NAME
+    );
+    assert!(!AdmissionConfig::all().is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    assert!(AdmissionConfig::all().is_enabled(BuiltinPlugin::NodeRestriction));
+    let cfg = AdmissionConfig::all().with_plugin(BuiltinPlugin::StorageObjectInUseProtection, true);
+    assert!(cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    assert!(cfg.is_enabled(BuiltinPlugin::DefaultTolerationSeconds));
+    assert_eq!(finalizer_for("storage.k8s.io", "persistentvolumes"), None);
+
+    let chain = AdmissionChain::with_config(AdmissionConfig::only(
+        BuiltinPlugin::StorageObjectInUseProtection,
+    ));
+    let state = FakeClusterState::with_defaults();
+    let pvc_attrs = |op| {
+        AdmissionAttributes::new(
+            GroupVersionResource::core_v1("persistentvolumeclaims"),
+            op,
+            Identity::apiserver(),
+        )
+        .with_namespace("default")
+        .with_name("data")
+    };
+    let mut claim = PersistentVolumeClaim::default();
+    claim.metadata.namespace = "default".to_owned();
+    claim.metadata.name = "data".to_owned();
+    claim.metadata.finalizers = vec!["example.com/keep".to_owned()];
+    let mut obj = AdmissionObject::persistent_volume_claim(claim.clone());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut obj,
+            None,
+            &state,
+        )
+        .expect("admit pvc");
+    assert_eq!(
+        obj.metadata().finalizers,
+        vec![
+            "example.com/keep".to_owned(),
+            PVC_PROTECTION_FINALIZER.to_owned()
+        ]
+    );
+    let snap = obj.clone();
+    chain
+        .admit_mutate(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut obj,
+            None,
+            &state,
+        )
+        .expect("idempotent");
+    assert_eq!(obj, snap, "never duplicated");
+
+    // Update (e.g. the protection controller removing it) is untouched.
+    let mut upd = AdmissionObject::persistent_volume_claim(claim.clone());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Update),
+            &mut upd,
+            None,
+            &state,
+        )
+        .expect("update");
+    assert_eq!(
+        upd.metadata().finalizers,
+        vec!["example.com/keep".to_owned()]
+    );
+    // So is a status subresource create-shaped request.
+    let mut st = AdmissionObject::persistent_volume_claim(claim);
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create).with_subresource(Subresource::Status),
+            &mut st,
+            None,
+            &state,
+        )
+        .expect("status");
+    assert_eq!(
+        st.metadata().finalizers,
+        vec!["example.com/keep".to_owned()]
+    );
+
+    // PersistentVolumes travel as metadata-only objects.
+    let pv_attrs = AdmissionAttributes::new(
+        GroupVersionResource::core_v1("persistentvolumes"),
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    )
+    .with_name("vol");
+    let mut pv = AdmissionObject::other(ObjectMeta {
+        name: "vol".to_owned(),
+        ..ObjectMeta::default()
+    });
+    chain
+        .admit(&pv_attrs, &mut pv, None, &state)
+        .expect("admit pv");
+    assert_eq!(
+        pv.metadata().finalizers,
+        vec![PV_PROTECTION_FINALIZER.to_owned()]
+    );
+
+    // Other kinds are untouched; the plugin is off by default.
+    let mut node = AdmissionObject::node(make_node("n", &[]));
+    chain
+        .admit(
+            &AdmissionAttributes::for_node("n", AdmissionOperation::Create, Identity::apiserver()),
+            &mut node,
+            None,
+            &state,
+        )
+        .expect("node");
+    assert!(node.metadata().finalizers.is_empty());
+    let mut off = AdmissionObject::other(ObjectMeta {
+        name: "vol".to_owned(),
+        ..ObjectMeta::default()
+    });
+    AdmissionChain::new()
+        .admit_mutate(&pv_attrs, &mut off, None, &state)
+        .expect("default chain");
+    assert!(off.metadata().finalizers.is_empty());
+}
+
 // ============================================================================
 // 5. Priority
 // ============================================================================

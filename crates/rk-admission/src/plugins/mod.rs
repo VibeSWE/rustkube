@@ -8,6 +8,7 @@ pub mod namespace_lifecycle;
 pub mod node_restriction;
 pub mod priority;
 pub mod service_account;
+pub mod storage_object_in_use_protection;
 pub mod taint_nodes_by_condition;
 
 /// Upstream annotation key marking a static mirror Pod (`kubernetes.io/config.mirror`).

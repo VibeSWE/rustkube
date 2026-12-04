@@ -963,6 +963,10 @@ struct Router {
     bind_gate: Option<Arc<Semaphore>>,
     /// Blocks pod `GET`s (bind reconciliation) until permits are added.
     get_gate: Option<Arc<Semaphore>>,
+    /// Blocks `GET`s and updates of `stall_resource` until permits are added.
+    stall_gate: Option<Arc<Semaphore>>,
+    /// Resource stalled by `stall_gate`.
+    stall_resource: &'static str,
     /// Event creations currently in flight / their high-water mark.
     event_inflight: Arc<std::sync::atomic::AtomicUsize>,
     event_peak: Arc<std::sync::atomic::AtomicUsize>,
@@ -1013,6 +1017,8 @@ impl RkClient for Router {
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let gate = if target.gvr.resource == "pods" {
             self.get_gate.clone()
+        } else if target.gvr.resource == self.stall_resource {
+            self.stall_gate.clone()
         } else {
             None
         };
@@ -1074,7 +1080,15 @@ impl RkClient for Router {
         body: EncodedBody,
         opts: &UpdateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.route(&target.gvr).update(ctx, target, body, opts)
+        let gate = (target.gvr.resource == self.stall_resource)
+            .then(|| self.stall_gate.clone())
+            .flatten();
+        let mock = self.route(&target.gvr).clone();
+        let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
+        async move {
+            pass(gate).await;
+            mock.update(&ctx, &target, body, &opts).await
+        }
     }
 
     fn patch(
@@ -3537,4 +3551,1099 @@ fn r5_unrepresentable_assume_ttl_is_rejected() {
     };
     assert!(ok.validate().is_ok());
     assert!(Scheduler::new(client, ok).is_ok());
+}
+
+// ============================================================================
+// VolumeBinding / NodeVolumeLimits (Track 09)
+// ============================================================================
+
+mod volume_binding {
+    use super::*;
+    use rk_api_core::core_v1::{
+        CSIPersistentVolumeSource, ObjectReference, PersistentVolume, PersistentVolumeClaim,
+        PersistentVolumeClaimVolumeSource, Volume, VolumeNodeAffinity,
+    };
+    use rk_api_storage::{
+        CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeAttachment,
+        VolumeAttachmentSource, VolumeAttachmentSpec, VolumeNodeResources,
+    };
+    use rk_scheduler::{
+        BindRequest, CsiNodeObject, PREBIND_CANCELLED, PREBIND_TIMEOUT, PvObject, PvcObject,
+        StorageClassObject, VolumeAttachmentObject, VolumeBindingOptions, VolumeEvent, VolumeKind,
+        bind_pod_volumes, prebind_and_bind,
+    };
+    use rk_volume_binding::{
+        ANN_BIND_COMPLETED, ANN_SELECTED_NODE, AssumeOwner, BindPlan, BoundClaim, PlannedBinding,
+        PlannedProvision, annotation, volume_attachment_name,
+    };
+
+    const ZONE: &str = "topology.kubernetes.io/zone";
+    const DRIVER: &str = "csi.example.com";
+
+    fn vcore() -> Core {
+        let opts = SchedulerOptions {
+            volume_binding: Some(VolumeBindingOptions::default()),
+            ..SchedulerOptions::default()
+        };
+        SchedulerCore::new(&opts, FakeClock::new())
+    }
+
+    fn class(name: &str, mode: &str, provisioner: &str) -> StorageClass {
+        StorageClass {
+            provisioner: provisioner.to_owned(),
+            volume_binding_mode: Some(mode.to_owned()),
+            metadata: rk_api_meta::ObjectMeta {
+                name: name.to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            ..StorageClass::default()
+        }
+    }
+
+    fn pv(name: &str, size: &str, class: &str, zone: &str) -> PersistentVolume {
+        let mut pv = PersistentVolume::default();
+        pv.metadata.name = name.to_owned();
+        pv.metadata.uid = format!("uid-pv-{name}");
+        pv.metadata.resource_version = next_rv();
+        pv.spec.capacity = Some(qmap(&[("storage", size)]));
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        class.clone_into(&mut pv.spec.storage_class_name);
+        pv.spec.persistent_volume_source.csi = Some(Box::new(CSIPersistentVolumeSource {
+            driver: DRIVER.to_owned(),
+            volume_handle: format!("h-{name}"),
+            ..CSIPersistentVolumeSource::default()
+        }));
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: ZONE.to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec![zone.to_owned()],
+                    }],
+                    match_fields: Vec::new(),
+                }]),
+            })),
+        }));
+        pv.status.phase = "Available".to_owned();
+        pv
+    }
+
+    fn pvc(name: &str, size: &str, class: &str) -> PersistentVolumeClaim {
+        let mut c = PersistentVolumeClaim::default();
+        c.metadata.namespace = "ns".to_owned();
+        c.metadata.name = name.to_owned();
+        c.metadata.uid = format!("uid-pvc-{name}");
+        c.metadata.resource_version = next_rv();
+        c.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        c.spec.resources.requests = Some(qmap(&[("storage", size)]));
+        c.spec.storage_class_name = Some(class.to_owned());
+        c.status.phase = "Pending".to_owned();
+        c
+    }
+
+    /// `claim` pre-bound (`volumeName` + `bind-completed`) to `vol`.
+    fn bound(
+        mut claim: PersistentVolumeClaim,
+        vol: &mut PersistentVolume,
+    ) -> PersistentVolumeClaim {
+        claim.spec.volume_name.clone_from(&vol.metadata.name);
+        claim.metadata.annotations = Some(smap(&[(ANN_BIND_COMPLETED, "yes")]));
+        claim.status.phase = "Bound".to_owned();
+        vol.spec.claim_ref = Some(Box::new(ObjectReference {
+            namespace: "ns".to_owned(),
+            name: claim.metadata.name.clone(),
+            uid: claim.metadata.uid.clone(),
+            ..ObjectReference::default()
+        }));
+        vol.status.phase = "Bound".to_owned();
+        claim
+    }
+
+    fn with_claims(mut p: Pod, claims: &[&str]) -> Pod {
+        p.spec.volumes = claims
+            .iter()
+            .map(|c| {
+                let mut v = Volume {
+                    name: format!("v-{c}"),
+                    ..Volume::default()
+                };
+                v.volume_source.persistent_volume_claim =
+                    Some(Box::new(PersistentVolumeClaimVolumeSource {
+                        claim_name: (*c).to_owned(),
+                        read_only: false,
+                    }));
+                v
+            })
+            .collect();
+        p
+    }
+
+    fn add_pv(c: &mut Core, v: PersistentVolume) {
+        c.on_volume_event(&VolumeEvent::Pv(added(PvObject(v))));
+    }
+
+    fn add_pvc(c: &mut Core, v: PersistentVolumeClaim) {
+        c.on_volume_event(&VolumeEvent::Pvc(added(PvcObject(v))));
+    }
+
+    fn add_class(c: &mut Core, v: StorageClass) {
+        c.on_volume_event(&VolumeEvent::StorageClass(added(StorageClassObject(v))));
+    }
+
+    fn zoned(c: &mut Core) {
+        add_node(c, label_node(node("a1", "4", "8Gi"), ZONE, "a"));
+        add_node(c, label_node(node("b1", "4", "8Gi"), ZONE, "b"));
+        add_class(
+            c,
+            class(
+                "wffc",
+                "WaitForFirstConsumer",
+                "kubernetes.io/no-provisioner",
+            ),
+        );
+    }
+
+    #[test]
+    fn wffc_filter_reserve_assumes_and_two_pods_never_share_a_volume() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("c1", "5Gi", "wffc"));
+        add_pvc(&mut c, pvc("c2", "5Gi", "wffc"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p1", "100m", "64Mi"), &["c1"]),
+        );
+        let req = match c.schedule_one() {
+            Some(CycleOutcome::Bind(r)) => r,
+            other => panic!("expected bind, got {other:?}"),
+        };
+        assert_eq!(req.node, "b1", "only the volume's zone is feasible");
+        let plan = req.volumes.clone().expect("a VolumeBinding plan");
+        assert_eq!(plan.static_bindings.len(), 1);
+        assert_eq!(plan.static_bindings[0].pv.metadata.name, "pv-b");
+        assert!(plan.static_bindings[0].owned);
+        let binder = c.volume_state().unwrap().binder();
+        assert!(binder.pv_is_assumed("pv-b"));
+
+        // The second claim must not reuse the assumed volume.
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p2", "100m", "64Mi"), &["c2"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("didn't find available persistent volumes to bind")
+                || msg.contains("volume node affinity conflict"),
+            "{msg}"
+        );
+
+        // A failed bind (PreBind / binding error) unreserves the volume.
+        let done = c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Failed, None);
+        assert_eq!(done, BindCompletion::Applied);
+        assert!(!c.volume_state().unwrap().binder().pv_is_assumed("pv-b"));
+    }
+
+    #[test]
+    fn wffc_dynamic_provisioning_assumes_selected_node() {
+        let mut c = vcore();
+        add_node(&mut c, label_node(node("a1", "4", "8Gi"), ZONE, "a"));
+        add_class(&mut c, class("fast", "WaitForFirstConsumer", DRIVER));
+        add_pvc(&mut c, pvc("d", "1Gi", "fast"));
+        add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["d"]));
+        let req = match c.schedule_one() {
+            Some(CycleOutcome::Bind(r)) => r,
+            other => panic!("expected bind, got {other:?}"),
+        };
+        let plan = req.volumes.clone().expect("plan");
+        assert_eq!(plan.provisions.len(), 1);
+        assert_eq!(
+            annotation(&plan.provisions[0].pvc.metadata, ANN_SELECTED_NODE),
+            Some("a1")
+        );
+        assert!(c.volume_state().unwrap().binder().pvc_is_assumed("ns", "d"));
+    }
+
+    #[test]
+    fn prefilter_rejects_missing_and_unbound_immediate_claims() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "lost", "100m", "64Mi"), &["nope"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("persistentvolumeclaim \"nope\" not found"),
+            "{msg}"
+        );
+        assert!(msg.starts_with("0/2 nodes are available"), "{msg}");
+
+        add_class(
+            &mut c,
+            class("imm", "Immediate", "kubernetes.io/no-provisioner"),
+        );
+        add_pvc(&mut c, pvc("i", "1Gi", "imm"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "imm", "100m", "64Mi"), &["i"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("pod has unbound immediate PersistentVolumeClaims"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn bound_claims_follow_pv_affinity_and_csinode_limits() {
+        let mut c = vcore();
+        zoned(&mut c);
+        let mut v1 = pv("v1", "1Gi", "wffc", "a");
+        let mut v2 = pv("v2", "1Gi", "wffc", "a");
+        let c1 = bound(pvc("b1", "1Gi", "wffc"), &mut v1);
+        let c2 = bound(pvc("b2", "1Gi", "wffc"), &mut v2);
+        add_pv(&mut c, v1);
+        add_pv(&mut c, v2);
+        add_pvc(&mut c, c1);
+        add_pvc(&mut c, c2);
+        // Node a1 accepts a single attachment of the driver.
+        c.on_volume_event(&VolumeEvent::CsiNode(added(CsiNodeObject(CSINode {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "a1".to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: "a1".to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        }))));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "one", "100m", "64Mi"), &["b1"]),
+        );
+        assert_eq!(cycle(&mut c).as_deref(), Some("a1"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "two", "100m", "64Mi"), &["b2"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
+        assert!(msg.contains("volume node affinity conflict"), "{msg}");
+    }
+
+    fn expect_bind(c: &mut Core) -> rk_scheduler::BindRequest {
+        match c.schedule_one() {
+            Some(CycleOutcome::Bind(r)) => r,
+            other => panic!("expected bind, got {other:?}"),
+        }
+    }
+
+    /// R1 P1-9 + P2-2: two pods sharing one WFFC claim. The second pod's
+    /// plan does not own the PV the first reserved, so its Unreserve keeps
+    /// the first reservation; the first pod's Unreserve (before any API
+    /// write) wakes pods parked on the released volume.
+    #[test]
+    fn unreserve_releases_only_its_own_reservation_and_wakes_parked_pods() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("shared", "5Gi", "wffc"));
+        add_pvc(&mut c, pvc("other", "5Gi", "wffc"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p1", "100m", "64Mi"), &["shared"]),
+        );
+        let r1 = expect_bind(&mut c);
+        let owner1 = AssumeOwner::new(&*r1.uid, r1.attempt);
+        assert_eq!(r1.volumes.as_ref().unwrap().owner, owner1);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p2", "100m", "64Mi"), &["shared"]),
+        );
+        let r2 = expect_bind(&mut c);
+        let plan2 = r2.volumes.clone().unwrap();
+        assert!(!plan2.static_bindings[0].owned, "shared claim: not owned");
+        // A third pod with another claim parks on the reserved volume.
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p3", "100m", "64Mi"), &["other"]),
+        );
+        let _ = unschedulable_message(&mut c);
+        assert_eq!(
+            c.queue().location("ns/p3"),
+            Some(QueueLocation::Unschedulable)
+        );
+        // Pod 2's failed PreBind never releases pod 1's reservation.
+        c.on_bind_completion(&r2.key, &r2.uid, r2.attempt, BindOutcome::Failed, None);
+        let b = c.volume_state().unwrap().binder();
+        assert_eq!(b.pv_owner("pv-b"), Some(&owner1));
+        assert_eq!(
+            c.queue().location("ns/p3"),
+            Some(QueueLocation::Unschedulable),
+            "nothing was released"
+        );
+        // Pod 1's failure releases it and wakes pod 3 immediately.
+        c.on_bind_completion(&r1.key, &r1.uid, r1.attempt, BindOutcome::Failed, None);
+        assert!(!c.volume_state().unwrap().binder().pv_is_assumed("pv-b"));
+        assert!(matches!(
+            c.queue().location("ns/p3"),
+            Some(QueueLocation::Active | QueueLocation::Backoff)
+        ));
+    }
+
+    /// R1 P1-8: retiring a pod's bind ticket (here: the pod is deleted)
+    /// closes its PreBind cancellation channel, so the in-flight PreBind
+    /// stops at once.
+    #[test]
+    fn retired_ticket_cancels_in_flight_prebind() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("c1", "5Gi", "wffc"));
+        let p = with_claims(pod("ns", "p1", "100m", "64Mi"), &["c1"]);
+        add_pod(&mut c, p.clone());
+        let req = expect_bind(&mut c);
+        let rx = req.retired.clone().expect("a PreBind cancellation channel");
+        assert!(rx.has_changed().is_ok(), "live while the ticket lives");
+        c.on_pod_event(&deleted(PodObject(bump(p))));
+        assert!(rx.has_changed().is_err(), "closed once the ticket retired");
+        assert!(!c.volume_state().unwrap().binder().pv_is_assumed("pv-b"));
+    }
+
+    /// R1 P1-11: a pod mounting one WFFC claim twice binds one PV once.
+    #[test]
+    fn pod_mounting_one_claim_twice_plans_one_binding() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b1", "10Gi", "wffc", "b"));
+        add_pv(&mut c, pv("pv-b2", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("data", "5Gi", "wffc"));
+        let mut p = with_claims(pod("ns", "twice", "100m", "64Mi"), &["data", "data"]);
+        p.spec.volumes[1].name = "again".to_owned();
+        add_pod(&mut c, p);
+        let req = expect_bind(&mut c);
+        let plan = req.volumes.unwrap();
+        assert_eq!(plan.static_bindings.len(), 1);
+        let b = c.volume_state().unwrap().binder();
+        assert_eq!(
+            usize::from(b.pv_is_assumed("pv-b1")) + usize::from(b.pv_is_assumed("pv-b2")),
+            1
+        );
+    }
+
+    /// R1 P1-6: a `Lost` claim is rejected even with `volumeName` and
+    /// `bind-completed` still set.
+    #[test]
+    fn lost_claim_is_rejected_in_prefilter() {
+        let mut c = vcore();
+        zoned(&mut c);
+        let mut v = pv("v", "1Gi", "wffc", "a");
+        let mut lost = bound(pvc("gone", "1Gi", "wffc"), &mut v);
+        lost.status.phase = "Lost".to_owned();
+        add_pv(&mut c, v);
+        add_pvc(&mut c, lost);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p", "100m", "64Mi"), &["gone"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("bound to non-existent persistentvolume"),
+            "{msg}"
+        );
+    }
+
+    fn attachment(name: &str, pv_name: &str, node: &str) -> VolumeAttachment {
+        VolumeAttachment {
+            metadata: rk_api_meta::ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-{name}"),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: VolumeAttachmentSpec {
+                attacher: DRIVER.to_owned(),
+                source: VolumeAttachmentSource {
+                    persistent_volume_name: Some(pv_name.to_owned()),
+                    inline_volume_spec: None,
+                },
+                node_name: node.to_owned(),
+            },
+            ..VolumeAttachment::default()
+        }
+    }
+
+    /// R1 P1-10: a leftover `VolumeAttachment` (no pod) occupies the node's
+    /// only CSI slot; a static no-provisioner claim is charged to its PV's
+    /// CSI driver; deleting the attachment wakes the blocked pod.
+    #[test]
+    fn volume_attachments_occupy_slots_and_their_delete_wakes_pods() {
+        let mut c = vcore();
+        zoned(&mut c);
+        c.on_volume_event(&VolumeEvent::CsiNode(added(CsiNodeObject(CSINode {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "b1".to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: "b1".to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        }))));
+        let mut old = pv("old", "1Gi", "gone", "b");
+        old.status.phase = "Released".to_owned();
+        add_pv(&mut c, old);
+        let va = attachment("csi-old", "old", "b1");
+        c.on_volume_event(&VolumeEvent::Attachment(added(VolumeAttachmentObject(
+            va.clone(),
+        ))));
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("c1", "5Gi", "wffc"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p1", "100m", "64Mi"), &["c1"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
+        assert_eq!(
+            c.queue().location("ns/p1"),
+            Some(QueueLocation::Unschedulable)
+        );
+        c.on_volume_event(&VolumeEvent::Attachment(deleted(VolumeAttachmentObject(
+            va,
+        ))));
+        assert!(matches!(
+            c.queue().location("ns/p1"),
+            Some(QueueLocation::Active | QueueLocation::Backoff)
+        ));
+    }
+
+    /// R1 P2-1: storage informers are floored at each kind's seed list RV:
+    /// a stale replay never regresses the seeded snapshot.
+    #[test]
+    fn seeded_storage_snapshot_never_regresses_on_replay() {
+        let mut c = vcore();
+        zoned(&mut c);
+        let mut seeded = pv("pv-b", "10Gi", "wffc", "b");
+        seeded.metadata.resource_version = "100".to_owned();
+        seeded.status.phase = "Bound".to_owned();
+        c.seed_volumes(
+            VolumeKind::Pv,
+            [VolumeEvent::Pv(added(PvObject(seeded)))],
+            "100",
+        );
+        let mut stale = pv("pv-b", "10Gi", "wffc", "b");
+        stale.metadata.resource_version = "90".to_owned();
+        assert!(!c.on_volume_event(&VolumeEvent::Pv(added(PvObject(stale.clone())))));
+        let mut gone = stale.clone();
+        gone.metadata.name = "never-listed".to_owned();
+        assert!(!c.on_volume_event(&VolumeEvent::Pv(added(PvObject(gone)))));
+        assert_eq!(
+            c.volume_state()
+                .unwrap()
+                .binder()
+                .pv("pv-b")
+                .unwrap()
+                .status
+                .phase,
+            "Bound"
+        );
+        let mut newer = stale;
+        newer.metadata.resource_version = "101".to_owned();
+        assert!(c.on_volume_event(&VolumeEvent::Pv(added(PvObject(newer)))));
+    }
+
+    fn prebind_plan(owned: bool) -> (BindPlan, PersistentVolume, PersistentVolumeClaim) {
+        let mut v = pv("pv-a", "1Gi", "wffc", "a");
+        let claim = bound(pvc("c", "1Gi", "wffc"), &mut v);
+        let plan = BindPlan {
+            node: "n1".to_owned(),
+            owner: AssumeOwner::new("uid-p", 1),
+            static_bindings: vec![PlannedBinding {
+                pv: v.clone(),
+                pvc: Arc::new(claim.clone()),
+                owned,
+            }],
+            provisions: Vec::new(),
+            bound_claims: Vec::new(),
+        };
+        (plan, v, claim)
+    }
+
+    fn seed_storage(router: &Router, v: &PersistentVolume, claim: &PersistentVolumeClaim) {
+        router
+            .rest
+            .seed_object(
+                &ObjectRef::cluster(PvObject::gvr(), &v.metadata.name),
+                raw(&PvObject(v.clone())),
+            )
+            .unwrap();
+        router
+            .rest
+            .seed_object(
+                &ObjectRef::namespaced(PvcObject::gvr(), "ns", &claim.metadata.name),
+                raw(&PvcObject(claim.clone())),
+            )
+            .unwrap();
+    }
+
+    fn seed_node(router: &Router, zone: &str) {
+        let n = label_node(node("n1", "4", "8Gi"), ZONE, zone);
+        router
+            .nodes
+            .seed_object(
+                &ObjectRef::cluster(NodeObject::gvr(), "n1"),
+                raw(&NodeObject(n)),
+            )
+            .unwrap();
+    }
+
+    fn prebind_opts() -> VolumeBindingOptions {
+        VolumeBindingOptions {
+            bind_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(100),
+            score_weight: 0,
+        }
+    }
+
+    /// R1 P1-8: the whole PreBind (writes AND completion `GET`s) is bounded
+    /// by `bind_timeout`: a stalled PV update or Node `GET` cannot hang it.
+    #[tokio::test(start_paused = true)]
+    async fn prebind_timeout_bounds_stalled_writes_and_reads() {
+        let ctx = RequestContext::new(Identity::anonymous());
+        for (resource, owned) in [("persistentvolumes", true), ("nodes", false)] {
+            let router = Router {
+                stall_gate: Some(Arc::new(Semaphore::new(0))),
+                stall_resource: resource,
+                ..Router::default()
+            };
+            let (plan, v, claim) = prebind_plan(owned);
+            seed_storage(&router, &v, &claim);
+            seed_node(&router, "a");
+            let started = tokio::time::Instant::now();
+            let err = bind_pod_volumes(&router, &ctx, &plan, prebind_opts())
+                .await
+                .unwrap_err();
+            assert_eq!(err, PREBIND_TIMEOUT, "{resource}");
+            let waited = started.elapsed();
+            assert!(
+                waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
+                "{resource}: {waited:?}"
+            );
+        }
+    }
+
+    /// R1 P1-7: PreBind checks node affinity against the node's CURRENT
+    /// labels (re-read on every pass) and fails cleanly when the node is
+    /// gone.
+    #[tokio::test(start_paused = true)]
+    async fn prebind_rechecks_current_node_labels_and_existence() {
+        let ctx = RequestContext::new(Identity::anonymous());
+        let (plan, v, claim) = prebind_plan(false);
+
+        let ok = Router::default();
+        seed_storage(&ok, &v, &claim);
+        seed_node(&ok, "a");
+        bind_pod_volumes(&ok, &ctx, &plan, prebind_opts())
+            .await
+            .unwrap();
+
+        let relabeled = Router::default();
+        seed_storage(&relabeled, &v, &claim);
+        seed_node(&relabeled, "b");
+        let err = bind_pod_volumes(&relabeled, &ctx, &plan, prebind_opts())
+            .await
+            .unwrap_err();
+        assert!(err.contains("node affinity"), "{err}");
+
+        let vanished = Router::default();
+        seed_storage(&vanished, &v, &claim);
+        let err = bind_pod_volumes(&vanished, &ctx, &plan, prebind_opts())
+            .await
+            .unwrap_err();
+        assert!(err.contains("node \"n1\" not found"), "{err}");
+    }
+
+    #[test]
+    fn disabled_volume_binding_keeps_the_plain_kernel_path() {
+        let (mut c, _clock) = core();
+        add_node(&mut c, node("n", "4", "8Gi"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p", "100m", "64Mi"), &["any"]),
+        );
+        assert!(c.volume_state().is_none());
+        assert_eq!(cycle(&mut c).as_deref(), Some("n"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Astra 6.2 R2 regressions
+    // -----------------------------------------------------------------------
+
+    fn seed_pv(router: &Router, v: &PersistentVolume) {
+        router
+            .rest
+            .seed_object(
+                &ObjectRef::cluster(PvObject::gvr(), &v.metadata.name),
+                raw(&PvObject(v.clone())),
+            )
+            .unwrap();
+    }
+
+    fn seed_pvc(router: &Router, c: &PersistentVolumeClaim) {
+        router
+            .rest
+            .seed_object(
+                &ObjectRef::namespaced(PvcObject::gvr(), "ns", &c.metadata.name),
+                raw(&PvcObject(c.clone())),
+            )
+            .unwrap();
+    }
+
+    /// WFFC dynamic claim `d` with `selected-node: n1` (provisioning).
+    fn provisioning_claim() -> PersistentVolumeClaim {
+        let mut d = pvc("d", "1Gi", "fast");
+        d.metadata.annotations = Some(smap(&[(ANN_SELECTED_NODE, "n1")]));
+        d
+    }
+
+    /// `d` provisioned: bound (both halves) to `pv-d` (no node affinity)
+    /// carrying `pv_uid`.
+    fn provisioned(
+        d: &PersistentVolumeClaim,
+        pv_uid: &str,
+    ) -> (PersistentVolumeClaim, PersistentVolume) {
+        let mut v = pv("pv-d", "1Gi", "fast", "a");
+        v.spec.node_affinity = None;
+        pv_uid.clone_into(&mut v.metadata.uid);
+        v.metadata.resource_version = next_rv();
+        let mut c = bound(d.clone(), &mut v);
+        c.metadata.annotations = Some(smap(&[
+            (ANN_SELECTED_NODE, "n1"),
+            (ANN_BIND_COMPLETED, "yes"),
+        ]));
+        c.metadata.resource_version = next_rv();
+        (c, v)
+    }
+
+    /// Pod plan: one claim `b` already `Bound` to zone-`a` PV `pv-a` +
+    /// one WFFC dynamic claim `d` provisioning for node `n1`.
+    fn mixed_plan() -> (
+        BindPlan,
+        PersistentVolume,
+        PersistentVolumeClaim,
+        PersistentVolumeClaim,
+    ) {
+        let mut va = pv("pv-a", "1Gi", "wffc", "a");
+        let b = bound(pvc("b", "1Gi", "wffc"), &mut va);
+        let d = provisioning_claim();
+        let plan = BindPlan {
+            node: "n1".to_owned(),
+            owner: AssumeOwner::new("uid-p", 1),
+            static_bindings: Vec::new(),
+            provisions: vec![PlannedProvision {
+                pvc: d.clone(),
+                owned: false,
+            }],
+            bound_claims: vec![BoundClaim {
+                namespace: "ns".to_owned(),
+                name: "b".to_owned(),
+                pvc_uid: b.metadata.uid.clone(),
+                pv_name: "pv-a".to_owned(),
+                pv_uid: va.metadata.uid.clone(),
+            }],
+        };
+        (plan, va, b, d)
+    }
+
+    /// Runs PreBind in a task; after its first (pending) poll, `mutate`
+    /// changes the API state (and provisioning completes), then the result
+    /// is returned.
+    async fn prebind_across_polls(
+        plan: BindPlan,
+        router: Router,
+        mutate: impl FnOnce(&Router),
+    ) -> Result<(), String> {
+        let ctx = RequestContext::new(Identity::anonymous());
+        let r = router.clone();
+        let task =
+            tokio::spawn(async move { bind_pod_volumes(&r, &ctx, &plan, prebind_opts()).await });
+        // Poll 1 runs (all mock calls are ready) and parks on the 100 ms
+        // poll interval before this 50 ms sleep fires.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "poll 1 must still be pending");
+        mutate(&router);
+        task.await.unwrap()
+    }
+
+    /// R2 P1-6 / P1-7: a claim already `Bound` at Reserve is re-verified on
+    /// every PreBind pass: relabeling the node out of its PV's zone, or the
+    /// claim going `Lost`, while the pod's other (dynamic) claim provisions
+    /// fails the PreBind instead of binding the pod.
+    #[tokio::test(start_paused = true)]
+    async fn prebind_reverifies_already_bound_claims() {
+        for case in ["control", "relabel", "lost"] {
+            let (plan, va, b, d) = mixed_plan();
+            let router = Router::default();
+            seed_pv(&router, &va);
+            seed_pvc(&router, &b);
+            seed_pvc(&router, &d);
+            seed_node(&router, "a");
+            let res = prebind_across_polls(plan, router, |r| {
+                let (dc, dv) = provisioned(&d, "uid-pv-d");
+                seed_pv(r, &dv);
+                seed_pvc(r, &dc);
+                match case {
+                    "relabel" => seed_node(r, "b"),
+                    "lost" => {
+                        let mut lost = b.clone();
+                        "Lost".clone_into(&mut lost.status.phase);
+                        lost.metadata.resource_version = next_rv();
+                        seed_pvc(r, &lost);
+                    }
+                    _ => {}
+                }
+            })
+            .await;
+            match case {
+                "control" => assert_eq!(res, Ok(()), "{case}"),
+                "relabel" => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("node affinity"), "{case}: {err}");
+                }
+                _ => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("is Lost"), "{case}: {err}");
+                }
+            }
+        }
+    }
+
+    /// R2 P1-6: Reserve records the pod's already-`Bound` claims (with the
+    /// claim / PV UIDs) in the plan next to its dynamic provisioning.
+    #[test]
+    fn reserve_records_already_bound_claims_in_the_plan() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_class(&mut c, class("fast", "WaitForFirstConsumer", DRIVER));
+        let mut v = pv("pv-b", "1Gi", "wffc", "b");
+        let b = bound(pvc("b", "1Gi", "wffc"), &mut v);
+        add_pv(&mut c, v);
+        add_pvc(&mut c, b);
+        add_pvc(&mut c, pvc("d", "1Gi", "fast"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p", "100m", "64Mi"), &["b", "d"]),
+        );
+        let req = expect_bind(&mut c);
+        assert_eq!(req.node, "b1");
+        let plan = req.volumes.expect("plan");
+        assert_eq!(plan.provisions.len(), 1);
+        assert_eq!(
+            plan.bound_claims,
+            vec![BoundClaim {
+                namespace: "ns".to_owned(),
+                name: "b".to_owned(),
+                pvc_uid: "uid-pvc-b".to_owned(),
+                pv_name: "pv-b".to_owned(),
+                pv_uid: "uid-pv-pv-b".to_owned(),
+            }]
+        );
+    }
+
+    /// R2 P1-6: a provisioned claim's PV `(name, uid)` is latched on first
+    /// sight; a PV recreated under the same name (another UID) before the
+    /// next poll fails the PreBind even though it now looks complete.
+    #[tokio::test(start_paused = true)]
+    async fn prebind_rejects_a_recreated_provisioned_volume() {
+        for (case, second_uid) in [("same", "uid-A"), ("recreated", "uid-B")] {
+            let d = provisioning_claim();
+            let plan = BindPlan {
+                node: "n1".to_owned(),
+                owner: AssumeOwner::new("uid-p", 1),
+                static_bindings: Vec::new(),
+                provisions: vec![PlannedProvision {
+                    pvc: d.clone(),
+                    owned: false,
+                }],
+                bound_claims: Vec::new(),
+            };
+            let router = Router::default();
+            seed_node(&router, "a");
+            // Poll 1: the claim names `pv-d` (UID A) but is not Bound yet.
+            let (mut pending, v1) = provisioned(&d, "uid-A");
+            "Pending".clone_into(&mut pending.status.phase);
+            pending.metadata.annotations = Some(smap(&[(ANN_SELECTED_NODE, "n1")]));
+            seed_pv(&router, &v1);
+            seed_pvc(&router, &pending);
+            let res = prebind_across_polls(plan, router, |r| {
+                let (dc, dv) = provisioned(&d, second_uid);
+                seed_pv(r, &dv);
+                seed_pvc(r, &dc);
+            })
+            .await;
+            if case == "same" {
+                assert_eq!(res, Ok(()), "{case}");
+            } else {
+                let err = res.unwrap_err();
+                assert!(err.contains("changed"), "{case}: {err}");
+                assert!(err.contains("uid-A") && err.contains("uid-B"), "{err}");
+            }
+        }
+    }
+
+    /// R2 P1-8: a bind task whose ticket is already retired issues NO PV /
+    /// PVC write, no completion read and no `pods/binding` -- however the
+    /// task is first polled (repeated: an unbiased select would let the
+    /// work branch win about half the time).
+    #[tokio::test(start_paused = true)]
+    async fn retired_ticket_never_issues_prebind_writes_or_binding() {
+        for attempt in 0..20u64 {
+            let router = Router::default();
+            let (plan, v, claim) = prebind_plan(true);
+            seed_storage(&router, &v, &claim);
+            seed_node(&router, "a");
+            let (retire, retired) = tokio::sync::watch::channel(());
+            let req = BindRequest {
+                key: Arc::from("ns/p"),
+                uid: Arc::from("uid-p"),
+                attempt,
+                pod: Arc::new(PodObject(with_claims(
+                    pod("ns", "p", "100m", "64Mi"),
+                    &["c"],
+                ))),
+                node: "n1".to_owned(),
+                score: 0,
+                evaluated_nodes: 1,
+                feasible_nodes: 1,
+                volumes: Some(Arc::new(plan)),
+                retired: Some(retired),
+            };
+            drop(retire);
+            let r = router.clone();
+            // Spawned like the real bind task: first polled only after the
+            // ticket already retired.
+            let res = tokio::spawn(async move {
+                let ctx = RequestContext::new(Identity::anonymous());
+                prebind_and_bind(&r, &ctx, &req, Some(prebind_opts())).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(res.err().as_deref(), Some(PREBIND_CANCELLED), "#{attempt}");
+            for (what, mock) in [
+                ("pv/pvc", &router.rest),
+                ("pods/binding", &router.pods),
+                ("nodes", &router.nodes),
+            ] {
+                assert!(
+                    mock.recorded_calls().is_empty(),
+                    "#{attempt}: {what} calls {:?}",
+                    mock.recorded_calls()
+                );
+            }
+        }
+    }
+
+    fn one_slot(c: &mut Core, node_name: &str) {
+        c.on_volume_event(&VolumeEvent::CsiNode(added(CsiNodeObject(CSINode {
+            metadata: rk_api_meta::ObjectMeta {
+                name: node_name.to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: node_name.to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        }))));
+    }
+
+    /// R2 P1-10: an attachment is always charged to its `spec.attacher`;
+    /// its PV's handle only dedups it when the attachment name hashes to
+    /// it. A PV recreated with another driver (case A) or another handle on
+    /// the same driver (case B) never frees -- or collapses -- the old
+    /// attachment's slot: driver A stays FULL (1/1) on the node.
+    #[test]
+    fn recreated_pv_never_frees_its_old_attachments_csi_slot() {
+        for case in ["other-driver", "other-handle"] {
+            let mut c = vcore();
+            zoned(&mut c);
+            one_slot(&mut c, "b1");
+            let mut old = pv("old", "1Gi", "wffc", "b");
+            let va_name = match case {
+                "other-driver" => {
+                    // Same handle, recreated under driver B.
+                    let csi = old
+                        .spec
+                        .persistent_volume_source
+                        .csi
+                        .as_deref_mut()
+                        .unwrap();
+                    "other.example.com".clone_into(&mut csi.driver);
+                    volume_attachment_name("h-old", DRIVER, "b1")
+                }
+                // Same driver, the attachment belongs to the original handle.
+                _ => volume_attachment_name("h-original", DRIVER, "b1"),
+            };
+            c.on_volume_event(&VolumeEvent::Attachment(added(VolumeAttachmentObject(
+                attachment(&va_name, "old", "b1"),
+            ))));
+            // The new pod's claim: a fresh driver-A volume (case A) or the
+            // recreated PV itself (case B, whose handle must not dedup).
+            let claim = if case == "other-driver" {
+                add_pv(&mut c, old);
+                let mut fresh = pv("fresh", "1Gi", "wffc", "b");
+                let cl = bound(pvc("c1", "1Gi", "wffc"), &mut fresh);
+                add_pv(&mut c, fresh);
+                cl
+            } else {
+                let cl = bound(pvc("c1", "1Gi", "wffc"), &mut old);
+                add_pv(&mut c, old);
+                cl
+            };
+            add_pvc(&mut c, claim);
+            add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["c1"]));
+            let msg = unschedulable_message(&mut c);
+            assert!(
+                msg.contains("node(s) exceed max volume count"),
+                "{case}: {msg}"
+            );
+        }
+    }
+
+    /// R3 P1-6 / P1-7: a pod whose ONLY claim is already `Bound` (nothing
+    /// to bind or provision) still gets a Reserve plan carrying the bound
+    /// claim, so PreBind always re-verifies it before `pods/binding`: the
+    /// node relabeled out of the PV's zone, or the claim gone `Lost`,
+    /// between Reserve and Bind fails the PreBind and `pods/binding` is
+    /// NEVER issued; when everything stays valid the pod binds.
+    #[tokio::test(start_paused = true)]
+    async fn all_bound_pod_is_reverified_in_prebind_before_binding() {
+        for case in ["control", "relabel", "lost"] {
+            let mut c = vcore();
+            add_node(&mut c, label_node(node("n1", "4", "8Gi"), ZONE, "a"));
+            add_class(
+                &mut c,
+                class(
+                    "wffc",
+                    "WaitForFirstConsumer",
+                    "kubernetes.io/no-provisioner",
+                ),
+            );
+            let mut v = pv("pv-a", "1Gi", "wffc", "a");
+            let claim = bound(pvc("c", "1Gi", "wffc"), &mut v);
+            add_pv(&mut c, v.clone());
+            add_pvc(&mut c, claim.clone());
+            add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["c"]));
+            let req = expect_bind(&mut c);
+            assert_eq!(req.node, "n1", "{case}");
+            let plan = req
+                .volumes
+                .clone()
+                .unwrap_or_else(|| panic!("{case}: an all-bound pod must still get a plan"));
+            assert!(plan.static_bindings.is_empty() && plan.provisions.is_empty());
+            assert_eq!(
+                plan.bound_claims,
+                vec![BoundClaim {
+                    namespace: "ns".to_owned(),
+                    name: "c".to_owned(),
+                    pvc_uid: "uid-pvc-c".to_owned(),
+                    pv_name: "pv-a".to_owned(),
+                    pv_uid: "uid-pv-pv-a".to_owned(),
+                }],
+                "{case}"
+            );
+            // Between Reserve and PreBind the live state changes.
+            let router = Router::default();
+            seed_pv(&router, &v);
+            match case {
+                "relabel" => {
+                    seed_pvc(&router, &claim);
+                    seed_node(&router, "b");
+                }
+                "lost" => {
+                    let mut lost = claim.clone();
+                    "Lost".clone_into(&mut lost.status.phase);
+                    lost.metadata.resource_version = next_rv();
+                    seed_pvc(&router, &lost);
+                    seed_node(&router, "a");
+                }
+                _ => {
+                    seed_pvc(&router, &claim);
+                    seed_node(&router, "a");
+                }
+            }
+            let ctx = RequestContext::new(Identity::anonymous());
+            let res = prebind_and_bind(&router, &ctx, &req, Some(prebind_opts())).await;
+            let binds = router.pods.recorded_calls();
+            match case {
+                "control" => {
+                    assert!(res.is_ok(), "{case}: {res:?}");
+                    assert!(!binds.is_empty(), "{case}: pods/binding issued");
+                }
+                "relabel" => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("node affinity"), "{case}: {err}");
+                    assert!(binds.is_empty(), "{case}: no pods/binding {binds:?}");
+                }
+                _ => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("is Lost"), "{case}: {err}");
+                    assert!(binds.is_empty(), "{case}: no pods/binding {binds:?}");
+                }
+            }
+        }
+    }
+
+    /// R3 P1-10: an attachment whose volume cannot be resolved (its PV is
+    /// gone) keeps its own `UnresolvedAttachment` slot key, which never
+    /// collides with a REAL CSI volume whose opaque handle is literally
+    /// `"va:<attachment name>"`: with a driver limit of 1, the unresolved
+    /// attachment (1) plus that volume (1) is 2 > 1, so Filter rejects.
+    #[test]
+    fn unresolved_attachment_never_collides_with_a_literal_handle() {
+        let mut c = vcore();
+        zoned(&mut c);
+        one_slot(&mut c, "b1");
+        let n = "csi-unresolved-n";
+        c.on_volume_event(&VolumeEvent::Attachment(added(VolumeAttachmentObject(
+            attachment(n, "gone", "b1"),
+        ))));
+        let mut v = pv("literal", "1Gi", "wffc", "b");
+        format!("va:{n}").clone_into(
+            &mut v
+                .spec
+                .persistent_volume_source
+                .csi
+                .as_deref_mut()
+                .unwrap()
+                .volume_handle,
+        );
+        let claim = bound(pvc("c1", "1Gi", "wffc"), &mut v);
+        add_pv(&mut c, v);
+        add_pvc(&mut c, claim);
+        add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["c1"]));
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
+    }
 }

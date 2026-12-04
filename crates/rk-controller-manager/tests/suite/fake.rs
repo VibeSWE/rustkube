@@ -24,12 +24,14 @@ use std::time::Duration;
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Namespace, Node, Pod, PodCondition, PodIP, Secret, Service, ServiceAccount,
+    ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition, PodIP,
+    Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use rk_client_api::mock::{MockWatchHandle, MockWatchStream};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
@@ -122,6 +124,12 @@ obj_impl!(ConfigMap,);
 obj_impl!(Secret,);
 obj_impl!(ServiceAccount,);
 obj_impl!(EndpointSlice,);
+obj_impl!(PersistentVolume, status);
+obj_impl!(PersistentVolumeClaim, status);
+obj_impl!(StorageClass,);
+obj_impl!(CSINode, spec);
+obj_impl!(CSIDriver, spec);
+obj_impl!(VolumeAttachment, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -241,7 +249,14 @@ struct KindStore {
     /// models arbitrary page envelopes (empty collection RVs, continuation
     /// tokens, `410` on page 2+, UID-less items at chosen RVs).
     scripted_lists: VecDeque<Result<ListResult<RawObject>, ClientError>>,
+    /// While `Some`, watch events of the kind are queued here instead of
+    /// being delivered (a lagging informer: the server state moves on, the
+    /// caches do not); released in order by `release_watch_events`.
+    held: Option<Vec<HeldEvent>>,
 }
+
+/// A held watch event: `(rv, kind, namespace, body, malformed)`.
+type HeldEvent = (u64, u8, String, EncodedBody, bool);
 
 impl KindStore {
     fn new(decode: DecodeFn, namespaced: bool) -> Self {
@@ -266,6 +281,7 @@ impl KindStore {
             empty_first_page: false,
             not_found_continue: false,
             scripted_lists: VecDeque::new(),
+            held: None,
         }
     }
 }
@@ -312,11 +328,56 @@ type PausedList = (
     Arc<tokio::sync::Notify>,
 );
 type WriteHook = Box<dyn FnOnce(&FakeServer) + Send>;
+/// One-shot paused CREATE: `(kind key, entered, release)`.
+type PausedCreate = (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 /// `(kind key, namespace)` of an injected LIST failure.
 type ListFault = (String, Option<String>);
 /// `(kind key, name, rewrite)`: GETs of that object return its metadata
 /// passed through `rewrite` (e.g. a cleared UID or another name).
 type MangledGet = (String, String, fn(&mut ObjectMeta));
+
+/// How an injected per-object create fault fails (see
+/// [`FakeServer::fail_creates_of`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CreateFault {
+    /// `500 InternalError` BEFORE anything is committed.
+    Before,
+    /// The create is applied (committed, or `AlreadyExists`), then its
+    /// response is lost: the client gets an undecodable body.
+    LoseResponse,
+    /// `403 Forbidden` BEFORE anything is committed (a definitive
+    /// rejection).
+    Forbidden,
+    /// The client times out while the server has NOT committed (yet): the
+    /// POST may still be processed later (see [`FakeServer::create_now`]).
+    Timeout,
+}
+
+/// How an injected per-object DELETE fault fails (see
+/// [`FakeServer::fail_deletes_of`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeleteFault {
+    /// `500 InternalError` BEFORE anything is applied.
+    Before,
+    /// `403 Forbidden` BEFORE anything is applied.
+    Forbidden,
+}
+
+/// `(kind key, name, mode, hits)` of an injected DELETE fault.
+type DeleteFaultEntry = (String, String, DeleteFault, Arc<AtomicUsize>);
+
+/// `(node, status.volumesAttached names)` recorded after a node write.
+type NodeReport = (String, Vec<String>);
+/// `(kind key, name, mode, hits)` of an injected create fault.
+type CreateFaultEntry = (String, String, CreateFault, Arc<AtomicUsize>);
+/// One-shot GET answered from state read at arrival, held until released:
+/// `(kind key, name, entered, release)`.
+type PausedGetResponse = (
+    String,
+    String,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
 
 /// Internal write error: an API status, or a commit-boundary fencing
 /// rejection (only produced for [`FencedWriteClient`] calls).
@@ -360,6 +421,9 @@ pub(crate) type CollectionDelete = (String, Option<String>);
 pub(crate) struct FakeServer {
     state: Arc<Mutex<State>>,
     kubelet: Arc<AtomicBool>,
+    /// Runs the `rk-admission` `StorageObjectInUseProtection` plugin on
+    /// every create (off by default, like the real chain).
+    storage_admission: Arc<AtomicBool>,
     observer: Arc<Mutex<Option<Observer>>>,
     rs_observer: Arc<Mutex<Option<RsObserver>>>,
     /// Fenced writes rejected because the token was stale.
@@ -400,6 +464,9 @@ pub(crate) struct FakeServer {
     paused_gets: Arc<Mutex<Vec<PausedGet>>>,
     /// One-shot LISTs parked until released (see [`Self::pause_list`]).
     paused_lists: Arc<Mutex<Vec<PausedList>>>,
+    /// One-shot CREATEs parked (before commit) until released (see
+    /// [`Self::pause_create`]).
+    paused_creates: Arc<Mutex<Vec<PausedCreate>>>,
     /// `(kind key, name)`: GETs return the object WITHOUT a
     /// `resourceVersion`.
     rv_less_gets: Arc<Mutex<Vec<(String, String)>>>,
@@ -407,6 +474,21 @@ pub(crate) struct FakeServer {
     mangled_gets: Arc<Mutex<Vec<MangledGet>>>,
     /// Requests answered `404` because their version is not served.
     pub(crate) unserved_hits: Arc<AtomicUsize>,
+    /// Per-object create faults (see [`Self::fail_creates_of`]).
+    named_create_faults: Arc<Mutex<Vec<CreateFaultEntry>>>,
+    /// One-shot GETs whose (stale) response is held after the read.
+    paused_get_responses: Arc<Mutex<Vec<PausedGetResponse>>>,
+    /// `(kind key, name)` of every GET served.
+    get_log: Arc<Mutex<Vec<(String, String)>>>,
+    /// One-shot `(kind key, name)`: the DELETE is applied, then answered
+    /// `500` (response lost).
+    lost_deletes: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(node, status.volumesAttached names)` after every node write.
+    node_reports: Arc<Mutex<Vec<NodeReport>>>,
+    /// Per-object DELETE faults (see [`Self::fail_deletes_of`]).
+    named_delete_faults: Arc<Mutex<Vec<DeleteFaultEntry>>>,
+    /// `(kind key, name)` of every DELETE received.
+    delete_log: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// A `410 Expired` LIST error (e.g. an expired `continue` token).
@@ -479,6 +561,45 @@ impl FakeServer {
         );
         reg("coordination.k8s.io", "leases", decode_box::<Lease>, true);
         reg("batch", "jobs", decode_generic, true);
+        // Track 09 storage kinds (+ what the scheduler writes / watches).
+        reg(
+            "",
+            "persistentvolumes",
+            decode_box::<PersistentVolume>,
+            false,
+        );
+        reg(
+            "",
+            "persistentvolumeclaims",
+            decode_box::<PersistentVolumeClaim>,
+            true,
+        );
+        reg(
+            "storage.k8s.io",
+            "storageclasses",
+            decode_box::<StorageClass>,
+            false,
+        );
+        reg("storage.k8s.io", "csinodes", decode_box::<CSINode>, false);
+        reg(
+            "storage.k8s.io",
+            "csidrivers",
+            decode_box::<CSIDriver>,
+            false,
+        );
+        reg(
+            "storage.k8s.io",
+            "volumeattachments",
+            decode_box::<VolumeAttachment>,
+            false,
+        );
+        reg(
+            "storage.k8s.io",
+            "csistoragecapacities",
+            decode_generic,
+            true,
+        );
+        reg("", "events", decode_generic, true);
         let server = Self {
             state: Arc::new(Mutex::new(State {
                 rv: 1,
@@ -486,6 +607,7 @@ impl FakeServer {
                 kinds,
             })),
             kubelet: Arc::new(AtomicBool::new(true)),
+            storage_admission: Arc::default(),
             observer: Arc::default(),
             rs_observer: Arc::default(),
             fenced_rejections: Arc::default(),
@@ -503,10 +625,18 @@ impl FakeServer {
             collection_deletes: Arc::default(),
             collection_delete_hook: Arc::default(),
             paused_gets: Arc::default(),
+            paused_creates: Arc::default(),
             paused_lists: Arc::default(),
             rv_less_gets: Arc::default(),
             mangled_gets: Arc::default(),
             unserved_hits: Arc::default(),
+            named_create_faults: Arc::default(),
+            paused_get_responses: Arc::default(),
+            get_log: Arc::default(),
+            lost_deletes: Arc::default(),
+            node_reports: Arc::default(),
+            named_delete_faults: Arc::default(),
+            delete_log: Arc::default(),
         };
         server.create_now(Node {
             metadata: ObjectMeta {
@@ -529,6 +659,24 @@ impl FakeServer {
             ks.corrupt.retain(|n| n != name);
             if on {
                 ks.corrupt.push(name.to_owned());
+            }
+        });
+    }
+
+    /// Holds every watch event of `group/resource` (open watchers see
+    /// nothing; reads and LISTs stay current) until
+    /// [`Self::release_watch_events`].
+    pub(crate) fn hold_watch_events(&self, group: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            ks.held.get_or_insert_with(Vec::new);
+        });
+    }
+
+    /// Delivers the held watch events in order and stops holding.
+    pub(crate) fn release_watch_events(&self, group: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            for (rv, ev, ns, body, malformed) in ks.held.take().unwrap_or_default() {
+                Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed);
             }
         });
     }
@@ -638,6 +786,312 @@ impl FakeServer {
             Arc::clone(&release),
         ));
         release
+    }
+
+    /// The NEXT CREATE of `group/resource` notifies `entered` and parks --
+    /// before anything is committed -- until `release` is notified (models
+    /// a create RPC still in flight).
+    pub(crate) fn pause_create(
+        &self,
+        group: &str,
+        resource: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.paused_creates.lock().unwrap().push((
+            gvr_key(group, resource),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        ));
+        (entered, release)
+    }
+
+    /// Every CREATE of `group/resource` named `name` fails with `mode`
+    /// until [`Self::clear_create_faults`] (the latest fault installed for
+    /// a name wins); the returned counter counts the faulted creates.
+    pub(crate) fn fail_creates_of(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        mode: CreateFault,
+    ) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        self.named_create_faults.lock().unwrap().push((
+            gvr_key(group, resource),
+            name.to_owned(),
+            mode,
+            Arc::clone(&hits),
+        ));
+        hits
+    }
+
+    /// Removes every [`Self::fail_creates_of`] fault.
+    pub(crate) fn clear_create_faults(&self) {
+        self.named_create_faults.lock().unwrap().clear();
+    }
+
+    /// The NEXT GET of `group/resource` `name` reads the object when it
+    /// arrives, notifies `entered`, and only answers -- with that possibly
+    /// stale read (e.g. a `404`) -- once `release` is notified.
+    pub(crate) fn pause_get_response(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.paused_get_responses.lock().unwrap().push((
+            gvr_key(group, resource),
+            name.to_owned(),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        ));
+        (entered, release)
+    }
+
+    /// Number of GETs of `group/resource` `name` served so far.
+    pub(crate) fn gets_of(&self, group: &str, resource: &str, name: &str) -> usize {
+        let key = gvr_key(group, resource);
+        self.get_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, n)| *k == key && n == name)
+            .count()
+    }
+
+    /// Every DELETE of `group/resource` named `name` fails with `mode`
+    /// (nothing applied) until [`Self::clear_delete_faults`]; the returned
+    /// counter counts the faulted DELETEs.
+    pub(crate) fn fail_deletes_of(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        mode: DeleteFault,
+    ) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        self.named_delete_faults.lock().unwrap().push((
+            gvr_key(group, resource),
+            name.to_owned(),
+            mode,
+            Arc::clone(&hits),
+        ));
+        hits
+    }
+
+    /// Removes every [`Self::fail_deletes_of`] fault.
+    pub(crate) fn clear_delete_faults(&self) {
+        self.named_delete_faults.lock().unwrap().clear();
+    }
+
+    /// Number of DELETEs of `group/resource` `name` received so far.
+    pub(crate) fn deletes_of(&self, group: &str, resource: &str, name: &str) -> usize {
+        let key = gvr_key(group, resource);
+        self.delete_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, n)| *k == key && n == name)
+            .count()
+    }
+
+    /// The NEXT DELETE of `group/resource` `name` is applied, then answered
+    /// `500` (the response is lost).
+    pub(crate) fn lose_delete_response(&self, group: &str, resource: &str, name: &str) {
+        self.lost_deletes
+            .lock()
+            .unwrap()
+            .push((gvr_key(group, resource), name.to_owned()));
+    }
+
+    /// `status.volumesAttached` names of `node` after every node write
+    /// since the last [`Self::clear_node_reports`].
+    pub(crate) fn node_reports(&self, node: &str) -> Vec<Vec<String>> {
+        self.node_reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == node)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// Forgets the recorded node writes.
+    pub(crate) fn clear_node_reports(&self) {
+        self.node_reports.lock().unwrap().clear();
+    }
+
+    fn record_node_write(&self, target: &ObjectRef) {
+        if Self::kind_key(&target.gvr) != gvr_key("", "nodes") {
+            return;
+        }
+        if let Some(n) = self.get::<Node>("", &target.name) {
+            let names = n
+                .status
+                .volumes_attached
+                .iter()
+                .map(|v| v.name.clone())
+                .collect();
+            self.node_reports
+                .lock()
+                .unwrap()
+                .push((target.name.clone(), names));
+        }
+    }
+
+    /// `do_create` with the [`Self::fail_creates_of`] faults applied.
+    fn create_faulted(
+        &self,
+        collection: &CollectionRef,
+        body: &EncodedBody,
+        token: Option<&FencingToken>,
+    ) -> Result<RawObject, WriteErr> {
+        let key = Self::kind_key(&collection.gvr);
+        let fault = {
+            let faults = self.named_create_faults.lock().unwrap();
+            if faults.iter().any(|(k, _, _, _)| *k == key) {
+                let decode = self.lock().kinds.get(&key).map(|ks| ks.decode);
+                let name = decode
+                    .and_then(|d| d(body).ok())
+                    .map(|o| o.meta().name.clone())
+                    .unwrap_or_default();
+                faults
+                    .iter()
+                    .rev()
+                    .find(|(k, n, _, _)| *k == key && *n == name)
+                    .map(|(_, _, m, hits)| (*m, Arc::clone(hits)))
+            } else {
+                None
+            }
+        };
+        let Some((mode, hits)) = fault else {
+            return self.do_create(collection, body, token);
+        };
+        hits.fetch_add(1, Ordering::SeqCst);
+        match mode {
+            CreateFault::Before => Err(status_err(
+                500,
+                "InternalError",
+                "injected create failure (nothing committed)".to_owned(),
+            )
+            .into()),
+            CreateFault::LoseResponse => {
+                // Applied server-side (or AlreadyExists); the response is
+                // lost on the way back.
+                // Committed or AlreadyExists: either way the client never
+                // learns which.
+                if let Err(e) = self.do_create(collection, body, token) {
+                    drop(e);
+                }
+                Ok(RawObject::from_body(EncodedBody::json(
+                    b"{\"lost\": <undecodable>".to_vec(),
+                )))
+            }
+            CreateFault::Forbidden => Err(status_err(
+                403,
+                "Forbidden",
+                "injected create rejection (nothing committed)".to_owned(),
+            )
+            .into()),
+            CreateFault::Timeout => Err(ClientError::timeout(
+                "injected: client timed out, server still processing",
+            )
+            .into()),
+        }
+    }
+
+    /// `do_delete` with a pending [`Self::lose_delete_response`] applied.
+    fn delete_faulted(
+        &self,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+        token: Option<&FencingToken>,
+    ) -> Result<DeleteResult<RawObject>, WriteErr> {
+        let key = Self::kind_key(&target.gvr);
+        self.delete_log
+            .lock()
+            .unwrap()
+            .push((key.clone(), target.name.clone()));
+        let fault = self
+            .named_delete_faults
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(k, n, _, _)| *k == key && *n == target.name)
+            .map(|(_, _, m, hits)| (*m, Arc::clone(hits)));
+        if let Some((mode, hits)) = fault {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let (code, reason) = match mode {
+                DeleteFault::Before => (500, "InternalError"),
+                DeleteFault::Forbidden => (403, "Forbidden"),
+            };
+            return Err(status_err(code, reason, "injected delete failure".to_owned()).into());
+        }
+        let lost = {
+            let mut l = self.lost_deletes.lock().unwrap();
+            l.iter()
+                .position(|(k, n)| *k == key && *n == target.name)
+                .map(|i| l.remove(i))
+                .is_some()
+        };
+        let res = self.do_delete(target, opts, token);
+        if lost && res.is_ok() {
+            return Err(status_err(
+                500,
+                "InternalError",
+                "injected: delete applied, response lost".to_owned(),
+            )
+            .into());
+        }
+        res
+    }
+
+    /// The (synchronous) read half of [`RkClient::get`].
+    fn read_for_get(&self, key: &str, target: &ObjectRef) -> Result<RawObject, ClientError> {
+        let rv_less = self
+            .rv_less_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, n)| *k == key && *n == target.name);
+        let mangle = self
+            .mangled_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, n, _)| *k == key && *n == target.name)
+            .map(|(_, _, f)| *f);
+        let st = self.lock();
+        if let Some(ks) = st.kinds.get(key) {
+            self.check_version(ks, &target.gvr)?;
+        }
+        let mut o = Self::existing(&st, key, target)?;
+        if let Some(f) = mangle {
+            f(o.meta_mut());
+        }
+        if rv_less {
+            return Ok(RawObject::from_body(rv_less_body(o.as_ref())));
+        }
+        Ok(RawObject::from_body(o.encode_json())
+            .with_resource_version(o.meta().resource_version.clone()))
+    }
+
+    async fn park_create(&self, collection: &CollectionRef) {
+        let key = Self::kind_key(&collection.gvr);
+        let parked = {
+            let mut p = self.paused_creates.lock().unwrap();
+            p.iter()
+                .position(|(k, _, _)| *k == key)
+                .map(|i| p.remove(i))
+        };
+        if let Some((_, entered, release)) = parked {
+            entered.notify_one();
+            release.notified().await;
+        }
     }
 
     /// The NEXT LIST of `group/resource` at `version` notifies `entered` and
@@ -953,6 +1407,88 @@ impl FakeServer {
     }
 
     /// Synchronous typed update (for use inside hooks).
+    /// Turns the instant kubelet (auto-bind + `Running` on pod create) on/off.
+    pub(crate) fn set_kubelet(&self, on: bool) {
+        self.kubelet.store(on, Ordering::SeqCst);
+    }
+
+    /// Enables the built-in `StorageObjectInUseProtection` mutating
+    /// admission plugin (`rk-admission`) on the create path.
+    pub(crate) fn set_storage_admission(&self, on: bool) {
+        self.storage_admission.store(on, Ordering::SeqCst);
+    }
+
+    /// Runs the opt-in mutating admission chain on a create.
+    fn admit_create(&self, gvr: &rk_client_api::GroupVersionResource, obj: &mut Box<dyn Obj>) {
+        if !self.storage_admission.load(Ordering::SeqCst) {
+            return;
+        }
+        use rk_admission::{
+            AdmissionAttributes, AdmissionChain, AdmissionConfig, AdmissionObject,
+            AdmissionOperation, BuiltinPlugin, FakeClusterState,
+        };
+        let chain = AdmissionChain::with_config(AdmissionConfig::only(
+            BuiltinPlugin::StorageObjectInUseProtection,
+        ));
+        let attrs = AdmissionAttributes::new(
+            gvr.clone(),
+            AdmissionOperation::Create,
+            rk_client_api::Identity::apiserver(),
+        )
+        .with_namespace(obj.meta().namespace.clone())
+        .with_name(obj.meta().name.clone());
+        let mut adm = AdmissionObject::other(obj.meta().clone());
+        chain
+            .admit_mutate(&attrs, &mut adm, None, &FakeClusterState::with_defaults())
+            .expect("StorageObjectInUseProtection never rejects");
+        *obj.meta_mut() = adm.metadata().clone();
+    }
+
+    /// Synchronous typed `/status` update (no `resourceVersion` check).
+    pub(crate) fn update_status_now<T: ApiKind>(&self, mut obj: T) -> T
+    where
+        Kube<T>: Obj,
+    {
+        let target = ObjectRef::new(
+            Kube::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(obj.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+            obj.meta().name.clone(),
+        );
+        obj.meta_mut().resource_version.clear();
+        let incoming: Box<dyn Obj> = Box::new(Kube::new(obj));
+        let raw = plain(self.do_update(&target, incoming, Some(&Subresource::Status), false, None))
+            .unwrap();
+        Kube::<T>::decode(&raw.body).unwrap().0
+    }
+
+    /// `pods/<name>/binding`: sets `spec.nodeName` once (`409` when bound).
+    fn bind_pod(&self, target: &ObjectRef, body: &EncodedBody) -> Result<RawObject, ClientError> {
+        let binding = rk_scheduler::BindingObject::decode(body)?;
+        // `on_write("", "pods/binding", name, ..)` observes the state the
+        // binding is about to commit against.
+        self.fire_write_hook(&gvr_key("", "pods/binding"), &target.name);
+        let ns = scope_ns(&target.namespace).unwrap_or_default();
+        let Some(mut pod) = self.get::<Pod>(&ns, &target.name) else {
+            return Err(not_found(&format!("pods {:?}", target.name)));
+        };
+        if !binding.0.metadata.uid.is_empty() && binding.0.metadata.uid != pod.metadata.uid {
+            return Err(conflict("binding UID precondition failed".to_owned()));
+        }
+        if !pod.spec.node_name.is_empty() {
+            return Err(conflict(format!(
+                "pod {} is already assigned to node {:?}",
+                target.name, pod.spec.node_name
+            )));
+        }
+        pod.spec.node_name.clone_from(&binding.0.target.name);
+        let out = self.update_now(pod);
+        Ok(RawObject::from_body(encode_kube(&Kube::new(out))))
+    }
+
     pub(crate) fn update_now<T: ApiKind>(&self, obj: T) -> T
     where
         Kube<T>: Obj,
@@ -1168,7 +1704,22 @@ impl FakeServer {
         };
         let ns = obj.meta().namespace.clone();
         let malformed = ks.codec_watch.contains(&name);
-        ks.watchers.retain(|(filter, _, h)| {
+        match ks.held.as_mut() {
+            Some(q) => q.push((rv, ev, ns.clone(), body.clone(), malformed)),
+            None => Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed),
+        }
+        ks.events.push((rv, ev, ns, name, body));
+    }
+
+    fn deliver(
+        watchers: &mut Vec<Watcher>,
+        rv: u64,
+        ev: u8,
+        ns: &str,
+        body: &EncodedBody,
+        malformed: bool,
+    ) {
+        watchers.retain(|(filter, _, h)| {
             if filter.as_ref().is_some_and(|f| *f != ns) {
                 return true;
             }
@@ -1183,7 +1734,6 @@ impl FakeServer {
             };
             h.push_event(event)
         });
-        ks.events.push((rv, ev, ns, name, body));
     }
 
     fn notify(&self, key: &str) {
@@ -1299,6 +1849,7 @@ impl FakeServer {
         } else {
             obj.meta_mut().namespace.clear();
         }
+        self.admit_create(&collection.gvr, &mut obj);
         st.uid_seq += 1;
         let seq = st.uid_seq;
         if obj.meta().name.is_empty() {
@@ -1919,32 +2470,25 @@ impl RkClient for FakeServer {
             self.hung_gets.fetch_add(1, Ordering::SeqCst);
             release.notified().await;
         }
-        let rv_less = self
-            .rv_less_gets
+        self.get_log
             .lock()
             .unwrap()
-            .iter()
-            .any(|(k, n)| *k == key && *n == target.name);
-        let mangle = self
-            .mangled_gets
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(k, n, _)| *k == key && *n == target.name)
-            .map(|(_, _, f)| *f);
-        let st = self.lock();
-        if let Some(ks) = st.kinds.get(&key) {
-            self.check_version(ks, &target.gvr)?;
+            .push((key.clone(), target.name.clone()));
+        let held = {
+            let mut p = self.paused_get_responses.lock().unwrap();
+            p.iter()
+                .position(|(k, n, _, _)| *k == key && *n == target.name)
+                .map(|i| {
+                    let (_, _, entered, release) = p.remove(i);
+                    (entered, release)
+                })
+        };
+        let res = self.read_for_get(&key, target);
+        if let Some((entered, release)) = held {
+            entered.notify_one();
+            release.notified().await;
         }
-        let mut o = Self::existing(&st, &key, target)?;
-        if let Some(f) = mangle {
-            f(o.meta_mut());
-        }
-        if rv_less {
-            return Ok(RawObject::from_body(rv_less_body(o.as_ref())));
-        }
-        Ok(RawObject::from_body(o.encode_json())
-            .with_resource_version(o.meta().resource_version.clone()))
+        res
     }
 
     async fn list(
@@ -1987,7 +2531,8 @@ impl RkClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
-        plain(self.do_create(collection, &body, None))
+        Box::pin(self.park_create(collection)).await;
+        plain(self.create_faulted(collection, &body, None))
     }
 
     async fn update(
@@ -2017,7 +2562,7 @@ impl RkClient for FakeServer {
         target: &ObjectRef,
         opts: &DeleteOptions,
     ) -> Result<DeleteResult<RawObject>, ClientError> {
-        plain(self.do_delete(target, opts, None))
+        plain(self.delete_faulted(target, opts, None))
     }
 
     async fn delete_collection(
@@ -2076,17 +2621,24 @@ impl RkClient for FakeServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> Result<RawObject, ClientError> {
-        plain(self.do_patch(target, &patch, Some(subresource), None))
+        let res = plain(self.do_patch(target, &patch, Some(subresource), None));
+        if res.is_ok() {
+            self.record_node_write(target);
+        }
+        res
     }
 
     async fn create_subresource(
         &self,
         _ctx: &RequestContext,
-        _target: &ObjectRef,
-        _subresource: &Subresource,
-        _body: EncodedBody,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
+        if target.gvr.resource == "pods" && matches!(subresource, Subresource::Binding) {
+            return self.bind_pod(target, &body);
+        }
         Err(status_err(
             405,
             "MethodNotAllowed",
@@ -2131,8 +2683,9 @@ impl FencedWriteClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ControllerError> {
+        Box::pin(self.park_create(collection)).await;
         self.fire_fence_hook();
-        fenced(self.do_create(collection, &body, Some(token)))
+        fenced(self.create_faulted(collection, &body, Some(token)))
     }
 
     async fn update_fenced(
@@ -2168,7 +2721,7 @@ impl FencedWriteClient for FakeServer {
         opts: &DeleteOptions,
     ) -> Result<DeleteResult<RawObject>, ControllerError> {
         self.fire_fence_hook();
-        fenced(self.do_delete(target, opts, Some(token)))
+        fenced(self.delete_faulted(target, opts, Some(token)))
     }
 
     async fn create_subresource_fenced(
@@ -2208,6 +2761,10 @@ impl FencedWriteClient for FakeServer {
         _opts: &PatchOptions,
     ) -> Result<RawObject, ControllerError> {
         self.fire_fence_hook();
-        fenced(self.do_patch(target, &patch, Some(subresource), Some(token)))
+        let res = fenced(self.do_patch(target, &patch, Some(subresource), Some(token)));
+        if res.is_ok() {
+            self.record_node_write(target);
+        }
+        res
     }
 }

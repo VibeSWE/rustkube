@@ -1,0 +1,2285 @@
+//! Track 09 storage end-to-end: the real `rk-scheduler` (`VolumeBinding`)
+//! plus the PV binder, protection and attach/detach controllers against
+//! the fake API server.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+
+use rk_api_core::{
+    CSIPersistentVolumeSource, Node, NodeCondition, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeClaim,
+    PersistentVolumeClaimVolumeSource, Pod, Taint, Volume, VolumeNodeAffinity,
+};
+use rk_api_meta::{ObjectMeta, Quantity};
+use rk_api_storage::{
+    CSIDriver, CSINode, CSINodeDriver, StorageClass, VolumeAttachment, VolumeNodeResources,
+};
+use rk_controller_manager::storage::attach_detach::DEFAULT_AMBIGUOUS_CREATE_FENCE;
+use rk_controller_manager::{ControllerManagerConfig, ControllerName};
+use rk_controller_runtime::{ManualRuntimeClock, RuntimeClock};
+use rk_informer::ShutdownController;
+use rk_scheduler::{Scheduler, SchedulerOptions, VolumeBindingOptions};
+use rk_volume_binding::{
+    ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, ANN_STORAGE_PROVISIONER,
+    PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, TAINT_OUT_OF_SERVICE,
+    csi_unique_volume_name, has_annotation, volume_attachment_name,
+};
+
+use super::fake::{CreateFault, DeleteFault, FAKE_NODE, FakeServer};
+use super::{base_config, consistently, eventually, labels, make_ns, meta, start, stop};
+
+const ZONE: &str = "topology.kubernetes.io/zone";
+const DRIVER: &str = "csi.example.com";
+
+fn q(s: &str) -> Quantity {
+    s.parse().unwrap()
+}
+
+fn storage_config(controllers: &[ControllerName]) -> ControllerManagerConfig {
+    base_config(controllers)
+}
+
+fn class(name: &str, mode: &str, provisioner: &str) -> StorageClass {
+    StorageClass {
+        metadata: meta("", name),
+        provisioner: provisioner.to_owned(),
+        volume_binding_mode: Some(mode.to_owned()),
+        ..StorageClass::default()
+    }
+}
+
+fn pv(name: &str, size: &str, class: &str, zone: Option<&str>) -> PersistentVolume {
+    let mut pv = PersistentVolume {
+        metadata: meta("", name),
+        ..PersistentVolume::default()
+    };
+    pv.spec.capacity = Some(BTreeMap::from([("storage".to_owned(), q(size))]));
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    class.clone_into(&mut pv.spec.storage_class_name);
+    "Retain".clone_into(&mut pv.spec.persistent_volume_reclaim_policy);
+    pv.spec.persistent_volume_source.csi = Some(Box::new(CSIPersistentVolumeSource {
+        driver: DRIVER.to_owned(),
+        volume_handle: format!("handle-{name}"),
+        ..CSIPersistentVolumeSource::default()
+    }));
+    if let Some(z) = zone {
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: ZONE.to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec![z.to_owned()],
+                    }],
+                    ..NodeSelectorTerm::default()
+                }]),
+            })),
+        }));
+    }
+    pv
+}
+
+fn pvc(ns: &str, name: &str, size: &str, class: &str) -> PersistentVolumeClaim {
+    let mut c = PersistentVolumeClaim {
+        metadata: meta(ns, name),
+        ..PersistentVolumeClaim::default()
+    };
+    c.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    c.spec.resources.requests = Some(BTreeMap::from([("storage".to_owned(), q(size))]));
+    c.spec.storage_class_name = Some(class.to_owned());
+    c
+}
+
+fn pod_with_claims(ns: &str, name: &str, claims: &[&str]) -> Pod {
+    let mut p = Pod {
+        metadata: meta(ns, name),
+        ..Pod::default()
+    };
+    p.spec.containers = Some(vec![rk_api_core::Container {
+        name: "c".to_owned(),
+        image: "busybox".to_owned(),
+        ..rk_api_core::Container::default()
+    }]);
+    p.spec.volumes = claims
+        .iter()
+        .map(|c| {
+            let mut v = Volume {
+                name: format!("v-{c}"),
+                ..Volume::default()
+            };
+            v.volume_source.persistent_volume_claim =
+                Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: (*c).to_owned(),
+                    read_only: false,
+                }));
+            v
+        })
+        .collect();
+    p
+}
+
+/// A schedulable node (allocatable, `Ready`, zone label).
+fn node(name: &str, zone: &str, ready: bool) -> Node {
+    let mut n = Node {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            labels: Some(labels(&[(ZONE, zone), ("kubernetes.io/hostname", name)])),
+            ..ObjectMeta::default()
+        },
+        ..Node::default()
+    };
+    let res = BTreeMap::from([
+        ("cpu".to_owned(), q("8")),
+        ("memory".to_owned(), q("16Gi")),
+        ("pods".to_owned(), q("110")),
+    ]);
+    n.status.capacity = Some(res.clone());
+    n.status.allocatable = Some(res);
+    n.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: if ready { "True" } else { "False" }.to_owned(),
+        ..NodeCondition::default()
+    }];
+    n
+}
+
+/// Replaces `name`'s status / labels with [`node`]'s.
+fn put_node(server: &FakeServer, name: &str, zone: &str, ready: bool) {
+    let want = node(name, zone, ready);
+    match server.get::<Node>("", name) {
+        Some(mut cur) => {
+            cur.metadata.labels.clone_from(&want.metadata.labels);
+            let cur = server.update_now(cur);
+            let mut st = cur;
+            st.status = want.status;
+            server.update_status_now(st);
+        }
+        None => {
+            let created = server.create_now(want.clone());
+            let mut st = created;
+            st.status = want.status;
+            server.update_status_now(st);
+        }
+    }
+}
+
+fn pv_of(server: &FakeServer, name: &str) -> Option<PersistentVolume> {
+    server.get::<PersistentVolume>("", name)
+}
+
+fn pvc_of(server: &FakeServer, ns: &str, name: &str) -> Option<PersistentVolumeClaim> {
+    server.get::<PersistentVolumeClaim>(ns, name)
+}
+
+fn scheduler_options() -> SchedulerOptions {
+    SchedulerOptions {
+        volume_binding: Some(VolumeBindingOptions {
+            bind_timeout: Duration::from_secs(20),
+            poll_interval: Duration::from_millis(50),
+            score_weight: 0,
+        }),
+        // The fake serves no ReplicationControllers / StatefulSets.
+        default_spread: false,
+        ..SchedulerOptions::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exit criterion 1: WaitForFirstConsumer binds after scheduling
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wffc_claim_binds_only_after_scheduling_on_the_volume_node() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "wffc").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z2", true);
+    server.create_now(class(
+        "local",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    ));
+    // Too small, wrong zone, and the right one (only reachable on node-b).
+    server.create_now(pv("pv-small", "1Gi", "local", Some("z2")));
+    server.create_now(pv("pv-z1", "5Gi", "local", Some("z9")));
+    server.create_now(pv("pv-b", "10Gi", "local", Some("z2")));
+    server.create_now(pvc("wffc", "data", "5Gi", "local"));
+
+    let h = start(
+        &server,
+        storage_config(&[
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+        ]),
+    )
+    .await;
+    eventually(&server, "wffc", "WFFC claim Pending + protected", || {
+        pvc_of(&server, "wffc", "data").is_some_and(|c| {
+            c.status.phase == "Pending"
+                && c.metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == PVC_PROTECTION_FINALIZER)
+        })
+    })
+    .await;
+    consistently(
+        "WFFC claim stays unbound without a consumer",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "wffc", "data").is_some_and(|c| c.spec.volume_name.is_empty())
+                && pv_of(&server, "pv-b").is_some_and(|p| p.spec.claim_ref.is_none())
+        },
+    )
+    .await;
+
+    // R1 P2-6: when `pods/binding` arrives, BOTH halves of the PV / PVC
+    // binding are already committed (and both phases are `Bound`).
+    let committed = Arc::new(AtomicU8::new(0));
+    let seen = Arc::clone(&committed);
+    server.on_write("", "pods/binding", "app", move |s| {
+        let claim = s.get::<PersistentVolumeClaim>("wffc", "data").unwrap();
+        let vol = s.get::<PersistentVolume>("", "pv-b").unwrap();
+        let both = claim.spec.volume_name == "pv-b"
+            && has_annotation(&claim.metadata, ANN_BIND_COMPLETED)
+            && claim.status.phase == "Bound"
+            && vol.status.phase == "Bound"
+            && vol.spec.claim_ref.as_deref().is_some_and(|r| {
+                r.namespace == "wffc" && r.name == "data" && r.uid == claim.metadata.uid
+            });
+        seen.store(if both { 1 } else { 2 }, Ordering::SeqCst);
+    });
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
+    server.create_now(pod_with_claims("wffc", "app", &["data"]));
+
+    eventually(&server, "wffc", "pod scheduled to node-b", || {
+        server
+            .get::<Pod>("wffc", "app")
+            .is_some_and(|p| p.spec.node_name == "node-b")
+    })
+    .await;
+    assert_eq!(
+        committed.load(Ordering::SeqCst),
+        1,
+        "pods/binding issued only after the PV/PVC binding fully committed"
+    );
+    let claim = pvc_of(&server, "wffc", "data").unwrap();
+    assert_eq!(
+        claim.spec.volume_name, "pv-b",
+        "smallest feasible PV on the chosen node"
+    );
+    assert!(has_annotation(&claim.metadata, ANN_BIND_COMPLETED));
+    assert!(has_annotation(&claim.metadata, ANN_BOUND_BY_CONTROLLER));
+    eventually(&server, "wffc", "claim + volume Bound", || {
+        pvc_of(&server, "wffc", "data").is_some_and(|c| c.status.phase == "Bound")
+            && pv_of(&server, "pv-b").is_some_and(|p| p.status.phase == "Bound")
+    })
+    .await;
+    let vol = pv_of(&server, "pv-b").unwrap();
+    let r = vol.spec.claim_ref.as_deref().unwrap();
+    assert_eq!((r.namespace.as_str(), r.name.as_str()), ("wffc", "data"));
+    assert_eq!(r.uid, claim.metadata.uid, "claimRef carries the claim UID");
+    assert!(
+        vol.metadata
+            .finalizers
+            .iter()
+            .any(|f| f == PV_PROTECTION_FINALIZER)
+    );
+    for other in ["pv-small", "pv-z1"] {
+        assert!(
+            pv_of(&server, other).unwrap().spec.claim_ref.is_none(),
+            "{other} untouched"
+        );
+    }
+
+    stop_sched.shutdown();
+    sched_task.await.unwrap().unwrap();
+    stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wffc_dynamic_provisioning_hands_off_with_selected_node() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "dyn").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    server.create_now(class("fast", "WaitForFirstConsumer", DRIVER));
+    server.create_now(pvc("dyn", "data", "1Gi", "fast"));
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
+    server.create_now(pod_with_claims("dyn", "app", &["data"]));
+
+    // Scheduler PreBind stamps `selected-node`; the binder hands off.
+    eventually(
+        &server,
+        "dyn",
+        "selected-node + provisioner hand-off",
+        || {
+            pvc_of(&server, "dyn", "data").is_some_and(|c| {
+                rk_volume_binding::annotation(&c.metadata, ANN_SELECTED_NODE) == Some(FAKE_NODE)
+                    && rk_volume_binding::annotation(&c.metadata, ANN_STORAGE_PROVISIONER)
+                        == Some(DRIVER)
+            })
+        },
+    )
+    .await;
+    assert!(
+        server
+            .get::<Pod>("dyn", "app")
+            .unwrap()
+            .spec
+            .node_name
+            .is_empty(),
+        "the pod binds only once provisioning completed"
+    );
+    // The external provisioner creates a pre-bound PV; the binder completes.
+    let claim = pvc_of(&server, "dyn", "data").unwrap();
+    let mut made = pv("pvc-dyn", "1Gi", "fast", Some("z1"));
+    made.spec.claim_ref = Some(Box::new(ObjectReference {
+        kind: "PersistentVolumeClaim".to_owned(),
+        namespace: "dyn".to_owned(),
+        name: "data".to_owned(),
+        uid: claim.metadata.uid.clone(),
+        api_version: "v1".to_owned(),
+        ..ObjectReference::default()
+    }));
+    made.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DYNAMICALLY_PROVISIONED.to_owned(),
+        DRIVER.to_owned(),
+    )]));
+    "Delete".clone_into(&mut made.spec.persistent_volume_reclaim_policy);
+    server.create_now(made);
+    eventually(&server, "dyn", "pod bound after provisioning", || {
+        server
+            .get::<Pod>("dyn", "app")
+            .is_some_and(|p| p.spec.node_name == FAKE_NODE)
+            && pvc_of(&server, "dyn", "data").is_some_and(|c| c.spec.volume_name == "pvc-dyn")
+    })
+    .await;
+    stop_sched.shutdown();
+    sched_task.await.unwrap().unwrap();
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// PV binder: static binding, reclaim, UID safety
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binder_static_binding_reclaim_and_recreated_claim_safety() {
+    let server = FakeServer::new();
+    make_ns(&server, "bind").await;
+    server.create_now(class("std", "Immediate", "kubernetes.io/no-provisioner"));
+    server.create_now(class("other", "Immediate", "kubernetes.io/no-provisioner"));
+    server.create_now(pv("big", "100Gi", "std", None));
+    server.create_now(pv("fit", "10Gi", "std", None));
+    let mut recycle = pv("recycle", "1Gi", "other", None);
+    "Recycle".clone_into(&mut recycle.spec.persistent_volume_reclaim_policy);
+    server.create_now(recycle);
+    let h = start(
+        &server,
+        storage_config(&[
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+        ]),
+    )
+    .await;
+    eventually(&server, "bind", "volumes Available", || {
+        ["big", "fit", "recycle"]
+            .iter()
+            .all(|n| pv_of(&server, n).is_some_and(|p| p.status.phase == "Available"))
+    })
+    .await;
+    server.create_now(pvc("bind", "c1", "8Gi", "std"));
+    eventually(
+        &server,
+        "bind",
+        "c1 bound to the smallest sufficient PV",
+        || {
+            pvc_of(&server, "bind", "c1")
+                .is_some_and(|c| c.status.phase == "Bound" && c.spec.volume_name == "fit")
+                && pv_of(&server, "fit").is_some_and(|p| p.status.phase == "Bound")
+        },
+    )
+    .await;
+    let c1 = pvc_of(&server, "bind", "c1").unwrap();
+    assert_eq!(
+        c1.status.capacity.as_ref().and_then(|c| c.get("storage")),
+        Some(&q("10Gi"))
+    );
+    assert!(pv_of(&server, "big").unwrap().spec.claim_ref.is_none());
+
+    // Deleting the claim releases (Retain) the volume; protection lets the
+    // unused claim go.
+    server.delete_now::<PersistentVolumeClaim>("bind", "c1");
+    eventually(&server, "bind", "fit Released", || {
+        pvc_of(&server, "bind", "c1").is_none()
+            && pv_of(&server, "fit").is_some_and(|p| p.status.phase == "Released")
+    })
+    .await;
+    // A recreated claim with the same name (new UID) never inherits it.
+    let mut again = pvc("bind", "c1", "8Gi", "std");
+    "fit".clone_into(&mut again.spec.volume_name);
+    server.create_now(again);
+    consistently(
+        "recreated claim does not bind the Released PV",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "bind", "c1").is_some_and(|c| c.status.phase != "Bound")
+                && pv_of(&server, "fit").is_some_and(|p| p.status.phase == "Released")
+        },
+    )
+    .await;
+
+    // Recycle is rejected.
+    let mut c2 = pvc("bind", "c2", "1Gi", "other");
+    c2.spec.storage_class_name = Some("other".to_owned());
+    server.create_now(c2);
+    eventually(&server, "bind", "c2 bound to recycle", || {
+        pvc_of(&server, "bind", "c2").is_some_and(|c| c.status.phase == "Bound")
+    })
+    .await;
+    server.delete_now::<PersistentVolumeClaim>("bind", "c2");
+    eventually(&server, "bind", "Recycle → Failed", || {
+        pv_of(&server, "recycle")
+            .is_some_and(|p| p.status.phase == "Failed" && p.status.reason == "VolumeFailedRecycle")
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Exit criterion 3: PVC / PV protection finalizers
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protection_finalizers_hold_in_use_claims_and_bound_volumes() {
+    let server = FakeServer::new();
+    make_ns(&server, "prot").await;
+    server.create_now(class("std", "Immediate", "kubernetes.io/no-provisioner"));
+    server.create_now(pv("vol", "1Gi", "std", None));
+    server.create_now(pvc("prot", "data", "1Gi", "std"));
+    let h = start(
+        &server,
+        storage_config(&[
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+        ]),
+    )
+    .await;
+    eventually(&server, "prot", "bound + both finalizers", || {
+        pvc_of(&server, "prot", "data").is_some_and(|c| {
+            c.status.phase == "Bound"
+                && c.metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == PVC_PROTECTION_FINALIZER)
+        }) && pv_of(&server, "vol").is_some_and(|p| {
+            p.metadata
+                .finalizers
+                .iter()
+                .any(|f| f == PV_PROTECTION_FINALIZER)
+        })
+    })
+    .await;
+    // Running pod (instant kubelet) uses the claim.
+    server.create_now(pod_with_claims("prot", "user", &["data"]));
+    // A bound volume survives deletion while bound.
+    server.delete_now::<PersistentVolume>("", "vol");
+    server.delete_now::<PersistentVolumeClaim>("prot", "data");
+    consistently(
+        "in-use claim and bound volume are held",
+        Duration::from_millis(500),
+        || {
+            pvc_of(&server, "prot", "data").is_some_and(|c| c.metadata.deletion_timestamp.is_some())
+                && pv_of(&server, "vol").is_some_and(|p| p.metadata.deletion_timestamp.is_some())
+        },
+    )
+    .await;
+    server.delete_now::<Pod>("prot", "user");
+    eventually(
+        &server,
+        "prot",
+        "claim then volume released and removed",
+        || pvc_of(&server, "prot", "data").is_none() && pv_of(&server, "vol").is_none(),
+    )
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Exit criterion 2: VolumeAttachment lifecycle
+// ---------------------------------------------------------------------------
+
+/// Pre-bound CSI volume `name` + claim `name` in `ns`.
+fn bound_pair(server: &FakeServer, ns: &str, name: &str, driver: &str) {
+    let claim = server.create_now(pvc(ns, name, "1Gi", "std"));
+    let mut v = pv(name, "1Gi", "std", None);
+    driver.clone_into(
+        &mut v
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_deref_mut()
+            .unwrap()
+            .driver,
+    );
+    v.spec.claim_ref = Some(Box::new(ObjectReference {
+        namespace: ns.to_owned(),
+        name: name.to_owned(),
+        uid: claim.metadata.uid.clone(),
+        ..ObjectReference::default()
+    }));
+    server.create_now(v);
+    let mut c = claim;
+    name.clone_into(&mut c.spec.volume_name);
+    c.metadata.annotations = Some(BTreeMap::from([(
+        ANN_BIND_COMPLETED.to_owned(),
+        "yes".to_owned(),
+    )]));
+    let mut c = server.update_now(c);
+    "Bound".clone_into(&mut c.status.phase);
+    server.update_status_now(c);
+}
+
+fn va_name(name: &str, driver: &str, node: &str) -> String {
+    volume_attachment_name(&format!("handle-{name}"), driver, node)
+}
+
+fn attachments(server: &FakeServer) -> Vec<VolumeAttachment> {
+    server.list::<VolumeAttachment>(None)
+}
+
+/// External attacher: mark `name` attached.
+fn mark_attached(server: &FakeServer, name: &str) {
+    let mut va = server.get::<VolumeAttachment>("", name).unwrap();
+    va.status.attached = true;
+    server.update_status_now(va);
+}
+
+fn set_in_use(server: &FakeServer, node: &str, names: &[String]) {
+    let mut n = server.get::<Node>("", node).unwrap();
+    n.status.volumes_in_use = names.to_vec();
+    server.update_status_now(n);
+}
+
+fn ad_config() -> ControllerManagerConfig {
+    let mut cfg = storage_config(&[ControllerName::AttachDetach]);
+    cfg.max_wait_for_unmount = Duration::from_millis(600);
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn volume_attachment_lifecycle_attach_report_safe_detach() {
+    let server = FakeServer::new();
+    make_ns(&server, "ad").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    server.create_now(CSIDriver {
+        metadata: meta("", "noattach.example.com"),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(false),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    bound_pair(&server, "ad", "vol", DRIVER);
+    bound_pair(&server, "ad", "nfs", "noattach.example.com");
+    let h = start(&server, ad_config()).await;
+    // Instant kubelet schedules the pod onto FAKE_NODE.
+    server.create_now(pod_with_claims("ad", "app", &["vol", "nfs"]));
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "ad", "VolumeAttachment created", || {
+        attachments(&server).iter().any(|va| {
+            va.metadata.name == name
+                && va.spec.attacher == DRIVER
+                && va.spec.node_name == FAKE_NODE
+                && va.spec.source.persistent_volume_name.as_deref() == Some("vol")
+        })
+    })
+    .await;
+    assert_eq!(
+        attachments(&server).len(),
+        1,
+        "attachRequired=false is skipped"
+    );
+
+    mark_attached(&server, &name);
+    let unique = csi_unique_volume_name(DRIVER, "handle-vol");
+    eventually(
+        &server,
+        "ad",
+        "Node.status.volumesAttached reported",
+        || {
+            server
+                .get::<Node>("", FAKE_NODE)
+                .is_some_and(|n| n.status.volumes_attached.iter().any(|v| v.name == unique))
+        },
+    )
+    .await;
+
+    // Kubelet still mounts it: never detach from a healthy node.
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&unique));
+    server.delete_now::<Pod>("ad", "app");
+    consistently(
+        "in-use volume stays attached",
+        Duration::from_millis(900),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+    // R1 P2-6: the attachment DELETE comes only after the volume left
+    // `volumesAttached` and while `volumesInUse` is clear.
+    let ordered = Arc::new(AtomicU8::new(0));
+    let seen = Arc::clone(&ordered);
+    let u = unique.clone();
+    server.on_write("storage.k8s.io", "volumeattachments", &name, move |s| {
+        let n = s.get::<Node>("", FAKE_NODE).unwrap();
+        let ok = !n.status.volumes_attached.iter().any(|v| v.name == u)
+            && !n.status.volumes_in_use.contains(&u);
+        seen.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
+    });
+    // Unmounted → detached, report cleared.
+    set_in_use(&server, FAKE_NODE, &[]);
+    eventually(&server, "ad", "detached + report cleared", || {
+        attachments(&server).is_empty()
+            && server
+                .get::<Node>("", FAKE_NODE)
+                .is_some_and(|n| n.status.volumes_attached.is_empty())
+    })
+    .await;
+    assert_eq!(
+        ordered.load(Ordering::SeqCst),
+        1,
+        "volumesAttached withdrawn (and volumesInUse clear) before the DELETE"
+    );
+    stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_detach_force_detach_limits_and_restart_rebuild() {
+    let server = FakeServer::new();
+    make_ns(&server, "ad2").await;
+    put_node(&server, FAKE_NODE, "z1", false);
+    put_node(&server, "node-oos", "z1", true);
+    // FAKE_NODE's driver accepts a single attachment.
+    server.create_now(CSINode {
+        metadata: meta("", FAKE_NODE),
+        spec: rk_api_storage::CSINodeSpec {
+            drivers: Some(vec![CSINodeDriver {
+                name: DRIVER.to_owned(),
+                node_id: FAKE_NODE.to_owned(),
+                allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                ..CSINodeDriver::default()
+            }]),
+        },
+        ..CSINode::default()
+    });
+    for v in ["a", "b", "c"] {
+        bound_pair(&server, "ad2", v, DRIVER);
+    }
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_with_claims("ad2", "p", &["a", "b"]));
+    eventually(&server, "ad2", "one attachment (CSINode limit 1)", || {
+        attachments(&server).len() == 1
+    })
+    .await;
+    consistently("limit holds", Duration::from_millis(300), || {
+        attachments(&server).len() == 1
+    })
+    .await;
+    let first = attachments(&server).remove(0).metadata.name;
+
+    // Unready node + volume in use: forced after max_wait_for_unmount.
+    let in_use: Vec<String> = ["a", "b"]
+        .iter()
+        .map(|v| csi_unique_volume_name(DRIVER, &format!("handle-{v}")))
+        .collect();
+    set_in_use(&server, FAKE_NODE, &in_use);
+    stop(h).await;
+    server.delete_now::<Pod>("ad2", "p");
+    // Restart: desired / actual state are rebuilt from live objects.
+    let h = start(&server, ad_config()).await;
+    consistently(
+        "not before the unmount timeout",
+        Duration::from_millis(250),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == first)
+        },
+    )
+    .await;
+    eventually(
+        &server,
+        "ad2",
+        "force-detached from the unready node",
+        || attachments(&server).is_empty(),
+    )
+    .await;
+
+    // Out-of-service taint: immediate force detach from a Ready node.
+    let mut p = pod_with_claims("ad2", "q", &["c"]);
+    "node-oos".clone_into(&mut p.spec.node_name);
+    server.create_now(p);
+    let c_name = va_name("c", DRIVER, "node-oos");
+    eventually(&server, "ad2", "attached on node-oos", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == c_name)
+    })
+    .await;
+    set_in_use(
+        &server,
+        "node-oos",
+        &[csi_unique_volume_name(DRIVER, "handle-c")],
+    );
+    let mut n = server.get::<Node>("", "node-oos").unwrap();
+    n.spec.taints = vec![Taint {
+        key: TAINT_OUT_OF_SERVICE.to_owned(),
+        value: "nodeshutdown".to_owned(),
+        effect: "NoExecute".to_owned(),
+        ..Taint::default()
+    }];
+    server.update_now(n);
+    server.delete_now::<Pod>("ad2", "q");
+    eventually(&server, "ad2", "out-of-service force detach", || {
+        attachments(&server).is_empty()
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Astra 6.2 R1 regressions
+// ---------------------------------------------------------------------------
+
+fn unique_of(name: &str) -> String {
+    csi_unique_volume_name(DRIVER, &format!("handle-{name}"))
+}
+
+fn node_attached(server: &FakeServer, node: &str, unique: &str) -> bool {
+    server
+        .get::<Node>("", node)
+        .is_some_and(|n| n.status.volumes_attached.iter().any(|v| v.name == unique))
+}
+
+/// R1 P1-1: an attachment whose PV is gone keeps its identity (recovered
+/// from the node's `volumesInUse` / `volumesAttached` through the name
+/// hash) across a controller restart, so it is never detached while
+/// mounted; an attachment whose identity cannot be established at all is
+/// never detached from a `Ready` node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_pv_attachment_survives_restart_until_unmounted() {
+    let server = FakeServer::new();
+    make_ns(&server, "gone").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "gone", "vol", DRIVER);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_with_claims("gone", "app", &["vol"]));
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "gone", "attachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+    mark_attached(&server, &name);
+    let unique = unique_of("vol");
+    eventually(&server, "gone", "reported attached", || {
+        node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&unique));
+    stop(h).await;
+
+    // While the controller is down: the pod goes, the PV is deleted, and
+    // an attachment nobody can identify appears.
+    server.delete_now::<Pod>("gone", "app");
+    server.delete_now::<PersistentVolume>("", "vol");
+    assert!(pv_of(&server, "vol").is_none());
+    let mut orphan = VolumeAttachment {
+        metadata: meta("", "csi-orphan"),
+        ..VolumeAttachment::default()
+    };
+    orphan.spec.attacher = DRIVER.to_owned();
+    orphan.spec.node_name = FAKE_NODE.to_owned();
+    orphan.spec.source.persistent_volume_name = Some("never-existed".to_owned());
+    let mut orphan = server.create_now(orphan);
+    orphan.status.attached = true;
+    server.update_status_now(orphan);
+
+    let h = start(&server, ad_config()).await;
+    consistently(
+        "mounted volume of a deleted PV and an unidentifiable disk stay attached",
+        Duration::from_millis(900),
+        || {
+            let vas = attachments(&server);
+            vas.iter().any(|va| va.metadata.name == name)
+                && vas.iter().any(|va| va.metadata.name == "csi-orphan")
+                && node_attached(&server, FAKE_NODE, &unique)
+        },
+    )
+    .await;
+
+    let ordered = Arc::new(AtomicU8::new(0));
+    let seen = Arc::clone(&ordered);
+    let u = unique.clone();
+    server.on_write("storage.k8s.io", "volumeattachments", &name, move |s| {
+        let n = s.get::<Node>("", FAKE_NODE).unwrap();
+        let ok = !n.status.volumes_attached.iter().any(|v| v.name == u)
+            && !n.status.volumes_in_use.contains(&u);
+        seen.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
+    });
+    set_in_use(&server, FAKE_NODE, &[]);
+    eventually(&server, "gone", "unmounted volume detached", || {
+        !attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+            && !node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    assert_eq!(ordered.load(Ordering::SeqCst), 1, "withdraw before delete");
+    consistently(
+        "unidentifiable disk never detached from a Ready node",
+        Duration::from_millis(400),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == "csi-orphan")
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R1 P1-4: a `ReadWriteOnce` volume is never attached to a second node
+/// while its attachment on the first node exists; it moves once detached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_node_volume_is_never_attached_to_two_nodes() {
+    let server = FakeServer::new();
+    make_ns(&server, "rwo").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "rwo", "vol", DRIVER);
+    let h = start(&server, ad_config()).await;
+    // The instant kubelet places `first` on FAKE_NODE.
+    server.create_now(pod_with_claims("rwo", "first", &["vol"]));
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "rwo", "attached to the first node", || {
+        attachments(&server).iter().any(|va| va.metadata.name == a)
+    })
+    .await;
+    mark_attached(&server, &a);
+    let mut second = pod_with_claims("rwo", "second", &["vol"]);
+    "node-b".clone_into(&mut second.spec.node_name);
+    server.create_now(second);
+    let b = va_name("vol", DRIVER, "node-b");
+    consistently(
+        "no second attachment while the first exists",
+        Duration::from_millis(900),
+        || {
+            let vas = attachments(&server);
+            vas.len() == 1 && vas.iter().all(|va| va.metadata.name == a)
+        },
+    )
+    .await;
+    server.delete_now::<Pod>("rwo", "first");
+    eventually(&server, "rwo", "volume moved to node-b", || {
+        let vas = attachments(&server);
+        vas.len() == 1 && vas.iter().all(|va| va.metadata.name == b)
+    })
+    .await;
+    stop(h).await;
+}
+
+/// R1 P1-3: a half-bound claim (volume names it, claim not yet `Bound`) or
+/// a PV whose `claimRef` carries another UID is never attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_fully_bound_claims_are_attached() {
+    let server = FakeServer::new();
+    make_ns(&server, "half").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "half", "vol", DRIVER);
+    // Claim phase still Pending.
+    let mut c = pvc_of(&server, "half", "vol").unwrap();
+    "Pending".clone_into(&mut c.status.phase);
+    server.update_status_now(c);
+    // `stolen` PV's claimRef names the claim with a foreign UID.
+    bound_pair(&server, "half", "stolen", DRIVER);
+    let mut v = pv_of(&server, "stolen").unwrap();
+    v.spec.claim_ref.as_deref_mut().unwrap().uid = "someone-else".to_owned();
+    server.update_now(v);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_with_claims("half", "app", &["vol", "stolen"]));
+    consistently(
+        "nothing attached for half-bound claims",
+        Duration::from_millis(600),
+        || attachments(&server).is_empty(),
+    )
+    .await;
+    let mut c = pvc_of(&server, "half", "vol").unwrap();
+    "Bound".clone_into(&mut c.status.phase);
+    server.update_status_now(c);
+    eventually(&server, "half", "attached once fully bound", || {
+        let vas = attachments(&server);
+        vas.len() == 1 && vas[0].metadata.name == va_name("vol", DRIVER, FAKE_NODE)
+    })
+    .await;
+    stop(h).await;
+}
+
+/// R1 P1-13: with the built-in `StorageObjectInUseProtection` admission
+/// plugin, a claim (and a volume) carries its protection finalizer from
+/// the very first revision — before any controller reconciled it — and the
+/// protection controller still removes it once unused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_adds_protection_finalizers_before_any_reconcile() {
+    let server = FakeServer::new();
+    server.set_storage_admission(true);
+    make_ns(&server, "adm").await;
+    let claim = server.create_now(pvc("adm", "data", "1Gi", "std"));
+    assert_eq!(
+        claim.metadata.finalizers,
+        vec![PVC_PROTECTION_FINALIZER.to_owned()],
+        "finalizer present at create, no controller running"
+    );
+    let vol = server.create_now(pv("vol", "1Gi", "std", None));
+    assert_eq!(
+        vol.metadata.finalizers,
+        vec![PV_PROTECTION_FINALIZER.to_owned()]
+    );
+    // Deleted before any reconcile: held by the finalizer.
+    server.delete_now::<PersistentVolumeClaim>("adm", "data");
+    assert!(
+        pvc_of(&server, "adm", "data").is_some_and(|c| c.metadata.deletion_timestamp.is_some())
+    );
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PvcProtection, ControllerName::PvProtection]),
+    )
+    .await;
+    eventually(
+        &server,
+        "adm",
+        "unused claim released by the controller",
+        || pvc_of(&server, "adm", "data").is_none(),
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R1 P1-14: a `Pending` pod not scheduled yet (fake kubelet off) still
+/// holds the claim it references.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unscheduled_pending_pod_holds_claim_protection() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "pend").await;
+    server.create_now(pvc("pend", "data", "1Gi", "std"));
+    let h = start(&server, storage_config(&[ControllerName::PvcProtection])).await;
+    eventually(&server, "pend", "claim protected", || {
+        pvc_of(&server, "pend", "data").is_some_and(|c| {
+            c.metadata
+                .finalizers
+                .iter()
+                .any(|f| f == PVC_PROTECTION_FINALIZER)
+        })
+    })
+    .await;
+    server.create_now(pod_with_claims("pend", "waiting", &["data"]));
+    assert!(
+        server
+            .get::<Pod>("pend", "waiting")
+            .is_some_and(|p| p.spec.node_name.is_empty()),
+        "pod is unscheduled"
+    );
+    server.delete_now::<PersistentVolumeClaim>("pend", "data");
+    consistently(
+        "claim of an unscheduled Pending pod is held",
+        Duration::from_millis(600),
+        || pvc_of(&server, "pend", "data").is_some(),
+    )
+    .await;
+    server.delete_now::<Pod>("pend", "waiting");
+    eventually(
+        &server,
+        "pend",
+        "claim released once the pod is gone",
+        || pvc_of(&server, "pend", "data").is_none(),
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R1 P1-12 / P2-3 / P2-4: a claim whose class is not cached yet never
+/// binds statically (the class may turn out `WaitForFirstConsumer`); a
+/// static CSI `Delete` volume stays `Released` for the external deleter;
+/// an expanded claim's `status.capacity` is never reset to the PV size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binder_defers_unknown_classes_and_keeps_bound_claim_status() {
+    let server = FakeServer::new();
+    make_ns(&server, "late").await;
+    server.create_now(pv("lazy", "1Gi", "late", None));
+    server.create_now(pvc("late", "wait", "1Gi", "late"));
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    eventually(&server, "late", "claim Pending", || {
+        pvc_of(&server, "late", "wait").is_some_and(|c| c.status.phase == "Pending")
+    })
+    .await;
+    consistently(
+        "no static binding while the class is unknown",
+        Duration::from_millis(500),
+        || {
+            pvc_of(&server, "late", "wait")
+                .is_some_and(|c| c.spec.volume_name.is_empty() && c.status.phase == "Pending")
+                && pv_of(&server, "lazy").is_some_and(|p| p.spec.claim_ref.is_none())
+        },
+    )
+    .await;
+    server.create_now(class(
+        "late",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    ));
+    consistently(
+        "a late WaitForFirstConsumer class still waits for a consumer",
+        Duration::from_millis(500),
+        || pv_of(&server, "lazy").is_some_and(|p| p.spec.claim_ref.is_none()),
+    )
+    .await;
+
+    // Known Immediate class: binds. Static CSI Delete volume.
+    server.create_now(class("now", "Immediate", "kubernetes.io/no-provisioner"));
+    let mut del = pv("csi-del", "5Gi", "now", None);
+    "Delete".clone_into(&mut del.spec.persistent_volume_reclaim_policy);
+    server.create_now(del);
+    server.create_now(pvc("late", "grow", "5Gi", "now"));
+    eventually(&server, "late", "grow Bound", || {
+        pvc_of(&server, "late", "grow")
+            .is_some_and(|c| c.status.phase == "Bound" && c.spec.volume_name == "csi-del")
+    })
+    .await;
+    // Volume expansion grew the claim's status; resyncs never shrink it.
+    let mut c = pvc_of(&server, "late", "grow").unwrap();
+    c.status.capacity = Some(BTreeMap::from([("storage".to_owned(), q("8Gi"))]));
+    server.update_status_now(c);
+    let mut v = pv_of(&server, "csi-del").unwrap();
+    v.metadata.labels = Some(labels(&[("resync", "1")]));
+    server.update_now(v);
+    let mut c = pvc_of(&server, "late", "grow").unwrap();
+    c.metadata.labels = Some(labels(&[("resync", "1")]));
+    server.update_now(c);
+    consistently("expanded capacity kept", Duration::from_millis(500), || {
+        pvc_of(&server, "late", "grow").is_some_and(|c| {
+            c.status.capacity.as_ref().and_then(|m| m.get("storage")) == Some(&q("8Gi"))
+        })
+    })
+    .await;
+    server.delete_now::<PersistentVolumeClaim>("late", "grow");
+    eventually(&server, "late", "csi-del Released", || {
+        pv_of(&server, "csi-del").is_some_and(|p| p.status.phase == "Released")
+    })
+    .await;
+    consistently(
+        "static CSI Delete volume is left to the external deleter",
+        Duration::from_millis(400),
+        || {
+            pv_of(&server, "csi-del")
+                .is_some_and(|p| p.status.phase == "Released" && p.status.reason.is_empty())
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R1 P1-5: the PVC informer lags (its events are held) while the claim is
+/// recreated and the volume re-bound to the new UID: the volume is never
+/// marked `Released` on the stale cached UID — a live read proves the
+/// claim exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_claim_cache_never_releases_a_bound_volume() {
+    let server = FakeServer::new();
+    make_ns(&server, "held").await;
+    server.create_now(class("std", "Immediate", "kubernetes.io/no-provisioner"));
+    server.create_now(pv("vol", "1Gi", "std", None));
+    server.create_now(pvc("held", "data", "1Gi", "std"));
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    eventually(&server, "held", "bound", || {
+        pvc_of(&server, "held", "data").is_some_and(|c| c.status.phase == "Bound")
+            && pv_of(&server, "vol").is_some_and(|p| p.status.phase == "Bound")
+    })
+    .await;
+    let old_uid = pvc_of(&server, "held", "data").unwrap().metadata.uid;
+
+    server.hold_watch_events("", "persistentvolumeclaims");
+    server.delete_now::<PersistentVolumeClaim>("held", "data");
+    let mut again = pvc("held", "data", "1Gi", "std");
+    "vol".clone_into(&mut again.spec.volume_name);
+    again.metadata.annotations = Some(BTreeMap::from([(
+        ANN_BIND_COMPLETED.to_owned(),
+        "yes".to_owned(),
+    )]));
+    let again = server.create_now(again);
+    assert_ne!(again.metadata.uid, old_uid);
+    let mut v = pv_of(&server, "vol").unwrap();
+    v.spec.claim_ref.as_deref_mut().unwrap().uid = again.metadata.uid.clone();
+    server.update_now(v);
+    consistently(
+        "volume bound to the live claim is never Released",
+        Duration::from_millis(700),
+        || {
+            pv_of(&server, "vol").is_some_and(|p| {
+                p.status.phase == "Bound"
+                    && p.spec
+                        .claim_ref
+                        .as_deref()
+                        .is_some_and(|r| r.uid == again.metadata.uid)
+            })
+        },
+    )
+    .await;
+    server.release_watch_events("", "persistentvolumeclaims");
+    eventually(&server, "held", "recreated claim Bound", || {
+        pvc_of(&server, "held", "data").is_some_and(|c| c.status.phase == "Bound")
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Astra 6.2 R2 regressions
+// ---------------------------------------------------------------------------
+
+/// R2 P1-4: worker B never steals worker A's handle reservation while A's
+/// `VolumeAttachment` create is still in flight (sent, not committed): B
+/// defers, so a `ReadWriteOnce` volume only ever gets ONE attachment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_attach_reservation_is_never_stolen() {
+    let server = FakeServer::new();
+    make_ns(&server, "inflight").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "inflight", "vol", DRIVER);
+    let (entered, release) = server.pause_create("storage.k8s.io", "volumeattachments");
+    let h = start(&server, ad_config()).await;
+    let mut first = pod_with_claims("inflight", "first", &["vol"]);
+    FAKE_NODE.clone_into(&mut first.spec.node_name);
+    server.create_now(first);
+    tokio::time::timeout(Duration::from_secs(20), entered.notified())
+        .await
+        .expect("worker A's create is in flight");
+    let mut second = pod_with_claims("inflight", "second", &["vol"]);
+    "node-b".clone_into(&mut second.spec.node_name);
+    server.create_now(second);
+    consistently(
+        "worker B defers while A's create is in flight",
+        Duration::from_millis(1500),
+        || attachments(&server).is_empty(),
+    )
+    .await;
+    release.notify_one();
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "inflight", "A's attachment committed", || {
+        attachments(&server).iter().any(|va| va.metadata.name == a)
+    })
+    .await;
+    consistently(
+        "exactly one attachment ever",
+        Duration::from_millis(1200),
+        || {
+            let vas = attachments(&server);
+            vas.len() == 1 && vas.iter().all(|va| va.metadata.name == a)
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R2 P1-1: after a restart, an attachment whose PV was recreated under
+/// the same name with another handle on the same driver never borrows the
+/// replacement's handle (it does not hash to the attachment name): while
+/// its identity is unknown it is neither detached from the `Ready` node
+/// nor advertised as the replacement volume; once the kubelet reports the
+/// original handle in `volumesInUse` it stays attached, and it is detached
+/// only after that original disk was unmounted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recreated_pv_handle_never_identifies_an_old_attachment() {
+    let server = FakeServer::new();
+    make_ns(&server, "recr").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "recr", "vol", DRIVER);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_with_claims("recr", "app", &["vol"]));
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "recr", "attachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+    mark_attached(&server, &name);
+    let original = unique_of("vol");
+    eventually(&server, "recr", "reported attached", || {
+        node_attached(&server, FAKE_NODE, &original)
+    })
+    .await;
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&original));
+    stop(h).await;
+
+    // While the controller is down: the pod goes, PV `vol` is recreated
+    // with another handle on the same driver, and the node's volume
+    // reports are rebuilt from scratch (not re-reported yet).
+    server.delete_now::<Pod>("recr", "app");
+    let old = pv_of(&server, "vol").unwrap();
+    server.delete_now::<PersistentVolume>("", "vol");
+    let mut replacement = pv("vol", "1Gi", "std", None);
+    "handle-vol-new".clone_into(
+        &mut replacement
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_deref_mut()
+            .unwrap()
+            .volume_handle,
+    );
+    replacement.spec.claim_ref.clone_from(&old.spec.claim_ref);
+    server.create_now(replacement);
+    let replacement_unique = csi_unique_volume_name(DRIVER, "handle-vol-new");
+    let mut n = server.get::<Node>("", FAKE_NODE).unwrap();
+    n.status.volumes_in_use.clear();
+    n.status.volumes_attached.clear();
+    server.update_status_now(n);
+
+    let h = start(&server, ad_config()).await;
+    let untouched = || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+            && !node_attached(&server, FAKE_NODE, &replacement_unique)
+    };
+    consistently(
+        "unidentified attachment neither detached nor reported as the replacement",
+        Duration::from_millis(900),
+        untouched,
+    )
+    .await;
+    // The kubelet re-reports the ORIGINAL disk as mounted.
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&original));
+    consistently(
+        "mounted original disk never detached from the Ready node",
+        Duration::from_millis(600),
+        untouched,
+    )
+    .await;
+    set_in_use(&server, FAKE_NODE, &[]);
+    eventually(
+        &server,
+        "recr",
+        "detached once the original unmounted",
+        || {
+            !attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+                && !node_attached(&server, FAKE_NODE, &original)
+                && !node_attached(&server, FAKE_NODE, &replacement_unique)
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R2 P1-2: after the detach DELETE of an attachment held by the external
+/// attacher's finalizer, a new pod wanting the same volume on the same
+/// node before the informer delivers the `deletionTimestamp` never makes
+/// the controller re-advertise the deleting attachment in
+/// `Node.status.volumesAttached`; once it is gone, a new incarnation is
+/// attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_attachment_is_never_readvertised_while_the_informer_lags() {
+    let server = FakeServer::new();
+    make_ns(&server, "lag").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "lag", "vol", DRIVER);
+    let h = start(&server, ad_config()).await;
+    let mut app = pod_with_claims("lag", "app", &["vol"]);
+    FAKE_NODE.clone_into(&mut app.spec.node_name);
+    server.create_now(app);
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "lag", "attachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+    // The external attacher holds it with its finalizer and attaches it.
+    let mut va = server.get::<VolumeAttachment>("", &name).unwrap();
+    va.metadata.finalizers = vec!["external-attacher/csi-example-com".to_owned()];
+    server.update_now(va);
+    mark_attached(&server, &name);
+    let unique = unique_of("vol");
+    eventually(&server, "lag", "reported attached", || {
+        node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    let old_uid = server
+        .get::<VolumeAttachment>("", &name)
+        .unwrap()
+        .metadata
+        .uid;
+    // From here the attachment informer lags (no deletionTimestamp seen).
+    server.hold_watch_events("storage.k8s.io", "volumeattachments");
+    server.delete_now::<Pod>("lag", "app");
+    eventually(&server, "lag", "withdrawn, then DELETE issued", || {
+        server
+            .get::<VolumeAttachment>("", &name)
+            .is_some_and(|va| va.metadata.deletion_timestamp.is_some())
+            && !node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    let mut again = pod_with_claims("lag", "again", &["vol"]);
+    FAKE_NODE.clone_into(&mut again.spec.node_name);
+    server.create_now(again);
+    consistently(
+        "deleting attachment never re-advertised (lagging informer)",
+        Duration::from_millis(900),
+        || !node_attached(&server, FAKE_NODE, &unique),
+    )
+    .await;
+    server.release_watch_events("storage.k8s.io", "volumeattachments");
+    consistently(
+        "nor once the deletionTimestamp is observed",
+        Duration::from_millis(300),
+        || !node_attached(&server, FAKE_NODE, &unique),
+    )
+    .await;
+    // The external attacher detaches: the old incarnation goes away and a
+    // new one is attached for the new pod.
+    let mut va = server.get::<VolumeAttachment>("", &name).unwrap();
+    va.metadata.finalizers.clear();
+    server.update_now(va);
+    eventually(&server, "lag", "re-attached as a new incarnation", || {
+        server.get::<VolumeAttachment>("", &name).is_some_and(|va| {
+            va.metadata.uid != old_uid && va.metadata.deletion_timestamp.is_none()
+        })
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Astra 6.2 R3 regressions
+// ---------------------------------------------------------------------------
+
+const VA_GROUP: &str = "storage.k8s.io";
+const VA_RESOURCE: &str = "volumeattachments";
+
+/// Pod `name` using `claims`, scheduled to `node`.
+fn pod_on(ns: &str, name: &str, claims: &[&str], node: &str) -> Pod {
+    let mut p = pod_with_claims(ns, name, claims);
+    node.clone_into(&mut p.spec.node_name);
+    p
+}
+
+/// R3 P1-4a (ABA): worker B issues its `GET` of A's attachment while A's
+/// reservation is idle (A's create failed without committing) and reads
+/// `404`; before that stale `404` is delivered, A retries, commits, and its
+/// reservation goes idle again under the SAME `(node, attachment)`. The
+/// retry bumped `attempt_gen`, so B's stale `404` can never take over: no
+/// second `VolumeAttachment` is ever created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_404_never_steals_a_reservation_after_an_owner_retry() {
+    let server = FakeServer::new();
+    make_ns(&server, "aba").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "aba", "vol", DRIVER);
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let b = va_name("vol", DRIVER, "node-b");
+    // A's creates fail BEFORE committing: its reservation stays, idle.
+    let failed = server.fail_creates_of(VA_GROUP, VA_RESOURCE, &a, CreateFault::Before);
+    // B's GET of A's attachment reads it (absent: 404) and is held.
+    let (b_read, deliver) = server.pause_get_response(VA_GROUP, VA_RESOURCE, &a);
+    // The `500` would otherwise fence takeovers (R4 P1-4): this test isolates
+    // the attempt-generation check, so the fence is disabled.
+    let mut cfg = ad_config();
+    cfg.ambiguous_create_fence = Duration::ZERO;
+    let h = start(&server, cfg).await;
+    server.create_now(pod_on("aba", "first", &["vol"], FAKE_NODE));
+    eventually(&server, "aba", "A's first create failed", || {
+        failed.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    server.create_now(pod_on("aba", "second", &["vol"], "node-b"));
+    tokio::time::timeout(Duration::from_secs(20), b_read.notified())
+        .await
+        .expect("B's GET read A's attachment as absent (404)");
+    assert!(server.get::<VolumeAttachment>("", &a).is_none());
+    // A retries (new attempt generation) and commits before B's stale
+    // `404` arrives.
+    server.clear_create_faults();
+    eventually(&server, "aba", "A's retry committed", || {
+        server.get::<VolumeAttachment>("", &a).is_some()
+    })
+    .await;
+    deliver.notify_one();
+    consistently(
+        "B never takes over on its stale 404: one attachment ever",
+        Duration::from_millis(1500),
+        || {
+            let vas = attachments(&server);
+            vas.len() == 1 && vas.iter().all(|va| va.metadata.name == a)
+        },
+    )
+    .await;
+    assert!(server.get::<VolumeAttachment>("", &b).is_none());
+    stop(h).await;
+}
+
+/// R3 P1-4b: A's create commits on the server but its response is lost
+/// (undecodable body) -- on every attempt -- and the informer has not seen
+/// A's attachment. A keeps its (idle) reservation, so worker B must do a
+/// live `GET`, sees A's attachment (`200`) and never creates a second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ambiguous_create_failure_keeps_the_reservation() {
+    let server = FakeServer::new();
+    make_ns(&server, "amb").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "amb", "vol", DRIVER);
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let b = va_name("vol", DRIVER, "node-b");
+    let h = start(&server, ad_config()).await;
+    // The attachment informer lags for the whole race.
+    server.hold_watch_events(VA_GROUP, VA_RESOURCE);
+    let lost = server.fail_creates_of(VA_GROUP, VA_RESOURCE, &a, CreateFault::LoseResponse);
+    server.create_now(pod_on("amb", "first", &["vol"], FAKE_NODE));
+    eventually(
+        &server,
+        "amb",
+        "A's create committed, response lost",
+        || lost.load(Ordering::SeqCst) >= 1 && server.get::<VolumeAttachment>("", &a).is_some(),
+    )
+    .await;
+    server.create_now(pod_on("amb", "second", &["vol"], "node-b"));
+    eventually(&server, "amb", "B did a live GET of A's attachment", || {
+        server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1
+    })
+    .await;
+    consistently(
+        "B never creates a second attachment",
+        Duration::from_millis(2000),
+        || {
+            let vas = attachments(&server);
+            vas.len() == 1 && vas.iter().all(|va| va.metadata.name == a)
+        },
+    )
+    .await;
+    assert!(server.get::<VolumeAttachment>("", &b).is_none());
+    server.clear_create_faults();
+    server.release_watch_events(VA_GROUP, VA_RESOURCE);
+    consistently(
+        "still one attachment once the informer catches up",
+        Duration::from_millis(600),
+        || attachments(&server).len() == 1,
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R3 P1-2a: a detach DELETE that the server applied but answered with a
+/// lost response (`500`), and one answered `404` (already gone), are both
+/// recorded as deleting: while the informer still shows the old
+/// attachments `attached: true`, new pods wanting the volumes never make
+/// the controller re-advertise them in `Node.status.volumesAttached`; once
+/// the informer catches up, new incarnations are attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ambiguous_or_404_delete_is_never_readvertised() {
+    let server = FakeServer::new();
+    make_ns(&server, "del").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "del", "v404", DRIVER);
+    bound_pair(&server, "del", "vamb", DRIVER);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_on("del", "app1", &["v404"], FAKE_NODE));
+    server.create_now(pod_on("del", "app2", &["vamb"], FAKE_NODE));
+    let (n404, namb) = (
+        va_name("v404", DRIVER, FAKE_NODE),
+        va_name("vamb", DRIVER, FAKE_NODE),
+    );
+    eventually(&server, "del", "both attachments created", || {
+        let vas = attachments(&server);
+        [&n404, &namb]
+            .iter()
+            .all(|n| vas.iter().any(|va| va.metadata.name == **n))
+    })
+    .await;
+    mark_attached(&server, &n404);
+    mark_attached(&server, &namb);
+    let (u404, uamb) = (unique_of("v404"), unique_of("vamb"));
+    eventually(&server, "del", "both reported attached", || {
+        node_attached(&server, FAKE_NODE, &u404) && node_attached(&server, FAKE_NODE, &uamb)
+    })
+    .await;
+    let uid_of = |n: &str| server.get::<VolumeAttachment>("", n).unwrap().metadata.uid;
+    let (old404, oldamb) = (uid_of(&n404), uid_of(&namb));
+    // From here the attachment informer lags (still `attached: true`).
+    server.hold_watch_events(VA_GROUP, VA_RESOURCE);
+    // v404: someone else deletes it just before our DELETE lands -> 404.
+    let gone = n404.clone();
+    server.on_write(VA_GROUP, VA_RESOURCE, &n404, move |s| {
+        s.delete_now::<VolumeAttachment>("", &gone);
+    });
+    // vamb: our DELETE is applied, its response is lost (500).
+    server.lose_delete_response(VA_GROUP, VA_RESOURCE, &namb);
+    server.delete_now::<Pod>("del", "app1");
+    server.delete_now::<Pod>("del", "app2");
+    eventually(&server, "del", "both deleted and withdrawn", || {
+        server.get::<VolumeAttachment>("", &n404).is_none()
+            && server.get::<VolumeAttachment>("", &namb).is_none()
+            && !node_attached(&server, FAKE_NODE, &u404)
+            && !node_attached(&server, FAKE_NODE, &uamb)
+    })
+    .await;
+    server.clear_node_reports();
+    server.create_now(pod_on("del", "again1", &["v404"], FAKE_NODE));
+    server.create_now(pod_on("del", "again2", &["vamb"], FAKE_NODE));
+    consistently(
+        "old attachments never re-advertised (lagging informer)",
+        Duration::from_millis(1500),
+        || !node_attached(&server, FAKE_NODE, &u404) && !node_attached(&server, FAKE_NODE, &uamb),
+    )
+    .await;
+    let reports = server.node_reports(FAKE_NODE);
+    assert!(
+        reports
+            .iter()
+            .all(|r| !r.contains(&u404) && !r.contains(&uamb)),
+        "re-advertised: {reports:?}"
+    );
+    server.release_watch_events(VA_GROUP, VA_RESOURCE);
+    eventually(&server, "del", "re-attached as new incarnations", || {
+        [(&n404, &old404), (&namb, &oldamb)].iter().all(|(n, old)| {
+            server
+                .get::<VolumeAttachment>("", n)
+                .is_some_and(|va| va.metadata.uid != **old)
+        })
+    })
+    .await;
+    stop(h).await;
+}
+
+/// R3 P1-2b: node A's sync snapshots its attachments -- including X, whose
+/// DELETE A issued (finalizer-held, informer lagging) -- and parks on an
+/// unrelated volume's create. X then goes away, the informer observes it,
+/// and node B runs a full sync. When A resumes, it never re-advertises X
+/// from its older snapshot: B never prunes A's deleting record, and A
+/// reports from a fresh snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_snapshot_never_readvertises_a_deleted_attachment() {
+    let server = FakeServer::new();
+    make_ns(&server, "snap").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "snap", "vx", DRIVER);
+    bound_pair(&server, "snap", "vy", DRIVER);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_on("snap", "ax", &["vx"], FAKE_NODE));
+    let x = va_name("vx", DRIVER, FAKE_NODE);
+    let y = va_name("vy", DRIVER, FAKE_NODE);
+    eventually(&server, "snap", "X created", || {
+        server.get::<VolumeAttachment>("", &x).is_some()
+    })
+    .await;
+    let mut va = server.get::<VolumeAttachment>("", &x).unwrap();
+    va.metadata.finalizers = vec!["external-attacher/csi-example-com".to_owned()];
+    server.update_now(va);
+    mark_attached(&server, &x);
+    let ux = unique_of("vx");
+    eventually(&server, "snap", "X reported attached", || {
+        node_attached(&server, FAKE_NODE, &ux)
+    })
+    .await;
+    // The attachment informer lags: X's deletionTimestamp is not seen.
+    server.hold_watch_events(VA_GROUP, VA_RESOURCE);
+    server.delete_now::<Pod>("snap", "ax");
+    eventually(&server, "snap", "X withdrawn, DELETE issued", || {
+        server
+            .get::<VolumeAttachment>("", &x)
+            .is_some_and(|va| va.metadata.deletion_timestamp.is_some())
+            && !node_attached(&server, FAKE_NODE, &ux)
+    })
+    .await;
+    server.clear_node_reports();
+    // A's next sync snapshots X (stale) and parks on Y's create.
+    let (entered, release) = server.pause_create(VA_GROUP, VA_RESOURCE);
+    server.create_now(pod_on("snap", "ay", &["vy"], FAKE_NODE));
+    tokio::time::timeout(Duration::from_secs(20), entered.notified())
+        .await
+        .expect("A parked on Y's create");
+    // X goes away; the informer observes it.
+    let mut va = server.get::<VolumeAttachment>("", &x).unwrap();
+    va.metadata.finalizers.clear();
+    server.update_now(va);
+    assert!(server.get::<VolumeAttachment>("", &x).is_none());
+    server.release_watch_events(VA_GROUP, VA_RESOURCE);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Node B runs a full sync (its stale report entry makes it observable).
+    let mut nb = server.get::<Node>("", "node-b").unwrap();
+    nb.status.volumes_attached = vec![rk_api_core::AttachedVolume {
+        name: csi_unique_volume_name("other.example.com", "stale"),
+        device_path: String::new(),
+    }];
+    server.update_status_now(nb);
+    eventually(&server, "snap", "node B synced", || {
+        server.node_reports("node-b").iter().any(Vec::is_empty)
+    })
+    .await;
+    release.notify_one();
+    eventually(&server, "snap", "Y created", || {
+        server.get::<VolumeAttachment>("", &y).is_some()
+    })
+    .await;
+    consistently(
+        "X never re-advertised on node A",
+        Duration::from_millis(1000),
+        || !node_attached(&server, FAKE_NODE, &ux),
+    )
+    .await;
+    let reports = server.node_reports(FAKE_NODE);
+    assert!(
+        reports.iter().all(|r| !r.contains(&ux)),
+        "node A re-advertised the deleted X: {reports:?}"
+    );
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Astra 6.2 R4 regressions
+// ---------------------------------------------------------------------------
+
+/// Flips `node`'s `Ready` condition, keeping the rest of its status.
+fn set_ready(server: &FakeServer, node: &str, ready: bool) {
+    let mut n = server.get::<Node>("", node).unwrap();
+    for c in &mut n.status.conditions {
+        if c.type_ == "Ready" {
+            if ready { "True" } else { "False" }.clone_into(&mut c.status);
+        }
+    }
+    server.update_status_now(n);
+}
+
+fn uid_of(server: &FakeServer, name: &str) -> Option<String> {
+    server
+        .get::<VolumeAttachment>("", name)
+        .map(|va| va.metadata.uid)
+}
+
+/// `VolumeAttachment` of volume `vol` on `node`, as the controller creates
+/// it (not attached).
+fn va_for(vol: &str, node: &str) -> VolumeAttachment {
+    VolumeAttachment {
+        metadata: meta("", &va_name(vol, DRIVER, node)),
+        spec: rk_api_storage::VolumeAttachmentSpec {
+            attacher: DRIVER.to_owned(),
+            source: rk_api_storage::VolumeAttachmentSource {
+                persistent_volume_name: Some(vol.to_owned()),
+                inline_volume_spec: None,
+            },
+            node_name: node.to_owned(),
+        },
+        ..VolumeAttachment::default()
+    }
+}
+
+/// R4 P1-1: a force-detach DELETE (node unready past the unmount timeout)
+/// that fails with `500` is never retried blindly once the node recovered
+/// with the volume still in `volumesInUse` (one volume per node, so each
+/// node's sync is independent):
+///
+/// * `keep`: the `500` did NOT commit. The retry sends no DELETE; a live
+///   `GET` sees the same UID without `deletionTimestamp`, the deleting
+///   record is dropped, and the mounted volume stays attached (re-reported
+///   in `volumesAttached`) -- never detached from the healthy node.
+/// * `gone`: the `500` DID commit (informer lagging). The live `GET` reads
+///   `404`: the record stays and the deleted attachment is never
+///   re-advertised.
+///
+/// A `500` is unanswered (the DELETE may still commit): the live `GET`
+/// only happens once the (here shortened, real-time) resolve fence
+/// elapsed; see `unanswered_delete_fences_resolution_until_it_can_no_longer_commit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_retry_never_bypasses_live_eligibility() {
+    let server = FakeServer::new();
+    make_ns(&server, "elig").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "elig", "keep", DRIVER);
+    bound_pair(&server, "elig", "gone", DRIVER);
+    let mut cfg = ad_config();
+    cfg.ambiguous_create_fence = Duration::from_millis(1500);
+    let h = start(&server, cfg).await;
+    server.create_now(pod_on("elig", "app1", &["keep"], FAKE_NODE));
+    server.create_now(pod_on("elig", "app2", &["gone"], "node-b"));
+    let (keep, gone) = (
+        va_name("keep", DRIVER, FAKE_NODE),
+        va_name("gone", DRIVER, "node-b"),
+    );
+    eventually(&server, "elig", "both attachments created", || {
+        uid_of(&server, &keep).is_some() && uid_of(&server, &gone).is_some()
+    })
+    .await;
+    mark_attached(&server, &keep);
+    mark_attached(&server, &gone);
+    let (ukeep, ugone) = (unique_of("keep"), unique_of("gone"));
+    eventually(&server, "elig", "both reported attached", || {
+        node_attached(&server, FAKE_NODE, &ukeep) && node_attached(&server, "node-b", &ugone)
+    })
+    .await;
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&ukeep));
+    set_in_use(&server, "node-b", std::slice::from_ref(&ugone));
+    let keep_uid = uid_of(&server, &keep).unwrap();
+    // From here the attachment informer lags.
+    server.hold_watch_events(VA_GROUP, VA_RESOURCE);
+    // keep: every DELETE fails with `500` before applying.
+    let keep_500 = server.fail_deletes_of(VA_GROUP, VA_RESOURCE, &keep, DeleteFault::Before);
+    // gone: the DELETE is applied, its response lost (`500`).
+    server.lose_delete_response(VA_GROUP, VA_RESOURCE, &gone);
+    // The nodes go unhealthy with the volumes mounted; the pods go.
+    set_ready(&server, FAKE_NODE, false);
+    set_ready(&server, "node-b", false);
+    server.delete_now::<Pod>("elig", "app1");
+    server.delete_now::<Pod>("elig", "app2");
+    eventually(
+        &server,
+        "elig",
+        "force detach: both withdrawn, keep's DELETE failed, gone deleted",
+        || {
+            keep_500.load(Ordering::SeqCst) >= 1
+                && uid_of(&server, &gone).is_none()
+                && !node_attached(&server, FAKE_NODE, &ukeep)
+                && !node_attached(&server, "node-b", &ugone)
+        },
+    )
+    .await;
+    server.clear_node_reports();
+    // The nodes recover; the kubelets still report the volumes in use.
+    set_ready(&server, FAKE_NODE, true);
+    set_ready(&server, "node-b", true);
+    eventually(
+        &server,
+        "elig",
+        "the retries resolve through live GETs, not DELETEs",
+        || {
+            server.gets_of(VA_GROUP, VA_RESOURCE, &keep) >= 1
+                && server.gets_of(VA_GROUP, VA_RESOURCE, &gone) >= 1
+        },
+    )
+    .await;
+    // From now on a DELETE of keep would succeed: none may be sent.
+    server.clear_delete_faults();
+    let keep_deletes = server.deletes_of(VA_GROUP, VA_RESOURCE, &keep);
+    eventually(&server, "elig", "mounted keep re-reported attached", || {
+        node_attached(&server, FAKE_NODE, &ukeep)
+    })
+    .await;
+    consistently(
+        "mounted keep never detached from the recovered node; gone never re-advertised",
+        Duration::from_millis(1500),
+        || {
+            uid_of(&server, &keep).as_ref() == Some(&keep_uid)
+                && server.deletes_of(VA_GROUP, VA_RESOURCE, &keep) == keep_deletes
+                && node_attached(&server, FAKE_NODE, &ukeep)
+                && !node_attached(&server, "node-b", &ugone)
+        },
+    )
+    .await;
+    let reports = server.node_reports("node-b");
+    assert!(
+        reports.iter().all(|r| !r.contains(&ugone)),
+        "re-advertised the deleted attachment: {reports:?}"
+    );
+    server.release_watch_events(VA_GROUP, VA_RESOURCE);
+    stop(h).await;
+}
+
+/// R4 P1-2: a detach DELETE commits but its response is lost; the
+/// informer keeps showing the old incarnation `attached: true`. The retry
+/// is then rejected -- `409` (a same-name replacement with another UID
+/// exists: `repl` on node A) or `403` (`forb` on node B). Neither drops
+/// the old incarnation's deleting record: when new pods want the volumes
+/// again, the old attachments are never re-advertised, and the
+/// replacement is never deleted. Once the informer catches up, the
+/// volumes attach normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_delete_retry_keeps_the_deleting_record() {
+    let server = FakeServer::new();
+    make_ns(&server, "rej").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "rej", "repl", DRIVER);
+    bound_pair(&server, "rej", "forb", DRIVER);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_on("rej", "app1", &["repl"], FAKE_NODE));
+    server.create_now(pod_on("rej", "app2", &["forb"], "node-b"));
+    let (repl, forb) = (
+        va_name("repl", DRIVER, FAKE_NODE),
+        va_name("forb", DRIVER, "node-b"),
+    );
+    eventually(&server, "rej", "both attachments created", || {
+        uid_of(&server, &repl).is_some() && uid_of(&server, &forb).is_some()
+    })
+    .await;
+    mark_attached(&server, &repl);
+    mark_attached(&server, &forb);
+    let (urepl, uforb) = (unique_of("repl"), unique_of("forb"));
+    eventually(&server, "rej", "both reported attached", || {
+        node_attached(&server, FAKE_NODE, &urepl) && node_attached(&server, "node-b", &uforb)
+    })
+    .await;
+    let forb_uid = uid_of(&server, &forb).unwrap();
+    // From here the attachment informer lags (old incarnations attached).
+    server.hold_watch_events(VA_GROUP, VA_RESOURCE);
+    server.lose_delete_response(VA_GROUP, VA_RESOURCE, &repl);
+    server.lose_delete_response(VA_GROUP, VA_RESOURCE, &forb);
+    server.delete_now::<Pod>("rej", "app1");
+    server.delete_now::<Pod>("rej", "app2");
+    eventually(
+        &server,
+        "rej",
+        "both deleted (responses lost), retried, withdrawn",
+        || {
+            uid_of(&server, &repl).is_none()
+                && uid_of(&server, &forb).is_none()
+                && server.deletes_of(VA_GROUP, VA_RESOURCE, &repl) >= 2
+                && server.deletes_of(VA_GROUP, VA_RESOURCE, &forb) >= 2
+                && !node_attached(&server, FAKE_NODE, &urepl)
+                && !node_attached(&server, "node-b", &uforb)
+        },
+    )
+    .await;
+    // repl: a same-name replacement (new UID) appears on the server.
+    let replacement = server.create_now(va_for("repl", FAKE_NODE));
+    let repl_uid = replacement.metadata.uid;
+    // forb: every further DELETE is rejected with `403`.
+    let forb_403 = server.fail_deletes_of(VA_GROUP, VA_RESOURCE, &forb, DeleteFault::Forbidden);
+    server.clear_node_reports();
+    let repl_deletes = server.deletes_of(VA_GROUP, VA_RESOURCE, &repl);
+    // Node writes re-sync both nodes: their retries are rejected.
+    set_in_use(&server, FAKE_NODE, &[]);
+    set_in_use(&server, "node-b", &[]);
+    eventually(&server, "rej", "retries rejected (409 / 403)", || {
+        server.deletes_of(VA_GROUP, VA_RESOURCE, &repl) > repl_deletes
+            && forb_403.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    // New pods want both volumes again on the same nodes.
+    server.create_now(pod_on("rej", "again1", &["repl"], FAKE_NODE));
+    server.create_now(pod_on("rej", "again2", &["forb"], "node-b"));
+    consistently(
+        "old incarnations never re-advertised; replacement never deleted",
+        Duration::from_millis(1500),
+        || {
+            !node_attached(&server, FAKE_NODE, &urepl)
+                && !node_attached(&server, "node-b", &uforb)
+                && uid_of(&server, &repl).as_ref() == Some(&repl_uid)
+        },
+    )
+    .await;
+    let reports = [
+        server.node_reports(FAKE_NODE),
+        server.node_reports("node-b"),
+    ];
+    assert!(
+        reports
+            .iter()
+            .flatten()
+            .all(|r| !r.contains(&urepl) && !r.contains(&uforb)),
+        "re-advertised a deleted incarnation: {reports:?}"
+    );
+    // The informer catches up: the replacement is attached and reported,
+    // and forb is re-created as a new incarnation.
+    server.clear_delete_faults();
+    server.release_watch_events(VA_GROUP, VA_RESOURCE);
+    mark_attached(&server, &repl);
+    eventually(&server, "rej", "replacement reported attached", || {
+        node_attached(&server, FAKE_NODE, &urepl)
+    })
+    .await;
+    eventually(
+        &server,
+        "rej",
+        "forb re-attached as a new incarnation",
+        || uid_of(&server, &forb).is_some_and(|u| u != forb_uid),
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R4 P1-3: A's first create commits but its response is lost; while the
+/// informer lags, A's retry is rejected (`403`). That rejection never
+/// releases A's reservation (an earlier attempt may have committed): B
+/// must do a live `GET`, sees A's attachment and never creates a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_create_retry_after_ambiguous_attempt_keeps_the_reservation() {
+    let server = FakeServer::new();
+    make_ns(&server, "rcr").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "rcr", "vol", DRIVER);
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let b = va_name("vol", DRIVER, "node-b");
+    let h = start(&server, ad_config()).await;
+    server.hold_watch_events(VA_GROUP, VA_RESOURCE);
+    let lost = server.fail_creates_of(VA_GROUP, VA_RESOURCE, &a, CreateFault::LoseResponse);
+    server.create_now(pod_on("rcr", "first", &["vol"], FAKE_NODE));
+    eventually(
+        &server,
+        "rcr",
+        "A's create committed, response lost",
+        || lost.load(Ordering::SeqCst) >= 1 && uid_of(&server, &a).is_some(),
+    )
+    .await;
+    // A's retries are now rejected (the latest fault wins).
+    let rejected = server.fail_creates_of(VA_GROUP, VA_RESOURCE, &a, CreateFault::Forbidden);
+    eventually(&server, "rcr", "A's retry rejected with 403", || {
+        rejected.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    server.create_now(pod_on("rcr", "second", &["vol"], "node-b"));
+    eventually(&server, "rcr", "B did a live GET of A's attachment", || {
+        server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1
+    })
+    .await;
+    consistently(
+        "B never creates a second attachment",
+        Duration::from_millis(2000),
+        || {
+            let vas = attachments(&server);
+            vas.len() == 1 && vas.iter().all(|va| va.metadata.name == a)
+        },
+    )
+    .await;
+    assert!(uid_of(&server, &b).is_none());
+    server.clear_create_faults();
+    server.release_watch_events(VA_GROUP, VA_RESOURCE);
+    consistently(
+        "still one attachment once the informer catches up",
+        Duration::from_millis(600),
+        || attachments(&server).len() == 1,
+    )
+    .await;
+    stop(h).await;
+}
+
+/// Shared setup of the R4 P1-4 tests on a deterministic controller clock:
+/// A's create of `vol` times out on the client while the server has not
+/// committed it (the POST may still be processed), then A's pod goes away
+/// and B's pod wants the volume. Returns `(handle, clock, a, b)`.
+async fn unanswered_create_then_move_to_b(
+    server: &FakeServer,
+    ns: &str,
+) -> (
+    rk_controller_manager::ManagerHandle,
+    Arc<ManualRuntimeClock>,
+    String,
+    String,
+) {
+    make_ns(server, ns).await;
+    put_node(server, FAKE_NODE, "z1", true);
+    put_node(server, "node-b", "z1", true);
+    bound_pair(server, ns, "vol", DRIVER);
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let b = va_name("vol", DRIVER, "node-b");
+    let clock = ManualRuntimeClock::paused();
+    let mut cfg = ad_config();
+    cfg.clock = RuntimeClock::Manual(Arc::clone(&clock));
+    assert_eq!(cfg.ambiguous_create_fence, DEFAULT_AMBIGUOUS_CREATE_FENCE);
+    let h = start(server, cfg).await;
+    let timeouts = server.fail_creates_of(VA_GROUP, VA_RESOURCE, &a, CreateFault::Timeout);
+    server.create_now(pod_on(ns, "first", &["vol"], FAKE_NODE));
+    eventually(server, ns, "A's create timed out (not committed)", || {
+        timeouts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    server.delete_now::<Pod>(ns, "first");
+    server.create_now(pod_on(ns, "second", &["vol"], "node-b"));
+    (h, clock, a, b)
+}
+
+/// R4 P1-4a: while A's unanswered create may still commit, B never takes
+/// over -- not even on a genuine live `404` (it does not even ask) --
+/// until the fence elapsed. When A's delayed POST then commits, there is
+/// still only one attachment, and B only attaches after A's is detached
+/// AND the fence elapsed (the detach keeps the fenced reservation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_create_fences_takeover_until_it_can_no_longer_commit() {
+    let server = FakeServer::new();
+    let (h, clock, a, b) = unanswered_create_then_move_to_b(&server, "fence").await;
+    let none_and_no_get =
+        || attachments(&server).is_empty() && server.gets_of(VA_GROUP, VA_RESOURCE, &a) == 0;
+    consistently(
+        "B stays blocked within the fence (no GET, no create)",
+        Duration::from_millis(1500),
+        none_and_no_get,
+    )
+    .await;
+    clock.advance(DEFAULT_AMBIGUOUS_CREATE_FENCE - Duration::from_secs(1));
+    consistently(
+        "still blocked one second before the fence elapses",
+        Duration::from_millis(1500),
+        none_and_no_get,
+    )
+    .await;
+    // A's delayed POST commits now.
+    server.create_now(va_for("vol", FAKE_NODE));
+    let never_both = || uid_of(&server, &a).is_none() || uid_of(&server, &b).is_none();
+    consistently(
+        "never two attachments",
+        Duration::from_millis(800),
+        never_both,
+    )
+    .await;
+    // A's (unwanted) attachment is detached; its reservation stays fenced
+    // (the detach never drops it) until the fence elapsed.
+    eventually(&server, "fence", "A's delayed attachment detached", || {
+        never_both() && uid_of(&server, &a).is_none()
+    })
+    .await;
+    consistently(
+        "B still blocked until the fence elapses",
+        Duration::from_millis(800),
+        || attachments(&server).is_empty(),
+    )
+    .await;
+    clock.advance(Duration::from_secs(1));
+    eventually(
+        &server,
+        "fence",
+        "B attached once the fence elapsed",
+        || never_both() && uid_of(&server, &a).is_none() && uid_of(&server, &b).is_some(),
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R4 P1-4b: A's unanswered create never commits. Once the fence elapsed
+/// on the controller clock, B's live `GET` -> `404` takes over cleanly and
+/// B's attachment is the only one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_create_takeover_after_the_fence_elapsed() {
+    let server = FakeServer::new();
+    let (h, clock, a, b) = unanswered_create_then_move_to_b(&server, "fenced").await;
+    consistently(
+        "B blocked while the fence holds",
+        Duration::from_millis(1000),
+        || attachments(&server).is_empty() && server.gets_of(VA_GROUP, VA_RESOURCE, &a) == 0,
+    )
+    .await;
+    clock.advance(DEFAULT_AMBIGUOUS_CREATE_FENCE);
+    eventually(&server, "fenced", "B took over after a live 404", || {
+        server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1 && uid_of(&server, &b).is_some()
+    })
+    .await;
+    consistently("only B's attachment", Duration::from_millis(600), || {
+        let vas = attachments(&server);
+        vas.len() == 1 && vas.iter().all(|va| va.metadata.name == b)
+    })
+    .await;
+    stop(h).await;
+}
+
+/// R5 P1-1: a detach DELETE ends unanswered (`500`: the server may still
+/// be processing it) and the volume is wanted again on the same node. A
+/// live `GET` would show the same UID without `deletionTimestamp`, but the
+/// outstanding DELETE may still commit against that UID: until the resolve
+/// fence elapsed (on the controller clock) no `GET` is issued, the deleting
+/// record stays and the attachment is never re-advertised in
+/// `volumesAttached`. Once it elapsed, a fresh live `GET` resolves the
+/// record and the attachment is reported again -- with no further DELETE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_delete_fences_resolution_until_it_can_no_longer_commit() {
+    let server = FakeServer::new();
+    make_ns(&server, "dfence").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "dfence", "vol", DRIVER);
+    let clock = ManualRuntimeClock::paused();
+    let mut cfg = ad_config();
+    cfg.clock = RuntimeClock::Manual(Arc::clone(&clock));
+    assert_eq!(cfg.ambiguous_create_fence, DEFAULT_AMBIGUOUS_CREATE_FENCE);
+    let h = start(&server, cfg).await;
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let u = unique_of("vol");
+    server.create_now(pod_on("dfence", "first", &["vol"], FAKE_NODE));
+    eventually(&server, "dfence", "attachment created", || {
+        uid_of(&server, &a).is_some()
+    })
+    .await;
+    mark_attached(&server, &a);
+    eventually(&server, "dfence", "reported attached", || {
+        node_attached(&server, FAKE_NODE, &u)
+    })
+    .await;
+    let uid = uid_of(&server, &a).unwrap();
+    // Every DELETE of the attachment ends with a `500` (unanswered).
+    let failed = server.fail_deletes_of(VA_GROUP, VA_RESOURCE, &a, DeleteFault::Before);
+    server.delete_now::<Pod>("dfence", "first");
+    eventually(&server, "dfence", "withdrawn, DELETE unanswered", || {
+        failed.load(Ordering::SeqCst) >= 1 && !node_attached(&server, FAKE_NODE, &u)
+    })
+    .await;
+    // The volume is wanted again on the same node.
+    server.create_now(pod_on("dfence", "second", &["vol"], FAKE_NODE));
+    server.clear_node_reports();
+    let fenced = || {
+        server.gets_of(VA_GROUP, VA_RESOURCE, &a) == 0
+            && !node_attached(&server, FAKE_NODE, &u)
+            && uid_of(&server, &a).as_ref() == Some(&uid)
+    };
+    consistently(
+        "within the fence: no resolving GET, never re-advertised",
+        Duration::from_millis(1500),
+        fenced,
+    )
+    .await;
+    let deletes = server.deletes_of(VA_GROUP, VA_RESOURCE, &a);
+    clock.advance(DEFAULT_AMBIGUOUS_CREATE_FENCE - Duration::from_secs(1));
+    // The kubelet starts using the volume (re-syncs the node).
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&u));
+    consistently(
+        "still fenced one second before it elapses",
+        Duration::from_millis(1500),
+        fenced,
+    )
+    .await;
+    assert!(
+        server
+            .node_reports(FAKE_NODE)
+            .iter()
+            .all(|r| !r.contains(&u)),
+        "re-advertised under an outstanding DELETE"
+    );
+    server.clear_delete_faults();
+    clock.advance(Duration::from_secs(1));
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&u));
+    eventually(
+        &server,
+        "dfence",
+        "fresh live GET resolves the record; re-reported",
+        || server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1 && node_attached(&server, FAKE_NODE, &u),
+    )
+    .await;
+    consistently(
+        "the same incarnation stays attached; no further DELETE",
+        Duration::from_millis(800),
+        || {
+            uid_of(&server, &a).as_ref() == Some(&uid)
+                && node_attached(&server, FAKE_NODE, &u)
+                && server.deletes_of(VA_GROUP, VA_RESOURCE, &a) == deletes
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R5 P1-4: A's first create times out (fencing the handle: the POST may
+/// still commit), A's retry succeeds, then A's pod goes away and A's
+/// attachment is detached and observed gone. The detach never drops A's
+/// fenced reservation: B's pod wanting the same RWO volume stays blocked
+/// (zero attachments, not even a `GET`) until the fence elapsed on the
+/// controller clock; only then does B's live `GET` -> `404` take over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detach_keeps_a_fenced_reservation_until_the_fence_elapsed() {
+    let server = FakeServer::new();
+    make_ns(&server, "rfence").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "rfence", "vol", DRIVER);
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let b = va_name("vol", DRIVER, "node-b");
+    let clock = ManualRuntimeClock::paused();
+    let mut cfg = ad_config();
+    cfg.clock = RuntimeClock::Manual(Arc::clone(&clock));
+    assert_eq!(cfg.ambiguous_create_fence, DEFAULT_AMBIGUOUS_CREATE_FENCE);
+    let h = start(&server, cfg).await;
+    let timeouts = server.fail_creates_of(VA_GROUP, VA_RESOURCE, &a, CreateFault::Timeout);
+    server.create_now(pod_on("rfence", "first", &["vol"], FAKE_NODE));
+    eventually(&server, "rfence", "A's first create timed out", || {
+        timeouts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    server.clear_create_faults();
+    eventually(
+        &server,
+        "rfence",
+        "A's retry created the attachment",
+        || uid_of(&server, &a).is_some(),
+    )
+    .await;
+    server.delete_now::<Pod>("rfence", "first");
+    eventually(
+        &server,
+        "rfence",
+        "A's attachment detached and gone",
+        || attachments(&server).is_empty() && server.deletes_of(VA_GROUP, VA_RESOURCE, &a) >= 1,
+    )
+    .await;
+    // Let the informer observe the deletion before B wants the volume.
+    consistently(
+        "A's attachment stays gone",
+        Duration::from_millis(300),
+        || attachments(&server).is_empty(),
+    )
+    .await;
+    server.create_now(pod_on("rfence", "second", &["vol"], "node-b"));
+    let blocked =
+        || attachments(&server).is_empty() && server.gets_of(VA_GROUP, VA_RESOURCE, &a) == 0;
+    consistently(
+        "B blocked within the fence: zero attachments, no GET",
+        Duration::from_millis(1500),
+        blocked,
+    )
+    .await;
+    clock.advance(DEFAULT_AMBIGUOUS_CREATE_FENCE - Duration::from_secs(1));
+    consistently(
+        "still blocked one second before the fence elapses",
+        Duration::from_millis(1500),
+        blocked,
+    )
+    .await;
+    clock.advance(Duration::from_secs(1));
+    eventually(&server, "rfence", "B took over after a live 404", || {
+        server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1 && uid_of(&server, &b).is_some()
+    })
+    .await;
+    consistently("only B's attachment", Duration::from_millis(600), || {
+        let vas = attachments(&server);
+        vas.len() == 1 && vas.iter().all(|va| va.metadata.name == b)
+    })
+    .await;
+    stop(h).await;
+}

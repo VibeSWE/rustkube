@@ -10,10 +10,14 @@ use core::ops::{Deref, DerefMut};
 
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_coordination::Lease;
-use rk_api_core::{ConfigMap, Namespace, Node, Pod, Secret, Service, ServiceAccount};
+use rk_api_core::{
+    ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service,
+    ServiceAccount,
+};
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -128,6 +132,61 @@ api_kind!(
     "EndpointSlice",
     "endpointslices",
     true
+);
+
+api_kind!(
+    PersistentVolume,
+    "",
+    "v1",
+    "v1",
+    "PersistentVolume",
+    "persistentvolumes",
+    false
+);
+api_kind!(
+    PersistentVolumeClaim,
+    "",
+    "v1",
+    "v1",
+    "PersistentVolumeClaim",
+    "persistentvolumeclaims",
+    true
+);
+api_kind!(
+    StorageClass,
+    "storage.k8s.io",
+    "v1",
+    "storage.k8s.io/v1",
+    "StorageClass",
+    "storageclasses",
+    false
+);
+api_kind!(
+    CSINode,
+    "storage.k8s.io",
+    "v1",
+    "storage.k8s.io/v1",
+    "CSINode",
+    "csinodes",
+    false
+);
+api_kind!(
+    CSIDriver,
+    "storage.k8s.io",
+    "v1",
+    "storage.k8s.io/v1",
+    "CSIDriver",
+    "csidrivers",
+    false
+);
+api_kind!(
+    VolumeAttachment,
+    "storage.k8s.io",
+    "v1",
+    "storage.k8s.io/v1",
+    "VolumeAttachment",
+    "volumeattachments",
+    false
 );
 
 /// Zero-cost [`ResourceObject`] newtype over a generated [`ApiKind`] struct.

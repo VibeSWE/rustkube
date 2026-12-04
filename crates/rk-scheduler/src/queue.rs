@@ -127,8 +127,22 @@ impl ClusterEvent {
     /// moved to another node, or the nominated pod was deleted / replaced:
     /// the capacity it reserved in the two-pass nominated Filter is free.
     pub const NOMINATED_POD_REMOVED: Self = Self(1 << 9);
+    /// `PersistentVolumeClaim/Add|Update`.
+    pub const PVC_CHANGE: Self = Self(1 << 10);
+    /// `PersistentVolume/Add|Update|Delete`.
+    pub const PV_CHANGE: Self = Self(1 << 11);
+    /// `StorageClass/Add|Update`.
+    pub const STORAGE_CLASS_CHANGE: Self = Self(1 << 12);
+    /// `CSINode/Add|Update`.
+    pub const CSI_NODE_CHANGE: Self = Self(1 << 13);
+    /// `CSIDriver/Add|Update`.
+    pub const CSI_DRIVER_CHANGE: Self = Self(1 << 14);
+    /// `CSIStorageCapacity/Add|Update`.
+    pub const CSI_CAPACITY_CHANGE: Self = Self(1 << 15);
+    /// `VolumeAttachment/Delete`: a CSI attach slot on the node was freed.
+    pub const VOLUME_ATTACHMENT_DELETE: Self = Self(1 << 16);
     /// Every event (`UnschedulableTimeout` / explicit flush).
-    pub const ALL: Self = Self((1 << 10) - 1);
+    pub const ALL: Self = Self((1 << 17) - 1);
 
     /// Union.
     #[must_use]
@@ -201,6 +215,28 @@ pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
                 | ClusterEvent::POD_DELETE.0
                 | ClusterEvent::NAMESPACE.0
                 | ClusterEvent::NOMINATED_POD_REMOVED.0
+        }
+        // `volumebinding.EventsToRegister`.
+        Plugin::VolumeBinding => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::NODE_LABEL.0
+                | ClusterEvent::NODE_TAINT.0
+                | ClusterEvent::PVC_CHANGE.0
+                | ClusterEvent::PV_CHANGE.0
+                | ClusterEvent::STORAGE_CLASS_CHANGE.0
+                | ClusterEvent::CSI_NODE_CHANGE.0
+                | ClusterEvent::CSI_DRIVER_CHANGE.0
+                | ClusterEvent::CSI_CAPACITY_CHANGE.0
+        }
+        // `nodevolumelimits.CSILimits.EventsToRegister`.
+        // (+ `VolumeAttachment/Delete`: attachments occupy slots too.)
+        Plugin::NodeVolumeLimits => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::POD_DELETE.0
+                | ClusterEvent::PVC_CHANGE.0
+                | ClusterEvent::PV_CHANGE.0
+                | ClusterEvent::CSI_NODE_CHANGE.0
+                | ClusterEvent::VOLUME_ATTACHMENT_DELETE.0
         }
     };
     ClusterEvent(e)

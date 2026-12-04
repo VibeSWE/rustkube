@@ -53,6 +53,7 @@ use std::time::Duration;
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_core::{ConfigMap, Namespace, Node, Pod, Secret, Service, ServiceAccount};
 use rk_api_discovery::EndpointSlice;
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use rk_client_api::{GroupVersionResource, Identity, RequestContext, ResourceObject, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
@@ -76,6 +77,11 @@ use crate::resource::{ApiKind, Kube};
 use crate::rootca::RootCaPublisher;
 use crate::serviceaccount::ServiceAccountController;
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
+use crate::storage::{
+    AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
+    PvcObj, PvcProtectionController,
+};
 use crate::util::ControllerContext;
 
 /// Controllers the manager can run (upstream `--controllers` names).
@@ -95,11 +101,38 @@ pub enum ControllerName {
     RootCaPublisher,
     /// `garbage-collector`.
     GarbageCollector,
+    /// `persistentvolume-binder` (Track 09; opt-in, see [`Self::DEFAULT`]).
+    PersistentVolumeBinder,
+    /// `persistentvolumeclaim-protection` (Track 09; opt-in).
+    PvcProtection,
+    /// `persistentvolume-protection` (Track 09; opt-in).
+    PvProtection,
+    /// `persistentvolume-attach-detach` (Track 09; opt-in).
+    AttachDetach,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
+        Self::ReplicaSet,
+        Self::Deployment,
+        Self::EndpointSlice,
+        Self::Namespace,
+        Self::ServiceAccount,
+        Self::RootCaPublisher,
+        Self::GarbageCollector,
+        Self::PersistentVolumeBinder,
+        Self::PvcProtection,
+        Self::PvProtection,
+        Self::AttachDetach,
+    ];
+
+    /// Controllers enabled by default and by `--controllers=*`. The Track 09
+    /// storage controllers are opt-in (named explicitly): the binder and the
+    /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
+    /// server without the storage group cannot serve (their caches would
+    /// never sync).
+    pub const DEFAULT: [Self; 7] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -108,6 +141,18 @@ impl ControllerName {
         Self::RootCaPublisher,
         Self::GarbageCollector,
     ];
+
+    /// `true` for the Track 09 storage controllers.
+    #[must_use]
+    pub const fn is_storage(self) -> bool {
+        matches!(
+            self,
+            Self::PersistentVolumeBinder
+                | Self::PvcProtection
+                | Self::PvProtection
+                | Self::AttachDetach
+        )
+    }
 
     /// Upstream controller name.
     #[must_use]
@@ -120,6 +165,10 @@ impl ControllerName {
             Self::ServiceAccount => "serviceaccount-controller",
             Self::RootCaPublisher => "root-ca-certificate-publisher-controller",
             Self::GarbageCollector => "garbage-collector-controller",
+            Self::PersistentVolumeBinder => "persistentvolume-binder-controller",
+            Self::PvcProtection => "persistentvolumeclaim-protection-controller",
+            Self::PvProtection => "persistentvolume-protection-controller",
+            Self::AttachDetach => "persistentvolume-attach-detach-controller",
         }
     }
 
@@ -165,6 +214,14 @@ pub struct ControllerManagerConfig {
     /// Upper bound on draining a controller once its leadership term is lost
     /// (lease loss or shutdown); work still running afterwards is aborted.
     pub lease_shutdown_grace: Duration,
+    /// Attach/detach controller: how long a volume still in use on a
+    /// not-`Ready` node may block its detach before it is forced.
+    pub max_wait_for_unmount: Duration,
+    /// Attach/detach controller: how long a single-node volume's
+    /// reservation refuses takeover after its `VolumeAttachment` create
+    /// ended without a server answer (the POST may still commit); measured
+    /// on [`Self::clock`].
+    pub ambiguous_create_fence: Duration,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -173,7 +230,7 @@ pub const DEFAULT_LEASE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 impl Default for ControllerManagerConfig {
     fn default() -> Self {
         Self {
-            controllers: ControllerName::ALL.to_vec(),
+            controllers: ControllerName::DEFAULT.to_vec(),
             workers: 2,
             root_ca_pem: None,
             dry_run: false,
@@ -184,6 +241,8 @@ impl Default for ControllerManagerConfig {
             request: RequestContext::new(Identity::kube_controller_manager()),
             registry: ResourceRegistry::builtin(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
+            max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
+            ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
         }
     }
 }
@@ -269,8 +328,8 @@ fn parse_bool(flag: &str, v: Option<&str>) -> Result<bool, ControllerError> {
     }
 }
 
-/// Upstream `--controllers` semantics: `*` enables the defaults, `name`
-/// enables, `-name` disables.
+/// Upstream `--controllers` semantics: `*` enables the defaults
+/// ([`ControllerName::DEFAULT`]), `name` enables, `-name` disables.
 fn parse_controllers(v: &str) -> Result<Vec<ControllerName>, ControllerError> {
     let mut enabled: Vec<ControllerName> = Vec::new();
     let mut disabled: Vec<ControllerName> = Vec::new();
@@ -291,7 +350,10 @@ fn parse_controllers(v: &str) -> Result<Vec<ControllerName>, ControllerError> {
     }
     Ok(ControllerName::ALL
         .into_iter()
-        .filter(|c| (star || enabled.contains(c)) && !disabled.contains(c))
+        .filter(|c| {
+            ((star && ControllerName::DEFAULT.contains(c)) || enabled.contains(c))
+                && !disabled.contains(c)
+        })
         .collect())
 }
 
@@ -504,23 +566,88 @@ struct Informers {
     sas: SharedIndexInformer<Kube<ServiceAccount>>,
     cms: SharedIndexInformer<Kube<ConfigMap>>,
     secrets: SharedIndexInformer<Kube<Secret>>,
+    /// Storage caches, created only for enabled storage controllers (the
+    /// `storage.k8s.io` kinds only when a controller needs them).
+    storage: StorageInformers,
+}
+
+#[derive(Default)]
+struct StorageInformers {
+    pvs: Option<SharedIndexInformer<PvObj>>,
+    pvcs: Option<SharedIndexInformer<PvcObj>>,
+    classes: Option<SharedIndexInformer<Kube<StorageClass>>>,
+    attach: Option<AttachDetachInformers>,
+}
+
+impl StorageInformers {
+    fn new<C: RkClient + Clone + 'static>(
+        f: &SharedInformerFactory<C>,
+        cfg: &ControllerManagerConfig,
+        pods: &SharedIndexInformer<Kube<Pod>>,
+        nodes: &SharedIndexInformer<Kube<Node>>,
+    ) -> Result<Self, ControllerError> {
+        let on = |n: ControllerName| cfg.is_enabled(n);
+        if !ControllerName::ALL
+            .into_iter()
+            .any(|n| n.is_storage() && on(n))
+        {
+            return Ok(Self::default());
+        }
+        let pvs: SharedIndexInformer<PvObj> = f.informer()?;
+        let pvcs: SharedIndexInformer<PvcObj> = f.informer()?;
+        let classes = if on(ControllerName::PersistentVolumeBinder) {
+            Some(f.informer()?)
+        } else {
+            None
+        };
+        let attach = if on(ControllerName::AttachDetach) {
+            Some(AttachDetachInformers {
+                nodes: nodes.clone(),
+                pods: pods.clone(),
+                pvcs: pvcs.clone(),
+                pvs: pvs.clone(),
+                drivers: f.informer::<Kube<CSIDriver>>()?,
+                csi_nodes: f.informer::<Kube<CSINode>>()?,
+                attachments: f.informer::<Kube<VolumeAttachment>>()?,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            pvs: Some(pvs),
+            pvcs: Some(pvcs),
+            classes,
+            attach,
+        })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_informer(name: ControllerName) -> ControllerError {
+    ControllerError::invalid_config(format!("{name}: storage informers were not created"))
 }
 
 impl Informers {
     fn new<C: RkClient + Clone + 'static>(
         f: &SharedInformerFactory<C>,
+        cfg: &ControllerManagerConfig,
     ) -> Result<Self, ControllerError> {
+        let pods = f.informer()?;
+        let nodes = f.informer()?;
+        let storage = StorageInformers::new(f, cfg, &pods, &nodes)?;
         Ok(Self {
-            pods: f.informer()?,
+            pods,
             rss: f.informer()?,
             deps: f.informer()?,
             svcs: f.informer()?,
-            nodes: f.informer()?,
+            nodes,
             slices: f.informer()?,
             nss: f.informer()?,
             sas: f.informer()?,
             cms: f.informer()?,
             secrets: f.informer()?,
+            storage,
         })
     }
 }
@@ -701,6 +828,7 @@ where
                     *gc_wiring = Some(GcWiring { state, typed });
                     e
                 }
+                storage => build_storage(storage, &ctx, config, inf, cfg)?,
             };
             out.push(e);
         }
@@ -727,7 +855,7 @@ where
             return Err(no_controllers_enabled(&self.config));
         }
         let factory = SharedInformerFactory::new(self.client.clone());
-        let inf = Informers::new(&factory)?;
+        let inf = Informers::new(&factory, &self.config)?;
         let slot = TermSlot::default();
         let dry_run = DryRunWriteSink::new();
         let sink = self.build_sink(&slot, &dry_run);
@@ -823,6 +951,48 @@ where
             registry: self.config.registry.clone(),
         })
     }
+}
+
+/// Builds one Track 09 storage controller.
+fn build_storage<C, F>(
+    name: ControllerName,
+    ctx: &ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let s = &inf.storage;
+    let missing = || missing_informer(name);
+    let (pvs, pvcs) = (
+        s.pvs.as_ref().ok_or_else(missing)?,
+        s.pvcs.as_ref().ok_or_else(missing)?,
+    );
+    Ok(match name {
+        ControllerName::PersistentVolumeBinder => {
+            let classes = s.classes.as_ref().ok_or_else(missing)?;
+            let r = PersistentVolumeController::new(ctx.clone(), pvs, pvcs, classes);
+            entry(name, r.into_controller(config, pvs, pvcs, classes)?)
+        }
+        ControllerName::PvcProtection => {
+            let r = PvcProtectionController::new(ctx.clone(), pvcs, &inf.pods);
+            entry(name, r.into_controller(config, pvcs, &inf.pods)?)
+        }
+        ControllerName::PvProtection => {
+            let r = PvProtectionController::new(ctx.clone(), pvs);
+            entry(name, r.into_controller(config, pvs)?)
+        }
+        _ => {
+            let a = s.attach.as_ref().ok_or_else(missing)?;
+            let r = AttachDetachController::new(ctx.clone(), a)
+                .with_max_wait_for_unmount(cfg.max_wait_for_unmount)
+                .with_ambiguous_create_fence(cfg.ambiguous_create_fence);
+            entry(name, r.into_controller(config, a)?)
+        }
+    })
 }
 
 /// Fires `hook` once `ctrl`'s workqueue for the current run is active
@@ -1214,5 +1384,21 @@ mod tests {
         for c in ControllerName::ALL {
             assert_eq!(ControllerName::parse(c.as_str()), Some(c));
         }
+    }
+
+    #[test]
+    fn storage_controllers_are_opt_in() {
+        let star = parse_controllers("*").unwrap_or_default();
+        assert_eq!(star, ControllerName::DEFAULT.to_vec());
+        assert!(star.iter().all(|c| !c.is_storage()));
+        let with = parse_controllers(
+            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,persistentvolume-attach-detach",
+        )
+        .unwrap_or_default();
+        assert_eq!(with, ControllerName::ALL.to_vec());
+        assert_eq!(
+            ControllerManagerConfig::default().controllers,
+            ControllerName::DEFAULT.to_vec()
+        );
     }
 }
