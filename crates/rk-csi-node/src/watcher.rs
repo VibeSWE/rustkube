@@ -1,0 +1,732 @@
+//! `plugins_registry` watcher and kubelet plugin-registration handshake.
+//!
+//! Discovery is event driven: an `inotify` watch (`IN_CREATE | IN_MOVED_TO |
+//! IN_DELETE | IN_MOVED_FROM`) on the registry directory, preceded by a full
+//! scan so sockets created before the kubelet started are picked up. If
+//! `inotify` is unavailable (or the queue overflows / the directory is
+//! replaced) the watcher falls back to rescanning on an interval. Sockets are
+//! tracked by `(path, inode)` so a plugin that restarts and re-binds its
+//! socket is deregistered and registered again.
+//!
+//! For every new `*.sock` the watcher runs the upstream kubelet handshake
+//! (what stock `node-driver-registrar` expects):
+//! 1. `Registration.GetInfo` (retried briefly: the socket file appears at
+//!    `bind(2)`, slightly before `listen(2)`),
+//! 2. validates `type == "CSIPlugin"`, a non-empty name and a `1.x`
+//!    `supported_versions` entry,
+//! 3. dials the CSI endpoint: `NodeGetInfo` (non-empty `node_id`),
+//!    `NodeGetCapabilities`, best-effort `GetPluginInfo`,
+//! 4. inserts the driver into the [`CsiPluginRegistry`] and calls
+//!    `NotifyRegistrationStatus(true)`; any failure is reported with
+//!    `NotifyRegistrationStatus(false, error)` instead.
+//!
+//! Transient handshake failures (and a failed `NotifyRegistrationStatus(true)`,
+//! which rolls the registration back) are retried with capped exponential
+//! backoff for as long as the socket inode exists — there is no attempt cap.
+//! On startup, registry entries announced through a socket in the watched
+//! directory that no longer registers are deregistered. Shutdown is observed
+//! between (and during) handshakes, never only after a full rescan.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use rustix::fs::inotify;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::client::{CsiNodeClient, RegistrationClient};
+use crate::registration::{CSI_PLUGIN_TYPE, highest_supported_csi_version};
+use crate::registry::{CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
+use crate::status::{Code, Status};
+
+/// Upstream kubelet plugin registration directory.
+pub const DEFAULT_PLUGINS_REGISTRY_DIR: &str = "/var/lib/kubelet/plugins_registry";
+
+/// Watcher configuration.
+#[derive(Clone, Debug)]
+pub struct PluginWatcherConfig {
+    /// Directory to watch (`/var/lib/kubelet/plugins_registry`).
+    pub dir: PathBuf,
+    /// Per-RPC deadline for handshake calls.
+    pub rpc_timeout: Duration,
+    /// Per-RPC deadline baked into registered [`CsiNodeClient`]s.
+    pub csi_rpc_timeout: Duration,
+    /// Rescan interval when `inotify` is unavailable.
+    pub fallback_poll_interval: Duration,
+    /// Skip `inotify` and always poll (tests / exotic filesystems).
+    pub force_polling: bool,
+    /// `GetInfo` attempts while a freshly created socket is not yet listening.
+    pub dial_attempts: u32,
+    /// First delay before re-running a failed (transient) handshake.
+    pub retry_initial_backoff: Duration,
+    /// Cap of the exponential handshake retry backoff (retries never stop
+    /// while the socket exists).
+    pub retry_max_backoff: Duration,
+}
+
+impl PluginWatcherConfig {
+    /// Defaults for `dir`.
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            rpc_timeout: Duration::from_secs(10),
+            csi_rpc_timeout: crate::client::DEFAULT_RPC_TIMEOUT,
+            fallback_poll_interval: Duration::from_secs(1),
+            force_polling: false,
+            dial_attempts: 10,
+            retry_initial_backoff: Duration::from_millis(500),
+            retry_max_backoff: Duration::from_secs(122),
+        }
+    }
+}
+
+/// Observable watcher activity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatcherEvent {
+    /// Handshake completed; driver is in the registry.
+    Registered {
+        /// Driver name.
+        driver: String,
+        /// Registration socket.
+        socket: PathBuf,
+    },
+    /// Socket removed (or replaced); driver removed from the registry.
+    Deregistered {
+        /// Driver name.
+        driver: String,
+        /// Registration socket.
+        socket: PathBuf,
+    },
+    /// Handshake failed; the plugin was told via
+    /// `NotifyRegistrationStatus(false, error)` when reachable.
+    Rejected {
+        /// Registration socket.
+        socket: PathBuf,
+        /// Reason.
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Tracked {
+    ino: u64,
+    driver: Option<String>,
+    /// Last failure was transient (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, ...)
+    /// or a rolled-back registration.
+    retryable: bool,
+    /// Consecutive failed handshakes on this inode.
+    failures: u32,
+    /// Earliest time of the next retry.
+    next_retry: Instant,
+}
+
+/// Capped exponential backoff after `failures` consecutive failures.
+fn retry_delay(config: &PluginWatcherConfig, failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(20);
+    config
+        .retry_initial_backoff
+        .saturating_mul(1u32 << shift)
+        .min(config.retry_max_backoff)
+}
+
+/// Watches `plugins_registry` and drives registration into a
+/// [`CsiPluginRegistry`].
+#[derive(Debug)]
+pub struct PluginWatcher {
+    config: PluginWatcherConfig,
+    registry: CsiPluginRegistry,
+    events: broadcast::Sender<WatcherEvent>,
+    tracked: BTreeMap<PathBuf, Tracked>,
+    /// Set while directory enumeration keeps failing: `(failures, next
+    /// attempt)`. Existing registrations are preserved meanwhile.
+    rescan_retry: Option<(u32, Instant)>,
+    /// Stale registrations of a previous instance were reconciled (needs
+    /// one successful enumeration first).
+    stale_reconciled: bool,
+}
+
+/// Handle to a spawned [`PluginWatcher`]; dropping it stops the watcher.
+#[derive(Debug)]
+pub struct PluginWatcherHandle {
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+    events: broadcast::Sender<WatcherEvent>,
+}
+
+impl PluginWatcherHandle {
+    /// Subscribes to watcher events.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<WatcherEvent> {
+        self.events.subscribe()
+    }
+
+    /// Stops the watcher and waits for it to exit.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _sent = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _joined = task.await;
+        }
+    }
+}
+
+impl Drop for PluginWatcherHandle {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+fn is_candidate(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.ends_with(".sock") && !n.starts_with('.'))
+}
+
+/// Socket inode of `path`, `None` if it is missing or not a socket.
+fn socket_inode(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_socket())
+        .map(|m| m.ino())
+}
+
+/// Snapshot of `(path, inode)` for every candidate socket in `dir`.
+fn scan_dir(dir: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !is_candidate(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(ino) = socket_inode(&path) {
+            out.insert(path, ino);
+        }
+    }
+    Ok(out)
+}
+
+fn init_inotify(dir: &Path) -> io::Result<AsyncFd<OwnedFd>> {
+    let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+    inotify::add_watch(
+        &fd,
+        dir,
+        inotify::WatchFlags::CREATE
+            | inotify::WatchFlags::MOVED_TO
+            | inotify::WatchFlags::DELETE
+            | inotify::WatchFlags::MOVED_FROM
+            | inotify::WatchFlags::DELETE_SELF
+            | inotify::WatchFlags::MOVE_SELF
+            | inotify::WatchFlags::ONLYDIR,
+    )?;
+    // `AsyncFd::new` is deprecated in favour of the `unsafe` `register`
+    // because a borrowed fd could be closed behind the reactor's back. Here
+    // the `OwnedFd` is moved into the `AsyncFd` and never exposed, so the
+    // I/O-safety precondition holds and the crate stays `forbid(unsafe_code)`.
+    #[allow(deprecated)]
+    AsyncFd::new(fd)
+}
+
+/// What a batch of inotify events asks the watcher to do.
+#[derive(Debug, Default)]
+struct InotifyBatch {
+    changed: BTreeSet<PathBuf>,
+    /// Paths whose previous socket was unlinked / moved away in this batch.
+    /// A re-bound socket can reuse the freed inode number, so the inode
+    /// alone cannot prove that the registrar restarted (upstream kubelet
+    /// likewise re-registers on every create).
+    removed: BTreeSet<PathBuf>,
+    rescan: bool,
+    lost_watch: bool,
+    retry: bool,
+}
+
+/// Drains every queued event (non-blocking). `WouldBlock` when none.
+fn read_inotify(fd: &OwnedFd, dir: &Path, batch: &mut InotifyBatch) -> io::Result<()> {
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut reader = inotify::Reader::new(fd, &mut buf);
+    let mut got_any = false;
+    loop {
+        match reader.next() {
+            Ok(event) => {
+                got_any = true;
+                let flags = event.events();
+                if flags.contains(inotify::ReadFlags::QUEUE_OVERFLOW) {
+                    batch.rescan = true;
+                }
+                if flags.intersects(
+                    inotify::ReadFlags::DELETE_SELF
+                        | inotify::ReadFlags::MOVE_SELF
+                        | inotify::ReadFlags::IGNORED,
+                ) {
+                    batch.lost_watch = true;
+                    batch.rescan = true;
+                }
+                if let Some(name) = event.file_name() {
+                    let name = OsStr::from_bytes(name.to_bytes());
+                    if is_candidate(name) {
+                        let path = dir.join(name);
+                        if flags
+                            .intersects(inotify::ReadFlags::DELETE | inotify::ReadFlags::MOVED_FROM)
+                        {
+                            batch.removed.insert(path.clone());
+                        }
+                        batch.changed.insert(path);
+                    }
+                }
+            }
+            Err(rustix::io::Errno::AGAIN) if got_any => return Ok(()),
+            Err(rustix::io::Errno::AGAIN) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+impl PluginWatcher {
+    /// A watcher feeding `registry`.
+    #[must_use]
+    pub fn new(config: PluginWatcherConfig, registry: CsiPluginRegistry) -> Self {
+        let (events, _) = broadcast::channel(64);
+        Self {
+            config,
+            registry,
+            events,
+            tracked: BTreeMap::new(),
+            rescan_retry: None,
+            stale_reconciled: false,
+        }
+    }
+
+    /// Subscribes to watcher events (subscribe before [`Self::spawn`] to see
+    /// the initial scan).
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<WatcherEvent> {
+        self.events.subscribe()
+    }
+
+    /// Runs the watcher on the current Tokio runtime.
+    #[must_use]
+    pub fn spawn(self) -> PluginWatcherHandle {
+        let (tx, rx) = oneshot::channel();
+        let events = self.events.clone();
+        let task = tokio::spawn(self.run(rx));
+        PluginWatcherHandle {
+            shutdown: Some(tx),
+            task: Some(task),
+            events,
+        }
+    }
+
+    fn emit(&self, event: WatcherEvent) {
+        let _receivers = self.events.send(event);
+    }
+
+    /// Watch loop until `shutdown` resolves (or its sender is dropped).
+    ///
+    /// Every await (initial scan, handshakes, retries) races `shutdown`, so a
+    /// stop request is honoured promptly even while sockets hang.
+    pub async fn run(mut self, mut shutdown: oneshot::Receiver<()>) {
+        let dir = self.config.dir.clone();
+        // A failure here is tolerated: the directory may appear later and the
+        // polling fallback picks it up.
+        let _created = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir)).await
+        };
+        let mut notify = if self.config.force_polling {
+            None
+        } else {
+            init_inotify(&dir).ok()
+        };
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return,
+            () = self.startup() => {}
+        }
+        let mut poll = tokio::time::interval(self.config.fallback_poll_interval);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let batch = tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                batch = next_batch(notify.as_ref(), &dir) => batch,
+                _ = poll.tick() => InotifyBatch {
+                    rescan: notify.is_none(),
+                    retry: true,
+                    ..InotifyBatch::default()
+                },
+            };
+            if batch.lost_watch {
+                notify = None;
+            }
+            if batch.rescan && notify.is_none() && !self.config.force_polling {
+                notify = init_inotify(&dir).ok();
+            }
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                () = self.process(batch) => {}
+            }
+        }
+    }
+
+    /// Initial scan, then (once an enumeration has succeeded) drops registry
+    /// entries announced through sockets of this directory that did not
+    /// (re-)register.
+    async fn startup(&mut self) {
+        self.rescan().await;
+    }
+
+    /// Deregisters every driver whose registration socket lives in the
+    /// watched directory but is not a tracked, registered socket (left over
+    /// from a previous watcher instance or a socket removed while no watcher
+    /// ran).
+    fn reconcile_stale_registrations(&mut self) {
+        for name in self.registry.names() {
+            let Some(d) = self.registry.get(&name) else {
+                continue;
+            };
+            let socket = d.registration_socket.clone();
+            if socket.parent() != Some(self.config.dir.as_path()) {
+                continue;
+            }
+            let live = self
+                .tracked
+                .get(&socket)
+                .is_some_and(|t| t.driver.as_deref() == Some(name.as_str()));
+            if !live && self.registry.deregister(&name, Some(&socket)) {
+                self.emit(WatcherEvent::Deregistered {
+                    driver: name,
+                    socket,
+                });
+            }
+        }
+    }
+
+    async fn process(&mut self, batch: InotifyBatch) {
+        let retry_rescan = batch.retry
+            && self
+                .rescan_retry
+                .is_some_and(|(_, at)| at <= Instant::now());
+        if batch.rescan || retry_rescan {
+            self.rescan().await;
+        }
+        for path in batch.changed {
+            if batch.removed.contains(&path) {
+                // The tracked socket is gone even if a new one reused
+                // its inode: drop it before looking at the path again.
+                self.remove(&path);
+            }
+            self.reconcile_path(&path).await;
+        }
+        if batch.retry {
+            self.retry_failed().await;
+        }
+    }
+
+    /// Re-runs the handshake for sockets whose last attempt failed with a
+    /// transient status (or whose registration was rolled back), with capped
+    /// exponential backoff and no attempt limit while the socket exists.
+    async fn retry_failed(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(PathBuf, u64, u32)> = self
+            .tracked
+            .iter()
+            .filter(|(_, t)| t.driver.is_none() && t.retryable && t.next_retry <= now)
+            .map(|(p, t)| (p.clone(), t.ino, t.failures))
+            .collect();
+        for (path, ino, failures) in due {
+            self.tracked.remove(&path);
+            self.add(path.clone(), ino).await;
+            if let Some(t) = self.tracked.get_mut(&path) {
+                if t.driver.is_none() {
+                    t.failures = failures.saturating_add(1);
+                    t.next_retry = Instant::now() + retry_delay(&self.config, t.failures);
+                }
+            }
+        }
+    }
+
+    /// Re-enumerates the directory and converges tracking. An enumeration
+    /// I/O error (other than the directory being gone) never counts as
+    /// "every socket vanished": existing registrations are preserved and the
+    /// enumeration is retried with capped exponential backoff.
+    async fn rescan(&mut self) {
+        let dir = self.config.dir.clone();
+        let scanned = tokio::task::spawn_blocking(move || scan_dir(&dir))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+        let current = match scanned {
+            Ok(current) => current,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => {
+                let failures = self.rescan_retry.map_or(0, |(f, _)| f).saturating_add(1);
+                let at = Instant::now() + retry_delay(&self.config, failures);
+                self.rescan_retry = Some((failures, at));
+                return;
+            }
+        };
+        self.rescan_retry = None;
+        let gone: Vec<PathBuf> = self
+            .tracked
+            .keys()
+            .filter(|p| !current.contains_key(*p))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.remove(&path);
+        }
+        for (path, ino) in current {
+            self.observe(path, Some(ino)).await;
+        }
+        if !self.stale_reconciled {
+            self.stale_reconciled = true;
+            self.reconcile_stale_registrations();
+        }
+    }
+
+    async fn reconcile_path(&mut self, path: &Path) {
+        let ino = {
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || socket_inode(&path))
+                .await
+                .ok()
+                .flatten()
+        };
+        self.observe(path.to_owned(), ino).await;
+    }
+
+    /// Converges tracking for `path` given its current socket inode.
+    async fn observe(&mut self, path: PathBuf, ino: Option<u64>) {
+        match (self.tracked.get(&path).map(|t| t.ino), ino) {
+            (Some(old), Some(new)) if old == new => {}
+            (Some(_), Some(new)) => {
+                self.remove(&path);
+                self.add(path, new).await;
+            }
+            (None, Some(new)) => self.add(path, new).await,
+            (Some(_), None) => self.remove(&path),
+            (None, None) => {}
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        let Some(t) = self.tracked.remove(path) else {
+            return;
+        };
+        if let Some(driver) = t.driver {
+            if self.registry.deregister(&driver, Some(path)) {
+                self.emit(WatcherEvent::Deregistered {
+                    driver,
+                    socket: path.to_owned(),
+                });
+            }
+        }
+    }
+
+    async fn add(&mut self, path: PathBuf, ino: u64) {
+        let reg = RegistrationClient::new(path.clone(), self.config.rpc_timeout);
+        let mut retryable = false;
+        let driver = match self.handshake(&reg, &path).await {
+            Ok(driver) => {
+                let name = driver.name.clone();
+                self.registry.register(driver);
+                match reg.notify_registration_status(true, "").await {
+                    Ok(()) => {
+                        self.emit(WatcherEvent::Registered {
+                            driver: name.clone(),
+                            socket: path.clone(),
+                        });
+                        Some(name)
+                    }
+                    Err(e) => {
+                        // The plugin never learnt it is registered: roll back
+                        // and retry with backoff while the socket exists.
+                        self.registry.deregister(&name, Some(&path));
+                        retryable = true;
+                        self.emit(WatcherEvent::Rejected {
+                            socket: path.clone(),
+                            error: format!("NotifyRegistrationStatus: {e}"),
+                        });
+                        None
+                    }
+                }
+            }
+            Err(status) => {
+                retryable = status.is_transient();
+                let error = status.message().to_owned();
+                // Best effort: the plugin may already be gone.
+                let _notified = reg.notify_registration_status(false, &error).await;
+                self.emit(WatcherEvent::Rejected {
+                    socket: path.clone(),
+                    error,
+                });
+                None
+            }
+        };
+        self.tracked.insert(
+            path,
+            Tracked {
+                ino,
+                driver,
+                retryable,
+                failures: 1,
+                next_retry: Instant::now() + retry_delay(&self.config, 1),
+            },
+        );
+    }
+
+    async fn get_info_with_retry(
+        &self,
+        reg: &RegistrationClient,
+    ) -> Result<crate::registration::PluginInfo, Status> {
+        let mut delay = Duration::from_millis(20);
+        let mut attempt = 1;
+        loop {
+            match reg.get_info().await {
+                Err(e) if e.code() == Code::Unavailable && attempt < self.config.dial_attempts => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_millis(500));
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn handshake(
+        &self,
+        reg: &RegistrationClient,
+        socket: &Path,
+    ) -> Result<RegisteredCsiDriver, Status> {
+        let info = self.get_info_with_retry(reg).await?;
+        if info.r#type != CSI_PLUGIN_TYPE {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!("no handler registered for plugin type: {}", info.r#type),
+            ));
+        }
+        if info.name.is_empty() {
+            return Err(Status::new(Code::InvalidArgument, "plugin name is empty"));
+        }
+        if highest_supported_csi_version(&info.supported_versions).is_none() {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!(
+                    "none of the versions specified {:?} are supported by the kubelet (want 1.x)",
+                    info.supported_versions
+                ),
+            ));
+        }
+        let endpoint = if info.endpoint.is_empty() {
+            socket.to_owned()
+        } else {
+            PathBuf::from(info.endpoint.trim_start_matches("unix://"))
+        };
+        let client = CsiNodeClient::new(endpoint.clone(), self.config.rpc_timeout);
+        let node = client.node_get_info().await.map_err(|e| {
+            Status::new(
+                e.code(),
+                format!("NodeGetInfo for {}: {}", info.name, e.message()),
+            )
+        })?;
+        if node.node_id.is_empty() {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!("driver {} returned an empty node_id", info.name),
+            ));
+        }
+        let caps = client.node_get_capabilities().await.map_err(|e| {
+            Status::new(
+                e.code(),
+                format!("NodeGetCapabilities for {}: {}", info.name, e.message()),
+            )
+        })?;
+        let vendor_version = client
+            .get_plugin_info()
+            .await
+            .map(|p| p.vendor_version)
+            .unwrap_or_default();
+        Ok(RegisteredCsiDriver {
+            name: info.name,
+            endpoint,
+            registration_socket: socket.to_owned(),
+            supported_versions: info.supported_versions,
+            vendor_version,
+            node_id: node.node_id,
+            max_volumes_per_node: (node.max_volumes_per_node > 0)
+                .then_some(node.max_volumes_per_node),
+            topology: node
+                .accessible_topology
+                .map(|t| t.segments)
+                .unwrap_or_default(),
+            capabilities: NodeCapabilities::from_response(&caps),
+            client: client.with_timeout(self.config.csi_rpc_timeout),
+        })
+    }
+}
+
+async fn next_batch(notify: Option<&AsyncFd<OwnedFd>>, dir: &Path) -> InotifyBatch {
+    let Some(afd) = notify else {
+        return std::future::pending().await;
+    };
+    loop {
+        let Ok(mut guard) = afd.readable().await else {
+            return InotifyBatch {
+                rescan: true,
+                lost_watch: true,
+                ..InotifyBatch::default()
+            };
+        };
+        let mut batch = InotifyBatch::default();
+        match guard.try_io(|inner| read_inotify(inner.get_ref(), dir, &mut batch)) {
+            Ok(Ok(())) => return batch,
+            Ok(Err(_)) => {
+                return InotifyBatch {
+                    rescan: true,
+                    lost_watch: true,
+                    ..InotifyBatch::default()
+                };
+            }
+            Err(_would_block) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_backoff_is_capped_and_unbounded_in_attempts() {
+        let mut c = PluginWatcherConfig::new("/x");
+        c.retry_initial_backoff = Duration::from_millis(100);
+        c.retry_max_backoff = Duration::from_secs(1);
+        assert_eq!(retry_delay(&c, 1), Duration::from_millis(100));
+        assert_eq!(retry_delay(&c, 2), Duration::from_millis(200));
+        assert_eq!(retry_delay(&c, 4), Duration::from_millis(800));
+        assert_eq!(retry_delay(&c, 5), Duration::from_secs(1));
+        assert_eq!(retry_delay(&c, u32::MAX), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn candidate_names() {
+        assert!(is_candidate(OsStr::new("csi-hostpath-reg.sock")));
+        assert!(!is_candidate(OsStr::new(".hidden.sock")));
+        assert!(!is_candidate(OsStr::new("README")));
+        assert!(!is_candidate(OsStr::new("x.sock.tmp")));
+    }
+}

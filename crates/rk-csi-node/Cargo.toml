@@ -1,0 +1,34 @@
+[package]
+name = "rk-csi-node"
+description = "Track 09: kubelet CSI node plugin manager - inotify plugins_registry watcher, kubelet plugin-registration handshake and CSI v1 Identity/Node gRPC over HTTP/2 UDS (bare hyper 1.x, hand-rolled proto3 codec)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1 leaf engine (`cargo xtask dep-lint`). ADR-020: no `tonic`; gRPC is a
+# ~200-line unary client over bare `hyper` 1.x HTTP/2 on `tokio::net::UnixStream`
+# and the handful of CSI / pluginregistration messages use a hand-rolled proto3
+# codec, so neither `prost` nor `protoc` leak into `rk-volume-manager` / the
+# kubelet dependency closure.
+[dependencies]
+bytes.workspace = true
+http = "1"
+http-body-util = "0.1"
+# `server` only backs the `mock` module (in-process stock-compatible
+# `node-driver-registrar` + CSI v1 driver used by integration tests and the
+# `rk-volume-manager` suite); it is dead-code-eliminated from the kubelet.
+hyper = { version = "1", features = ["client", "server", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rk-api-meta.workspace = true
+rk-api-storage.workspace = true
+rustix.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
