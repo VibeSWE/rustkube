@@ -28,7 +28,7 @@
 //! Objects are stored as `k8s\0` protobuf envelopes without
 //! `metadata.resourceVersion` (the store's `mod_revision` is authoritative).
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 use std::time::SystemTime;
 
 use base64::Engine as _;
@@ -161,6 +161,81 @@ pub struct ListParams {
     pub continue_token: String,
 }
 
+/// Terminal 3-state `/readyz` state machine (`NOT_READY`, `READY`,
+/// `SHUTTING_DOWN`) over one [`AtomicU8`].
+///
+/// `SHUTTING_DOWN` is absorbing: [`Self::mark_ready`] is a
+/// `compare_exchange(NOT_READY, READY)`, so a startup/bringup task that
+/// finishes AFTER [`Self::begin_shutdown`] can never flip `/readyz` back to
+/// `200` during drain.
+#[derive(Debug)]
+pub struct Readiness(AtomicU8);
+
+impl Readiness {
+    /// Starting up (or degraded): `/readyz` fails.
+    pub const NOT_READY: u8 = 0;
+    /// Every startup gate passed: `/readyz` succeeds.
+    pub const READY: u8 = 1;
+    /// Terminal graceful-drain state: `/readyz` fails forever.
+    pub const SHUTTING_DOWN: u8 = 2;
+
+    /// New state in [`Self::NOT_READY`].
+    pub const fn new_not_ready() -> Self {
+        Self(AtomicU8::new(Self::NOT_READY))
+    }
+
+    /// New state in [`Self::READY`].
+    pub const fn new_ready() -> Self {
+        Self(AtomicU8::new(Self::READY))
+    }
+
+    /// Raw state ([`Self::NOT_READY`], [`Self::READY`] or [`Self::SHUTTING_DOWN`]).
+    pub fn state(&self) -> u8 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// `true` only in [`Self::READY`].
+    pub fn is_ready(&self) -> bool {
+        self.state() == Self::READY
+    }
+
+    /// `true` once [`Self::begin_shutdown`] ran.
+    pub fn is_shutting_down(&self) -> bool {
+        self.state() == Self::SHUTTING_DOWN
+    }
+
+    /// `NOT_READY -> READY`. Returns `false` (no transition) in any other
+    /// state, in particular NEVER leaving [`Self::SHUTTING_DOWN`].
+    pub fn mark_ready(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::NOT_READY,
+                Self::READY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// `READY -> NOT_READY` (e.g. hold `/readyz` at `503` during startup).
+    /// Returns `false` in any other state, NEVER leaving [`Self::SHUTTING_DOWN`].
+    pub fn mark_not_ready(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::READY,
+                Self::NOT_READY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Enters the terminal [`Self::SHUTTING_DOWN`] state.
+    pub fn begin_shutdown(&self) {
+        self.0.store(Self::SHUTTING_DOWN, Ordering::Release);
+    }
+}
+
 /// The typed REST request pipeline over a [`KvStore`].
 pub struct ApiPipeline<S: KvStore> {
     pub(crate) store: S,
@@ -168,7 +243,7 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) clock: Box<dyn Clock>,
     pub(crate) authz: Box<dyn Authorizer>,
     rng: SystemRandom,
-    ready: AtomicBool,
+    readiness: Readiness,
     /// Serializes this pipeline's Service ClusterIP / NodePort allocation +
     /// commit (fairness only: cross-pipeline safety comes from the atomic
     /// conditional `batch_txn`, see [`crate::alloc`]).
@@ -271,7 +346,7 @@ impl<S: KvStore> ApiPipeline<S> {
             clock: Box::new(SystemClock),
             authz: Box::new(AlwaysAllow),
             rng: SystemRandom::new(),
-            ready: AtomicBool::new(true),
+            readiness: Readiness::new_ready(),
             svc_alloc: tokio::sync::Mutex::new(()),
         }
     }
@@ -316,14 +391,33 @@ impl<S: KvStore> ApiPipeline<S> {
         &self.cfg
     }
 
-    /// `/readyz` state (`false` while shutting down).
-    pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+    /// Terminal 3-state `/readyz` state machine of this pipeline.
+    pub fn readiness(&self) -> &Readiness {
+        &self.readiness
     }
 
-    /// Flips `/readyz` (graceful shutdown drains with `false`).
-    pub fn set_ready(&self, ready: bool) {
-        self.ready.store(ready, Ordering::Release);
+    /// `/readyz` state: `true` only in [`Readiness::READY`] (never while
+    /// starting up or once [`Self::begin_shutdown`] ran).
+    pub fn is_ready(&self) -> bool {
+        self.readiness.is_ready()
+    }
+
+    /// `NOT_READY -> READY`; `false` (no-op) once shutdown began. See
+    /// [`Readiness::mark_ready`].
+    pub fn mark_ready(&self) -> bool {
+        self.readiness.mark_ready()
+    }
+
+    /// `READY -> NOT_READY` (startup gating); never leaves `SHUTTING_DOWN`.
+    /// See [`Readiness::mark_not_ready`].
+    pub fn mark_not_ready(&self) -> bool {
+        self.readiness.mark_not_ready()
+    }
+
+    /// Enters the TERMINAL `SHUTTING_DOWN` state (graceful drain: `/readyz`
+    /// fails from now on and no later [`Self::mark_ready`] can revert it).
+    pub fn begin_shutdown(&self) {
+        self.readiness.begin_shutdown();
     }
 
     pub(crate) fn now(&self) -> Time {

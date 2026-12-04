@@ -43,8 +43,9 @@ use rk_raft_store::{RaftConfig, RaftStore};
 use rk_store_api::{KvStore as _, Revision, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
-    BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPlan, CURRENT_BOOTSTRAP_VERSION,
-    KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, RBAC_UNHEALTHY_DENY_REASON,
+    BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPhaseGate, BootstrapPlan,
+    CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE,
+    RBAC_AWAITING_BOOTSTRAP_DENY_REASON, RBAC_UNHEALTHY_DENY_REASON,
     bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
     encode_legacy_bootstrap_marker, load_rbac_from_store_consistent, load_rbac_snapshot_from_store,
     node_controller_identity, parse_bootstrap_marker, rbac_syncer_identity,
@@ -54,7 +55,8 @@ use rustkube_server_single::controllers::RbacSnapshotSource;
 use rustkube_server_single::pki::create_dir_all_durable_with_sync;
 use rustkube_server_single::{
     AuditCompletion, AuditDecision, AuditSink, ClusterPki, DEFAULT_RUNTIME_SOCKET, ErrorKind,
-    RuntimeMode, ServerConfig, ServerError, SingleNodeServer, StorageMode, build_rt_volume_manager,
+    RuntimeMode, ServerConfig, ServerError, ServerHandle, SingleNodeServer, StorageMode,
+    build_rt_volume_manager,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tempfile::TempDir;
@@ -5207,4 +5209,646 @@ async fn r5_p1_3_rename_back_lifts_controller_cordon_but_preserves_admin_cordon(
         "admin cordon on the active node must be preserved"
     );
     back.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Astra 6.2 R7 P1 regressions
+// ---------------------------------------------------------------------------
+
+const CORRUPT_PROTOBUF: &[u8] = b"\xff\xff\xff\xff\x00corrupt-protobuf";
+
+/// Writes `key = CORRUPT_PROTOBUF` directly into the (closed) durable store.
+async fn inject_corrupt_key(data_dir: &std::path::Path, key: &'static [u8]) {
+    let store = open_durable_store_direct(data_dir);
+    store
+        .txn(TxnRequest::put(key, CORRUPT_PROTOBUF))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+}
+
+/// `RemoteClient` over HTTPS authenticating with `cert` (instead of the admin cert).
+fn remote_for_cert(handle: &ServerHandle, cert: &rk_authn::SignedCertificate) -> RemoteClient {
+    let mut kc = handle.pki().admin_kubeconfig(handle.server_url());
+    kc.client_cert_pem.clone_from(&cert.cert_pem);
+    kc.client_key_pem = cert.key_pem.clone();
+    RemoteClient::from_kubeconfig_yaml(&kc.to_yaml().unwrap()).unwrap()
+}
+
+fn rule(
+    verbs: &[&str],
+    group: &str,
+    resources: &[&str],
+    names: &[&str],
+) -> rk_api_rbac::PolicyRule {
+    rk_api_rbac::PolicyRule {
+        verbs: Some(verbs.iter().map(|v| (*v).to_owned()).collect()),
+        api_groups: vec![group.to_owned()],
+        resources: resources.iter().map(|r| (*r).to_owned()).collect(),
+        resource_names: names.iter().map(|n| (*n).to_owned()).collect(),
+        non_resource_urls: Vec::new(),
+    }
+}
+
+fn user_binding(name: &str, user: &str, role: &str) -> CrbObj {
+    CrbObj(ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![rk_api_rbac::Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: user.to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: rk_api_rbac::RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: role.to_owned(),
+        },
+    })
+}
+
+fn break_glass() -> DeleteOptions {
+    DeleteOptions {
+        ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+        ..DeleteOptions::default()
+    }
+}
+
+/// Polls `cond` every 10ms until it holds, panicking with `what` after 10s.
+async fn wait_until<F, Fut>(what: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: core::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond().await {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// [R7 P1-1] The startup-only `BootstrapPhaseAuthorizer` (which grants RBAC
+/// `create`/`update`/`bind`/`escalate` to `system:rk-bootstrap`) lives ONLY
+/// in the internal bootstrap pipeline: even with its gate raised (exactly
+/// what every deferred bootstrap attempt does) an HTTPS caller impersonating
+/// `system:rk-bootstrap`, or presenting a `system:rk-bootstrap` client cert,
+/// and the shared in-process `Loopback` are all denied its grants. The RAII
+/// guard lowers the gate on drop, panic unwind, and future cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p1_1_https_bootstrap_impersonation_denied_during_deferred_bootstrap() {
+    // (a) RAII guard: scope exit, panic unwind, and future cancellation.
+    let gate = BootstrapPhaseGate::new();
+    assert!(!gate.is_active());
+    {
+        let _active = gate.activate();
+        assert!(gate.is_active());
+    }
+    assert!(!gate.is_active(), "guard drop must lower the gate");
+    let unwind_gate = gate.clone();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _active = unwind_gate.activate();
+        panic!("simulated panic inside a bootstrap attempt");
+    }));
+    assert!(unwound.is_err());
+    assert!(!gate.is_active(), "panic unwind must lower the gate");
+    let cancel_gate = gate.clone();
+    let stuck_attempt = async move {
+        let _active = cancel_gate.activate();
+        core::future::pending::<()>().await;
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), stuck_attempt)
+            .await
+            .is_err()
+    );
+    assert!(
+        !gate.is_active(),
+        "dropping a cancelled attempt future must lower the gate"
+    );
+
+    // (b) HTTPS never holds the bootstrap authorizer.
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(ServerConfig::for_tests(dir.path()))
+        .await
+        .unwrap();
+    let admin = RequestContext::new(Identity::default());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .create_typed(
+            &admin,
+            &CrObj(ClusterRole {
+                type_meta: ClusterRole::type_meta(),
+                metadata: ObjectMeta {
+                    name: "r7-impersonate-bootstrap".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![
+                    rule(&["impersonate"], "", &["users"], &["system:rk-bootstrap"]),
+                    rule(&["impersonate"], "", &["groups"], &["system:authenticated"]),
+                ]),
+                aggregation_rule: None,
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .create_typed(
+            &admin,
+            &user_binding(
+                "r7-impersonate-bootstrap",
+                "mallory",
+                "r7-impersonate-bootstrap",
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mallory_cert = handle
+        .pki()
+        .issue_client_cert("mallory", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let mallory = remote_for_cert(&handle, &mallory_cert);
+    let as_bootstrap =
+        RequestContext::new(Identity::default()).with_impersonate(bootstrap_identity());
+    let bootstrap_cert = handle
+        .pki()
+        .issue_client_cert(
+            "system:rk-bootstrap",
+            vec!["system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let bootstrap_direct = remote_for_cert(&handle, &bootstrap_cert);
+    let plain = RequestContext::new(Identity::default());
+
+    // Impersonation itself is accepted: the persisted narrow
+    // `ClusterRole/system:rk-bootstrap` grants `get namespaces`.
+    wait_until("impersonated rk-bootstrap get namespace", || async {
+        mallory
+            .get_typed::<NsObj>(
+                &as_bootstrap,
+                NamespaceScope::Cluster,
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok()
+    })
+    .await;
+
+    let active = handle.bootstrap_phase_gate().activate();
+    assert!(handle.bootstrap_phase_gate().is_active());
+    let escalated = CrObj(ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: "r7-escalated".to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![rule(&["*"], "*", &["*"], &[])]),
+        aggregation_rule: None,
+    });
+    let grab = user_binding("r7-mallory-admin", "mallory", "cluster-admin");
+    for (who, client, ctx) in [
+        ("impersonated", &mallory, &as_bootstrap),
+        ("client-cert", &bootstrap_direct, &plain),
+    ] {
+        let listed = client
+            .list_typed::<CrObj>(ctx, NamespaceScope::Cluster, &ListOptions::default())
+            .await
+            .expect_err("bootstrap-phase `list clusterroles` must never reach HTTPS");
+        assert_eq!(listed.status_code(), Some(403), "{who}: {listed:?}");
+        let bound = client
+            .create_typed(ctx, &grab, &CreateOptions::default())
+            .await
+            .expect_err("bootstrap-phase `bind` must never reach HTTPS");
+        assert_eq!(bound.status_code(), Some(403), "{who}: {bound:?}");
+        let esc = client
+            .create_typed(ctx, &escalated, &CreateOptions::default())
+            .await
+            .expect_err("bootstrap-phase `escalate` must never reach HTTPS");
+        assert_eq!(esc.status_code(), Some(403), "{who}: {esc:?}");
+    }
+    // The shared in-process Loopback (scheduler/kubelet/controllers) never holds it either.
+    let lb_denied = handle
+        .loopback()
+        .create_typed(
+            &RequestContext::new(bootstrap_identity()),
+            &grab,
+            &CreateOptions::default(),
+        )
+        .await
+        .expect_err("shared Loopback must never hold the bootstrap authorizer");
+    assert_eq!(lb_denied.status_code(), Some(403));
+    drop(active);
+    assert!(!handle.bootstrap_phase_gate().is_active());
+
+    for name in ["r7-mallory-admin"] {
+        let err = remote
+            .get_typed::<CrbObj>(
+                &admin,
+                NamespaceScope::Cluster,
+                name,
+                &GetOptions::default(),
+            )
+            .await
+            .expect_err("no privileged binding may have been created");
+        assert_eq!(err.status_code(), Some(404));
+    }
+    let err = remote
+        .get_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "r7-escalated",
+            &GetOptions::default(),
+        )
+        .await
+        .expect_err("no escalated role may have been created");
+    assert_eq!(err.status_code(), Some(404));
+    assert!(handle.is_ready());
+    handle.shutdown().await.unwrap();
+}
+
+/// [R7 P1-2] `v2-complete` store restarted under a NEW node name with an
+/// unrelated corrupt RBAC entry: after the admin repairs it, the syncer
+/// publishes the persisted `ClusterRoleBinding/system:node` still binding the
+/// OLD node -- external RBAC must stay fail-closed until deferred bootstrap
+/// stripped that subject and the post-bootstrap snapshot is published.
+/// Deferred bootstrap is held deterministically by a `default/kubernetes`
+/// Service with a mismatched clusterIP until the admin deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p1_2_renamed_node_with_corrupt_rbac_stays_denied_until_bootstrap_reconciles() {
+    let (old, new) = ("r7-old-node", "r7-new-node");
+    let dir = TempDir::new().unwrap();
+    let admin = RequestContext::new(Identity::default());
+    let default_ns = NamespaceScope::Namespaced("default".to_owned());
+    {
+        let h1 = SingleNodeServer::start(durable_cfg(dir.path(), old))
+            .await
+            .unwrap();
+        let r1 = RemoteClient::from_kubeconfig_file(h1.kubeconfig_path()).unwrap();
+        let svc = r1
+            .get_typed::<SvcObj>(
+                &admin,
+                default_ns.clone(),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        r1.delete_typed::<SvcObj>(
+            &admin,
+            default_ns.clone(),
+            "kubernetes",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut mismatched = svc.clone();
+        mismatched.0.metadata = ObjectMeta {
+            name: "kubernetes".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        };
+        mismatched.0.spec.cluster_ip = "10.96.0.50".to_owned();
+        mismatched.0.spec.cluster_ips = vec!["10.96.0.50".to_owned()];
+        r1.create_typed(&admin, &mismatched, &CreateOptions::default())
+            .await
+            .unwrap();
+        h1.shutdown().await.unwrap();
+    }
+    inject_corrupt_key(dir.path(), b"/registry/clusterroles/r7-corrupt-unrelated").await;
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), new))
+        .await
+        .expect("corrupt RBAC must boot degraded");
+    assert!(!handle.is_ready() && !handle.bootstrap_reconciled());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let node_cert = |n: &str| {
+        handle
+            .pki()
+            .issue_client_cert(
+                &format!("system:node:{n}"),
+                vec!["system:nodes".to_owned(), "system:authenticated".to_owned()],
+            )
+            .unwrap()
+    };
+    let (old_cert, new_cert) = (node_cert(old), node_cert(new));
+    let old_creds = Some((old_cert.cert_pem.as_str(), old_cert.key_pem.as_str()));
+    let new_creds = Some((new_cert.cert_pem.as_str(), new_cert.key_pem.as_str()));
+    let addr = handle.local_addr();
+    let (code, _) = raw_https_get(addr, "/api/v1/nodes", &ca, old_creds).await;
+    assert_eq!(code, 403, "old node denied while RBAC is corrupt");
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "r7-corrupt-unrelated",
+            &break_glass(),
+        )
+        .await
+        .expect("system:masters must break-glass delete the corrupt entry");
+    let healthy = Arc::clone(handle.rbac_syncer_healthy());
+    wait_until("RBAC syncer publishes the repaired snapshot", || {
+        let healthy = Arc::clone(&healthy);
+        async move { healthy.load(Ordering::Acquire) }
+    })
+    .await;
+
+    // The published snapshot still binds the OLD node (bootstrap is held) ...
+    let crb = remote
+        .get_typed::<CrbObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        crb.0
+            .subjects
+            .iter()
+            .any(|s| s.name == format!("system:node:{old}")),
+        "precondition: stale subject still persisted while deferred bootstrap is held"
+    );
+    // ... yet external RBAC stays fail-closed for every non-masters caller.
+    let bootstrap_cert = handle
+        .pki()
+        .issue_client_cert(
+            "system:rk-bootstrap",
+            vec!["system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let bootstrap_creds = Some((
+        bootstrap_cert.cert_pem.as_str(),
+        bootstrap_cert.key_pem.as_str(),
+    ));
+    for _ in 0..10 {
+        assert!(!handle.bootstrap_reconciled() && !handle.is_ready());
+        let (code, body) = raw_https_get(addr, "/api/v1/nodes", &ca, old_creds).await;
+        assert_eq!(code, 403, "renamed-away node must stay denied: {body}");
+        assert!(body.contains(RBAC_AWAITING_BOOTSTRAP_DENY_REASON), "{body}");
+        let (code, _) = raw_https_get(addr, "/api/v1/nodes", &ca, new_creds).await;
+        assert_eq!(code, 403, "no non-masters RBAC before reconciliation");
+        // [R7 P1-1] during a REAL deferred bootstrap retry, with the gate held
+        // raised, a `system:rk-bootstrap` client cert still gets nothing.
+        let active = handle.bootstrap_phase_gate().activate();
+        let (code, _) = raw_https_get(
+            addr,
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            &ca,
+            bootstrap_creds,
+        )
+        .await;
+        drop(active);
+        assert_eq!(code, 403, "bootstrap grants never reach HTTPS");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Release deferred bootstrap: it recreates the Service, strips the stale
+    // subject, publishes the post-bootstrap snapshot, then lifts the gate.
+    remote
+        .delete_typed::<SvcObj>(&admin, default_ns, "kubernetes", &DeleteOptions::default())
+        .await
+        .unwrap();
+    wait_until("/readyz 200 after deferred bootstrap", || async {
+        raw_https_get(addr, "/readyz", &ca, new_creds).await.0 == 200 && handle.is_ready()
+    })
+    .await;
+    assert!(handle.bootstrap_reconciled());
+    let (code, body) = raw_https_get(addr, "/api/v1/nodes", &ca, old_creds).await;
+    assert_eq!(
+        code, 403,
+        "old node must stay denied after convergence: {body}"
+    );
+    let (code, body) = raw_https_get(addr, "/api/v1/nodes", &ca, new_creds).await;
+    assert_eq!(code, 200, "active node allowed after convergence: {body}");
+    let crb = remote
+        .get_typed::<CrbObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        crb.0
+            .subjects
+            .iter()
+            .any(|s| s.name == format!("system:node:{new}"))
+    );
+    assert!(
+        !crb.0
+            .subjects
+            .iter()
+            .any(|s| s.name == format!("system:node:{old}"))
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// [R7 P1-3] A pre-marker store whose ONLY persisted RBAC entry is corrupt
+/// boots with plan `UpgradePreMarker`; break-glass deleting that entry must
+/// NOT re-plan `Full` on the now-empty store (which would recreate every
+/// default role/binding the admin deleted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full() {
+    let node = "r7-premarker-node";
+    let dir = TempDir::new().unwrap();
+    SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    // Pre-marker store: drop the marker and EVERY RBAC object, keep one corrupt entry.
+    let store = open_durable_store_direct(dir.path());
+    store
+        .txn(TxnRequest::delete(KEY_BOOTSTRAP_MARKER, None))
+        .await
+        .unwrap();
+    for prefix in [
+        b"/registry/clusterroles/".as_slice(),
+        b"/registry/clusterrolebindings/".as_slice(),
+        b"/registry/roles/".as_slice(),
+        b"/registry/rolebindings/".as_slice(),
+    ] {
+        loop {
+            let page = store.list_page(prefix, None, 256, None).await.unwrap();
+            if page.entries.is_empty() {
+                break;
+            }
+            for e in &page.entries {
+                store
+                    .txn(TxnRequest::delete(e.key.to_vec(), None))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    store
+        .txn(TxnRequest::put(
+            b"/registry/clusterrolebindings/r7-only-corrupt".as_slice(),
+            CORRUPT_PROTOBUF,
+        ))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .expect("corrupt-only pre-marker store must boot degraded");
+    assert!(!handle.is_ready() && !handle.bootstrap_reconciled());
+    let admin = RequestContext::new(Identity::default());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .delete_typed::<CrbObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "r7-only-corrupt",
+            &break_glass(),
+        )
+        .await
+        .expect("break-glass delete of the only RBAC entry");
+
+    let store = handle.store().clone();
+    wait_until(
+        "deferred UpgradePreMarker bootstrap commits v2-complete",
+        || {
+            let store = store.clone();
+            async move {
+                matches!(
+                    store.get(KEY_BOOTSTRAP_MARKER, None).await,
+                    Ok((Some(e), _)) if e.value.as_ref() == MARKER_V2_COMPLETE
+                )
+            }
+        },
+    )
+    .await;
+    wait_until("post-bootstrap RBAC reconciled", || async {
+        handle.bootstrap_reconciled()
+    })
+    .await;
+    let (cache, _) = load_rbac_from_store_consistent(handle.store())
+        .await
+        .unwrap();
+    let crs = remote
+        .list_typed::<CrObj>(&admin, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .unwrap();
+    let crbs = remote
+        .list_typed::<CrbObj>(&admin, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        crs.items.is_empty() && crbs.items.is_empty(),
+        "UpgradePreMarker must never recreate admin-deleted RBAC (got {} roles, {} bindings: {cache:?})",
+        crs.items.len(),
+        crbs.items.len()
+    );
+    // Bootstrap still ensured the non-RBAC objects.
+    remote
+        .get_typed::<NsObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "kube-system",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !handle.is_ready(),
+        "no node RBAC: the node can never become Ready"
+    );
+    tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown must not hang while bringup retries")
+        .unwrap();
+}
+
+/// [R7 P1-4] Shutdown readiness is TERMINAL: once `begin_shutdown()` ran (the
+/// first step of `ServerHandle::shutdown`), a degraded bringup that completes
+/// `wait_node_schedulable` afterwards can never flip `/readyz` back to `200`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
+    let node = "r7-drain-node";
+    let dir = TempDir::new().unwrap();
+    SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    inject_corrupt_key(dir.path(), b"/registry/clusterroles/r7-drain-corrupt").await;
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    assert!(!handle.is_ready());
+
+    // Shutdown begins while the degraded bringup is still pending.
+    handle.pipeline().begin_shutdown();
+    let admin = RequestContext::new(Identity::default());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "r7-drain-corrupt",
+            &break_glass(),
+        )
+        .await
+        .unwrap();
+
+    // Bringup runs to completion: the Node becomes Ready and untainted, i.e.
+    // `wait_node_schedulable` succeeds and bringup attempts `mark_ready()`.
+    wait_until("node Ready=True and schedulable", || async {
+        remote
+            .get_typed::<NodeObj>(
+                &admin,
+                NamespaceScope::Cluster,
+                node,
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok_and(|n| {
+                node_is_ready(&n.0)
+                    && !n
+                        .0
+                        .spec
+                        .taints
+                        .iter()
+                        .any(|t| t.key == "node.kubernetes.io/not-ready")
+            })
+    })
+    .await;
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let end = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < end {
+        let (code, body) =
+            raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+        assert_eq!(
+            code, 503,
+            "/readyz must stay 503 once shutdown began: {body}"
+        );
+        assert!(!handle.is_ready());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!handle.pipeline().mark_ready(), "SHUTTING_DOWN is terminal");
+    assert!(handle.pipeline().readiness().is_shutting_down());
+    tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown must not hang")
+        .unwrap();
 }

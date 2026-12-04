@@ -229,7 +229,7 @@ async fn accept_loop<S>(
         }
     }
     if !shared.metrics_only {
-        shared.pipeline.set_ready(false);
+        shared.pipeline.begin_shutdown();
     }
     let deadline = Instant::now() + DRAIN_TIMEOUT;
     stop_tx.send_replace(Some(deadline));

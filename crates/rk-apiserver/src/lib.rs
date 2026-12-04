@@ -58,8 +58,8 @@ pub use error::{ApiError, ApiResult};
 pub use kind::ApiKind;
 pub use loopback::{LoopbackClient, LoopbackWatch};
 pub use pipeline::{
-    ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, SystemClock, UpdateMode,
-    WriteOpts,
+    ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, Readiness, SystemClock,
+    UpdateMode, WriteOpts,
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut};

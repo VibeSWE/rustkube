@@ -23,8 +23,8 @@
 
 use core::future::Future;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_core::{Node, Taint};
@@ -85,6 +85,64 @@ impl RbacSnapshotSource for RaftStore {
     }
 }
 
+/// Publishes compiled RBAC snapshots into the shared [`SnapshotStore`] in
+/// NON-DECREASING store-revision order.
+///
+/// Both the live RBAC syncer and the degraded-boot post-bootstrap refresh
+/// publish through it, so a slower syncer pass that loaded an OLDER revision
+/// (e.g. one still containing a renamed node's stale
+/// `ClusterRoleBinding/system:node` subject) can never overwrite a newer
+/// post-bootstrap snapshot.
+#[derive(Debug)]
+pub struct RbacSnapshotPublisher {
+    snapshot_store: Arc<SnapshotStore>,
+    published: Mutex<Option<Revision>>,
+}
+
+impl RbacSnapshotPublisher {
+    /// Wraps `snapshot_store` (nothing published through the publisher yet).
+    #[must_use]
+    pub const fn new(snapshot_store: Arc<SnapshotStore>) -> Self {
+        Self {
+            snapshot_store,
+            published: Mutex::new(None),
+        }
+    }
+
+    /// The wrapped snapshot store.
+    #[must_use]
+    pub const fn snapshot_store(&self) -> &Arc<SnapshotStore> {
+        &self.snapshot_store
+    }
+
+    /// Store revision of the newest snapshot published through `self`.
+    #[must_use]
+    pub fn published_revision(&self) -> Option<Revision> {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Compiles and publishes `cache` (loaded at store revision `rev`) unless
+    /// a snapshot of a NEWER revision was already published. Returns `true`
+    /// if published, `false` if discarded as stale (the live snapshot then
+    /// already reflects every write up to a revision `> rev`).
+    pub fn publish(&self, cache: &RbacObjectCache, rev: Revision) -> bool {
+        let compiled = cache.compile();
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if published.is_some_and(|p| rev < p) {
+            return false;
+        }
+        self.snapshot_store.store(compiled);
+        *published = Some(rev);
+        true
+    }
+}
+
 type RbacWatchQuad = (
     <RaftStore as KvStore>::Watch,
     <RaftStore as KvStore>::Watch,
@@ -122,7 +180,7 @@ pub async fn run_rbac_syncer(
     Box::pin(run_rbac_syncer_with_source(
         store,
         source,
-        snapshot_store,
+        Arc::new(RbacSnapshotPublisher::new(snapshot_store)),
         healthy,
         ready_tx,
         shutdown,
@@ -131,12 +189,13 @@ pub async fn run_rbac_syncer(
 }
 
 /// Same as [`run_rbac_syncer`] with an explicit [`RbacSnapshotSource`]
-/// (allowing tests to inject transient refresh failures deterministically).
+/// (allowing tests to inject transient refresh failures deterministically),
+/// publishing through a shared revision-monotonic [`RbacSnapshotPublisher`].
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub async fn run_rbac_syncer_with_source<S>(
     store: RaftStore,
     source: S,
-    snapshot_store: Arc<SnapshotStore>,
+    publisher: Arc<RbacSnapshotPublisher>,
     healthy: Arc<AtomicBool>,
     ready_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
@@ -164,7 +223,7 @@ pub async fn run_rbac_syncer_with_source<S>(
         match loaded {
             Ok((cache, rev)) => match subscribe_rbac_watches(&store, rev) {
                 Ok(quad) => {
-                    snapshot_store.store(cache.compile());
+                    publisher.publish(&cache, rev);
                     break quad;
                 }
                 Err(StoreError::Compacted { .. })
@@ -274,7 +333,7 @@ pub async fn run_rbac_syncer_with_source<S>(
         };
         match refreshed {
             Ok((cache, rev)) => {
-                snapshot_store.store(cache.compile());
+                publisher.publish(&cache, rev);
                 if needs_resubscribe {
                     match subscribe_rbac_watches(&store, rev) {
                         Ok((w1, w2, w3, w4)) => {

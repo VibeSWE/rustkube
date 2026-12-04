@@ -931,7 +931,7 @@ fn watch_honours_table_and_partial_metadata_negotiation() {
 #[test]
 fn readyz_fails_while_livez_stays_ok_during_drain() {
     let a = api();
-    a.set_ready(false);
+    a.begin_shutdown();
     let get = |p: &str| match call(&a, Method::Get, p, &Value::Null) {
         RestReply::Response(r) => (r.code, String::from_utf8(r.body).unwrap()),
         _ => panic!(),
@@ -943,6 +943,39 @@ fn readyz_fails_while_livez_stays_ok_during_drain() {
     assert_eq!(get("/readyz/shutdown").0, 500);
     assert_eq!(get("/livez"), (200, "ok".to_owned()));
     assert_eq!(get("/healthz"), (200, "ok".to_owned()));
+}
+
+/// `SHUTTING_DOWN` is absorbing: neither `mark_ready` nor `mark_not_ready`
+/// can leave it, so a late startup task can never re-open `/readyz`.
+#[test]
+fn readiness_shutdown_is_terminal() {
+    use rk_apiserver::Readiness;
+    let r = Readiness::new_not_ready();
+    assert!(!r.is_ready() && r.state() == Readiness::NOT_READY);
+    assert!(
+        !r.mark_not_ready(),
+        "NOT_READY -> NOT_READY is no transition"
+    );
+    assert!(r.mark_ready() && r.is_ready());
+    assert!(!r.mark_ready(), "READY -> READY is no transition");
+    assert!(r.mark_not_ready() && !r.is_ready());
+    r.begin_shutdown();
+    assert!(r.is_shutting_down() && !r.is_ready());
+    assert!(!r.mark_ready(), "mark_ready must never leave SHUTTING_DOWN");
+    assert!(
+        !r.mark_not_ready(),
+        "mark_not_ready must never leave SHUTTING_DOWN"
+    );
+    assert_eq!(r.state(), Readiness::SHUTTING_DOWN);
+
+    let a = api();
+    assert!(a.is_ready());
+    a.begin_shutdown();
+    assert!(!a.mark_ready());
+    match call(&a, Method::Get, "/readyz", &Value::Null) {
+        RestReply::Response(resp) => assert_eq!(resp.code, 500),
+        other => panic!("{other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

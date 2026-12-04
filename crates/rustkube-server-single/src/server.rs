@@ -32,13 +32,14 @@ use tokio::task::JoinHandle;
 
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
-    StartupRbac, build_authorizer, load_rbac_for_startup, node_controller_identity,
+    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, StartupRbac, build_authorizer,
+    load_rbac_for_startup, load_rbac_snapshot_from_store, node_controller_identity,
 };
 use crate::bootstrap::bootstrap_cluster;
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
-    RbacSnapshotSource, node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
-    run_node_controller_with_ready, run_rbac_syncer_with_source,
+    RbacSnapshotPublisher, RbacSnapshotSource, node_has_not_ready_taint, node_is_ready,
+    run_default_sa_controller, run_node_controller_with_ready, run_rbac_syncer_with_source,
 };
 use crate::error::{
     ServerError, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
@@ -170,6 +171,8 @@ pub struct ServerHandle {
     loopback: SingleNodeLoopback,
     audit: Arc<AuditSink>,
     rbac_syncer_healthy: Arc<AtomicBool>,
+    bootstrap_reconciled: Arc<AtomicBool>,
+    bootstrap_gate: BootstrapPhaseGate,
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
     kubelet: Arc<KubeletInstance>,
@@ -259,16 +262,25 @@ impl SingleNodeServer {
         // 1–2. Acquire `.init.lock`, create 0700 dirs durably, load/bootstrap PKI, and open storage.
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
 
-        // 3. Build empty SnapshotStore + authorizer chain + audit sink + not-yet-ready pipeline.
+        // 3. Build empty SnapshotStore + authorizer chains + audit sink + not-yet-ready pipelines.
         //    The live RBAC authorizer FAILS CLOSED (non-superusers denied) whenever
         //    `rbac_syncer_healthy` is `false`; it is raised only once an authoritative
         //    single-revision snapshot has been published (after bootstrap) and dropped
-        //    by the live syncer on any decode/refresh fault.
+        //    by the live syncer on any decode/refresh fault. It ALSO fails closed
+        //    while `bootstrap_reconciled` is `false` (a degraded boot whose deferred
+        //    bootstrap has not yet reconciled + published server-managed RBAC).
         let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
-        let (snapshot_store, bootstrap_active, rbac_authz) = match build_authorizer(
+        let bootstrap_reconciled = Arc::new(AtomicBool::new(false));
+        let AuthorizerSet {
+            snapshot_store,
+            bootstrap_gate,
+            external: rbac_authz,
+            internal_bootstrap: bootstrap_authz,
+        } = match build_authorizer(
             store.clone(),
             config.node_name.clone(),
             Arc::clone(&rbac_syncer_healthy),
+            Arc::clone(&bootstrap_reconciled),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -287,21 +299,28 @@ impl SingleNodeServer {
         let metrics_authz: Arc<dyn rk_apiserver::Authorizer> =
             Arc::new(AuditingAuthorizer::new(rbac_authz, Arc::clone(&audit)));
 
-        let pipeline = Arc::new(
-            ApiPipeline::new(store.clone())
-                .with_config(PipelineConfig {
-                    elide_noop_updates: true,
-                    admission: Some(AdmissionChain::default()),
-                })
-                .with_authorizer(audited_authz),
-        );
+        // EXTERNAL pipeline: HTTPS listeners (requests + impersonation checks)
+        // and every long-running in-process component. Its authorizer chain
+        // NEVER contains the startup-only bootstrap authorizer.
+        let pipeline = Arc::new(new_pipeline(&store, audited_authz));
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
-        pipeline.set_ready(false);
+        pipeline.mark_not_ready();
         let loopback = AuditingLoopback::new(
             LoopbackClient::new(Arc::clone(&pipeline)),
             Arc::clone(&audit),
         );
+        // INTERNAL bootstrap pipeline over the SAME store (cross-pipeline write
+        // safety comes from conditional `batch_txn`s): the ONLY holder of the
+        // bootstrap authorizer, reachable solely through this in-process
+        // `Loopback` (never handed to an HTTPS listener or exposed on the handle).
+        let bootstrap_pipeline = Arc::new(new_pipeline(
+            &store,
+            AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
+        ));
+        bootstrap_pipeline.mark_not_ready();
+        let bootstrap_loopback =
+            AuditingLoopback::new(LoopbackClient::new(bootstrap_pipeline), Arc::clone(&audit));
 
         // 4. Load persisted RBAC + private bootstrap marker (-> `BootstrapPlan`) from
         //    storage at ONE consistent revision BEFORE any HTTPS accept. An
@@ -339,18 +358,22 @@ impl SingleNodeServer {
             None => None,
         };
 
-        // 6. Run idempotent cluster bootstrap over Loopback as least-privilege
-        //    `system:rk-bootstrap` -- SKIPPED when booting degraded: bootstrap
-        //    reads RBAC objects (e.g. `ClusterRoleBinding/system:node`) that may
-        //    be the corrupt entry, so it is deferred into `degraded_bringup`
-        //    (after the admin repair) and HTTPS binds immediately.
+        // 6. Run idempotent cluster bootstrap over the INTERNAL bootstrap Loopback
+        //    as least-privilege `system:rk-bootstrap` -- SKIPPED when booting
+        //    degraded: bootstrap reads RBAC objects (e.g.
+        //    `ClusterRoleBinding/system:node`) that may be the corrupt entry, so
+        //    it is deferred into `degraded_bringup` (after the admin repair) and
+        //    HTTPS binds immediately.
         let bootstrap_res = if boot_degraded {
             Ok(())
         } else {
+            // Lowered again when `_active` drops at the end of this block (also
+            // on cancellation or unwind), i.e. BEFORE external HTTPS opens.
+            let _active = bootstrap_gate.activate();
             tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during bootstrap")),
                 res = Box::pin(bootstrap_cluster(
-                    &loopback,
+                    &bootstrap_loopback,
                     &store,
                     &config,
                     actual_addr.port(),
@@ -358,8 +381,7 @@ impl SingleNodeServer {
                 )) => res,
             }
         };
-        // Deactivate the startup-only bootstrap authorizer BEFORE external HTTPS opens.
-        bootstrap_active.store(false, Ordering::Release);
+        debug_assert!(!bootstrap_gate.is_active());
         if let Err(e) = bootstrap_res {
             shutdown_store(store).await;
             return Err(e);
@@ -388,8 +410,12 @@ impl SingleNodeServer {
         };
         // The snapshot just published is authoritative at a single consistent
         // revision: RBAC may now be evaluated (the live syncer drops this flag
-        // again on any refresh/decode fault, failing closed).
+        // again on any refresh/decode fault, failing closed). On a healthy boot
+        // the pre-HTTPS bootstrap already reconciled server-managed RBAC into
+        // that snapshot; a degraded boot keeps `bootstrap_reconciled == false`
+        // until `degraded_bringup` reconciled AND published post-bootstrap RBAC.
         rbac_syncer_healthy.store(!degraded_rbac, Ordering::Release);
+        bootstrap_reconciled.store(!degraded_rbac, Ordering::Release);
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
 
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
@@ -473,13 +499,14 @@ impl SingleNodeServer {
             }
         };
         let rbac_source = make_rbac_source(&store);
+        let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
         let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
         let (node_init_tx, node_init_rx) = oneshot::channel();
         let bg_shutdown = ShutdownController::new();
         let mut bg_tasks = vec![tokio::spawn(run_rbac_syncer_with_source(
             store.clone(),
             rbac_source,
-            Arc::clone(&snapshot_store),
+            Arc::clone(&rbac_publisher),
             Arc::clone(&rbac_syncer_healthy),
             Some(rbac_ready_tx),
             bg_shutdown.signal(),
@@ -509,8 +536,12 @@ impl SingleNodeServer {
                 loopback.clone(),
                 DeferredBootstrap {
                     store: store.clone(),
-                    active: Arc::clone(&bootstrap_active),
+                    loopback: bootstrap_loopback,
+                    gate: bootstrap_gate.clone(),
                     apiserver_port: actual_addr.port(),
+                    initial_plan: bootstrap_plan,
+                    publisher: rbac_publisher,
+                    reconciled: Arc::clone(&bootstrap_reconciled),
                 },
                 scheduler,
                 Arc::clone(&kubelet),
@@ -531,6 +562,8 @@ impl SingleNodeServer {
                 loopback,
                 audit,
                 rbac_syncer_healthy,
+                bootstrap_reconciled,
+                bootstrap_gate,
                 api_https,
                 metrics_https,
                 kubelet,
@@ -622,7 +655,8 @@ impl SingleNodeServer {
         }
 
         // 11. All startup gates succeeded: flip `/readyz` from 503 -> 200 ok!
-        pipeline.set_ready(true);
+        drop(bootstrap_loopback);
+        pipeline.mark_ready();
 
         let boot_duration = boot_started.elapsed();
         Ok(ServerHandle {
@@ -637,6 +671,8 @@ impl SingleNodeServer {
             loopback,
             audit,
             rbac_syncer_healthy,
+            bootstrap_reconciled,
+            bootstrap_gate,
             api_https,
             metrics_https,
             kubelet: Arc::new(kubelet),
@@ -734,20 +770,40 @@ impl ServerHandle {
         &self.rbac_syncer_healthy
     }
 
+    /// `false` while a degraded boot's deferred bootstrap has not yet
+    /// reconciled server-managed RBAC and published the post-bootstrap RBAC
+    /// snapshot (the live RBAC authorizer fails closed for every
+    /// non-`system:masters` caller until then); `true` otherwise.
+    #[must_use]
+    pub fn bootstrap_reconciled(&self) -> bool {
+        self.bootstrap_reconciled.load(Ordering::Acquire)
+    }
+
+    /// Switch of the startup-only `system:rk-bootstrap` authorizer. That
+    /// authorizer lives ONLY in the internal bootstrap pipeline's chain, so
+    /// activating this gate can never grant anything to an HTTPS caller or to
+    /// [`Self::loopback`]; exposed so tests can prove exactly that.
+    #[must_use]
+    pub fn bootstrap_phase_gate(&self) -> &BootstrapPhaseGate {
+        &self.bootstrap_gate
+    }
+
     /// Fake kubelet backend handles when running in [`RuntimeMode::Fake`].
     #[must_use]
     pub fn fake_kubelet(&self) -> Option<&FakeKubeletHandles> {
         self.kubelet.fake_handles()
     }
 
-    /// Coordinated graceful shutdown: marks `/readyz` failing (`503`), drains
+    /// Coordinated graceful shutdown: enters the TERMINAL `SHUTTING_DOWN`
+    /// readiness state FIRST (`/readyz` `503` forever: a degraded bringup that
+    /// finishes concurrently can no longer flip it back to `200`), then drains
     /// kubelet, scheduler, and controllers, closes HTTPS listeners, and
     /// flushes/closes `RaftStore` (releasing the WAL lock).
     ///
     /// # Errors
     /// [`ServerError`] if storage shutdown fails to join.
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
-        self.pipeline.set_ready(false);
+        self.pipeline.begin_shutdown();
 
         // 0. Cancel any degraded-boot bringup and adopt the tasks it spawned.
         if let Some((ctl, task)) = self.bringup.take() {
@@ -945,64 +1001,90 @@ async fn backoff_or_cancel(cancel: &mut ShutdownSignal, backoff: &mut Duration) 
 /// admin repaired persisted RBAC.
 struct DeferredBootstrap {
     store: RaftStore,
-    /// The startup-only bootstrap authorizer switch, raised ONLY for the
-    /// duration of each deferred bootstrap attempt (it matches the
-    /// `system:rk-bootstrap` username, which an external client can present
-    /// only with a cert minted from the cluster CA key -- already a full
-    /// `system:masters` credential).
-    active: Arc<AtomicBool>,
+    /// INTERNAL bootstrap `Loopback` (the only path whose authorizer chain
+    /// contains the startup-only bootstrap authorizer).
+    loopback: SingleNodeLoopback,
+    /// Startup-only bootstrap authorizer switch, raised (via an RAII
+    /// [`crate::authz::BootstrapActiveGuard`]) ONLY for the duration of each
+    /// deferred bootstrap attempt.
+    gate: BootstrapPhaseGate,
     apiserver_port: u16,
+    /// [`BootstrapPlan`] decided at startup from the marker + RAW persisted
+    /// RBAC key count (corrupt entries included). Retained across the repair
+    /// so deleting the only (corrupt) RBAC entry of a pre-marker store can
+    /// never turn [`BootstrapPlan::UpgradePreMarker`] into
+    /// [`BootstrapPlan::Full`] (which would recreate admin-deleted RBAC).
+    initial_plan: BootstrapPlan,
+    /// Revision-monotonic publisher shared with the live RBAC syncer.
+    publisher: Arc<RbacSnapshotPublisher>,
+    /// Raised ONLY once the post-bootstrap RBAC snapshot is published.
+    reconciled: Arc<AtomicBool>,
 }
 
 impl DeferredBootstrap {
-    /// One attempt: re-decides the [`crate::authz::BootstrapPlan`] at one
-    /// consistent revision of the REPAIRED store, then runs the idempotent
-    /// bootstrap with the bootstrap authorizer raised (lowered again on every
-    /// path, including cancellation). Returns `None` if `cancel` fired.
-    async fn attempt(
-        &self,
-        loopback: &SingleNodeLoopback,
-        config: &ServerConfig,
-        cancel: &mut ShutdownSignal,
-    ) -> Option<bool> {
-        let plan = match load_rbac_for_startup(&self.store).await {
-            Ok(StartupRbac::Loaded(_, plan)) => plan,
+    /// One attempt: requires the REPAIRED store to load cleanly at one
+    /// consistent revision (ignoring the recomputed plan), then runs the
+    /// idempotent bootstrap with [`Self::initial_plan`] while the bootstrap
+    /// authorizer is raised by an RAII guard (lowered again on every path,
+    /// including cancellation, drop, and panic). Returns `None` if `cancel` fired.
+    async fn attempt(&self, config: &ServerConfig, cancel: &mut ShutdownSignal) -> Option<bool> {
+        match load_rbac_for_startup(&self.store).await {
+            Ok(StartupRbac::Loaded(..)) => {}
             Ok(StartupRbac::Corrupt { .. }) | Err(_) => return Some(false),
-        };
-        self.active.store(true, Ordering::Release);
-        let res = tokio::select! {
+        }
+        let _active = self.gate.activate();
+        tokio::select! {
             () = cancel.cancelled() => None,
             res = Box::pin(bootstrap_cluster(
-                loopback,
+                &self.loopback,
                 &self.store,
                 config,
                 self.apiserver_port,
-                plan,
+                self.initial_plan,
             )) => Some(res.is_ok()),
-        };
-        self.active.store(false, Ordering::Release);
-        res
+        }
+    }
+
+    /// Publishes an authoritative RBAC snapshot loaded AFTER the successful
+    /// bootstrap (so it includes e.g. the stripped stale node subject), then
+    /// raises `reconciled`. `false` once `cancel` fires.
+    async fn publish_reconciled(&self, cancel: &mut ShutdownSignal) -> bool {
+        let mut backoff = DEGRADED_RETRY_INITIAL;
+        loop {
+            let loaded = tokio::select! {
+                () = cancel.cancelled() => return false,
+                res = load_rbac_snapshot_from_store(&self.store) => res,
+            };
+            if let Ok((cache, rev)) = loaded {
+                // A `false` (stale) result means the syncer already published a
+                // NEWER revision, which equally includes the bootstrap writes.
+                self.publisher.publish(&cache, rev);
+                self.reconciled.store(true, Ordering::Release);
+                return true;
+            }
+            if !backoff_or_cancel(cancel, &mut backoff).await {
+                return false;
+            }
+        }
     }
 
     /// Retries [`Self::attempt`] with cancellable bounded backoff until it
-    /// succeeds (`true`) or `cancel` fires (`false`).
-    async fn run(
-        &self,
-        loopback: &SingleNodeLoopback,
-        config: &ServerConfig,
-        cancel: &mut ShutdownSignal,
-    ) -> bool {
+    /// succeeds, then [`Self::publish_reconciled`]. `true` once external RBAC
+    /// is reconciled; `false` if `cancel` fired.
+    async fn run(&self, config: &ServerConfig, cancel: &mut ShutdownSignal) -> bool {
         let mut backoff = DEGRADED_RETRY_INITIAL;
         loop {
-            match Box::pin(self.attempt(loopback, config, cancel)).await {
+            match Box::pin(self.attempt(config, cancel)).await {
                 None => return false,
-                Some(true) => return true,
+                Some(true) => break,
                 Some(false) => {}
             }
             if !backoff_or_cancel(cancel, &mut backoff).await {
                 return false;
             }
         }
+        debug_assert!(!self.gate.is_active());
+        self.publish_reconciled(cancel).await
     }
 }
 
@@ -1039,10 +1121,13 @@ async fn reconcile_nodes_with_retry(
 }
 
 /// Degraded-boot bringup: waits (unbounded, cancellable) for the live RBAC
-/// syncer's first clean snapshot after the admin repair, then runs the
-/// DEFERRED cluster bootstrap and starts the controllers, scheduler, and
-/// kubelet in the same gated order as healthy startup, flipping `/readyz` to
-/// `200` once the Node is schedulable.
+/// syncer's first clean snapshot after the admin repair (external RBAC STILL
+/// fails closed: `bootstrap_reconciled == false`), then runs the DEFERRED
+/// cluster bootstrap over the internal bootstrap `Loopback`, publishes the
+/// post-bootstrap RBAC snapshot and only then lifts the `bootstrap_reconciled`
+/// gate, and starts the controllers, scheduler, and kubelet in the same gated
+/// order as healthy startup, flipping `/readyz` to `200` once the Node is
+/// schedulable (unless shutdown already began: readiness is terminal).
 ///
 /// Every stage retries with cancellable bounded exponential backoff
 /// ([`DEGRADED_RETRY_INITIAL`]..[`DEGRADED_RETRY_MAX`]) instead of giving up,
@@ -1073,10 +1158,12 @@ async fn degraded_bringup(
         return tasks;
     }
 
-    // Stage 1: deferred bootstrap (skipped before HTTPS on a degraded boot).
-    if !Box::pin(deferred.run(&loopback, &config, &mut cancel)).await {
+    // Stage 1: deferred bootstrap (skipped before HTTPS on a degraded boot)
+    // + post-bootstrap RBAC publication + `bootstrap_reconciled = true`.
+    if !Box::pin(deferred.run(&config, &mut cancel)).await {
         return tasks;
     }
+    drop(deferred);
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
@@ -1112,11 +1199,24 @@ async fn degraded_bringup(
         ))
         .await;
         if waited.is_ok() {
-            pipeline.set_ready(true);
+            // `NOT_READY -> READY` only: a no-op once shutdown began.
+            pipeline.mark_ready();
             break;
         }
     }
     tasks
+}
+
+fn new_pipeline(
+    store: &RaftStore,
+    authz: impl rk_apiserver::Authorizer + 'static,
+) -> ApiPipeline<RaftStore> {
+    ApiPipeline::new(store.clone())
+        .with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(AdmissionChain::default()),
+        })
+        .with_authorizer(authz)
 }
 
 async fn shutdown_store(store: RaftStore) {

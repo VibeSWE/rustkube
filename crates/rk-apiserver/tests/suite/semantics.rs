@@ -732,7 +732,7 @@ fn routing_discovery_and_health() {
             other => panic!("{other:?}"),
         }
     }
-    a.set_ready(false);
+    a.begin_shutdown();
     match call(&a, Method::Get, "/readyz", &Value::Null) {
         RestReply::Response(r) => assert_eq!(r.code, 500),
         other => panic!("{other:?}"),

@@ -3,10 +3,11 @@
 //! single-revision [`SnapshotStore`] loading helpers.
 //!
 //! No internal component uses `system:masters` bypass:
-//! * `system:rk-bootstrap` — startup-only narrow authorizer (deactivated
-//!   before external HTTPS listeners start accepting; re-raised only for the
-//!   duration of a degraded-boot deferred bootstrap attempt) plus narrow
-//!   persisted `ClusterRole` (`namespaces`, `serviceaccounts`, `services`).
+//! * `system:rk-bootstrap` — startup-only narrow authorizer present ONLY in
+//!   the INTERNAL bootstrap chain ([`AuthorizerSet::internal_bootstrap`],
+//!   never held by any HTTPS listener) and active only while a
+//!   [`BootstrapActiveGuard`] is alive, plus narrow persisted `ClusterRole`
+//!   (`namespaces`, `serviceaccounts`, `services`).
 //! * `system:rk-rbac-syncer` — read-only `get/list/watch` on the four
 //!   `rbac.authorization.k8s.io` resources only.
 //! * `system:controller:node-controller` — `nodes`, `nodes/status`, `events` only.
@@ -468,19 +469,62 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings
 }
 
+/// Shared on/off switch of the startup-only `BootstrapPhaseAuthorizer`
+/// (inactive by default). It can only be raised through
+/// [`Self::activate`], whose [`BootstrapActiveGuard`] lowers it again on
+/// EVERY exit path (normal return, `?`, future cancellation/drop, panic unwind).
+#[derive(Clone, Debug, Default)]
+pub struct BootstrapPhaseGate(Arc<AtomicBool>);
+
+impl BootstrapPhaseGate {
+    /// New, inactive gate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` while some [`BootstrapActiveGuard`] is alive.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Raises the gate for the lifetime of the returned guard.
+    #[must_use = "the bootstrap authorizer is lowered again as soon as the guard drops"]
+    pub fn activate(&self) -> BootstrapActiveGuard<'_> {
+        self.0.store(true, Ordering::Release);
+        BootstrapActiveGuard(&self.0)
+    }
+}
+
+/// RAII guard returned by [`BootstrapPhaseGate::activate`]: its `Drop`
+/// UNCONDITIONALLY stores `false`, so cancellation, drop, or a panic between
+/// activation and the end of a bootstrap attempt can never leave the
+/// bootstrap authorizer stuck active.
+#[derive(Debug)]
+pub struct BootstrapActiveGuard<'a>(&'a AtomicBool);
+
+impl Drop for BootstrapActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Startup-only narrow authorizer for `system:rk-bootstrap`.
 ///
-/// Active ONLY while `active` is `true`: during pre-HTTPS bootstrap
-/// (deactivated BEFORE external HTTPS listeners start accepting) and, on a
-/// degraded boot, for the duration of each deferred bootstrap attempt.
-/// Never grants `system:masters` or access to Pods, Secrets, ConfigMaps, or Nodes.
+/// Wired ONLY into the internal bootstrap chain
+/// ([`AuthorizerSet::internal_bootstrap`]) used by the in-process bootstrap
+/// `Loopback`; the HTTPS listeners and every other in-process component use
+/// [`AuthorizerSet::external`], which never contains it. Even there it is
+/// active ONLY while a [`BootstrapActiveGuard`] is alive. Never grants
+/// `system:masters` or access to Pods, Secrets, ConfigMaps, or Nodes.
 struct BootstrapPhaseAuthorizer {
-    active: Arc<AtomicBool>,
+    gate: BootstrapPhaseGate,
 }
 
 impl BootstrapPhaseAuthorizer {
     fn allowed(&self, attrs: &Attributes<'_>) -> bool {
-        if !self.active.load(Ordering::Acquire) {
+        if !self.gate.is_active() {
             return false;
         }
         if attrs.request.user.name != USER_BOOTSTRAP {
@@ -1091,37 +1135,63 @@ fn is_health_probe_target(target: &Target<'_>) -> bool {
     })
 }
 
+/// Deny reason returned for every non-superuser request evaluated against
+/// RBAC while a degraded boot's deferred bootstrap has not yet reconciled
+/// server-managed RBAC (e.g. stripped a renamed node's stale
+/// `ClusterRoleBinding/system:node` subject) and published the resulting
+/// snapshot.
+pub const RBAC_AWAITING_BOOTSTRAP_DENY_REASON: &str =
+    "RBAC awaiting deferred bootstrap reconciliation; refusing pre-bootstrap authorization";
+
 /// Live RBAC authorizer that FAILS CLOSED while the RBAC snapshot syncer is
 /// unhealthy (`healthy == false`, e.g. a corrupt RBAC object or a failing
-/// refresh): every request reaching it — except the `/healthz`, `/livez`,
-/// `/readyz` probe paths — is DENIED instead of being evaluated against the
-/// possibly stale snapshot (so a revoked user can never retain access during
-/// the fault). `system:masters` break-glass is decided earlier in the chain
-/// and is unaffected, letting an admin inspect and repair the fault.
+/// refresh) OR while a degraded boot's deferred bootstrap has not yet
+/// reconciled and published post-bootstrap RBAC (`reconciled == false`):
+/// every request reaching it — except the `/healthz`, `/livez`, `/readyz`
+/// probe paths — is DENIED instead of being evaluated against the possibly
+/// stale snapshot (so a revoked user or a renamed node's stale binding can
+/// never retain access during the fault). `system:masters` break-glass is
+/// decided earlier in the chain and is unaffected, letting an admin inspect
+/// and repair the fault.
 struct HealthGatedRbacAuthorizer {
     inner: RbacAuthorizer,
     healthy: Arc<AtomicBool>,
+    reconciled: Arc<AtomicBool>,
 }
 
 impl HealthGatedRbacAuthorizer {
-    fn fail_closed(&self, attrs: &Attributes<'_>) -> bool {
-        !self.healthy.load(Ordering::Acquire) && !is_health_probe_target(&attrs.request.target)
+    /// `Some(reason)` while RBAC must fail closed (independent of the target).
+    fn gate_reason(&self) -> Option<&'static str> {
+        if !self.healthy.load(Ordering::Acquire) {
+            Some(RBAC_UNHEALTHY_DENY_REASON)
+        } else if !self.reconciled.load(Ordering::Acquire) {
+            Some(RBAC_AWAITING_BOOTSTRAP_DENY_REASON)
+        } else {
+            None
+        }
+    }
+
+    fn fail_closed(&self, attrs: &Attributes<'_>) -> Option<&'static str> {
+        if is_health_probe_target(&attrs.request.target) {
+            return None;
+        }
+        self.gate_reason()
     }
 }
 
 impl RbacTraitAuthorizer for HealthGatedRbacAuthorizer {
     fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
-        if self.fail_closed(attrs) {
+        if self.fail_closed(attrs).is_some() {
             return RbacDecision::Deny;
         }
         self.inner.decide(attrs)
     }
 
     fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
-        if self.fail_closed(attrs) {
+        if let Some(reason) = self.fail_closed(attrs) {
             return AuthorizerResult {
                 decision: RbacDecision::Deny,
-                reason: RBAC_UNHEALTHY_DENY_REASON.to_owned(),
+                reason: reason.to_owned(),
                 error: String::new(),
             };
         }
@@ -1129,10 +1199,10 @@ impl RbacTraitAuthorizer for HealthGatedRbacAuthorizer {
     }
 
     fn rules_for(&self, user: &rk_authz::Subject<'_>, namespace: &str) -> rk_authz::RuleResolution {
-        if !self.healthy.load(Ordering::Acquire) {
+        if let Some(reason) = self.gate_reason() {
             return rk_authz::RuleResolution {
                 incomplete: true,
-                error: RBAC_UNHEALTHY_DENY_REASON.to_owned(),
+                error: reason.to_owned(),
                 ..rk_authz::RuleResolution::default()
             };
         }
@@ -1140,11 +1210,32 @@ impl RbacTraitAuthorizer for HealthGatedRbacAuthorizer {
     }
 }
 
-/// Builds the [`SnapshotStore`] (starting **empty**, never pre-seeded with
-/// compiled bootstrap defaults!), the startup-only `bootstrap_active` gate,
-/// and the [`AuthorizerChain`] (`system:masters` -> startup-only bootstrap ->
-/// node-scoped resource graph -> live RBAC gated on `rbac_healthy`, failing
-/// closed while the RBAC syncer is unhealthy; default-deny for everything else).
+/// Authorizer chains built by [`build_authorizer`].
+#[derive(Debug)]
+pub struct AuthorizerSet {
+    /// Live RBAC snapshot (starts **empty**, never pre-seeded with compiled
+    /// bootstrap defaults).
+    pub snapshot_store: Arc<SnapshotStore>,
+    /// Switch of the startup-only bootstrap authorizer (inactive).
+    pub bootstrap_gate: BootstrapPhaseGate,
+    /// `system:masters` -> node-scoped resource graph -> live gated RBAC.
+    /// Used by the HTTPS listeners (requests AND impersonation checks) and
+    /// by every long-running in-process component. It NEVER contains the
+    /// bootstrap authorizer, so no HTTPS caller (even one presenting or
+    /// impersonating `system:rk-bootstrap`) can ever receive its grants.
+    pub external: ChainAuthorizerAdapter,
+    /// `system:masters` -> startup-only bootstrap -> node-scoped -> live
+    /// gated RBAC. Used ONLY by the internal bootstrap `Loopback`.
+    pub internal_bootstrap: ChainAuthorizerAdapter,
+}
+
+/// Builds the [`AuthorizerSet`]: the [`SnapshotStore`] (starting **empty**,
+/// never pre-seeded with compiled bootstrap defaults!), the startup-only
+/// [`BootstrapPhaseGate`] (inactive), and two [`AuthorizerChain`]s sharing
+/// the same node-scoped and live RBAC authorizers. The live RBAC authorizer
+/// fails closed while `rbac_healthy` (the syncer's health) or
+/// `bootstrap_reconciled` (deferred-bootstrap completion on a degraded boot)
+/// is `false`; default-deny for everything else.
 ///
 /// # Errors
 /// [`ServerError`] if authorizer chain construction fails.
@@ -1152,13 +1243,14 @@ pub fn build_authorizer(
     store: RaftStore,
     local_node_name: String,
     rbac_healthy: Arc<AtomicBool>,
-) -> Result<(Arc<SnapshotStore>, Arc<AtomicBool>, ChainAuthorizerAdapter), ServerError> {
+    bootstrap_reconciled: Arc<AtomicBool>,
+) -> Result<AuthorizerSet, ServerError> {
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
-    let bootstrap_active = Arc::new(AtomicBool::new(true));
+    let bootstrap_gate = BootstrapPhaseGate::new();
 
     let bootstrap_authz = Arc::new(BootstrapPhaseAuthorizer {
-        active: Arc::clone(&bootstrap_active),
+        gate: bootstrap_gate.clone(),
     });
     let node_authz = Arc::new(NodeScopedAuthorizer {
         store,
@@ -1167,20 +1259,29 @@ pub fn build_authorizer(
     let rbac_authz = Arc::new(HealthGatedRbacAuthorizer {
         inner: RbacAuthorizer::new(Arc::clone(&snapshot_store)),
         healthy: rbac_healthy,
+        reconciled: bootstrap_reconciled,
     });
 
-    let chain = AuthorizerChain::with_privileged_group(vec![
-        ("bootstrap".to_owned(), bootstrap_authz),
-        ("node".to_owned(), node_authz),
-        ("rbac".to_owned(), rbac_authz),
+    let external = AuthorizerChain::with_privileged_group(vec![
+        ("node".to_owned(), Arc::clone(&node_authz) as _),
+        ("rbac".to_owned(), Arc::clone(&rbac_authz) as _),
     ])
-    .map_err(|e| err_auth(format!("build AuthorizerChain: {e}")))?;
+    .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
+    let internal_bootstrap = AuthorizerChain::with_privileged_group(vec![
+        ("bootstrap".to_owned(), bootstrap_authz as _),
+        ("node".to_owned(), node_authz as _),
+        ("rbac".to_owned(), rbac_authz as _),
+    ])
+    .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
 
-    Ok((
+    Ok(AuthorizerSet {
         snapshot_store,
-        bootstrap_active,
-        ChainAuthorizerAdapter { chain },
-    ))
+        bootstrap_gate,
+        external: ChainAuthorizerAdapter { chain: external },
+        internal_bootstrap: ChainAuthorizerAdapter {
+            chain: internal_bootstrap,
+        },
+    })
 }
 
 /// Bridges [`rk_authz::AuthorizerChain`] to [`rk_apiserver::Authorizer`].
