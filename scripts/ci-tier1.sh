@@ -178,6 +178,8 @@ run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir"
 run_step "record-golden.sh syntax check" bash -n scripts/record-golden.sh
 run_step "kubectl-discovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-discovery/test_discovery.py
 run_step "kubectl-discovery run.sh syntax check" bash -n tools/kubectl-discovery/run.sh
+run_step "kubectl-crud syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-crud/test_crud.py
+run_step "kubectl-crud run.sh syntax check" bash -n tools/kubectl-crud/run.sh
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release

@@ -23,16 +23,23 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rk_api_core::Namespace;
+use rk_admission::AdmissionChain;
+use rk_api_core::{Namespace, ServiceAccount};
 use rk_api_meta::ObjectMeta;
+use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
-    ApiPipeline, ApiServer, ChainAuthenticator, ObservedRequest, ResourceInfo, TlsConfig,
-    VersionInfo, WriteOpts,
+    ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision, ListParams,
+    ObservedRequest, PipelineConfig, ResourceInfo, TlsConfig, VersionInfo, WriteOpts,
 };
 use rk_authn::{
-    AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
-    CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, SystemClock, X509Authenticator,
+    AdminKubeconfig, AdminKubeconfigOptions, AuthenticatorChain, BootstrapToken,
+    BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, SystemClock,
+    X509Authenticator,
+};
+use rk_authz::{
+    Attributes, Authorizer as _, AuthorizerChain, AuthzRequest, Decision as RbacDecision,
+    RbacAuthorizer, RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap,
 };
 use rk_client_api::Identity;
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
@@ -181,6 +188,9 @@ fn demo_version_info() -> VersionInfo {
 
 struct Args {
     kubeconfig: PathBuf,
+    readonly_kubeconfig: Option<PathBuf>,
+    enable_rbac: bool,
+    enable_admission: bool,
     bookmark_interval_ms: u64,
     watch_queue_capacity: usize,
     ring_max_events: usize,
@@ -189,6 +199,9 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut kubeconfig: Option<PathBuf> = None;
+    let mut readonly_kubeconfig: Option<PathBuf> = None;
+    let mut enable_rbac = false;
+    let mut enable_admission = false;
     let mut bookmark_interval_ms: u64 = 500;
     let mut watch_queue_capacity: usize = 16_384;
     let mut ring_max_events: usize = 65_536;
@@ -203,6 +216,12 @@ fn parse_args() -> Result<Args, String> {
             };
         match flag.as_str() {
             "--kubeconfig" => kubeconfig = Some(PathBuf::from(next_val("--kubeconfig", &mut it)?)),
+            "--readonly-kubeconfig" => {
+                readonly_kubeconfig =
+                    Some(PathBuf::from(next_val("--readonly-kubeconfig", &mut it)?));
+            }
+            "--enable-rbac" => enable_rbac = true,
+            "--enable-admission" => enable_admission = true,
             "--bookmark-interval-ms" => {
                 bookmark_interval_ms = next_val("--bookmark-interval-ms", &mut it)?
                     .parse()
@@ -232,11 +251,50 @@ fn parse_args() -> Result<Args, String> {
     };
     Ok(Args {
         kubeconfig,
+        readonly_kubeconfig,
+        enable_rbac,
+        enable_admission,
         bookmark_interval_ms,
         watch_queue_capacity,
         ring_max_events,
         ring_max_bytes,
     })
+}
+
+struct RbacChainAdapter {
+    chain: AuthorizerChain,
+}
+
+impl Authorizer for RbacChainAdapter {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
+        let user = UserInfo::new(&attrs.identity.username, &attrs.identity.groups);
+        let target = if attrs.resource_request {
+            Target::Resource(ResourceAttrs {
+                group: attrs.api_group,
+                resource: attrs.resource,
+                subresource: attrs.subresource,
+                name: attrs.name,
+            })
+        } else {
+            Target::NonResource { path: attrs.path }
+        };
+        let req = AuthzRequest {
+            user,
+            verb: attrs.verb,
+            namespace: attrs.namespace,
+            target,
+        };
+        let mut full = Attributes::new(req);
+        full.uid = &attrs.identity.uid;
+        full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+        match self.chain.decide(&full) {
+            RbacDecision::Allow => Decision::Allow,
+            RbacDecision::Deny | RbacDecision::NoOpinion => {
+                let res = self.chain.explain(&full);
+                Decision::Deny(res.reason)
+            }
+        }
+    }
 }
 
 struct PreparedMaterial {
@@ -251,6 +309,7 @@ fn prepare_tls_and_kubeconfig(
     api_addr: SocketAddr,
     admin_addr: SocketAddr,
     kubeconfig_path: &std::path::Path,
+    readonly_kubeconfig_path: Option<&std::path::Path>,
 ) -> Result<PreparedMaterial, String> {
     let clock = SystemClock;
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock)
@@ -273,6 +332,22 @@ fn prepare_tls_and_kubeconfig(
     kubeconfig
         .write_atomic(kubeconfig_path)
         .map_err(|e| format!("write kubeconfig: {e}"))?;
+
+    if let Some(ro_path) = readonly_kubeconfig_path {
+        let ro_opts = AdminKubeconfigOptions {
+            cluster_name: "rustkube".to_owned(),
+            context_name: "rustkube-reader@rustkube".to_owned(),
+            user_name: "rustkube-reader".to_owned(),
+            common_name: "rustkube-reader".to_owned(),
+            organizations: Vec::new(),
+            ..AdminKubeconfigOptions::default()
+        };
+        let ro_kc = AdminKubeconfig::generate_with_options(&ca, &server_url, &ro_opts, &clock)
+            .map_err(|e| format!("generate readonly kubeconfig: {e}"))?;
+        ro_kc
+            .write_atomic(ro_path)
+            .map_err(|e| format!("write readonly kubeconfig: {e}"))?;
+    }
 
     let ca_der = ca.cert_der().to_vec();
     let tls = TlsConfig {
@@ -300,13 +375,21 @@ fn bind_ephemeral() -> Result<StdTcpListener, String> {
     Ok(l)
 }
 
-async fn seed_namespaces(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), String> {
+async fn seed_namespaces(
+    pipeline: &ApiPipeline<MvccCacher>,
+    include_kube_public: bool,
+    seed_default_sa: bool,
+) -> Result<(), String> {
     let admin = Identity::new("system:apiserver").with_group("system:masters");
     let opts = WriteOpts::new(&admin, false);
-    for name in ["default", "kube-system"] {
+    let mut names = vec!["default", "kube-system"];
+    if include_kube_public {
+        names.push("kube-public");
+    }
+    for name in &names {
         let ns = Namespace {
             metadata: ObjectMeta {
-                name: name.to_owned(),
+                name: (*name).to_owned(),
                 ..ObjectMeta::default()
             },
             ..Namespace::default()
@@ -316,13 +399,142 @@ async fn seed_namespaces(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), Strin
             .await
             .map_err(|e| format!("seed namespace {name}: {e}"))?;
     }
+    if seed_default_sa {
+        for ns in &names {
+            let sa = ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "default".to_owned(),
+                    namespace: (*ns).to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            };
+            pipeline
+                .create::<ServiceAccount>(ns, sa, &opts)
+                .await
+                .map_err(|e| format!("seed default ServiceAccount in {ns}: {e}"))?;
+        }
+    }
     Ok(())
+}
+
+async fn seed_bootstrap_rbac(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), String> {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts::new(&admin, false);
+    for cr in bootstrap::cluster_roles() {
+        let name = cr.metadata.name.clone();
+        match pipeline.create::<ClusterRole>("", cr, &opts).await {
+            Ok(_) => {}
+            Err(e) if e.code() == 409 => {}
+            Err(e) => return Err(format!("seed ClusterRole {name}: {e}")),
+        }
+    }
+    for crb in bootstrap::cluster_role_bindings() {
+        let name = crb.metadata.name.clone();
+        match pipeline.create::<ClusterRoleBinding>("", crb, &opts).await {
+            Ok(_) => {}
+            Err(e) if e.code() == 409 => {}
+            Err(e) => return Err(format!("seed ClusterRoleBinding {name}: {e}")),
+        }
+    }
+    for role in bootstrap::roles() {
+        let ns = role.metadata.namespace.clone();
+        let name = role.metadata.name.clone();
+        match pipeline.create::<Role>(&ns, role, &opts).await {
+            Ok(_) => {}
+            Err(e) if e.code() == 409 => {}
+            Err(e) => return Err(format!("seed Role {ns}/{name}: {e}")),
+        }
+    }
+    for rb in bootstrap::role_bindings() {
+        let ns = rb.metadata.namespace.clone();
+        let name = rb.metadata.name.clone();
+        match pipeline.create::<RoleBinding>(&ns, rb, &opts).await {
+            Ok(_) => {}
+            Err(e) if e.code() == 409 => {}
+            Err(e) => return Err(format!("seed RoleBinding {ns}/{name}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+async fn sync_rbac_snapshot(
+    pipeline: &ApiPipeline<MvccCacher>,
+    store: &SnapshotStore,
+) -> Result<serde_json::Value, String> {
+    let lp = ListParams::default();
+    let (_, crs) = pipeline
+        .list::<ClusterRole>("", &lp)
+        .await
+        .map_err(|e| format!("list ClusterRole: {e}"))?;
+    let (_, crbs) = pipeline
+        .list::<ClusterRoleBinding>("", &lp)
+        .await
+        .map_err(|e| format!("list ClusterRoleBinding: {e}"))?;
+    let (_, roles) = pipeline
+        .list::<Role>("", &lp)
+        .await
+        .map_err(|e| format!("list Role: {e}"))?;
+    let (_, rbs) = pipeline
+        .list::<RoleBinding>("", &lp)
+        .await
+        .map_err(|e| format!("list RoleBinding: {e}"))?;
+    let counts = (crs.len(), crbs.len(), roles.len(), rbs.len());
+    let mut cache = RbacObjectCache::new();
+    for cr in crs {
+        cache.upsert_cluster_role(cr);
+    }
+    for crb in crbs {
+        cache.upsert_cluster_role_binding(crb);
+    }
+    for r in roles {
+        cache.upsert_role(r);
+    }
+    for rb in rbs {
+        cache.upsert_role_binding(rb);
+    }
+    let generation = store.store(cache.compile());
+    Ok(serde_json::json!({
+        "generation": generation,
+        "cluster_roles": counts.0,
+        "cluster_role_bindings": counts.1,
+        "roles": counts.2,
+        "role_bindings": counts.3,
+    }))
+}
+
+fn requests_snapshot_json(requests: &RequestLog) -> String {
+    let snapshot = {
+        let guard = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.snapshot()
+    };
+    let entries: Vec<serde_json::Value> = snapshot
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "method": r.method,
+                "target": r.target,
+                "accept": r.accept,
+                "if_none_match": r.if_none_match,
+                "accept_encoding": r.accept_encoding,
+                "status": r.status,
+                "content_type": r.content_type,
+                "etag": r.etag,
+                "content_encoding": r.content_encoding,
+                "cache_control": r.cache_control,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(entries).to_string()
 }
 
 async fn handle_admin_conn(
     mut stream: TcpStream,
     pipeline: &ApiPipeline<MvccCacher>,
     requests: &RequestLog,
+    rbac_store: Option<&SnapshotStore>,
 ) -> bool {
     let mut buf = vec![0_u8; 4096];
     let n = match stream.read(&mut buf).await {
@@ -361,36 +573,7 @@ async fn handle_admin_conn(
             .to_string();
             ("200 OK", json, false)
         }
-        ("GET", "/requests") => {
-            let snapshot = {
-                let guard = requests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.snapshot()
-            };
-            let entries: Vec<serde_json::Value> = snapshot
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "method": r.method,
-                        "target": r.target,
-                        "accept": r.accept,
-                        "if_none_match": r.if_none_match,
-                        "accept_encoding": r.accept_encoding,
-                        "status": r.status,
-                        "content_type": r.content_type,
-                        "etag": r.etag,
-                        "content_encoding": r.content_encoding,
-                        "cache_control": r.cache_control,
-                    })
-                })
-                .collect();
-            (
-                "200 OK",
-                serde_json::Value::Array(entries).to_string(),
-                false,
-            )
-        }
+        ("GET", "/requests") => ("200 OK", requests_snapshot_json(requests), false),
         ("DELETE", "/requests") => {
             let cleared = {
                 let mut guard = requests
@@ -426,6 +609,21 @@ async fn handle_admin_conn(
                 false,
             )
         }
+        ("POST", "/rbac/sync") => match rbac_store {
+            Some(store) => match sync_rbac_snapshot(pipeline, store).await {
+                Ok(val) => ("200 OK", val.to_string(), false),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    serde_json::json!({ "error": e }).to_string(),
+                    false,
+                ),
+            },
+            None => (
+                "400 Bad Request",
+                r#"{"error":"rbac not enabled"}"#.to_owned(),
+                false,
+            ),
+        },
         ("POST", "/shutdown") => ("200 OK", r#"{"ok":true}"#.to_owned(), true),
         _ => (
             "404 Not Found",
@@ -452,7 +650,12 @@ fn main() -> Result<(), String> {
         .local_addr()
         .map_err(|e| format!("admin addr: {e}"))?;
 
-    let material = prepare_tls_and_kubeconfig(api_addr, admin_addr, &args.kubeconfig)?;
+    let material = prepare_tls_and_kubeconfig(
+        api_addr,
+        admin_addr,
+        &args.kubeconfig,
+        args.readonly_kubeconfig.as_deref(),
+    )?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -468,8 +671,36 @@ fn main() -> Result<(), String> {
             watch_queue_capacity: args.watch_queue_capacity,
             ..MvccConfig::default()
         };
-        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::with_config(cfg)));
-        seed_namespaces(&pipeline).await?;
+        let mut raw_pipeline = ApiPipeline::new(MvccCacher::with_config(cfg));
+        if args.enable_admission {
+            raw_pipeline = raw_pipeline.with_config(PipelineConfig {
+                elide_noop_updates: true,
+                admission: Some(AdmissionChain::new()),
+            });
+        }
+        let rbac_store = if args.enable_rbac {
+            let store = Arc::new(SnapshotStore::new(
+                RbacObjectCache::with_bootstrap_policy().compile(),
+            ));
+            let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));
+            let chain = AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)])
+                .map_err(|e| format!("build RBAC AuthorizerChain: {e}"))?;
+            raw_pipeline = raw_pipeline.with_authorizer(RbacChainAdapter { chain });
+            Some(store)
+        } else {
+            None
+        };
+        let pipeline = Arc::new(raw_pipeline);
+        seed_namespaces(
+            &pipeline,
+            args.enable_admission || args.enable_rbac,
+            args.enable_admission,
+        )
+        .await?;
+        if let Some(store) = &rbac_store {
+            seed_bootstrap_rbac(&pipeline).await?;
+            sync_rbac_snapshot(&pipeline, store).await?;
+        }
 
         let ca_bundle =
             CaBundle::from_single_der(&material.ca_der).map_err(|e| format!("CA bundle: {e}"))?;
@@ -504,19 +735,22 @@ fn main() -> Result<(), String> {
             .serve(api_listener)
             .map_err(|e| format!("serve API server: {e}"))?;
 
-        let ready_line = serde_json::json!({
+        let mut ready_obj = serde_json::json!({
             "url": material.server_url,
             "admin_url": material.admin_url,
             "kubeconfig": args.kubeconfig.display().to_string(),
             "bootstrap_token": token_str,
         });
+        if let Some(ro_path) = &args.readonly_kubeconfig {
+            ready_obj["readonly_kubeconfig"] = serde_json::json!(ro_path.display().to_string());
+        }
         let mut out = io::stdout().lock();
-        writeln!(out, "READY {ready_line}").map_err(|e| format!("write stdout: {e}"))?;
+        writeln!(out, "READY {ready_obj}").map_err(|e| format!("write stdout: {e}"))?;
         out.flush().map_err(|e| format!("flush stdout: {e}"))?;
         drop(out);
 
         while let Ok((stream, _)) = admin_listener.accept().await {
-            if handle_admin_conn(stream, &pipeline, &requests).await {
+            if handle_admin_conn(stream, &pipeline, &requests, rbac_store.as_deref()).await {
                 break;
             }
         }

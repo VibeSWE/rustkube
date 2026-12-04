@@ -42,14 +42,11 @@ impl FieldSelector {
         self.terms.is_empty()
     }
 
-    /// Rejects labels `K` cannot select on (`field label not supported`).
+    /// Rejects labels `K` cannot select on (upstream `is not a known field selector`).
     pub fn check_supported<K: ApiKind>(&self) -> ApiResult<()> {
         for t in &self.terms {
             if !K::DEF.supports_field(&t.field) {
-                return Err(ApiError::bad_request(format!(
-                    "field label not supported: {}",
-                    t.field
-                )));
+                return Err(unknown_field_selector::<K>(&t.field));
             }
         }
         Ok(())
@@ -63,6 +60,23 @@ impl FieldSelector {
             eq != t.negate
         })
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_field_selector<K: ApiKind>(field: &str) -> ApiError {
+    let mut allowed = String::from("\"metadata.name\"");
+    if K::DEF.namespaced {
+        allowed.push_str(", \"metadata.namespace\"");
+    }
+    for extra in K::DEF.field_labels {
+        allowed.push_str(", \"");
+        allowed.push_str(extra);
+        allowed.push('"');
+    }
+    ApiError::bad_request(format!(
+        "\"{field}\" is not a known field selector: only {allowed}"
+    ))
 }
 
 /// Splits on unescaped `sep`, keeping escapes for the term parser.
@@ -185,7 +199,7 @@ impl Selectors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rk_api_core::Pod;
+    use rk_api_core::{ConfigMap, Node, Pod};
 
     #[test]
     fn field_selector_terms() {
@@ -211,5 +225,33 @@ mod tests {
         assert!(Selectors::parse::<Pod>("", "spec.bogus=x").is_err());
         let s = Selectors::parse::<Pod>("", "metadata.name!=a").unwrap();
         assert!(!s.matches(&p));
+    }
+
+    #[test]
+    fn unknown_field_selector_matches_upstream_message() {
+        let err = Selectors::parse::<ConfigMap>("", "data.a=1").unwrap_err();
+        assert_eq!(err.code(), 400);
+        assert_eq!(err.reason(), "BadRequest");
+        assert_eq!(
+            err.message(),
+            "\"data.a\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\""
+        );
+
+        let pod_err = Selectors::parse::<Pod>("", "spec.bogus=x").unwrap_err();
+        assert_eq!(pod_err.code(), 400);
+        assert!(
+            pod_err
+                .message()
+                .starts_with("\"spec.bogus\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\", \"spec.nodeName\""),
+            "unexpected pod message: {}",
+            pod_err.message()
+        );
+
+        let node_err = Selectors::parse::<Node>("", "spec.bogus=x").unwrap_err();
+        assert_eq!(node_err.code(), 400);
+        assert_eq!(
+            node_err.message(),
+            "\"spec.bogus\" is not a known field selector: only \"metadata.name\", \"spec.unschedulable\""
+        );
     }
 }
