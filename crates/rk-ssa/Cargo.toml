@@ -1,0 +1,22 @@
+[package]
+name = "rk-ssa"
+description = "Tier 1: RFC 6902 JSON Patch, RFC 7386 JSON Merge Patch and descriptor-driven Kubernetes strategic merge patch over rk-dyndoc with exact apiserver Status mapping (zero async, zero I/O)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1: pure `std` over the Tier-0 arena DOM and generated descriptor tables
+# (`cargo xtask dep-lint`: never `rk-store-*`, never an async runtime).
+[dependencies]
+rk-dyndoc = { workspace = true }
+rk-api-meta = { workspace = true }
+rk-api-core = { workspace = true }
+rk-api-apps = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

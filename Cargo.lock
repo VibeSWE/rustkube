@@ -1679,6 +1679,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-ssa"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-apps",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-dyndoc",
+]
+
+[[package]]
 name = "rk-store-api"
 version = "0.0.1"
 dependencies = [

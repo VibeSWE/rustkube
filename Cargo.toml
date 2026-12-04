@@ -28,6 +28,8 @@
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
+#   Tier 1 (patch engines, zero async runtime / zero I/O):
+#     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
 #   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
 #     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
 #   Tier 3 (binaries & tooling):
@@ -68,6 +70,7 @@ members = [
     "crates/rk-wire",
     "crates/rk-wal",
     "crates/rk-raft-store",
+    "crates/rk-ssa",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -118,6 +121,7 @@ default-members = [
     "crates/rk-wire",
     "crates/rk-wal",
     "crates/rk-raft-store",
+    "crates/rk-ssa",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -165,6 +169,7 @@ rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
 rk-raft-store = { path = "crates/rk-raft-store" }
 rk-wire = { path = "crates/rk-wire" }
+rk-ssa = { path = "crates/rk-ssa" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }

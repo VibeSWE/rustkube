@@ -35,6 +35,26 @@ pub trait ParseGuide {
     /// Invoked once per duplicate occurrence while the guide is positioned at the enclosing object.
     fn on_duplicate_key(&mut self, key: &str);
 
+    /// [`Self::on_duplicate_key`] for a kept field, with the [`NodeId`] of the
+    /// repeated occurrence's value. Node ids are allocated in document order
+    /// (pre-order), so `value` positions the duplicate relative to every other
+    /// value of the document. Invoked at object close, grouped by key with the
+    /// occurrences of one key in document order. Defaults to
+    /// [`Self::on_duplicate_key`].
+    fn on_duplicate_key_at(&mut self, key: &str, value: NodeId) {
+        let _ = value;
+        self.on_duplicate_key(key);
+    }
+
+    /// Summary of one duplicated `key` of a kept object, invoked once per key
+    /// right after its [`Self::on_duplicate_key_at`] calls: `first` is the
+    /// value of the key's *first* occurrence (the position `sigs.k8s.io/json`
+    /// first meets the member at, e.g. for unknown-field diagnostics) and
+    /// `kept` the last-write-wins value the document retains. Default no-op.
+    fn on_duplicate_key_span(&mut self, key: &str, first: NodeId, kept: NodeId) {
+        let _ = (key, first, kept);
+    }
+
     /// Returns `true` if the parser should also detect duplicate keys on pruned
     /// object fields and inside pruned subtrees (e.g., `FieldValidation::Warn` / `Strict`).
     ///
@@ -615,12 +635,16 @@ impl<G: ParseGuide> Parser<'_, G> {
             let mut chosen = entry;
             while let Some(&next) = slice.get(idx + 1) {
                 if str_from(strings, next.key) == key_str {
-                    self.guide.on_duplicate_key(key_str);
+                    self.guide.on_duplicate_key_at(key_str, next.value);
                     chosen = next;
                     idx += 1;
                 } else {
                     break;
                 }
+            }
+            if chosen.value != entry.value {
+                self.guide
+                    .on_duplicate_key_span(key_str, entry.value, chosen.value);
             }
             self.doc.fields.push(chosen);
             count = count.checked_add(1).ok_or_else(|| {
