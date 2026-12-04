@@ -8,7 +8,7 @@ use core::future::Future;
 use core::hash::Hash;
 use core::pin::Pin;
 use core::time::Duration;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -292,20 +292,49 @@ fn seed_coords<T: ResourceObject>(obj: &T) -> SeedCoords {
 /// * Every inline informer callback acquires this mutex, records the object's
 ///   [`SeedCoords`] in `live_keys` while a seed run is active, and runs the
 ///   mapper while holding the lock.
-/// * Each seeded snapshot entry acquires the same mutex and is skipped if a
-///   live event for its [`SeedCoords`] has already been delivered during this
-///   seed run — otherwise its mapper runs strictly before any subsequent live
-///   event for that key.
+/// * Each seeded snapshot entry acquires the same mutex and is skipped only
+///   when a live event delivered for its [`SeedCoords`] during this seed run
+///   SUPERSEDES the entry ([`LiveSeen::supersedes`]) — otherwise its mapper
+///   runs strictly before any subsequent live event for that key.
 ///
 /// Because `SharedIndexInformer` commits every mutation to its snapshot BEFORE
-/// invoking inline handlers, no snapshot entry can ever be replayed after a
-/// newer live update, replacement, or deletion (even when `resourceVersion`
-/// values are opaque or missing).
+/// invoking inline handlers, a live event normally postdates the snapshot. A
+/// numeric snapshot entry is nevertheless still delivered after a live event
+/// carrying an OLDER (or non-numeric) revision — e.g. a stale watch
+/// `Deleted@10` racing ahead of a seeded `@20` — so the mapper can fence
+/// against it; opaque / missing snapshot revisions keep the conservative
+/// "any live event supersedes" rule.
 #[derive(Default)]
 struct SeedTracker {
     active_run: u64,
     next_run: u64,
-    live_keys: HashSet<SeedCoords>,
+    live_keys: HashMap<SeedCoords, LiveSeen>,
+}
+
+/// Revisions of the live inline events delivered for one [`SeedCoords`]
+/// during an active seed run (`Added` / `Modified` / `Deleted` alike).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LiveSeen {
+    /// Highest numeric `resourceVersion` seen, if any.
+    max_numeric_rv: Option<u64>,
+}
+
+impl LiveSeen {
+    fn record(&mut self, resource_version: &str) {
+        if let Ok(rv) = resource_version.parse::<u64>() {
+            self.max_numeric_rv = Some(self.max_numeric_rv.map_or(rv, |m| m.max(rv)));
+        }
+    }
+
+    /// `true` when the seeded snapshot entry at `snap_rv` must be skipped: a
+    /// numeric `snap_rv` only by a live numeric revision `>= snap_rv`; an
+    /// opaque or empty `snap_rv` (unordered) by any live event.
+    fn supersedes(&self, snap_rv: &str) -> bool {
+        match snap_rv.parse::<u64>() {
+            Ok(snap) => self.max_numeric_rv.is_some_and(|live| live >= snap),
+            Err(_) => true,
+        }
+    }
 }
 
 struct SeedRunGuard {
@@ -504,8 +533,10 @@ where
     /// recording both its cache-sync barrier and initial-object enumeration.
     ///
     /// Startup cache seeding is strictly serialized with live inline deliveries
-    /// per watched informer: any key that receives a live event at or after
-    /// seeding begins is never replayed from the startup snapshot.
+    /// per watched informer: a key that receives a live event at or after
+    /// seeding begins is never replayed from the startup snapshot unless the
+    /// snapshot entry carries a numeric `resourceVersion` newer than every
+    /// numeric revision those live events carried (a stale live event).
     pub fn watch_informer_many<T, F, I>(&self, informer: &SharedIndexInformer<T>, mapper: F)
     where
         T: ResourceObject,
@@ -523,7 +554,12 @@ where
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if state.active_run != 0 && !event.is_resync() {
-                    state.live_keys.insert(seed_coords(event.object().as_ref()));
+                    let obj = event.object().as_ref();
+                    state
+                        .live_keys
+                        .entry(seed_coords(obj))
+                        .or_default()
+                        .record(&obj.metadata().resource_version);
                 }
                 mapper_handler(event).into_iter().collect()
             };
@@ -578,7 +614,12 @@ where
                         let coords = seed_coords(obj.as_ref());
                         let keys: Vec<K> = {
                             let state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
-                            if state.live_keys.contains(&coords) {
+                            let snap_rv = &obj.metadata().resource_version;
+                            if state
+                                .live_keys
+                                .get(&coords)
+                                .is_some_and(|l| l.supersedes(snap_rv))
+                            {
                                 Vec::new()
                             } else {
                                 let event = InformerEvent::Added(obj);
@@ -1214,5 +1255,40 @@ async fn run_worker<K, R>(
         if worker_should_stop(&shutdown, lease_term.as_ref(), drain_mode) {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::LiveSeen;
+
+    fn seen(rvs: &[&str]) -> LiveSeen {
+        let mut l = LiveSeen::default();
+        for rv in rvs {
+            l.record(rv);
+        }
+        l
+    }
+
+    #[test]
+    fn numeric_snapshot_skipped_only_by_newer_or_equal_live_rv() {
+        assert!(
+            !seen(&["10"]).supersedes("20"),
+            "stale Deleted@10 vs seed @20"
+        );
+        assert!(seen(&["20"]).supersedes("20"));
+        assert!(seen(&["10", "25", "12"]).supersedes("20"));
+        assert!(
+            !seen(&[""]).supersedes("20"),
+            "empty live RV is no evidence"
+        );
+        assert!(!seen(&["opaque-x"]).supersedes("20"));
+    }
+
+    #[test]
+    fn opaque_or_empty_snapshot_skipped_by_any_live_event() {
+        assert!(seen(&["opaque-a-2"]).supersedes("opaque-a-1"));
+        assert!(seen(&["10"]).supersedes("opaque-a-1"));
+        assert!(seen(&[""]).supersedes(""));
     }
 }
