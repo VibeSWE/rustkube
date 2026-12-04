@@ -18,6 +18,7 @@
 #   Phase-0 spikes (throwaway evidence crates, never linked into shipped binaries):
 #     crates/rk-apigen-spike  generated Pod/ObjectMeta + FieldDesc JSON/k8s\0 protobuf codec
 #     crates/rk-proxy-spike   ADR-008/023 nftables concatenated DNAT, fwmark, 1280-MTU & BPF probe
+#     crates/rk-runtime-spike ADR-007 anchor + rt + launch 3-process zero-shim crash-survival spike
 [workspace]
 resolver = "3"
 members = [
@@ -33,6 +34,7 @@ members = [
     "crates/rk-cni",
     "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
+    "crates/rk-runtime-spike",
     "crates/rk-etcd-shim",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim) out of default
@@ -50,6 +52,7 @@ default-members = [
     "crates/rk-cni",
     "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
+    "crates/rk-runtime-spike",
 ]
 
 [workspace.package]

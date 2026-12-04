@@ -1259,6 +1259,65 @@ fn live_workspace_passes_perf_lint_with_zero_errors() {
     );
 }
 
+/// The spike exemption is an explicit allowlist: a crate merely *named* `*-spike`
+/// is discovered, marked shipped, and its ERRORs block `perf-lint`.
+#[test]
+fn non_allowlisted_spike_named_crate_cannot_bypass_perf_lint() {
+    assert!(perf_lint::is_phase0_spike("rk-runtime-spike"));
+    assert!(perf_lint::is_phase0_spike("rk-apigen-spike"));
+    for sneaky in [
+        "rk-sneaky-spike",
+        "rk-runtime-spike2",
+        "spike",
+        "rk-hot-spike",
+        "",
+    ] {
+        assert!(!perf_lint::is_phase0_spike(sneaky), "{sneaky:?}");
+    }
+
+    let ws = TempWorkspace::new("sneaky-spike");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/rk-sneaky-spike", "crates/rk-runtime-spike"]
+"#,
+    );
+    let bad = "use std::collections::HashMap;\npub fn f() { let _m: HashMap<u64, u32> = HashMap::new(); }\n";
+    for name in ["rk-sneaky-spike", "rk-runtime-spike"] {
+        ws.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+        ws.write(&format!("crates/{name}/src/lib.rs"), bad);
+    }
+
+    let (crates, _) = perf_lint::discover_workspace(&ws.root).expect("discover");
+    let names: Vec<&str> = crates.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["rk-sneaky-spike"],
+        "only the allowlisted spike is skipped"
+    );
+    assert!(
+        crates[0].is_shipped,
+        "a non-allowlisted *-spike is a shipped crate"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["perf-lint", "--root"])
+        .arg(&ws.root)
+        .output()
+        .expect("run perf-lint");
+    let report = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "rk-sneaky-spike ERRORs must block perf-lint:\n{report}"
+    );
+    assert!(report.contains("siphash-internal-key"), "{report}");
+    assert!(report.contains("crate `rk-sneaky-spike`"), "{report}");
+    assert!(!report.contains("crate `rk-runtime-spike`"), "{report}");
+}
+
 #[test]
 fn cli_blocks_on_errors_allows_warns_by_default_and_fails_warns_with_strict() {
     // 1. WARN-only synthetic workspace: exit 0 by default, exit non-zero under --strict.

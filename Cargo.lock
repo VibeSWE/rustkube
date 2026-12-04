@@ -752,6 +752,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-runtime-spike"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rustix",
+]
+
+[[package]]
 name = "rk-store-api"
 version = "0.0.1"
 dependencies = [

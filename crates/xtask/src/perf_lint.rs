@@ -610,8 +610,9 @@ pub fn discover_workspace(root: &Path) -> Result<(Vec<CrateMeta>, BTreeSet<Strin
         let Some(name) = parse_package_name(&pkg_raw) else {
             continue;
         };
-        if name == "rk-apigen-spike" {
-            // Non-shipped Phase-0 spike crate: intentionally excluded from perf-lint.
+        if is_phase0_spike(&name) {
+            // Explicitly allowlisted, non-shipped Phase-0 spike crates are excluded from
+            // perf-lint. A `-spike` suffix alone grants nothing.
             continue;
         }
         let is_hot = hot_crates.contains(&name);
@@ -627,8 +628,25 @@ pub fn discover_workspace(root: &Path) -> Result<(Vec<CrateMeta>, BTreeSet<Strin
     Ok((crates, hot_crates))
 }
 
+/// Phase-0 throwaway evidence crates exempt from `perf-lint` (never linked into shipped
+/// binaries; `scripts/build-release.sh` excludes them). This list is the only way to be
+/// exempt: naming a crate `*-spike` does **not** bypass the lint.
+pub const PHASE0_SPIKE_ALLOWLIST: &[&str] = &[
+    "rk-apigen-spike",
+    "rk-runtime-spike",
+    "rk-proxy-spike",
+    "rk-raft-spike",
+    "rk-wal-spike",
+];
+
+/// `true` only for crates named in [`PHASE0_SPIKE_ALLOWLIST`].
+#[must_use]
+pub fn is_phase0_spike(name: &str) -> bool {
+    PHASE0_SPIKE_ALLOWLIST.contains(&name)
+}
+
 fn is_shipped_crate(name: &str) -> bool {
-    !matches!(name, "rk-apigen-spike" | "rk-dst" | "xtask")
+    !(is_phase0_spike(name) || matches!(name, "rk-dst" | "xtask"))
 }
 
 // ============================================================================
