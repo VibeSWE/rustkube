@@ -457,8 +457,14 @@ async fn r8_p1_3_clean_relist_restoring_uid_at_equal_rv_updates_store_and_clears
     .await
     .expect("UID-less dep@10 raised gate");
 
-    // Drain initial Added events.
-    while sub.try_recv().is_ok() {}
+    // Drain both initial Added events (dep and owner) deterministically so the
+    // channel is empty before triggering the relist.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .expect("initial Added event delivered")
+            .expect("subscription open");
+    }
 
     // Restore UID on `dep` at the EXACT SAME resourceVersion "10" and force a relist!
     let dep_repaired = kube_cm(

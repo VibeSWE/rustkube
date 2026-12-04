@@ -73,24 +73,53 @@ pub struct GcNode {
     pub dependents: BTreeSet<Arc<str>>,
     /// `false` for virtual (not yet observed) owner nodes.
     pub observed: bool,
-    /// Per-observer snapshot, keyed by the `apiVersion` of every served
-    /// version (typed informer or metadata monitor) currently observing
-    /// this object. One monitor losing sight of the UID (its own deletion
-    /// event, relist diff, or a `404` for its version) only removes ITS
-    /// entry; the node leaves the graph once no observer is left.
+    /// Per-observer snapshot, keyed by `(source_id, apiVersion)` of every
+    /// observer (typed informer, metadata monitor, or direct caller `0`)
+    /// currently observing this object. One observer losing sight of the UID
+    /// (its own deletion event, relist diff, label filter removal, or a `404`
+    /// for its version) only removes ITS entry; the node leaves the graph once
+    /// no observer is left.
     ///
     /// [`Self::owners`] (and the deletion flags) are always DERIVED from
     /// the surviving observations (newest `resourceVersion` wins): a stale
-    /// observation delivered late by one version can never overwrite a
-    /// newer one delivered by another, and withdrawing a version restores
-    /// exactly what the surviving versions observed.
-    pub observations: BTreeMap<String, VersionObservation>,
+    /// observation delivered late by one observer can never overwrite a
+    /// newer one delivered by another, and withdrawing an observer restores
+    /// exactly what the surviving observers observed.
+    pub observations: BTreeMap<ObservationKey, VersionObservation>,
     /// `deletionTimestamp != nil`.
     pub being_deleted: bool,
     /// Being deleted with the `foregroundDeletion` finalizer.
     pub deleting_dependents: bool,
     /// Being deleted with the `orphan` finalizer.
     pub orphaning: bool,
+}
+
+/// Unique observer key scoping one entry in [`GcNode::observations`].
+///
+/// Each registered typed informer (`watch_kind`) and each metadata monitor
+/// receives a distinct monotonic `source_id >= 1` (`0` is reserved for direct
+/// [`DependencyGraph::observe`] / [`GcState::observe_typed`] calls), so
+/// overlapping informers watching the same `(apiVersion, kind)` (e.g. an
+/// unfiltered informer plus a label-filtered informer) never withdraw each
+/// other's observations.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ObservationKey {
+    /// Unique observer source ID (`0` for direct callers, `>= 1` for
+    /// registered informers and metadata monitors).
+    pub source_id: u64,
+    /// Served `apiVersion` reported by this observer.
+    pub api_version: String,
+}
+
+impl ObservationKey {
+    /// Creates an observation key for `(source_id, api_version)`.
+    #[must_use]
+    pub fn new(source_id: u64, api_version: impl Into<String>) -> Self {
+        Self {
+            source_id,
+            api_version: api_version.into(),
+        }
+    }
 }
 
 /// What ONE served version last observed of an object.
@@ -146,7 +175,7 @@ pub(crate) struct Effective {
 /// winners (otherwise through the first winner).
 #[must_use]
 pub(crate) fn effective_observation(
-    observations: &BTreeMap<String, VersionObservation>,
+    observations: &BTreeMap<ObservationKey, VersionObservation>,
     prefer: &str,
 ) -> Effective {
     let rvs: Option<Vec<u64>> = observations
@@ -154,7 +183,7 @@ pub(crate) fn effective_observation(
         .map(|o| o.resource_version.parse::<u64>().ok())
         .collect();
     let newest = rvs.and_then(|v| v.into_iter().max());
-    let winners: Vec<(&String, &VersionObservation)> = observations
+    let winners: Vec<(&ObservationKey, &VersionObservation)> = observations
         .iter()
         .filter(|(_, o)| {
             newest.is_none_or(|max| o.resource_version.parse::<u64>().ok() == Some(max))
@@ -162,9 +191,9 @@ pub(crate) fn effective_observation(
         .collect();
     let api_version = winners
         .iter()
-        .find(|(v, _)| v.as_str() == prefer)
+        .find(|(k, _)| k.api_version.as_str() == prefer)
         .or_else(|| winners.first())
-        .map(|(v, _)| (*v).clone())
+        .map(|(k, _)| k.api_version.clone())
         .unwrap_or_default();
     let mut eff = Effective {
         api_version,
@@ -427,19 +456,34 @@ impl DependencyGraph {
         api_version: &str,
         kind: &str,
     ) -> Vec<GcKey> {
-        self.observe_checked(meta, old, api_version, kind).1
+        self.observe_from_source(0, meta, old, api_version, kind)
     }
 
-    /// Withdraws `api_version`'s observation of any OTHER UID currently
-    /// indexed at `meta`'s coordinates; returns `None` when `meta` is older
-    /// than that existing observation (stale replay).
+    /// Source-scoped add/update event processing; returns work items to enqueue.
+    pub(crate) fn observe_from_source(
+        &mut self,
+        source_id: u64,
+        meta: &ObjectMeta,
+        old: Option<&ObjectMeta>,
+        api_version: &str,
+        kind: &str,
+    ) -> Vec<GcKey> {
+        self.observe_checked_from_source(source_id, meta, old, api_version, kind)
+            .1
+    }
+
+    /// Withdraws `(source_id, api_version)`'s observation of any OTHER UID
+    /// currently indexed at `meta`'s coordinates; returns `None` when `meta`
+    /// is older than that existing observation (stale replay).
     fn evict_replaced_at(
         &mut self,
+        source_id: u64,
         api_version: &str,
         kind: &str,
         meta: &ObjectMeta,
         out: &mut Vec<GcKey>,
     ) -> Option<String> {
+        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, &meta.namespace, &meta.name);
         let replaced: Vec<(Arc<str>, String)> = self
             .by_coords
@@ -450,7 +494,7 @@ impl DependencyGraph {
             .filter_map(|o| {
                 self.nodes
                     .get(o.as_ref())
-                    .and_then(|n| n.observations.get(api_version))
+                    .and_then(|n| n.observations.get(&obs_key))
                     .map(|obs| (Arc::clone(o), obs.resource_version.clone()))
             })
             .collect();
@@ -467,7 +511,7 @@ impl DependencyGraph {
                 name: meta.name.clone(),
                 ..ObjectMeta::default()
             };
-            out.extend(self.observe_deleted_by(api_version, &gone));
+            out.extend(self.observe_deleted_by_source(source_id, api_version, &gone));
         }
         Some(key)
     }
@@ -522,8 +566,9 @@ impl DependencyGraph {
         out.extend(verify.into_iter().map(GcKey::Delete));
     }
 
-    fn observe_checked(
+    fn observe_checked_from_source(
         &mut self,
+        source_id: u64,
         meta: &ObjectMeta,
         old: Option<&ObjectMeta>,
         api_version: &str,
@@ -533,17 +578,18 @@ impl DependencyGraph {
         if meta.uid.is_empty() {
             return (false, out);
         }
+        let obs_key = ObservationKey::new(source_id, api_version);
         let uid: Arc<str> = Arc::from(meta.uid.as_str());
         if self
             .nodes
             .get(meta.uid.as_str())
             .filter(|p| p.observed)
-            .and_then(|p| p.observations.get(api_version))
+            .and_then(|p| p.observations.get(&obs_key))
             .is_some_and(|existing| is_stale_rv(&meta.resource_version, &existing.resource_version))
         {
             return (false, out);
         }
-        let Some(key) = self.evict_replaced_at(api_version, kind, meta, &mut out) else {
+        let Some(key) = self.evict_replaced_at(source_id, api_version, kind, meta, &mut out) else {
             return (false, out);
         };
         let prev = self.nodes.get(meta.uid.as_str()).cloned();
@@ -560,7 +606,7 @@ impl DependencyGraph {
         let mut observations = prev_observed
             .map(|p| p.observations.clone())
             .unwrap_or_default();
-        observations.insert(api_version.to_owned(), VersionObservation::of(meta));
+        observations.insert(obs_key, VersionObservation::of(meta));
         let prefer = prev_observed.map_or(api_version, |p| p.api_version.as_str());
         let eff = effective_observation(&observations, prefer);
         let mut dependents = prev
@@ -751,12 +797,23 @@ impl DependencyGraph {
     /// [`GcKey::Orphan`] as well, so its orphaning completes through the
     /// surviving version.
     pub fn observe_deleted_by(&mut self, api_version: &str, meta: &ObjectMeta) -> Vec<GcKey> {
+        self.observe_deleted_by_source(0, api_version, meta)
+    }
+
+    /// Source-scoped deletion withdrawal for `(source_id, api_version)` only.
+    pub(crate) fn observe_deleted_by_source(
+        &mut self,
+        source_id: u64,
+        api_version: &str,
+        meta: &ObjectMeta,
+    ) -> Vec<GcKey> {
         let uid = meta.uid.as_str();
         let Some(n) = self.nodes.get_mut(uid) else {
             return Vec::new();
         };
         if n.observed {
-            n.observations.remove(api_version);
+            n.observations
+                .remove(&ObservationKey::new(source_id, api_version));
             if !n.observations.is_empty() {
                 let prev_owners = core::mem::take(&mut n.owners);
                 let prev_version = core::mem::take(&mut n.api_version);
@@ -810,6 +867,19 @@ impl DependencyGraph {
         namespace: &str,
         name: &str,
     ) -> Vec<GcKey> {
+        self.observe_deleted_at_source(0, api_version, kind, namespace, name)
+    }
+
+    /// Source-scoped UID-less deletion withdrawal by coordinates.
+    pub(crate) fn observe_deleted_at_source(
+        &mut self,
+        source_id: u64,
+        api_version: &str,
+        kind: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Vec<GcKey> {
+        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, namespace, name);
         let uids: Vec<Arc<str>> = self
             .by_coords
@@ -819,7 +889,7 @@ impl DependencyGraph {
             .filter(|u| {
                 self.nodes
                     .get(u.as_ref())
-                    .is_some_and(|n| n.observed && n.observations.contains_key(api_version))
+                    .is_some_and(|n| n.observed && n.observations.contains_key(&obs_key))
             })
             .cloned()
             .collect();
@@ -831,7 +901,7 @@ impl DependencyGraph {
                 name: name.to_owned(),
                 ..ObjectMeta::default()
             };
-            out.extend(self.observe_deleted_by(api_version, &meta));
+            out.extend(self.observe_deleted_by_source(source_id, api_version, &meta));
         }
         out
     }
@@ -850,22 +920,49 @@ impl DependencyGraph {
         kind: &str,
         meta: &ObjectMeta,
     ) -> Vec<GcKey> {
+        self.observe_deleted_for_source(0, api_version, kind, meta, None)
+    }
+
+    /// Source-scoped delete event processing for `(source_id, api_version, kind)`.
+    ///
+    /// When `live_at_coord` is `Some(cur)` (the source informer's live cache
+    /// currently holds `cur` at these coordinates — e.g. a synthetic relist
+    /// `Deleted(A)` preceding `Added(B)`):
+    /// * if `cur.uid` is empty (a UID-less object currently sits at these
+    ///   coordinates), fail closed and do not evict existing blockers;
+    /// * otherwise, NEVER evict `cur.uid` even when resourceVersions are
+    ///   opaque/incomparable — only withdraw `meta.uid` (if different from
+    ///   `cur.uid`) and non-stale predecessors other than `cur.uid`.
+    pub(crate) fn observe_deleted_for_source(
+        &mut self,
+        source_id: u64,
+        api_version: &str,
+        kind: &str,
+        meta: &ObjectMeta,
+        live_at_coord: Option<&ObjectMeta>,
+    ) -> Vec<GcKey> {
         let mut out = Vec::new();
-        if !meta.uid.is_empty() {
-            out.extend(self.observe_deleted_by(api_version, meta));
+        let protected_uid = match live_at_coord {
+            Some(cur) if cur.uid.is_empty() => return out,
+            Some(cur) => Some(cur.uid.as_str()),
+            None => None,
+        };
+        if !meta.uid.is_empty() && protected_uid != Some(meta.uid.as_str()) {
+            out.extend(self.observe_deleted_by_source(source_id, api_version, meta));
         }
+        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, &meta.namespace, &meta.name);
         let predecessors: Vec<Arc<str>> = self
             .by_coords
             .get(&key)
             .into_iter()
             .flatten()
-            .filter(|u| u.as_ref() != meta.uid.as_str())
+            .filter(|u| u.as_ref() != meta.uid.as_str() && protected_uid != Some(u.as_ref()))
             .filter(|u| {
                 self.nodes
                     .get(u.as_ref())
                     .filter(|n| n.observed)
-                    .and_then(|n| n.observations.get(api_version))
+                    .and_then(|n| n.observations.get(&obs_key))
                     .is_some_and(|obs| !is_stale_rv(&meta.resource_version, &obs.resource_version))
             })
             .cloned()
@@ -877,20 +974,22 @@ impl DependencyGraph {
                 name: meta.name.clone(),
                 ..ObjectMeta::default()
             };
-            out.extend(self.observe_deleted_by(api_version, &gone));
+            out.extend(self.observe_deleted_by_source(source_id, api_version, &gone));
         }
         out
     }
 
     /// Returns the non-empty `resourceVersion` currently observed by
-    /// `api_version` at `(api_version, kind, namespace, name)`, if any.
-    fn observed_rv_at(
+    /// `(source_id, api_version)` at `(api_version, kind, namespace, name)`, if any.
+    fn observed_rv_at_source(
         &self,
+        source_id: u64,
         api_version: &str,
         kind: &str,
         namespace: &str,
         name: &str,
     ) -> Option<String> {
+        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, namespace, name);
         let mut best: Option<String> = None;
         for uid in self.by_coords.get(&key).into_iter().flatten() {
@@ -898,7 +997,7 @@ impl DependencyGraph {
                 .nodes
                 .get(uid.as_ref())
                 .filter(|n| n.observed)
-                .and_then(|n| n.observations.get(api_version))
+                .and_then(|n| n.observations.get(&obs_key))
                 .map(|o| o.resource_version.as_str())
                 .filter(|s| !s.is_empty())
             else {
@@ -1242,6 +1341,7 @@ pub struct GcStats {
 pub type GcEnqueue = Arc<dyn Fn(GcKey) + Send + Sync>;
 
 type TypedCacheSnapshot = Arc<dyn Fn() -> Option<(u64, Vec<ObjectMeta>)> + Send + Sync>;
+type TypedCacheGet = Arc<dyn Fn(&str, &str) -> Option<ObjectMeta> + Send + Sync>;
 type TypedCacheGen = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 #[derive(Clone)]
@@ -1249,6 +1349,7 @@ struct TypedCacheHandle {
     api_version: String,
     kind: String,
     snapshot: TypedCacheSnapshot,
+    get: TypedCacheGet,
     generation: TypedCacheGen,
 }
 
@@ -1313,23 +1414,31 @@ pub struct GcState {
     sync_epoch: Arc<AtomicU64>,
     /// Serializes every gate RAISE ([`Self::monitor_started`], run
     /// synchronously inside [`ResourceRegistry::register`]) with the
-    /// dispatch of every GC-finalizer PATCH ([`Self::dispatch_if_stable`]):
-    /// a finalizer removal is either handed to the transport strictly
-    /// before a registration's gate is raised, or it observes the raised
-    /// gate and is aborted — never in between.
+    /// dispatch of every GC-finalizer PATCH ([`Self::dispatch_if_stable`])
+    /// and virtual-owner removal ([`Self::remove_virtual_if_stable`]):
+    /// a finalizer removal or virtual-owner removal is either linearized
+    /// strictly before a registration's gate is raised, or it observes the
+    /// raised gate and is aborted — never in between.
+    ///
+    /// Strict lock ordering across [`GcState`] mutexes:
+    /// `typed_uidless` -> `gate` -> `graph`.
+    /// Never acquire `typed_uidless` while holding `gate` or `graph`, and
+    /// never acquire `gate` while holding `graph`.
     gate: Arc<Mutex<()>>,
     /// Typed-informer objects last delivered WITHOUT `metadata.uid`, keyed by
-    /// `(apiVersion, kind, namespace, name)`. While any is present the
-    /// collector is gated exactly like an unsynced monitor; see
+    /// `(informer_id, apiVersion, kind, namespace, name)`. While any is present
+    /// the collector is gated exactly like an unsynced monitor; see
     /// [`typed_gate_clears`] and [`Self::reconcile_typed_gates`].
     typed_uidless: Arc<Mutex<BTreeMap<TypedGateKey, TypedGate>>>,
     /// Registered typed informer cache handles keyed by unique `informer_id`
     /// (`>= 1`), used to reconcile `typed_uidless` after a clean full relist or
     /// live deletion without cross-talk between scoped informers of the same kind.
     typed_caches: Arc<Mutex<BTreeMap<u64, TypedCacheHandle>>>,
-    /// Monotonic generator for typed informer IDs (`1, 2, ...`; `0` is reserved
-    /// for direct `observe_typed` / `reconcile_typed_relist` callers).
-    next_typed_cache_id: Arc<AtomicU64>,
+    /// Monotonic generator for observer source IDs (`1, 2, ...`, shared across
+    /// registered typed informers and metadata monitors; `0` is reserved for
+    /// direct `DependencyGraph::observe` / `observe_typed` /
+    /// `reconcile_typed_relist` callers).
+    next_source_id: Arc<AtomicU64>,
     /// Test seam: the next finalizer dispatch parks on this before its
     /// final gate check (see [`Self::pause_next_finalize_dispatch`]).
     dispatch_pause: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -1379,6 +1488,48 @@ impl GcState {
     #[must_use]
     pub fn stable_since(&self, epoch: u64) -> bool {
         self.monitors_synced() && self.sync_epoch() == epoch
+    }
+
+    /// Allocates a unique monotonic observer source ID (`>= 1`) for a typed
+    /// informer or metadata monitor.
+    pub(crate) fn next_source_id(&self) -> u64 {
+        self.next_source_id
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    /// Removes virtual owner `uid` ONLY IF no monitor gate has been raised
+    /// since `epoch` AND every coordinate still referenced by `uid`'s
+    /// dependents is in `checked`.
+    ///
+    /// Acquires `self.gate` BEFORE `self.graph` (strict lock order:
+    /// `typed_uidless -> gate -> graph`), linearizing virtual-owner removal
+    /// with every gate raise ([`Self::monitor_started`]) so a registration
+    /// racing virtual resolution can never lose the virtual node or its
+    /// blocking edges.
+    pub fn remove_virtual_if_stable(
+        &self,
+        epoch: u64,
+        uid: &str,
+        checked: &BTreeSet<(String, String, String, String)>,
+    ) -> Option<Vec<GcKey>> {
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        self.with_graph(|g| {
+            let Some(n) = g.nodes.get(uid) else {
+                return Some(Vec::new());
+            };
+            if n.observed {
+                return Some(Vec::new());
+            }
+            if !self.stable_since(epoch)
+                || g.virtual_owner_coords(uid)
+                    .iter()
+                    .any(|c| !checked.contains(c))
+            {
+                return None;
+            }
+            Some(g.remove_virtual(uid))
+        })
     }
 
     /// Raises one monitor gate (and bumps the epoch, both before returning)
@@ -1476,7 +1627,7 @@ impl GcState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !deleted && meta.uid.is_empty() {
-            let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, old);
+            let pre_gate_rv = self.pre_gate_rv_for(informer_id, api_version, kind, meta, old);
             self.raise_typed_gate(
                 &mut gates,
                 key,
@@ -1487,10 +1638,32 @@ impl GcState {
             return Vec::new();
         }
         let was_gated = gates.contains_key(&key);
-        if !deleted
-            && gates
-                .get(&key)
-                .is_some_and(|gate| !typed_gate_clears(gate, &meta.resource_version))
+        if deleted {
+            return self.observe_typed_deleted_from(
+                &mut gates,
+                cache_handle.as_ref(),
+                &key,
+                meta,
+                was_gated,
+            );
+        }
+
+        // Never let a stale replay (e.g. startup queue seeding or resync) of
+        // an old UID `A` overwrite or evict a replacement UID `B` already
+        // present at `(namespace, name)` in this informer's live cache (even
+        // when resourceVersions are opaque/incomparable).
+        if let Some(cur) = cache_handle
+            .as_ref()
+            .and_then(|h| (h.get)(&meta.namespace, &meta.name))
+        {
+            if !cur.uid.is_empty() && cur.uid != meta.uid {
+                return Vec::new();
+            }
+        }
+
+        if gates
+            .get(&key)
+            .is_some_and(|gate| !typed_gate_clears(gate, &meta.resource_version))
         {
             return Vec::new();
         }
@@ -1498,58 +1671,183 @@ impl GcState {
         // UID repair on `Modified` always triggers orphan / foreground work.
         let effective_old = if was_gated { None } else { old };
         let (accepted, mut keys) = self.with_graph(|g| {
-            if deleted {
-                (true, g.observe_deleted_for(api_version, kind, meta))
-            } else {
-                g.observe_checked(meta, effective_old, api_version, kind)
-            }
+            g.observe_checked_from_source(informer_id, meta, effective_old, api_version, kind)
         });
-        if accepted && gates.contains_key(&key) {
-            if gates.len() == 1 {
-                // Before removing the last gate entry and reopening the
-                // collector gate, scan this informer's full cache snapshot
-                // while `key` is still in `gates` (keeping `pending_monitors`
-                // strictly balanced at +1): any newly relisted UID-less item
-                // whose delta has not been delivered yet is recorded first so
-                // the gate stays shut; if the snapshot is clean, ingest its
-                // items into the graph first so no undelivered relist blocker
-                // can be missed.
-                if let Some(handle) = cache_handle.as_ref() {
-                    if let Some((snap_gen, items)) = (handle.snapshot)() {
-                        let any_uidless = self.record_uidless_in_snapshot(
-                            &mut gates,
+        if accepted && was_gated {
+            // Always scan this informer's full cache snapshot BEFORE removing
+            // any gate (never guard with `gates.len() == 1`), so any newly
+            // relisted UID-less or clean blocking item whose delta has not
+            // yet been delivered is recorded/ingested before `key` is dropped.
+            let mut still_uidless_here = false;
+            if let Some(handle) = cache_handle.as_ref() {
+                if let Some((snap_gen, items)) = (handle.snapshot)() {
+                    let any_uidless = self.record_uidless_in_snapshot(
+                        &mut gates,
+                        informer_id,
+                        handle,
+                        snap_gen,
+                        &items,
+                    );
+                    still_uidless_here = items.iter().any(|item| {
+                        item.uid.is_empty()
+                            && item.namespace == meta.namespace
+                            && item.name == meta.name
+                    });
+                    if !any_uidless {
+                        self.ingest_ungated_snapshot_items(
+                            &gates,
                             informer_id,
                             handle,
-                            snap_gen,
                             &items,
+                            &mut keys,
                         );
-                        if !any_uidless {
-                            for item in &items {
-                                let (_, k) = self.with_graph(|g| {
-                                    g.observe_checked(item, None, &handle.api_version, &handle.kind)
-                                });
-                                keys.extend(k);
-                            }
-                        }
                     }
                 }
             }
-            if gates.remove(&key).is_some() && gates.is_empty() {
+            if !still_uidless_here
+                && gates
+                    .get(&key)
+                    .is_some_and(|gate| typed_gate_clears(gate, &meta.resource_version))
+                && gates.remove(&key).is_some()
+                && gates.is_empty()
+            {
                 self.monitor_synced();
             }
         }
         keys
     }
 
+    fn observe_typed_deleted_from(
+        &self,
+        gates: &mut BTreeMap<TypedGateKey, TypedGate>,
+        cache_handle: Option<&TypedCacheHandle>,
+        key: &TypedGateKey,
+        meta: &ObjectMeta,
+        was_gated: bool,
+    ) -> Vec<GcKey> {
+        let informer_id = key.informer_id;
+        let api_version = key.api_version.as_str();
+        let kind = key.kind.as_str();
+        if !was_gated {
+            // Fast O(1) lookup of this informer's live cache: never let a
+            // synthetic relist `Deleted(A)` evict replacement `B` already
+            // present in the informer cache (even with opaque RVs).
+            let live_at_coord = cache_handle.and_then(|h| (h.get)(&meta.namespace, &meta.name));
+            return self.with_graph(|g| {
+                g.observe_deleted_for_source(
+                    informer_id,
+                    api_version,
+                    kind,
+                    meta,
+                    live_at_coord.as_ref(),
+                )
+            });
+        }
+
+        // Gated `deleted == true` path: take one atomic snapshot of this
+        // informer's cache (if registered and synced) so RV gate checks,
+        // UID-less scanning, deletion, and clean-item ingestion all observe
+        // the exact same store state.
+        let snap = cache_handle.and_then(|h| (h.snapshot)());
+        let fallback_live = if snap.is_none() {
+            cache_handle.and_then(|h| (h.get)(&meta.namespace, &meta.name))
+        } else {
+            None
+        };
+        let live_at_coord: Option<&ObjectMeta> = match &snap {
+            Some((_, items)) => items
+                .iter()
+                .find(|m| m.namespace == meta.namespace && m.name == meta.name),
+            None => fallback_live.as_ref(),
+        };
+
+        // `Deleted` must NEVER bypass `typed_gate_clears`:
+        // - if the informer cache currently holds a replacement object at this
+        //   coordinate, it MUST carry a non-empty UID AND pass `typed_gate_clears`;
+        // - if the coordinate is absent from the cache (or direct `informer_id == 0`),
+        //   the deleted event's RV MUST pass `typed_gate_clears`.
+        let clears_gate = gates.get(key).is_some_and(|gate| match live_at_coord {
+            Some(cur) => !cur.uid.is_empty() && typed_gate_clears(gate, &cur.resource_version),
+            None => typed_gate_clears(gate, &meta.resource_version),
+        });
+        if !clears_gate {
+            if let (Some(handle), Some((snap_gen, items))) = (cache_handle, &snap) {
+                self.record_uidless_in_snapshot(gates, informer_id, handle, *snap_gen, items);
+            }
+            return Vec::new();
+        }
+
+        let mut keys = self.with_graph(|g| {
+            g.observe_deleted_for_source(informer_id, api_version, kind, meta, live_at_coord)
+        });
+
+        // Always scan this informer's full cache snapshot BEFORE removing `key`
+        // (never guard with `gates.len() == 1`).
+        let mut allow_remove = true;
+        if let (Some(handle), Some((snap_gen, items))) = (cache_handle, &snap) {
+            let any_uidless =
+                self.record_uidless_in_snapshot(gates, informer_id, handle, *snap_gen, items);
+            if let Some(cur) = live_at_coord {
+                let (accepted, k) = self.with_graph(|g| {
+                    g.observe_checked_from_source(
+                        informer_id,
+                        cur,
+                        None,
+                        &handle.api_version,
+                        &handle.kind,
+                    )
+                });
+                keys.extend(k);
+                if !accepted {
+                    allow_remove = false;
+                }
+            }
+            if !any_uidless {
+                self.ingest_ungated_snapshot_items(gates, informer_id, handle, items, &mut keys);
+            }
+        }
+        if allow_remove && gates.remove(key).is_some() && gates.is_empty() {
+            self.monitor_synced();
+        }
+        keys
+    }
+
+    fn ingest_ungated_snapshot_items(
+        &self,
+        gates: &BTreeMap<TypedGateKey, TypedGate>,
+        informer_id: u64,
+        handle: &TypedCacheHandle,
+        items: &[ObjectMeta],
+        keys: &mut Vec<GcKey>,
+    ) {
+        for item in items {
+            let item_key = TypedGateKey::new(informer_id, &handle.api_version, &handle.kind, item);
+            if !gates.contains_key(&item_key) {
+                let (_, k) = self.with_graph(|g| {
+                    g.observe_checked_from_source(
+                        informer_id,
+                        item,
+                        None,
+                        &handle.api_version,
+                        &handle.kind,
+                    )
+                });
+                keys.extend(k);
+            }
+        }
+    }
+
     fn pre_gate_rv_for(
         &self,
+        source_id: u64,
         api_version: &str,
         kind: &str,
         meta: &ObjectMeta,
         old: Option<&ObjectMeta>,
     ) -> Option<String> {
-        let from_graph =
-            self.with_graph(|g| g.observed_rv_at(api_version, kind, &meta.namespace, &meta.name));
+        let from_graph = self.with_graph(|g| {
+            g.observed_rv_at_source(source_id, api_version, kind, &meta.namespace, &meta.name)
+        });
         let from_old = old
             .map(|o| o.resource_version.as_str())
             .filter(|s| !s.is_empty())
@@ -1567,12 +1865,10 @@ impl GcState {
         api_version: &str,
         kind: &str,
         snapshot: TypedCacheSnapshot,
+        get: TypedCacheGet,
         generation: TypedCacheGen,
     ) -> u64 {
-        let informer_id = self
-            .next_typed_cache_id
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
+        let informer_id = self.next_source_id();
         self.typed_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1582,6 +1878,7 @@ impl GcState {
                     api_version: api_version.to_owned(),
                     kind: kind.to_owned(),
                     snapshot,
+                    get,
                     generation,
                 },
             );
@@ -1612,8 +1909,13 @@ impl GcState {
             if meta.uid.is_empty() {
                 any_uidless = true;
                 let key = TypedGateKey::new(informer_id, &handle.api_version, &handle.kind, meta);
-                let pre_gate_rv =
-                    self.pre_gate_rv_for(&handle.api_version, &handle.kind, meta, None);
+                let pre_gate_rv = self.pre_gate_rv_for(
+                    informer_id,
+                    &handle.api_version,
+                    &handle.kind,
+                    meta,
+                    None,
+                );
                 self.raise_typed_gate(
                     gates,
                     key,
@@ -1715,16 +2017,7 @@ impl GcState {
                 // Observe all non-gated items from this clean snapshot BEFORE
                 // lowering any gate so undelivered relist blockers are already
                 // wired in the dependency graph.
-                for meta in &items {
-                    let item_key =
-                        TypedGateKey::new(informer_id, &handle.api_version, &handle.kind, meta);
-                    if !gates.contains_key(&item_key) {
-                        let (_, k) = self.with_graph(|g| {
-                            g.observe_checked(meta, None, &handle.api_version, &handle.kind)
-                        });
-                        enq.extend(k);
-                    }
-                }
+                self.ingest_ungated_snapshot_items(&gates, informer_id, handle, &items, &mut enq);
 
                 for gate_key in keys_for_informer {
                     let Some(gate) = gates.get(&gate_key) else {
@@ -1736,7 +2029,8 @@ impl GcState {
                     match present.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
                         None => {
                             let k = self.with_graph(|g| {
-                                g.observe_deleted_at(
+                                g.observe_deleted_at_source(
+                                    informer_id,
                                     &handle.api_version,
                                     &handle.kind,
                                     &gate_key.namespace,
@@ -1751,7 +2045,13 @@ impl GcState {
                                 continue;
                             }
                             let (accepted, k) = self.with_graph(|g| {
-                                g.observe_checked(meta, None, &handle.api_version, &handle.kind)
+                                g.observe_checked_from_source(
+                                    informer_id,
+                                    meta,
+                                    None,
+                                    &handle.api_version,
+                                    &handle.kind,
+                                )
                             });
                             enq.extend(k);
                             if accepted {
@@ -1793,7 +2093,7 @@ impl GcState {
             if meta.uid.is_empty() {
                 any_uidless = true;
                 let key = TypedGateKey::new(0, api_version, kind, meta);
-                let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, None);
+                let pre_gate_rv = self.pre_gate_rv_for(0, api_version, kind, meta, None);
                 self.raise_typed_gate(&mut gates, key, &meta.resource_version, pre_gate_rv, None);
             }
         }
@@ -1811,6 +2111,18 @@ impl GcState {
             .collect();
         let was_non_empty = !gates.is_empty();
         let mut out = Vec::new();
+        // Ingest ALL clean non-gated items from `present` into the graph FIRST,
+        // BEFORE clearing any gate, so newly relisted blockers are wired before
+        // the collector can reopen.
+        for meta in present {
+            let item_key = TypedGateKey::new(0, api_version, kind, meta);
+            if !gates.contains_key(&item_key) {
+                let (_, keys) = self.with_graph(|g| {
+                    g.observe_checked_from_source(0, meta, None, api_version, kind)
+                });
+                out.extend(keys);
+            }
+        }
         for gate_key in matching_keys {
             match present_by_coords.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
                 Some(meta) => {
@@ -1820,8 +2132,9 @@ impl GcState {
                     if !clears {
                         continue;
                     }
-                    let (accepted, keys) =
-                        self.with_graph(|g| g.observe_checked(meta, None, api_version, kind));
+                    let (accepted, keys) = self.with_graph(|g| {
+                        g.observe_checked_from_source(0, meta, None, api_version, kind)
+                    });
                     out.extend(keys);
                     if accepted {
                         gates.remove(&gate_key);
@@ -1829,7 +2142,13 @@ impl GcState {
                 }
                 None => {
                     let keys = self.with_graph(|g| {
-                        g.observe_deleted_at(api_version, kind, &gate_key.namespace, &gate_key.name)
+                        g.observe_deleted_at_source(
+                            0,
+                            api_version,
+                            kind,
+                            &gate_key.namespace,
+                            &gate_key.name,
+                        )
                     });
                     out.extend(keys);
                     gates.remove(&gate_key);
@@ -1915,14 +2234,13 @@ impl GcState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !deleted && meta.uid.is_empty() {
-            let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, None);
+            let pre_gate_rv = self.pre_gate_rv_for(0, api_version, kind, meta, None);
             self.raise_typed_gate(&mut gates, key, &meta.resource_version, pre_gate_rv, None);
             return;
         }
-        let clears = deleted
-            || gates
-                .get(&key)
-                .is_some_and(|gate| typed_gate_clears(gate, &meta.resource_version));
+        let clears = gates
+            .get(&key)
+            .is_some_and(|gate| typed_gate_clears(gate, &meta.resource_version));
         if clears && gates.remove(&key).is_some() && gates.is_empty() {
             self.monitor_synced();
         }
@@ -2741,7 +3059,12 @@ where
             g.nodes
                 .get(uid)
                 .filter(|n| n.observed && n.kind == kind)
-                .map(|n| n.observations.keys().cloned().collect())
+                .map(|n| {
+                    n.observations
+                        .keys()
+                        .map(|k| k.api_version.clone())
+                        .collect()
+                })
                 .unwrap_or_default()
         });
         out.extend(
@@ -2862,22 +3185,7 @@ where
             self.state.enqueue_all(verify);
             return Ok(ReconcileAction::Done);
         }
-        let removal = self.state.with_graph(|g| {
-            let Some(n) = g.nodes.get(uid) else {
-                return Some(Vec::new());
-            };
-            if n.observed {
-                return Some(Vec::new());
-            }
-            if !self.state.stable_since(epoch)
-                || g.virtual_owner_coords(uid)
-                    .iter()
-                    .any(|c| !checked.contains(c))
-            {
-                return None;
-            }
-            Some(g.remove_virtual(uid))
-        });
+        let removal = self.state.remove_virtual_if_stable(epoch, uid, &checked);
         match removal {
             Some(keys) => {
                 self.state.enqueue_all(keys);
@@ -3069,6 +3377,7 @@ pub fn watch_kind<T, C, S>(
 {
     let state = ctrl.reconciler().state();
     let lister_snap = informer.lister();
+    let lister_get = informer.lister();
     let lister_gen = informer.lister();
     let inf_synced = informer.clone();
     let informer_id = state.register_typed_cache(
@@ -3087,6 +3396,7 @@ pub fn watch_kind<T, C, S>(
                 .collect();
             Some((snap_gen, items))
         }),
+        Arc::new(move |ns, name| lister_get.get(ns, name).map(|o| o.meta().clone())),
         Arc::new(move || lister_gen.generation()),
     );
     ctrl.watch_informer_many(informer, move |ev| {
@@ -3751,7 +4061,7 @@ mod tests {
         );
         assert!(g.node("w").is_some_and(|n| {
             n.observations
-                .get("v1")
+                .get(&ObservationKey::new(0, "v1"))
                 .is_some_and(|o| o.resource_version == "11")
         }));
         g.observe(&widget_dep("11", true), None, "v1", "ConfigMap");
@@ -4058,12 +4368,54 @@ mod tests {
         let mut b = b.clone();
         "8".clone_into(&mut b.resource_version);
         g.observe(&b, None, "example.com/v1", "Widget");
-        assert!(g.node("a").is_some_and(
-            |n| n.observations.len() == 1 && n.observations.contains_key("example.com/v2")
-        ));
+        assert!(g.node("a").is_some_and(|n| {
+            n.observations.len() == 1
+                && n.observations
+                    .contains_key(&ObservationKey::new(0, "example.com/v2"))
+        }));
         assert_eq!(g.blocking_dependents("owner").len(), 1);
         g.observe(&b, None, "example.com/v2", "Widget");
         assert!(g.node("a").is_none());
         assert!(g.blocking_dependents("owner").is_empty());
+    }
+
+    /// R9 P1-6: `remove_virtual_if_stable` acquires `self.gate` BEFORE
+    /// `self.graph`, serializing virtual-owner removal with `monitor_started`.
+    #[test]
+    fn r9_p1_6_remove_virtual_if_stable_serializes_under_gate_lock() {
+        let state = GcState::default();
+        state.observe_typed(
+            "v1",
+            "ConfigMap",
+            &meta("dep", &[("virt", true)]),
+            None,
+            false,
+        );
+        let epoch = state.sync_epoch();
+        let mut checked = BTreeSet::new();
+        checked.insert((
+            "v1".to_owned(),
+            "ConfigMap".to_owned(),
+            "ns".to_owned(),
+            "virt".to_owned(),
+        ));
+        let held = state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let s2 = state.clone();
+        let c2 = checked.clone();
+        let t = std::thread::spawn(move || s2.remove_virtual_if_stable(epoch, "virt", &c2));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            state.with_graph(|g| g.node("virt").is_some_and(|n| !n.observed)),
+            "virtual owner was removed while gate lock was held"
+        );
+        state.pending_monitors.fetch_add(1, Ordering::SeqCst);
+        state.sync_epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        let removed = t.join().unwrap_or_else(|_| panic!("thread panicked"));
+        assert!(removed.is_none(), "removal must abort after epoch bump");
+        assert!(
+            state.with_graph(|g| g.node("virt").is_some_and(|n| !n.observed)),
+            "virtual owner must survive"
+        );
     }
 }

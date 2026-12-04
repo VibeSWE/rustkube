@@ -122,6 +122,7 @@ struct Monitor<C> {
     request: RequestContext,
     info: ResourceInfo,
     api_version: String,
+    source_id: u64,
     state: GcState,
     cache: HashMap<String, ObjectMeta>,
     synced: bool,
@@ -151,23 +152,45 @@ impl<C: RkClient> Monitor<C> {
     }
 
     fn apply_list(&mut self, items: Vec<ObjectMeta>) {
-        let fresh: HashMap<String, ObjectMeta> =
-            items.into_iter().map(|m| (m.uid.clone(), m)).collect();
-        let (api_version, kind) = (&self.api_version, &self.info.kind);
+        let mut fresh: HashMap<String, ObjectMeta> = HashMap::with_capacity(items.len());
+        for m in items {
+            let replace = fresh
+                .get(&m.uid)
+                .is_none_or(|prev| !is_stale_rv(&m.resource_version, &prev.resource_version));
+            if replace {
+                fresh.insert(m.uid.clone(), m);
+            }
+        }
+        let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
         let cache = &self.cache;
         let keys = self.state.with_graph(|g| {
             let mut keys = Vec::new();
             for (uid, old) in cache {
                 if !fresh.contains_key(uid) {
-                    // Only THIS version stops observing the UID.
-                    keys.extend(g.observe_deleted_by(api_version, old));
+                    // Only THIS monitor stops observing the UID.
+                    keys.extend(g.observe_deleted_by_source(source_id, api_version, old));
                 }
             }
             for (uid, meta) in &fresh {
-                keys.extend(g.observe(meta, cache.get(uid), api_version, kind));
+                keys.extend(g.observe_from_source(
+                    source_id,
+                    meta,
+                    cache.get(uid),
+                    api_version,
+                    kind,
+                ));
             }
             keys
         });
+        // Never downgrade a cached item's RV on a stale relist (keeps monitor
+        // cache consistent with the dependency graph, which ignores stale RVs).
+        for (uid, meta) in &mut fresh {
+            if let Some(existing) = self.cache.get(uid) {
+                if is_stale_rv(&meta.resource_version, &existing.resource_version) {
+                    *meta = existing.clone();
+                }
+            }
+        }
         self.cache = fresh;
         self.state.enqueue_all(keys);
     }
@@ -182,6 +205,7 @@ impl<C: RkClient> Monitor<C> {
         let Some(meta) = decode_meta_with_uid(&raw) else {
             return EventOutcome::Corrupt;
         };
+        let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
         let keys = if deleted {
             if self.cache.remove(&meta.uid).is_none() {
                 self.cache.retain(|_, m| {
@@ -190,9 +214,9 @@ impl<C: RkClient> Monitor<C> {
                         && !is_stale_rv(&meta.resource_version, &m.resource_version))
                 });
             }
-            let (api_version, kind) = (&self.api_version, &self.info.kind);
-            self.state
-                .with_graph(|g| g.observe_deleted_for(api_version, kind, &meta))
+            self.state.with_graph(|g| {
+                g.observe_deleted_for_source(source_id, api_version, kind, &meta, None)
+            })
         } else {
             let stale = self.cache.get(&meta.uid).is_some_and(|existing| {
                 is_stale_rv(&meta.resource_version, &existing.resource_version)
@@ -202,9 +226,9 @@ impl<C: RkClient> Monitor<C> {
             } else {
                 self.cache.insert(meta.uid.clone(), meta.clone())
             };
-            let (api_version, kind) = (&self.api_version, &self.info.kind);
-            self.state
-                .with_graph(|g| g.observe(&meta, old.as_ref(), api_version, kind))
+            self.state.with_graph(|g| {
+                g.observe_from_source(source_id, &meta, old.as_ref(), api_version, kind)
+            })
         };
         self.state.enqueue_all(keys);
         EventOutcome::Applied
@@ -441,6 +465,7 @@ pub(crate) async fn supervise<C>(
                     client: client.clone(),
                     request: request.clone(),
                     api_version: info.api_version(),
+                    source_id: state.next_source_id(),
                     info,
                     state: state.clone(),
                     cache: HashMap::new(),
