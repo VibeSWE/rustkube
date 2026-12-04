@@ -145,6 +145,8 @@ fn echo_values(values: &[String]) -> String {
         out.push_str(&echo(v));
     }
     if values.len() > MAX_ECHO_VALUES {
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = write!(out, ", ...(+{} more)", values.len() - MAX_ECHO_VALUES);
     }
     out.push(']');

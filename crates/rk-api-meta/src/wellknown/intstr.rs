@@ -90,11 +90,7 @@ fn go_atoi(b: &[u8]) -> i64 {
         }
     }
     if neg {
-        if n > 1 << 63 {
-            i64::MIN
-        } else {
-            (n as i64).wrapping_neg()
-        }
+        i64::try_from(n).map_or(i64::MIN, |v| -v)
     } else {
         i64::try_from(n).unwrap_or(i64::MAX)
     }
@@ -234,8 +230,8 @@ impl IntOrString {
     /// Size of the protobuf body (`type = 1`, `intVal = 2`, `strVal = 3`, all written).
     #[must_use]
     pub fn proto_len(&self) -> usize {
-        2 + pb::varint_len(self.ty as u64)
-            + pb::varint_len(i64::from(self.int_val) as u64)
+        2 + pb::varint_i64_len(self.ty)
+            + pb::varint_i64_len(i64::from(self.int_val))
             + pb::bytes_len(self.str_val.len())
     }
 
@@ -243,9 +239,9 @@ impl IntOrString {
     /// `strVal` (raw bytes), always all three.
     pub fn write_proto(&self, out: &mut Vec<u8>) {
         out.push(0x08);
-        pb::put_varint(out, self.ty as u64);
+        pb::put_varint_i64(out, self.ty);
         out.push(0x10);
-        pb::put_varint(out, i64::from(self.int_val) as u64);
+        pb::put_varint_i64(out, i64::from(self.int_val));
         pb::put_bytes(out, 0x1a, &self.str_val);
     }
 
@@ -258,11 +254,11 @@ impl IntOrString {
             match tag {
                 1 => {
                     pb::expect(wt, pb::WT_VARINT)?;
-                    ty = pb::read_varint(body, at)? as i64;
+                    ty = pb::read_varint_i64(body, at)?;
                 }
                 2 => {
                     pb::expect(wt, pb::WT_VARINT)?;
-                    iv = pb::read_varint(body, at)? as i32;
+                    iv = pb::read_varint_i32(body, at)?;
                 }
                 3 => {
                     pb::expect(wt, pb::WT_LEN)?;

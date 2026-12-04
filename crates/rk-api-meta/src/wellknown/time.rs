@@ -29,13 +29,13 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
+    let doe = u32::try_from(z.rem_euclid(146_097)).unwrap_or(0);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
+    let y = i64::from(yoe) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
@@ -57,7 +57,7 @@ fn push2(out: &mut Vec<u8>, v: u32) {
 /// `RFC3339Micro` (`Some(µs)`, exactly six digits).
 pub(crate) fn format_rfc3339(secs: i64, micros: Option<u32>, out: &mut Vec<u8>) {
     let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400) as u32;
+    let sod = u32::try_from(secs.rem_euclid(86_400)).unwrap_or(0);
     let (y, m, d) = civil_from_days(days);
     // Go's stdLongYear: '-' for negative years, then at least 4 digits.
     if y < 0 {
@@ -230,7 +230,7 @@ pub(crate) fn parse_rfc3339(s: &[u8], frac: Frac) -> Option<(i64, i32)> {
 pub(crate) fn normalise(secs: i64, nanos: i64) -> (i64, i32) {
     (
         secs.wrapping_add(nanos.div_euclid(NANOS_PER_SEC)),
-        nanos.rem_euclid(NANOS_PER_SEC) as i32,
+        i32::try_from(nanos.rem_euclid(NANOS_PER_SEC)).unwrap_or(0),
     )
 }
 
@@ -241,12 +241,12 @@ pub(crate) fn read_timestamp(body: &[u8]) -> Result<(i64, i32), Error> {
     pb::fields(body, |tag, wt, i| match tag {
         1 => {
             pb::expect(wt, pb::WT_VARINT)?;
-            secs = pb::read_varint(body, i)? as i64;
+            secs = pb::read_varint_i64(body, i)?;
             Ok(())
         }
         2 => {
             pb::expect(wt, pb::WT_VARINT)?;
-            nanos = pb::read_varint(body, i)? as i32;
+            nanos = pb::read_varint_i32(body, i)?;
             Ok(())
         }
         _ => pb::skip_field(body, i, wt),
@@ -390,7 +390,7 @@ impl Time {
         if self.is_zero() {
             0
         } else {
-            3 + pb::varint_len(self.secs as u64)
+            3 + pb::varint_i64_len(self.secs)
         }
     }
 
@@ -398,7 +398,7 @@ impl Time {
     pub fn write_proto(&self, out: &mut Vec<u8>) {
         if !self.is_zero() {
             out.push(0x08);
-            pb::put_varint(out, self.secs as u64);
+            pb::put_varint_i64(out, self.secs);
             out.extend_from_slice(&[0x10, 0x00]);
         }
     }

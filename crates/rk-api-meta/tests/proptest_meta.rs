@@ -119,11 +119,11 @@ proptest! {
 
     #[test]
     fn quantity_never_panics_on_bytes(b in prop::collection::vec(any::<u8>(), 0..48)) {
-        let _ = Quantity::parse_bytes(&b);
+        drop(Quantity::parse_bytes(&b));
         let mut q = Quantity::default();
-        let _ = q.read_json(&b);
-        let _ = q.read_proto(&b);
-        let _ = q.as_milli_i64();
+        drop(q.read_json(&b));
+        drop(q.read_proto(&b));
+        std::hint::black_box(q.as_milli_i64());
     }
 
     // ---- Time / MicroTime -------------------------------------------------
@@ -178,16 +178,16 @@ proptest! {
 
     #[test]
     fn times_never_panic_on_strings(s in "\\PC{0,40}", raw in prop::collection::vec(any::<u8>(), 0..40)) {
-        let _ = Time::parse(&s);
-        let _ = MicroTime::parse(&s);
+        drop(Time::parse(&s));
+        drop(MicroTime::parse(&s));
         let quoted = format!("{s:?}");
         let (mut t, mut m) = (Time::ZERO, MicroTime::ZERO);
-        let _ = t.read_json(quoted.as_bytes());
-        let _ = m.read_json(quoted.as_bytes());
-        let _ = t.read_json(&raw);
-        let _ = m.read_json(&raw);
-        let _ = t.read_proto(&raw);
-        let _ = m.read_proto(&raw);
+        drop(t.read_json(quoted.as_bytes()));
+        drop(m.read_json(quoted.as_bytes()));
+        drop(t.read_json(&raw));
+        drop(m.read_json(&raw));
+        drop(t.read_proto(&raw));
+        drop(m.read_proto(&raw));
     }
 
     #[test]
@@ -224,10 +224,10 @@ proptest! {
 
     #[test]
     fn duration_never_panics(s in "\\PC{0,24}", raw in prop::collection::vec(any::<u8>(), 0..24)) {
-        let _ = Duration::parse(&s);
+        drop(Duration::parse(&s));
         let mut d = Duration::ZERO;
-        let _ = d.read_json(&raw);
-        let _ = d.read_proto(&raw);
+        drop(d.read_json(&raw));
+        drop(d.read_proto(&raw));
     }
 
     // ---- IntOrString ------------------------------------------------------
@@ -250,8 +250,8 @@ proptest! {
     #[test]
     fn int_or_string_never_panics(raw in prop::collection::vec(any::<u8>(), 0..32)) {
         let mut v = IntOrString::default();
-        let _ = v.read_json(&raw);
-        let _ = v.read_proto(&raw);
+        drop(v.read_json(&raw));
+        drop(v.read_proto(&raw));
     }
 
     // ---- LabelSelector ----------------------------------------------------

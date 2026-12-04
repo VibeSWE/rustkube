@@ -104,7 +104,9 @@ impl Reader<'_> {
     }
 
     fn take(&mut self, n: u64) -> Result<&[u8], Error> {
-        let n = usize::try_from(n).map_err(|_| bad("cbor: unexpected EOF"))?;
+        let Ok(n) = usize::try_from(n) else {
+            return Err(bad("cbor: unexpected EOF"));
+        };
         let end = self
             .i
             .checked_add(n)
@@ -360,14 +362,16 @@ impl Decoder<'_> {
     fn value(&mut self, h: &Head, enc: Later, tags: usize) -> Result<(), Error> {
         match h.major {
             0 => {
-                let v = i64::try_from(h.arg)
-                    .map_err(|_| bad("cbor: cannot unmarshal positive integer into int64"))?;
+                let Ok(v) = i64::try_from(h.arg) else {
+                    return Err(bad("cbor: cannot unmarshal positive integer into int64"));
+                };
                 self.t
                     .leaf(|o| o.extend_from_slice(v.to_string().as_bytes()))
             }
             1 => {
-                let n = i64::try_from(h.arg)
-                    .map_err(|_| bad("cbor: cannot unmarshal negative integer into int64"))?;
+                let Ok(n) = i64::try_from(h.arg) else {
+                    return Err(bad("cbor: cannot unmarshal negative integer into int64"));
+                };
                 self.t
                     .leaf(|o| o.extend_from_slice((-1 - n).to_string().as_bytes()))
             }
@@ -378,8 +382,9 @@ impl Decoder<'_> {
             }
             3 => {
                 self.r.string(h, &mut self.scratch)?;
-                let s = std::str::from_utf8(&self.scratch)
-                    .map_err(|_| bad("cbor: invalid UTF-8 string"))?;
+                let Ok(s) = std::str::from_utf8(&self.scratch) else {
+                    return Err(bad("cbor: invalid UTF-8 string"));
+                };
                 self.t.leaf(|o| write_str(s, o))
             }
             4 | 5 => self.open(h, enc, tags),
@@ -421,8 +426,18 @@ impl Decoder<'_> {
             24 if h.arg < 32 => return Err(bad("cbor: invalid simple value")),
             25..=27 => {
                 let f = match h.info {
-                    25 => half(h.arg as u16),
-                    26 => f64::from(f32::from_bits(h.arg as u32)),
+                    25 => {
+                        let Ok(bits) = u16::try_from(h.arg) else {
+                            return Err(bad("cbor: invalid float16"));
+                        };
+                        half(bits)
+                    }
+                    26 => {
+                        let Ok(bits) = u32::try_from(h.arg) else {
+                            return Err(bad("cbor: invalid float32"));
+                        };
+                        f64::from(f32::from_bits(bits))
+                    }
                     _ => f64::from_bits(h.arg),
                 };
                 if !f.is_finite() {

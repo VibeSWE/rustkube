@@ -515,7 +515,7 @@ impl Schema {
         let l0 = m.lut_off as usize;
         Some(Self {
             id,
-            name: NameRef::new(m.name_off, m.name_len as u16).resolve(names)?,
+            name: NameRef::new(m.name_off, u16::from(m.name_len)).resolve(names)?,
             fields: fields.get(f0..f0 + m.n_fields as usize)?,
             proto_order: proto_order.get(p0..p0 + m.n_proto as usize)?,
             tag_lut: tag_lut.get(l0..l0 + m.max_tag as usize + 1)?,
@@ -528,7 +528,7 @@ impl Schema {
     #[inline]
     pub fn json_name(&self, i: usize) -> Option<&'static str> {
         let f = self.fields.get(i)?;
-        NameRef::new(f.name_off, f.name_len as u16).resolve(self.names)
+        NameRef::new(f.name_off, u16::from(f.name_len)).resolve(self.names)
     }
 
     /// Field index for protobuf `tag`.

@@ -13,6 +13,8 @@ const NS: u64 = 1;
 const US: u64 = 1_000 * NS;
 const MS: u64 = 1_000 * US;
 const S: u64 = 1_000 * MS;
+const S_I64: i64 = 1_000_000_000;
+const _: () = assert!(S_I64.unsigned_abs() == S);
 const MIN: u64 = 60 * S;
 const H: u64 = 60 * MIN;
 
@@ -118,7 +120,12 @@ fn parse_go(orig: &[u8]) -> Option<i64> {
         let mut v = v * u;
         if f > 0 {
             // float64 keeps fractions of hours nanosecond-accurate (as upstream).
-            v = v.checked_add((f as f64 * (u as f64 / scale)) as u64)?;
+            // `leading_fraction` guarantees `0 <= f < scale`, and `u <= H (3.6e12)`,
+            // so `frac_ns` is finite and within `[0, H] << u64::MAX`.
+            let frac_ns = (f as f64) * (u as f64 / scale);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let frac_ns = frac_ns as u64;
+            v = v.checked_add(frac_ns)?;
             if v > 1 << 63 {
                 return None;
             }
@@ -131,7 +138,11 @@ fn parse_go(orig: &[u8]) -> Option<i64> {
         d = d.checked_add(v).filter(|&d| d <= 1 << 63)?;
     }
     if neg {
-        return Some((d as i64).wrapping_neg());
+        return match i64::try_from(d) {
+            Ok(v) => Some(-v),
+            Err(_) if d == i64::MIN.unsigned_abs() => Some(i64::MIN),
+            Err(_) => None,
+        };
     }
     i64::try_from(d).ok()
 }
@@ -183,7 +194,7 @@ impl Duration {
     /// From whole seconds (`None` on overflow).
     #[must_use]
     pub const fn from_secs(secs: i64) -> Option<Self> {
-        match secs.checked_mul(S as i64) {
+        match secs.checked_mul(S_I64) {
             Some(n) => Some(Self(n)),
             None => None,
         }
@@ -293,13 +304,13 @@ impl Duration {
     /// Size of the protobuf body (`duration = 1`, always written).
     #[must_use]
     pub fn proto_len(&self) -> usize {
-        1 + pb::varint_len(self.0 as u64)
+        1 + pb::varint_i64_len(self.0)
     }
 
     /// `metav1.Duration.Marshal`: field 1 = nanoseconds as a varint.
     pub fn write_proto(&self, out: &mut Vec<u8>) {
         out.push(0x08);
-        pb::put_varint(out, self.0 as u64);
+        pb::put_varint_i64(out, self.0);
     }
 
     /// `metav1.Duration.Unmarshal` (merging: absent field keeps the value).
@@ -307,7 +318,7 @@ impl Duration {
         pb::fields(body, |tag, wt, i| match tag {
             1 => {
                 pb::expect(wt, pb::WT_VARINT)?;
-                self.0 = pb::read_varint(body, i)? as i64;
+                self.0 = pb::read_varint_i64(body, i)?;
                 Ok(())
             }
             _ => pb::skip_field(body, i, wt),

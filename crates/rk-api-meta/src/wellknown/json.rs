@@ -147,7 +147,10 @@ pub(crate) fn decode_str(b: &[u8], start: usize, out: &mut String) -> Result<usi
             .ok_or_else(|| syntax("unterminated JSON string"))?;
         // ASCII run: always valid UTF-8.
         let run = rest.get(..n).unwrap_or_default();
-        out.push_str(std::str::from_utf8(run).map_err(|_| syntax("invalid string"))?);
+        let Ok(text) = std::str::from_utf8(run) else {
+            return Err(syntax("invalid string"));
+        };
+        out.push_str(text);
         i += n;
         let Some(&c) = b.get(i) else {
             return Err(syntax("unterminated JSON string"));
@@ -437,7 +440,8 @@ pub(crate) fn compact(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
 /// `1000000000000000.2` in Go (and here), not `...0.3`.
 pub(crate) fn write_go_float(f: f64, out: &mut Vec<u8>) {
     let mut sci = Vec::with_capacity(32);
-    let _ = write!(sci, "{f:e}");
+    // `io::Write` on `Vec<u8>` is infallible.
+    drop(write!(sci, "{f:e}"));
     let (neg, body) = match sci.strip_prefix(b"-") {
         Some(rest) => (true, rest),
         None => (false, &sci[..]),
@@ -468,16 +472,18 @@ pub(crate) fn write_go_float(f: f64, out: &mut Vec<u8>) {
         }
         out.push(b'e');
         if exp < 0 {
-            let _ = write!(out, "-{}", exp.unsigned_abs());
+            // `io::Write` on `Vec<u8>` is infallible.
+            drop(write!(out, "-{}", exp.unsigned_abs()));
         } else {
-            let _ = write!(out, "+{exp:02}");
+            // `io::Write` on `Vec<u8>` is infallible.
+            drop(write!(out, "+{exp:02}"));
         }
     } else if exp < 0 {
         out.extend_from_slice(b"0.");
         out.resize(out.len() + (exp.unsigned_abs() - 1) as usize, b'0');
         out.extend_from_slice(&digits);
     } else {
-        let int_len = exp as usize + 1;
+        let int_len = usize::try_from(exp).unwrap_or(0) + 1;
         let (int, frac) = digits.split_at(int_len.min(digits.len()));
         out.extend_from_slice(int);
         out.resize(out.len() + (int_len - int.len()), b'0');
@@ -498,7 +504,10 @@ fn round_tie_to_even(f: f64, digits: &mut [u8], exp: i32) {
     if (last - b'0') % 2 == 0 {
         return;
     }
-    let point = i64::from(exp) - digits.len() as i64 + 1;
+    let Ok(digits_len) = i64::try_from(digits.len()) else {
+        return;
+    };
+    let point = i64::from(exp) - digits_len + 1;
     for alt in [last - 1, last + 1] {
         if alt > b'9' {
             continue;
@@ -541,14 +550,19 @@ fn round_tie_to_even(f: f64, digits: &mut [u8], exp: i32) {
 /// Re-encodes one JSON number token like `sigs.k8s.io/json` decoding into
 /// `interface{}` with `PreserveInts`, then `json.Marshal`.
 fn canonical_number(tok: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-    let text = std::str::from_utf8(tok).map_err(|_| syntax("invalid number"))?;
+    let Ok(text) = std::str::from_utf8(tok) else {
+        return Err(syntax("invalid number"));
+    };
     if tok.iter().all(|&c| c == b'-' || c.is_ascii_digit()) {
         if let Ok(v) = text.parse::<i64>() {
-            let _ = write!(out, "{v}");
+            // `io::Write` on `Vec<u8>` is infallible.
+            drop(write!(out, "{v}"));
             return Ok(());
         }
     }
-    let f: f64 = text.parse().map_err(|_| syntax("invalid number"))?;
+    let Ok(f) = text.parse::<f64>() else {
+        return Err(syntax("invalid number"));
+    };
     if !f.is_finite() {
         return Err(syntax("number out of range for float64"));
     }

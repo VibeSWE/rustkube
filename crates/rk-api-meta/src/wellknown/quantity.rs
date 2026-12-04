@@ -216,10 +216,11 @@ fn go_parse_i64(s: &[u8]) -> Option<i64> {
         v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
     }
     if neg {
-        if v > i64::MAX as u64 + 1 {
-            return None;
+        match i64::try_from(v) {
+            Ok(n) => Some(-n),
+            Err(_) if v == i64::MIN.unsigned_abs() => Some(i64::MIN),
+            Err(_) => None,
         }
-        Some((v as i64).wrapping_neg())
     } else {
         i64::try_from(v).ok()
     }
@@ -245,9 +246,10 @@ fn interpret(suffix: &[u8]) -> Option<(u32, i32, Format)> {
         b"Ti" => (2, 40, BinarySI),
         b"Pi" => (2, 50, BinarySI),
         b"Ei" => (2, 60, BinarySI),
-        // Upstream truncates the parsed int64 to int32.
+        // Upstream `quantitySuffixer.interpret` parses `int64` and keeps its low 32 bits as `int32`.
         [b'e' | b'E', rest @ ..] if !rest.is_empty() => {
-            (10, go_parse_i64(rest)? as i32, DecimalExponent)
+            let [b0, b1, b2, b3, ..] = go_parse_i64(rest)?.to_le_bytes();
+            (10, i32::from_le_bytes([b0, b1, b2, b3]), DecimalExponent)
         }
         _ => return None,
     })
@@ -432,13 +434,12 @@ impl BigDec {
         }
         let drop = self.scale - 9;
         self.scale = 9;
-        let keep = self.digits.len() as i64 - drop;
-        let Ok(keep) = usize::try_from(keep) else {
-            // Every digit is below 1n: RoundUp makes it exactly 1n.
-            self.digits = vec![1];
-            return;
-        };
+        let keep = usize::try_from(drop)
+            .ok()
+            .and_then(|d| self.digits.len().checked_sub(d))
+            .unwrap_or(0);
         if keep == 0 {
+            // Every digit is below 1n: RoundUp makes it exactly 1n.
             self.digits = vec![1];
             return;
         }
@@ -470,15 +471,16 @@ impl BigDec {
 
     /// Integer part (when it fits `u128`) and whether a non-zero fraction exists.
     fn split_int(&self) -> Option<(u128, bool)> {
-        let len = self.digits.len() as i64;
-        let int_len = len - self.scale;
+        let len = i64::try_from(self.digits.len()).ok()?;
+        let int_len = len.checked_sub(self.scale)?;
         if int_len > 30 {
             return None;
         }
+        let int_digits = usize::try_from(int_len).unwrap_or(0);
         let mut int = 0u128;
         let mut frac = false;
         for (i, &d) in self.digits.iter().enumerate() {
-            if (i as i64) < int_len {
+            if i < int_digits {
                 int = int * 10 + u128::from(d);
             } else if d != 0 {
                 frac = true;
@@ -517,7 +519,9 @@ fn canonical_dec(
             match d.split_int() {
                 // Capped at MaxInt64, so the integer always fits.
                 Some((int, false)) => {
-                    let v = i128::try_from(int).map_err(|_| QuantityError::Numeric)?;
+                    let Ok(v) = i128::try_from(int) else {
+                        return Err(QuantityError::Numeric);
+                    };
                     // At most MaxInt64 < 2^63: the suffix is at most `Ei`.
                     return Ok((base1024(if negative { -v } else { v }).0, 0));
                 }
@@ -537,7 +541,9 @@ fn canonical_dec(
         d.digits.push(0);
         exponent -= 1;
     }
-    let exponent = i32::try_from(exponent).map_err(|_| QuantityError::Numeric)?;
+    let Ok(exponent) = i32::try_from(exponent) else {
+        return Err(QuantityError::Numeric);
+    };
     let mut s = String::with_capacity(d.digits.len() + 8);
     if negative {
         s.push('-');
@@ -564,21 +570,23 @@ fn parse(s: &[u8]) -> Result<Parsed, QuantityError> {
     let (base, exponent, format) = interpret(p.suffix).ok_or(QuantityError::Suffix)?;
 
     let (precision, mut scale, mantissa): (i64, i32, i64) = match format {
-        Format::DecimalExponent | Format::DecimalSI => {
-            (18 - (p.num.len() + p.denom.len()) as i64, exponent, 1)
-        }
+        Format::DecimalExponent | Format::DecimalSI => (
+            i64::try_from(p.num.len() + p.denom.len()).map_or(-1, |n| 18 - n),
+            exponent,
+            1,
+        ),
         // Only non-negative binary exponents without a fraction take the fast path; the
         // precision is `15 - len(num) - int32(float32(exponent)*3/10) - 1` (exponents 10..60).
         Format::BinarySI if exponent >= 0 && p.denom.is_empty() => (
-            15 - p.num.len() as i64 - (i64::from(exponent) * 3 / 10) - 1,
+            i64::try_from(p.num.len()).map_or(-1, |n| 15 - n - (i64::from(exponent) * 3 / 10) - 1),
             0,
             1i64 << exponent,
         ),
         Format::BinarySI => (-1, 0, 1),
     };
 
-    if precision >= 0 {
-        scale = scale.wrapping_sub(p.denom.len() as i32);
+    if let (true, Ok(denom_len)) = (precision >= 0, i32::try_from(p.denom.len())) {
+        scale = scale.wrapping_sub(denom_len);
         if scale >= -9 {
             let mut shifted = Vec::with_capacity(p.num.len() + p.denom.len());
             shifted.extend_from_slice(p.num);
@@ -739,7 +747,9 @@ impl Num {
 
     /// Position of the most significant digit (`len + exp`).
     fn magnitude(&self) -> i64 {
-        self.digits.len() as i64 + self.exp
+        i64::try_from(self.digits.len())
+            .unwrap_or(i64::MAX)
+            .saturating_add(self.exp)
     }
 
     fn cmp_abs(&self, o: &Self) -> Ordering {
@@ -800,9 +810,11 @@ impl Num {
         // ranges are disjoint, so the exact result spans at least
         // `width - 3 > MAX_BIG_DIGITS` significant digits and is rejected
         // anyway.
-        let width = usize::try_from(top - exp + 1)
-            .ok()
-            .filter(|&w| w as i64 <= 2 * MAX_BIG_DIGITS + 2)?;
+        let span = top.checked_sub(exp)?.checked_add(1)?;
+        if span > 2 * MAX_BIG_DIGITS + 2 {
+            return None;
+        }
+        let width = usize::try_from(span).ok()?;
         // Least-significant-first aligned magnitudes.
         let aligned = |n: &Self| -> Vec<i16> {
             let mut v = vec![0i16; width];
@@ -835,7 +847,7 @@ impl Num {
                 s += 10;
                 carry = -1;
             }
-            out.push(s as u8);
+            out.push(u8::try_from(s).ok()?);
         }
         out.reverse();
         let n = Self {
@@ -844,7 +856,9 @@ impl Num {
             exp,
         }
         .normalise();
-        (n.digits.len() as i64 <= MAX_BIG_DIGITS).then_some(n)
+        i64::try_from(n.digits.len())
+            .is_ok_and(|l| l <= MAX_BIG_DIGITS)
+            .then_some(n)
     }
 }
 
@@ -976,7 +990,7 @@ fn base1024_num(n: &Num) -> Option<(String, bool)> {
         let mut rem = 0u32;
         for &d in &digits {
             let x = rem * 10 + u32::from(d);
-            q.push((x / 1024) as u8);
+            q.push(u8::try_from(x / 1024).ok()?);
             rem = x % 1024;
         }
         if rem != 0 {
@@ -1298,7 +1312,9 @@ impl Quantity {
             .strip_prefix(b"\"")
             .and_then(|r| r.strip_suffix(b"\""))
             .unwrap_or(raw);
-        let s = std::str::from_utf8(inner).map_err(|_| Error::from(QuantityError::FormatWrong))?;
+        let Ok(s) = std::str::from_utf8(inner) else {
+            return Err(Error::from(QuantityError::FormatWrong));
+        };
         *self = Self::parse(s.trim())?;
         Ok(())
     }

@@ -124,8 +124,8 @@ impl MicroTime {
         if self.is_zero() {
             0
         } else {
-            2 + pb::varint_len(self.secs as u64)
-                + pb::varint_len(i64::from(self.truncate_to_micros().nanos) as u64)
+            2 + pb::varint_i64_len(self.secs)
+                + pb::varint_i64_len(i64::from(self.truncate_to_micros().nanos))
         }
     }
 
@@ -134,9 +134,9 @@ impl MicroTime {
     pub fn write_proto(&self, out: &mut Vec<u8>) {
         if !self.is_zero() {
             out.push(0x08);
-            pb::put_varint(out, self.secs as u64);
+            pb::put_varint_i64(out, self.secs);
             out.push(0x10);
-            pb::put_varint(out, i64::from(self.truncate_to_micros().nanos) as u64);
+            pb::put_varint_i64(out, i64::from(self.truncate_to_micros().nanos));
         }
     }
 
