@@ -712,8 +712,18 @@ impl QueueSetPool {
     /// Distributes `unassigned_cl` to any active (non-quiescing, non-exempt)
     /// level whose `current_cl < min_cl`, restoring protected minimums before
     /// any borrower can claim unassigned seats.
+    ///
+    /// R5 P1-4: while any quiescing (retiring) level still has already-queued
+    /// waiters, freed seats stay in `unassigned_cl` instead of being locked
+    /// into an idle replacement level's protected minimum. Seats released in
+    /// stages (e.g. a wide waiter shrinking `2 -> 1 tail -> 0`) can then
+    /// accumulate up to a draining wide waiter's width. An active level with
+    /// real demand still claims its own unmet minimum on demand (Pass A of
+    /// [`Self::gather_cl_locked`]), and once every quiescing waiter has been
+    /// dispatched (or timed out) the full minimums are restored here.
     fn restore_unmet_minimums_locked(&self, pool_state: &PoolState, skip_idx: Option<usize>) {
-        if self.unassigned_cl.load(Ordering::Acquire) == 0 {
+        if self.unassigned_cl.load(Ordering::Acquire) == 0 || quiescing_waiters_pending(pool_state)
+        {
             return;
         }
         for (idx, entry) in pool_state.levels.iter().enumerate() {
@@ -1884,6 +1894,15 @@ impl QueueSetPool {
             if own_nominal_only || cand_seats <= 1 {
                 return None;
             }
+            // R5 P1-5: a narrower head may bypass this (lower-VFT) head only
+            // when the head could not run even if this level's own executing
+            // requests all finished. A head blocked ONLY by this level's own
+            // `in_use` keeps its seats: freed seats accumulate up to its width
+            // (upstream `queueset.go` `canAccommodateSeatsLocked`), so
+            // staggered narrow completions can never starve it.
+            if self.head_waits_for_own_seats_locked(pool_state, level_idx, cand_seats) {
+                return None;
+            }
             max_seats = Some(cand_seats - 1);
         };
 
@@ -1909,6 +1928,51 @@ impl QueueSetPool {
             }),
         };
         Some((popped.tx, token))
+    }
+
+    /// Whether a queued head of width `needed` that failed to claim seats is
+    /// blocked only by this level's own executing requests: it would fit in
+    /// `current_cl` plus the seats gatherable right now (dry run, rolled back)
+    /// once `in_use` drained to zero. Such a feasible head must not be bypassed
+    /// by narrower heads; a head that cannot fit even with this level idle
+    /// (infeasible-when-idle) never blocks narrower shards. Requires
+    /// `in_use > 0`, so a blocked head always makes progress once the level's
+    /// own executing requests finish.
+    fn head_waits_for_own_seats_locked(
+        &self,
+        pool_state: &PoolState,
+        level_idx: usize,
+        needed: u32,
+    ) -> bool {
+        let Some(entry) = pool_state.levels.get(level_idx) else {
+            return false;
+        };
+        let level = &entry.atomics;
+        let (_, current_cl, in_use) = unpack_state(level.packed_state.load(Ordering::Acquire));
+        if in_use == 0 || needed > level.max_cl.load(Ordering::Acquire) {
+            return false;
+        }
+        let extra = needed.saturating_sub(current_cl);
+        if extra == 0 {
+            return true;
+        }
+        let nominal_cl = level.nominal_cl.load(Ordering::Acquire);
+        let own_min_deficit = level
+            .min_cl
+            .load(Ordering::Acquire)
+            .saturating_sub(current_cl)
+            .min(extra);
+        let gathered = self.gather_cl_locked(
+            pool_state,
+            level_idx,
+            extra,
+            own_min_deficit,
+            needed > nominal_cl,
+            true,
+        );
+        let feasible = gathered.total >= extra;
+        self.rollback_gathered(pool_state, gathered);
+        feasible
     }
 
     #[cold]
@@ -2600,6 +2664,16 @@ pub(crate) fn compute_nominal_limits(
     }
 
     result
+}
+
+/// Whether any quiescing (retiring) limited level still has already-queued
+/// waiters to drain.
+fn quiescing_waiters_pending(pool_state: &PoolState) -> bool {
+    pool_state.levels.iter().any(|e| {
+        !e.atomics.is_exempt
+            && e.atomics.quiescing.load(Ordering::Acquire)
+            && e.atomics.queued() > 0
+    })
 }
 
 fn remove_entry_by_id(

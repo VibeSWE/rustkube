@@ -747,7 +747,9 @@ enum Step {
 /// For watches carrying an initial snapshot (`sendInitialEvents=true` or
 /// unset-RV initial-snapshot watches), `init_permit` stays held until the
 /// initial-events-end bookmark is emitted (or the hidden initial snapshot
-/// finishes) and is released automatically if the stream terminates early.
+/// finishes, checked before every live frame's send so a stalled live event
+/// never keeps the seat) and is released automatically if the stream
+/// terminates early.
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
@@ -787,6 +789,17 @@ async fn pump(
         };
         let terminal = ev.event == EventType::Error;
         let initial_end = ev.initial_events_end;
+        // R5 P1-2: a single poll may consume a *hidden* initial-events-end
+        // bookmark and return the first live event; the snapshot is then
+        // already complete, so the watch-init seat is released BEFORE that
+        // live frame's (possibly stalled) send. A visible
+        // `k8s.io/initial-events-end` bookmark is still delivered first and
+        // releases the seat right after its send below.
+        if !initial_end && init_permit.is_some() && w.stream.initial_events_done() {
+            if let Some(permit) = init_permit.take() {
+                permit.finish_watch_init();
+            }
+        }
         let mut buf = Vec::with_capacity(ev.body.len() + 32);
         if !frame(w.format, &ev, &mut buf) {
             break;

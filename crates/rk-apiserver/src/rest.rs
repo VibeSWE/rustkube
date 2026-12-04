@@ -690,6 +690,51 @@ fn query_wants_watch(raw: &str) -> bool {
         })
 }
 
+/// Whether every `%` in `raw` starts a valid two-hex-digit escape.
+fn has_valid_escapes(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let ok = b
+                .get(i + 1..i + 3)
+                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit));
+            if !ok {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// The lenient routing view of `watch` used only when the full query fails
+/// validation: like Go's `url.Request.Query()`, pairs with a malformed
+/// percent-escape in the key or value are dropped (never a watch intent),
+/// then the first remaining `watch` value that is not `0` / `false` routes
+/// the request as a watch (upstream `NewRequestInfo` fallback).
+fn query_routes_watch(raw: &str) -> bool {
+    raw.split('&')
+        .filter(|p| !p.is_empty())
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (has_valid_escapes(k) && has_valid_escapes(v)).then_some((k, v))
+        })
+        .find_map(|(k, v)| {
+            let mut kt = [0_u8; 32];
+            (decode_component(k, &mut kt)? == b"watch").then_some(v)
+        })
+        .is_some_and(|v| {
+            let mut vt = [0_u8; 32];
+            // Escapes are valid here, so `None` only means an overlong value,
+            // which is neither `0` nor `false`.
+            decode_component(v, &mut vt)
+                .is_none_or(|v| !(v == b"0" || v.eq_ignore_ascii_case(b"false")))
+        })
+}
+
 /// `info` re-routed as a `watch` when it is a named main-resource `GET`
 /// whose query asks for `watch=true` (decoded as `ListOptions`). Once the
 /// watch intent is present, an invalid watch option is the request's error
@@ -732,6 +777,12 @@ pub(crate) fn apf_request_info(
 ) -> rk_apf::RequestInfo {
     let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
     let mut scratch = UrlScratch::new();
+    // R5 P1-1: when the full request parses, its verb is exactly the verb the
+    // REST handler executes (e.g. a malformed `watch=%ZZ` pair is ignored and
+    // the collection request runs as `LIST`), so it is trusted as-is. Only a
+    // request whose query failed validation falls back to the path alone plus
+    // the lenient raw `watch` routing check (upstream `NewRequestInfo`).
+    let mut path_only_fallback = false;
     let parsed = match rk_wire::parse_request(method, target, &mut scratch) {
         Ok(info) => Some(info),
         Err(_) => {
@@ -740,6 +791,7 @@ pub(crate) fn apf_request_info(
             // still classify identically to valid requests.
             let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
             scratch.reset();
+            path_only_fallback = true;
             rk_wire::parse_request(method, raw_path, &mut scratch).ok()
         }
     };
@@ -766,12 +818,13 @@ pub(crate) fn apf_request_info(
         Verb::Unknown => raw_method.to_ascii_lowercase(),
         v => v.as_str().to_owned(),
     };
-    if info.is_resource_request()
+    if path_only_fallback
+        && info.is_resource_request()
         && info.subresource.is_empty()
         && matches!(info.verb, Verb::Get | Verb::List)
         && no_frag
             .split_once('?')
-            .is_some_and(|(_, raw_q)| query_wants_watch(raw_q))
+            .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
     {
         verb = Verb::Watch.as_str().to_owned();
     }

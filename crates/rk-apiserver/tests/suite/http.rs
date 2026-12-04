@@ -983,12 +983,10 @@ fn apf_live_http_headers_exempt_limited_watch_and_429_retry_after() {
     });
 }
 
-/// R4 P1-1: APF classification uses the REST router's canonical
-/// `rk_wire::parse_request` (percent-decoded path/query, legacy `/watch/`
-/// prefix, named watches), so equivalent URLs ALWAYS hit the exact same
-/// FlowSchema and PriorityLevelConfiguration UIDs.
-#[test]
-fn apf_r4_p1_1_classifies_from_canonical_wire_request_info() {
+/// APF controller for bob with distinct FlowSchemas / PriorityLevels for
+/// `configmaps` `watch` (`pl-watch`), `list` (`pl-list`) and `/healthz`
+/// (`pl-health`), so the PF UID headers reveal the classified verb.
+fn apf_verb_classifier() -> Arc<rk_apf::ApfController> {
     use rk_apf::rk_api_flowcontrol::{
         FlowSchema, FlowSchemaSpec, LimitResponse, LimitedPriorityLevelConfiguration,
         NonResourcePolicyRule, PolicyRulesWithSubjects, PriorityLevelConfiguration,
@@ -1110,7 +1108,7 @@ fn apf_r4_p1_1_classifies_from_canonical_wire_request_info() {
         ..FlowSchema::default()
     };
 
-    let apf = Arc::new(rk_apf::ApfController::new(
+    Arc::new(rk_apf::ApfController::new(
         rk_apf::ApfConfig {
             max_requests_inflight: 12,
             max_mutating_requests_inflight: 0,
@@ -1131,7 +1129,16 @@ fn apf_r4_p1_1_classifies_from_canonical_wire_request_info() {
             make_pl("pl-health", 4),
             make_pl(rk_apf::PL_CATCH_ALL, 0),
         ],
-    ));
+    ))
+}
+
+/// R4 P1-1: APF classification uses the REST router's canonical
+/// `rk_wire::parse_request` (percent-decoded path/query, legacy `/watch/`
+/// prefix, named watches), so equivalent URLs ALWAYS hit the exact same
+/// FlowSchema and PriorityLevelConfiguration UIDs.
+#[test]
+fn apf_r4_p1_1_classifies_from_canonical_wire_request_info() {
+    let apf = apf_verb_classifier();
 
     rt().block_on(async {
         let srv = ApiServer::new(Arc::new(ApiPipeline::new(MvccCacher::new())))
@@ -1232,12 +1239,9 @@ fn apf_r4_p1_1_classifies_from_canonical_wire_request_info() {
     });
 }
 
-/// R4 P1-2: WatchList (`sendInitialEvents=true`) holds its APF permit inside
-/// the stream pump until the `k8s.io/initial-events-end` bookmark is emitted
-/// (or the stream disconnects), preventing concurrent initial snapshots from
-/// exceeding a 1-seat priority level.
-#[test]
-fn apf_r4_p1_2_watchlist_holds_permit_until_initial_events_end() {
+/// APF controller routing every `bob` resource request to the 1-seat queued
+/// `bob-pl` (`request_wait_limit = 5s`) with a zero-seat `catch-all`.
+fn apf_one_seat_bob() -> Arc<rk_apf::ApfController> {
     use rk_apf::rk_api_flowcontrol::{
         FlowSchema, FlowSchemaSpec, LimitResponse, LimitedPriorityLevelConfiguration,
         PolicyRulesWithSubjects, PriorityLevelConfiguration, PriorityLevelConfigurationReference,
@@ -1329,7 +1333,7 @@ fn apf_r4_p1_2_watchlist_holds_permit_until_initial_events_end() {
         ..FlowSchema::default()
     };
 
-    let apf = Arc::new(rk_apf::ApfController::new(
+    Arc::new(rk_apf::ApfController::new(
         rk_apf::ApfConfig {
             max_requests_inflight: 1,
             max_mutating_requests_inflight: 0,
@@ -1343,7 +1347,16 @@ fn apf_r4_p1_2_watchlist_holds_permit_until_initial_events_end() {
             bob_pl,
             zero_catch_all,
         ],
-    ));
+    ))
+}
+
+/// R4 P1-2: WatchList (`sendInitialEvents=true`) holds its APF permit inside
+/// the stream pump until the `k8s.io/initial-events-end` bookmark is emitted
+/// (or the stream disconnects), preventing concurrent initial snapshots from
+/// exceeding a 1-seat priority level.
+#[test]
+fn apf_r4_p1_2_watchlist_holds_permit_until_initial_events_end() {
+    let apf = apf_one_seat_bob();
 
     rt().block_on(async {
         let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
@@ -1681,5 +1694,221 @@ fn apf_r4_p1_3_body_read_timeout_returns_408_and_releases_seat() {
         assert_eq!(apf.metrics().current_seats_in_use, 0);
 
         srv.shutdown().await;
+    });
+}
+
+/// The `(FlowSchema UID, PriorityLevel UID)` APF response headers.
+fn pf_uids(hdrs: &HeaderMap) -> (String, String) {
+    let get = |name: &str| {
+        hdrs.get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    (
+        get("x-kubernetes-pf-flowschema-uid"),
+        get("x-kubernetes-pf-prioritylevel-uid"),
+    )
+}
+
+/// R5 P1-1: a collection request whose `watch` value has a malformed
+/// percent-escape (`watch=%ZZ`) is routed by `rk_wire::parse_request` (and so
+/// executed by REST) as a `LIST`; APF must classify it as `LIST` too, charging
+/// the LIST FlowSchema / PriorityLevel rather than the WATCH ones.
+#[test]
+fn apf_r5_p1_1_malformed_watch_escape_classified_as_list() {
+    let apf = apf_verb_classifier();
+    rt().block_on(async {
+        let srv = ApiServer::new(Arc::new(ApiPipeline::new(MvccCacher::new())))
+            .with_authenticator(ApfTestAuthn)
+            .with_apf(apf)
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let bob_hdrs = [
+            ("authorization", "Bearer bob-token"),
+            ("accept", "application/json"),
+        ];
+        let list_uids = (
+            rk_apf::flow_schema_uid("bob-list-cm"),
+            rk_apf::priority_level_uid("pl-list"),
+        );
+        let watch_uids = (
+            rk_apf::flow_schema_uid("bob-watch-cm"),
+            rk_apf::priority_level_uid("pl-watch"),
+        );
+
+        for path in [
+            "/api/v1/namespaces/default/configmaps?watch=%ZZ",
+            "/api/v1/namespaces/default/configmaps?watch=%Z",
+            "/api/v1/namespaces/default/configmaps?%77atch=tr%ZZue",
+        ] {
+            let (code, hdrs, body) = c.req("GET", path, &bob_hdrs, Vec::new()).await;
+            assert_eq!(code, 200, "path={path}: {}", String::from_utf8_lossy(&body));
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["kind"], "ConfigMapList", "REST executes LIST for {path}");
+            assert_eq!(
+                pf_uids(&hdrs),
+                list_uids,
+                "APF must charge the LIST FlowSchema/PL for {path}"
+            );
+        }
+
+        // A later well-formed `watch=true` is still a WATCH for both REST and APF.
+        let resp = c
+            .open(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?watch=%ZZ&watch=true&timeoutSeconds=1",
+                &bob_hdrs,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(pf_uids(resp.headers()), watch_uids);
+        drop(resp);
+
+        srv.shutdown().await;
+    });
+}
+
+/// Opens an HTTP/2 `GET` as `bob` with a 4 KiB stream window, so an unread
+/// response body stalls the server-side watch pump.
+async fn open_h2_small_window(addr: SocketAddr, path: &str) -> http::Response<Incoming> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .adaptive_window(false)
+        .initial_stream_window_size(4096)
+        .handshake(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("http://{addr}{path}"))
+        .header("host", addr.to_string())
+        .header("authorization", "Bearer bob-token")
+        .header("accept", "application/json")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    timeout(T, sender.send_request(req)).await.unwrap().unwrap()
+}
+
+/// R5 P1-2: a watch with a *hidden* initial snapshot (unset RV, no
+/// `sendInitialEvents`) whose hidden initial-events-end bookmark is consumed
+/// in the same poll that returns an already-queued live event must release
+/// its APF seat BEFORE sending that live event: with a slow reader stalling
+/// the live stream, a second request on the 1-seat level still succeeds
+/// immediately.
+#[test]
+fn apf_r5_p1_2_hidden_snapshot_releases_seat_before_stalled_live_event() {
+    let apf = apf_one_seat_bob();
+
+    rt().block_on(async {
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let payload = "x".repeat(2048);
+        let admin_id =
+            rk_client_api::Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let write_opts = rk_apiserver::WriteOpts::new(&admin_id, false);
+        let cm_with_blob = |name: String| {
+            let mut cm_obj = rk_api_core::ConfigMap::default();
+            cm_obj.metadata.name = name;
+            cm_obj.data = Some(std::collections::BTreeMap::from([(
+                "blob".to_owned(),
+                payload.clone(),
+            )]));
+            cm_obj
+        };
+
+        // ~200 KiB initial snapshot: far beyond the 4 KiB stream window plus
+        // the 64-frame watch buffer, so the unread watch stalls mid-snapshot.
+        let snapshot_count = 100usize;
+        for i in 0..snapshot_count {
+            pipeline
+                .create::<rk_api_core::ConfigMap>(
+                    "ns",
+                    cm_with_blob(format!("snap-{i:03}")),
+                    &write_opts,
+                )
+                .await
+                .unwrap();
+        }
+
+        let srv = ApiServer::new(Arc::clone(&pipeline))
+            .with_authenticator(ApfTestAuthn)
+            .with_apf(Arc::clone(&apf))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        // 1. Hidden-snapshot watch (no initial-events-end bookmark on the wire).
+        let watch =
+            open_h2_small_window(addr, &format!("{CMS}?watch=true&timeoutSeconds=30")).await;
+        assert_eq!(watch.status().as_u16(), 200);
+        assert_eq!(apf.level_stats("bob-pl").unwrap().seats_in_use, 1);
+
+        // 2. While the pump is stalled mid-snapshot, queue far more live events
+        //    behind the hidden bookmark than the stream window + watch buffer
+        //    can absorb, so every subsequent poll is immediately `Ready`.
+        for i in 0..150 {
+            pipeline
+                .create::<rk_api_core::ConfigMap>(
+                    "ns",
+                    cm_with_blob(format!("live-{i:03}")),
+                    &write_opts,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            apf.level_stats("bob-pl").unwrap().seats_in_use,
+            1,
+            "seat is held while the initial snapshot is still being delivered"
+        );
+
+        // 3. Read exactly the initial snapshot, then stop reading: the pump
+        //    consumes the hidden bookmark together with the first live event
+        //    and the live stream stalls on the slow reader.
+        let mut body = watch.into_body();
+        let mut buf = Vec::new();
+        let evs = read_events(&mut body, &mut buf, snapshot_count).await;
+        assert!(evs.iter().all(|e| e["type"] == "ADDED"));
+        assert!(evs.iter().all(|e| {
+            e["object"]["metadata"]["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("snap-"))
+        }));
+
+        // 4. A second request on the 1-seat level succeeds without waiting for
+        //    the stalled live event to be delivered.
+        let c = Client { addr, h2: true };
+        let bob_hdrs = [
+            ("authorization", "Bearer bob-token"),
+            ("accept", "application/json"),
+        ];
+        let (code, _, _) = timeout(
+            Duration::from_secs(3),
+            c.req("GET", CMS, &bob_hdrs, Vec::new()),
+        )
+        .await
+        .expect("seat must be released before the stalled live event is sent");
+        assert_eq!(code, 200);
+
+        // The watch itself is still open and streaming live events.
+        let live = read_events(&mut body, &mut buf, 1).await;
+        assert_eq!(live[0]["type"], "ADDED");
+        assert!(
+            live[0]["object"]["metadata"]["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("live-"))
+        );
+
+        drop(body);
+        srv.shutdown().await;
+        assert_eq!(apf.metrics().current_seats_in_use, 0);
     });
 }
