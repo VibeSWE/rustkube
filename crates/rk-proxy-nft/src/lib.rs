@@ -33,6 +33,7 @@ pub mod backend;
 pub mod conntrack;
 pub mod error;
 pub mod fwmark;
+pub mod ownership;
 pub mod transaction;
 pub mod wire;
 
@@ -69,6 +70,7 @@ pub use fwmark::{
     RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, TAILSCALE_BYPASS_MARK, TAILSCALE_RESERVED_MASK,
     TAILSCALE_SUBNET_MARK, nft_bitwise_and_params, nft_bitwise_or_params,
 };
+pub use ownership::{OWNERSHIP_NAME_PREFIX, TableOwnership};
 pub use transaction::{
     CutoverGroup, NftOp, NftTransaction, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD,
     PRIO_SRCNAT, RUSTKUBE_TABLE, encode_dispatch_key, encode_endpoint, encode_endpoint_v4,

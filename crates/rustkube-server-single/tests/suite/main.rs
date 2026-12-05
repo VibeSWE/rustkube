@@ -6824,6 +6824,97 @@ async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
     }
 }
 
+/// coredns-stock R2 P1-5: a store bootstrapped by the first coredns-stock
+/// release carries the **exact** R1 `system:rk-controller-manager` role
+/// (broad create grants, no namespace-cleanup grants) and no migration
+/// marker. The upgrade replaces its rules in place (resourceVersion-guarded)
+/// before the marker is written; a role an administrator customised is
+/// preserved untouched (and the marker is still written).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
+    use rk_api_rbac::PolicyRule;
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        controller_manager_cluster_role, controller_manager_cluster_role_r1,
+    };
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let get_role = |remote: RemoteClient| async move {
+        remote
+            .get_typed::<CrObj>(
+                &RequestContext::new(Identity::apiserver()),
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap()
+    };
+    let r1 = controller_manager_cluster_role_r1();
+    let current = controller_manager_cluster_role();
+    assert_ne!(r1.rules, current.rules, "R1 and current rules must differ");
+    let mut custom_rules = r1.rules.clone().unwrap();
+    custom_rules.push(PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["widgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    });
+
+    for (rules, want, what) in [
+        (r1.rules.clone(), current.rules.clone(), "exact R1 role"),
+        (
+            Some(custom_rules.clone()),
+            Some(custom_rules.clone()),
+            "customised role",
+        ),
+    ] {
+        // Make the store look like an R1 (`127db85`) cluster.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let mut role = get_role(remote.clone()).await;
+        role.0.rules = rules;
+        remote
+            .update_typed(&admin_ctx, &role, &UpdateOptions::default())
+            .await
+            .unwrap();
+        h.store()
+            .txn(TxnRequest::delete(KEY_RBAC_MIGRATION_MARKER, None))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        // Upgrade boot.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let role = get_role(remote.clone()).await;
+        assert_eq!(role.0.rules, want, "{what}");
+        let (m, _) = h
+            .store()
+            .get(KEY_RBAC_MIGRATION_MARKER, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            m.map(|e| e.value.to_vec()),
+            Some(MIGRATION_V3_CONTROLLER_MANAGER.to_vec()),
+            "{what}"
+        );
+        h.shutdown().await.unwrap();
+
+        // Once migrated, restarts never touch it again.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(get_role(remote).await.0.rules, want, "{what} after restart");
+        h.shutdown().await.unwrap();
+    }
+}
+
 /// coredns-stock R1 P1-6: with the in-process controller manager running,
 /// exactly one controller (the server's own) creates `default`
 /// ServiceAccounts, so every new namespace consistently gets the configured

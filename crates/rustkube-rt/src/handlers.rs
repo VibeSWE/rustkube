@@ -89,6 +89,23 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
                 "mount container_path must be a non-root normalized absolute NUL-free path",
             );
         }
+        if m.is_legacy_unpinned() {
+            // P1-1/P1-4: a mount without a pinned root identity is a path-only
+            // (`127db85`) grant; it is never authorized for a launch.
+            return bad(LEGACY_MOUNT_NEEDS_AUTHORIZATION);
+        }
+        if crate::launch::is_proc_destination(Path::new(&m.container_path)) {
+            // P1-2: `/proc` is the kernel interface the read-only-root check and
+            // the payload rely on; no volume may shadow any part of it.
+            return bad("mount container_path must not be /proc or below it");
+        }
+    }
+    let mut dsts: Vec<&str> = s.mounts.iter().map(|m| m.container_path.as_str()).collect();
+    dsts.sort_unstable();
+    if dsts.windows(2).any(|w| w.first() == w.get(1)) {
+        // P1-3: two binds on one destination would leave the first one
+        // shadowed (its final-destination mount-id check could never pass).
+        return bad("duplicate mount container_path");
     }
     if s.cpu_quota_us > 0 && s.cpu_period_us > 0 && s.cpu_period_us < 1000 {
         return bad("cpu_period_us must be >= 1000");
@@ -100,6 +117,12 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
     }
     Ok(())
 }
+
+/// Error text for a mount without a pinned `root_identity` (a path-only
+/// grant decoded from a pre-confinement `127db85` record).
+pub const LEGACY_MOUNT_NEEDS_AUTHORIZATION: &str = "mount has no pinned root_identity \
+     (path-only grant from a pre-upgrade record): fresh kubelet authorization required, \
+     recreate the container";
 
 /// `true` for an empty path or a strictly relative one whose components are
 /// all normal names (no `.`/`..`/empty components, no leading `/`, no NUL).
@@ -841,6 +864,48 @@ mod tests {
         s.rootfs = "/rootfs".into();
         assert!(validate_container_spec(&s, Isolation::Full).is_ok());
         assert!(validate_container_spec(&s, Isolation::None).is_err());
+    }
+
+    /// P1-1/P1-2/P1-3/P1-4: every mount must carry a pinned identity (a
+    /// legacy path-only grant needs fresh authorization), never target
+    /// `/proc`, and never share a destination with another mount.
+    #[test]
+    fn mount_contract_validation() {
+        use crate::api::MountSpec;
+        let mount = |dst: &str| MountSpec {
+            source_root: "/v/pods/u/volumes/x/y".into(),
+            sub_path: String::new(),
+            container_path: dst.into(),
+            read_only: false,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+        };
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        s.mounts = vec![mount("/a"), mount("/a/b")];
+        validate_container_spec(&s, Isolation::Full).unwrap();
+        for bad_mounts in [
+            vec![MountSpec {
+                root_identity: None,
+                ..mount("/a")
+            }],
+            vec![mount("/proc")],
+            vec![mount("/proc/self/mountinfo")],
+            vec![mount("/a"), mount("/a")],
+        ] {
+            s.mounts = bad_mounts;
+            let e = validate_container_spec(&s, Isolation::Full).unwrap_err();
+            assert_eq!(e.0, ErrorCode::InvalidArgument, "{:?}", s.mounts);
+        }
+        s.mounts = vec![MountSpec {
+            root_identity: None,
+            ..mount("/a")
+        }];
+        let e = validate_container_spec(&s, Isolation::Full).unwrap_err();
+        assert!(e.1.contains("fresh kubelet authorization"), "{}", e.1);
+        // `/procfoo` is not under `/proc`.
+        s.mounts = vec![mount("/procfoo")];
+        validate_container_spec(&s, Isolation::Full).unwrap();
     }
 
     #[test]

@@ -3,12 +3,17 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -356,6 +361,254 @@ class TestDnsWireCodecAndLoopbackTransport(unittest.TestCase):
             self.assertEqual((tls_dir / "ca.crt").read_bytes(), b"ca-pem")
             self.assertEqual((tls_dir / "client.crt").read_bytes(), b"crt-pem")
             self.assertEqual((tls_dir / "client.key").read_bytes(), b"key-pem")
+
+
+def _dns(rcode: int, answers: list[dict] | None = None, truncated: bool = False) -> dict:
+    return {
+        "rcode": rcode,
+        "rcode_name": mod.RCODE_NAMES.get(rcode, f"RCODE{rcode}"),
+        "truncated": truncated,
+        "answers": answers or [],
+    }
+
+
+def _sleeper() -> subprocess.Popen:
+    return subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL)
+
+
+def _reap(p: subprocess.Popen) -> None:
+    p.kill()
+    p.wait()
+
+
+def _open_fds() -> set[str]:
+    return set(os.listdir("/proc/self/fd"))
+
+
+class TestR2NftAbsenceClassification(unittest.TestCase):
+    """P1-6: only a confirmed ENOENT means "table absent"."""
+
+    def test_classifier(self) -> None:
+        self.assertTrue(mod.classify_nft_list_table(0, ""))
+        for absent in (
+            "Error: No such file or directory\nlist table inet rustkube_proxy\n                  ^^^^^^^^^^^^^^\n",
+            "Error: Could not process rule: No such file or directory\n",
+            "netlink: ENOENT\n",
+        ):
+            self.assertFalse(mod.classify_nft_list_table(1, absent), absent)
+        for broken in (
+            "Error: Could not process rule: Operation not permitted\n",
+            "Error: syntax error, unexpected newline\n",
+            "",
+            "nft: error while loading shared libraries\n",
+        ):
+            with self.assertRaises(mod.VerificationError, msg=broken):
+                mod.classify_nft_list_table(1, broken)
+
+    def test_nft_table_exists_fails_on_inspection_errors(self) -> None:
+        eperm = subprocess.CompletedProcess([], 1, "", "Error: Could not process rule: Operation not permitted\n")
+        with mock.patch.object(mod.subprocess, "run", return_value=eperm):
+            with self.assertRaises(mod.VerificationError):
+                mod.nft_table_exists()
+        absent = subprocess.CompletedProcess([], 1, "", "Error: No such file or directory\n")
+        with mock.patch.object(mod.subprocess, "run", return_value=absent):
+            self.assertFalse(mod.nft_table_exists())
+        with mock.patch.object(mod.subprocess, "run", side_effect=FileNotFoundError("nft")):
+            with self.assertRaises(mod.VerificationError):
+                mod.nft_table_exists()
+
+
+class TestR2NegativeDnsAndSoakContinuity(unittest.TestCase):
+    """P1-8: strict negative answers, one uninterrupted CoreDNS attempt."""
+
+    def test_negative_answer_classification(self) -> None:
+        a = {"type": mod.DNS_TYPE_A, "address": "10.244.0.200"}
+        cname = {"type": mod.DNS_TYPE_CNAME, "target": "x."}
+        self.assertTrue(mod.classify_negative_answer(_dns(mod.RCODE_NXDOMAIN)))
+        self.assertTrue(mod.classify_negative_answer(_dns(mod.RCODE_NOERROR)))
+        self.assertTrue(mod.classify_negative_answer(_dns(mod.RCODE_NOERROR, [cname])))
+        self.assertFalse(mod.classify_negative_answer(_dns(mod.RCODE_NOERROR, [a])))
+        for bad in (
+            _dns(2),  # SERVFAIL
+            _dns(5),  # REFUSED
+            _dns(4),  # NOTIMP
+            _dns(mod.RCODE_NXDOMAIN, truncated=True),
+            _dns(mod.RCODE_NOERROR, truncated=True),
+        ):
+            with self.assertRaises(mod.FatalVerificationError, msg=str(bad)):
+                mod.classify_negative_answer(bad)
+
+    def test_wait_until_stops_on_fatal_but_retries_transient(self) -> None:
+        t0 = time.monotonic()
+        with self.assertRaises(mod.FatalVerificationError):
+            mod.wait_until("servfail", 30.0, 0.01, lambda: mod.classify_negative_answer(_dns(2)))
+        self.assertLess(time.monotonic() - t0, 5.0)
+        seq = iter([_dns(mod.RCODE_NOERROR, [{"type": mod.DNS_TYPE_A}]), _dns(mod.RCODE_NXDOMAIN)])
+        self.assertTrue(mod.wait_until("stale then gone", 5.0, 0.01, lambda: mod.classify_negative_answer(next(seq))))
+
+    def test_container_identity_and_continuity(self) -> None:
+        def pod(cid: str, restarts: int, running: bool = True) -> dict:
+            state = {"running": {"startedAt": "2026-01-01T00:00:00Z"}} if running else {"waiting": {}}
+            return {
+                "status": {
+                    "containerStatuses": [
+                        {"name": "sidecar", "containerID": "rk://side", "restartCount": 7, "state": state},
+                        {"name": "coredns", "containerID": cid, "restartCount": restarts, "state": state},
+                    ]
+                }
+            }
+
+        start = mod.container_identity(pod("rk://c1", 0), "coredns")
+        self.assertEqual(start, ("rk://c1", 0))
+        mod.check_container_continuity(start, mod.container_identity(pod("rk://c1", 0), "coredns"), "CoreDNS")
+        for end in (("rk://c2", 0), ("rk://c1", 1), ("rk://c2", 1)):
+            with self.assertRaises(mod.VerificationError, msg=str(end)):
+                mod.check_container_continuity(start, end, "CoreDNS")
+        with self.assertRaises(mod.VerificationError):
+            mod.check_container_continuity(("rk://c1", 2), ("rk://c1", 2), "CoreDNS")
+        for bad in (pod("", 0), pod("rk://c1", 0, running=False), {"status": {}}):
+            with self.assertRaises(mod.VerificationError):
+                mod.container_identity(bad, "coredns")
+
+    def test_log_files_scoped_to_one_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cur = root / "kube-system_coredns-x_uid-1" / "coredns"
+            cur.mkdir(parents=True)
+            (cur / "0.log.20260101T000001Z").write_text("rot0\n", encoding="utf-8")
+            (cur / "0.log").write_text("live0\n", encoding="utf-8")
+            (cur / "1.log").write_text("Failed to watch\n", encoding="utf-8")
+            names = [p.name for p in mod.pod_log_files(root, "kube-system", "coredns-x", "uid-1", "coredns", 0)]
+            self.assertEqual(names, ["0.log.20260101T000001Z", "0.log"])
+            self.assertEqual(
+                mod.read_pod_logs(root, "kube-system", "coredns-x", "uid-1", "coredns", attempt=1),
+                "Failed to watch\n",
+            )
+
+
+class TestR2PinnedPodProcess(unittest.TestCase):
+    """P1-9: pidfd + namespace/root fds, verified after pinning."""
+
+    def test_pin_holds_fds_of_the_target_and_builds_fd_paths(self) -> None:
+        child = _sleeper()
+        try:
+            pin = mod.PinnedProcess.pin(child.pid, "u1", pod_uid_of=lambda _pid: "u1")
+            try:
+                for ns, fd in pin.ns_fds.items():
+                    self.assertEqual(os.readlink(f"/proc/self/fd/{fd}"), os.readlink(f"/proc/{child.pid}/ns/{ns}"))
+                self.assertEqual(os.readlink(f"/proc/self/fd/{pin.root_fd}"), "/")
+                self.assertEqual(pin.start_time, mod.proc_start_time(child.pid))
+                argv, fds = pin.nsenter_argv(("net",), ["/bin/true"])
+                self.assertEqual(argv, ["nsenter", f"--net=/proc/self/fd/{pin.ns_fds['net']}", "--", "/bin/true"])
+                self.assertEqual(fds, (pin.ns_fds["net"],))
+                argv, fds = pin.nsenter_argv(mod.POD_EXEC_NAMESPACES, ["/bin/cat"])
+                self.assertNotIn("-t", argv)
+                self.assertFalse(any(str(child.pid) in a for a in argv), argv)
+                self.assertEqual(len(fds), len(mod.POD_EXEC_NAMESPACES))
+                rargv, rfds = pin.root_read_argv("/etc/resolv.conf")
+                self.assertIn(f"/proc/self/fd/{pin.root_fd}", rargv)
+                self.assertEqual(rfds, (pin.root_fd,))
+                self.assertTrue(pin.alive())
+                pin.verify("u1", pod_uid_of=lambda _pid: "u1")
+            finally:
+                pin.close()
+        finally:
+            _reap(child)
+
+    def test_pin_rejects_wrong_pod_or_reused_pid_and_leaks_no_fds(self) -> None:
+        child = _sleeper()
+        try:
+            before = _open_fds()
+            with self.assertRaises(mod.VerificationError):
+                mod.PinnedProcess.pin(child.pid, "u1", pod_uid_of=lambda _pid: "other")
+            ticks = iter([100, 101])
+            with self.assertRaises(mod.VerificationError):
+                mod.PinnedProcess.pin(child.pid, "u1", pod_uid_of=lambda _pid: "u1", start_time_of=lambda _p: next(ticks))
+            self.assertEqual(_open_fds(), before)
+        finally:
+            _reap(child)
+
+    def test_dead_pin_is_detected(self) -> None:
+        child = _sleeper()
+        pin = mod.PinnedProcess.pin(child.pid, "u1", pod_uid_of=lambda _pid: "u1")
+        try:
+            _reap(child)
+            self.assertFalse(pin.alive())
+            with self.assertRaises(mod.VerificationError):
+                pin.verify("u1", pod_uid_of=lambda _pid: "u1")
+        finally:
+            pin.close()
+
+    def test_pod_process_repins_after_container_restart(self) -> None:
+        class FakeKube:
+            uid = "u1"
+
+            def get(self, _path: str) -> tuple[int, dict]:
+                return 200, {"metadata": {"uid": self.uid}, "status": {"phase": "Running"}}
+
+        kube = FakeKube()
+        a, b = _sleeper(), _sleeper()
+        target = {"pid": a.pid}
+        pp = mod.PodProcess(kube, pathlib.Path("/nonexistent"), "ns", "p", "u1")  # type: ignore[arg-type]
+        try:
+            with mock.patch.object(mod, "pid_pod_uid", return_value="u1"), mock.patch.object(
+                mod, "find_pod_container_pid", side_effect=lambda _root, _uid: target["pid"]
+            ):
+                first = pp.pinned()
+                self.assertEqual(first.pid, a.pid)
+                self.assertIs(pp.pinned(), first)
+                _reap(a)
+                target["pid"] = b.pid
+                second = pp.pinned()
+                self.assertEqual(second.pid, b.pid)
+                self.assertEqual(first.ns_fds, {})
+                kube.uid = "u2"
+                with self.assertRaises(mod.VerificationError):
+                    pp.pinned()
+        finally:
+            pp.close()
+            _reap(b)
+            if a.returncode is None:
+                _reap(a)
+
+    @unittest.skipUnless(os.geteuid() == 0, "chroot/setns need root")
+    def test_reads_and_nsenter_go_through_pinned_fds(self) -> None:
+        child = _sleeper()
+        try:
+            pin = mod.PinnedProcess.pin(child.pid, "u1", pod_uid_of=lambda _pid: "u1")
+            try:
+                with tempfile.NamedTemporaryFile("w", delete=False) as f:
+                    f.write("pinned-root-ok\n")
+                try:
+                    self.assertEqual(mod.nsenter_read_file(pin, f.name), "pinned-root-ok\n")
+                finally:
+                    os.unlink(f.name)
+                out = mod.nsenter_exec_in_pod(pin, ["/bin/sh", "-c", "echo in-ns"])
+                self.assertEqual((out.returncode, out.stdout), (0, "in-ns\n"), out.stderr)
+            finally:
+                pin.close()
+        finally:
+            _reap(child)
+
+
+class TestR2FinalReport(unittest.TestCase):
+    """P2-3: top-level PASS only after both teardown checks."""
+
+    def test_pass_only_after_teardown_checks(self) -> None:
+        good = {"server_exit": "sigterm", "server_rc": 0, "nft_table_removed_by_server": True}
+        out = mod.finalize_report({"informer_sync": {}}, dict(good))
+        self.assertEqual(out["status"], "PASS")
+        self.assertEqual(out["teardown"], good)
+        for bad in (
+            {**good, "server_exit": "killed"},
+            {**good, "server_rc": 1},
+            {**good, "nft_table_removed_by_server": False},
+            {**good, "nft_table_removed_by_server": None, "nft_inspection_error": "EPERM"},
+        ):
+            with self.assertRaises(mod.VerificationError, msg=str(bad)):
+                mod.finalize_report({"informer_sync": {}}, bad)
+        with self.assertRaises(mod.VerificationError):
+            mod.finalize_report(None, dict(good))
 
 
 if __name__ == "__main__":

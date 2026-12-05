@@ -3480,6 +3480,36 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok(())
     }
 
+    /// Ownership-gated [`Self::teardown`]: issues `DeleteTable` **only** when
+    /// `ownership` is the held lock for exactly this applier's table **and**
+    /// this applier itself programmed the table (it is bootstrapped and not
+    /// yet torn down). Returns `Ok(None)` — and touches nothing — for a table
+    /// this instance never established.
+    ///
+    /// # Errors
+    /// [`NftErrorKind::InvalidInput`] for an ownership token of another
+    /// table; otherwise as [`Self::teardown`].
+    pub fn teardown_owned(
+        &mut self,
+        ownership: &crate::ownership::TableOwnership,
+    ) -> Result<Option<CommitStats>, NftError> {
+        if ownership.table() != self.table {
+            return Err(NftError::new(
+                NftErrorKind::InvalidInput,
+                "teardown_owned",
+                format!(
+                    "ownership of inet {} does not cover inet {}",
+                    ownership.table(),
+                    self.table
+                ),
+            ));
+        }
+        if !self.tracker.bootstrapped {
+            return Ok(None);
+        }
+        self.teardown().map(Some)
+    }
+
     /// Atomically deletes our owned `inet <table_name>` table, leaving foreign
     /// tables (e.g. Tailscale) completely untouched.
     pub fn teardown(&mut self) -> Result<CommitStats, NftError> {

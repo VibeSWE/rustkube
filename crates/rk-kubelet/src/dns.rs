@@ -19,8 +19,11 @@ const SYSTEMD_UPSTREAM_RESOLV_CONF: &str = "/run/systemd/resolve/resolv.conf";
 pub const MAX_DNS_NAMESERVERS: usize = 3;
 /// Upstream `validation.MaxDNSSearchPaths`.
 pub const MAX_DNS_SEARCH_PATHS: usize = 32;
-/// Maximum length of the rendered `search` list (domains joined by spaces).
-pub const MAX_DNS_SEARCH_LIST_CHARS: usize = 256;
+/// Maximum length of the rendered `search` list (domains joined by spaces):
+/// upstream `validation.MaxDNSSearchListChars`, the same 2,048-character
+/// bound `rk-api-core` admits a pod `dnsConfig` with (a list the API
+/// accepted is never silently truncated here).
+pub const MAX_DNS_SEARCH_LIST_CHARS: usize = 2048;
 
 /// `true` for a resolver search domain / cluster domain: RFC 1123 labels
 /// (`[A-Za-z0-9_-]`, 1..=63 bytes, no leading/trailing `-`), at most 253
@@ -506,7 +509,7 @@ mod tests {
     }
 
     /// R1 P2: merged lists obey the resolver limits (3 nameservers, 32
-    /// searches, 256 chars), keeping the highest-priority entries.
+    /// searches, 2,048 chars), keeping the highest-priority entries.
     #[test]
     fn merged_limits_truncate_nameservers_and_searches() {
         let host_search: Vec<String> = (0..40)
@@ -538,6 +541,30 @@ mod tests {
         );
         assert!(search.split(' ').count() <= MAX_DNS_SEARCH_PATHS);
         assert!(search.starts_with("h00.example.internal h01.example.internal"));
+    }
+
+    /// R2 P2: a search list between 256 and 2,048 characters (accepted by
+    /// `rk-api-core`) is rendered in full, not truncated at 256.
+    #[test]
+    fn search_list_up_to_2048_chars_is_kept() {
+        let searches: Vec<String> = (0..20)
+            .map(|i| format!("s{i:02}.{}.example.internal", "a".repeat(40)))
+            .collect();
+        let refs: Vec<&str> = searches.iter().map(String::as_str).collect();
+        let joined = searches.join(" ");
+        assert!(
+            joined.len() > 256 && joined.len() <= 2048,
+            "{}",
+            joined.len()
+        );
+        let mut pod = pod_in("default", "None");
+        pod.spec.dns_config = Some(dns_cfg(&["198.51.100.1"], &refs, &[]));
+        let r = render_pod_resolv_conf(&pod, &kubelet_cfg(), None)
+            .unwrap()
+            .unwrap();
+        let search = r.lines().find_map(|l| l.strip_prefix("search ")).unwrap();
+        assert_eq!(search, joined);
+        assert_eq!(MAX_DNS_SEARCH_LIST_CHARS, 2048);
     }
 
     /// R1 P2: `Default` works without any kubelet `cluster_dns`.

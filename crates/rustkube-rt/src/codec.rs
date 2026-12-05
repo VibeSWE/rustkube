@@ -264,6 +264,14 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Consumes and returns every unconsumed byte (for trailing sections whose
+    /// layout is decided by trial-decoding the whole tail).
+    pub fn take_rest(&mut self) -> &'a [u8] {
+        let rest = self.buf;
+        self.buf = &[];
+        rest
+    }
+
     /// Asserts the whole frame was consumed.
     ///
     /// # Errors

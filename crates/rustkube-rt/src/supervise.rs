@@ -160,6 +160,28 @@ fn stream_kind(k: usize) -> StreamKind {
     }
 }
 
+/// Maps a launcher record to the `Launched` handoff for `id` (P1-7): a
+/// structured setup-error report becomes the error itself.
+///
+/// # Errors
+/// The launcher's reported error, EOF / a foreign record ("exited without
+/// handoff"), or the receive error.
+pub fn launched_or_error(
+    got: io::Result<Option<launch::LauncherRecord>>,
+    id: ContainerId,
+) -> io::Result<(Msg, wire::Fds)> {
+    match got {
+        Ok(Some(launch::LauncherRecord::Msg(m, fds))) if m.op == Op::Launched && m.id == id => {
+            Ok((m, fds))
+        }
+        Ok(Some(launch::LauncherRecord::Error(e))) => {
+            Err(io::Error::other(format!("launcher setup failed: {e}")))
+        }
+        Ok(_) => Err(io::Error::other("launcher exited without handoff")),
+        Err(e) => Err(e),
+    }
+}
+
 /// Launcher flags for a container spec.
 #[must_use]
 pub fn launch_spec(
@@ -196,6 +218,7 @@ pub fn launch_spec(
         caps: full.then_some(spec.capabilities),
         env: spec.env.iter().map(OsString::from).collect(),
         volume_root: None,
+        volume_root_ident: None,
         mounts: if full {
             spec.mounts
                 .iter()
@@ -814,16 +837,45 @@ impl Rt {
         id: ContainerId,
     ) -> io::Result<(Msg, wire::Fds)> {
         let got = if wait_readable(ours, rt::LAUNCH_TIMEOUT) {
-            wire::recv(ours)
+            launch::recv_launcher_record(ours.as_fd())
         } else {
             let _ = child.kill();
             Err(io::Error::new(io::ErrorKind::TimedOut, "launcher timeout"))
         };
-        match got {
-            Ok(Some((m, fds))) if m.op == Op::Launched && m.id == id => Ok((m, fds)),
-            Ok(_) => Err(io::Error::other("launcher exited without handoff")),
-            Err(e) => Err(e),
+        launched_or_error(got, id)
+    }
+
+    /// The pinned `--volume-root` (P1-1): established once — at startup or,
+    /// when the kubelet creates the directory lazily, at first use — and
+    /// retained; never re-opened by pathname afterwards.
+    ///
+    /// # Errors
+    /// No `--volume-root` configured, or the symlink-refusing pin failed.
+    fn pinned_volume_root(&mut self) -> Result<&launch::PinnedVolumeRoot, ApiErr> {
+        if self.volume_root_pin.is_none() {
+            let path = self.cfg.volume_root.as_deref().ok_or_else(|| {
+                api_err(
+                    ErrorCode::InvalidArgument,
+                    "mounts require rt --volume-root (none configured: bind mounts disabled)",
+                )
+            })?;
+            let pin = launch::PinnedVolumeRoot::pin(path).map_err(|e| {
+                api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("pin --volume-root: {e}"),
+                )
+            })?;
+            emit!(
+                "RK rt volume_root_pinned path={} dev={} ino={}",
+                path.display(),
+                pin.ident().0,
+                pin.ident().1
+            );
+            self.volume_root_pin = Some(pin);
         }
+        self.volume_root_pin
+            .as_ref()
+            .ok_or_else(|| api_err(ErrorCode::Internal, "volume root pin"))
     }
 
     /// Commit: the 1-record ACK lets the launcher exit (the payload is ours now).
@@ -960,6 +1012,28 @@ impl Rt {
                 "sandbox missing or stopped",
             ));
         }
+        // P1-1/P1-4: legacy path-only grants never launch, and every launch
+        // with mounts gets a dup of the retained `--volume-root` pin.
+        let vroot = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full {
+            None
+        } else {
+            if spec
+                .mounts
+                .iter()
+                .any(crate::api::MountSpec::is_legacy_unpinned)
+            {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION,
+                ));
+            }
+            let pin = self.pinned_volume_root()?;
+            let fd = pin
+                .fd()
+                .try_clone_to_owned()
+                .map_err(|e| api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}")))?;
+            Some((fd, pin.ident()))
+        };
         let leaf = self.leaf_for(&pod, &id);
         if let Some(l) = &leaf {
             let pod_dir = l.parent().map(PathBuf::from).unwrap_or_default();
@@ -978,6 +1052,7 @@ impl Rt {
         // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
         // launches still pending after an rt restart.
         ls.volume_root.clone_from(&self.cfg.volume_root);
+        ls.volume_root_ident = vroot.as_ref().map(|(_, ident)| *ident);
         let t0 = Instant::now();
         let (ours, mut child) = match self.spawn_launcher("container", &ls) {
             Ok(x) => x,
@@ -986,6 +1061,15 @@ impl Rt {
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         };
+        if let Some((fd, _)) = &vroot {
+            let handoff = Msg::for_id(launch::VOLUME_ROOT_HANDOFF, id, 0);
+            if let Err(e) = wire::send(&ours, &handoff, &[fd.as_fd()]) {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "volume_root_handoff");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        }
+        drop(vroot);
         let (msg, mut fds) = match Self::await_launched(&ours, &mut child, id) {
             Ok(x) => x,
             Err(e) => {
@@ -1536,5 +1620,31 @@ mod tests {
                 .mounts
                 .is_empty()
         );
+    }
+
+    /// P1-7: a launcher's structured setup error is surfaced verbatim; only
+    /// a bare EOF / foreign record is "exited without handoff".
+    #[test]
+    fn launcher_setup_errors_are_surfaced() {
+        let id = ContainerId::new("c1").unwrap();
+        let rep = launch::LauncherRecord::Error(
+            "container setup failed: open mount source: ELOOP (RESOLVE_NO_SYMLINKS)".into(),
+        );
+        let e = launched_or_error(Ok(Some(rep)), id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("launcher setup failed") && e.contains("RESOLVE_NO_SYMLINKS"),
+            "{e}"
+        );
+        let e = launched_or_error(Ok(None), id).unwrap_err().to_string();
+        assert!(e.contains("without handoff"), "{e}");
+        let other = ContainerId::new("c2").unwrap();
+        let rec =
+            launch::LauncherRecord::Msg(Msg::for_id(Op::Launched, other, 1), wire::Fds::default());
+        assert!(launched_or_error(Ok(Some(rec)), id).is_err());
+        let rec =
+            launch::LauncherRecord::Msg(Msg::for_id(Op::Launched, id, 1), wire::Fds::default());
+        assert_eq!(launched_or_error(Ok(Some(rec)), id).unwrap().0.pid, 1);
     }
 }

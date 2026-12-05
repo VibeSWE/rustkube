@@ -17,7 +17,7 @@ use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
     ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
     GroupVersionKind, GroupVersionResource, ListOptions, NODE_USER_PREFIX, NamespaceScope,
-    RequestContext, ResourceObject, RkClient, UpdateOptions,
+    Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
 };
 use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
@@ -27,8 +27,8 @@ use crate::authz::{
     ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
     ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
     bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    rbac_syncer_identity, read_rbac_migration_marker, strip_node_scoped_resources,
-    write_bootstrap_marker, write_rbac_migration_marker,
+    controller_manager_cluster_role_r1, rbac_syncer_identity, read_rbac_migration_marker,
+    strip_node_scoped_resources, write_bootstrap_marker, write_rbac_migration_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -425,58 +425,95 @@ async fn ensure_kubernetes_endpoint_slice<C: RkClient>(
     Ok(())
 }
 
+/// Deletes the server-managed `default/kubernetes` EndpointSlice when the
+/// apiserver is not reachable from pods. The delete carries the observed
+/// `uid` **and** `resourceVersion` as preconditions, so a slice recreated or
+/// re-labelled (e.g. adopted by an administrator) after the read is never
+/// deleted; a 409 Conflict re-reads and re-decides.
 async fn delete_stale_kubernetes_endpoint_slice<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
 ) -> Result<(), ServerError> {
-    let existing = match client
-        .get_typed::<EndpointSliceObj>(
-            ctx,
-            NamespaceScope::Namespaced("default".to_owned()),
-            "kubernetes",
-            &GetOptions::default(),
-        )
-        .await
-    {
-        Ok(es) => es,
-        Err(e) if e.is_not_found() => return Ok(()),
-        Err(e) => {
-            return Err(err_bootstrap(format!(
-                "get default/kubernetes EndpointSlice: {e}"
-            )));
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing = match client
+            .get_typed::<EndpointSliceObj>(
+                ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(es) => es,
+            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "get default/kubernetes EndpointSlice: {e}"
+                )));
+            }
+        };
+        if existing.0.metadata.label(LABEL_MANAGED_BY) != Some(KUBERNETES_SLICE_MANAGER) {
+            return Ok(());
         }
-    };
-    if existing.0.metadata.label(LABEL_MANAGED_BY) != Some(KUBERNETES_SLICE_MANAGER) {
-        return Ok(());
+        let opts = observed_delete_preconditions(&existing.0.metadata);
+        match client
+            .delete_typed::<EndpointSliceObj>(
+                ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &opts,
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) if e.is_conflict() => {}
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "delete stale default/kubernetes EndpointSlice: {e}"
+                )));
+            }
+        }
     }
-    match client
-        .delete_typed::<EndpointSliceObj>(
-            ctx,
-            NamespaceScope::Namespaced("default".to_owned()),
-            "kubernetes",
-            &DeleteOptions::default(),
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(e) if e.is_not_found() => Ok(()),
-        Err(e) => Err(err_bootstrap(format!(
-            "delete stale default/kubernetes EndpointSlice: {e}"
-        ))),
+    Err(err_bootstrap(
+        "delete stale default/kubernetes EndpointSlice: it kept changing (409 Conflict)",
+    ))
+}
+
+/// `DeleteOptions` whose preconditions pin exactly the observed object:
+/// its `uid` and `resourceVersion` (each only when known).
+#[must_use]
+pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions {
+    let known = |v: &str| (!v.is_empty()).then(|| v.to_owned());
+    DeleteOptions {
+        preconditions: Some(Box::new(Preconditions {
+            uid: known(&meta.uid),
+            resource_version: known(&meta.resource_version),
+        })),
+        ..DeleteOptions::default()
     }
 }
 
 /// One-time, idempotent `v3-controller-manager` RBAC migration.
 ///
 /// A cluster first bootstrapped by an older server (marker `"v2-complete"`)
-/// never ran the full Waves 2-3 again, so it lacks `ClusterRole` +
-/// `ClusterRoleBinding` `system:rk-controller-manager` and the in-process
-/// controller manager would be denied everything. Unless
-/// [`MIGRATION_V3_CONTROLLER_MANAGER`] is already recorded, both are created
-/// if absent (a fresh full bootstrap already created them), THEN the marker is
-/// committed. A crash in between simply re-runs the idempotent creates; once
-/// the marker exists the objects are never recreated, so an admin who later
-/// deletes or narrows them keeps that decision across every restart.
+/// never ran the full Waves 2-3 again. Unless
+/// [`MIGRATION_V3_CONTROLLER_MANAGER`] is already recorded:
+///
+/// * `ClusterRole/system:rk-controller-manager` is created if absent; if it
+///   is **exactly** the `127db85` R1 default
+///   ([`controller_manager_cluster_role_r1`]: broad create grants, no
+///   namespace-cleanup grants) its rules are replaced in place by the
+///   least-privilege [`controller_manager_cluster_role`] with the observed
+///   `resourceVersion` as precondition (409 ⇒ re-read and re-decide); any
+///   other rule set is an administrator's and is left untouched
+///   ([`migrate_controller_manager_role`]);
+/// * the `ClusterRoleBinding` is created if absent;
+///
+/// THEN the marker is committed. A crash in between simply re-runs the
+/// idempotent steps; once the marker exists nothing is ever recreated or
+/// rewritten, so an admin who later deletes or narrows the objects keeps that
+/// decision across every restart.
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure.
@@ -491,14 +528,95 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
         return Ok(());
     }
     if !created_by_full_bootstrap {
-        let role = controller_manager_cluster_role();
-        let label = format!("ClusterRole/{}", role.metadata.name);
-        create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
+        migrate_controller_manager_role(client, ctx).await?;
         let binding = controller_manager_cluster_role_binding();
         let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
         create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
     }
     write_rbac_migration_marker(store, MIGRATION_V3_CONTROLLER_MANAGER).await
+}
+
+/// What [`migrate_controller_manager_role`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoleMigration {
+    /// The role was absent and has been created.
+    Created,
+    /// The exact R1 default was replaced in place (`resourceVersion`-guarded).
+    UpgradedFromR1,
+    /// Already the current least-privilege rules.
+    AlreadyCurrent,
+    /// Administrator-modified: preserved untouched.
+    PreservedCustom,
+}
+
+/// Creates or upgrades `ClusterRole/system:rk-controller-manager` (see
+/// [`migrate_controller_manager_rbac`]).
+///
+/// # Errors
+/// [`ServerError`] on API failure or a role that kept changing under us.
+pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<RoleMigration, ServerError> {
+    let desired = controller_manager_cluster_role();
+    let r1 = controller_manager_cluster_role_r1();
+    let name = desired.metadata.name.clone();
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing = match client
+            .get_typed::<ClusterRoleObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(cr) => cr,
+            Err(e) if e.is_not_found() => {
+                match client
+                    .create_typed(
+                        ctx,
+                        &ClusterRoleObj(desired.clone()),
+                        &CreateOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(_) => return Ok(RoleMigration::Created),
+                    Err(e) if e.is_already_exists() => continue,
+                    Err(e) => return Err(err_bootstrap(format!("create ClusterRole/{name}: {e}"))),
+                }
+            }
+            Err(e) => return Err(err_bootstrap(format!("get ClusterRole/{name}: {e}"))),
+        };
+        if existing.0.rules == desired.rules && existing.0.aggregation_rule.is_none() {
+            return Ok(RoleMigration::AlreadyCurrent);
+        }
+        if existing.0.rules != r1.rules || existing.0.aggregation_rule.is_some() {
+            return Ok(RoleMigration::PreservedCustom);
+        }
+        if existing.0.metadata.resource_version.is_empty() {
+            return Err(err_bootstrap(format!(
+                "ClusterRole/{name} has no resourceVersion to guard the R1 migration"
+            )));
+        }
+        // The observed `resourceVersion` stays in `metadata`: the update is a
+        // compare-and-swap against exactly the R1 object we just inspected.
+        let mut upgraded = existing;
+        upgraded.0.rules.clone_from(&desired.rules);
+        match client
+            .update_typed(ctx, &upgraded, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(RoleMigration::UpgradedFromR1),
+            Err(e) if e.is_conflict() || e.is_not_found() => {}
+            Err(e) => {
+                return Err(err_bootstrap(format!("migrate R1 ClusterRole/{name}: {e}")));
+            }
+        }
+    }
+    Err(err_bootstrap(format!(
+        "migrate ClusterRole/{name}: it kept changing (409 Conflict)"
+    )))
 }
 
 /// Reconciles `ClusterRoleBinding/system:node` so that the server-managed node

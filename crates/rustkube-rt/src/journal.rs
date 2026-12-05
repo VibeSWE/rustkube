@@ -713,6 +713,53 @@ fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
     }
 }
 
+/// Decodes what follows the base spec fields of a container snapshot record,
+/// in every layout a released rt wrote (P1-4 upgrade compatibility):
+///
+/// * R1: nothing (`log_incomplete = false`, no mounts);
+/// * `722d2ae`: the `log_incomplete` byte only;
+/// * `12500f7`+ (current): `log_incomplete`, then the tagged mount table;
+/// * `127db85`: the **untagged** `u32` mount count + legacy entries
+///   ([`api::dec_mounts_legacy`]) **before** `log_incomplete`.
+///
+/// Each candidate must consume the whole tail exactly; the current layout is
+/// tried first. A current tail read as `127db85` would need a mount count of
+/// `flag + 256 + ...` entries the record cannot hold, so the two never both
+/// match.
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_container_snapshot_tail(
+    tail: &[u8],
+) -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+        let Some((&flag, table)) = tail.split_first() else {
+            return Ok((false, Vec::new()));
+        };
+        let flag = Reader::new(&[flag]).bool()?;
+        let mut r = Reader::new(table);
+        let mounts = if table.is_empty() {
+            Vec::new()
+        } else {
+            api::dec_mounts(&mut r)?
+        };
+        r.finish()?;
+        Ok((flag, mounts))
+    };
+    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+        let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
+        let flag = Reader::new(&[flag]).bool()?;
+        let mut r = Reader::new(table);
+        let mounts = api::dec_mounts_legacy(&mut r)?;
+        r.finish()?;
+        Ok((flag, mounts))
+    };
+    match current(tail) {
+        Ok(v) => Ok(v),
+        Err(e) => legacy(tail).map_err(|_| e),
+    }
+}
+
 /// Decodes a record body.
 ///
 /// # Errors
@@ -752,12 +799,8 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
-            // R1 records end here (no flag): `false`. Current records carry it.
-            let log_incomplete = if r.remaining() == 0 { false } else { r.bool()? };
-            // Pre-mount records end here (no table): no mounts.
-            if r.remaining() > 0 {
-                spec.mounts = api::dec_mounts(&mut r)?;
-            }
+            let (log_incomplete, mounts) = dec_container_snapshot_tail(r.take_rest())?;
+            spec.mounts = mounts;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -1200,6 +1243,91 @@ mod tests {
             decode_record(&buf).unwrap(),
             Record::Container(Box::new(cur))
         );
+    }
+
+    /// P1-4: exact `127db85` event and snapshot records (untagged `u32` mount
+    /// count — also for zero mounts — and, in snapshots, *before*
+    /// `log_incomplete`) decode with the container inventory intact.
+    #[test]
+    fn v127_event_and_snapshot_records_decode() {
+        use crate::api::pre_mount_fixtures as fx;
+        for (ev_hex, snap_hex, mounts) in [
+            (fx::V127_EVENT_EMPTY, fx::V127_SNAPSHOT_EMPTY, Vec::new()),
+            (
+                fx::V127_EVENT_ONE,
+                fx::V127_SNAPSHOT_ONE,
+                vec![fx::v127_mount()],
+            ),
+        ] {
+            let mut want = fx::spec();
+            want.mounts = mounts;
+            let Record::Event(ev) = decode_record(&fx::unhex(ev_hex)).unwrap() else {
+                panic!("not an event");
+            };
+            assert_eq!(ev.seq, 7);
+            assert_eq!(ev.kind, EventKind::ContainerCreated(Box::new(want.clone())));
+            let Record::Container(c) = decode_record(&fx::unhex(snap_hex)).unwrap() else {
+                panic!("not a container snapshot");
+            };
+            assert_eq!(c.spec, want);
+            assert!(c.log_incomplete, "flag after the legacy table");
+            assert_eq!(c.state, ContainerState::Exited);
+            assert_eq!(
+                (c.pid, c.as_of, c.created_ns, c.started_ns),
+                (4242, 9, 11, 22)
+            );
+            assert_eq!(c.exit.map(|e| (e.code, e.signal)), Some((143, 15)));
+            assert!(
+                c.spec
+                    .mounts
+                    .iter()
+                    .all(crate::api::MountSpec::is_legacy_unpinned)
+            );
+            // Re-encoded in the current layout, the record round-trips.
+            let mut buf = Vec::new();
+            assert!(encode_record(&mut buf, &Record::Container(c.clone())));
+            assert_eq!(decode_record(&buf).unwrap(), Record::Container(c));
+        }
+        // `log_incomplete = false` in the legacy position.
+        let mut off = fx::unhex(fx::V127_SNAPSHOT_EMPTY);
+        *off.last_mut().unwrap() = 0;
+        let Record::Container(c) = decode_record(&off).unwrap() else {
+            panic!("not a container snapshot");
+        };
+        assert!(!c.log_incomplete);
+        // A non-canonical flag or a torn legacy table is refused.
+        *off.last_mut().unwrap() = 2;
+        assert!(decode_record(&off).is_err());
+        let one = fx::unhex(fx::V127_SNAPSHOT_ONE);
+        assert!(decode_record(&one[..one.len() - 3]).is_err());
+    }
+
+    /// P1-4: a journal holding exact `127db85` records replays (inventory
+    /// preserved, the legacy mount kept unpinned).
+    #[test]
+    fn v127_journal_file_opens_and_replays() {
+        use crate::api::pre_mount_fixtures as fx;
+        let dir = tmpdir("v127");
+        drop(Journal::open(&dir, JournalLimits::default()).unwrap());
+        let mut file = Vec::new();
+        frame_record(&mut file, &fx::unhex(fx::V127_EVENT_ONE));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .unwrap();
+        f.write_all(&file).unwrap();
+        drop(f);
+        let (j, report) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(report.events, 1);
+        let ctr = j
+            .state()
+            .containers
+            .values()
+            .next()
+            .expect("inventory kept");
+        assert_eq!(ctr.spec.mounts, vec![fx::v127_mount()]);
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

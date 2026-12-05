@@ -133,6 +133,10 @@ class VerificationError(RuntimeError):
     """Explicit test-gate failure (never elided by PYTHONOPTIMIZE=1)."""
 
 
+class FatalVerificationError(VerificationError):
+    """A failure no retry can fix: [`wait_until`] re-raises it at once."""
+
+
 def check(condition: bool, message: str) -> None:
     """Runtime check replacement for `assert` (PYTHONOPTIMIZE=1 safe)."""
     if not condition:
@@ -1087,11 +1091,125 @@ def find_pod_container_pid(cgroup_root: pathlib.Path, pod_uid: str) -> int:
     raise VerificationError(f"could not locate live container PID for pod UID {pod_uid} under {cgroup_root}")
 
 
+def proc_start_time(pid: int) -> int:
+    """Kernel start time (clock ticks since boot, `/proc/<pid>/stat` field 22)
+    of `pid`: together with the PID it names one process instance."""
+    stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    # `comm` (field 2) may hold spaces/parens: split after its LAST ')'.
+    rest = stat[stat.rindex(")") + 2 :].split()
+    return int(rest[19])
+
+
+# Namespaces entered for an in-pod exec, as `nsenter` long options.
+POD_EXEC_NAMESPACES = ("mnt", "uts", "ipc", "net", "pid")
+NSENTER_OPTION = {"mnt": "--mount", "uts": "--uts", "ipc": "--ipc", "net": "--net", "pid": "--pid"}
+
+
+class PinnedProcess:
+    """One pod container process pinned by a `pidfd` plus `O_RDONLY` fds of
+    its `/proc/<pid>/ns/*` and an `O_PATH` fd of its `/proc/<pid>/root`.
+
+    Every namespace entry and root read goes through `/proc/self/fd/<N>`
+    (handed over with `pass_fds`), never through `/proc/<pid>/...` again, so
+    a recycled PID can never redirect a probe into another process. The fds
+    are opened only after `pidfd_open`; the pin is accepted only if, after
+    all fds are open, the pidfd is still alive, the start time is unchanged
+    and the cgroup still names the expected pod (a live pidfd'd process
+    cannot have its PID reused)."""
+
+    def __init__(self, pid: int, pidfd: int, start_time: int, ns_fds: dict[str, int], root_fd: int) -> None:
+        self.pid = pid
+        self.pidfd = pidfd
+        self.start_time = start_time
+        self.ns_fds = ns_fds
+        self.root_fd = root_fd
+
+    @classmethod
+    def pin(
+        cls,
+        pid: int,
+        expected_pod_uid: str,
+        pod_uid_of: Any = None,
+        start_time_of: Any = None,
+    ) -> "PinnedProcess":
+        pod_uid_of = pod_uid_of or pid_pod_uid
+        start_time_of = start_time_of or proc_start_time
+        before = start_time_of(pid)
+        pidfd = os.pidfd_open(pid)
+        fds: list[int] = [pidfd]
+        try:
+            ns_fds: dict[str, int] = {}
+            for ns in POD_EXEC_NAMESPACES:
+                fd = os.open(f"/proc/{pid}/ns/{ns}", os.O_RDONLY | os.O_CLOEXEC)
+                fds.append(fd)
+                ns_fds[ns] = fd
+            root_fd = os.open(f"/proc/{pid}/root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            fds.append(root_fd)
+            pinned = cls(pid, pidfd, before, ns_fds, root_fd)
+            pinned.verify(expected_pod_uid, pod_uid_of, start_time_of)
+            return pinned
+        except BaseException:
+            for fd in fds:
+                os.close(fd)
+            raise
+
+    def alive(self) -> bool:
+        try:
+            signal.pidfd_send_signal(self.pidfd, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def verify(self, expected_pod_uid: str, pod_uid_of: Any = None, start_time_of: Any = None) -> None:
+        """Fails unless this pidfd'd process is alive, still has the pinned
+        start time and is still in `pod-<expected_pod_uid>/ctr-*`. Liveness
+        is checked before and after the `/proc/<pid>` reads so they cannot
+        observe a recycled PID."""
+        pod_uid_of = pod_uid_of or pid_pod_uid
+        start_time_of = start_time_of or proc_start_time
+        check(self.alive(), f"pinned pid {self.pid} exited")
+        try:
+            start = start_time_of(self.pid)
+            uid = pod_uid_of(self.pid)
+        except (OSError, ValueError, IndexError) as exc:
+            raise VerificationError(f"pinned pid {self.pid}: /proc inspection failed: {exc}") from exc
+        check(self.alive(), f"pinned pid {self.pid} exited during verification")
+        check(start == self.start_time, f"pid {self.pid} start time changed ({start} != {self.start_time}): PID reused")
+        check(uid == expected_pod_uid, f"pinned pid {self.pid} is not in pod {expected_pod_uid} (cgroup pod {uid})")
+
+    def fd_path(self, fd: int) -> str:
+        return f"/proc/self/fd/{fd}"
+
+    def nsenter_argv(self, namespaces: tuple[str, ...], argv: list[str]) -> tuple[list[str], tuple[int, ...]]:
+        """`nsenter` argv entering `namespaces` via the pinned fds, and the
+        fds to hand over with `pass_fds`."""
+        opts = [f"{NSENTER_OPTION[ns]}={self.fd_path(self.ns_fds[ns])}" for ns in namespaces]
+        return ["nsenter", *opts, "--", *argv], tuple(self.ns_fds[ns] for ns in namespaces)
+
+    def root_read_argv(self, container_path: str) -> tuple[list[str], tuple[int, ...]]:
+        """A helper that `chroot`s into the pinned root (via
+        `/proc/self/fd/<root_fd>`, so absolute in-image symlinks resolve inside
+        the container root) and prints one file; works for distroless images."""
+        code = (
+            "import os, sys; os.chroot(sys.argv[1]); os.chdir('/'); "
+            "sys.stdout.buffer.write(open(sys.argv[2], 'rb').read())"
+        )
+        return [sys.executable, "-I", "-c", code, self.fd_path(self.root_fd), container_path], (self.root_fd,)
+
+    def close(self) -> None:
+        for fd in (*self.ns_fds.values(), self.root_fd, self.pidfd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.ns_fds = {}
+
+
 class PodProcess:
-    """A pod's container process, re-verified before EVERY namespace entry:
-    the API object still has the original UID and is Running, and the PID's
-    `/proc/<pid>/cgroup` is still `pod-<uid>/ctr-<id>` (no PID reuse /
-    replaced pod)."""
+    """A pod's container process. Before EVERY namespace entry the API object
+    must still have the original UID and be Running, and the pinned process
+    (see [`PinnedProcess`]) must still be alive in `pod-<uid>/ctr-<id>`; a
+    dead pin is replaced by a freshly pinned live container process."""
 
     def __init__(self, kube: "KubeClient", cgroup_root: pathlib.Path, namespace: str, name: str, uid: str) -> None:
         self.kube = kube
@@ -1099,49 +1217,51 @@ class PodProcess:
         self.namespace = namespace
         self.name = name
         self.uid = uid
-        self._pid: int | None = None
+        self._pinned: PinnedProcess | None = None
 
-    def pid(self) -> int:
+    def pinned(self) -> PinnedProcess:
         st, pod = self.kube.get(f"/api/v1/namespaces/{self.namespace}/pods/{self.name}")
         check(st == 200 and isinstance(pod, dict), f"pod {self.namespace}/{self.name} vanished (HTTP {st})")
         uid = (pod.get("metadata") or {}).get("uid")
         check(uid == self.uid, f"pod {self.namespace}/{self.name} was replaced (uid {uid} != {self.uid})")
         phase = (pod.get("status") or {}).get("phase")
         check(phase == "Running", f"pod {self.namespace}/{self.name} is {phase}, not Running")
-        if self._pid is None or pid_pod_uid(self._pid) != self.uid:
-            self._pid = find_pod_container_pid(self.cgroup_root, self.uid)
-        check(pid_pod_uid(self._pid) == self.uid, f"pid {self._pid} is not in pod {self.uid}")
-        return self._pid
+        if self._pinned is not None:
+            try:
+                self._pinned.verify(self.uid)
+                return self._pinned
+            except VerificationError:
+                self._pinned.close()
+                self._pinned = None
+        self._pinned = PinnedProcess.pin(find_pod_container_pid(self.cgroup_root, self.uid), self.uid)
+        return self._pinned
+
+    def close(self) -> None:
+        if self._pinned is not None:
+            self._pinned.close()
+            self._pinned = None
 
 
-def nsenter_read_file(pid: int, container_path: str) -> str:
-    """Read a file from inside the container's mount namespace."""
-    proc = subprocess.run(
-        ["nsenter", "-t", str(pid), "-m", "--", "/bin/sh", "-c", f"cat {shlex.quote(container_path)}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0:
-        return proc.stdout
-    # Distroless containers (like CoreDNS) have no /bin/sh; read via /proc/<pid>/root directly!
-    p = pathlib.Path(f"/proc/{pid}/root") / container_path.lstrip("/")
-    return p.read_text(encoding="utf-8")
+def nsenter_read_file(target: PinnedProcess, container_path: str) -> str:
+    """Read a file inside the pinned container root (no `/bin/sh` needed)."""
+    argv, fds = target.root_read_argv(container_path)
+    proc = subprocess.run(argv, capture_output=True, pass_fds=fds, timeout=15.0, check=False)
+    if proc.returncode != 0:
+        raise VerificationError(
+            f"reading {container_path} in pinned root of pid {target.pid} failed (rc={proc.returncode}): "
+            f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    return proc.stdout.decode("utf-8")
 
 
-def nsenter_exec_in_pod(pid: int, argv: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
-    """Execute a command inside the pod container's full namespaces."""
-    return subprocess.run(
-        ["nsenter", "-t", str(pid), "-m", "-u", "-i", "-n", "-p", "--", *argv],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+def nsenter_exec_in_pod(target: PinnedProcess, argv: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+    """Execute a command inside the pinned container's full namespaces."""
+    cmd, fds = target.nsenter_argv(POD_EXEC_NAMESPACES, argv)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, pass_fds=fds, check=False)
 
 
 def nsenter_dns_query(
-    pid: int,
+    target: PinnedProcess,
     server_ip: str,
     port: int,
     qname: str,
@@ -1151,13 +1271,9 @@ def nsenter_dns_query(
 ) -> dict[str, Any]:
     """Execute a real RFC 1035 UDP or TCP DNS query from INSIDE the workload pod's network namespace."""
     self_path = str(pathlib.Path(__file__).resolve())
-    proc = subprocess.run(
+    cmd, fds = target.nsenter_argv(
+        ("net",),
         [
-            "nsenter",
-            "-t",
-            str(pid),
-            "-n",
-            "--",
             sys.executable,
             self_path,
             "--dns-probe",
@@ -1174,11 +1290,8 @@ def nsenter_dns_query(
             "--timeout",
             str(timeout),
         ],
-        capture_output=True,
-        text=True,
-        timeout=timeout + 5.0,
-        check=False,
     )
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5.0, pass_fds=fds, check=False)
     if proc.returncode != 0:
         raise VerificationError(
             f"in-pod DNS query ({proto} {qname} type={qtype} @{server_ip}:{port}) failed "
@@ -1187,7 +1300,7 @@ def nsenter_dns_query(
     return json.loads(proc.stdout)
 
 
-def nsenter_http_get(pid: int, ip: str, port: int, path: str = "/", timeout: float = 5.0) -> tuple[int, str]:
+def nsenter_http_get(target: PinnedProcess, ip: str, port: int, path: str = "/", timeout: float = 5.0) -> tuple[int, str]:
     """Perform a plain HTTP GET from inside the pod's network namespace."""
     code_snip = (
         "import http.client, json, sys; "
@@ -1197,26 +1310,8 @@ def nsenter_http_get(pid: int, ip: str, port: int, path: str = "/", timeout: flo
         "b = r.read().decode('utf-8', errors='replace'); "
         "print(json.dumps({'status': r.status, 'body': b}))"
     )
-    proc = subprocess.run(
-        [
-            "nsenter",
-            "-t",
-            str(pid),
-            "-n",
-            "--",
-            sys.executable,
-            "-c",
-            code_snip,
-            ip,
-            str(port),
-            path,
-            str(timeout),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=timeout + 5.0,
-        check=False,
-    )
+    cmd, fds = target.nsenter_argv(("net",), [sys.executable, "-c", code_snip, ip, str(port), path, str(timeout)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5.0, pass_fds=fds, check=False)
     if proc.returncode != 0:
         raise VerificationError(
             f"in-pod HTTP GET http://{ip}:{port}{path} failed (rc={proc.returncode}): {proc.stderr.strip()}"
@@ -1233,6 +1328,8 @@ def wait_until(desc: str, timeout: float, interval: float, fn: Any) -> Any:
             res = fn()
             if res is not None and res is not False:
                 return res
+        except FatalVerificationError:
+            raise
         except Exception as exc:
             last_err = exc
         time.sleep(interval)
@@ -1240,10 +1337,18 @@ def wait_until(desc: str, timeout: float, interval: float, fn: Any) -> Any:
     raise VerificationError(f"timed out after {timeout:.1f}s waiting for {desc}{suffix}")
 
 
-def pod_log_files(logs_root: pathlib.Path, namespace: str, pod_name: str, pod_uid: str, container: str) -> list[pathlib.Path]:
+def pod_log_files(
+    logs_root: pathlib.Path,
+    namespace: str,
+    pod_name: str,
+    pod_uid: str,
+    container: str,
+    attempt: int | None = None,
+) -> list[pathlib.Path]:
     """CRI log files of exactly one container of one pod UID
     (`<root>/<ns>_<name>_<uid>/<container>/<attempt>.log[.<ts>]`), oldest
-    first: per attempt, timestamped rotations (sorted) before the live file."""
+    first: per attempt, timestamped rotations (sorted) before the live file.
+    With `attempt`, only that container attempt (= its restartCount)."""
     cdir = logs_root / f"{namespace}_{pod_name}_{pod_uid}" / container
     if not cdir.is_dir():
         return []
@@ -1252,29 +1357,124 @@ def pod_log_files(logs_root: pathlib.Path, namespace: str, pod_name: str, pod_ui
         m = CRI_LOG_NAME_RE.match(p.name)
         if m is None or not p.is_file() or p.is_symlink():
             continue
+        if attempt is not None and int(m.group(1)) != attempt:
+            continue
         rot = m.group(2)
         keyed.append((int(m.group(1)), 0 if rot is not None else 1, rot or "", p))
     return [k[3] for k in sorted(keyed)]
 
 
-def read_pod_logs(logs_root: pathlib.Path, namespace: str, pod_name: str, pod_uid: str, container: str) -> str:
+def read_pod_logs(
+    logs_root: pathlib.Path,
+    namespace: str,
+    pod_name: str,
+    pod_uid: str,
+    container: str,
+    attempt: int | None = None,
+) -> str:
     """Concatenated CRI log text of one container (see [`pod_log_files`])."""
     return "".join(
         p.read_text(encoding="utf-8", errors="replace")
-        for p in pod_log_files(logs_root, namespace, pod_name, pod_uid, container)
+        for p in pod_log_files(logs_root, namespace, pod_name, pod_uid, container, attempt)
+    )
+
+
+def container_identity(pod: dict[str, Any], container: str) -> tuple[str, int]:
+    """`(containerID, restartCount)` of one running container of a pod object."""
+    statuses = (pod.get("status") or {}).get("containerStatuses") or []
+    for cs in statuses:
+        if cs.get("name") != container:
+            continue
+        cid = cs.get("containerID") or ""
+        restarts = cs.get("restartCount")
+        check(
+            isinstance(cid, str) and bool(cid) and isinstance(restarts, int) and restarts >= 0,
+            f"container {container}: incomplete status {cs}",
+        )
+        check("running" in (cs.get("state") or {}), f"container {container} is not running: {cs.get('state')}")
+        return cid, restarts
+    raise VerificationError(f"pod has no status for container {container}")
+
+
+def check_container_continuity(start: tuple[str, int], end: tuple[str, int], what: str) -> None:
+    """The soak must observe ONE uninterrupted container attempt: zero
+    restarts at the start, and the very same container id with zero restarts
+    at the end."""
+    check(start[1] == 0, f"{what} had already restarted {start[1]}x at soak start ({start[0]})")
+    check(
+        end == start,
+        f"{what} did not run continuously through the soak: start={start} end={end}",
+    )
+
+
+def classify_negative_answer(resp: dict[str, Any]) -> bool:
+    """A name whose endpoints/Service were removed. `True` for a complete,
+    untruncated NXDOMAIN, or NOERROR with zero A records; `False` while a
+    stale NOERROR answer with A records is still served; and a fatal error
+    for SERVFAIL, REFUSED, any other rcode, or a truncated response."""
+    if resp.get("truncated"):
+        raise FatalVerificationError(f"truncated DNS response after removal: {resp}")
+    rcode = resp.get("rcode")
+    a_records = [a for a in resp.get("answers") or [] if a.get("type") == DNS_TYPE_A]
+    if rcode == RCODE_NXDOMAIN:
+        return True
+    if rcode == RCODE_NOERROR:
+        return not a_records
+    raise FatalVerificationError(
+        f"DNS {resp.get('rcode_name', rcode)} after removal (want NXDOMAIN or NOERROR/0 A): {resp}"
+    )
+
+
+# `nft` diagnostics that mean exactly "this table does not exist".
+NFT_ABSENT_MARKERS = ("No such file or directory", "ENOENT")
+
+
+def classify_nft_list_table(returncode: int, stderr: str) -> bool:
+    """Whether `nft list table` saw the table. Only a confirmed absence
+    (ENOENT) is `False`; permission, syntax or any other inspection error is
+    a verification failure, never "absent"."""
+    if returncode == 0:
+        return True
+    if any(m in stderr for m in NFT_ABSENT_MARKERS):
+        return False
+    raise VerificationError(
+        f"cannot inspect nftables table {' '.join(PROXY_NFT_TABLE)} (rc={returncode}): {stderr.strip()}"
     )
 
 
 def nft_table_exists() -> bool:
-    proc = subprocess.run(
-        ["nft", "list", "table", *PROXY_NFT_TABLE], capture_output=True, text=True, check=False
-    )
-    return proc.returncode == 0
+    try:
+        proc = subprocess.run(
+            ["nft", "list", "table", *PROXY_NFT_TABLE], capture_output=True, text=True, timeout=30.0, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerificationError(f"cannot run nft: {exc}") from exc
+    return classify_nft_list_table(proc.returncode, proc.stderr)
 
 
 # ---------------------------------------------------------------------------
 # Node-local test execution
 # ---------------------------------------------------------------------------
+
+
+def finalize_report(result: dict[str, Any] | None, teardown: dict[str, Any]) -> dict[str, Any]:
+    """Gate the run on a clean server shutdown and on the server removing its
+    own nftables table, then mark the report `"status": "PASS"` (only here,
+    after both teardown checks)."""
+    check(result is not None, "test-coredns-stock produced no report")
+    check(
+        teardown.get("server_exit") == "sigterm" and teardown.get("server_rc") == 0,
+        f"rustkube server did not shut down cleanly on SIGTERM: {teardown}",
+    )
+    check(
+        teardown.get("nft_table_removed_by_server") is True,
+        f"rustkube server left nftables table {' '.join(PROXY_NFT_TABLE)} behind after SIGTERM "
+        f"(or it could not be inspected): {teardown}",
+    )
+    final = dict(result or {})
+    final["teardown"] = teardown
+    final["status"] = "PASS"
+    return final
 
 
 def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
@@ -1317,6 +1517,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
 
     server_proc: subprocess.Popen[Any] | None = None
     reg_srv: Any = None
+    pinned_pods: list[PodProcess] = []
     server_log_path = run_dir / "server.log"
     data_dir = run_dir / "data"
     bridge = DEFAULT_CNI_BRIDGE
@@ -1466,6 +1667,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         coredns_pod_name = coredns_pod["metadata"]["name"]
         coredns_pod_uid = coredns_pod["metadata"]["uid"]
         coredns = PodProcess(kube, cg_parent, "kube-system", coredns_pod_name, coredns_pod_uid)
+        pinned_pods.append(coredns)
         coredns_pod_ip = coredns_pod["status"]["podIP"]
         log(f"stock CoreDNS Running & Ready: pod={coredns_pod_name} ip={coredns_pod_ip}")
 
@@ -1490,15 +1692,15 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
 
         # Verify projected SA token + CA + Corefile + loop-free /etc/resolv.conf inside CoreDNS pod.
         coredns_sa_token = nsenter_read_file(
-            coredns.pid(), "/var/run/secrets/kubernetes.io/serviceaccount/token"
+            coredns.pinned(), "/var/run/secrets/kubernetes.io/serviceaccount/token"
         ).strip()
         coredns_sa_ca = nsenter_read_file(
-            coredns.pid(), "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            coredns.pinned(), "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
         )
         coredns_sa_ns = nsenter_read_file(
-            coredns.pid(), "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+            coredns.pinned(), "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
         ).strip()
-        coredns_resolv = nsenter_read_file(coredns.pid(), "/etc/resolv.conf")
+        coredns_resolv = nsenter_read_file(coredns.pinned(), "/etc/resolv.conf")
         check(len(coredns_sa_token.split(".")) == 3, "CoreDNS projected SA token is not a JWT")
         check("BEGIN CERTIFICATE" in coredns_sa_ca, "CoreDNS projected ca.crt missing PEM header")
         check(coredns_sa_ns == "kube-system", f"CoreDNS projected namespace={coredns_sa_ns!r}, want 'kube-system'")
@@ -1571,11 +1773,12 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         backend_b = wait_until("backend-b pod Ready", 60.0, 0.25, lambda: wait_pod_ready("backend-b"))
 
         client = PodProcess(kube, cg_parent, ns, "dns-client", client_pod["metadata"]["uid"])
+        pinned_pods.append(client)
         backend_ips = sorted([backend_a["status"]["podIP"], backend_b["status"]["podIP"]])
         log(f"workload pods Ready: client={client_pod['status']['podIP']} backends={backend_ips}")
 
         # Verify Exit Criterion 2: Pod /etc/resolv.conf INSIDE dns-client container!
-        client_resolv_proc = nsenter_exec_in_pod(client.pid(), ["/bin/cat", "/etc/resolv.conf"])
+        client_resolv_proc = nsenter_exec_in_pod(client.pinned(), ["/bin/cat", "/etc/resolv.conf"])
         check(
             client_resolv_proc.returncode == 0,
             f"failed to read /etc/resolv.conf inside dns-client container: {client_resolv_proc.stderr}",
@@ -1660,7 +1863,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
                     15.0,
                     0.3,
                     lambda p=proto: _attempt_query(
-                        client.pid(), args.cluster_dns, 53, qname, qtype, p, validator
+                        client.pinned(), args.cluster_dns, 53, qname, qtype, p, validator
                     ),
                 )
                 per_proto[proto] = resp
@@ -1668,9 +1871,9 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             return per_proto
 
         def _attempt_query(
-            pid: int, srv: str, port: int, qname: str, qtype: int, proto: str, validator: Any
+            target: PinnedProcess, srv: str, port: int, qname: str, qtype: int, proto: str, validator: Any
         ) -> dict[str, Any] | None:
-            resp = nsenter_dns_query(pid, srv, port, qname, qtype, proto)
+            resp = nsenter_dns_query(target, srv, port, qname, qtype, proto)
             if validator(resp):
                 return resp
             return None
@@ -1756,7 +1959,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         # 4f. Short-name resolution inside container via /etc/resolv.conf search path + ndots:5
-        nslookup_proc = nsenter_exec_in_pod(client.pid(), ["/bin/nslookup", "-type=a", "web-svc"])
+        nslookup_proc = nsenter_exec_in_pod(client.pinned(), ["/bin/nslookup", "-type=a", "web-svc"])
         check(
             f"Name:\t{web_fqdn}" in nslookup_proc.stdout and f"Address: {web_svc_ip}" in nslookup_proc.stdout,
             f"in-container `nslookup -type=a web-svc` failed (rc={nslookup_proc.returncode}): "
@@ -1765,7 +1968,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         dns_results["short_name_nslookup"] = nslookup_proc.stdout.strip()
 
         # 4g. End-to-end HTTP GET using short Service name (`http://web-svc/`) inside dns-client container!
-        wget_proc = nsenter_exec_in_pod(client.pid(), ["/bin/wget", "-qO-", "http://web-svc/"])
+        wget_proc = nsenter_exec_in_pod(client.pinned(), ["/bin/wget", "-qO-", "http://web-svc/"])
         check(
             wget_proc.returncode == 0 and "rustkube-dns-backend-ok" in wget_proc.stdout,
             f"in-container `wget -qO- http://web-svc/` failed (rc={wget_proc.returncode}): "
@@ -1803,7 +2006,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             15.0,
             0.15,
             lambda: _attempt_query(
-                client.pid(),
+                client.pinned(),
                 args.cluster_dns,
                 53,
                 dyn_fqdn,
@@ -1816,7 +2019,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         create_latency_s = time.monotonic() - t_create
 
         # Verify dynamic Service over TCP too.
-        dyn_tcp = nsenter_dns_query(client.pid(), args.cluster_dns, 53, dyn_fqdn, DNS_TYPE_A, "tcp")
+        dyn_tcp = nsenter_dns_query(client.pinned(), args.cluster_dns, 53, dyn_fqdn, DNS_TYPE_A, "tcp")
         check(
             dyn_tcp["rcode"] == RCODE_NOERROR
             and [a.get("address") for a in dyn_tcp["answers"] if a.get("type") == DNS_TYPE_A] == [dyn_ip],
@@ -1832,13 +2035,13 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             20.0,
             0.25,
             lambda: _attempt_query(
-                client.pid(),
+                client.pinned(),
                 args.cluster_dns,
                 53,
                 dyn_fqdn,
                 DNS_TYPE_A,
                 "udp",
-                lambda r: r["rcode"] == RCODE_NXDOMAIN,
+                lambda r: classify_negative_answer(r) and r["rcode"] == RCODE_NXDOMAIN,
             ),
         )
         delete_latency_s = time.monotonic() - t_delete
@@ -1848,7 +2051,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         def headless_a(fqdn: str) -> dict[str, Any]:
-            return nsenter_dns_query(client.pid(), args.cluster_dns, 53, fqdn, DNS_TYPE_A, "udp")
+            return nsenter_dns_query(client.pinned(), args.cluster_dns, 53, fqdn, DNS_TYPE_A, "udp")
 
         def churn_headless_slice(i: int) -> dict[str, Any]:
             """Headless EndpointSlice churn: a selector-less headless Service
@@ -1903,7 +2106,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
                 f"headless churn {hl_name} slice remove",
                 15.0,
                 0.2,
-                lambda: (lambda r: not [a for a in r["answers"] if a.get("type") == DNS_TYPE_A])(headless_a(hl_fqdn)),
+                lambda: classify_negative_answer(headless_a(hl_fqdn)),
             )
             remove_s = time.monotonic() - t1
             st_hd, _ = kube.delete(f"/api/v1/namespaces/{ns}/services/{hl_name}")
@@ -1912,6 +2115,18 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
 
         # Continuous watch/churn soak window (configurable up to 86400s for 24h soak).
         headless_churn: list[dict[str, Any]] = []
+        def coredns_container() -> tuple[str, int]:
+            st_cd, cd_pod = kube.get(f"/api/v1/namespaces/kube-system/pods/{coredns_pod_name}")
+            check(st_cd == 200 and isinstance(cd_pod, dict), f"CoreDNS pod vanished (HTTP {st_cd})")
+            check(
+                (cd_pod.get("metadata") or {}).get("uid") == coredns_pod_uid,
+                f"CoreDNS pod {coredns_pod_name} was replaced during the run",
+            )
+            return container_identity(cd_pod, "coredns")
+
+        # P1-8: the soak covers ONE uninterrupted CoreDNS container attempt.
+        coredns_at_soak_start = coredns_container()
+        check_container_continuity(coredns_at_soak_start, coredns_at_soak_start, "CoreDNS")
         soak_start = time.monotonic()
         soak_deadline = soak_start + float(args.soak_seconds)
         churn_done = 0
@@ -1936,7 +2151,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
                 15.0,
                 0.2,
                 lambda fqdn=c_fqdn, ip=c_ip: _attempt_query(
-                    client.pid(),
+                    client.pinned(),
                     args.cluster_dns,
                     53,
                     fqdn,
@@ -1952,18 +2167,26 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             churn_done += 1
             if churn_done >= args.churn_cycles and time.monotonic() < soak_deadline:
                 # Verify CoreDNS /ready + /health + live query during remaining soak window.
-                r_st, _ = nsenter_http_get(client.pid(), coredns_pod_ip, 8181, "/ready")
-                h_st, _ = nsenter_http_get(client.pid(), coredns_pod_ip, 8080, "/health")
+                r_st, _ = nsenter_http_get(client.pinned(), coredns_pod_ip, 8181, "/ready")
+                h_st, _ = nsenter_http_get(client.pinned(), coredns_pod_ip, 8080, "/health")
                 check(r_st == 200 and h_st == 200, f"CoreDNS probes degraded during soak: ready={r_st} health={h_st}")
                 time.sleep(min(2.0, max(0.0, soak_deadline - time.monotonic())))
 
         soak_elapsed = time.monotonic() - soak_start
         # Verify CoreDNS Prometheus metrics & zero informer/watch errors in CoreDNS logs!
-        m_st, m_body = nsenter_http_get(client.pid(), coredns_pod_ip, 9153, "/metrics")
+        m_st, m_body = nsenter_http_get(client.pinned(), coredns_pod_ip, 9153, "/metrics")
         check(m_st == 200 and "coredns_dns_requests_total" in m_body, f"CoreDNS metrics probe failed: HTTP {m_st}")
 
+        coredns_at_soak_end = coredns_container()
+        check_container_continuity(coredns_at_soak_start, coredns_at_soak_end, "CoreDNS")
+        # Logs of exactly that container attempt (its restartCount).
         coredns_logs = read_pod_logs(
-            data_dir / "logs", "kube-system", coredns_pod_name, coredns_pod_uid, "coredns"
+            data_dir / "logs",
+            "kube-system",
+            coredns_pod_name,
+            coredns_pod_uid,
+            "coredns",
+            attempt=coredns_at_soak_start[1],
         )
         check_coredns_startup_evidence(coredns_logs)
         log_errors = scan_coredns_logs_for_errors(coredns_logs)
@@ -1974,6 +2197,8 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         report["informer_sync"] = {
             "coredns_pod": coredns_pod_name,
             "coredns_pod_ip": coredns_pod_ip,
+            "coredns_container_id": coredns_at_soak_start[0],
+            "coredns_restart_count": coredns_at_soak_end[1],
             "create_latency_s": round(create_latency_s, 3),
             "delete_latency_s": round(delete_latency_s, 3),
             "churn_cycles": churn_done,
@@ -1990,6 +2215,8 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
 
     finally:
         log("tearing down single-node RustKube and cleaning node state")
+        for pp in pinned_pods:
+            pp.close()
         server_started = server_proc is not None
         if server_proc is not None and server_proc.poll() is None:
             server_proc.send_signal(signal.SIGTERM)
@@ -2014,11 +2241,15 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         # this run's server created (none existed before) is ever deleted
         # here, and that fallback still fails the run.
         if server_started:
-            left = nft_table_exists()
-            teardown["nft_table_removed_by_server"] = not left
-            if left:
-                subprocess.run(["nft", "delete", "table", *PROXY_NFT_TABLE], capture_output=True, check=False)
-                teardown["nft_table_fallback_deleted"] = not nft_table_exists()
+            try:
+                left = nft_table_exists()
+                teardown["nft_table_removed_by_server"] = not left
+                if left:
+                    subprocess.run(["nft", "delete", "table", *PROXY_NFT_TABLE], capture_output=True, check=False)
+                    teardown["nft_table_fallback_deleted"] = not nft_table_exists()
+            except VerificationError as exc:
+                teardown["nft_table_removed_by_server"] = None
+                teardown["nft_inspection_error"] = str(exc)
         # Restore net.ipv4.ip_forward only if this run changed it.
         if changed_ip_fwd:
             try:
@@ -2058,17 +2289,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             except OSError:
                 pass
 
-    check(result is not None, "test-coredns-stock produced no report")
-    check(
-        teardown.get("server_exit") == "sigterm" and teardown.get("server_rc") == 0,
-        f"rustkube server did not shut down cleanly on SIGTERM: {teardown}",
-    )
-    check(
-        teardown.get("nft_table_removed_by_server") is True,
-        f"rustkube server left nftables table {' '.join(PROXY_NFT_TABLE)} behind after SIGTERM: {teardown}",
-    )
-    result["teardown"] = teardown  # type: ignore[index]
-    return result  # type: ignore[return-value]
+    return finalize_report(result, teardown)
 
 
 # ---------------------------------------------------------------------------
@@ -2247,6 +2468,18 @@ def main(argv: list[str] | None = None) -> int:
         pathlib.Path(args.report_out).write_text(encoded + "\n", encoding="utf-8")
     print(encoded)
     return 0
+
+
+def load_tests(loader: Any, standard_tests: Any, pattern: Any) -> Any:
+    """`python3 -m unittest tools/coredns-stock/test_coredns_stock.py` runs
+    the offline unit suite in the sibling `test_unit.py`."""
+    here = str(pathlib.Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import test_unit  # noqa: PLC0415
+
+    standard_tests.addTests(loader.loadTestsFromModule(test_unit))
+    return standard_tests
 
 
 if __name__ == "__main__":

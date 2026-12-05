@@ -280,6 +280,10 @@ pub struct Rt {
     pub(crate) scratch: Vec<u8>,
     pub(crate) logbuf: Vec<u8>,
     pub(crate) reexec: bool,
+    /// `--volume-root` pinned once by a symlink-refusing walk from `/` (at
+    /// startup, or at first use when the kubelet creates it lazily) and
+    /// retained for the life of this rt (P1-1).
+    pub(crate) volume_root_pin: Option<crate::launch::PinnedVolumeRoot>,
 }
 
 /// Name of the API socket inside the run dir.
@@ -487,6 +491,10 @@ impl Rt {
             scratch: Vec::with_capacity(64 * 1024),
             logbuf: Vec::with_capacity(64 * 1024),
             reexec: false,
+            volume_root_pin: cfg
+                .volume_root
+                .as_deref()
+                .and_then(|p| crate::launch::PinnedVolumeRoot::pin(p).ok()),
             cfg,
         };
         epoll::add(
