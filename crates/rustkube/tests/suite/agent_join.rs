@@ -54,8 +54,9 @@ use rk_controller_manager::csr::{
     CLAIM_KEY_CERT_FINGERPRINTS, CLAIM_KEY_CSR_UID, CLAIM_KEY_EXPIRES_AT,
     CLAIM_KEY_FINGERPRINTS_TRACKED, CLAIM_KEY_ISSUED_RECOVERIES,
     CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING, CLAIM_KEY_NODE, CLAIM_LABEL, CLAIM_NAMESPACE,
-    ClaimOutcome, CsrControllerConfig, NodeClaim, REASON_NODE_IDENTITY_CLAIMED, REASON_RECOVERED,
-    acquire_claim, claim_name, collect_csr_at, gc_due, reconcile_csr_at, request_sha256,
+    ClaimOutcome, CsrControllerConfig, NodeClaim, PinError, PinOutcome, PinRequest,
+    REASON_NODE_IDENTITY_CLAIMED, REASON_RECOVERED, acquire_claim, claim_name, collect_csr_at,
+    gc_due, pin_installed_certificate, reconcile_csr_at, request_sha256,
 };
 use rk_controller_manager::resource::Kube;
 use rk_proxy::rk_proxy_model::Protocol;
@@ -2815,6 +2816,383 @@ async fn legacy_owner_migration_survives_an_unrelated_operator_issuance() {
         migration_pending_flag(&admin, "node-p").await.as_deref(),
         Some("false")
     );
+    server.shutdown().await.unwrap();
+}
+
+// --- Astra 6.2 R7 P1 regressions ------------------------------------------
+
+/// The raw claim `ConfigMap` of `node`.
+async fn claim_cm(admin: &RemoteClient, node: &str) -> Kube<ConfigMap> {
+    get::<Kube<ConfigMap>>(admin, Some(CLAIM_NAMESPACE), &claim_name(node).unwrap())
+        .await
+        .unwrap()
+}
+
+/// A CA-signed kubelet client certificate for `cn` over `public_key`.
+fn signed_client_cert(signer: &rk_authn::ClusterCa, cn: &str, public_key: &[u8]) -> String {
+    signer
+        .sign_public_key(
+            &LeafCertSpec::client(cn, vec!["system:nodes".to_owned()]).with_validity_secs(3600),
+            public_key,
+            &SystemClock,
+        )
+        .unwrap()
+        .cert_pem
+}
+
+/// One boxed operator pin of `certificate` into `node`'s claim at unix
+/// `now`, guarded by `generation` + `resource_version`.
+async fn pin(
+    admin: &RemoteClient,
+    ca_pem: &str,
+    node: &str,
+    certificate: &[u8],
+    (generation, resource_version): (u64, &str),
+    now: i64,
+) -> Result<PinOutcome, PinError> {
+    let req = PinRequest {
+        node,
+        certificate,
+        cluster_ca_pem: Some(ca_pem),
+        expected_owner_generation: generation,
+        expected_resource_version: resource_version,
+    };
+    Box::pin(pin_installed_certificate(admin, &ctx(), &req, now)).await
+}
+
+/// R7 P1-1: under R4 a self-renewal generated a FRESH key while the claim
+/// kept the bootstrap `ownerPublicKey`; once that renewal CSR was
+/// garbage-collected the live node presents its rotated key, which the
+/// strict automatic migration (rightly) refuses. An operator pins the
+/// certificate installed on the node (its kubelet client cert + key file):
+/// a stale `ownerGeneration` or `resourceVersion`, a certificate for
+/// another node, an expired / foreign-CA certificate and a missing claim
+/// are rejected without any write; the correctly guarded pin records the
+/// fingerprint, ends the pending migration, and the rotated-key node then
+/// self-renews end-to-end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotated_key_legacy_node_is_recovered_by_an_operator_pin() {
+    let (dir, server, admin) = Box::pin(start_claims_server("claims-r7-pin")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(3600),
+        ..CsrControllerConfig::default()
+    };
+    let ca_pem = server.pki().ca_cert_pem().to_owned();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, &ca_pem).unwrap();
+    let url = server.server_url().to_owned();
+
+    // R4 era: node-k bootstrapped with key g1, then self-renewed with a
+    // FRESH key g2 (the claim kept ownerPublicKey = g1); both CSRs were
+    // garbage-collected and the claim records no fingerprints.
+    let (_, g1) = Box::pin(create_csr_as(
+        &admin,
+        &as_bootstrapper(),
+        "k-boot",
+        "node-k",
+    ))
+    .await;
+    assert!(reconcile(&admin, &signer, &cfg, "k-boot", unix_now()).await);
+    delete_csr(&admin, "k-boot").await;
+    downgrade_claim_to_r4(&admin, "node-k").await;
+    let g2 = generate_node_client_csr("node-k").unwrap();
+    let cert2 = signed_client_cert(&signer, "system:node:node-k", &g2.public_key);
+    let legacy = claim_of(&admin, "node-k").await.unwrap();
+    assert!(legacy.is_legacy());
+    assert!(legacy.owner_key_matches(&public_key_sha256_hex(&g1.public_key)));
+    assert!(!legacy.owner_key_matches(&public_key_sha256_hex(&g2.public_key)));
+
+    // 1. The live node (rotated key) is denied automatic renewal.
+    let installed_file = dir.join("k2.pem");
+    let w2 = cert_client(&url, &ca, &installed_file, &cert2, &g2.key_pem);
+    Box::pin(create_csr_as(&w2, &ctx(), "k-denied", "node-k")).await;
+    let denied = csr_named(&admin, "k-denied").await;
+    assert_eq!(
+        stamped_pubkey_sha256(&denied),
+        Some(public_key_sha256_hex(&g2.public_key))
+    );
+    assert!(reconcile(&admin, &signer, &cfg, "k-denied", unix_now()).await);
+    assert_denied_claimed(&csr_named(&admin, "k-denied").await, "Denied");
+    assert_eq!(claim_of(&admin, "node-k").await.unwrap(), legacy);
+
+    // The operator reads the claim, then something else modifies it.
+    let installed = std::fs::read(&installed_file).unwrap();
+    let generation = legacy.owner_generation;
+    let rv_read = claim_cm(&admin, "node-k").await.0.metadata.resource_version;
+    let mut touched = claim_cm(&admin, "node-k").await;
+    touched
+        .0
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert("example.com/touched".to_owned(), "1".to_owned());
+    admin
+        .update_typed(&ctx(), &touched, &UpdateOptions::default())
+        .await
+        .unwrap();
+    let current = claim_cm(&admin, "node-k").await;
+    let rv = current.0.metadata.resource_version.clone();
+    assert_ne!(rv, rv_read);
+
+    // 2. A stale ownerGeneration or resourceVersion never overwrites.
+    let now = unix_now();
+    let r = pin(
+        &admin,
+        &ca_pem,
+        "node-k",
+        &installed,
+        (generation + 1, &rv),
+        now,
+    )
+    .await;
+    assert_eq!(
+        r,
+        Err(PinError::StaleOwnerGeneration {
+            expected: generation + 1,
+            actual: generation
+        })
+    );
+    let r = pin(
+        &admin,
+        &ca_pem,
+        "node-k",
+        &installed,
+        (generation, &rv_read),
+        now,
+    )
+    .await;
+    assert_eq!(r, Err(PinError::Conflict { expected: rv_read }));
+    let r = pin(&admin, &ca_pem, "node-k", &installed, (generation, ""), now).await;
+    assert!(matches!(r, Err(PinError::Conflict { .. })), "{r:?}");
+
+    // 3. Another node's certificate, an expired or foreign-CA one, and a
+    // node without a claim are rejected.
+    let other = signed_client_cert(&signer, "system:node:node-z", &g2.public_key);
+    let r = pin(
+        &admin,
+        &ca_pem,
+        "node-k",
+        other.as_bytes(),
+        (generation, &rv),
+        now,
+    )
+    .await;
+    assert!(matches!(r, Err(PinError::WrongSubject { .. })), "{r:?}");
+    let after_expiry = cert_not_after_pem(&cert2) + 1;
+    let r = pin(
+        &admin,
+        &ca_pem,
+        "node-k",
+        &installed,
+        (generation, &rv),
+        after_expiry,
+    )
+    .await;
+    assert!(matches!(r, Err(PinError::NotValid { .. })), "{r:?}");
+    let foreign_ca =
+        rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &SystemClock)
+            .unwrap();
+    let foreign = signed_client_cert(&foreign_ca, "system:node:node-k", &g2.public_key);
+    let r = pin(
+        &admin,
+        &ca_pem,
+        "node-k",
+        foreign.as_bytes(),
+        (generation, &rv),
+        now,
+    )
+    .await;
+    assert!(matches!(r, Err(PinError::Untrusted(_))), "{r:?}");
+    let r = pin(
+        &admin,
+        &ca_pem,
+        "node-k",
+        b"not a certificate",
+        (generation, &rv),
+        now,
+    )
+    .await;
+    assert!(matches!(r, Err(PinError::MalformedCertificate(_))), "{r:?}");
+    let nowhere = signed_client_cert(&signer, "system:node:node-none", &g2.public_key);
+    let r = pin(
+        &admin,
+        &ca_pem,
+        "node-none",
+        nowhere.as_bytes(),
+        (generation, &rv),
+        now,
+    )
+    .await;
+    assert_eq!(r, Err(PinError::ClaimNotFound));
+    let unchanged = claim_cm(&admin, "node-k").await;
+    assert_eq!(unchanged.0.metadata.resource_version, rv, "no write");
+    assert!(
+        NodeClaim::from_config_map(&unchanged.0)
+            .unwrap()
+            .is_legacy()
+    );
+
+    // 4. The correctly guarded pin of the INSTALLED certificate succeeds.
+    let pinned = pin(
+        &admin,
+        &ca_pem,
+        "node-k",
+        &installed,
+        (generation, &rv),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pinned.fingerprint.sha256, cert_sha256(&cert2));
+    let stored = claim_cm(&admin, "node-k").await;
+    assert_eq!(stored.0.metadata.resource_version, pinned.resource_version);
+    assert_ne!(pinned.resource_version, rv);
+    let claim = NodeClaim::from_config_map(&stored.0).unwrap();
+    assert_eq!(claim, pinned.claim);
+    assert!(claim.has_fingerprint(&cert_sha256(&cert2)) && claim.fingerprints_tracked);
+    assert!(!claim.is_legacy());
+    assert_eq!(
+        migration_pending_flag(&admin, "node-k").await.as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        (
+            claim.owner_generation,
+            claim.csr_uid.as_str(),
+            claim.owner_public_key.as_str()
+        ),
+        (
+            legacy.owner_generation,
+            legacy.csr_uid.as_str(),
+            legacy.owner_public_key.as_str()
+        )
+    );
+    // ... and the live rotated-key node self-renews end-to-end.
+    Box::pin(create_csr_as(&w2, &ctx(), "k-renew", "node-k")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "k-renew", unix_now()).await);
+    let renew = csr_named(&admin, "k-renew").await;
+    assert!(
+        condition(&renew, "Denied").is_none() && condition(&renew, "Failed").is_none(),
+        "{:?}",
+        renew.status.conditions
+    );
+    let renewed = issued_pem(&admin, "k-renew").await.unwrap();
+    let after = claim_of(&admin, "node-k").await.unwrap();
+    assert!(after.has_fingerprint(&cert_sha256(&renewed)) && !after.is_legacy());
+    assert_eq!(after.owner_generation, legacy.owner_generation);
+    server.shutdown().await.unwrap();
+}
+
+/// `notAfter` (unix seconds) of the first certificate of `pem`.
+fn cert_not_after_pem(pem: &str) -> i64 {
+    let der = rk_authn::decode_pem_all(pem, "CERTIFICATE")
+        .unwrap()
+        .remove(0);
+    rk_authn::parse_certificate(&der).unwrap().not_after_unix
+}
+
+/// R7 P1-2: an R6-persisted claim — tracked (`certFingerprintsTracked`
+/// set while recording an UNRELATED operator certificate) but WITHOUT the
+/// `legacyOwnerMigrationPending` key — is still pending its one-time owner
+/// migration: a non-owner key is denied, the bootstrap owner key (matching
+/// `ownerPublicKey`) migrates cleanly (flag persisted `"false"`), and
+/// afterwards an unrecorded certificate — even of the owner key — is denied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_r6_claim_without_pending_flag_allows_one_owner_migration() {
+    let (dir, server, admin) = Box::pin(start_claims_server("claims-r7-r6flag")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(3600),
+        ..CsrControllerConfig::default()
+    };
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let url = server.server_url().to_owned();
+
+    // R4 era bootstrap of node-q (CSR collected), then an R6 operator
+    // issuance recorded with the tracking marker but no pending flag.
+    let (_, g1) = Box::pin(create_csr_as(
+        &admin,
+        &as_bootstrapper(),
+        "q-boot",
+        "node-q",
+    ))
+    .await;
+    assert!(reconcile(&admin, &signer, &cfg, "q-boot", unix_now()).await);
+    let cert1 = issued_pem(&admin, "q-boot").await.unwrap();
+    delete_csr(&admin, "q-boot").await;
+    downgrade_claim_to_r4(&admin, "node-q").await;
+    Box::pin(create_csr_as(&admin, &ctx(), "op-node-q", "node-q")).await;
+    approve(&admin, "op-node-q").await;
+    assert!(reconcile(&admin, &signer, &cfg, "op-node-q", unix_now()).await);
+    let op_pem = issued_pem(&admin, "op-node-q").await.unwrap();
+    let mut cm = claim_cm(&admin, "node-q").await;
+    let data = cm.0.data.as_mut().unwrap();
+    assert_eq!(
+        data.get(CLAIM_KEY_FINGERPRINTS_TRACKED).map(String::as_str),
+        Some("true")
+    );
+    data.remove(CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING);
+    admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+    let r6 = claim_of(&admin, "node-q").await.unwrap();
+    assert_eq!(migration_pending_flag(&admin, "node-q").await, None);
+    assert!(r6.fingerprints_tracked && r6.has_fingerprint(&cert_sha256(&op_pem)));
+    assert!(!r6.has_fingerprint(&cert_sha256(&cert1)));
+    assert!(r6.is_legacy(), "absent flag => pending, even when tracked");
+
+    // 1. A non-owner key pair is still denied (no write).
+    let intruder_key = generate_node_client_csr("node-q").unwrap();
+    let intruder_cert = signed_client_cert(&signer, "system:node:node-q", &intruder_key.public_key);
+    let intruder = cert_client(
+        &url,
+        &ca,
+        &dir.join("intruder.pem"),
+        &intruder_cert,
+        &intruder_key.key_pem,
+    );
+    Box::pin(create_csr_as(&intruder, &ctx(), "q-intruder", "node-q")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "q-intruder", unix_now()).await);
+    assert_denied_claimed(&csr_named(&admin, "q-intruder").await, "Denied");
+    assert_eq!(claim_of(&admin, "node-q").await.unwrap(), r6);
+    assert_eq!(migration_pending_flag(&admin, "node-q").await, None);
+
+    // 2. The bootstrap owner key completes its one-time migration.
+    let w1 = cert_client(&url, &ca, &dir.join("q1.pem"), &cert1, &g1.key_pem);
+    Box::pin(create_csr_as(&w1, &ctx(), "q-renew", "node-q")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "q-renew", unix_now()).await);
+    let renew = csr_named(&admin, "q-renew").await;
+    assert!(
+        condition(&renew, "Denied").is_none() && condition(&renew, "Failed").is_none(),
+        "{:?}",
+        renew.status.conditions
+    );
+    let renewed = issued_pem(&admin, "q-renew").await.unwrap();
+    let migrated = claim_of(&admin, "node-q").await.unwrap();
+    assert!(!migrated.is_legacy());
+    for pem in [&cert1, &op_pem, &renewed] {
+        assert!(migrated.has_fingerprint(&cert_sha256(pem)));
+    }
+    assert_eq!(
+        (migrated.owner_generation, migrated.csr_uid.as_str()),
+        (r6.owner_generation, r6.csr_uid.as_str())
+    );
+    assert_eq!(
+        migration_pending_flag(&admin, "node-q").await.as_deref(),
+        Some("false")
+    );
+
+    // 3. Afterwards an unrecorded certificate — even of the owner key —
+    // is denied.
+    let cert1b = signed_client_cert(&signer, "system:node:node-q", &g1.public_key);
+    let w1b = cert_client(&url, &ca, &dir.join("q1b.pem"), &cert1b, &g1.key_pem);
+    Box::pin(create_csr_as(&w1b, &ctx(), "q-again", "node-q")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "q-again", unix_now()).await);
+    assert_denied_claimed(&csr_named(&admin, "q-again").await, "Denied");
+    assert_eq!(claim_of(&admin, "node-q").await.unwrap(), migrated);
     server.shutdown().await.unwrap();
 }
 
