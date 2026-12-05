@@ -124,6 +124,9 @@ pub struct RtConfig {
     pub cgroup_parent: PathBuf,
     /// Base for default log paths (`--log-root`).
     pub log_root: PathBuf,
+    /// Authorized pod-volumes root (`--volume-root`): every bind-mount
+    /// `source_root` must lie strictly below it. `None` disables mounts.
+    pub volume_root: Option<PathBuf>,
     /// API uid allow-list (`--allow-uid`, repeatable; default: own uid).
     pub allow_uids: Vec<u32>,
     /// CRI log rotation (`--max-log-size`, `--max-log-files`).
@@ -155,6 +158,7 @@ impl RtConfig {
             isolation: Isolation::Full,
             cgroup_parent: PathBuf::from(DEFAULT_CGROUP_PARENT),
             log_root: PathBuf::from("/var/log/pods"),
+            volume_root: None,
             allow_uids: Vec::new(),
             rotation: RotationPolicy {
                 max_size: 10 * 1024 * 1024,
@@ -191,6 +195,15 @@ impl RtConfig {
             }
             "--cgroup-parent" => self.cgroup_parent = PathBuf::from(v),
             "--log-root" => self.log_root = PathBuf::from(v),
+            "--volume-root" => {
+                let p = PathBuf::from(v);
+                if !crate::ids::is_normalized_absolute(&p) || p == Path::new("/") {
+                    return Err(bad(
+                        "--volume-root must be a normalized absolute non-root path",
+                    ));
+                }
+                self.volume_root = Some(p);
+            }
             "--allow-uid" => self
                 .allow_uids
                 .push(u32::try_from(n("bad --allow-uid")?).map_err(|_| bad("uid"))?),
@@ -267,6 +280,13 @@ pub struct Rt {
     pub(crate) scratch: Vec<u8>,
     pub(crate) logbuf: Vec<u8>,
     pub(crate) reexec: bool,
+    /// `--volume-root` pinned once by a symlink-refusing walk from `/` (at
+    /// startup, or at first use when the kubelet creates it lazily) and
+    /// retained for the life of this rt (P1-1).
+    pub(crate) volume_root_pin: Option<crate::launch::PinnedVolumeRoot>,
+    /// R4 P1-1: the `--isolation` mode each container was created under
+    /// (durable, next to the journal); start / exec refuse a weaker mode.
+    pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
 }
 
 /// Name of the API socket inside the run dir.
@@ -449,7 +469,10 @@ impl Rt {
         journal: Journal,
         anchor: OwnedFd,
     ) -> io::Result<Self> {
+        let iso_ledger =
+            crate::isoledger::IsolationLedger::load_at(journal.dir_fd(), journal.state())?;
         let rt = Rt {
+            iso_ledger,
             epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
             anchor,
             listener: None,
@@ -474,6 +497,10 @@ impl Rt {
             scratch: Vec::with_capacity(64 * 1024),
             logbuf: Vec::with_capacity(64 * 1024),
             reexec: false,
+            volume_root_pin: cfg
+                .volume_root
+                .as_deref()
+                .and_then(|p| crate::launch::PinnedVolumeRoot::pin(p).ok()),
             cfg,
         };
         epoll::add(
@@ -951,7 +978,18 @@ impl Rt {
     /// # Errors
     /// The journal's validation or write error.
     pub(crate) fn append(&mut self, kind: EventKind) -> io::Result<crate::api::Event> {
-        self.journal.append(kind, now_ns()).inspect_err(|e| {
+        self.append_at(kind, now_ns())
+    }
+
+    /// [`Self::append`] with an explicit event timestamp (R5 P1-5: a
+    /// `ContainerCreated` journaled at the `created_ns` its isolation ledger
+    /// entry was bound to beforehand).
+    pub(crate) fn append_at(
+        &mut self,
+        kind: EventKind,
+        ts_ns: u64,
+    ) -> io::Result<crate::api::Event> {
+        self.journal.append(kind, ts_ns).inspect_err(|e| {
             emit!(
                 "RK rt journal_append_failed err={e} head_seq={} write_errors={}",
                 self.journal.head_seq(),

@@ -352,11 +352,60 @@ fn id_reuse_after_drain() {
     c.remove_container(b).unwrap();
 }
 
+/// P0-1 (unprivileged half): teardown refuses `remove_dir_all` whenever
+/// `mountinfo` lists a mount point at or beneath the tree (component-wise,
+/// octal escapes decoded), or `mountinfo` is unreadable; only a mount-free
+/// tree is deleted. An empty [`common::MountGuard`] releases nothing.
+fn teardown_refuses_mounted_trees() {
+    // P0 (R4): exclusive `0700` scratch (a space in the name exercises the
+    // `\040` mountinfo escape); never `remove_dir_all` at startup.
+    let dir = common::private_tempdir("guard unit");
+    std::fs::create_dir_all(dir.join("rootfs/usr")).unwrap();
+    std::fs::write(dir.join("rootfs/usr/keep"), b"keep").unwrap();
+    let canon = std::fs::canonicalize(&dir).unwrap();
+    let esc = canon.to_str().unwrap().replace(' ', "\\040");
+    let mi = format!(
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+         36 1 8:1 /usr {esc}/rootfs/usr ro,nosuid - ext4 /dev/sda1 rw\n\
+         37 1 0:31 / {esc}x rw - tmpfs t rw\n"
+    );
+    assert_eq!(
+        common::mounts_beneath(&mi, &canon),
+        [canon.join("rootfs/usr")]
+    );
+    let live = common::remove_tree_unless_mounted_with(&dir, || Ok(mi.clone())).unwrap_err();
+    assert_eq!(live, [canon.join("rootfs/usr")]);
+    assert!(dir.join("rootfs/usr/keep").exists(), "nothing deleted");
+    // The tree root itself being a mount point refuses too.
+    let at_root = format!("40 1 0:40 / {esc} rw - tmpfs t rw\n");
+    assert!(common::remove_tree_unless_mounted_with(&dir, || Ok(at_root)).is_err());
+    // Unreadable mountinfo: refuse.
+    assert!(
+        common::remove_tree_unless_mounted_with(&dir, || Err(std::io::Error::other("eperm")))
+            .is_err()
+    );
+    assert!(dir.join("rootfs/usr/keep").exists());
+    // Only a sibling (`<dir>x`) is mounted: the tree is deleted.
+    let sibling = format!("37 1 0:31 / {esc}x rw - tmpfs t rw\n");
+    common::remove_tree_unless_mounted_with(&dir, || Ok(sibling)).unwrap();
+    assert!(!dir.exists());
+    // Already gone: nothing to do.
+    common::remove_tree_unless_mounted_with(&dir, || Ok(String::new())).unwrap();
+    let mut g = common::MountGuard::new();
+    assert!(g.tracked().is_empty());
+    g.release();
+    println!("RK lifecycle teardown_refuses_mounted_trees ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
     }
     common::run_cases(&[
+        (
+            "teardown_refuses_mounted_trees",
+            teardown_refuses_mounted_trees,
+        ),
         (
             "lifecycle_exit_codes_logs_stop_exec",
             lifecycle_exit_codes_logs_stop_exec,

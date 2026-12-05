@@ -148,7 +148,14 @@ pub const ST_NOSYMFOLLOW: StatVfsMountFlags = StatVfsMountFlags::from_bits_retai
 /// [`Error::Sys`] if `fstatvfs` fails.
 pub fn inherited_mount_flags(fd: impl AsFd) -> Result<MountFlags> {
     let vfs = fs::fstatvfs(fd).map_err(Error::sys("fstatvfs"))?;
-    let have = vfs.f_flag;
+    Ok(mount_flags_from_statvfs(vfs.f_flag))
+}
+
+/// The pure half of [`inherited_mount_flags`]: `fstatvfs` `f_flag` bits as
+/// the `MS_*` flags a `MS_REMOUNT | MS_BIND` must carry to keep them
+/// (including [`ST_NOSYMFOLLOW`] -> `MS_NOSYMFOLLOW`).
+#[must_use]
+pub fn mount_flags_from_statvfs(have: StatVfsMountFlags) -> MountFlags {
     let mut flags = MountFlags::empty();
     for (st, ms) in [
         (StatVfsMountFlags::RDONLY, MountFlags::RDONLY),
@@ -167,7 +174,7 @@ pub fn inherited_mount_flags(fd: impl AsFd) -> Result<MountFlags> {
         // The kernel defaults a remount to `relatime`; keep `strictatime`.
         flags |= MountFlags::STRICTATIME;
     }
-    Ok(flags)
+    flags
 }
 
 /// Mount ID (`statx(STATX_MNT_ID)`, the `/proc/self/mountinfo` ID) of the
@@ -322,9 +329,43 @@ impl DetachedTree {
         self.recursive
     }
 
-    /// Attaches the clone on top of the mount point pinned by `target` with
-    /// `move_mount(tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH |
-    /// MOVE_MOUNT_T_EMPTY_PATH)`, then applies `attrs` to the pinned mount.
+    /// Sets recursive propagation on the still-detached clone, through its
+    /// `/proc/self/fd` magic link (`mount(NULL, "/proc/self/fd/N", NULL,
+    /// MS_REC | MS_PRIVATE|MS_SLAVE|MS_SHARED)`).
+    ///
+    /// `open_tree(OPEN_TREE_CLONE)` of a *shared* mount yields a clone that is
+    /// born a member of the source's peer group: once it is attached (and,
+    /// depending on the kernel version, even while it is detached) a mount
+    /// created beneath the source propagates into it. Applying
+    /// [`Propagation::RPrivate`] here (or [`Propagation::RSlave`]) severs (or
+    /// downgrades) that membership before [`Self::attach`] makes the clone
+    /// reachable from any path. Callers that keep a clone detached for a while
+    /// should call this right after [`clone_tree`].
+    ///
+    /// # Errors
+    /// [`Error::Sys`] (`EINVAL` on kernels that refuse propagation changes on
+    /// a mount outside the caller's mount namespace: callers must treat that
+    /// as fatal, never attach the clone anyway).
+    pub fn set_propagation(&self, propagation: Propagation) -> Result<()> {
+        mount::mount_change(proc_fd_path(self.fd.as_fd()), propagation.flags()).map_err(Error::sys(
+            "mount(MS_PRIVATE|MS_SLAVE|MS_SHARED) on detached tree",
+        ))
+    }
+
+    /// Applies `attrs.propagation` to the still-detached clone
+    /// ([`Self::set_propagation`]), attaches it on top of the mount point
+    /// pinned by `target` with `move_mount(tree, "", target, "",
+    /// MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)`, then applies `attrs`
+    /// to the pinned mount.
+    ///
+    /// Propagation is set *before* `move_mount`: a clone of a shared host
+    /// mount has left the host's peer group (the default
+    /// [`Propagation::RPrivate`]) before it is reachable in the target mount
+    /// namespace, so neither it nor the copies `move_mount` propagates to the
+    /// peers of a shared `target` can receive host mounts. If that change
+    /// fails nothing is attached (fail closed). Propagation is applied once
+    /// more after `move_mount`, because attaching below a shared mount makes
+    /// the attached tree shared again.
     ///
     /// Flags already in effect on the source mount (`ro`, `noexec`, ...) are
     /// preserved; see [`AttachedMount::remount_bind`].
@@ -340,6 +381,7 @@ impl DetachedTree {
                 errno: Errno::OPNOTSUPP,
             });
         }
+        self.set_propagation(attrs.propagation)?;
         mount::move_mount(
             &self.fd,
             "",
@@ -755,5 +797,16 @@ mod tests {
     fn st_nosymfollow_matches_kernel_abi() {
         assert_eq!(ST_NOSYMFOLLOW.bits(), 0x2000);
         assert_eq!(MountFlags::NOSYMFOLLOW.bits(), 256);
+    }
+
+    /// R4 P1-2: `ST_NOSYMFOLLOW` survives the statvfs -> `MS_*` mapping
+    /// every pinned-fd remount builds on.
+    #[test]
+    fn statvfs_mapping_preserves_nosymfollow() {
+        let f = mount_flags_from_statvfs(ST_NOSYMFOLLOW | StatVfsMountFlags::NOSUID);
+        assert!(f.contains(MountFlags::NOSYMFOLLOW | MountFlags::NOSUID));
+        assert!(
+            !mount_flags_from_statvfs(StatVfsMountFlags::empty()).contains(MountFlags::NOSYMFOLLOW)
+        );
     }
 }

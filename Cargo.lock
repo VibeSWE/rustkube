@@ -2413,6 +2413,7 @@ name = "rustkube-kubelet-rt"
 version = "0.0.1"
 dependencies = [
  "rk-kubelet",
+ "rk-mount",
  "rustix 1.1.6",
  "rustkube-oci",
  "rustkube-rt",
@@ -2448,6 +2449,7 @@ name = "rustkube-rt"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-mount",
  "rustix 1.1.6",
  "rustkube-anchor",
 ]
@@ -2467,6 +2469,7 @@ dependencies = [
  "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
+ "rk-api-discovery",
  "rk-api-meta",
  "rk-api-rbac",
  "rk-apiserver",
@@ -2481,6 +2484,7 @@ dependencies = [
  "rk-informer",
  "rk-kubelet",
  "rk-metrics",
+ "rk-proxy",
  "rk-raft-store",
  "rk-scheduler",
  "rk-store-api",

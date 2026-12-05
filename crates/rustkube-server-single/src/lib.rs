@@ -27,6 +27,7 @@
     )
 )]
 
+mod addons;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;
@@ -40,6 +41,8 @@ mod https;
 pub mod managed_rt;
 pub mod node_graph;
 pub mod pki;
+#[cfg(target_os = "linux")]
+mod proxy_owner;
 pub mod server;
 
 pub use audit::{

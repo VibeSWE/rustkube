@@ -157,6 +157,20 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// # Errors
     /// [`ErrorKind::Volume`].
     fn list_pods(&self) -> Result<Vec<String>>;
+    /// Writes a kubelet-managed per-pod file (e.g. `etc-resolv.conf`) under
+    /// `<root>/pods/<pod_uid>/<name>` and returns its host path and pinned
+    /// `O_PATH` handle. Cleaned up automatically by [`Self::teardown`].
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn write_pod_file(
+        &self,
+        _pod_uid: &str,
+        _name: &str,
+        _content: &[u8],
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        Ok(None)
+    }
 }
 
 /// Lifetime facts of one bound service-account token.
@@ -904,11 +918,31 @@ pub fn validate_sub_path(sub: &str) -> Result<()> {
     Ok(())
 }
 
+/// Only `mountPropagation: None` (the default; private binds) is
+/// implemented: `HostToContainer` / `Bidirectional` (and unknown values)
+/// are rejected instead of silently running with private propagation.
+///
+/// # Errors
+/// [`ErrorKind::Config`].
+pub fn validate_mount_propagation(vm: &v1::VolumeMount) -> Result<()> {
+    match vm.mount_propagation.as_deref() {
+        None | Some("" | "None") => Ok(()),
+        Some(other) => Err(err(
+            ErrorKind::Config,
+            format!(
+                "volumeMount {:?}: mountPropagation {other:?} is not supported (only \"None\")",
+                vm.name
+            ),
+        )),
+    }
+}
+
 /// Maps a container's `volumeMounts` onto runtime [`Mount`]s. Volumes in
 /// `read_only` ([`forced_read_only`]) are always bound read-only.
 ///
 /// # Errors
-/// [`ErrorKind::Config`] for unknown volumes / bad `subPath`.
+/// [`ErrorKind::Config`] for unknown volumes / bad `subPath` / unsupported
+/// `mountPropagation`.
 pub fn container_mounts(
     c: &v1::Container,
     vols: &PodVolumes,
@@ -930,6 +964,7 @@ pub fn container_mounts(
                 expand_env(&vm.sub_path_expr)
             };
             validate_sub_path(&sub)?;
+            validate_mount_propagation(vm)?;
             if !vm.mount_path.starts_with('/') {
                 return Err(err(
                     ErrorKind::Config,
@@ -942,6 +977,7 @@ pub fn container_mounts(
                 sub_path: sub,
                 container_path: vm.mount_path.clone(),
                 read_only: vm.read_only || read_only.contains(&vm.name),
+                atomic_writer: read_only.contains(&vm.name),
             })
         })
         .collect()
@@ -1612,6 +1648,100 @@ impl VolumeManager for HostVolumeManager {
             }
         }
         Ok(out)
+    }
+
+    fn write_pod_file(
+        &self,
+        pod_uid: &str,
+        name: &str,
+        content: &[u8],
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        use rk_mount::rustix::fs::{
+            AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat,
+        };
+        use rk_mount::rustix::io::Errno;
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if pod_uid.is_empty()
+            || pod_uid.contains('/')
+            || pod_uid == "."
+            || pod_uid == ".."
+            || name.is_empty()
+            || name.contains('/')
+            || name == "."
+            || name == ".."
+        {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("invalid pod file target {pod_uid:?}/{name:?}"),
+            ));
+        }
+        // Every step below the kubelet-owned `pods_dir` is descriptor-relative
+        // and never follows a symlink: the pod dir is opened `O_NOFOLLOW`, the
+        // temp file is created `O_CREAT|O_EXCL|O_NOFOLLOW` and renamed with
+        // `renameat` within that same directory fd.
+        let vol_err = |what: &str, e: &dyn core::fmt::Display| {
+            err(ErrorKind::Volume, format!("{what} {pod_uid}/{name}: {e}"))
+        };
+        std::fs::create_dir_all(&self.pods_dir).map_err(|e| vol_err("mkdir pods dir for", &e))?;
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let pods = openat(CWD, &self.pods_dir, dir_flags, Mode::empty())
+            .map_err(|e| vol_err("open pods dir for", &e))?;
+        match mkdirat(&pods, pod_uid, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(vol_err("mkdir pod dir for", &e)),
+        }
+        let pod_dir = std::fs::File::from(
+            openat(&pods, pod_uid, dir_flags, Mode::empty())
+                .map_err(|e| vol_err("open pod dir for", &e))?,
+        );
+        let final_path = self.pods_dir.join(pod_uid).join(name);
+
+        // Unchanged content: keep the existing inode (and so the identity a
+        // runtime pinned for a running container's bind source).
+        let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if let Ok(fd) = openat(&pod_dir, name, file_flags, Mode::empty()) {
+            let mut cur = std::fs::File::from(fd);
+            let regular = cur.metadata().is_ok_and(|m| m.file_type().is_file());
+            let mut buf = Vec::with_capacity(content.len() + 1);
+            let limit = u64::try_from(content.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            if regular
+                && std::io::Read::read_to_end(&mut std::io::Read::take(&mut cur, limit), &mut buf)
+                    .is_ok()
+                && buf == content
+            {
+                let fd = pin_child(&pod_dir, name)?;
+                return Ok(Some((final_path, VolumeHandle::new(fd))));
+            }
+        }
+
+        let tmp = format!(".{name}.tmp");
+        // A stale temp (crash mid-write) is unlinked, never followed.
+        match unlinkat(&pod_dir, tmp.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(vol_err("remove stale temp for", &e)),
+        }
+        {
+            let fd = openat(
+                &pod_dir,
+                tmp.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )
+            .map_err(|e| vol_err("create temp for", &e))?;
+            let mut f = std::fs::File::from(fd);
+            f.write_all(content)
+                .map_err(|e| vol_err("write temp for", &e))?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| vol_err("chmod temp for", &e))?;
+        }
+        renameat(&pod_dir, tmp.as_str(), &pod_dir, name)
+            .map_err(|e| vol_err("rename temp into", &e))?;
+        let fd = pin_child(&pod_dir, name)?;
+        Ok(Some((final_path, VolumeHandle::new(fd))))
     }
 }
 

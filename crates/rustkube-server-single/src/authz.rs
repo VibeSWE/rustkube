@@ -196,6 +196,54 @@ pub async fn write_bootstrap_marker(store: &RaftStore, payload: &[u8]) -> Result
     }
 }
 
+/// Server-private key recording one-time RBAC migrations applied to clusters
+/// bootstrapped by an older server (outside all Kubernetes API prefixes).
+pub const KEY_RBAC_MIGRATION_MARKER: &[u8] =
+    b"/registry/rustkube.internal/single-node-rbac-migration";
+/// Migration marker: `ClusterRole` + `ClusterRoleBinding`
+/// `system:rk-controller-manager` were granted once. Present ⇒ never granted
+/// again, so an admin who later deletes or narrows them keeps that decision.
+pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
+/// Migration marker (current): on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
+/// an **exact** `127db85` R1 controller-manager `ClusterRole` was upgraded in
+/// place (`resourceVersion`-guarded). A fresh marker because `12500f7` already
+/// wrote `v3-controller-manager` *without* that upgrade, so an R1 -> `12500f7`
+/// -> current store must still be checked once; administrator deletions and
+/// customisations are preserved either way.
+pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
+
+/// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_rbac_migration_marker(store: &RaftStore) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_RBAC_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read RBAC migration marker: {e}")))
+}
+
+/// Persists `payload` under [`KEY_RBAC_MIGRATION_MARKER`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_rbac_migration_marker(
+    store: &RaftStore,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(KEY_RBAC_MIGRATION_MARKER, payload.to_vec()))
+        .await
+        .map_err(|e| err_storage(format!("write RBAC migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing RBAC migration marker",
+        )),
+    }
+}
+
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
 /// ClusterRole / ClusterRoleBinding name for the node lifecycle controller.
@@ -215,6 +263,11 @@ pub const ROLE_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 pub const USER_BOOTSTRAP: &str = "system:rk-bootstrap";
 /// ClusterRole / ClusterRoleBinding name for the cluster bootstrapper.
 pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
+
+/// Username of the in-process Phase-1 core controller manager (never in `system:masters`).
+pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
+/// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
+pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 
 pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
@@ -245,6 +298,12 @@ pub fn node_controller_identity() -> Identity {
 #[must_use]
 pub fn serviceaccount_controller_identity() -> Identity {
     Identity::new(USER_SA_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process core controller manager.
+#[must_use]
+pub fn controller_manager_identity() -> Identity {
+    Identity::new(USER_CONTROLLER_MANAGER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -423,6 +482,17 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec!["discovery.k8s.io".to_owned()],
+                resources: vec!["endpointslices".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
         ]),
         aggregation_rule: None,
     }
@@ -432,6 +502,274 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
 #[must_use]
 pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_BOOTSTRAP, USER_BOOTSTRAP)
+}
+
+/// The `rk-controller-manager` controllers `rustkube-server-single` runs
+/// in-process. `ServiceAccount` is deliberately absent: the server's own
+/// default-ServiceAccount controller is the single owner of `default`
+/// ServiceAccounts (it applies `--no-automount-default-sa-token`
+/// consistently; two racing creators would not).
+pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+    rk_controller_manager::ControllerName::ReplicaSet,
+    rk_controller_manager::ControllerName::Deployment,
+    rk_controller_manager::ControllerName::EndpointSlice,
+    rk_controller_manager::ControllerName::Namespace,
+    rk_controller_manager::ControllerName::RootCaPublisher,
+    rk_controller_manager::ControllerName::GarbageCollector,
+];
+
+/// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
+/// (the only `create` grants): ReplicaSet → pods, Deployment → replicasets,
+/// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
+/// configmaps, every controller → events.
+pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
+    ("", "configmaps"),
+    ("", "events"),
+    ("", "pods"),
+    ("apps", "replicasets"),
+    ("discovery.k8s.io", "endpointslices"),
+    ("events.k8s.io", "events"),
+];
+
+/// Status / finalize subresources [`CORE_CONTROLLERS`] write.
+pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
+    ("", "namespaces/finalize"),
+    ("", "namespaces/status"),
+    ("apps", "deployments/status"),
+    ("apps", "replicasets/status"),
+];
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Returns the least-privilege `ClusterRole` for the in-process core
+/// controller manager, derived from exactly what [`CORE_CONTROLLERS`] do:
+///
+/// * **GarbageCollector** watches *every* registry kind
+///   ([`rk_controller_manager::registry::BUILTIN_RESOURCES`]: typed informers
+///   plus metadata monitors) and patches/updates/deletes dependents and
+///   owners: `get list watch patch update delete` on each.
+/// * **Namespace** empties a terminating namespace by `deletecollection`
+///   (then `list`) of every namespaced registry kind — including
+///   `podtemplates`, `secrets`, `roles` and `rolebindings` — and writes
+///   `namespaces/finalize` + `namespaces/status`.
+/// * RBAC objects are never created, updated or patched (no escalation
+///   surface): `roles`/`rolebindings` only add `delete`/`deletecollection`
+///   (namespace cleanup); cluster-scoped RBAC stays read-only.
+/// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
+///   cluster-wide `create` on jobs, networkpolicies, ...).
+#[must_use]
+pub fn controller_manager_cluster_role() -> ClusterRole {
+    const RBAC: &str = "rbac.authorization.k8s.io";
+    let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
+    let mut rbac_ns = Vec::new();
+    let mut rbac_cluster = Vec::new();
+    for &(group, _version, resource, _kind, namespaced) in
+        rk_controller_manager::registry::BUILTIN_RESOURCES
+    {
+        if group == RBAC {
+            if namespaced {
+                rbac_ns.push(resource);
+            } else {
+                rbac_cluster.push(resource);
+            }
+            continue;
+        }
+        let e = by_group.entry(group).or_default();
+        if namespaced {
+            e.0.push(resource);
+        } else {
+            e.1.push(resource);
+        }
+    }
+    let rule = |verbs: &[&str], group: &str, resources: Vec<&str>| PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: vec![group.to_owned()],
+        resources: {
+            let mut r = strs(&resources);
+            r.sort();
+            r.dedup();
+            r
+        },
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    const GC: &[&str] = &["delete", "get", "list", "patch", "update", "watch"];
+    const GC_NS: &[&str] = &[
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch",
+    ];
+    let mut rules = Vec::new();
+    for (group, (namespaced, cluster)) in by_group {
+        if !namespaced.is_empty() {
+            rules.push(rule(GC_NS, group, namespaced));
+        }
+        if !cluster.is_empty() {
+            rules.push(rule(GC, group, cluster));
+        }
+    }
+    rules.push(rule(
+        &["delete", "deletecollection", "get", "list", "watch"],
+        RBAC,
+        rbac_ns,
+    ));
+    rules.push(rule(&["get", "list", "watch"], RBAC, rbac_cluster));
+    let mut creates: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &(g, r) in CONTROLLER_MANAGER_CREATES {
+        creates.entry(g).or_default().push(r);
+    }
+    for (g, rs) in creates {
+        rules.push(rule(&["create"], g, rs));
+    }
+    let mut subs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &(g, r) in CONTROLLER_MANAGER_SUBRESOURCES {
+        subs.entry(g).or_default().push(r);
+    }
+    for (g, rs) in subs {
+        rules.push(rule(&["patch", "update"], g, rs));
+    }
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
+        rules: Some(rules),
+        aggregation_rule: None,
+    }
+}
+
+/// The **exact** `ClusterRole/system:rk-controller-manager` the first
+/// coredns-stock release (`127db85`, "R1") created: broad `create`/`delete`
+/// grants on every resource it touched and none of the namespace-cleanup
+/// grants the least-privilege [`controller_manager_cluster_role`] carries.
+/// Frozen here only so the one-time migration can recognise an untouched R1
+/// role (rules equal **exactly**) and replace it in place; any other rule
+/// set is an administrator's decision and is preserved.
+#[must_use]
+pub fn controller_manager_cluster_role_r1() -> ClusterRole {
+    let all_verbs = || {
+        Some(vec![
+            "create".to_owned(),
+            "delete".to_owned(),
+            "get".to_owned(),
+            "list".to_owned(),
+            "patch".to_owned(),
+            "update".to_owned(),
+            "watch".to_owned(),
+        ])
+    };
+    let read_verbs = || {
+        Some(vec![
+            "get".to_owned(),
+            "list".to_owned(),
+            "watch".to_owned(),
+        ])
+    };
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec![String::new()],
+                resources: vec![
+                    "configmaps".to_owned(),
+                    "endpoints".to_owned(),
+                    "events".to_owned(),
+                    "namespaces".to_owned(),
+                    "namespaces/finalize".to_owned(),
+                    "namespaces/status".to_owned(),
+                    "persistentvolumeclaims".to_owned(),
+                    "pods".to_owned(),
+                    "pods/status".to_owned(),
+                    "replicationcontrollers".to_owned(),
+                    "serviceaccounts".to_owned(),
+                    "services".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: read_verbs(),
+                api_groups: vec![String::new()],
+                resources: vec![
+                    "limitranges".to_owned(),
+                    "nodes".to_owned(),
+                    "persistentvolumes".to_owned(),
+                    "resourcequotas".to_owned(),
+                    "secrets".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec!["apps".to_owned()],
+                resources: vec![
+                    "controllerrevisions".to_owned(),
+                    "daemonsets".to_owned(),
+                    "deployments".to_owned(),
+                    "deployments/status".to_owned(),
+                    "replicasets".to_owned(),
+                    "replicasets/status".to_owned(),
+                    "statefulsets".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec!["discovery.k8s.io".to_owned()],
+                resources: vec!["endpointslices".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec![
+                    "batch".to_owned(),
+                    "coordination.k8s.io".to_owned(),
+                    "events.k8s.io".to_owned(),
+                    "networking.k8s.io".to_owned(),
+                    "policy".to_owned(),
+                ],
+                resources: vec![
+                    "cronjobs".to_owned(),
+                    "events".to_owned(),
+                    "ingresses".to_owned(),
+                    "jobs".to_owned(),
+                    "leases".to_owned(),
+                    "networkpolicies".to_owned(),
+                    "poddisruptionbudgets".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: read_verbs(),
+                api_groups: vec!["rbac.authorization.k8s.io".to_owned()],
+                resources: vec![
+                    "clusterrolebindings".to_owned(),
+                    "clusterroles".to_owned(),
+                    "rolebindings".to_owned(),
+                    "roles".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the `ClusterRoleBinding` binding `User("system:rk-controller-manager")`.
+#[must_use]
+pub fn controller_manager_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_CONTROLLER_MANAGER, USER_CONTROLLER_MANAGER)
 }
 
 fn is_node_graph_scoped_resource(resource: &str) -> bool {
@@ -514,6 +852,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(sa_controller_cluster_role());
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
+    roles.push(controller_manager_cluster_role());
     roles
 }
 
@@ -538,6 +877,7 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(sa_controller_cluster_role_binding());
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
+    bindings.push(controller_manager_cluster_role_binding());
     bindings
 }
 
@@ -609,9 +949,15 @@ impl BootstrapPhaseAuthorizer {
             return false;
         }
         match (res.group, res.resource, attrs.request.verb) {
-            ("", "services", "create" | "get" | "update") => {
+            ("", "services", "create" | "get" | "update")
+            | ("discovery.k8s.io", "endpointslices", "create" | "get" | "update") => {
                 attrs.request.namespace == "default"
                     && (res.name.is_empty() || res.name == "kubernetes")
+            }
+            // Removal of the stale apiserver-managed slice on a loopback-only
+            // restart: exactly `default/kubernetes`, never a collection.
+            ("discovery.k8s.io", "endpointslices", "delete") => {
+                attrs.request.namespace == "default" && res.name == "kubernetes"
             }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (
@@ -1434,6 +1780,93 @@ impl ApiserverAuthorizer for ChainAuthorizerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn role_allows(role: &ClusterRole, group: &str, resource: &str, verb: &str) -> bool {
+        role.rules.iter().flatten().any(|r| {
+            r.api_groups.iter().any(|g| g == group)
+                && r.resources.iter().any(|x| x == resource)
+                && r.verbs.iter().flatten().any(|v| v == verb)
+        })
+    }
+
+    /// coredns-stock R1 P1-5: the controller-manager role is exactly what the
+    /// enabled controllers do — Namespace cleanup can list/watch/delete
+    /// podtemplates and delete secrets; nothing gets a cluster-wide `create`
+    /// it never needs (jobs, networkpolicies, serviceaccounts, ...).
+    #[test]
+    fn controller_manager_role_is_derived_least_privilege() {
+        let role = controller_manager_cluster_role();
+        for verb in ["list", "watch", "delete", "deletecollection"] {
+            assert!(
+                role_allows(&role, "", "podtemplates", verb),
+                "podtemplates {verb}"
+            );
+        }
+        for verb in ["delete", "deletecollection", "list"] {
+            assert!(role_allows(&role, "", "secrets", verb), "secrets {verb}");
+        }
+        for (g, r) in [
+            ("batch", "jobs"),
+            ("batch", "cronjobs"),
+            ("networking.k8s.io", "networkpolicies"),
+            ("networking.k8s.io", "ingresses"),
+            ("", "serviceaccounts"),
+            ("", "secrets"),
+            ("", "namespaces"),
+            ("apps", "deployments"),
+            ("rbac.authorization.k8s.io", "roles"),
+            ("rbac.authorization.k8s.io", "clusterroles"),
+        ] {
+            assert!(
+                !role_allows(&role, g, r, "create"),
+                "unexpected create on {g}/{r}"
+            );
+        }
+        for &(g, r) in CONTROLLER_MANAGER_CREATES {
+            assert!(
+                role_allows(&role, g, r, "create"),
+                "missing create on {g}/{r}"
+            );
+        }
+        // RBAC: no write that could escalate; namespaced cleanup only.
+        for verb in ["update", "patch", "create", "escalate", "bind"] {
+            for r in [
+                "roles",
+                "rolebindings",
+                "clusterroles",
+                "clusterrolebindings",
+            ] {
+                assert!(
+                    !role_allows(&role, "rbac.authorization.k8s.io", r, verb),
+                    "{r} {verb}"
+                );
+            }
+        }
+        assert!(role_allows(
+            &role,
+            "rbac.authorization.k8s.io",
+            "roles",
+            "deletecollection"
+        ));
+        assert!(!role_allows(
+            &role,
+            "rbac.authorization.k8s.io",
+            "clusterroles",
+            "delete"
+        ));
+        // Every registry kind is watchable (GC monitors + typed informers).
+        for &(g, _, r, _, _) in rk_controller_manager::registry::BUILTIN_RESOURCES {
+            assert!(role_allows(&role, g, r, "watch"), "watch {g}/{r}");
+            assert!(role_allows(&role, g, r, "list"), "list {g}/{r}");
+        }
+        for &(g, r) in CONTROLLER_MANAGER_SUBRESOURCES {
+            assert!(role_allows(&role, g, r, "update"), "{g}/{r}");
+        }
+        assert!(
+            !CORE_CONTROLLERS.contains(&rk_controller_manager::ControllerName::ServiceAccount),
+            "the server's own default-SA controller is the single owner"
+        );
+    }
 
     #[test]
     fn chain_authorizer_adapter_forwards_explain_authz_and_rules_for() {

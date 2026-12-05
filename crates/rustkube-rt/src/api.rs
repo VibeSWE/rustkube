@@ -100,6 +100,58 @@ pub struct SandboxSpec {
     pub share_pid: bool,
 }
 
+/// Bind mount applied inside a container's mount namespace before `pivot_root`.
+///
+/// This is a **confinement contract**, never a bare host path: the launcher
+/// re-opens the source strictly descriptor-relative at launch time (also for
+/// launches pending across an rt restart):
+///
+/// 1. `source_root` must lie strictly below rt's `--volume-root` (the
+///    kubelet's pod-volumes directory); it is opened from a pinned
+///    `--volume-root` fd with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+///    RESOLVE_NO_MAGICLINKS)`, so no component may be a symlink.
+/// 2. If `root_identity` is set, the opened root must be exactly that
+///    `(st_dev, st_ino)` (the inode the kubelet pinned at volume setup).
+/// 3. `sub_path` (strictly relative, no `..`) is opened beneath the root fd
+///    with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` — or, only when
+///    `subpath_symlinks_beneath` is set (kubelet-owned atomic-writer volumes
+///    such as ConfigMap/Secret whose `..data` symlinks no container can
+///    write), `RESOLVE_BENEATH` alone, which still fails any escape with
+///    `EXDEV`.
+/// 4. The resulting `O_PATH` fd stays open and is cloned with
+///    `open_tree(OPEN_TREE_CLONE)` + `move_mount` onto a destination fd
+///    resolved with `RESOLVE_IN_ROOT` under the container rootfs fd.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MountSpec {
+    /// Absolute volume root on the host, strictly below rt's `--volume-root`.
+    pub source_root: String,
+    /// Relative path beneath `source_root` (empty = the root itself).
+    pub sub_path: String,
+    /// Absolute destination path inside the container rootfs (never `/`).
+    pub container_path: String,
+    /// Remount the bind target read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`,
+    /// inherited `nosuid`/`nodev`/`noexec` preserved), always enforced on
+    /// the pinned mount itself (also under `/dev` and `/proc`).
+    pub read_only: bool,
+    /// `sub_path` may traverse symlinks that stay beneath `source_root`
+    /// (kubelet-owned atomic-writer volumes only).
+    pub subpath_symlinks_beneath: bool,
+    /// Expected `(st_dev, st_ino)` of `source_root`. **Required** for every
+    /// launch: `None` only survives decoding of `127db85` journal/snapshot
+    /// records ([`dec_mounts_legacy`]) and is refused at create and start.
+    pub root_identity: Option<(u64, u64)>,
+}
+
+impl MountSpec {
+    /// `true` for a path-only grant decoded from a pre-confinement (`127db85`)
+    /// record: it carries no pinned `root_identity` and must be freshly
+    /// authorized by the kubelet (recreate the container) before any launch.
+    #[must_use]
+    pub fn is_legacy_unpinned(&self) -> bool {
+        self.root_identity.is_none()
+    }
+}
+
 /// Container spec (OCI-process subset the launcher applies).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainerSpec {
@@ -140,6 +192,8 @@ pub struct ContainerSpec {
     pub cpu_period_us: u32,
     /// Absolute CRI log path, strictly below rt's `--log-root`.
     pub log_path: String,
+    /// Host-to-container bind mounts (applied only in `--isolation full` with a rootfs).
+    pub mounts: Vec<MountSpec>,
 }
 
 /// Container lifecycle state.
@@ -532,8 +586,69 @@ fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
     w.bool(s.share_pid);
 }
 
-/// Encodes a container spec (also used by the journal).
+/// Encodes a container spec (also used by the journal): the base fields,
+/// then the trailing mount table in its most compact released layout
+/// ([`enc_mounts_tail`]).
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
+    enc_container_spec_fields(w, s);
+    enc_mounts_tail(w, &s.mounts);
+}
+
+/// P1-5: `true` for a **non-empty** mount table made only of path-only
+/// grants exactly as `127db85` encoded them (no `sub_path`, no
+/// `subpath_symlinks_beneath`, no `root_identity`) — i.e. what
+/// [`dec_mounts_legacy`] produces. Such a table is re-encoded in that same
+/// compact layout ([`enc_mounts_legacy`]), never grown into the tagged one.
+#[must_use]
+pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
+    !mounts.is_empty()
+        && mounts.iter().all(|m| {
+            m.root_identity.is_none() && m.sub_path.is_empty() && !m.subpath_symlinks_beneath
+        })
+}
+
+/// Encodes the exact `127db85` mount table (inverse of
+/// [`dec_mounts_legacy`]): an untagged `u32` count, then `(host_path,
+/// container_path, read_only)` per entry.
+pub fn enc_mounts_legacy(w: &mut Writer<'_>, mounts: &[MountSpec]) {
+    let nm = w.len(mounts.len());
+    for m in mounts.iter().take(nm) {
+        w.str(&m.source_root);
+        w.str(&m.container_path);
+        w.bool(m.read_only);
+    }
+}
+
+/// P1-5: the trailing mount table of a spec in the most compact layout a
+/// released rt ever wrote for it, so re-encoding a **recovered** record
+/// (replay ring, compaction) never makes it larger than it was on disk
+/// and can never push it over [`MAX_FRAME`] / the journal record limit:
+///
+/// * no mounts — nothing at all (the `722d2ae` layout; never larger than
+///   the `127db85` untagged `0` count or the tagged empty table);
+/// * a path-only `127db85` table ([`is_legacy_mount_table`]) — the exact
+///   legacy bytes (a tagged re-encode would add `1 + 6 N` bytes);
+/// * anything else — the tagged [`MOUNTS_WIRE_V1`] table.
+///
+/// [`dec_mounts_tail`] decodes all three exactly.
+pub fn enc_mounts_tail(w: &mut Writer<'_>, mounts: &[MountSpec]) {
+    if is_legacy_mount_table(mounts) {
+        enc_mounts_legacy(w, mounts);
+    } else if !mounts.is_empty() {
+        enc_mounts(w, mounts);
+    }
+}
+
+/// Version tag of the trailing mount table (see [`dec_container_spec`]).
+pub const MOUNTS_WIRE_V1: u8 = 1;
+
+/// Container spec fields up to `log_path` (the pre-mount wire format, still
+/// what base-format journals and requests carry).
+pub fn enc_container_spec_base(w: &mut Writer<'_>, s: &ContainerSpec) {
+    enc_container_spec_fields(w, s);
+}
+
+fn enc_container_spec_fields(w: &mut Writer<'_>, s: &ContainerSpec) {
     w.opt(s.id.as_ref(), enc_id);
     w.opt(s.pod_uid.as_ref(), enc_pod);
     w.str(&s.name);
@@ -555,6 +670,23 @@ pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     w.u32(s.cpu_quota_us);
     w.u32(s.cpu_period_us);
     w.str(&s.log_path);
+}
+
+/// Encodes the versioned mount table (`MOUNTS_WIRE_V1`, count, entries).
+pub fn enc_mounts(w: &mut Writer<'_>, mounts: &[MountSpec]) {
+    w.u8(MOUNTS_WIRE_V1);
+    let nm = w.len(mounts.len());
+    for m in mounts.iter().take(nm) {
+        w.str(&m.source_root);
+        w.str(&m.sub_path);
+        w.str(&m.container_path);
+        w.bool(m.read_only);
+        w.bool(m.subpath_symlinks_beneath);
+        w.opt(m.root_identity.as_ref(), |w, (dev, ino)| {
+            w.u64(*dev);
+            w.u64(*ino);
+        });
+    }
 }
 
 /// Encodes exit info (also used by the journal).
@@ -840,11 +972,95 @@ fn dec_sandbox_spec(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
     })
 }
 
-/// Decodes a container spec.
+/// Decodes a container spec whose encoding ends the enclosing buffer
+/// (`ContainerCreated` journal events, `CreateContainer` requests).
+///
+/// **Backward compatible:** payloads written before the mount table existed
+/// end cleanly right after `log_path`; with zero bytes left, `mounts`
+/// defaults to empty instead of failing with `truncated`. Any remaining
+/// bytes must be a well-formed versioned mount table.
+///
+/// # Errors
+/// Malformed input or an unknown mount-table version.
+pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
+    let mut spec = dec_container_spec_base(r)?;
+    spec.mounts = dec_mounts_tail(r.take_rest())?;
+    Ok(spec)
+}
+
+/// Runs `f` over `tail` and requires it to consume **every** byte.
+fn dec_exact<T>(
+    tail: &[u8],
+    f: impl FnOnce(&mut Reader<'_>) -> Result<T, DecodeError>,
+) -> Result<T, DecodeError> {
+    let mut r = Reader::new(tail);
+    let v = f(&mut r)?;
+    r.finish()?;
+    Ok(v)
+}
+
+/// Decodes the mount table that ends its enclosing buffer, in every layout
+/// any released rt ever wrote (P1-4 upgrade compatibility):
+///
+/// * **`722d2ae`** (pre-mount): no table at all — `tail` is empty, no mounts.
+/// * **`12500f7`+** (current): [`MOUNTS_WIRE_V1`] tag, `u32` count, entries
+///   ([`enc_mounts`]).
+/// * **`127db85`** (first mount release): an **untagged** `u32` count —
+///   written even for zero mounts — then `(host_path, container_path,
+///   read_only)` entries ([`dec_mounts_legacy`]).
+///
+/// The layout is chosen by exact trial decoding (each candidate must consume
+/// the whole tail). The two non-empty layouts can never both match: a legacy
+/// count byte equal to the tag makes the tagged count read `L << 24` from the
+/// first path length (impossible unless the length is a multiple of 256,
+/// which then leaves bytes unconsumed), and a tagged table read as legacy
+/// yields a count `>= 256` that the remaining bytes cannot hold.
+///
+/// # Errors
+/// No layout matches exactly (the tagged error is reported).
+pub fn dec_mounts_tail(tail: &[u8]) -> Result<Vec<MountSpec>, DecodeError> {
+    if tail.is_empty() {
+        return Ok(Vec::new());
+    }
+    match dec_exact(tail, dec_mounts) {
+        Ok(m) => Ok(m),
+        Err(tagged) => dec_exact(tail, dec_mounts_legacy).map_err(|_| tagged),
+    }
+}
+
+/// Decodes the exact `127db85` mount table: an untagged `u32` count, then per
+/// entry `host_path`, `container_path`, `read_only`.
+///
+/// A legacy entry is a bare **path-only** grant: it becomes a [`MountSpec`]
+/// with `source_root = host_path`, an empty `sub_path` and **no**
+/// `root_identity`, so the container inventory survives the upgrade while the
+/// mount itself can never be launched until the kubelet re-authorizes it
+/// with a fresh, identity-pinned spec ([`MountSpec::is_legacy_unpinned`]).
 ///
 /// # Errors
 /// Malformed input.
-pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
+pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
+    // Minimum entry: 2 empty strings (4-byte lengths) + 1 bool.
+    let nm = r.len(9)?;
+    let mut mounts = Vec::with_capacity(nm);
+    for _ in 0..nm {
+        mounts.push(MountSpec {
+            source_root: r.string()?,
+            sub_path: String::new(),
+            container_path: r.string()?,
+            read_only: r.bool()?,
+            subpath_symlinks_beneath: false,
+            root_identity: None,
+        });
+    }
+    Ok(mounts)
+}
+
+/// Decodes the container spec fields up to `log_path` (`mounts` empty).
+///
+/// # Errors
+/// Malformed input.
+pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
     let id = r.opt(dec_id)?;
     let pod_uid = r.opt(dec_pod)?;
     let name = r.string()?;
@@ -879,7 +1095,32 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
         cpu_quota_us: r.u32()?,
         cpu_period_us: r.u32()?,
         log_path: r.string()?,
+        mounts: Vec::new(),
     })
+}
+
+/// Decodes a versioned mount table written by [`enc_mounts`].
+///
+/// # Errors
+/// Malformed input or an unknown version.
+pub fn dec_mounts(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
+    if r.u8()? != MOUNTS_WIRE_V1 {
+        return Err(DecodeError("mount table version"));
+    }
+    // Minimum entry: 3 empty strings (4-byte lengths) + 2 bools + opt tag.
+    let nm = r.len(15)?;
+    let mut mounts = Vec::with_capacity(nm);
+    for _ in 0..nm {
+        mounts.push(MountSpec {
+            source_root: r.string()?,
+            sub_path: r.string()?,
+            container_path: r.string()?,
+            read_only: r.bool()?,
+            subpath_symlinks_beneath: r.bool()?,
+            root_identity: r.opt(|r| Ok((r.u64()?, r.u64()?)))?,
+        });
+    }
+    Ok(mounts)
 }
 
 /// Decodes exit info.
@@ -1144,6 +1385,7 @@ pub(crate) mod strategies {
                 cpu_quota_us: t.7,
                 cpu_period_us: t.8,
                 log_path: "/var/log/pods/x/0.log".into(),
+                mounts: Vec::new(),
             })
     }
 
@@ -1257,6 +1499,163 @@ pub(crate) mod strategies {
     }
 }
 
+/// Exact pre-upgrade byte fixtures produced by base commit `722d2ae` (before
+/// the mount table existed), used to prove old journals and requests still
+/// decode after the upgrade.
+#[cfg(test)]
+pub(crate) mod pre_mount_fixtures {
+    use super::ContainerSpec;
+    use crate::ids::{ContainerId, PodUid};
+
+    /// `encode_record(Record::Event(seq 7, ContainerCreated(spec())))`.
+    pub(crate) const EVENT_CREATED: &str = concat!(
+        "01070000000000000000002a36fe9c97170401050000006374722d310105000000706f642d310300",
+        "000061707003000000080000002f636f7265646e73050000002d636f6e66150000002f6574632f63",
+        "6f7265646e732f436f726566696c650100000003000000413d31010000002f140000002f72756e2f",
+        "726b2f726f6f7466732f6374722d3101fcff0000fcff000001000000fcff00000100040000000000",
+        "000000a00a000000000004000000000000000000001d0000002f7661722f6c6f672f706f64732f70",
+        "6f642d312f6374722d312e6c6f67",
+    );
+    /// `encode_record(Record::Container(Exited, log_incomplete, spec()))`
+    /// from a compacted snapshot.
+    pub(crate) const SNAPSHOT_CONTAINER: &str = concat!(
+        "0309000000000000000b000000000000001600000000000000039210000001000000000f00000001",
+        "010000000000000000210000000000000001050000006374722d310105000000706f642d31030000",
+        "0061707003000000080000002f636f7265646e73050000002d636f6e66150000002f6574632f636f",
+        "7265646e732f436f726566696c650100000003000000413d31010000002f140000002f72756e2f72",
+        "6b2f726f6f7466732f6374722d3101fcff0000fcff000001000000fcff0000010004000000000000",
+        "0000a00a000000000004000000000000000000001d0000002f7661722f6c6f672f706f64732f706f",
+        "642d312f6374722d312e6c6f6701",
+    );
+    /// `encode_frame(Request { req_id: 5, CreateContainer(spec()) })`.
+    pub(crate) const CREATE_REQUEST: &str = concat!(
+        "524b520101050000000601050000006374722d310105000000706f642d3103000000617070030000",
+        "00080000002f636f7265646e73050000002d636f6e66150000002f6574632f636f7265646e732f43",
+        "6f726566696c650100000003000000413d31010000002f140000002f72756e2f726b2f726f6f7466",
+        "732f6374722d3101fcff0000fcff000001000000fcff00000100040000000000000000a00a000000",
+        "000004000000000000000000001d0000002f7661722f6c6f672f706f64732f706f642d312f637472",
+        "2d312e6c6f67",
+    );
+
+    // Generated by the `127db85` encoders themselves (a scratch test built
+    // against that commit's sources), never hand-assembled.
+    /// Exact `127db85` `encode_record(Event(seq 7, ContainerCreated(spec())))`:
+    /// untagged `u32` mount count `0` after `log_path`.
+    pub(crate) const V127_EVENT_EMPTY: &str = concat!(
+        "01070000000000000000002a36fe9c97170401050000006374722d310105000000706f642d310300",
+        "000061707003000000080000002f636f7265646e73050000002d636f6e66150000002f6574632f63",
+        "6f7265646e732f436f726566696c650100000003000000413d31010000002f140000002f72756e2f",
+        "726b2f726f6f7466732f6374722d3101fcff0000fcff000001000000fcff00000100040000000000",
+        "000000a00a000000000004000000000000000000001d0000002f7661722f6c6f672f706f64732f70",
+        "6f642d312f6374722d312e6c6f6700000000",
+    );
+    /// Exact `127db85` event with one path-only mount ([`v127_mount`]).
+    pub(crate) const V127_EVENT_ONE: &str = concat!(
+        "01070000000000000000002a36fe9c97170401050000006374722d310105000000706f642d310300",
+        "000061707003000000080000002f636f7265646e73050000002d636f6e66150000002f6574632f63",
+        "6f7265646e732f436f726566696c650100000003000000413d31010000002f140000002f72756e2f",
+        "726b2f726f6f7466732f6374722d3101fcff0000fcff000001000000fcff00000100040000000000",
+        "000000a00a000000000004000000000000000000001d0000002f7661722f6c6f672f706f64732f70",
+        "6f642d312f6374722d312e6c6f67010000004c0000002f7661722f6c69622f726b2f6b7562656c65",
+        "742f706f64732f706f642d312f766f6c756d65732f6b756265726e657465732e696f7e636f6e6669",
+        "676d61702f636f6e6669672d766f6c756d650c0000002f6574632f636f7265646e7301",
+    );
+    /// Exact `127db85` container snapshot (Exited, `log_incomplete`): the
+    /// untagged mount count `0` sits **before** the `log_incomplete` byte.
+    pub(crate) const V127_SNAPSHOT_EMPTY: &str = concat!(
+        "0309000000000000000b0000000000000016000000000000000392100000018f0000000f00000002",
+        "010000000000000000210000000000000001050000006374722d310105000000706f642d31030000",
+        "0061707003000000080000002f636f7265646e73050000002d636f6e66150000002f6574632f636f",
+        "7265646e732f436f726566696c650100000003000000413d31010000002f140000002f72756e2f72",
+        "6b2f726f6f7466732f6374722d3101fcff0000fcff000001000000fcff0000010004000000000000",
+        "0000a00a000000000004000000000000000000001d0000002f7661722f6c6f672f706f64732f706f",
+        "642d312f6374722d312e6c6f670000000001",
+    );
+    /// Exact `127db85` container snapshot with one path-only mount.
+    pub(crate) const V127_SNAPSHOT_ONE: &str = concat!(
+        "0309000000000000000b0000000000000016000000000000000392100000018f0000000f00000002",
+        "010000000000000000210000000000000001050000006374722d310105000000706f642d31030000",
+        "0061707003000000080000002f636f7265646e73050000002d636f6e66150000002f6574632f636f",
+        "7265646e732f436f726566696c650100000003000000413d31010000002f140000002f72756e2f72",
+        "6b2f726f6f7466732f6374722d3101fcff0000fcff000001000000fcff0000010004000000000000",
+        "0000a00a000000000004000000000000000000001d0000002f7661722f6c6f672f706f64732f706f",
+        "642d312f6374722d312e6c6f67010000004c0000002f7661722f6c69622f726b2f6b7562656c6574",
+        "2f706f64732f706f642d312f766f6c756d65732f6b756265726e657465732e696f7e636f6e666967",
+        "6d61702f636f6e6669672d766f6c756d650c0000002f6574632f636f7265646e730101",
+    );
+    /// Exact `127db85` `encode_frame(Request { req_id: 5, CreateContainer(spec()) })`.
+    pub(crate) const V127_CREATE_EMPTY: &str = concat!(
+        "524b520101050000000601050000006374722d310105000000706f642d3103000000617070030000",
+        "00080000002f636f7265646e73050000002d636f6e66150000002f6574632f636f7265646e732f43",
+        "6f726566696c650100000003000000413d31010000002f140000002f72756e2f726b2f726f6f7466",
+        "732f6374722d3101fcff0000fcff000001000000fcff00000100040000000000000000a00a000000",
+        "000004000000000000000000001d0000002f7661722f6c6f672f706f64732f706f642d312f637472",
+        "2d312e6c6f6700000000",
+    );
+    /// Exact `127db85` `CreateContainer` request with one path-only mount.
+    pub(crate) const V127_CREATE_ONE: &str = concat!(
+        "524b520101050000000601050000006374722d310105000000706f642d3103000000617070030000",
+        "00080000002f636f7265646e73050000002d636f6e66150000002f6574632f636f7265646e732f43",
+        "6f726566696c650100000003000000413d31010000002f140000002f72756e2f726b2f726f6f7466",
+        "732f6374722d3101fcff0000fcff000001000000fcff00000100040000000000000000a00a000000",
+        "000004000000000000000000001d0000002f7661722f6c6f672f706f64732f706f642d312f637472",
+        "2d312e6c6f67010000004c0000002f7661722f6c69622f726b2f6b7562656c65742f706f64732f70",
+        "6f642d312f766f6c756d65732f6b756265726e657465732e696f7e636f6e6669676d61702f636f6e",
+        "6669672d766f6c756d650c0000002f6574632f636f7265646e7301",
+    );
+
+    /// The single mount the `127db85` `*_ONE` fixtures carry, as decoded:
+    /// a path-only grant without `root_identity`.
+    pub(crate) fn v127_mount() -> super::MountSpec {
+        super::MountSpec {
+            source_root:
+                "/var/lib/rk/kubelet/pods/pod-1/volumes/kubernetes.io~configmap/config-volume"
+                    .into(),
+            sub_path: String::new(),
+            container_path: "/etc/coredns".into(),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: None,
+        }
+    }
+
+    pub(crate) fn unhex(h: &str) -> Vec<u8> {
+        h.as_bytes()
+            .chunks(2)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap_or("zz"), 16).unwrap_or(0))
+            .collect()
+    }
+
+    /// The spec every fixture encodes.
+    pub(crate) fn spec() -> ContainerSpec {
+        ContainerSpec {
+            id: ContainerId::new("ctr-1"),
+            pod_uid: PodUid::new("pod-1"),
+            name: "app".into(),
+            argv: vec![
+                "/coredns".into(),
+                "-conf".into(),
+                "/etc/coredns/Corefile".into(),
+            ],
+            env: vec!["A=1".into()],
+            working_dir: "/".into(),
+            rootfs: "/run/rk/rootfs/ctr-1".into(),
+            readonly_rootfs: true,
+            uid: 65532,
+            gid: 65532,
+            groups: vec![65532],
+            no_new_privs: true,
+            capabilities: 0x400,
+            memory_max: 178_257_920,
+            pids_max: 1024,
+            cpu_quota_us: 0,
+            cpu_period_us: 0,
+            log_path: "/var/log/pods/pod-1/ctr-1.log".into(),
+            mounts: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::strategies::*;
@@ -1267,6 +1666,102 @@ mod tests {
         let mut buf = Vec::new();
         encode_frame(&mut buf, frame);
         decode_frame(&buf).unwrap()
+    }
+
+    #[test]
+    fn pre_mount_create_request_decodes_with_empty_mounts() {
+        use super::pre_mount_fixtures as fx;
+        let buf = fx::unhex(fx::CREATE_REQUEST);
+        let Frame::Request { req_id, req } = decode_frame(&buf).unwrap() else {
+            panic!("not a request");
+        };
+        assert_eq!(req_id, 5);
+        let Request::CreateContainer(spec) = req else {
+            panic!("not CreateContainer");
+        };
+        assert_eq!(*spec, fx::spec());
+        assert!(spec.mounts.is_empty());
+        // Truncated *inside* a mount table is still rejected.
+        let mut bad = buf.clone();
+        bad.push(MOUNTS_WIRE_V1);
+        assert!(decode_frame(&bad).is_err());
+        // Unknown mount-table versions are rejected, never guessed.
+        let mut bad = buf;
+        bad.extend_from_slice(&[9, 0, 0, 0, 0]);
+        assert!(decode_frame(&bad).is_err());
+    }
+
+    /// P1-4: exact `127db85` `CreateContainer` requests (untagged mount
+    /// count, even for zero mounts) decode; the path-only mount carries no
+    /// identity, so it can never be launched without fresh authorization.
+    #[test]
+    fn v127_create_requests_decode_with_unpinned_mounts() {
+        use super::pre_mount_fixtures as fx;
+        for (hex, mounts) in [
+            (fx::V127_CREATE_EMPTY, Vec::new()),
+            (fx::V127_CREATE_ONE, vec![fx::v127_mount()]),
+        ] {
+            let Frame::Request { req_id, req } = decode_frame(&fx::unhex(hex)).unwrap() else {
+                panic!("not a request");
+            };
+            assert_eq!(req_id, 5);
+            let Request::CreateContainer(spec) = req else {
+                panic!("not CreateContainer");
+            };
+            let mut want = fx::spec();
+            want.mounts = mounts;
+            assert_eq!(*spec, want);
+            assert!(spec.mounts.iter().all(MountSpec::is_legacy_unpinned));
+        }
+        // A current tagged table is never mistaken for a legacy one (and
+        // vice versa): both re-encode losslessly through `enc_mounts`.
+        let mut cur = fx::spec();
+        cur.mounts = vec![MountSpec {
+            root_identity: Some((1, 2)),
+            ..fx::v127_mount()
+        }];
+        let f = Frame::Request {
+            req_id: 5,
+            req: Request::CreateContainer(Box::new(cur)),
+        };
+        assert_eq!(rt(&f), f);
+        // Truncating a legacy table anywhere is still rejected.
+        let full = fx::unhex(fx::V127_CREATE_ONE);
+        let base = fx::unhex(fx::CREATE_REQUEST).len();
+        for cut in base + 1..full.len() {
+            assert!(decode_frame(&full[..cut]).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn mount_table_roundtrips_in_requests_and_events() {
+        let mut spec = super::pre_mount_fixtures::spec();
+        spec.mounts = vec![
+            MountSpec {
+                source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~configmap/c".into(),
+                sub_path: "Corefile".into(),
+                container_path: "/etc/coredns/Corefile".into(),
+                read_only: true,
+                subpath_symlinks_beneath: true,
+                root_identity: Some((0x803, 4242)),
+            },
+            MountSpec {
+                source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
+                container_path: "/data".into(),
+                ..MountSpec::default()
+            },
+        ];
+        let req = Frame::Request {
+            req_id: 9,
+            req: Request::CreateContainer(Box::new(spec.clone())),
+        };
+        assert_eq!(rt(&req), req);
+        let ev = Frame::Event(Event {
+            seq: 3,
+            ts_ns: 4,
+            kind: EventKind::ContainerCreated(Box::new(spec)),
+        });
+        assert_eq!(rt(&ev), ev);
     }
 
     #[test]

@@ -20,6 +20,10 @@ pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
 pub const DEFAULT_POD_CIDR: &str = "10.244.0.0/16";
 /// Default `--node-name`.
 pub const DEFAULT_NODE_NAME: &str = "rustkube-node";
+/// Default `--cluster-domain` (upstream kubelet `--cluster-domain`).
+pub const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
+/// Default `--resolv-conf` (upstream kubelet `--resolv-conf`).
+pub const DEFAULT_RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Default `--data-dir`.
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/rustkube";
 /// Default `rustkube-rt` API socket (`--runtime-socket`), aligned with
@@ -59,7 +63,14 @@ impl Ipv4Cidr {
     /// ClusterIP for a service CIDR.
     #[must_use]
     pub fn first_host(self) -> Ipv4Addr {
-        Ipv4Addr::from(u32::from(self.addr).wrapping_add(1))
+        self.nth_host(1)
+    }
+
+    /// `offset`-th host address (`network + offset`), e.g. `+10` for `kube-dns`
+    /// (`10.96.0.10` in `10.96.0.0/12`).
+    #[must_use]
+    pub fn nth_host(self, offset: u32) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr).wrapping_add(offset))
     }
 
     /// `true` if `other` lies entirely inside `self`.
@@ -243,6 +254,20 @@ pub struct ServerConfig {
     pub service_cidr: Ipv4Cidr,
     /// Pod network range assigned to the node (`spec.podCIDR`).
     pub pod_cidr: Ipv4Cidr,
+    /// Cluster DNS IP (`kube-dns` Service ClusterIP) injected into `ClusterFirst`
+    /// pods' `/etc/resolv.conf` (default: `service_cidr + 10`, e.g. `10.96.0.10`).
+    pub cluster_dns: Option<IpAddr>,
+    /// Cluster DNS domain suffix (default: `"cluster.local"`).
+    pub cluster_domain: String,
+    /// Node upstream `resolv.conf` path for `dnsPolicy: Default` pods.
+    pub resolv_conf: PathBuf,
+    /// Run the Phase-1 `rk-controller-manager` core controllers (`Deployment`,
+    /// `ReplicaSet`, `EndpointSlice`, `Namespace`, `ServiceAccount`,
+    /// `RootCaPublisher`, `GarbageCollector`) in-process.
+    pub enable_controllers: bool,
+    /// Run `rk-proxy` (`inet rustkube_proxy` nftables Service proxy) in-process
+    /// when using [`RuntimeMode::Rt`].
+    pub enable_proxy: bool,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
     /// Optional JSON-lines audit log file (in addition to the in-memory ring).
@@ -372,6 +397,11 @@ impl ServerConfig {
                 addr: Ipv4Addr::new(10, 244, 0, 0),
                 prefix: 16,
             },
+            cluster_dns: None,
+            cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
+            resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
+            enable_controllers: true,
+            enable_proxy: true,
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
             },
@@ -398,6 +428,8 @@ impl ServerConfig {
         c.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         c.metrics_bind_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         c.runtime = RuntimeMode::Fake;
+        c.enable_controllers = false;
+        c.enable_proxy = false;
         c.wal = WalTuning {
             segment_bytes: 4 << 20,
             slots: 4,
@@ -451,6 +483,36 @@ impl ServerConfig {
         self.service_cidr.first_host()
     }
 
+    /// The `kube-dns` ClusterIP injected into `ClusterFirst` pods'
+    /// `/etc/resolv.conf` (`--cluster-dns`, or `service_cidr + 10` = `10.96.0.10`).
+    #[must_use]
+    pub fn cluster_dns_ip(&self) -> IpAddr {
+        self.cluster_dns
+            .unwrap_or_else(|| IpAddr::V4(self.service_cidr.nth_host(10)))
+    }
+
+    /// Non-loopback IPv4 endpoint address published in `EndpointSlice/default/kubernetes`,
+    /// only if the apiserver listener is actually reachable on it:
+    /// `--node-ip` when the listener binds the wildcard address, otherwise the
+    /// (specific) bind address itself. Returns `None` when the server is
+    /// loopback-only (`EndpointSlice` validation forbids `127.0.0.0/8`) — a
+    /// `--node-ip` the listener does not accept on is never advertised.
+    #[must_use]
+    pub fn kubernetes_endpoint_ip(&self) -> Option<Ipv4Addr> {
+        let usable = |ip: IpAddr| match ip {
+            IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_link_local() => {
+                Some(v4)
+            }
+            _ => None,
+        };
+        let bind = self.bind_addr.ip();
+        if bind.is_unspecified() {
+            usable(self.node_ip)
+        } else {
+            usable(bind)
+        }
+    }
+
     /// Rejects configurations that can never work.
     ///
     /// # Errors
@@ -472,6 +534,13 @@ impl ServerConfig {
         }
         if self.startup_timeout.is_zero() {
             return Err(err_config("startup_timeout must be > 0"));
+        }
+        // Rendered verbatim into every pod's `/etc/resolv.conf` search line.
+        if !rk_kubelet::dns::is_valid_dns_domain(&self.cluster_domain) {
+            return Err(err_config(format!(
+                "--cluster-domain {:?} is not a valid DNS domain",
+                self.cluster_domain
+            )));
         }
         if self.service_cidr.prefix >= 31 {
             return Err(err_config("--service-cidr must hold at least two hosts"));
@@ -563,6 +632,53 @@ mod tests {
         // allocator is fixed to 10.96.0.0/12.
         c.service_cidr = "10.100.0.0/16".parse().unwrap();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn kubernetes_endpoint_ip_requires_a_reachable_listener() {
+        let mut c = ServerConfig::new("/d");
+        c.node_ip = "192.0.2.10".parse().unwrap();
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        c.bind_addr = "[::]:6443".parse().unwrap();
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        // Loopback-only listener: the node IP is NOT reachable.
+        c.bind_addr = "127.0.0.1:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        // Specific listener address: advertise exactly that.
+        c.bind_addr = "198.51.100.7:6443".parse().unwrap();
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(198, 51, 100, 7))
+        );
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        c.node_ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+    }
+
+    #[test]
+    fn validate_rejects_bad_cluster_domain() {
+        let mut c = ServerConfig::for_tests("/tmp/x");
+        for ok in ["cluster.local", "k8s.example.", "corp_x.internal"] {
+            c.cluster_domain = ok.into();
+            assert!(c.validate().is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "cluster.local\nnameserver 6.6.6.6",
+            "a b",
+            "-x.local",
+            "a..b",
+        ] {
+            c.cluster_domain = bad.into();
+            assert!(c.validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

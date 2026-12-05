@@ -160,6 +160,54 @@ fn stream_kind(k: usize) -> StreamKind {
     }
 }
 
+/// Maps a launcher record to the `Launched` handoff for `id` (P1-7): a
+/// structured setup-error report becomes the error itself.
+///
+/// # Errors
+/// The launcher's reported error, EOF / a foreign record ("exited without
+/// handoff"), or the receive error.
+pub fn launched_or_error(
+    got: io::Result<Option<launch::LauncherRecord>>,
+    id: ContainerId,
+) -> io::Result<(Msg, wire::Fds)> {
+    match got {
+        Ok(Some(launch::LauncherRecord::Msg(m, fds))) if m.op == Op::Launched && m.id == id => {
+            Ok((m, fds))
+        }
+        Ok(Some(launch::LauncherRecord::Error(e))) => {
+            Err(io::Error::other(format!("launcher setup failed: {e}")))
+        }
+        Ok(_) => Err(io::Error::other("launcher exited without handoff")),
+        Err(e) => Err(e),
+    }
+}
+
+/// P1-2: re-validates a **persisted** spec against the active `--isolation`
+/// mode before any launcher argument is built (start and exec, including
+/// containers recovered from a journal written under a stricter mode):
+/// [`launch_spec`] silently drops every field the active mode cannot apply,
+/// so a spec that needs any of them is refused instead.
+///
+/// # Errors
+/// `FailedPrecondition` naming the field and both modes.
+pub fn refuse_weaker_isolation(
+    spec: &ContainerSpec,
+    iso: Isolation,
+    what: &str,
+) -> Result<(), ApiErr> {
+    match crate::handlers::isolation_violation(spec, iso) {
+        None => Ok(()),
+        Some(field) => Err(api_err(
+            ErrorCode::FailedPrecondition,
+            format!(
+                "refusing to {what} container: its persisted {field} requires \
+                 --isolation full, but this runtime runs --isolation {}",
+                iso.as_arg()
+            ),
+        )),
+    }
+}
+
 /// Launcher flags for a container spec.
 #[must_use]
 pub fn launch_spec(
@@ -195,6 +243,23 @@ pub fn launch_spec(
         no_new_privs: spec.no_new_privs,
         caps: full.then_some(spec.capabilities),
         env: spec.env.iter().map(OsString::from).collect(),
+        volume_root: None,
+        volume_root_ident: None,
+        mounts: if full {
+            spec.mounts
+                .iter()
+                .map(|m| crate::launch::LaunchMount {
+                    source_root: PathBuf::from(&m.source_root),
+                    sub_path: m.sub_path.clone(),
+                    container_path: PathBuf::from(&m.container_path),
+                    read_only: m.read_only,
+                    subpath_symlinks_beneath: m.subpath_symlinks_beneath,
+                    root_identity: m.root_identity,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         tty: false,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),
@@ -798,16 +863,45 @@ impl Rt {
         id: ContainerId,
     ) -> io::Result<(Msg, wire::Fds)> {
         let got = if wait_readable(ours, rt::LAUNCH_TIMEOUT) {
-            wire::recv(ours)
+            launch::recv_launcher_record(ours.as_fd())
         } else {
             let _ = child.kill();
             Err(io::Error::new(io::ErrorKind::TimedOut, "launcher timeout"))
         };
-        match got {
-            Ok(Some((m, fds))) if m.op == Op::Launched && m.id == id => Ok((m, fds)),
-            Ok(_) => Err(io::Error::other("launcher exited without handoff")),
-            Err(e) => Err(e),
+        launched_or_error(got, id)
+    }
+
+    /// The pinned `--volume-root` (P1-1): established once — at startup or,
+    /// when the kubelet creates the directory lazily, at first use — and
+    /// retained; never re-opened by pathname afterwards.
+    ///
+    /// # Errors
+    /// No `--volume-root` configured, or the symlink-refusing pin failed.
+    fn pinned_volume_root(&mut self) -> Result<&launch::PinnedVolumeRoot, ApiErr> {
+        if self.volume_root_pin.is_none() {
+            let path = self.cfg.volume_root.as_deref().ok_or_else(|| {
+                api_err(
+                    ErrorCode::InvalidArgument,
+                    "mounts require rt --volume-root (none configured: bind mounts disabled)",
+                )
+            })?;
+            let pin = launch::PinnedVolumeRoot::pin(path).map_err(|e| {
+                api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("pin --volume-root: {e}"),
+                )
+            })?;
+            emit!(
+                "RK rt volume_root_pinned path={} dev={} ino={}",
+                path.display(),
+                pin.ident().0,
+                pin.ident().1
+            );
+            self.volume_root_pin = Some(pin);
         }
+        self.volume_root_pin
+            .as_ref()
+            .ok_or_else(|| api_err(ErrorCode::Internal, "volume root pin"))
     }
 
     /// Commit: the 1-record ACK lets the launcher exit (the payload is ours now).
@@ -908,6 +1002,59 @@ impl Rt {
         }
     }
 
+    /// R4 P1-1: refuses to `what` container `id` when the active
+    /// `--isolation` mode is weaker than the one it was created under (or,
+    /// under `none`, when that mode is unknown) — see
+    /// [`crate::isoledger::refuse_isolation_downgrade`]. Checked before any
+    /// launcher argument is built, for start **and** exec.
+    ///
+    /// # Errors
+    /// `FailedPrecondition`.
+    pub(crate) fn refuse_isolation_downgrade(
+        &self,
+        id: &ContainerId,
+        what: &str,
+    ) -> Result<(), ApiErr> {
+        crate::isoledger::refuse_isolation_downgrade(self.ledger_mode(id), self.cfg.isolation, what)
+    }
+
+    /// R5 P1-5: the ledger mode of the journaled instance of `id` (its
+    /// entry must carry that record's exact `created_ns`); `None` =
+    /// unknown.
+    pub(crate) fn ledger_mode(&self, id: &ContainerId) -> Option<Isolation> {
+        let created_ns = self.journal.state().containers.get(id)?.created_ns;
+        self.iso_ledger.mode_of(id, created_ns)
+    }
+
+    /// R5 P1-4: before launching `id` under an active `--isolation` mode
+    /// stronger than its ledger mode (e.g. created under `none`, started
+    /// under `full`), durably raises the ledger entry to the active mode, so
+    /// a later `--isolation none` runtime that adopts the RUNNING container
+    /// refuses to exec into it.
+    ///
+    /// # Errors
+    /// `Internal` when the ledger cannot be rewritten (nothing launched).
+    pub(crate) fn persist_active_isolation(&mut self, id: &ContainerId) -> Result<(), ApiErr> {
+        if self.cfg.isolation != Isolation::Full || self.ledger_mode(id) == Some(Isolation::Full) {
+            return Ok(());
+        }
+        let created_ns = self
+            .journal
+            .state()
+            .containers
+            .get(id)
+            .map(|c| c.created_ns)
+            .ok_or_else(|| api_err(ErrorCode::NotFound, "no such container"))?;
+        self.iso_ledger
+            .record(*id, created_ns, Isolation::Full)
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::Internal,
+                    format!("persist isolation ledger before launch: {e}"),
+                )
+            })
+    }
+
     /// `StartContainer`: launch → `Store`/`StoreAck` → epoll adoption → journal
     /// `ContainerStarted` → commit ACK to the launcher (see the module docs).
     ///
@@ -928,6 +1075,8 @@ impl Rt {
             ));
         }
         let spec = rec.spec.clone();
+        refuse_weaker_isolation(&spec, self.cfg.isolation, "launch")?;
+        self.refuse_isolation_downgrade(&id, "launch")?;
         let pod = spec
             .pod_uid
             .clone()
@@ -944,6 +1093,31 @@ impl Rt {
                 "sandbox missing or stopped",
             ));
         }
+        // R5 P1-4: the ledger records the (stronger) mode this container is
+        // about to RUN under before any launcher exists.
+        self.persist_active_isolation(&id)?;
+        // P1-1/P1-4: legacy path-only grants never launch, and every launch
+        // with mounts gets a dup of the retained `--volume-root` pin.
+        let vroot = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full {
+            None
+        } else {
+            if spec
+                .mounts
+                .iter()
+                .any(crate::api::MountSpec::is_legacy_unpinned)
+            {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION,
+                ));
+            }
+            let pin = self.pinned_volume_root()?;
+            let fd = pin
+                .fd()
+                .try_clone_to_owned()
+                .map_err(|e| api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}")))?;
+            Some((fd, pin.ident()))
+        };
         let leaf = self.leaf_for(&pod, &id);
         if let Some(l) = &leaf {
             let pod_dir = l.parent().map(PathBuf::from).unwrap_or_default();
@@ -957,7 +1131,12 @@ impl Rt {
             }
         }
         let sandbox = self.sandbox_path(&pod);
-        let ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
+        let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
+        // The launcher re-opens every mount source beneath this root (pinned fd,
+        // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
+        // launches still pending after an rt restart.
+        ls.volume_root.clone_from(&self.cfg.volume_root);
+        ls.volume_root_ident = vroot.as_ref().map(|(_, ident)| *ident);
         let t0 = Instant::now();
         let (ours, mut child) = match self.spawn_launcher("container", &ls) {
             Ok(x) => x,
@@ -966,6 +1145,15 @@ impl Rt {
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         };
+        if let Some((fd, _)) = &vroot {
+            let handoff = Msg::for_id(launch::VOLUME_ROOT_HANDOFF, id, 0);
+            if let Err(e) = wire::send(&ours, &handoff, &[fd.as_fd()]) {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "volume_root_handoff");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        }
+        drop(vroot);
         let (msg, mut fds) = match Self::await_launched(&ours, &mut child, id) {
             Ok(x) => x,
             Err(e) => {
@@ -1070,11 +1258,14 @@ impl Rt {
             .get(&id)
             .map(|r| r.spec.clone())
             .unwrap_or_default();
+        refuse_weaker_isolation(&spec, self.cfg.isolation, "exec into")?;
+        self.refuse_isolation_downgrade(&id, "exec into")?;
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf, None);
         ls.argv = argv.into_iter().map(OsString::from).collect();
         ls.tty = tty;
         ls.rootfs = None;
         ls.readonly_rootfs = false;
+        ls.mounts.clear();
         ls.limits = LeafLimits::default();
         let internal = |e: io::Error| api_err(ErrorCode::Internal, format!("exec launch: {e}"));
         let (ours, mut child) = self.spawn_launcher("exec", &ls).map_err(internal)?;
@@ -1484,5 +1675,323 @@ mod tests {
         );
         assert!(!none.readonly_rootfs);
         assert_eq!(LaunchSpec::parse(full.to_args()).unwrap(), full);
+
+        // The mount contract survives the argv round trip exactly (and is
+        // dropped entirely without full isolation).
+        let mut with_mounts = spec.clone();
+        with_mounts.mounts = vec![
+            crate::api::MountSpec {
+                source_root: "/v/pods/u/volumes/kubernetes.io~configmap/cfg".into(),
+                sub_path: "Corefile".into(),
+                container_path: "/etc/coredns/Corefile".into(),
+                read_only: true,
+                subpath_symlinks_beneath: true,
+                root_identity: Some((2049, 77)),
+            },
+            crate::api::MountSpec {
+                source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
+                sub_path: String::new(),
+                container_path: "/data".into(),
+                read_only: false,
+                subpath_symlinks_beneath: false,
+                root_identity: None,
+            },
+        ];
+        let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
+        ls.volume_root = Some("/v/pods".into());
+        assert_eq!(ls.mounts.len(), 2);
+        assert_eq!(LaunchSpec::parse(ls.to_args()).unwrap(), ls);
+        assert!(
+            launch_spec(&with_mounts, id, Isolation::None, None, None)
+                .mounts
+                .is_empty()
+        );
+    }
+
+    /// P1-2: a container persisted with full-isolation fields (rootfs,
+    /// read-only root, mounts, uid/gid/groups, capability set) is refused —
+    /// never silently launched as a host process — when its journal is
+    /// reopened under `--isolation none`; it stays `Created`.
+    #[test]
+    fn full_isolation_container_refused_after_reopen_under_none() {
+        use crate::journal::{Journal, JournalLimits};
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("isofull");
+        let pod = PodUid::new("p1").unwrap();
+        let id = ContainerId::new("c1").unwrap();
+        let full = ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/run/rk/rootfs/c1/merged".into(),
+            readonly_rootfs: true,
+            uid: 65534,
+            gid: 65534,
+            groups: vec![5],
+            capabilities: 1 << 10,
+            mounts: vec![crate::api::MountSpec {
+                source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
+                sub_path: String::new(),
+                container_path: "/data".into(),
+                read_only: false,
+                subpath_symlinks_beneath: false,
+                root_identity: Some((1, 2)),
+            }],
+            ..ContainerSpec::default()
+        };
+        // Written as a `--isolation full` rt would have journaled it.
+        for ev in [
+            EventKind::SandboxCreated(Box::new(crate::api::SandboxSpec {
+                pod_uid: pod,
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+            })),
+            EventKind::ContainerCreated(Box::new(full.clone())),
+        ] {
+            rt.append(ev).unwrap();
+        }
+        drop(rt);
+        // A new rt generation reopens that journal under `--isolation none`.
+        let (mut rt, _peer2, dir2) = crate::rt::testkit::rt("isofull-none");
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        rt.journal = Journal::open(&dir.join("journal"), JournalLimits::default())
+            .unwrap()
+            .0;
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(
+            msg.contains("rootfs") && msg.contains("--isolation full") && msg.contains("none"),
+            "{msg}"
+        );
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert_eq!(
+            rt.journal.state().containers.get(&id).unwrap().state,
+            ContainerState::Created
+        );
+        // Every isolation field on its own is enough to refuse.
+        let base = ContainerSpec {
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        };
+        assert!(refuse_weaker_isolation(&base, Isolation::None, "launch").is_ok());
+        let one: [fn(&mut ContainerSpec); 7] = [
+            |s| s.rootfs = "/r".into(),
+            |s| s.readonly_rootfs = true,
+            |s| s.mounts.push(crate::api::MountSpec::default()),
+            |s| s.uid = 1,
+            |s| s.gid = 1,
+            |s| s.groups.push(1),
+            |s| s.capabilities = 1,
+        ];
+        for f in one {
+            let mut s = base.clone();
+            f(&mut s);
+            assert!(
+                refuse_weaker_isolation(&s, Isolation::None, "launch").is_err(),
+                "{s:?}"
+            );
+            assert!(refuse_weaker_isolation(&s, Isolation::Full, "launch").is_ok());
+        }
+        assert!(refuse_weaker_isolation(&full, Isolation::Full, "launch").is_ok());
+        drop(std::fs::remove_dir_all(&dir));
+        drop(std::fs::remove_dir_all(&dir2));
+    }
+
+    /// R4 P1-1: journals `spec` in pod `p1` on a fresh `--isolation none` rt,
+    /// with `created` written to the isolation ledger first (as the creating
+    /// rt's `CreateContainer` does; `None` = a pre-ledger, legacy record), then
+    /// reopens that journal + ledger in a NEW rt generation under
+    /// `--isolation none`.
+    fn reopen_under_none(
+        tag: &str,
+        spec: &ContainerSpec,
+        created: Option<Isolation>,
+    ) -> (crate::rt::Rt, Vec<PathBuf>) {
+        use crate::journal::{Journal, JournalLimits};
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt(tag);
+        rt.append(EventKind::SandboxCreated(Box::new(
+            crate::api::SandboxSpec {
+                pod_uid: spec.pod_uid.clone().unwrap(),
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+            },
+        )))
+        .unwrap();
+        let created_ns = crate::util::now_ns();
+        if let Some(iso) = created {
+            rt.iso_ledger
+                .record(spec.id.unwrap(), created_ns, iso)
+                .unwrap();
+        }
+        rt.append_at(
+            EventKind::ContainerCreated(Box::new(spec.clone())),
+            created_ns,
+        )
+        .unwrap();
+        drop(rt);
+        let (mut rt, _peer2, dir2) = crate::rt::testkit::rt(&format!("{tag}-none"));
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        rt.journal = Journal::open(&dir.join("journal"), JournalLimits::default())
+            .unwrap()
+            .0;
+        rt.iso_ledger =
+            crate::isoledger::IsolationLedger::load_at(rt.journal.dir_fd(), rt.journal.state())
+                .unwrap();
+        (rt, vec![dir, dir2])
+    }
+
+    /// A spec with no isolation field at all: empty rootfs, uid/gid 0, no
+    /// groups, `capabilities = 0` (under `full`: drop EVERY capability).
+    fn plain_spec() -> ContainerSpec {
+        ContainerSpec {
+            id: Some(ContainerId::new("c1").unwrap()),
+            pod_uid: Some(PodUid::new("p1").unwrap()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        }
+    }
+
+    /// R4 P1-1 (a): a plain container (empty rootfs, uid/gid 0, no groups,
+    /// `capabilities = 0`) created under `--isolation full` passes every
+    /// spec-field check, yet start AND exec are refused once the runtime is
+    /// reopened under `--isolation none` (which would run it with full
+    /// capabilities and no namespaces); it stays `Created`.
+    #[test]
+    fn plain_container_created_under_full_refused_under_none() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        // The spec alone cannot tell: the field check passes under `none`.
+        assert!(refuse_weaker_isolation(&spec, Isolation::None, "launch").is_ok());
+        let (mut rt, dirs) = reopen_under_none("isoledger-full", &spec, Some(Isolation::Full));
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full), "durable");
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(
+            msg.contains("launch") && msg.contains("created under --isolation full"),
+            "{msg}"
+        );
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert_eq!(
+            rt.journal.state().containers.get(&id).unwrap().state,
+            ContainerState::Created
+        );
+        // The exec path's gate (checked before any launcher argument is built).
+        let (code, msg) = rt.refuse_isolation_downgrade(&id, "exec into").unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(
+            msg.contains("exec into") && msg.contains("--isolation full"),
+            "{msg}"
+        );
+        // The same runtime state under `full` is fine.
+        rt.cfg.isolation = Isolation::Full;
+        rt.refuse_isolation_downgrade(&id, "launch").unwrap();
+        rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
+        drop(rt);
+        for d in dirs {
+            drop(std::fs::remove_dir_all(d));
+        }
+    }
+
+    /// R4 P1-1 (b): a legacy record (journaled before the isolation ledger:
+    /// its creating mode is unknown) is refused on start and exec under
+    /// `--isolation none` — it must be recreated — while one created under
+    /// `none` itself still starts there.
+    #[test]
+    fn legacy_unknown_isolation_refused_under_none() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        let (mut rt, dirs) = reopen_under_none("isoledger-legacy", &spec, None);
+        assert_eq!(rt.ledger_mode(&id), None, "unknown");
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(msg.contains("unknown") && msg.contains("recreate"), "{msg}");
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert!(rt.refuse_isolation_downgrade(&id, "exec into").is_err());
+        rt.cfg.isolation = Isolation::Full;
+        rt.refuse_isolation_downgrade(&id, "launch").unwrap();
+        drop(rt);
+        // Created under `none`: the ledger gate passes under `none`.
+        let (rt, more) = reopen_under_none("isoledger-none", &spec, Some(Isolation::None));
+        rt.refuse_isolation_downgrade(&id, "launch").unwrap();
+        rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
+        drop(rt);
+        for d in dirs.into_iter().chain(more) {
+            drop(std::fs::remove_dir_all(d));
+        }
+    }
+
+    /// R5 P1-4: a container created under `--isolation none` and started
+    /// under `--isolation full` has its ledger entry raised to `full`
+    /// BEFORE anything is launched, so a later `--isolation none` runtime
+    /// (which would adopt the running container) refuses to exec into it.
+    #[test]
+    fn start_under_full_raises_ledger_before_launch() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        let (mut rt, dirs) = reopen_under_none("isoledger-raise", &spec, Some(Isolation::None));
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::None));
+        rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
+        // Start under `full`. Make every launch step after the ledger write
+        // fail (the `--cgroup-parent` is a regular file), so nothing runs.
+        rt.cfg.isolation = Isolation::Full;
+        std::fs::write(&rt.cfg.cgroup_parent, b"not a directory").unwrap();
+        let res = rt.start_container(id);
+        assert!(res.is_err(), "launch must fail in this fixture: {res:?}");
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full), "raised first");
+        // Reopen the same journal + ledger under `--isolation none`.
+        let jdir = dirs.first().unwrap().join("journal");
+        drop(rt);
+        let (mut rt, _peer, more) = crate::rt::testkit::rt("isoledger-raise-none");
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        rt.journal = crate::journal::Journal::open(&jdir, crate::journal::JournalLimits::default())
+            .unwrap()
+            .0;
+        rt.iso_ledger =
+            crate::isoledger::IsolationLedger::load_at(rt.journal.dir_fd(), rt.journal.state())
+                .unwrap();
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full), "durable");
+        let (code, msg) = rt.refuse_isolation_downgrade(&id, "exec into").unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(
+            msg.contains("exec into") && msg.contains("--isolation full"),
+            "{msg}"
+        );
+        // `none` start never raises (or lowers) the entry.
+        rt.persist_active_isolation(&id).unwrap();
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full));
+        drop(rt);
+        for d in dirs.into_iter().chain([more]) {
+            drop(std::fs::remove_dir_all(d));
+        }
+    }
+
+    /// P1-7: a launcher's structured setup error is surfaced verbatim; only
+    /// a bare EOF / foreign record is "exited without handoff".
+    #[test]
+    fn launcher_setup_errors_are_surfaced() {
+        let id = ContainerId::new("c1").unwrap();
+        let rep = launch::LauncherRecord::Error(
+            "container setup failed: open mount source: ELOOP (RESOLVE_NO_SYMLINKS)".into(),
+        );
+        let e = launched_or_error(Ok(Some(rep)), id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("launcher setup failed") && e.contains("RESOLVE_NO_SYMLINKS"),
+            "{e}"
+        );
+        let e = launched_or_error(Ok(None), id).unwrap_err().to_string();
+        assert!(e.contains("without handoff"), "{e}");
+        let other = ContainerId::new("c2").unwrap();
+        let rec =
+            launch::LauncherRecord::Msg(Msg::for_id(Op::Launched, other, 1), wire::Fds::default());
+        assert!(launched_or_error(Ok(Some(rec)), id).is_err());
+        let rec =
+            launch::LauncherRecord::Msg(Msg::for_id(Op::Launched, id, 1), wire::Fds::default());
+        assert_eq!(launched_or_error(Ok(Some(rec)), id).unwrap().0.pid, 1);
     }
 }
