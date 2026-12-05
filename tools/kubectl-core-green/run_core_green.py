@@ -28,6 +28,7 @@ import ctypes
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import re
 import select
@@ -1690,7 +1691,7 @@ def compare_transcript_against_k3s(
             continue
 
         if s_act.get("status") == "skip":
-            reason = str(s_act.get("reason") or s_act.get("skip_reason") or "").strip()
+            reason = str(s_act.get("reason") or s_act.get("skip_reason") or "")
             expected_reason = allowed_skips.get(sid)
             if expected_reason is not None and reason == expected_reason:
                 skipped_profile += 1
@@ -1959,40 +1960,174 @@ class _LiveHarness:
 def _validate_discovery_exit_code(
     rc: int,
     err_text: str,
+    expected_slots: list[str],
     slot_docs: dict[str, dict[str, Any]],
     slot_results: dict[str, GoldenGroupResult],
+    summary_path: Path,
 ) -> list[str]:
-    """Validate `skew-harness run --group discovery` subprocess exit code without ignoring failures."""
-    if rc == 0:
-        return []
-    if rc != 1:
+    """Validate `skew-harness run --group discovery` exit code against finalized `summary.json`."""
+    if rc not in (0, 1):
         return [f"skew-harness discovery exited {rc} (expected 0 or validated 1): {err_text.strip()[-300:]}"]
 
-    # rc == 1 is ONLY permitted if every slot transcript exists, passed our strict
-    # comparator with 0 unexpected diffs, had 0 prepare/cleanup errors, AND every
-    # non-pass step in every transcript is in DISCOVERY_PROJECTED_UNSERVED_GA_STEP_IDS
-    # (with at least one such expected failure explaining rc == 1).
-    if not slot_docs or any(r.status != "PASS" for r in slot_results.values()):
+    if not expected_slots or len(expected_slots) != len(set(expected_slots)):
+        return [f"skew-harness discovery: invalid expected_slots={expected_slots!r}"]
+
+    expected_slot_set = set(expected_slots)
+    if set(slot_docs.keys()) != expected_slot_set or set(slot_results.keys()) != expected_slot_set:
+        missing_docs = sorted(expected_slot_set - set(slot_docs.keys()))
+        missing_res = sorted(expected_slot_set - set(slot_results.keys()))
         return [
-            f"skew-harness discovery exited 1 with failing comparator result(s): {err_text.strip()[-300:]}"
+            f"skew-harness discovery incomplete slot coverage (rc={rc}): "
+            f"missing_docs={missing_docs} missing_results={missing_res}"
         ]
+
+    if any(r.status != "PASS" for r in slot_results.values()):
+        return [
+            f"skew-harness discovery exited {rc} with failing comparator result(s): {err_text.strip()[-300:]}"
+        ]
+
+    if not summary_path.is_file():
+        return [
+            f"skew-harness discovery missing finalized summary.json at {summary_path} (rc={rc}): "
+            f"{err_text.strip()[-300:]}"
+        ]
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return [f"skew-harness discovery failed to parse summary.json at {summary_path} (rc={rc}): {exc}"]
+
+    if not isinstance(summary, dict):
+        return [f"skew-harness discovery summary.json root must be an object (got {type(summary).__name__})"]
+    if summary.get("interrupted_by"):
+        return [f"skew-harness discovery summary.json reports interruption: {summary.get('interrupted_by')!r}"]
+    if summary.get("cleanup_errors"):
+        return [f"skew-harness discovery summary.json reports cleanup_errors: {summary.get('cleanup_errors')!r}"]
+    if summary.get("golden_diffs_unattributed"):
+        return [
+            "skew-harness discovery summary.json reports unattributed golden diffs: "
+            f"{summary.get('golden_diffs_unattributed')!r}"
+        ]
+
+    raw_results = summary.get("results")
+    if not isinstance(raw_results, list):
+        return ["skew-harness discovery summary.json missing 'results' list"]
+    if len(raw_results) != len(expected_slot_set):
+        return [
+            f"skew-harness discovery summary.json has {len(raw_results)} result entries "
+            f"(expected {len(expected_slot_set)} for slots {expected_slots})"
+        ]
+
+    summary_by_slot: dict[str, dict[str, Any]] = {}
+    for entry in raw_results:
+        if not isinstance(entry, dict):
+            return ["skew-harness discovery summary.json contains non-object result entry"]
+        if entry.get("group") != "discovery":
+            return [
+                f"skew-harness discovery summary.json entry has unexpected group={entry.get('group')!r} "
+                "(expected 'discovery')"
+            ]
+        client_id = entry.get("client")
+        if not isinstance(client_id, str) or not client_id.startswith("kubectl-"):
+            return [f"skew-harness discovery summary.json entry has invalid client={client_id!r}"]
+        slot = client_id[len("kubectl-") :]
+        if slot not in expected_slot_set:
+            return [f"skew-harness discovery summary.json entry has unexpected slot {slot!r}"]
+        if slot in summary_by_slot:
+            return [f"skew-harness discovery summary.json contains duplicate entry for slot {slot!r}"]
+        if entry.get("cleanup_errors"):
+            return [f"skew-harness discovery/kubectl-{slot} summary.json reports cleanup_errors"]
+        if entry.get("golden_diffs"):
+            return [f"skew-harness discovery/kubectl-{slot} summary.json reports golden_diffs"]
+        summary_by_slot[slot] = entry
+
+    if set(summary_by_slot.keys()) != expected_slot_set:
+        missing = sorted(expected_slot_set - set(summary_by_slot.keys()))
+        return [f"skew-harness discovery summary.json missing slot entries: {missing}"]
+
     saw_expected_unserved_fail = False
-    for slot, doc in slot_docs.items():
+    for slot in expected_slots:
+        doc = slot_docs[slot]
+        s_entry = summary_by_slot[slot]
         if doc.get("error") or doc.get("cleanup_errors"):
-            return [f"skew-harness discovery/kubectl-{slot} exited 1 with prepare/cleanup error"]
-        for step in doc.get("steps") or []:
+            return [f"skew-harness discovery/kubectl-{slot} exited {rc} with prepare/cleanup error"]
+        steps = doc.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return [f"skew-harness discovery/kubectl-{slot} transcript missing non-empty steps list"]
+        pass_count = 0
+        fail_count = 0
+        skip_count = 0
+        for step in steps:
+            if not isinstance(step, dict):
+                return [f"skew-harness discovery/kubectl-{slot} transcript contains non-object step"]
             st = step.get("status")
             sid = str(step.get("id", ""))
-            if st == "fail":
+            if st == "pass":
+                pass_count += 1
+            elif st == "skip":
+                skip_count += 1
+            elif st == "fail":
                 if sid not in DISCOVERY_PROJECTED_UNSERVED_GA_STEP_IDS:
                     return [
-                        f"skew-harness discovery/kubectl-{slot} exited 1 due to unexpected failing step {sid!r}"
+                        f"skew-harness discovery/kubectl-{slot} exited {rc} due to unexpected failing step {sid!r}"
                     ]
+                fail_count += 1
                 saw_expected_unserved_fail = True
-    if not saw_expected_unserved_fail:
+            else:
+                return [
+                    f"skew-harness discovery/kubectl-{slot} step {sid!r} has unexpected status {st!r}"
+                ]
+
+        derived_status = "FAIL" if fail_count > 0 else ("SKIP" if pass_count == 0 else "PASS")
+        if derived_status == "SKIP":
+            return [f"skew-harness discovery/kubectl-{slot} had 0 passing steps"]
+
+        if doc.get("status") != derived_status:
+            return [
+                f"skew-harness discovery/kubectl-{slot} transcript status={doc.get('status')!r} "
+                f"disagrees with step statuses (expected {derived_status!r})"
+            ]
+        expected_counts = {"pass": pass_count, "fail": fail_count, "skip": skip_count}
+        doc_counts = doc.get("counts")
+        if (
+            not isinstance(doc_counts, dict)
+            or set(doc_counts.keys()) != set(expected_counts.keys())
+            or any(type(doc_counts.get(k)) is not int or doc_counts[k] != v for k, v in expected_counts.items())
+        ):
+            return [
+                f"skew-harness discovery/kubectl-{slot} transcript counts={doc_counts!r} "
+                f"disagree with steps (expected {expected_counts!r})"
+            ]
+        if s_entry.get("status") != derived_status:
+            return [
+                f"skew-harness discovery/kubectl-{slot} summary.json status={s_entry.get('status')!r} "
+                f"disagrees with transcript status {derived_status!r}"
+            ]
+        for key, exp_val in expected_counts.items():
+            got_val = s_entry.get(key)
+            if type(got_val) is not int or got_val != exp_val:
+                return [
+                    f"skew-harness discovery/kubectl-{slot} summary.json count {key!r}={got_val!r} "
+                    f"disagrees with transcript ({exp_val})"
+                ]
+        doc_client = doc.get("client")
+        if isinstance(doc_client, dict) and isinstance(doc_client.get("version"), str):
+            if s_entry.get("version") != doc_client["version"]:
+                return [
+                    f"skew-harness discovery/kubectl-{slot} summary.json version={s_entry.get('version')!r} "
+                    f"disagrees with transcript version {doc_client['version']!r}"
+                ]
+
+    expected_overall = "FAIL" if saw_expected_unserved_fail else "PASS"
+    expected_rc = 1 if saw_expected_unserved_fail else 0
+    if summary.get("overall") != expected_overall:
         return [
-            f"skew-harness discovery exited 1 with no expected unserved-GA-group step failure: "
-            f"{err_text.strip()[-300:]}"
+            f"skew-harness discovery summary.json overall={summary.get('overall')!r} "
+            f"(expected {expected_overall!r})"
+        ]
+    if rc != expected_rc:
+        return [
+            f"skew-harness discovery exited {rc} but finalized summary.json/transcripts require "
+            f"exit code {expected_rc} (overall={expected_overall}): {err_text.strip()[-300:]}"
         ]
     return []
 
@@ -2081,6 +2216,8 @@ def run_k3s_golden_diff(
                             "--out",
                             str(out_dir),
                         ]
+                        summary_path = out_dir / "summary.json"
+                        summary_path.unlink(missing_ok=True)
                         rc, _out, err_text = run_supervised_cmd(
                             sup,
                             cmd,
@@ -2127,7 +2264,16 @@ def run_k3s_golden_diff(
                             slot_results[slot] = res
 
                         if g.name == "discovery":
-                            errors.extend(_validate_discovery_exit_code(rc, err_text, slot_docs, slot_results))
+                            errors.extend(
+                                _validate_discovery_exit_code(
+                                    rc,
+                                    err_text,
+                                    slots,
+                                    slot_docs,
+                                    slot_results,
+                                    summary_path,
+                                )
+                            )
                         elif rc != 0:
                             errors.append(
                                 f"skew-harness {g.name} ({profile}) exited {rc}: {err_text.strip()[-300:]}"
@@ -2339,8 +2485,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
 
-    if args.group_timeout <= 0:
-        print(f"ERROR: --group-timeout must be > 0 (got {args.group_timeout})", file=sys.stderr)
+    if not (math.isfinite(args.group_timeout) and args.group_timeout > 0):
+        print(f"ERROR: --group-timeout must be finite and > 0 (got {args.group_timeout})", file=sys.stderr)
         return 2
 
     versions = skew_install.load_versions()

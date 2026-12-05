@@ -293,12 +293,180 @@ class TestCoreGreenOffline(unittest.TestCase):
         self.assertEqual(res2.status, "FAIL")
         self.assertTrue(any("api-resources-core" in d for d in res2.unexpected_diffs), res2.unexpected_diffs)
 
-        # Discovery subprocess exit code validation must reject rc=2 and unexplained rc=1.
-        self.assertTrue(rcg._validate_discovery_exit_code(2, "boom", {}, {}))
-        pass_res = rcg.GoldenGroupResult("discovery", "1.37", "PASS", 38, 38, 29, 0, 0, 9, 0)
-        self.assertTrue(rcg._validate_discovery_exit_code(1, "unexplained", {"1.37": exp_doc}, {"1.37": pass_res}))
-        # rc=1 with failing crd-create MUST fail exit code validation even if passed artificially.
-        self.assertTrue(rcg._validate_discovery_exit_code(1, "crd fail", {"1.37": act_doc}, {"1.37": pass_res}))
+        # Discovery subprocess exit code validation must reject rc=2, unexplained rc=1, and unexpected failing steps.
+        with tempfile.TemporaryDirectory(prefix="rk-core-green-disc-") as td:
+            missing_summary = Path(td) / "summary.json"
+            pass_res = rcg.GoldenGroupResult("discovery", "1.37", "PASS", 38, 38, 29, 0, 0, 9, 0)
+            self.assertTrue(
+                rcg._validate_discovery_exit_code(2, "boom", ["1.37"], {}, {}, missing_summary)
+            )
+            valid_pass_summary = Path(td) / "summary_pass.json"
+            valid_pass_summary.write_text(
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "group": "discovery",
+                                "client": "kubectl-1.37",
+                                "version": FAKE_VERSIONS["kubectl"]["1.37"]["version"],
+                                "status": "PASS",
+                                "pass": len(exp_doc["steps"]),
+                                "fail": 0,
+                                "skip": 0,
+                            }
+                        ],
+                        "overall": "PASS",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                rcg._validate_discovery_exit_code(
+                    1, "unexplained", ["1.37"], {"1.37": exp_doc}, {"1.37": pass_res}, valid_pass_summary
+                )
+            )
+            # rc=1 with failing crd-create MUST fail exit code validation even if passed artificially.
+            crd_fail_doc = copy.deepcopy(act_doc)
+            crd_fail_doc["status"] = "FAIL"
+            crd_fail_doc["counts"] = {"pass": len(crd_fail_doc["steps"]) - 1, "fail": 1, "skip": 0}
+            crd_fail_summary = Path(td) / "summary_crd_fail.json"
+            crd_fail_summary.write_text(
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "group": "discovery",
+                                "client": "kubectl-1.37",
+                                "version": FAKE_VERSIONS["kubectl"]["1.37"]["version"],
+                                "status": "FAIL",
+                                "pass": len(crd_fail_doc["steps"]) - 1,
+                                "fail": 1,
+                                "skip": 0,
+                            }
+                        ],
+                        "overall": "FAIL",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                rcg._validate_discovery_exit_code(
+                    1, "crd fail", ["1.37"], {"1.37": crd_fail_doc}, {"1.37": pass_res}, crd_fail_summary
+                )
+            )
+
+    def test_p1_2_r3_discovery_exit_code_requires_finalized_summary_and_exact_rc(self) -> None:
+        all_slots = ["1.36", "1.37", "1.38"]
+
+        def _build_fixture(*, with_unserved_ga_fail: bool) -> tuple[dict[str, dict], dict[str, rcg.GoldenGroupResult], dict]:
+            slot_docs: dict[str, dict] = {}
+            slot_results: dict[str, rcg.GoldenGroupResult] = {}
+            summary_results: list[dict] = []
+            for slot in all_slots:
+                doc = json.loads(
+                    (rcg.DEFAULT_K3S_GOLDEN_DIR / "discovery" / f"kubectl-{slot}.json").read_text(encoding="utf-8")
+                )
+                doc["profile"] = "apiserver"
+                fail_count = 0
+                if with_unserved_ga_fail:
+                    for step in doc["steps"]:
+                        if step["id"] == "explain-api-version":
+                            step["status"] = "fail"
+                            step["rc"] = 1
+                            fail_count += 1
+                            break
+                pass_count = len(doc["steps"]) - fail_count
+                slot_status = "FAIL" if fail_count > 0 else "PASS"
+                doc["status"] = slot_status
+                doc["counts"] = {"pass": pass_count, "fail": fail_count, "skip": 0}
+                slot_docs[slot] = doc
+                slot_results[slot] = rcg.GoldenGroupResult(
+                    "discovery", slot, "PASS", len(doc["steps"]), len(doc["steps"]), pass_count, 0, 0, 9, 0
+                )
+                summary_results.append(
+                    {
+                        "group": "discovery",
+                        "graph_node": "test-kubectl-discovery",
+                        "client": f"kubectl-{slot}",
+                        "version": FAKE_VERSIONS["kubectl"][slot]["version"],
+                        "status": slot_status,
+                        "pass": pass_count,
+                        "fail": fail_count,
+                        "skip": 0,
+                        "seconds": 1.2,
+                    }
+                )
+            summary = {
+                "harness": "kubectl-skew-harness/1",
+                "profile": "apiserver",
+                "results": summary_results,
+                "overall": "FAIL" if with_unserved_ga_fail else "PASS",
+            }
+            return slot_docs, slot_results, summary
+
+        with tempfile.TemporaryDirectory(prefix="rk-core-green-disc-r3-") as td:
+            td_path = Path(td)
+            fail_docs, fail_results, fail_summary = _build_fixture(with_unserved_ga_fail=True)
+            pass_docs, pass_results, pass_summary = _build_fixture(with_unserved_ga_fail=False)
+
+            # (a) Missing or truncated/incomplete summary.json with rc == 1 MUST FAIL closed.
+            missing_path = td_path / "missing-summary.json"
+            errs_missing = rcg._validate_discovery_exit_code(
+                1, "crash during finalization", all_slots, fail_docs, fail_results, missing_path
+            )
+            self.assertTrue(errs_missing, "missing summary.json with rc=1 must fail closed")
+
+            truncated_path = td_path / "truncated-summary.json"
+            truncated_path.write_text('{"results": [{"group": "discovery"', encoding="utf-8")
+            errs_trunc = rcg._validate_discovery_exit_code(
+                1, "oserror mid-write", all_slots, fail_docs, fail_results, truncated_path
+            )
+            self.assertTrue(errs_trunc, "truncated summary.json with rc=1 must fail closed")
+
+            incomplete_summary = copy.deepcopy(fail_summary)
+            incomplete_summary["results"] = incomplete_summary["results"][:2]
+            incomplete_path = td_path / "incomplete-summary.json"
+            incomplete_path.write_text(json.dumps(incomplete_summary), encoding="utf-8")
+            errs_incomplete = rcg._validate_discovery_exit_code(
+                1, "partial summary", all_slots, fail_docs, fail_results, incomplete_path
+            )
+            self.assertTrue(errs_incomplete, "incomplete summary.json (2/3 slots) with rc=1 must fail closed")
+
+            # (b) rc == 0 with an expected failing discovery step MUST FAIL closed.
+            fail_summary_path = td_path / "valid-fail-summary.json"
+            fail_summary_path.write_text(json.dumps(fail_summary), encoding="utf-8")
+            errs_rc0_on_fail = rcg._validate_discovery_exit_code(
+                0, "", all_slots, fail_docs, fail_results, fail_summary_path
+            )
+            self.assertTrue(errs_rc0_on_fail, "rc=0 with expected failing discovery step must fail closed")
+
+            # Even if summary.json falsely claims PASS while transcript has failing step, MUST FAIL closed.
+            lying_summary_path = td_path / "lying-summary.json"
+            lying_summary_path.write_text(json.dumps(pass_summary), encoding="utf-8")
+            errs_lying = rcg._validate_discovery_exit_code(
+                0, "", all_slots, fail_docs, fail_results, lying_summary_path
+            )
+            self.assertTrue(errs_lying, "summary.json disagreeing with transcript failing step must fail closed")
+
+            # (c) rc == 1 with complete valid summary.json agreeing with expected unserved-GA failure PASSES.
+            errs_valid_fail = rcg._validate_discovery_exit_code(
+                1, "", all_slots, fail_docs, fail_results, fail_summary_path
+            )
+            self.assertEqual(errs_valid_fail, [], f"expected rc=1 with valid unserved-GA summary to pass: {errs_valid_fail}")
+
+            # (d) rc == 0 with complete valid summary.json where all 3 slots passed PASSES.
+            pass_summary_path = td_path / "valid-pass-summary.json"
+            pass_summary_path.write_text(json.dumps(pass_summary), encoding="utf-8")
+            errs_valid_pass = rcg._validate_discovery_exit_code(
+                0, "", all_slots, pass_docs, pass_results, pass_summary_path
+            )
+            self.assertEqual(errs_valid_pass, [], f"expected rc=0 with all-pass summary to pass: {errs_valid_pass}")
+
+            # Also verify rc == 1 when all slots passed cleanly in summary.json FAILS closed.
+            errs_rc1_on_pass = rcg._validate_discovery_exit_code(
+                1, "unexpected fail", all_slots, pass_docs, pass_results, pass_summary_path
+            )
+            self.assertTrue(errs_rc1_on_pass, "rc=1 when all slots passed cleanly must fail closed")
 
     def test_p1_3_frozen_skip_allowlist_rejects_non_allowlisted_crud_skip(self) -> None:
         # P1-3: Mutating real CRUD `gc-dependent-collected` to a `profile lacks: nodes` skip MUST FAIL!
@@ -332,6 +500,27 @@ class TestCoreGreenOffline(unittest.TestCase):
         res_reason = rcg.compare_transcript_against_k3s("crud", "1.37", exp_doc, act_bad_reason, profile="control-plane")
         self.assertEqual(res_reason.status, "FAIL")
         self.assertTrue(any("grace-pod-create" in d and "unexpected skip reason" in d for d in res_reason.unexpected_diffs))
+
+        # P2-1: Leading/trailing whitespace in a skip reason MUST fail strict exact-match validation.
+        for padded_reason in (
+            " profile lacks: nodes",
+            "profile lacks: nodes ",
+            " profile lacks: nodes ",
+            "profile lacks: nodes\n",
+        ):
+            act_ws = copy.deepcopy(exp_doc)
+            act_ws["profile"] = "control-plane"
+            for step in act_ws["steps"]:
+                if step["id"] == "grace-pod-create":
+                    step["status"] = "skip"
+                    step["reason"] = padded_reason
+                    break
+            res_ws = rcg.compare_transcript_against_k3s("crud", "1.37", exp_doc, act_ws, profile="control-plane")
+            self.assertEqual(res_ws.status, "FAIL", f"padded skip reason {padded_reason!r} must fail")
+            self.assertTrue(
+                any("grace-pod-create" in d and "unexpected skip reason" in d for d in res_ws.unexpected_diffs),
+                res_ws.unexpected_diffs,
+            )
 
         # Legitimate frozen allowlisted skip (`grace-pod-create` with `profile lacks: nodes`) PASSES!
         act_ok = copy.deepcopy(exp_doc)
@@ -659,6 +848,29 @@ class TestCoreGreenOffline(unittest.TestCase):
 
             self.assertEqual(rc, 128 + signal.SIGTERM)
             self.assertFalse(report_path.exists())
+
+    def test_p2_2_group_timeout_rejects_nan_and_inf(self) -> None:
+        for bad_arg in ("nan", "NaN", "inf", "-inf", "0", "-5"):
+            self.assertEqual(
+                rcg.main([f"--group-timeout={bad_arg}"]),
+                2,
+                f"--group-timeout={bad_arg!r} must be rejected with exit code 2",
+            )
+
+        prev = os.environ.get("RK_CORE_GREEN_GROUP_TIMEOUT_S")
+        try:
+            for bad_env in ("nan", "inf", "-inf", "0", "-1"):
+                os.environ["RK_CORE_GREEN_GROUP_TIMEOUT_S"] = bad_env
+                self.assertEqual(
+                    rcg.main([]),
+                    2,
+                    f"RK_CORE_GREEN_GROUP_TIMEOUT_S={bad_env!r} must be rejected with exit code 2",
+                )
+        finally:
+            if prev is None:
+                os.environ.pop("RK_CORE_GREEN_GROUP_TIMEOUT_S", None)
+            else:
+                os.environ["RK_CORE_GREEN_GROUP_TIMEOUT_S"] = prev
 
     def test_run_sh_help_under_pythonoptimize(self) -> None:
         env = dict(os.environ)
