@@ -124,6 +124,9 @@ pub struct RtConfig {
     pub cgroup_parent: PathBuf,
     /// Base for default log paths (`--log-root`).
     pub log_root: PathBuf,
+    /// Authorized pod-volumes root (`--volume-root`): every bind-mount
+    /// `source_root` must lie strictly below it. `None` disables mounts.
+    pub volume_root: Option<PathBuf>,
     /// API uid allow-list (`--allow-uid`, repeatable; default: own uid).
     pub allow_uids: Vec<u32>,
     /// CRI log rotation (`--max-log-size`, `--max-log-files`).
@@ -155,6 +158,7 @@ impl RtConfig {
             isolation: Isolation::Full,
             cgroup_parent: PathBuf::from(DEFAULT_CGROUP_PARENT),
             log_root: PathBuf::from("/var/log/pods"),
+            volume_root: None,
             allow_uids: Vec::new(),
             rotation: RotationPolicy {
                 max_size: 10 * 1024 * 1024,
@@ -191,6 +195,15 @@ impl RtConfig {
             }
             "--cgroup-parent" => self.cgroup_parent = PathBuf::from(v),
             "--log-root" => self.log_root = PathBuf::from(v),
+            "--volume-root" => {
+                let p = PathBuf::from(v);
+                if !crate::ids::is_normalized_absolute(&p) || p == Path::new("/") {
+                    return Err(bad(
+                        "--volume-root must be a normalized absolute non-root path",
+                    ));
+                }
+                self.volume_root = Some(p);
+            }
             "--allow-uid" => self
                 .allow_uids
                 .push(u32::try_from(n("bad --allow-uid")?).map_err(|_| bad("uid"))?),

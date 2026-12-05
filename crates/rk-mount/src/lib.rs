@@ -44,8 +44,9 @@ pub use mount::{
     mount_id, mount_tmpfs,
 };
 pub use resolve::{
-    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, open_beneath, open_in_root,
-    resolve_internal_in_root, resolve_subpath_beneath, validate_relative_path,
+    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, open_beneath,
+    open_beneath_no_symlinks, open_in_root, resolve_internal_in_root, resolve_subpath_beneath,
+    resolve_subpath_beneath_strict, validate_relative_path,
 };
 pub use tree::remove_tree_at;
 

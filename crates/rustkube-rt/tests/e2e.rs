@@ -343,6 +343,133 @@ fn ec2_rootfs_identity_exec() {
     println!("RK e2e rootfs_exec ok");
 }
 
+/// P0-1 / P1-1 / P1-2: real bind mounts through the `MountSpec` confinement
+/// contract. Read-only binds under `/dev` (`/dev/shm/ro-vol`, `/dev/ro-cfg`)
+/// stay read-only with **and** without `readOnlyRootFilesystem` (the
+/// read-only-root loop skips the `/dev` tree, so they must be enforced on the
+/// pinned mount itself); a read-write volume stays writable under a read-only
+/// root; a `sub_path` symlink planted in a shared writable volume (pointing at
+/// a host directory) is rejected at launch time and nothing of the host is
+/// mounted.
+fn volume_bind_mounts() {
+    use rustkube_rt::api::MountSpec;
+    use std::os::unix::fs::MetadataExt;
+    let vroot = std::env::temp_dir()
+        .join(format!("rk-rt-vols-{}", std::process::id()))
+        .join("pods");
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("vols", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let ro_vol = vroot.join("u1/volumes/kubernetes.io~configmap/cfg");
+    let rw_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/data");
+    let host_secret = s.dir.join("host-secret");
+    for d in [&ro_vol, &rw_vol, &host_secret] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    std::fs::write(ro_vol.join("Corefile"), b".:53 {}\n").unwrap();
+    std::fs::write(host_secret.join("token"), b"host-only\n").unwrap();
+    std::os::unix::fs::symlink(&host_secret, rw_vol.join("escape")).unwrap();
+    let ident = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        Some((m.dev(), m.ino()))
+    };
+    let mount = |src: &Path, sub: &str, dst: &str, ro: bool| MountSpec {
+        source_root: src.to_string_lossy().into_owned(),
+        sub_path: sub.into(),
+        container_path: dst.into(),
+        read_only: ro,
+        subpath_symlinks_beneath: false,
+        root_identity: ident(src),
+    };
+    let pod = Stack::sandbox(&mut c, "pv", "vols-host");
+    let script = "for p in /dev/shm/ro-vol/Corefile /dev/ro-cfg/Corefile /opt/cfg/Corefile; do \
+        test -r $p && echo read-ok:$p; echo x >> $p 2>/dev/null && echo WRITABLE:$p || echo ro:$p; done; \
+        echo hi > /data/rw-probe && echo rw-data-ok; exit 0";
+    for (tag, readonly) in [("vro", true), ("vrw", false)] {
+        let id = s.run_sh(&mut c, &pod, tag, script, |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.readonly_rootfs = readonly;
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+            sp.mounts = vec![
+                mount(&ro_vol, "", "/dev/shm/ro-vol", true),
+                mount(&ro_vol, "", "/dev/ro-cfg", true),
+                mount(&ro_vol, "", "/opt/cfg", true),
+                mount(&rw_vol, "", "/data", false),
+            ];
+        });
+        let e = exit_of(&wait_exit(&mut ev, id, Duration::from_secs(10)));
+        Stack::wait_log(&mut c, id, "rw-data-ok");
+        let text = std::fs::read_to_string(c.container_status(id).unwrap().log_path).unwrap();
+        println!(
+            "RK e2e volume_bind_mounts readonly_rootfs={readonly} exit={} log:\n{text}",
+            e.code
+        );
+        assert_eq!(e.code, 0);
+        assert!(
+            !text.contains("WRITABLE"),
+            "readonly_rootfs={readonly}: {text}"
+        );
+        for p in [
+            "/dev/shm/ro-vol/Corefile",
+            "/dev/ro-cfg/Corefile",
+            "/opt/cfg/Corefile",
+        ] {
+            assert!(text.contains(&format!("read-ok:{p}")), "{p}: {text}");
+            assert!(text.contains(&format!("ro:{p}")), "{p}: {text}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(ro_vol.join("Corefile")).unwrap(),
+            ".:53 {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rw_vol.join("rw-probe")).unwrap(),
+            "hi\n"
+        );
+    }
+
+    // A sub_path through a symlink planted in the shared writable volume:
+    // creation succeeds (it is only a contract), the launch fails closed.
+    let esc = ContainerId::new("vesc").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(esc),
+        pod_uid: Some(pod.clone()),
+        name: "vesc".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "cat /leak/token".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        mounts: vec![mount(&rw_vol, "escape", "/leak", true)],
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let err = c.start_container(esc).unwrap_err().to_string();
+    println!("RK e2e volume_bind_mounts escape refused: {err}");
+    assert!(
+        err.contains("RESOLVE_NO_SYMLINKS") || err.contains("mount source"),
+        "{err}"
+    );
+    // A source outside --volume-root is refused at create.
+    let bad = c.create_container(rustkube_rt::api::ContainerSpec {
+        id: ContainerId::new("vout"),
+        pod_uid: Some(pod.clone()),
+        name: "vout".into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        mounts: vec![mount(&host_secret, "", "/leak", true)],
+        ..rustkube_rt::api::ContainerSpec::default()
+    });
+    assert!(bad.is_err(), "source outside --volume-root accepted");
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    unmount_rootfs(&root);
+    let _ = std::fs::remove_dir_all(vroot.parent().unwrap());
+    println!("RK e2e volume_bind_mounts ok");
+}
+
 /// Sets a sysctl for the scope of a test case; restores the old value on drop.
 struct Sysctl {
     path: &'static str,
@@ -844,6 +971,7 @@ fn main() -> ExitCode {
     common::run_cases(&[
         ("ec2_exit_codes_oom_cleanup", ec2_exit_codes_oom_cleanup),
         ("ec2_rootfs_identity_exec", ec2_rootfs_identity_exec),
+        ("volume_bind_mounts", volume_bind_mounts),
         ("ec1_crash_recovery", ec1_crash_recovery),
         ("ec3_journal_replay", ec3_journal_replay),
         ("cri_rotation", cri_rotation),

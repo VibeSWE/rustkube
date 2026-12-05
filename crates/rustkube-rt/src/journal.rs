@@ -598,9 +598,13 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     w.u8(c.state as u8);
     w.i32(c.pid);
     w.opt(c.exit.as_ref(), api::enc_exit);
-    api::enc_container_spec(w, &c.spec);
+    // Base spec fields only: the mount table trails `log_incomplete`, so
+    // records written before either existed still decode (EOF ⇒ default).
+    api::enc_container_spec_base(w, &c.spec);
     // Trailing and optional on decode: R1 records end right before it.
     w.bool(c.log_incomplete);
+    // Trailing and optional on decode: pre-mount records end right before it.
+    api::enc_mounts(w, &c.spec.mounts);
 }
 
 fn enc_snapshot_header(w: &mut Writer<'_>, h: &SnapshotHeader) {
@@ -744,12 +748,16 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             };
             let pid = r.i32()?;
             let exit = r.opt(api::dec_exit)?;
-            let spec = api::dec_container_spec(&mut r)?;
+            let mut spec = api::dec_container_spec_base(&mut r)?;
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
             // R1 records end here (no flag): `false`. Current records carry it.
             let log_incomplete = if r.remaining() == 0 { false } else { r.bool()? };
+            // Pre-mount records end here (no table): no mounts.
+            if r.remaining() > 0 {
+                spec.mounts = api::dec_mounts(&mut r)?;
+            }
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -1139,6 +1147,88 @@ mod tests {
 
     fn pod(s: &str) -> PodUid {
         PodUid::new(s).unwrap()
+    }
+
+    #[test]
+    fn pre_mount_event_and_snapshot_records_decode() {
+        use crate::api::pre_mount_fixtures as fx;
+        let rec = decode_record(&fx::unhex(fx::EVENT_CREATED)).unwrap();
+        let Record::Event(ev) = rec else {
+            panic!("not an event");
+        };
+        assert_eq!(ev.seq, 7);
+        assert_eq!(ev.kind, EventKind::ContainerCreated(Box::new(fx::spec())));
+
+        let rec = decode_record(&fx::unhex(fx::SNAPSHOT_CONTAINER)).unwrap();
+        let Record::Container(c) = rec else {
+            panic!("not a container snapshot");
+        };
+        assert_eq!(c.spec, fx::spec());
+        assert!(c.log_incomplete);
+        assert_eq!(c.state, ContainerState::Exited);
+        assert_eq!(c.pid, 4242);
+        assert_eq!(c.as_of, 9);
+        assert_eq!(c.exit.map(|e| e.signal), Some(15));
+
+        // R1 snapshot (no `log_incomplete`, no mounts): the same record minus
+        // its final byte.
+        let mut r1 = fx::unhex(fx::SNAPSHOT_CONTAINER);
+        r1.pop();
+        let Record::Container(c) = decode_record(&r1).unwrap() else {
+            panic!("not a container snapshot");
+        };
+        assert!(!c.log_incomplete);
+        assert!(c.spec.mounts.is_empty());
+
+        // A current record with mounts round-trips through the new layout.
+        let mut cur = *c;
+        cur.log_incomplete = true;
+        cur.spec.mounts = vec![crate::api::MountSpec {
+            source_root: "/v/pods/p/volumes/x".into(),
+            sub_path: "a/b".into(),
+            container_path: "/mnt".into(),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+        }];
+        let mut buf = Vec::new();
+        assert!(encode_record(
+            &mut buf,
+            &Record::Container(Box::new(cur.clone()))
+        ));
+        assert_eq!(
+            decode_record(&buf).unwrap(),
+            Record::Container(Box::new(cur))
+        );
+    }
+
+    #[test]
+    fn pre_mount_journal_file_opens_and_replays() {
+        use crate::api::pre_mount_fixtures as fx;
+        // A journal written by the pre-upgrade rt: one framed ContainerCreated
+        // event, re-framed exactly as `append` frames records.
+        let dir = tmpdir("premount");
+        let body = fx::unhex(fx::EVENT_CREATED);
+        let mut file = Vec::new();
+        frame_record(&mut file, &body);
+        drop(Journal::open(&dir, JournalLimits::default()).unwrap());
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .unwrap();
+        f.write_all(&file).unwrap();
+        drop(f);
+        let (j, report) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(report.events, 1);
+        let ctr = j
+            .state()
+            .containers
+            .values()
+            .next()
+            .expect("container rebuilt from a pre-upgrade journal");
+        assert_eq!(ctr.spec, fx::spec());
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn cid(s: &str) -> ContainerId {
@@ -1582,7 +1672,8 @@ mod tests {
             w.u8(c.state as u8);
             w.i32(c.pid);
             w.opt(c.exit.as_ref(), api::enc_exit);
-            api::enc_container_spec(&mut w, &c.spec);
+            // R1 predates both the trailing flag and the mount table.
+            api::enc_container_spec_base(&mut w, &c.spec);
             out
         }
         let rec = ContainerRec {
@@ -1611,7 +1702,9 @@ mod tests {
                 &mut cur,
                 &Record::Container(Box::new(c.clone()))
             ));
-            assert_eq!(cur.len(), body.len() + 1);
+            // base ++ flag ++ empty mount table (version u8 + u32 count).
+            assert_eq!(cur.len(), body.len() + 1 + 1 + 4);
+            assert!(cur.starts_with(&body));
             assert_eq!(decode_record(&cur).unwrap(), Record::Container(Box::new(c)));
         }
         // Trailing garbage after the flag is still rejected.

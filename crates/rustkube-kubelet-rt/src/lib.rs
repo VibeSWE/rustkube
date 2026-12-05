@@ -31,8 +31,10 @@
 //!   with [`ErrorKind::Unsupported`] (the kubelet reports
 //!   `FailedCreatePodSandBox` and backs off).
 //! * Bind mounts (`ContainerConfig::mounts`) are verified fd-only through
-//!   [`rk_kubelet::runtime::Mount::open_source`] before forwarding to
-//!   `rustkube-rt`'s `ContainerSpec::mounts`.
+//!   [`rk_kubelet::runtime::Mount::open_source`] and forwarded as the
+//!   [`MountSpec`] confinement contract (`source_root`, relative `sub_path`
+//!   and pinned root identity), which the launcher re-resolves strictly
+//!   descriptor-relative (see [`mount_spec`]).
 //! * `shareProcessNamespace` is forwarded and rejected by `rustkube-rt` itself.
 //! * On kernels without `PIDFD_INFO_EXIT` (`< 6.15`) an exec's exit status is
 //!   not published and `exec_sync` reports `timed_out`.
@@ -65,8 +67,8 @@ use rk_kubelet::runtime::{
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
-    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, SandboxSpec, SandboxState,
-    SandboxStatus,
+    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
+    SandboxState, SandboxStatus,
 };
 use rustkube_rt::client::Client;
 use rustkube_rt::ids::{ContainerId, PodUid};
@@ -464,12 +466,63 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     })
 }
 
+/// Maps one kubelet bind mount onto `rustkube-rt`'s [`MountSpec`]
+/// confinement contract — never a joined host pathname:
+///
+/// * the source is first verified fd-only through
+///   [`rk_kubelet::runtime::Mount::open_source`] (fail fast: unpinned roots,
+///   escaping or symlinked `subPath`s);
+/// * the runtime receives `source_root` (the volume root path), the relative
+///   `sub_path`, the symlink policy and the pinned root's `(st_dev, st_ino)`;
+///   the launcher re-opens the root beneath its `--volume-root` fd with
+///   `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, checks that identity, opens
+///   `sub_path` beneath it under the same policy and binds from the pinned
+///   fd (`open_tree` + `move_mount`). A sibling container racing a symlink
+///   into a shared writable volume can therefore never redirect the bind
+///   outside `source_root`, also for launches pending across an rt restart.
+///
+/// # Errors
+/// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping
+/// mounts, [`ErrorKind::Invalid`] for non-UTF-8 paths.
+pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
+    let verified = m.open_source()?;
+    drop(verified);
+    let root = m.root.as_ref().ok_or_else(|| {
+        err(
+            ErrorKind::Volume,
+            "mount volume root is not pinned",
+            &m.container_path,
+        )
+    })?;
+    let st = rustix::fs::fstat(root).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            "fstat pinned mount volume root",
+            &e.to_string(),
+        )
+    })?;
+    let source_root = m.host_path.to_str().ok_or_else(|| {
+        err(
+            ErrorKind::Invalid,
+            "mount host path is not UTF-8",
+            &m.host_path.to_string_lossy(),
+        )
+    })?;
+    Ok(MountSpec {
+        source_root: source_root.to_owned(),
+        sub_path: m.sub_path.clone(),
+        container_path: m.container_path.clone(),
+        read_only: m.read_only,
+        subpath_symlinks_beneath: m.atomic_writer,
+        root_identity: Some((st.st_dev, st.st_ino)),
+    })
+}
+
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
-/// Every bind mount is verified fd-only through [`rk_kubelet::runtime::Mount::open_source`]
-/// (rejecting unpinned roots or escaping `subPath`s before passing the path to
-/// `rustkube-rt`).
+/// Every bind mount becomes a [`MountSpec`] confinement contract through
+/// [`mount_spec`].
 ///
 /// # Errors
 /// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
@@ -477,26 +530,7 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
     let mut mounts = Vec::with_capacity(cfg.mounts.len());
     for m in &cfg.mounts {
-        // Verify source beneath the pinned volume root fd-only (guards against
-        // symlink / `..` / mount-crossing escapes in `subPath`).
-        let _verified_fd = m.open_source()?;
-        let host_path = if m.sub_path.is_empty() {
-            m.host_path.clone()
-        } else {
-            m.host_path.join(&m.sub_path)
-        };
-        let host_path = host_path.into_os_string().into_string().map_err(|p| {
-            err(
-                ErrorKind::Invalid,
-                "mount host path is not UTF-8",
-                &p.to_string_lossy(),
-            )
-        })?;
-        mounts.push(rustkube_rt::api::MountSpec {
-            host_path,
-            container_path: m.container_path.clone(),
-            read_only: m.read_only,
-        });
+        mounts.push(mount_spec(m)?);
     }
     let s = &cfg.security;
     let capabilities = if s.privileged {
@@ -1572,6 +1606,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: true,
+            atomic_writer: false,
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");

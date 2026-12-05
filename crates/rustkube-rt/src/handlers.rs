@@ -71,11 +71,14 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         return bad("mounts require a rootfs");
     }
     for m in &s.mounts {
-        if m.host_path.is_empty()
-            || m.host_path.contains('\0')
-            || !ids::is_normalized_absolute(Path::new(&m.host_path))
+        if m.source_root.is_empty()
+            || m.source_root.contains('\0')
+            || !ids::is_normalized_absolute(Path::new(&m.source_root))
         {
-            return bad("mount host_path must be a normalized absolute NUL-free path");
+            return bad("mount source_root must be a normalized absolute NUL-free path");
+        }
+        if !is_strict_relative(&m.sub_path) {
+            return bad("mount sub_path must be relative without '.', '..' or empty components");
         }
         if m.container_path.is_empty()
             || m.container_path == "/"
@@ -94,6 +97,47 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         return bad(
             "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
         );
+    }
+    Ok(())
+}
+
+/// `true` for an empty path or a strictly relative one whose components are
+/// all normal names (no `.`/`..`/empty components, no leading `/`, no NUL).
+#[must_use]
+pub fn is_strict_relative(p: &str) -> bool {
+    p.is_empty()
+        || (p.len() <= 4096
+            && !p.contains('\0')
+            && p.split('/')
+                .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255))
+}
+
+/// Mounts are only accepted when rt has a `--volume-root` and every
+/// `source_root` lies strictly below it (re-checked by the launcher on the
+/// pinned `--volume-root` fd at every launch, including recovered ones).
+///
+/// # Errors
+/// `InvalidArgument` with the reason.
+pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Result<(), ApiErr> {
+    if s.mounts.is_empty() {
+        return Ok(());
+    }
+    let Some(root) = volume_root else {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            "mounts require rt --volume-root (none configured: bind mounts disabled)",
+        ));
+    };
+    for m in &s.mounts {
+        if !ids::is_strictly_below(Path::new(&m.source_root), root) {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "mount source_root {:?} is not strictly below rt --volume-root",
+                    m.source_root
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -447,6 +491,7 @@ impl Rt {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
+        validate_mount_roots(&spec, self.cfg.volume_root.as_deref())?;
         if !ids::is_strictly_below(Path::new(&spec.log_path), &self.cfg.log_root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,

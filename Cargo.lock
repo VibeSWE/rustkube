@@ -2376,6 +2376,7 @@ name = "rustkube-rt"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-mount",
  "rustix 1.1.6",
  "rustkube-anchor",
 ]

@@ -4,7 +4,7 @@
 //! over the image `Entrypoint` / `Cmd`, `securityContext` → [`SecurityConfig`],
 //! cgroup limits, CRI log paths and termination grace periods.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -180,13 +180,13 @@ fn push_env(out: &mut Vec<(String, String)>, k: String, v: String) {
     }
 }
 
-/// Injects the standard `default/kubernetes` Service environment variables
-/// (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, etc.) unless already
-/// present in `env` (so explicit container `env` entries always take precedence).
-pub fn inject_kubernetes_service_env(env: &mut Vec<(String, String)>, host: &str, port: u16) {
+/// The standard `default/kubernetes` Service environment variables
+/// (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, ...).
+#[must_use]
+pub fn kubernetes_service_env(host: &str, port: u16) -> Vec<(String, String)> {
     let port_str = port.to_string();
     let tcp_url = format!("tcp://{host}:{port}");
-    let defaults = [
+    [
         ("KUBERNETES_SERVICE_HOST", host.to_owned()),
         ("KUBERNETES_SERVICE_PORT", port_str.clone()),
         ("KUBERNETES_SERVICE_PORT_HTTPS", port_str.clone()),
@@ -195,35 +195,29 @@ pub fn inject_kubernetes_service_env(env: &mut Vec<(String, String)>, host: &str
         ("KUBERNETES_PORT_443_TCP_PROTO", "tcp".to_owned()),
         ("KUBERNETES_PORT_443_TCP_PORT", port_str),
         ("KUBERNETES_PORT_443_TCP_ADDR", host.to_owned()),
-    ];
-    for (k, v) in defaults {
-        if !env.iter().any(|(existing, _)| existing == k) {
-            env.push((k.to_owned(), v));
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
+}
+
+/// Injects [`kubernetes_service_env`] unless already present in `env` (so
+/// explicit container `env` entries always take precedence).
+pub fn inject_kubernetes_service_env(env: &mut Vec<(String, String)>, host: &str, port: u16) {
+    for (k, v) in kubernetes_service_env(host, port) {
+        if !env.iter().any(|(existing, _)| *existing == k) {
+            env.push((k, v));
         }
     }
 }
 
-/// Resolves the container environment: image `Env`, then `envFrom` (in
-/// order), then `env` (with `$(VAR)` expansion against earlier entries) —
-/// later definitions win, like upstream `makeEnvironmentVariables`.
-///
-/// # Errors
-/// [`ErrorKind::Config`] (`CreateContainerConfigError`) for missing
-/// non-optional ConfigMaps / Secrets / keys or bad `fieldRef`s.
-pub fn resolve_env(
-    pod: &v1::Pod,
+/// `envFrom` (in order) into `out`, recording every defined name in `explicit`.
+fn apply_env_from(
     c: &v1::Container,
-    image: &ImageRef,
     sources: &VolumeSources,
-    facts: &PodRuntimeFacts,
-) -> Result<Vec<(String, String)>> {
-    let ns = pod.metadata.namespace.as_str();
-    let mut out: Vec<(String, String)> = Vec::new();
-    for kv in &image.env {
-        if let Some((k, v)) = kv.split_once('=') {
-            push_env(&mut out, k.to_owned(), v.to_owned());
-        }
-    }
+    out: &mut Vec<(String, String)>,
+    explicit: &mut BTreeSet<String>,
+) -> Result<()> {
     for ef in &c.env_from {
         if let Some(r) = &ef.config_map_ref {
             let name = &r.local_object_reference.name;
@@ -232,7 +226,8 @@ pub fn resolve_env(
                     for (k, v) in &cm.data {
                         let key = format!("{}{k}", ef.prefix);
                         if valid_env_name(&key) {
-                            push_env(&mut out, key, v.clone());
+                            explicit.insert(key.clone());
+                            push_env(out, key, v.clone());
                         }
                     }
                 }
@@ -252,7 +247,8 @@ pub fn resolve_env(
                     for (k, v) in &s.data {
                         let key = format!("{}{k}", ef.prefix);
                         if valid_env_name(&key) {
-                            push_env(&mut out, key, String::from_utf8_lossy(v).into_owned());
+                            explicit.insert(key.clone());
+                            push_env(out, key, String::from_utf8_lossy(v).into_owned());
                         }
                     }
                 }
@@ -263,6 +259,54 @@ pub fn resolve_env(
             }
         }
     }
+    Ok(())
+}
+
+/// Resolves the container environment: image `Env`, then `envFrom` (in
+/// order), then `env` (with `$(VAR)` expansion against earlier entries) —
+/// later definitions win, like upstream `makeEnvironmentVariables`.
+///
+/// # Errors
+/// [`ErrorKind::Config`] (`CreateContainerConfigError`) for missing
+/// non-optional ConfigMaps / Secrets / keys or bad `fieldRef`s.
+pub fn resolve_env(
+    pod: &v1::Pod,
+    c: &v1::Container,
+    image: &ImageRef,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+) -> Result<Vec<(String, String)>> {
+    resolve_env_with_service(pod, c, image, sources, facts, &[])
+}
+
+/// [`resolve_env`] with the kubelet-injected Service environment `service`
+/// (e.g. [`kubernetes_service_env`]), ordered like upstream
+/// `makeEnvironmentVariables`: the service variables are visible to `$(VAR)`
+/// expansion of `env` entries (after explicit `envFrom` / earlier `env`
+/// definitions, before image `Env`), and are added at the end for every name
+/// not explicitly set by `envFrom` / `env` (explicit user env always wins;
+/// image `Env` does not block them).
+///
+/// # Errors
+/// As [`resolve_env`].
+pub fn resolve_env_with_service(
+    pod: &v1::Pod,
+    c: &v1::Container,
+    image: &ImageRef,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+    service: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    let ns = pod.metadata.namespace.as_str();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for kv in &image.env {
+        if let Some((k, v)) = kv.split_once('=') {
+            push_env(&mut out, k.to_owned(), v.to_owned());
+        }
+    }
+    // Names defined by `envFrom` / `env` (the user's explicit environment).
+    let mut explicit: BTreeSet<String> = BTreeSet::new();
+    apply_env_from(c, sources, &mut out, &mut explicit)?;
     for e in &c.env {
         let value = if let Some(vf) = &e.value_from {
             if let Some(fr) = &vf.field_ref {
@@ -317,17 +361,26 @@ pub fn resolve_env(
                 ));
             }
         } else {
-            let snapshot = out.clone();
-            let lookup = move |k: &str| {
-                snapshot
-                    .iter()
-                    .find(|(n, _)| n == k)
-                    .map(|(_, v)| v.clone())
+            let find = |list: &[(String, String)], k: &str| {
+                list.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+            };
+            let lookup = |k: &str| {
+                if explicit.contains(k) {
+                    find(&out, k)
+                } else {
+                    find(service, k).or_else(|| find(&out, k))
+                }
             };
             Some(expand(&e.value, &lookup))
         };
         if let Some(v) = value {
+            explicit.insert(e.name.clone());
             push_env(&mut out, e.name.clone(), v);
+        }
+    }
+    for (k, v) in service {
+        if !explicit.contains(k) {
+            push_env(&mut out, k.clone(), v.clone());
         }
     }
     Ok(out)
@@ -825,6 +878,56 @@ mod tests {
         assert_eq!(get("CM_k"), Some("v"));
         assert_eq!(get("B"), Some("a-v"));
         assert_eq!(get("POD"), Some("p"));
+    }
+
+    /// R1 P2: the kubelet-injected `KUBERNETES_SERVICE_*` variables are
+    /// visible to `$(VAR)` expansion, explicit user env wins over them, and
+    /// image `Env` does not block them.
+    #[test]
+    fn service_env_is_injected_before_expansion_and_user_env_wins() {
+        let pod = v1::Pod::default();
+        let var = |n: &str, v: &str| v1::EnvVar {
+            name: n.to_owned(),
+            value: v.to_owned(),
+            value_from: None,
+        };
+        let c = v1::Container {
+            env: vec![
+                var(
+                    "API",
+                    "https://$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)",
+                ),
+                var("KUBERNETES_SERVICE_PORT", "6443"),
+                var("PORT_AFTER", "$(KUBERNETES_SERVICE_PORT)"),
+            ],
+            ..v1::Container::default()
+        };
+        let img = ImageRef {
+            env: vec!["KUBERNETES_SERVICE_HOST=image.example".to_owned()],
+            ..ImageRef::default()
+        };
+        let svc = kubernetes_service_env("10.96.0.1", 443);
+        let env = resolve_env_with_service(
+            &pod,
+            &c,
+            &img,
+            &VolumeSources::default(),
+            &PodRuntimeFacts::default(),
+            &svc,
+        )
+        .unwrap();
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("API"), Some("https://10.96.0.1:443"));
+        assert_eq!(get("KUBERNETES_SERVICE_PORT"), Some("6443"));
+        assert_eq!(get("PORT_AFTER"), Some("6443"));
+        assert_eq!(get("KUBERNETES_SERVICE_HOST"), Some("10.96.0.1"));
+        assert_eq!(get("KUBERNETES_PORT_443_TCP_ADDR"), Some("10.96.0.1"));
+        assert_eq!(
+            env.iter()
+                .filter(|(n, _)| n == "KUBERNETES_SERVICE_PORT")
+                .count(),
+            1
+        );
     }
 
     #[test]

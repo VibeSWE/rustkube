@@ -85,6 +85,21 @@ REQUIRED_BINS = (
     "rustkube-launch",
 )
 RUN_DIR_PREFIX = "rk-coredns-run-"
+COREDNS_REPO = "registry.k8s.io/coredns/coredns"
+# A soak counts as the full 24h informer soak only at/after this many seconds.
+FULL_SOAK_SECONDS = 86400
+PROXY_NFT_TABLE = ("inet", "rustkube_proxy")
+# Probe client keeps running for the whole (up to 24h+) soak window.
+PROBE_CLIENT_CMD = "while true; do sleep 3600; done"
+# `/proc/<pid>/cgroup` (v2) leaf of a rustkube-rt container: `.../pod-<uid>/ctr-<id>`.
+CGROUP_POD_CTR_RE = re.compile(r"/pod-([0-9A-Za-z-]+)/ctr-[^/\s]+$")
+# CRI log files of one container: live `<attempt>.log` + rotations `<attempt>.log.<ts>`.
+CRI_LOG_NAME_RE = re.compile(r"^(\d+)\.log(?:\.(.+))?$")
+# Evidence CoreDNS actually started its server and loaded the Corefile.
+COREDNS_STARTUP_EVIDENCE = (
+    re.compile(r"CoreDNS-\d+\.\d+\.\d+"),
+    re.compile(r"plugin/reload: Running configuration"),
+)
 
 # RFC 1035 DNS constants.
 DNS_TYPE_A = 1
@@ -161,7 +176,9 @@ def validate_coredns_image(image: str) -> tuple[str, str]:
         raise VerificationError(
             f"--coredns-image has invalid sha256 digest {digest_hex!r}"
         )
-    if not repo_tag.startswith("registry.k8s.io/coredns/coredns"):
+    last = repo_tag.rsplit("/", 1)[-1]
+    repo = repo_tag.rsplit(":", 1)[0] if ":" in last else repo_tag
+    if repo != COREDNS_REPO:
         raise VerificationError(
             f"--coredns-image must point to unmodified upstream registry.k8s.io/coredns/coredns (got {repo_tag!r})"
         )
@@ -479,6 +496,41 @@ def scan_coredns_logs_for_errors(log_text: str) -> list[str]:
                 hits.append(line.strip())
                 break
     return hits
+
+
+def check_coredns_startup_evidence(log_text: str) -> None:
+    """Fail closed unless the CoreDNS log is non-empty and shows server startup."""
+    check(bool(log_text.strip()), "CoreDNS container log is empty or missing")
+    for pat in COREDNS_STARTUP_EVIDENCE:
+        check(
+            any(pat.search(line) for line in log_text.splitlines()),
+            f"CoreDNS log lacks startup/readiness evidence matching {pat.pattern!r}",
+        )
+
+
+def soak_summary(requested_s: int, elapsed_s: float) -> dict[str, Any]:
+    """Classify a soak run: only a >= 24h requested AND elapsed soak is `full_24h`."""
+    full = requested_s >= FULL_SOAK_SECONDS and elapsed_s >= FULL_SOAK_SECONDS
+    return {
+        "soak_mode": "full_24h" if requested_s >= FULL_SOAK_SECONDS else "smoke",
+        "full_24h_soak": full,
+        "soak_requested_s": requested_s,
+        "soak_elapsed_s": round(elapsed_s, 2),
+    }
+
+
+def headless_srv_targets_ok(answers: list[dict[str, Any]], headless_fqdn: str, pod_ips: list[str]) -> bool:
+    """Headless SRV: one record per endpoint with DISTINCT per-pod targets
+    (`<dashed-ip>.<svc-fqdn>.`) covering exactly `pod_ips`."""
+    srv = [a for a in answers if a.get("type") == DNS_TYPE_SRV and a.get("port") == 8080]
+    targets = [str(a.get("target", "")) for a in srv]
+    suffix = f".{headless_fqdn}."
+    if len(targets) != len(pod_ips) or len(set(targets)) != len(targets):
+        return False
+    if not all(t.endswith(suffix) for t in targets):
+        return False
+    labels = sorted(t[: -len(suffix)] for t in targets)
+    return labels == sorted(ip.replace(".", "-") for ip in pod_ips)
 
 
 def render_corefile(cluster_domain: str = DEFAULT_CLUSTER_DOMAIN, cache_ttl: int = 2) -> str:
@@ -996,19 +1048,70 @@ def write_cni_config(work_dir: pathlib.Path, bridge: str = DEFAULT_CNI_BRIDGE) -
     return conf_dir, ipam_dir
 
 
+def cgroup_pod_uid(cgroup_text: str) -> str | None:
+    """Pod UID of a `/proc/<pid>/cgroup` (v2 `0::<path>`) whose leaf is
+    `.../pod-<uid>/ctr-<id>`; `None` for anything else."""
+    for line in cgroup_text.splitlines():
+        if not line.startswith("0::"):
+            continue
+        m = CGROUP_POD_CTR_RE.search(line[3:].strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def pid_pod_uid(pid: int) -> str | None:
+    try:
+        text = pathlib.Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return cgroup_pod_uid(text)
+
+
 def find_pod_container_pid(cgroup_root: pathlib.Path, pod_uid: str) -> int:
-    """Locate the live container PID inside `<cgroup_root>/**/pod-<pod_uid>/*/cgroup.procs`."""
+    """Locate a live container PID inside `<cgroup_root>/**/pod-<pod_uid>/ctr-*/cgroup.procs`
+    whose own `/proc/<pid>/cgroup` confirms that pod."""
     pod_dir_name = f"pod-{pod_uid}"
     for root, dirs, _files in os.walk(cgroup_root):
         if pod_dir_name in dirs:
             pdir = pathlib.Path(root) / pod_dir_name
             for sub in sorted(pdir.iterdir()):
+                if not sub.name.startswith("ctr-"):
+                    continue
                 procs = sub / "cgroup.procs"
                 if procs.is_file():
                     lines = [ln.strip() for ln in procs.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                    if lines:
-                        return int(lines[0])
+                    for ln in lines:
+                        if pid_pod_uid(int(ln)) == pod_uid:
+                            return int(ln)
     raise VerificationError(f"could not locate live container PID for pod UID {pod_uid} under {cgroup_root}")
+
+
+class PodProcess:
+    """A pod's container process, re-verified before EVERY namespace entry:
+    the API object still has the original UID and is Running, and the PID's
+    `/proc/<pid>/cgroup` is still `pod-<uid>/ctr-<id>` (no PID reuse /
+    replaced pod)."""
+
+    def __init__(self, kube: "KubeClient", cgroup_root: pathlib.Path, namespace: str, name: str, uid: str) -> None:
+        self.kube = kube
+        self.cgroup_root = cgroup_root
+        self.namespace = namespace
+        self.name = name
+        self.uid = uid
+        self._pid: int | None = None
+
+    def pid(self) -> int:
+        st, pod = self.kube.get(f"/api/v1/namespaces/{self.namespace}/pods/{self.name}")
+        check(st == 200 and isinstance(pod, dict), f"pod {self.namespace}/{self.name} vanished (HTTP {st})")
+        uid = (pod.get("metadata") or {}).get("uid")
+        check(uid == self.uid, f"pod {self.namespace}/{self.name} was replaced (uid {uid} != {self.uid})")
+        phase = (pod.get("status") or {}).get("phase")
+        check(phase == "Running", f"pod {self.namespace}/{self.name} is {phase}, not Running")
+        if self._pid is None or pid_pod_uid(self._pid) != self.uid:
+            self._pid = find_pod_container_pid(self.cgroup_root, self.uid)
+        check(pid_pod_uid(self._pid) == self.uid, f"pid {self._pid} is not in pod {self.uid}")
+        return self._pid
 
 
 def nsenter_read_file(pid: int, container_path: str) -> str:
@@ -1137,15 +1240,36 @@ def wait_until(desc: str, timeout: float, interval: float, fn: Any) -> Any:
     raise VerificationError(f"timed out after {timeout:.1f}s waiting for {desc}{suffix}")
 
 
-def read_pod_logs(logs_root: pathlib.Path, namespace: str, pod_name: str, container: str) -> str:
-    """Read CRI container log files under `<data-dir>/logs`."""
-    chunks: list[str] = []
-    if not logs_root.is_dir():
-        return ""
-    for p in sorted(logs_root.rglob("*.log")):
-        if f"{namespace}_{pod_name}_" in str(p) and f"/{container}/" in str(p):
-            chunks.append(p.read_text(encoding="utf-8", errors="replace"))
-    return "\n".join(chunks)
+def pod_log_files(logs_root: pathlib.Path, namespace: str, pod_name: str, pod_uid: str, container: str) -> list[pathlib.Path]:
+    """CRI log files of exactly one container of one pod UID
+    (`<root>/<ns>_<name>_<uid>/<container>/<attempt>.log[.<ts>]`), oldest
+    first: per attempt, timestamped rotations (sorted) before the live file."""
+    cdir = logs_root / f"{namespace}_{pod_name}_{pod_uid}" / container
+    if not cdir.is_dir():
+        return []
+    keyed: list[tuple[int, int, str, pathlib.Path]] = []
+    for p in cdir.iterdir():
+        m = CRI_LOG_NAME_RE.match(p.name)
+        if m is None or not p.is_file() or p.is_symlink():
+            continue
+        rot = m.group(2)
+        keyed.append((int(m.group(1)), 0 if rot is not None else 1, rot or "", p))
+    return [k[3] for k in sorted(keyed)]
+
+
+def read_pod_logs(logs_root: pathlib.Path, namespace: str, pod_name: str, pod_uid: str, container: str) -> str:
+    """Concatenated CRI log text of one container (see [`pod_log_files`])."""
+    return "".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in pod_log_files(logs_root, namespace, pod_name, pod_uid, container)
+    )
+
+
+def nft_table_exists() -> bool:
+    proc = subprocess.run(
+        ["nft", "list", "table", *PROXY_NFT_TABLE], capture_output=True, text=True, check=False
+    )
+    return proc.returncode == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1177,10 +1301,18 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
     cg_parent = pathlib.Path(f"/sys/fs/cgroup/rkcd-{os.getpid()}")
     cg_parent.mkdir(parents=True, exist_ok=True)
 
+    # This run must own the proxy table it later verifies is torn down:
+    # never start over (or clean up) a pre-existing foreign one.
+    check(
+        not nft_table_exists(),
+        f"nftables table {' '.join(PROXY_NFT_TABLE)} already exists before this run (not ours; refusing)",
+    )
+
     # Save & enable net.ipv4.ip_forward so pod -> ClusterIP -> pod forwarding works.
     ip_fwd_path = pathlib.Path("/proc/sys/net/ipv4/ip_forward")
     prev_ip_fwd = ip_fwd_path.read_text(encoding="utf-8").strip()
-    if prev_ip_fwd != "1":
+    changed_ip_fwd = prev_ip_fwd != "1"
+    if changed_ip_fwd:
         ip_fwd_path.write_text("1\n", encoding="utf-8")
 
     server_proc: subprocess.Popen[Any] | None = None
@@ -1188,6 +1320,8 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
     server_log_path = run_dir / "server.log"
     data_dir = run_dir / "data"
     bridge = DEFAULT_CNI_BRIDGE
+    result: dict[str, Any] | None = None
+    teardown: dict[str, Any] = {}
     report: dict[str, Any] = {
         "coredns_image": args.coredns_image,
         "cluster_dns": args.cluster_dns,
@@ -1331,6 +1465,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         )
         coredns_pod_name = coredns_pod["metadata"]["name"]
         coredns_pod_uid = coredns_pod["metadata"]["uid"]
+        coredns = PodProcess(kube, cg_parent, "kube-system", coredns_pod_name, coredns_pod_uid)
         coredns_pod_ip = coredns_pod["status"]["podIP"]
         log(f"stock CoreDNS Running & Ready: pod={coredns_pod_name} ip={coredns_pod_ip}")
 
@@ -1354,17 +1489,16 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         wait_until("kube-dns EndpointSlice ready", 20.0, 0.25, wait_kubedns_slice)
 
         # Verify projected SA token + CA + Corefile + loop-free /etc/resolv.conf inside CoreDNS pod.
-        coredns_pid = find_pod_container_pid(cg_parent, coredns_pod_uid)
         coredns_sa_token = nsenter_read_file(
-            coredns_pid, "/var/run/secrets/kubernetes.io/serviceaccount/token"
+            coredns.pid(), "/var/run/secrets/kubernetes.io/serviceaccount/token"
         ).strip()
         coredns_sa_ca = nsenter_read_file(
-            coredns_pid, "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            coredns.pid(), "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
         )
         coredns_sa_ns = nsenter_read_file(
-            coredns_pid, "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+            coredns.pid(), "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
         ).strip()
-        coredns_resolv = nsenter_read_file(coredns_pid, "/etc/resolv.conf")
+        coredns_resolv = nsenter_read_file(coredns.pid(), "/etc/resolv.conf")
         check(len(coredns_sa_token.split(".")) == 3, "CoreDNS projected SA token is not a JWT")
         check("BEGIN CERTIFICATE" in coredns_sa_ca, "CoreDNS projected ca.crt missing PEM header")
         check(coredns_sa_ns == "kube-system", f"CoreDNS projected namespace={coredns_sa_ns!r}, want 'kube-system'")
@@ -1411,7 +1545,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
 
         kube.create_or_ok(
             f"/api/v1/namespaces/{ns}/pods",
-            make_pod("dns-client", ["sleep 3600"], {"app": "dns-client"}),
+            make_pod("dns-client", [PROBE_CLIENT_CMD], {"app": "dns-client"}),
         )
         kube.create_or_ok(
             f"/api/v1/namespaces/{ns}/pods",
@@ -1436,12 +1570,12 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         backend_a = wait_until("backend-a pod Ready", 60.0, 0.25, lambda: wait_pod_ready("backend-a"))
         backend_b = wait_until("backend-b pod Ready", 60.0, 0.25, lambda: wait_pod_ready("backend-b"))
 
-        client_pid = find_pod_container_pid(cg_parent, client_pod["metadata"]["uid"])
+        client = PodProcess(kube, cg_parent, ns, "dns-client", client_pod["metadata"]["uid"])
         backend_ips = sorted([backend_a["status"]["podIP"], backend_b["status"]["podIP"]])
         log(f"workload pods Ready: client={client_pod['status']['podIP']} backends={backend_ips}")
 
         # Verify Exit Criterion 2: Pod /etc/resolv.conf INSIDE dns-client container!
-        client_resolv_proc = nsenter_exec_in_pod(client_pid, ["/bin/cat", "/etc/resolv.conf"])
+        client_resolv_proc = nsenter_exec_in_pod(client.pid(), ["/bin/cat", "/etc/resolv.conf"])
         check(
             client_resolv_proc.returncode == 0,
             f"failed to read /etc/resolv.conf inside dns-client container: {client_resolv_proc.stderr}",
@@ -1526,7 +1660,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
                     15.0,
                     0.3,
                     lambda p=proto: _attempt_query(
-                        client_pid, args.cluster_dns, 53, qname, qtype, p, validator
+                        client.pid(), args.cluster_dns, 53, qname, qtype, p, validator
                     ),
                 )
                 per_proto[proto] = resp
@@ -1583,7 +1717,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             headless_srv_qname,
             DNS_TYPE_SRV,
             lambda r: r["rcode"] == RCODE_NOERROR
-            and len([a for a in r["answers"] if a.get("type") == DNS_TYPE_SRV and a.get("port") == 8080]) == 2,
+            and headless_srv_targets_ok(r["answers"], headless_fqdn, backend_ips),
         )
 
         # 4e. Reverse PTR records for web-svc, kube-dns, and kubernetes.default
@@ -1622,7 +1756,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         # 4f. Short-name resolution inside container via /etc/resolv.conf search path + ndots:5
-        nslookup_proc = nsenter_exec_in_pod(client_pid, ["/bin/nslookup", "-type=a", "web-svc"])
+        nslookup_proc = nsenter_exec_in_pod(client.pid(), ["/bin/nslookup", "-type=a", "web-svc"])
         check(
             f"Name:\t{web_fqdn}" in nslookup_proc.stdout and f"Address: {web_svc_ip}" in nslookup_proc.stdout,
             f"in-container `nslookup -type=a web-svc` failed (rc={nslookup_proc.returncode}): "
@@ -1631,7 +1765,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         dns_results["short_name_nslookup"] = nslookup_proc.stdout.strip()
 
         # 4g. End-to-end HTTP GET using short Service name (`http://web-svc/`) inside dns-client container!
-        wget_proc = nsenter_exec_in_pod(client_pid, ["/bin/wget", "-qO-", "http://web-svc/"])
+        wget_proc = nsenter_exec_in_pod(client.pid(), ["/bin/wget", "-qO-", "http://web-svc/"])
         check(
             wget_proc.returncode == 0 and "rustkube-dns-backend-ok" in wget_proc.stdout,
             f"in-container `wget -qO- http://web-svc/` failed (rc={wget_proc.returncode}): "
@@ -1669,7 +1803,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             15.0,
             0.15,
             lambda: _attempt_query(
-                client_pid,
+                client.pid(),
                 args.cluster_dns,
                 53,
                 dyn_fqdn,
@@ -1682,7 +1816,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         create_latency_s = time.monotonic() - t_create
 
         # Verify dynamic Service over TCP too.
-        dyn_tcp = nsenter_dns_query(client_pid, args.cluster_dns, 53, dyn_fqdn, DNS_TYPE_A, "tcp")
+        dyn_tcp = nsenter_dns_query(client.pid(), args.cluster_dns, 53, dyn_fqdn, DNS_TYPE_A, "tcp")
         check(
             dyn_tcp["rcode"] == RCODE_NOERROR
             and [a.get("address") for a in dyn_tcp["answers"] if a.get("type") == DNS_TYPE_A] == [dyn_ip],
@@ -1698,7 +1832,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             20.0,
             0.25,
             lambda: _attempt_query(
-                client_pid,
+                client.pid(),
                 args.cluster_dns,
                 53,
                 dyn_fqdn,
@@ -1713,7 +1847,71 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             f"delete->NXDOMAIN={delete_latency_s:.3f}s"
         )
 
+        def headless_a(fqdn: str) -> dict[str, Any]:
+            return nsenter_dns_query(client.pid(), args.cluster_dns, 53, fqdn, DNS_TYPE_A, "udp")
+
+        def churn_headless_slice(i: int) -> dict[str, Any]:
+            """Headless EndpointSlice churn: a selector-less headless Service
+            with a hand-managed EndpointSlice; the slice ADD must appear in
+            DNS and its REMOVE must disappear again."""
+            hl_name = f"churn-hl-{i}"
+            hl_fqdn = f"{hl_name}.{ns}.svc.{domain}"
+            addrs = sorted([f"10.244.0.{200 + (i % 25)}", f"10.244.0.{230 + (i % 25)}"])
+            kube.create_or_ok(
+                f"/api/v1/namespaces/{ns}/services",
+                {
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": hl_name, "namespace": ns},
+                    "spec": {
+                        "clusterIP": "None",
+                        "ports": [{"name": "http", "port": 80, "targetPort": 8080, "protocol": "TCP"}],
+                    },
+                },
+            )
+            slice_name = f"{hl_name}-manual"
+            kube.create_or_ok(
+                f"/apis/discovery.k8s.io/v1/namespaces/{ns}/endpointslices",
+                {
+                    "apiVersion": "discovery.k8s.io/v1",
+                    "kind": "EndpointSlice",
+                    "metadata": {
+                        "name": slice_name,
+                        "namespace": ns,
+                        "labels": {"kubernetes.io/service-name": hl_name},
+                    },
+                    "addressType": "IPv4",
+                    "endpoints": [{"addresses": [a], "conditions": {"ready": True}} for a in addrs],
+                    "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+                },
+            )
+            t0 = time.monotonic()
+            wait_until(
+                f"headless churn {hl_name} slice add",
+                15.0,
+                0.2,
+                lambda: (lambda r: r["rcode"] == RCODE_NOERROR
+                         and sorted(a.get("address", "") for a in r["answers"] if a.get("type") == DNS_TYPE_A) == addrs)(
+                    headless_a(hl_fqdn)
+                ),
+            )
+            add_s = time.monotonic() - t0
+            st_sd, _ = kube.delete(f"/apis/discovery.k8s.io/v1/namespaces/{ns}/endpointslices/{slice_name}")
+            check(st_sd in (200, 202), f"DELETE EndpointSlice {slice_name} failed: HTTP {st_sd}")
+            t1 = time.monotonic()
+            wait_until(
+                f"headless churn {hl_name} slice remove",
+                15.0,
+                0.2,
+                lambda: (lambda r: not [a for a in r["answers"] if a.get("type") == DNS_TYPE_A])(headless_a(hl_fqdn)),
+            )
+            remove_s = time.monotonic() - t1
+            st_hd, _ = kube.delete(f"/api/v1/namespaces/{ns}/services/{hl_name}")
+            check(st_hd in (200, 202), f"DELETE {hl_name} failed: HTTP {st_hd}")
+            return {"add_s": round(add_s, 3), "remove_s": round(remove_s, 3)}
+
         # Continuous watch/churn soak window (configurable up to 86400s for 24h soak).
+        headless_churn: list[dict[str, Any]] = []
         soak_start = time.monotonic()
         soak_deadline = soak_start + float(args.soak_seconds)
         churn_done = 0
@@ -1738,7 +1936,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
                 15.0,
                 0.2,
                 lambda fqdn=c_fqdn, ip=c_ip: _attempt_query(
-                    client_pid,
+                    client.pid(),
                     args.cluster_dns,
                     53,
                     fqdn,
@@ -1750,20 +1948,24 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             )
             st_cdel, _ = kube.delete(f"/api/v1/namespaces/{ns}/services/{churn_name}")
             check(st_cdel in (200, 202), f"DELETE {churn_name} failed: HTTP {st_cdel}")
+            headless_churn.append(churn_headless_slice(churn_done))
             churn_done += 1
             if churn_done >= args.churn_cycles and time.monotonic() < soak_deadline:
                 # Verify CoreDNS /ready + /health + live query during remaining soak window.
-                r_st, _ = nsenter_http_get(client_pid, coredns_pod_ip, 8181, "/ready")
-                h_st, _ = nsenter_http_get(client_pid, coredns_pod_ip, 8080, "/health")
+                r_st, _ = nsenter_http_get(client.pid(), coredns_pod_ip, 8181, "/ready")
+                h_st, _ = nsenter_http_get(client.pid(), coredns_pod_ip, 8080, "/health")
                 check(r_st == 200 and h_st == 200, f"CoreDNS probes degraded during soak: ready={r_st} health={h_st}")
                 time.sleep(min(2.0, max(0.0, soak_deadline - time.monotonic())))
 
         soak_elapsed = time.monotonic() - soak_start
         # Verify CoreDNS Prometheus metrics & zero informer/watch errors in CoreDNS logs!
-        m_st, m_body = nsenter_http_get(client_pid, coredns_pod_ip, 9153, "/metrics")
+        m_st, m_body = nsenter_http_get(client.pid(), coredns_pod_ip, 9153, "/metrics")
         check(m_st == 200 and "coredns_dns_requests_total" in m_body, f"CoreDNS metrics probe failed: HTTP {m_st}")
 
-        coredns_logs = read_pod_logs(data_dir / "logs", "kube-system", coredns_pod_name, "coredns")
+        coredns_logs = read_pod_logs(
+            data_dir / "logs", "kube-system", coredns_pod_name, coredns_pod_uid, "coredns"
+        )
+        check_coredns_startup_evidence(coredns_logs)
         log_errors = scan_coredns_logs_for_errors(coredns_logs)
         check(
             not log_errors,
@@ -1775,41 +1977,54 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             "create_latency_s": round(create_latency_s, 3),
             "delete_latency_s": round(delete_latency_s, 3),
             "churn_cycles": churn_done,
-            "soak_elapsed_s": round(soak_elapsed, 2),
+            "headless_slice_churn": headless_churn,
             "coredns_log_error_count": len(log_errors),
             "coredns_log_lines": len(coredns_logs.splitlines()),
+            **soak_summary(args.soak_seconds, soak_elapsed),
         }
         log(
-            f"PASS EC3 informer stability: churn_cycles={churn_done}, soak={soak_elapsed:.1f}s, "
-            f"coredns_log_errors=0"
+            f"PASS EC3 informer stability: churn_cycles={churn_done} (+{len(headless_churn)} headless slice add/remove), "
+            f"soak={soak_elapsed:.1f}s mode={report['informer_sync']['soak_mode']}, coredns_log_errors=0"
         )
-        report["status"] = "PASS"
-        return report
+        result = report
 
     finally:
         log("tearing down single-node RustKube and cleaning node state")
+        server_started = server_proc is not None
         if server_proc is not None and server_proc.poll() is None:
             server_proc.send_signal(signal.SIGTERM)
             try:
                 server_proc.wait(timeout=45)
+                teardown["server_exit"] = "sigterm"
             except subprocess.TimeoutExpired:
                 server_proc.kill()
                 server_proc.wait(timeout=10)
+                teardown["server_exit"] = "killed"
+        elif server_proc is not None:
+            teardown["server_exit"] = "exited-early"
+        if server_proc is not None:
+            teardown["server_rc"] = server_proc.returncode
         if reg_srv is not None:
             try:
                 reg_srv.shutdown()
                 reg_srv.server_close()
             except Exception:
                 pass
-        # Clean nftables table programmed by rk-proxy.
-        subprocess.run(["nft", "delete", "table", "inet", "rustkube_proxy"], capture_output=True, check=False)
-        # Remove test CNI bridge & any leftover veths.
-        subprocess.run(["ip", "link", "del", bridge], capture_output=True, check=False)
-        # Restore net.ipv4.ip_forward.
-        try:
-            ip_fwd_path.write_text(f"{prev_ip_fwd}\n", encoding="utf-8")
-        except Exception:
-            pass
+        # The server must remove its own proxy table on SIGTERM. Only a table
+        # this run's server created (none existed before) is ever deleted
+        # here, and that fallback still fails the run.
+        if server_started:
+            left = nft_table_exists()
+            teardown["nft_table_removed_by_server"] = not left
+            if left:
+                subprocess.run(["nft", "delete", "table", *PROXY_NFT_TABLE], capture_output=True, check=False)
+                teardown["nft_table_fallback_deleted"] = not nft_table_exists()
+        # Restore net.ipv4.ip_forward only if this run changed it.
+        if changed_ip_fwd:
+            try:
+                ip_fwd_path.write_text(f"{prev_ip_fwd}\n", encoding="utf-8")
+            except Exception:
+                pass
         # Clean cgroup parent & rt runtime dir.
         if cg_parent.is_dir():
             for root, dirs, _ in os.walk(cg_parent, topdown=False):
@@ -1843,6 +2058,18 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             except OSError:
                 pass
 
+    check(result is not None, "test-coredns-stock produced no report")
+    check(
+        teardown.get("server_exit") == "sigterm" and teardown.get("server_rc") == 0,
+        f"rustkube server did not shut down cleanly on SIGTERM: {teardown}",
+    )
+    check(
+        teardown.get("nft_table_removed_by_server") is True,
+        f"rustkube server left nftables table {' '.join(PROXY_NFT_TABLE)} behind after SIGTERM: {teardown}",
+    )
+    result["teardown"] = teardown  # type: ignore[index]
+    return result  # type: ignore[return-value]
+
 
 # ---------------------------------------------------------------------------
 # Host-side remote SSH orchestrator
@@ -1859,6 +2086,24 @@ def build_ssh_base_cmd(ssh_host: str, ssh_config: str | None) -> list[str]:
     return cmd
 
 
+def remote_stage_script(parent: str) -> str:
+    """Shell snippet (run as the SSH user) that creates an exclusive 0700
+    `mktemp -d` staging dir under `parent` and prints its path. `parent` must
+    be a real (non-symlink) directory owned by the SSH user and not writable
+    by group/others, so nobody else can swap the files `sudo python3` runs."""
+    q = shlex.quote(parent.rstrip("/"))
+    return (
+        "set -eu; umask 077; "
+        f"p={q}; "
+        'mkdir -p -m 0700 -- "$p"; '
+        'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "stage parent is not a real directory" >&2; exit 3; fi; '
+        'if [ "$(stat -c %u -- "$p")" != "$(id -u)" ]; then echo "stage parent not owned by $(id -un)" >&2; exit 3; fi; '
+        'm=$(stat -c %a -- "$p"); if [ $(( 0$m & 022 )) -ne 0 ]; then echo "stage parent is group/world-writable ($m)" >&2; exit 3; fi; '
+        f'd=$(mktemp -d -- "$p/{RUN_DIR_PREFIX}stage-XXXXXXXXXX"); chmod 0700 -- "$d"; '
+        'mkdir -m 0700 -- "$d/bin"; printf "%s\\n" "$d"'
+    )
+
+
 def run_remote(args: argparse.Namespace) -> dict[str, Any]:
     ssh_host = validate_ssh_host(args.ssh_host)
     bin_dir = pathlib.Path(args.bin_dir).resolve()
@@ -1866,9 +2111,8 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
         check((bin_dir / b).is_file(), f"missing local binary {bin_dir / b}")
 
     ssh_cmd = build_ssh_base_cmd(ssh_host, args.ssh_config)
-    stage_dir = f"{args.work_dir.rstrip('/')}/{RUN_DIR_PREFIX}stage-{int(time.time())}-{os.getpid()}"
-    validate_run_dir_under_base(stage_dir, args.work_dir)
     self_path = pathlib.Path(__file__).resolve()
+    stage_dir = ""
 
     def ssh_run(remote_cmd: str, check_rc: bool = True) -> subprocess.CompletedProcess[str]:
         proc = subprocess.run([*ssh_cmd, remote_cmd], capture_output=True, text=True, check=False)
@@ -1880,8 +2124,9 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
         return proc
 
     try:
-        log(f"staging binaries and harness onto {ssh_host}:{stage_dir}")
-        ssh_run(f"mkdir -p {shlex.quote(stage_dir)}/bin")
+        out = ssh_run(remote_stage_script(args.work_dir)).stdout.strip()
+        stage_dir = validate_run_dir_under_base(out, args.work_dir)
+        log(f"staging binaries and harness onto {ssh_host}:{stage_dir} (exclusive 0700)")
         scp_base = ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
         if args.ssh_config:
             scp_base.extend(["-F", args.ssh_config])
@@ -1900,7 +2145,7 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
             check=False,
         )
         check(proc2.returncode == 0, f"scp harness failed: {proc2.stderr}")
-        ssh_run(f"chmod 755 {shlex.quote(stage_dir)}/bin/* {shlex.quote(stage_dir)}/test_coredns_stock.py")
+        ssh_run(f"chmod 0700 {shlex.quote(stage_dir)}/bin/* {shlex.quote(stage_dir)}/test_coredns_stock.py")
 
         remote_argv = [
             "sudo",
@@ -1942,8 +2187,9 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
         report = json.loads(run_proc.stdout)
         return report
     finally:
-        if not args.keep_workdir:
-            ssh_run(f"sudo rm -rf {shlex.quote(stage_dir)}", check_rc=False)
+        if stage_dir and not args.keep_workdir:
+            ssh_run(f"sudo rm -rf -- {shlex.quote(stage_dir)}", check_rc=False)
+            ssh_run(f"rmdir -- {shlex.quote(args.work_dir.rstrip('/'))} 2>/dev/null || true", check_rc=False)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -415,6 +415,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         sub_path: sub.to_owned(),
         container_path: "/etc/app.conf".to_owned(),
         read_only: true,
+        atomic_writer: false,
     };
     let fd = mount("").open_source().expect("whole-file bind source");
     let got = std::fs::File::from(fd).metadata().expect("fstat");
@@ -462,11 +463,31 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         sub_path: sub.to_owned(),
         container_path: "/data".to_owned(),
         read_only: false,
+        atomic_writer: false,
     };
     assert!(mount("").open_source().is_ok());
     assert!(mount("app/conf/file").open_source().is_ok());
-    for escape in ["../outside", "evil/passwd", "app/up/etc", "/etc"] {
+    std::os::unix::fs::symlink("conf", dir.join("app/in-tree")).expect("symlink");
+    // A writable volume: no symlink at all may steer subPath (in-tree too).
+    for escape in [
+        "../outside",
+        "evil/passwd",
+        "app/up/etc",
+        "/etc",
+        "app/in-tree/file",
+    ] {
         let e = mount(escape).open_source().expect_err(escape);
+        assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
+    }
+    // Atomic-writer volumes (kubelet-owned `..data` symlinks) follow in-tree
+    // symlinks but still reject every escape.
+    let aw = |sub: &str| Mount {
+        atomic_writer: true,
+        ..mount(sub)
+    };
+    assert!(aw("app/in-tree/file").open_source().is_ok());
+    for escape in ["../outside", "evil/passwd", "app/up/etc", "/etc"] {
+        let e = aw(escape).open_source().expect_err(escape);
         assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
     }
     // Swapping the volume directory after setup cannot redirect the bind:
@@ -491,4 +512,78 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     std::fs::rename(&moved, &dir).ok();
     mgr.teardown("pod-subpath-1").expect("teardown");
     std::fs::remove_dir_all(&root).ok();
+}
+
+/// R1 P2: only `mountPropagation: None` is implemented; the others fail
+/// closed instead of silently running with private propagation.
+#[test]
+fn unsupported_mount_propagation_is_rejected() {
+    use rk_kubelet::volumes::validate_mount_propagation;
+    let vm = |p: Option<&str>| v1::VolumeMount {
+        name: "data".to_owned(),
+        mount_path: "/data".to_owned(),
+        mount_propagation: p.map(str::to_owned),
+        ..v1::VolumeMount::default()
+    };
+    for ok in [None, Some(""), Some("None")] {
+        validate_mount_propagation(&vm(ok)).unwrap();
+    }
+    for bad in ["HostToContainer", "Bidirectional", "none", "rshared"] {
+        let e = validate_mount_propagation(&vm(Some(bad))).unwrap_err();
+        assert!(e.to_string().contains("not supported"), "{bad}: {e}");
+    }
+}
+
+/// R1 P2: kubelet pod files are written descriptor-relative with an
+/// `O_CREAT|O_EXCL|O_NOFOLLOW` temp + `renameat`; planted symlinks (temp or
+/// target) are never followed, and unchanged content keeps the inode.
+#[test]
+fn pod_file_write_never_follows_planted_symlinks_and_keeps_unchanged_inode() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let root = scratch("podfile");
+    let mgr = HostVolumeManager::new(&root, false);
+    let outside = root.join("outside");
+    std::fs::write(&outside, b"host secret\n").unwrap();
+    let pod_dir = root.join("pods/uid-1");
+    std::fs::create_dir_all(&pod_dir).unwrap();
+    // A planted temp symlink is unlinked, not written through.
+    symlink(&outside, pod_dir.join(".etc-resolv.conf.tmp")).unwrap();
+    let (path, _h) = mgr
+        .write_pod_file("uid-1", "etc-resolv.conf", b"nameserver 10.96.0.10\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&outside), "host secret\n");
+    assert_eq!(read(&path), "nameserver 10.96.0.10\n");
+    assert_eq!(mode(&path) & 0o777, 0o644);
+    let ino = std::fs::metadata(&path).unwrap().ino();
+    // Unchanged content: same inode (a pinned bind source stays valid).
+    mgr.write_pod_file("uid-1", "etc-resolv.conf", b"nameserver 10.96.0.10\n")
+        .unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+    // Changed content: atomically replaced.
+    mgr.write_pod_file("uid-1", "etc-resolv.conf", b"nameserver 10.96.0.11\n")
+        .unwrap();
+    assert_eq!(read(&path), "nameserver 10.96.0.11\n");
+    // A target replaced by a symlink is replaced by rename, not followed.
+    std::fs::remove_file(&path).unwrap();
+    symlink(&outside, &path).unwrap();
+    mgr.write_pod_file("uid-1", "etc-resolv.conf", b"nameserver 10.96.0.12\n")
+        .unwrap();
+    assert_eq!(read(&outside), "host secret\n");
+    assert!(
+        !std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // A symlinked pod dir is never entered.
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, root.join("pods/uid-2")).unwrap();
+    assert!(
+        mgr.write_pod_file("uid-2", "etc-resolv.conf", b"x\n")
+            .is_err()
+    );
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+    std::fs::remove_dir_all(&root).unwrap();
 }

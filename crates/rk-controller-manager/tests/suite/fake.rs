@@ -15,7 +15,7 @@
 //! to the pre-created [`FAKE_NODE`].
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -498,6 +498,8 @@ pub(crate) struct FakeServer {
     paused_get_responses: Arc<Mutex<Vec<PausedGetResponse>>>,
     /// `(kind key, name)` of every GET served.
     get_log: Arc<Mutex<Vec<(String, String)>>>,
+    /// Caller usernames of every LIST / WATCH served (informer identity).
+    pub(crate) reader_users: Arc<Mutex<BTreeSet<String>>>,
     /// One-shot `(kind key, name)`: the DELETE is applied, then answered
     /// `500` (response lost).
     lost_deletes: Arc<Mutex<Vec<(String, String)>>>,
@@ -677,6 +679,7 @@ impl FakeServer {
             named_create_faults: Arc::default(),
             paused_get_responses: Arc::default(),
             get_log: Arc::default(),
+            reader_users: Arc::default(),
             lost_deletes: Arc::default(),
             node_reports: Arc::default(),
             named_delete_faults: Arc::default(),
@@ -2625,10 +2628,14 @@ impl RkClient for FakeServer {
 
     async fn list(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &ListOptions,
     ) -> Result<ListResult<RawObject>, ClientError> {
+        self.reader_users
+            .lock()
+            .unwrap()
+            .insert(ctx.caller_identity().username.clone());
         let key = Self::kind_key(&collection.gvr);
         let paused = {
             let mut p = self.paused_lists.lock().unwrap();
@@ -2709,10 +2716,14 @@ impl RkClient for FakeServer {
 
     async fn watch(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &WatchOptions,
     ) -> Result<Self::Watch, ClientError> {
+        self.reader_users
+            .lock()
+            .unwrap()
+            .insert(ctx.caller_identity().username.clone());
         self.do_watch(collection, opts)
     }
 

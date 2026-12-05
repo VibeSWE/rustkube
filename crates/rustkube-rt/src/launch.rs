@@ -219,14 +219,85 @@ pub struct LaunchSpec {
     pub caps: Option<u64>,
     /// `KEY=VALUE` environment.
     pub env: Vec<OsString>,
-    /// Bind mounts `(host_path, container_path, read_only)`.
-    pub mounts: Vec<(PathBuf, PathBuf, bool)>,
+    /// Authorized pod-volumes root (`--volume-root`): every mount
+    /// `source_root` must lie strictly below it.
+    pub volume_root: Option<PathBuf>,
+    /// Bind mounts (the [`crate::api::MountSpec`] confinement contract).
+    pub mounts: Vec<LaunchMount>,
     /// Allocate a pty (`exec` only).
     pub tty: bool,
     /// Sandbox hostname (`sandbox` only).
     pub hostname: Option<String>,
     /// Payload argv.
     pub argv: Vec<OsString>,
+}
+
+/// One bind mount as the launcher receives it: the confinement contract of
+/// [`crate::api::MountSpec`], re-validated descriptor-relative at every launch.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LaunchMount {
+    /// Volume root, strictly below `--volume-root`.
+    pub source_root: PathBuf,
+    /// Strictly relative path beneath `source_root` (empty = the root).
+    pub sub_path: String,
+    /// Absolute destination inside the rootfs (resolved `RESOLVE_IN_ROOT`).
+    pub container_path: PathBuf,
+    /// Read-only bind (enforced on the pinned mount itself).
+    pub read_only: bool,
+    /// `sub_path` may follow symlinks that stay beneath `source_root`.
+    pub subpath_symlinks_beneath: bool,
+    /// Expected `(st_dev, st_ino)` of `source_root`.
+    pub root_identity: Option<(u64, u64)>,
+}
+
+impl LaunchMount {
+    fn opts_arg(&self) -> &'static str {
+        match (self.read_only, self.subpath_symlinks_beneath) {
+            (true, false) => "ro",
+            (false, false) => "rw",
+            (true, true) => "ro,symlinks-beneath",
+            (false, true) => "rw,symlinks-beneath",
+        }
+    }
+
+    fn parse_args(it: &mut dyn Iterator<Item = OsString>) -> io::Result<Self> {
+        let mut next = |what: &str| it.next().ok_or_else(|| bad(what));
+        let opts = next("--mount opts")?;
+        let (read_only, subpath_symlinks_beneath) = match opts.to_str() {
+            Some("ro") => (true, false),
+            Some("rw") => (false, false),
+            Some("ro,symlinks-beneath") => (true, true),
+            Some("rw,symlinks-beneath") => (false, true),
+            _ => return Err(bad("bad --mount opts")),
+        };
+        let source_root = PathBuf::from(next("--mount source_root")?);
+        let sub_path = next("--mount sub_path")?
+            .into_string()
+            .map_err(|_| bad("bad --mount sub_path"))?;
+        let container_path = PathBuf::from(next("--mount container_path")?);
+        let ident = next("--mount identity")?;
+        let root_identity = match ident.to_str() {
+            Some("-") => None,
+            Some(v) => {
+                let (d, i) = v
+                    .split_once(':')
+                    .ok_or_else(|| bad("bad --mount identity"))?;
+                Some((
+                    d.parse().map_err(|_| bad("bad --mount identity"))?,
+                    i.parse().map_err(|_| bad("bad --mount identity"))?,
+                ))
+            }
+            None => return Err(bad("bad --mount identity")),
+        };
+        Ok(Self {
+            source_root,
+            sub_path,
+            container_path,
+            read_only,
+            subpath_symlinks_beneath,
+            root_identity,
+        })
+    }
 }
 
 fn bad(m: &str) -> io::Error {
@@ -296,16 +367,8 @@ impl LaunchSpec {
                 self.caps = Some(u64::from_str_radix(hex, 16).map_err(|_| bad("bad --caps"))?);
             }
             "--env" => self.env.push(it.next().ok_or_else(|| bad("--env"))?),
-            "--mount-ro" => {
-                let src = path(it.next())?;
-                let dst = path(it.next())?;
-                self.mounts.push((src, dst, true));
-            }
-            "--mount-rw" => {
-                let src = path(it.next())?;
-                let dst = path(it.next())?;
-                self.mounts.push((src, dst, false));
-            }
+            "--volume-root" => self.volume_root = Some(path(it.next())?),
+            "--mount" => self.mounts.push(LaunchMount::parse_args(it)?),
             "--hostname" => {
                 let v = it.next().ok_or_else(|| bad("--hostname"))?;
                 self.hostname = Some(v.into_string().map_err(|_| bad("bad --hostname"))?);
@@ -379,10 +442,21 @@ impl LaunchSpec {
         if let Some(h) = &self.hostname {
             kv("--hostname", h.as_ref());
         }
-        for (src, dst, ro) in &self.mounts {
-            a.push(if *ro { "--mount-ro" } else { "--mount-rw" }.into());
-            a.push(src.as_os_str().to_owned());
-            a.push(dst.as_os_str().to_owned());
+        if let Some(v) = &self.volume_root {
+            a.push("--volume-root".into());
+            a.push(v.as_os_str().to_owned());
+        }
+        for m in &self.mounts {
+            a.push("--mount".into());
+            a.push(m.opts_arg().into());
+            a.push(m.source_root.as_os_str().to_owned());
+            a.push(m.sub_path.clone().into());
+            a.push(m.container_path.as_os_str().to_owned());
+            a.push(
+                m.root_identity
+                    .map_or_else(|| "-".to_owned(), |(d, i)| format!("{d}:{i}"))
+                    .into(),
+            );
         }
         for (k, on) in [
             ("--readonly-rootfs", self.readonly_rootfs),
@@ -711,81 +785,341 @@ fn setup_dev(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Resolves `container_path` inside `root` without escaping `root` through
-/// symlinks (clamping absolute symlink targets like `/var/run -> /run` to
-/// `root`). Returns `(host_side_target, in_container_resolved_path)`.
-fn resolve_mount_target_in_rootfs(
-    root: &Path,
-    container_path: &Path,
-) -> io::Result<(PathBuf, PathBuf)> {
-    use std::collections::VecDeque;
-    use std::path::Component;
-
-    let mut pending: VecDeque<OsString> = VecDeque::new();
-    for c in container_path.components() {
-        match c {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(p) => pending.push_back(p.to_os_string()),
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(bad("mount destination must be normalized absolute"));
+fn rk_err(what: &'static str) -> impl FnOnce(rk_mount::Error) -> io::Error {
+    move |e| {
+        let kind = match e.errno() {
+            Some(rk_mount::Errno::NOENT) => io::ErrorKind::NotFound,
+            Some(rk_mount::Errno::PERM | rk_mount::Errno::ACCESS) => {
+                io::ErrorKind::PermissionDenied
             }
-        }
+            _ => io::ErrorKind::InvalidInput,
+        };
+        io::Error::new(kind, format!("{what}: {e}"))
     }
-    let mut resolved_parts: Vec<OsString> = Vec::new();
-    let mut symlinks_followed = 0u32;
-    while let Some(comp) = pending.pop_front() {
-        let mut cur = root.to_path_buf();
-        for p in &resolved_parts {
-            cur.push(p);
-        }
-        cur.push(&comp);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                symlinks_followed += 1;
-                if symlinks_followed > 40 {
-                    return Err(bad("too many levels of symbolic links in mount target"));
-                }
-                let link = std::fs::read_link(&cur)?;
-                let mut extra: Vec<OsString> = Vec::new();
-                if link.is_absolute() {
-                    resolved_parts.clear();
-                }
-                for lc in link.components() {
-                    match lc {
-                        Component::RootDir | Component::CurDir => {}
-                        Component::Normal(p) => extra.push(p.to_os_string()),
-                        Component::ParentDir => {
-                            if extra.pop().is_none() {
-                                resolved_parts.pop();
-                            }
-                        }
-                        Component::Prefix(_) => {
-                            return Err(bad("invalid symlink target in rootfs"));
-                        }
-                    }
-                }
-                for item in extra.into_iter().rev() {
-                    pending.push_front(item);
-                }
-            }
-            Ok(_) | Err(_) => {
-                resolved_parts.push(comp);
-            }
-        }
-    }
-    let mut host_target = root.to_path_buf();
-    let mut in_container = PathBuf::from("/");
-    for p in &resolved_parts {
-        host_target.push(p);
-        in_container.push(p);
-    }
-    Ok((host_target, in_container))
 }
 
-fn setup_rootfs(
+fn path_str<'a>(p: &'a Path, what: &str) -> io::Result<&'a str> {
+    p.to_str()
+        .ok_or_else(|| bad(&format!("{what} is not UTF-8")))
+}
+
+/// Opens the bind source of `m` strictly descriptor-relative (P0 host
+/// isolation; see [`crate::api::MountSpec`]):
+///
+/// 1. `source_root` must be strictly below `volume_root`; it is opened from a
+///    `volume_root` fd with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
+/// 2. Its `(st_dev, st_ino)` must equal `root_identity` when one is given.
+/// 3. `sub_path` (strictly relative, no `..`) is opened beneath that root fd
+///    with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` (or `RESOLVE_BENEATH` only
+///    for kubelet-owned atomic-writer volumes): an escaping symlink that a
+///    sibling container planted in a shared volume fails with `EXDEV`/`ELOOP`.
+///
+/// The returned `O_PATH` fd pins the verified inode: the bind is cloned from
+/// it (`open_tree`), never from a re-resolved pathname.
+///
+/// # Errors
+/// Any violation of the contract; nothing is mounted.
+pub fn open_mount_source(volume_root: Option<&Path>, m: &LaunchMount) -> io::Result<OwnedFd> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let volume_root = volume_root.ok_or_else(|| bad("bind mounts require --volume-root"))?;
+    if !crate::ids::is_normalized_absolute(volume_root)
+        || !crate::ids::is_strictly_below(&m.source_root, volume_root)
+    {
+        return Err(bad("mount source_root is not strictly below --volume-root"));
+    }
+    let rel = m
+        .source_root
+        .strip_prefix(volume_root)
+        .map_err(|_| bad("mount source_root is not strictly below --volume-root"))?;
+    let rel = path_str(rel, "mount source_root")?;
+    if !crate::handlers::is_strict_relative(rel) || rel.is_empty() {
+        return Err(bad(
+            "mount source_root must be a normalized child of --volume-root",
+        ));
+    }
+    let vr = rustix::fs::open(
+        volume_root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open --volume-root: {e}"),
+        )
+    })?;
+    let root = rk_mount::open_beneath_no_symlinks(&vr, rel, OFlags::PATH).map_err(rk_err(
+        "open mount source_root (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)",
+    ))?;
+    if let Some((dev, ino)) = m.root_identity {
+        let st = rustix::fs::fstat(&root)?;
+        if (st.st_dev, st.st_ino) != (dev, ino) {
+            return Err(bad(
+                "mount source_root identity changed since the kubelet pinned it",
+            ));
+        }
+    }
+    if m.sub_path.is_empty() {
+        return Ok(root);
+    }
+    if !crate::handlers::is_strict_relative(&m.sub_path) {
+        return Err(bad("mount sub_path must be strictly relative without '..'"));
+    }
+    let src = if m.subpath_symlinks_beneath {
+        rk_mount::resolve_subpath_beneath(&root, &m.sub_path)
+            .map(rk_mount::Resolved::into_fd)
+            .map_err(rk_err("open mount sub_path (RESOLVE_BENEATH)"))?
+    } else {
+        rk_mount::resolve_subpath_beneath_strict(&root, &m.sub_path)
+            .map(rk_mount::Resolved::into_fd)
+            .map_err(rk_err(
+                "open mount sub_path (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)",
+            ))?
+    };
+    let st = rustix::fs::fstat(&src)?;
+    if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+        return Err(bad("mount source must not be a symlink"));
+    }
+    Ok(src)
+}
+
+/// Normal components of an absolute container destination (UTF-8).
+fn dest_components(dst: &Path) -> io::Result<Vec<&str>> {
+    let s = path_str(dst, "mount destination")?;
+    if !crate::ids::is_normalized_absolute(dst) {
+        return Err(bad("mount destination must be normalized absolute"));
+    }
+    let comps: Vec<&str> = s.split('/').filter(|c| !c.is_empty()).collect();
+    if comps.is_empty() {
+        return Err(bad("mount destination must not be the container root /"));
+    }
+    Ok(comps)
+}
+
+fn fd_link(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
+    std::fs::read_link(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&fd)
+    ))
+}
+
+/// Depth of `dst` **after** kernel resolution inside the rootfs: the longest
+/// existing prefix is opened with `RESOLVE_IN_ROOT` (symlinks clamped to the
+/// rootfs) and its real in-root depth is added to the number of not yet
+/// existing trailing components. Nested binds are applied in this order, so a
+/// destination reached through a symlinked parent never lands *under* a mount
+/// that is applied after it.
+///
+/// # Errors
+/// Resolution failures other than `ENOENT`/`ENOTDIR`.
+pub fn resolved_dest_depth(rootfs: BorrowedFd<'_>, dst: &Path) -> io::Result<usize> {
+    use rustix::fs::OFlags;
+    let comps = dest_components(dst)?;
+    let root_link = fd_link(rootfs)?;
+    for k in (1..=comps.len()).rev() {
+        let prefix = comps.get(..k).unwrap_or_default().join("/");
+        match rk_mount::open_in_root(rootfs, &prefix, OFlags::PATH) {
+            Ok(fd) => {
+                let link = fd_link(fd.as_fd())?;
+                let inner = link
+                    .strip_prefix(&root_link)
+                    .map_err(|_| bad("mount destination resolved outside the rootfs"))?;
+                return Ok(inner.components().count() + (comps.len() - k));
+            }
+            Err(e)
+                if matches!(
+                    e.errno(),
+                    Some(rk_mount::Errno::NOENT | rk_mount::Errno::NOTDIR)
+                ) => {}
+            Err(e) => return Err(rk_err("resolve mount destination")(e)),
+        }
+    }
+    Ok(comps.len())
+}
+
+/// Indices of `dsts` in application order: increasing [`resolved_dest_depth`]
+/// (stable for equal depths).
+///
+/// # Errors
+/// As [`resolved_dest_depth`].
+pub fn mount_order(rootfs: BorrowedFd<'_>, dsts: &[&Path]) -> io::Result<Vec<usize>> {
+    let mut keyed = Vec::with_capacity(dsts.len());
+    for (i, d) in dsts.iter().enumerate() {
+        keyed.push((resolved_dest_depth(rootfs, d)?, i));
+    }
+    keyed.sort_unstable();
+    Ok(keyed.into_iter().map(|(_, i)| i).collect())
+}
+
+/// Opens (creating if missing) the bind destination `dst` strictly
+/// descriptor-relative under the pinned `rootfs` fd: every lookup is
+/// `openat2(RESOLVE_IN_ROOT)` from `rootfs` (symlinks — including ones a
+/// sibling planted in an already-mounted writable volume — are clamped to the
+/// rootfs, never followed onto the host), missing directories are created
+/// with `mkdirat` on the pinned parent fd, a missing file with
+/// `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`. The returned `O_PATH` fd is the
+/// exact mountpoint `move_mount` attaches to (no later pathname walk).
+///
+/// # Errors
+/// A destination that resolves to the rootfs root itself, a file/directory
+/// type mismatch with the source, or any resolution/creation failure.
+pub fn open_mount_target(
+    rootfs: BorrowedFd<'_>,
+    dst: &Path,
+    want_dir: bool,
+) -> io::Result<OwnedFd> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let comps = dest_components(dst)?;
+    let rel = comps.join("/");
+    let fd = match rk_mount::open_in_root(rootfs, &rel, OFlags::PATH) {
+        Ok(fd) => fd,
+        Err(e) if e.errno() == Some(rk_mount::Errno::NOENT) => {
+            let dir_flags = OFlags::PATH | OFlags::DIRECTORY;
+            let mut parent =
+                rk_mount::open_in_root(rootfs, ".", dir_flags).map_err(rk_err("open rootfs"))?;
+            let (last, parents) = comps.split_last().ok_or_else(|| bad("empty destination"))?;
+            for (i, c) in parents.iter().enumerate() {
+                let prefix = comps.get(..=i).unwrap_or_default().join("/");
+                parent = match rk_mount::open_in_root(rootfs, &prefix, dir_flags) {
+                    Ok(fd) => fd,
+                    Err(e) if e.errno() == Some(rk_mount::Errno::NOENT) => {
+                        match rustix::fs::mkdirat(&parent, *c, Mode::from_raw_mode(0o755)) {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                            Err(e) => return Err(step_err("mkdirat mount parent", &e.into())),
+                        }
+                        rk_mount::open_in_root(rootfs, &prefix, dir_flags)
+                            .map_err(rk_err("open created mount parent"))?
+                    }
+                    Err(e) => return Err(rk_err("resolve mount parent")(e)),
+                };
+            }
+            if want_dir {
+                match rustix::fs::mkdirat(&parent, *last, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(step_err("mkdirat mount target", &e.into())),
+                }
+            } else {
+                match rustix::fs::openat(
+                    &parent,
+                    *last,
+                    OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::WRONLY
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o644),
+                ) {
+                    Ok(_) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(step_err("create mount target file", &e.into())),
+                }
+            }
+            rk_mount::open_in_root(rootfs, &rel, OFlags::PATH)
+                .map_err(rk_err("open created mount target"))?
+        }
+        Err(e) => return Err(rk_err("resolve mount destination")(e)),
+    };
+    let st = rustix::fs::fstat(&fd)?;
+    let root_st = rustix::fs::fstat(rootfs)?;
+    if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino) {
+        return Err(bad("mount destination resolves to the container root /"));
+    }
+    let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+    if is_dir != want_dir {
+        return Err(bad(if want_dir {
+            "mount destination is not a directory but the source is"
+        } else {
+            "mount destination is a directory but the source is not"
+        }));
+    }
+    Ok(fd)
+}
+
+fn step_err(what: &'static str, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// A bind mount attached pre-`pivot_root`: its pinned root fd and mount id
+/// (the read-only-root loop skips user mounts by id; read-only binds are
+/// re-verified on the fd after it).
+struct AppliedMount {
+    fd: OwnedFd,
+    mount_id: u64,
+    read_only: bool,
+}
+
+/// Opens every source, orders destinations by resolved depth, then resolves
+/// each destination fd-relative and attaches a non-recursive clone of the
+/// pinned source onto the pinned destination (`open_tree` + `move_mount`),
+/// applying read-only on the pinned mount itself.
+fn apply_bind_mounts(
     root: &Path,
-    mounts: &[(PathBuf, PathBuf, bool)],
-) -> io::Result<Vec<(PathBuf, bool)>> {
+    volume_root: Option<&Path>,
+    mounts: &[LaunchMount],
+) -> io::Result<Vec<AppliedMount>> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rootfs = step(
+        "open rootfs",
+        rustix::fs::open(
+            root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
+    )?;
+    let mut sources = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        let fd = step("open mount source", open_mount_source(volume_root, m))?;
+        let is_dir =
+            FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
+        sources.push((fd, is_dir));
+    }
+    let dsts: Vec<&Path> = mounts.iter().map(|m| m.container_path.as_path()).collect();
+    let order = step("order mounts", mount_order(rootfs.as_fd(), &dsts))?;
+    let mut applied = Vec::with_capacity(mounts.len());
+    for i in order {
+        let (Some(m), Some((src, is_dir))) = (mounts.get(i), sources.get(i)) else {
+            continue;
+        };
+        let target = step(
+            "open mount target",
+            open_mount_target(rootfs.as_fd(), &m.container_path, *is_dir),
+        )?;
+        let attrs = rk_mount::MountAttrs {
+            read_only: m.read_only,
+            nosuid: false,
+            nodev: false,
+            noexec: false,
+            propagation: rk_mount::Propagation::RPrivate,
+        };
+        let attached = rk_mount::clone_tree(src, false)
+            .and_then(|t| t.attach(&target, &attrs))
+            .map_err(rk_err("bind mount (open_tree + move_mount)"))?;
+        let mount_id = rk_mount::mount_id(attached.root()).map_err(rk_err("mount id"))?;
+        let fd = attached.into_fd();
+        verify_read_only(&fd, m.read_only)?;
+        applied.push(AppliedMount {
+            fd,
+            mount_id,
+            read_only: m.read_only,
+        });
+    }
+    Ok(applied)
+}
+
+fn verify_read_only(fd: &OwnedFd, read_only: bool) -> io::Result<()> {
+    if read_only
+        && !rustix::fs::fstatvfs(fd)?
+            .f_flag
+            .contains(rustix::fs::StatVfsMountFlags::RDONLY)
+    {
+        return Err(bad("read-only bind mount is writable"));
+    }
+    Ok(())
+}
+
+fn setup_rootfs(spec: &LaunchSpec, root: &Path) -> io::Result<Vec<AppliedMount>> {
     step(
         "bind rootfs",
         rustix::mount::mount_bind_recursive(root, root),
@@ -813,28 +1147,7 @@ fn setup_rootfs(
             None,
         );
     }
-    // Apply container bind mounts in increasing container-path depth order so
-    // parent mounts precede nested sub-mounts.
-    let mut ordered: Vec<&(PathBuf, PathBuf, bool)> = mounts.iter().collect();
-    ordered.sort_by_key(|(_, dst, _)| dst.components().count());
-    let mut applied_mounts: Vec<(PathBuf, bool)> = Vec::with_capacity(ordered.len());
-    for (src, dst, read_only) in ordered {
-        let src_meta = step("stat mount source", std::fs::metadata(src))?;
-        let (target, in_container) = step(
-            "resolve mount target",
-            resolve_mount_target_in_rootfs(root, dst),
-        )?;
-        if src_meta.is_dir() {
-            step("mkdir mount target", std::fs::create_dir_all(&target))?;
-        } else {
-            if let Some(parent) = target.parent() {
-                step("mkdir mount parent", std::fs::create_dir_all(parent))?;
-            }
-            step("touch mount target", ensure_file(&target))?;
-        }
-        step("bind mount", rustix::mount::mount_bind(src, &target))?;
-        applied_mounts.push((in_container, *read_only));
-    }
+    let applied = apply_bind_mounts(root, spec.volume_root.as_deref(), &spec.mounts)?;
     step("chdir rootfs", rustix::process::chdir(root))?;
     step("pivot_root", rustix::process::pivot_root(".", "."))?;
     step(
@@ -842,7 +1155,7 @@ fn setup_rootfs(
         rustix::mount::unmount(".", UnmountFlags::DETACH),
     )?;
     step("chdir /", rustix::process::chdir("/"))?;
-    Ok(applied_mounts)
+    Ok(applied)
 }
 
 fn build_mounts(spec: &LaunchSpec) -> io::Result<()> {
@@ -858,8 +1171,8 @@ fn build_mounts(spec: &LaunchSpec) -> io::Result<()> {
             MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
         ),
     )?;
-    let applied_mounts = match &spec.rootfs {
-        Some(root) => setup_rootfs(root, &spec.mounts)?,
+    let applied = match &spec.rootfs {
+        Some(root) => setup_rootfs(spec, root)?,
         None => {
             if !spec.mounts.is_empty() {
                 return Err(bad("mounts require a rootfs"));
@@ -877,42 +1190,31 @@ fn build_mounts(spec: &LaunchSpec) -> io::Result<()> {
             Vec::new()
         }
     };
-    let has_ro_mounts = applied_mounts.iter().any(|(_, ro)| *ro);
-    if spec.readonly_rootfs || has_ro_mounts {
-        if spec.readonly_rootfs && spec.rootfs.is_none() {
+    if spec.readonly_rootfs {
+        if spec.rootfs.is_none() {
             return Err(bad("readonly_rootfs requires a rootfs"));
         }
         let info = step(
             "read mountinfo",
             std::fs::read_to_string("/proc/self/mountinfo"),
         )?;
-        let targets = readonly_targets(&info);
-        if spec.readonly_rootfs {
-            for (point, flags) in &targets {
-                let is_rw_mount = applied_mounts.iter().any(|(dst, ro)| !ro && dst == point);
-                if is_rw_mount {
-                    continue;
-                }
-                step(
-                    "remount read-only",
-                    rustix::mount::mount_remount(point, *flags, ""),
-                )?;
+        for (id, point, flags) in readonly_targets_with_ids(&info) {
+            // User binds already carry their requested mode on the pinned
+            // mount (read-only ones were remounted at attach time): never
+            // turn a requested read-write volume read-only by path.
+            if applied.iter().any(|a| a.mount_id == id) {
+                continue;
             }
-        } else {
-            for (dst, ro) in &applied_mounts {
-                if !ro {
-                    continue;
-                }
-                let flags = targets
-                    .iter()
-                    .find(|(point, _)| point == dst)
-                    .map_or(MountFlags::BIND | MountFlags::RDONLY, |(_, f)| *f);
-                step(
-                    "remount bind read-only",
-                    rustix::mount::mount_remount(dst, flags, ""),
-                )?;
-            }
+            step(
+                "remount read-only",
+                rustix::mount::mount_remount(&point, flags, ""),
+            )?;
         }
+    }
+    // Re-verify every requested read-only bind on its pinned fd, independent
+    // of the read-only-root loop (which skips the `/dev` and `/proc` trees).
+    for a in &applied {
+        verify_read_only(&a.fd, a.read_only)?;
     }
     Ok(())
 }
@@ -950,10 +1252,22 @@ pub fn unescape_mountinfo(field: &str) -> PathBuf {
 /// `nosuid`/`nodev`/`noexec`/atime flags, so a remount never *widens* a mount.
 #[must_use]
 pub fn readonly_targets(mountinfo: &str) -> Vec<(PathBuf, MountFlags)> {
+    readonly_targets_with_ids(mountinfo)
+        .into_iter()
+        .map(|(_, p, f)| (p, f))
+        .collect()
+}
+
+/// [`readonly_targets`] with each mount's `mountinfo` id (field 1).
+#[must_use]
+pub fn readonly_targets_with_ids(mountinfo: &str) -> Vec<(u64, PathBuf, MountFlags)> {
     let mut v = Vec::new();
     for line in mountinfo.lines() {
         let mut it = line.split(' ');
-        let (Some(point), Some(opts)) = (it.nth(4), it.next()) else {
+        let Some(id) = it.next().and_then(|i| i.parse::<u64>().ok()) else {
+            continue;
+        };
+        let (Some(point), Some(opts)) = (it.nth(3), it.next()) else {
             continue;
         };
         let point = unescape_mountinfo(point);
@@ -973,7 +1287,7 @@ pub fn readonly_targets(mountinfo: &str) -> Vec<(PathBuf, MountFlags)> {
                 _ => MountFlags::empty(),
             };
         }
-        v.push((point, flags));
+        v.push((id, point, flags));
     }
     v
 }
@@ -1855,6 +2169,216 @@ mod tests {
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "rk-launch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn lm(source_root: &Path, sub_path: &str) -> LaunchMount {
+        LaunchMount {
+            source_root: source_root.to_path_buf(),
+            sub_path: sub_path.to_owned(),
+            container_path: PathBuf::from("/mnt/x"),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: None,
+        }
+    }
+
+    fn ident(p: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).unwrap();
+        (m.dev(), m.ino())
+    }
+
+    /// P0-1: the launcher re-opens every source strictly descriptor-relative
+    /// under `--volume-root`; symlink escapes planted inside a (shared,
+    /// writable) volume are rejected at launch time, never followed.
+    #[test]
+    fn mount_source_symlink_escapes_are_rejected_at_launch() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("src");
+        let vroot = base.join("pods");
+        let vol = vroot.join("uid-1/volumes/kubernetes.io~empty-dir/shared");
+        std::fs::create_dir_all(vol.join("dir")).unwrap();
+        std::fs::write(vol.join("dir/file"), b"ok").unwrap();
+        let host_secret = base.join("host-secret");
+        std::fs::create_dir_all(&host_secret).unwrap();
+        symlink(&host_secret, vol.join("abs-escape")).unwrap();
+        symlink("../../../../../host-secret", vol.join("rel-escape")).unwrap();
+        symlink("dir", vol.join("in-tree")).unwrap();
+        symlink("/etc", vol.join("dir/etc")).unwrap();
+
+        // Plain sub_path and the whole root open fine.
+        let vr = Some(vroot.as_path());
+        open_mount_source(vr, &lm(&vol, "dir/file")).unwrap();
+        open_mount_source(vr, &lm(&vol, "")).unwrap();
+        // Identity pinning: matching passes, any other inode fails.
+        let mut m = lm(&vol, "dir");
+        m.root_identity = Some(ident(&vol));
+        open_mount_source(vr, &m).unwrap();
+        m.root_identity = Some(ident(&host_secret));
+        let e = open_mount_source(vr, &m).unwrap_err();
+        assert!(e.to_string().contains("identity"), "{e}");
+
+        // Escapes and any symlink on a writable volume: rejected.
+        for sub in [
+            "abs-escape",
+            "rel-escape",
+            "in-tree/file",
+            "dir/etc",
+            "dir/etc/passwd",
+        ] {
+            let e = open_mount_source(vr, &lm(&vol, sub)).unwrap_err();
+            assert!(
+                e.to_string().contains("RESOLVE_NO_SYMLINKS") || e.to_string().contains("escape"),
+                "{sub}: {e}"
+            );
+        }
+        // Atomic-writer policy: in-tree symlinks resolve, escapes still fail.
+        let mut beneath = lm(&vol, "in-tree/file");
+        beneath.subpath_symlinks_beneath = true;
+        open_mount_source(vr, &beneath).unwrap();
+        for sub in ["abs-escape", "rel-escape", "dir/etc/passwd"] {
+            beneath.sub_path = sub.to_owned();
+            let e = open_mount_source(vr, &beneath).unwrap_err();
+            assert!(e.to_string().contains("escapes"), "{sub}: {e}");
+        }
+        // Lexical `..` never reaches the kernel.
+        for sub in ["../x", "dir/../../x", "/etc", "a//b", "./dir"] {
+            assert!(open_mount_source(vr, &lm(&vol, sub)).is_err(), "{sub}");
+        }
+        // source_root outside --volume-root, equal to it, or through a
+        // symlinked component: rejected.
+        assert!(open_mount_source(vr, &lm(&host_secret, "")).is_err());
+        assert!(open_mount_source(vr, &lm(&vroot, "")).is_err());
+        assert!(open_mount_source(None, &lm(&vol, "")).is_err());
+        symlink(&host_secret, vroot.join("uid-2")).unwrap();
+        let e = open_mount_source(vr, &lm(&vroot.join("uid-2"), "")).unwrap_err();
+        assert!(e.to_string().contains("RESOLVE_NO_SYMLINKS"), "{e}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn open_dir(p: &Path) -> OwnedFd {
+        rustix::fs::open(
+            p,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    /// P1-1: destinations resolving to `/` are rejected; creation never walks
+    /// a symlink onto the host (absolute and `..` targets are clamped to the
+    /// rootfs).
+    #[test]
+    fn mount_target_rejects_root_and_clamps_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("dst");
+        let root = base.join("rootfs");
+        let host = base.join("host");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        symlink("/", root.join("to-root")).unwrap();
+        symlink("../../..", root.join("dotdot")).unwrap();
+        symlink(&host, root.join("abs-host")).unwrap();
+        symlink("../../host", root.join("etc/rel-host")).unwrap();
+        let rootfs = open_dir(&root);
+
+        for d in ["/to-root", "/dotdot", "/etc/.."] {
+            let e = open_mount_target(rootfs.as_fd(), Path::new(d), true).unwrap_err();
+            assert!(
+                e.to_string().contains("container root") || e.to_string().contains("normalized"),
+                "{d}: {e}"
+            );
+        }
+        // An escaping parent whose clamped in-root target does not exist is a
+        // dangling link: fail closed, nothing created anywhere.
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/abs-host/new/dir"), true).is_err());
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/etc/rel-host/f"), false).is_err());
+        assert_eq!(
+            std::fs::read_dir(&host).unwrap().count(),
+            0,
+            "host was written"
+        );
+        // Escaping parents are clamped into the rootfs: the host dir stays empty.
+        let clamped = root.join(host.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(&clamped).unwrap();
+        std::fs::create_dir_all(root.join("host")).unwrap();
+        open_mount_target(rootfs.as_fd(), Path::new("/abs-host/new/dir"), true).unwrap();
+        open_mount_target(rootfs.as_fd(), Path::new("/etc/rel-host/f"), false).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&host).unwrap().count(),
+            0,
+            "host was written"
+        );
+        assert!(clamped.join("new/dir").is_dir());
+        assert!(root.join("host/f").is_file());
+        // A dangling escaping final symlink is never created through.
+        symlink(host.join("planted"), root.join("etc/resolv.conf")).unwrap();
+        let fd = open_mount_target(rootfs.as_fd(), Path::new("/etc/resolv.conf"), false);
+        assert!(!host.join("planted").exists());
+        drop(fd);
+        // Type mismatches fail closed.
+        std::fs::write(root.join("etc/hosts"), b"").unwrap();
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/etc/hosts"), true).is_err());
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/etc"), false).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// P1-1: nested binds are ordered by their *resolved* depth, so a
+    /// destination reached through a symlinked parent is mounted after the
+    /// shallower real path it lives under.
+    #[test]
+    fn mount_order_uses_resolved_destination_depth() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("order");
+        let root = base.join("rootfs");
+        std::fs::create_dir_all(root.join("deep/er/dir")).unwrap();
+        std::fs::create_dir_all(root.join("var")).unwrap();
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        symlink("/deep/er/dir", root.join("l")).unwrap();
+        symlink("../run", root.join("var/run")).unwrap();
+        let rootfs = open_dir(&root);
+        let f = rootfs.as_fd();
+        assert_eq!(resolved_dest_depth(f, Path::new("/l/sub")).unwrap(), 4);
+        assert_eq!(
+            resolved_dest_depth(f, Path::new("/deep/er/dir")).unwrap(),
+            3
+        );
+        assert_eq!(
+            resolved_dest_depth(f, Path::new("/var/run/x/y")).unwrap(),
+            3
+        );
+        assert_eq!(resolved_dest_depth(f, Path::new("/new/a")).unwrap(), 2);
+        // Raw depth would mount `/l/sub` (2) before `/deep/er/dir` (3) and
+        // shadow it; resolved depth applies the parent first.
+        let order = mount_order(f, &[Path::new("/l/sub"), Path::new("/deep/er/dir")]).unwrap();
+        assert_eq!(order, vec![1, 0]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn readonly_targets_carry_mount_ids() {
+        let mi = "\
+22 1 0:20 / / rw,relatime - overlay o rw
+31 22 0:40 / /dev/shm/ro-vol ro,relatime - ext4 /dev/x rw
+32 22 0:41 / /data rw,relatime - ext4 /dev/x rw
+";
+        let t = readonly_targets_with_ids(mi);
+        let ids: Vec<u64> = t.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, [22, 32]);
+        assert_eq!(t[1].1, PathBuf::from("/data"));
     }
 
     /// P1-4 (first-pod R1): when setgroups(2) cannot be called, the inherited

@@ -6689,3 +6689,260 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
         "external ApiPipeline must be completely dropped after SingleNodeServer shutdown"
     );
 }
+
+/// coredns-stock R1 P1-4: a cluster bootstrapped by an older server
+/// (`v2-complete`, no `system:rk-controller-manager` RBAC, no migration
+/// marker) receives the controller-manager ClusterRole + ClusterRoleBinding
+/// exactly once on upgrade; an admin who later deletes them keeps that
+/// decision across restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+    };
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let exists = |remote: RemoteClient| async move {
+        let cr = remote
+            .get_typed::<CrObj>(
+                &RequestContext::new(Identity::apiserver()),
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER,
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok();
+        let crb = remote
+            .get_typed::<CrbObj>(
+                &RequestContext::new(Identity::apiserver()),
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER,
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok();
+        (cr, crb)
+    };
+
+    // 1. Fresh boot: full bootstrap creates both and records the migration.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(exists(remote.clone()).await, (true, true));
+    let (m, _) = h
+        .store()
+        .get(KEY_RBAC_MIGRATION_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        m.map(|e| e.value.to_vec()),
+        Some(MIGRATION_V3_CONTROLLER_MANAGER.to_vec())
+    );
+
+    // 2. Turn it into a pre-upgrade `v2-complete` store: no controller-manager
+    //    RBAC, no migration marker.
+    remote
+        .delete_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::delete(KEY_RBAC_MIGRATION_MARKER, None))
+        .await
+        .unwrap();
+    let (marker, _) = h.store().get(KEY_BOOTSTRAP_MARKER, None).await.unwrap();
+    assert_eq!(
+        marker.map(|e| e.value.to_vec()),
+        Some(MARKER_V2_COMPLETE.to_vec())
+    );
+    h.shutdown().await.unwrap();
+
+    // 3. Upgrade boot (`Steady` plan): granted once, marker committed.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(
+        exists(remote.clone()).await,
+        (true, true),
+        "upgrade of a v2-complete store must grant the controller-manager RBAC"
+    );
+    let (m, _) = h
+        .store()
+        .get(KEY_RBAC_MIGRATION_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        m.map(|e| e.value.to_vec()),
+        Some(MIGRATION_V3_CONTROLLER_MANAGER.to_vec())
+    );
+
+    // 4. Admin revokes both; the next restarts never recreate them.
+    remote
+        .delete_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+    for _ in 0..2 {
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(
+            exists(remote).await,
+            (false, false),
+            "admin-revoked controller-manager RBAC must never be recreated"
+        );
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// coredns-stock R1 P1-6: with the in-process controller manager running,
+/// exactly one controller (the server's own) creates `default`
+/// ServiceAccounts, so every new namespace consistently gets the configured
+/// `automountServiceAccountToken: false` opt-out — never a racing default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p1_6_single_default_sa_owner_applies_automount_policy() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    cfg.automount_default_sa_token = false;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let names: Vec<String> = (0..12).map(|i| format!("sa-owner-{i}")).collect();
+    for n in &names {
+        let ns = NsObj(Namespace {
+            type_meta: Namespace::type_meta(),
+            metadata: ObjectMeta {
+                name: n.clone(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        });
+        remote
+            .create_typed(&ctx, &ns, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let mut uids = BTreeMap::new();
+    for n in &names {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sa = loop {
+            if let Ok(sa) = remote
+                .get_typed::<SaObj>(
+                    &ctx,
+                    NamespaceScope::Namespaced(n.clone()),
+                    "default",
+                    &GetOptions::default(),
+                )
+                .await
+            {
+                break sa;
+            }
+            assert!(Instant::now() < deadline, "{n}: default SA never created");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            sa.0.automount_service_account_token,
+            Some(false),
+            "{n}: default SA must carry the configured automount opt-out"
+        );
+        uids.insert(n.clone(), sa.0.metadata.uid.clone());
+    }
+    // No second creator: the objects stay exactly as created.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    for n in &names {
+        let sa = remote
+            .get_typed::<SaObj>(
+                &ctx,
+                NamespaceScope::Namespaced(n.clone()),
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sa.0.automount_service_account_token, Some(false), "{n}");
+        assert_eq!(uids.get(n), Some(&sa.0.metadata.uid), "{n}: recreated");
+    }
+    handle.shutdown().await.unwrap();
+}
+
+/// R1 P2: `EndpointSlice/default/kubernetes` advertises `--node-ip` only while
+/// the apiserver listener is reachable on it, and a loopback-only restart
+/// deletes the stale apiserver-managed slice instead of keeping it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
+    use rk_proxy::EndpointSliceResource;
+    let dir = TempDir::new().unwrap();
+    let cfg = |wildcard: bool| {
+        let mut c = durable_cfg(dir.path(), "slice-node");
+        c.node_ip = "192.0.2.10".parse().unwrap();
+        if wildcard {
+            c.bind_addr = "0.0.0.0:0".parse().unwrap();
+        }
+        c
+    };
+    let ctx = RequestContext::new(Identity::apiserver());
+    let get = |remote: RemoteClient| {
+        let ctx = ctx.clone();
+        async move {
+            remote
+                .get_typed::<EndpointSliceResource>(
+                    &ctx,
+                    NamespaceScope::Namespaced("default".to_owned()),
+                    "kubernetes",
+                    &GetOptions::default(),
+                )
+                .await
+        }
+    };
+
+    // Wildcard listener: reachable on the node IP -> advertised.
+    let h = SingleNodeServer::start(cfg(true)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let slice = get(remote).await.expect("slice published").0;
+    let addrs: Vec<String> = slice
+        .endpoints
+        .iter()
+        .flatten()
+        .flat_map(|e| e.addresses.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(addrs, ["192.0.2.10"]);
+    h.shutdown().await.unwrap();
+
+    // Loopback-only restart: the node IP is NOT reachable -> stale slice deleted.
+    let h = SingleNodeServer::start(cfg(false)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let err = get(remote).await.expect_err("stale slice must be deleted");
+    assert!(err.is_not_found(), "{err}");
+    h.shutdown().await.unwrap();
+}

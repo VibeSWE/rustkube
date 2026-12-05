@@ -41,13 +41,13 @@ use tokio::time::Instant;
 use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
-use crate::dns::{read_host_resolv_conf, render_pod_resolv_conf};
+use crate::dns::{read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_resolv_conf};
 use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::lifecycle::{
-    backoff_key, container_argv, inject_kubernetes_service_env, log_path, pod_grace,
-    probe_kill_grace, pull_backoff_key, pull_policy, resolve_env, resource_limits, security_config,
+    backoff_key, container_argv, kubernetes_service_env, log_path, pod_grace, probe_kill_grace,
+    pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
     should_restart,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
@@ -799,14 +799,22 @@ impl<E: KubeletEnv> Worker<E> {
         let pod_snapshot = Arc::clone(&self.pod);
         let res = tokio::task::spawn_blocking(move || {
             let v = vols.setup(&uid, &plans)?;
-            let host_resolv = read_host_resolv_conf(&resolv_path);
-            let resolv_file =
-                match render_pod_resolv_conf(&pod_snapshot, &kubelet_cfg, host_resolv.as_deref()) {
-                    Some(content) => {
-                        vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
-                    }
-                    None => None,
-                };
+            // `hostNetwork` pods share the host's loopback (a stub resolver
+            // is reachable); everyone else gets the pod-reachable upstream.
+            let host_resolv = if pod_snapshot.spec.host_network {
+                read_host_resolv_conf_raw(&resolv_path)
+            } else {
+                read_host_resolv_conf(&resolv_path)
+            };
+            let rendered =
+                render_pod_resolv_conf(&pod_snapshot, &kubelet_cfg, host_resolv.as_deref())
+                    .map_err(|e| err(ErrorKind::Config, format!("pod DNS config: {e}")))?;
+            let resolv_file = match rendered {
+                Some(content) => {
+                    vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
+                }
+                None => None,
+            };
             Ok::<_, Error>((v, resolv_file))
         })
         .await
@@ -1437,13 +1445,16 @@ impl<E: KubeletEnv> Worker<E> {
         sources: &VolumeSources,
     ) -> Result<ContainerConfig> {
         let pod = &self.pod;
-        let mut env = resolve_env(pod, c, image, sources, &self.facts())?;
-        if let (Some(host), Some(port)) = (
+        // Service env is resolved together with the container env so it is
+        // visible to `$(VAR)` expansion while explicit user env wins.
+        let service = match (
             self.sh.config.kubernetes_service_host.as_deref(),
             self.sh.config.kubernetes_service_port,
         ) {
-            inject_kubernetes_service_env(&mut env, host, port);
-        }
+            (Some(host), Some(port)) => kubernetes_service_env(host, port),
+            _ => Vec::new(),
+        };
+        let env = resolve_env_with_service(pod, c, image, sources, &self.facts(), &service)?;
         let argv = container_argv(c, image, &env)?;
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
@@ -1461,6 +1472,7 @@ impl<E: KubeletEnv> Worker<E> {
                     sub_path: String::new(),
                     container_path: "/etc/resolv.conf".to_owned(),
                     read_only: true,
+                    atomic_writer: false,
                 });
             }
         }

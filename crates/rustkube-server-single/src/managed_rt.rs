@@ -184,6 +184,10 @@ pub fn anchor_argv(
         disp(&bin_dir.join("rustkube-launch")),
         "--log-root".into(),
         disp(&config.data_dir.join("logs")),
+        // The kubelet's pod-volumes directory (`<data-dir>/kubelet/pods`, see
+        // `kubelet_config`): the only tree bind-mount sources may come from.
+        "--volume-root".into(),
+        disp(&config.data_dir.join("kubelet").join("pods")),
         "--cgroup-parent".into(),
         disp(cgroup_parent),
     ])
@@ -2105,6 +2109,8 @@ mod tests {
                 "/opt/rk/bin/rustkube-launch",
                 "--log-root",
                 "/var/lib/rk/logs",
+                "--volume-root",
+                "/var/lib/rk/kubelet/pods",
                 "--cgroup-parent",
                 "/sys/fs/cgroup/rk/rk-managed-1-00",
             ]

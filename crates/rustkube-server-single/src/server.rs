@@ -14,10 +14,8 @@ use rk_admission::AdmissionChain;
 use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
-use rk_controller_manager::{
-    ControllerManager, ControllerManagerConfig, ControllerName, ManagerHandle,
-};
-use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
+use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
+use rk_informer::{ShutdownController, ShutdownSignal};
 use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::api::NodeObj;
 use rk_kubelet::clock::SystemClock;
@@ -25,8 +23,6 @@ use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::runtime::DEFAULT_RUN_DIR;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
-#[cfg(target_os = "linux")]
-use rk_proxy::{ProxyController, ProxyControllerConfig};
 use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
 use rk_scheduler::{Scheduler, SchedulerOptions};
 use rk_wal::{Geometry, LinuxStoreConfig, MemStore, ProbeConfig, SyncChoice, SyncMode};
@@ -35,10 +31,11 @@ use rustkube_oci::RegistryConfig;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
-    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, MARKER_UPGRADE_PENDING, StartupRbac,
-    build_authorizer, controller_manager_identity, load_rbac_for_startup,
+    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, MARKER_UPGRADE_PENDING,
+    StartupRbac, build_authorizer, controller_manager_identity, load_rbac_for_startup,
     load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
 };
 use crate::bootstrap::bootstrap_cluster;
@@ -204,11 +201,15 @@ pub struct ServerHandle {
     owns_runtime: bool,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
-    /// In-process Phase-1 core controller manager (`rk-controller-manager`).
-    controller_mgr: Option<Box<ManagerHandle>>,
-    /// Degraded-boot background bringup (cancel + task returning its spawned tasks).
-    bringup: Option<(ShutdownController, JoinHandle<Vec<JoinHandle<()>>>)>,
+    /// In-process add-ons (`rk-controller-manager`, `rk-proxy`).
+    addons: Addons,
+    /// Degraded-boot background bringup (cancel + task returning its spawned
+    /// tasks and the add-ons it started).
+    bringup: Option<(ShutdownController, JoinHandle<BringupOutput>)>,
 }
+
+/// What a degraded-boot bringup hands back to [`ServerHandle::shutdown`].
+type BringupOutput = (Vec<JoinHandle<()>>, Addons);
 
 impl core::fmt::Debug for ServerHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -597,6 +598,7 @@ impl SingleNodeServer {
                     reconciled: Arc::clone(&bootstrap_reconciled),
                 },
                 scheduler,
+                pki.ca_cert_pem().to_owned(),
                 Arc::clone(&kubelet),
                 Arc::clone(&pipeline),
                 rbac_ready_rx,
@@ -623,7 +625,7 @@ impl SingleNodeServer {
                 owns_runtime,
                 bg_shutdown,
                 bg_tasks,
-                controller_mgr: None,
+                addons: Addons::none(),
                 bringup: Some((bringup_ctl, bringup)),
             });
         }
@@ -673,83 +675,33 @@ impl SingleNodeServer {
             let _stats = scheduler.run(sched_sig).await;
         }));
 
-        // 8b. Start Phase-1 `rk-controller-manager` core controllers (Deployment,
-        //     ReplicaSet, EndpointSlice, Namespace, ServiceAccount, RootCaPublisher,
-        //     GarbageCollector) when enabled.
-        let controller_mgr = if config.enable_controllers {
-            match start_core_controllers(&loopback, pki.ca_cert_pem()) {
-                Ok(mgr) => Some(Box::new(mgr)),
-                Err(e) => {
-                    cleanup_bg_and_listeners(
-                        bg_shutdown,
-                        bg_tasks,
-                        api_https,
-                        metrics_https,
-                        store,
-                    )
-                    .await;
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
-
-        // 8c. Start `rk-proxy` (`inet rustkube_proxy` nftables Service proxy) in
-        //     production `RuntimeMode::Rt` when enabled, and wait for initial sync.
-        #[cfg(target_os = "linux")]
-        if config.enable_proxy && matches!(config.runtime, RuntimeMode::Rt { .. }) {
-            let proxy_cfg = ProxyControllerConfig::for_node(&config.node_name);
-            let proxy = match ProxyController::open_netlink(proxy_cfg, None) {
-                Ok(p) => p,
-                Err(e) => {
-                    if let Some(mgr) = controller_mgr {
-                        let _report = Box::pin(mgr.shutdown()).await;
-                    }
-                    cleanup_bg_and_listeners(
-                        bg_shutdown,
-                        bg_tasks,
-                        api_https,
-                        metrics_https,
-                        store,
-                    )
-                    .await;
-                    return Err(err_server(format!("start rk-proxy netlink backend: {e}")));
-                }
-            };
-            let proxy_handle = proxy.handle();
-            let proxy_sig = bg_shutdown.signal();
-            let proxy_client = loopback.clone();
-            bg_tasks.push(tokio::spawn(async move {
-                let factory = SharedInformerFactory::new(proxy_client);
-                let _res = proxy.run(&factory, proxy_sig).await;
-            }));
-            let synced = tokio::select! {
-                () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during rk-proxy sync")),
-                () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for rk-proxy initial nftables sync")),
-                ok = proxy_handle.wait_synced() => if ok {
-                    Ok(())
-                } else {
-                    Err(err_server("rk-proxy exited before initial nftables sync"))
-                },
-            };
-            if let Err(e) = synced {
-                if let Some(mgr) = controller_mgr {
-                    let _report = Box::pin(mgr.shutdown()).await;
-                }
+        // 8b. Start the shared add-ons (Phase-1 `rk-controller-manager` core
+        //     controllers and, in production `RuntimeMode::Rt`, the `rk-proxy`
+        //     nftables Service proxy, waiting for its initial sync). The same
+        //     wiring runs in `degraded_bringup`; a failed start stops whatever
+        //     it started (removing the owned nftables table).
+        let addons = match Box::pin(Addons::start(
+            &config,
+            &loopback,
+            pki.ca_cert_pem(),
+            &mut shutdown,
+            init_deadline,
+        ))
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
             }
-        }
+        };
 
         // 9. Start in-process kubelet over authenticated Loopback (`system:node:<node-name>`).
         let kubelet = match build_kubelet(&config, loopback.clone()) {
             Ok(k) => k,
             Err(e) => {
-                if let Some(mgr) = controller_mgr {
-                    let _report = Box::pin(mgr.shutdown()).await;
-                }
+                let _teardown = Box::pin(addons.stop()).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -761,9 +713,7 @@ impl SingleNodeServer {
         };
         if let Err(e) = kubelet_start_res {
             let _stopped = kubelet.stop(owns_runtime).await;
-            if let Some(mgr) = controller_mgr {
-                let _report = Box::pin(mgr.shutdown()).await;
-            }
+            let _teardown = Box::pin(addons.stop()).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
@@ -781,9 +731,7 @@ impl SingleNodeServer {
         .await
         {
             let _stopped = kubelet.stop(owns_runtime).await;
-            if let Some(mgr) = controller_mgr {
-                let _report = Box::pin(mgr.shutdown()).await;
-            }
+            let _teardown = Box::pin(addons.stop()).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
@@ -813,7 +761,7 @@ impl SingleNodeServer {
             owns_runtime,
             bg_shutdown,
             bg_tasks,
-            controller_mgr,
+            addons,
             bringup: None,
         })
     }
@@ -944,8 +892,9 @@ impl ServerHandle {
         // 0. Cancel any degraded-boot bringup and adopt the tasks it spawned.
         if let Some((ctl, task)) = self.bringup.take() {
             ctl.shutdown();
-            if let Ok(spawned) = task.await {
+            if let Ok((spawned, addons)) = task.await {
                 self.bg_tasks.extend(spawned);
+                self.addons = addons;
             }
         }
 
@@ -954,10 +903,9 @@ impl ServerHandle {
         //    unpin, overlay unmount) while rt and the CNI plugins still run.
         let teardown = self.kubelet.stop(self.owns_runtime).await;
 
-        // 2. Stop core controller manager, scheduler, rk-proxy, and in-process controllers.
-        if let Some(mgr) = self.controller_mgr.take() {
-            let _report = Box::pin(mgr.shutdown()).await;
-        }
+        // 2. Stop the add-ons (controller manager; rk-proxy + removal of its
+        //    owned nftables table), then scheduler and in-process controllers.
+        let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop()).await;
         self.bg_shutdown.shutdown();
         for task in self.bg_tasks {
             let _joined = task.await;
@@ -971,7 +919,7 @@ impl ServerHandle {
 
         // 4. Flush and close RaftStore (releases exclusive WAL flock).
         shutdown_store(self.store).await;
-        teardown
+        teardown.and(addons_stopped)
     }
 }
 
@@ -1277,57 +1225,85 @@ async fn reconcile_nodes_with_retry(
 /// restart. A failed attempt leaves nothing running: a failed node controller
 /// exits on its own, and [`Kubelet::start`] fails before spawning any loop on
 /// a Node-registration error (its only failure while its pod informer runs).
-/// Returns every task it spawned so [`ServerHandle::shutdown`] can join them.
+/// Stage 3 starts the SAME add-ons as healthy startup ([`Addons::start`]:
+/// `rk-controller-manager` + `rk-proxy` initial sync) before the kubelet, so a
+/// repaired degraded boot never marks ready without them.
+/// Returns every task it spawned and the add-ons it started so
+/// [`ServerHandle::shutdown`] can join and stop them.
 #[allow(clippy::too_many_arguments)]
 async fn degraded_bringup(
     config: ServerConfig,
     loopback: SingleNodeLoopback,
     deferred: DeferredBootstrap,
     scheduler: Scheduler<SingleNodeLoopback>,
+    root_ca_pem: String,
     kubelet: Arc<KubeletInstance>,
     pipeline: Arc<ApiPipeline<RaftStore>>,
     rbac_ready_rx: oneshot::Receiver<bool>,
     bg_signal: ShutdownSignal,
     mut cancel: ShutdownSignal,
-) -> Vec<JoinHandle<()>> {
+) -> BringupOutput {
     let mut tasks = Vec::new();
     let rbac_ok = tokio::select! {
         () = cancel.cancelled() => false,
         res = rbac_ready_rx => matches!(res, Ok(true)),
     };
     if !rbac_ok {
-        return tasks;
+        return (tasks, Addons::none());
     }
 
     // Stage 1: deferred bootstrap (skipped before HTTPS on a degraded boot)
     // + post-bootstrap RBAC publication + `bootstrap_reconciled = true`.
     if !Box::pin(deferred.run(&config, &mut cancel)).await {
-        return tasks;
+        return (tasks, Addons::none());
     }
     drop(deferred);
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
     if !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks).await {
-        return tasks;
+        return (tasks, Addons::none());
     }
     let sched_sig = bg_signal.clone();
     tasks.push(tokio::spawn(async move {
         let _stats = scheduler.run(sched_sig).await;
     }));
 
-    // Stage 3: kubelet start (Node registration) + Node schedulable.
+    // Stage 3: shared add-ons (controller manager + rk-proxy initial sync),
+    // retried with backoff; a failed attempt stops whatever it started.
+    let mut backoff = DEGRADED_RETRY_INITIAL;
+    let addons = loop {
+        let deadline = tokio::time::Instant::now() + config.startup_timeout;
+        match Box::pin(Addons::start(
+            &config,
+            &loopback,
+            &root_ca_pem,
+            &mut cancel,
+            deadline,
+        ))
+        .await
+        {
+            Ok(a) => break a,
+            Err(_) => {
+                if !backoff_or_cancel(&mut cancel, &mut backoff).await {
+                    return (tasks, Addons::none());
+                }
+            }
+        }
+    };
+
+    // Stage 4: kubelet start (Node registration) + Node schedulable.
     let mut backoff = DEGRADED_RETRY_INITIAL;
     loop {
         let started = tokio::select! {
-            () = cancel.cancelled() => return tasks,
+            () = cancel.cancelled() => return (tasks, addons),
             res = Box::pin(kubelet.start()) => res.is_ok(),
         };
         if started {
             break;
         }
         if !backoff_or_cancel(&mut cancel, &mut backoff).await {
-            return tasks;
+            return (tasks, addons);
         }
     }
     while !cancel.is_triggered() {
@@ -1345,7 +1321,7 @@ async fn degraded_bringup(
             break;
         }
     }
-    tasks
+    (tasks, addons)
 }
 
 fn new_pipeline(
@@ -1367,20 +1343,14 @@ async fn shutdown_store(store: RaftStore) {
     .await;
 }
 
-fn start_core_controllers(
+pub(crate) fn start_core_controllers(
     loopback: &SingleNodeLoopback,
     root_ca_pem: &str,
 ) -> Result<ManagerHandle, ServerError> {
     let cfg = ControllerManagerConfig {
-        controllers: vec![
-            ControllerName::ReplicaSet,
-            ControllerName::Deployment,
-            ControllerName::EndpointSlice,
-            ControllerName::Namespace,
-            ControllerName::ServiceAccount,
-            ControllerName::RootCaPublisher,
-            ControllerName::GarbageCollector,
-        ],
+        // NEVER `ServiceAccount`: `run_default_sa_controller` is the single
+        // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
+        controllers: CORE_CONTROLLERS.to_vec(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity()),
         ..ControllerManagerConfig::default()

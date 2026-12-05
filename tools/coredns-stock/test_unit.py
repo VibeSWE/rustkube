@@ -44,6 +44,10 @@ class TestValidatorsAndManifests(unittest.TestCase):
             "registry.k8s.io/coredns/coredns:v1.13.1",
             "docker.io/evil/coredns:v1.13.1@" + mod.DEFAULT_COREDNS_DIGEST,
             "registry.k8s.io/coredns/coredns:v1.13.1@sha256:short",
+            # Strict repository equality (no prefix look-alikes).
+            "registry.k8s.io/coredns/coredns-evil:v1.13.1@" + mod.DEFAULT_COREDNS_DIGEST,
+            "registry.k8s.io/coredns/corednsx@" + mod.DEFAULT_COREDNS_DIGEST,
+            "registry.k8s.io/coredns/coredns/sub:v1@" + mod.DEFAULT_COREDNS_DIGEST,
         ):
             with self.assertRaises(mod.VerificationError):
                 mod.validate_coredns_image(bad)
@@ -123,6 +127,100 @@ class TestValidatorsAndManifests(unittest.TestCase):
         self.assertEqual(mod.reverse_ipv4_ptr("10.96.0.10"), "10.0.96.10.in-addr.arpa")
         with self.assertRaises(mod.VerificationError):
             mod.reverse_ipv4_ptr("999.0.0.1")
+
+
+class TestR1HarnessHardening(unittest.TestCase):
+    def test_untagged_upstream_repo_is_accepted(self) -> None:
+        repo, _ = mod.validate_coredns_image("registry.k8s.io/coredns/coredns@" + mod.DEFAULT_COREDNS_DIGEST)
+        self.assertEqual(repo, mod.COREDNS_REPO)
+
+    def test_probe_client_loops_forever(self) -> None:
+        self.assertEqual(mod.PROBE_CLIENT_CMD, "while true; do sleep 3600; done")
+
+    def test_cgroup_pod_uid_requires_pod_ctr_leaf(self) -> None:
+        uid = "0b9c6c1e-1f1d-4c7e-9a43-6a3f3e2b1c00"
+        self.assertEqual(mod.cgroup_pod_uid(f"0::/rkcd-1/pod-{uid}/ctr-abc123\n"), uid)
+        for bad in (
+            f"0::/rkcd-1/pod-{uid}\n",
+            f"0::/rkcd-1/pod-{uid}/ctr-abc/extra\n",
+            "0::/user.slice/session-1.scope\n",
+            f"1:name=systemd:/pod-{uid}/ctr-abc\n",
+        ):
+            self.assertIsNone(mod.cgroup_pod_uid(bad), bad)
+
+    def test_pod_log_files_by_uid_with_rotations_in_order(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cur = root / "kube-system_coredns-x_uid-1" / "coredns"
+            stale = root / "kube-system_coredns-x_uid-0" / "coredns"
+            cur.mkdir(parents=True)
+            stale.mkdir(parents=True)
+            (stale / "0.log").write_text("STALE\n", encoding="utf-8")
+            (cur / "0.log").write_text("live0\n", encoding="utf-8")
+            (cur / "0.log.20260101T000002Z").write_text("rot0b\n", encoding="utf-8")
+            (cur / "0.log.20260101T000001Z").write_text("rot0a\n", encoding="utf-8")
+            (cur / "1.log").write_text("live1\n", encoding="utf-8")
+            (cur / "notes.txt").write_text("x\n", encoding="utf-8")
+            names = [p.name for p in mod.pod_log_files(root, "kube-system", "coredns-x", "uid-1", "coredns")]
+            self.assertEqual(
+                names, ["0.log.20260101T000001Z", "0.log.20260101T000002Z", "0.log", "1.log"]
+            )
+            text = mod.read_pod_logs(root, "kube-system", "coredns-x", "uid-1", "coredns")
+            self.assertEqual(text, "rot0a\nrot0b\nlive0\nlive1\n")
+            self.assertNotIn("STALE", text)
+            self.assertEqual(mod.read_pod_logs(root, "kube-system", "coredns-x", "uid-9", "coredns"), "")
+
+    def test_coredns_log_evidence_fails_closed(self) -> None:
+        good = (
+            "2026-01-01T00:00:00Z stdout F .:53\n"
+            "2026-01-01T00:00:00Z stdout F [INFO] plugin/reload: Running configuration SHA512 = ab\n"
+            "2026-01-01T00:00:00Z stdout F CoreDNS-1.13.1\n"
+        )
+        mod.check_coredns_startup_evidence(good)
+        for bad in ("", "  \n", ".:53\nCoreDNS-1.13.1\n", "[INFO] plugin/reload: Running configuration\n"):
+            with self.assertRaises(mod.VerificationError):
+                mod.check_coredns_startup_evidence(bad)
+
+    def test_soak_summary_modes(self) -> None:
+        self.assertEqual(mod.soak_summary(15, 16.0)["soak_mode"], "smoke")
+        self.assertFalse(mod.soak_summary(15, 90000.0)["full_24h_soak"])
+        s = mod.soak_summary(86400, 86400.5)
+        self.assertEqual((s["soak_mode"], s["full_24h_soak"]), ("full_24h", True))
+        s = mod.soak_summary(86400, 100.0)
+        self.assertEqual((s["soak_mode"], s["full_24h_soak"]), ("full_24h", False))
+
+    def test_headless_srv_targets_must_be_distinct_per_pod(self) -> None:
+        fqdn = "web-headless.dns-test.svc.cluster.local"
+        ips = ["10.244.0.5", "10.244.0.6"]
+
+        def srv(t: str) -> dict:
+            return {"type": mod.DNS_TYPE_SRV, "port": 8080, "target": t}
+
+        good = [srv(f"10-244-0-5.{fqdn}."), srv(f"10-244-0-6.{fqdn}.")]
+        self.assertTrue(mod.headless_srv_targets_ok(good, fqdn, ips))
+        self.assertFalse(mod.headless_srv_targets_ok([srv(f"{fqdn}."), srv(f"{fqdn}.")], fqdn, ips))
+        self.assertFalse(mod.headless_srv_targets_ok([good[0], good[0]], fqdn, ips))
+        self.assertFalse(mod.headless_srv_targets_ok(good[:1], fqdn, ips))
+        self.assertFalse(
+            mod.headless_srv_targets_ok([good[0], srv(f"10-244-0-9.{fqdn}.")], fqdn, ips)
+        )
+
+    def test_remote_stage_is_exclusive_mktemp_under_verified_parent(self) -> None:
+        script = mod.remote_stage_script("/tmp/rk-coredns-stock/")
+        self.assertIn("umask 077", script)
+        self.assertIn('mktemp -d -- "$p/rk-coredns-run-stage-XXXXXXXXXX"', script)
+        self.assertIn("stat -c %u", script)
+        self.assertIn("& 022", script)
+        self.assertIn('[ -L "$p" ]', script)
+        self.assertIn("p=/tmp/rk-coredns-stock;", script)
+        quoted = mod.remote_stage_script("/tmp/a b;rm -rf x")
+        self.assertIn("p='/tmp/a b;rm -rf x';", quoted)
+        ok = mod.validate_run_dir_under_base(
+            "/tmp/rk-coredns-stock/rk-coredns-run-stage-AbC123xyz0", "/tmp/rk-coredns-stock"
+        )
+        self.assertTrue(ok.endswith("stage-AbC123xyz0"))
 
 
 class TestDnsWireCodecAndLoopbackTransport(unittest.TestCase):

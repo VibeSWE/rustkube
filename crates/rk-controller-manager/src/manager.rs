@@ -724,9 +724,11 @@ impl WorkloadInformers {
             node_leases: opt(on(ControllerName::NodeLifecycle))
                 .map(|()| {
                     f.informer_with(
-                        InformerConfig::default().with_scope(NamespaceScope::namespaced(
-                            NODE_LEASE_NAMESPACE.to_owned(),
-                        )),
+                        InformerConfig::default()
+                            .with_request_context(cfg.request.clone())
+                            .with_scope(NamespaceScope::namespaced(
+                                NODE_LEASE_NAMESPACE.to_owned(),
+                            )),
                     )
                 })
                 .transpose()?,
@@ -1026,7 +1028,13 @@ where
         {
             return Err(no_controllers_enabled(&self.config));
         }
-        let factory = SharedInformerFactory::new(self.client.clone());
+        // Every typed informer lists/watches as the configured controller
+        // identity (`config.request`), exactly the principal the controllers
+        // write with: reads and writes are authorized against one RBAC subject.
+        let factory = SharedInformerFactory::with_default_config(
+            self.client.clone(),
+            InformerConfig::default().with_request_context(self.config.request.clone()),
+        );
         let inf = Informers::new(&factory, &self.config)?;
         let slot = TermSlot::default();
         let dry_run = DryRunWriteSink::new();

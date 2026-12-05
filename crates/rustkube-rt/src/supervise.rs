@@ -195,15 +195,17 @@ pub fn launch_spec(
         no_new_privs: spec.no_new_privs,
         caps: full.then_some(spec.capabilities),
         env: spec.env.iter().map(OsString::from).collect(),
+        volume_root: None,
         mounts: if full {
             spec.mounts
                 .iter()
-                .map(|m| {
-                    (
-                        PathBuf::from(&m.host_path),
-                        PathBuf::from(&m.container_path),
-                        m.read_only,
-                    )
+                .map(|m| crate::launch::LaunchMount {
+                    source_root: PathBuf::from(&m.source_root),
+                    sub_path: m.sub_path.clone(),
+                    container_path: PathBuf::from(&m.container_path),
+                    read_only: m.read_only,
+                    subpath_symlinks_beneath: m.subpath_symlinks_beneath,
+                    root_identity: m.root_identity,
                 })
                 .collect()
         } else {
@@ -971,7 +973,11 @@ impl Rt {
             }
         }
         let sandbox = self.sandbox_path(&pod);
-        let ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
+        let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
+        // The launcher re-opens every mount source beneath this root (pinned fd,
+        // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
+        // launches still pending after an rt restart.
+        ls.volume_root.clone_from(&self.cfg.volume_root);
         let t0 = Instant::now();
         let (ours, mut child) = match self.spawn_launcher("container", &ls) {
             Ok(x) => x,
@@ -1089,6 +1095,7 @@ impl Rt {
         ls.tty = tty;
         ls.rootfs = None;
         ls.readonly_rootfs = false;
+        ls.mounts.clear();
         ls.limits = LeafLimits::default();
         let internal = |e: io::Error| api_err(ErrorCode::Internal, format!("exec launch: {e}"));
         let (ours, mut child) = self.spawn_launcher("exec", &ls).map_err(internal)?;
@@ -1498,5 +1505,36 @@ mod tests {
         );
         assert!(!none.readonly_rootfs);
         assert_eq!(LaunchSpec::parse(full.to_args()).unwrap(), full);
+
+        // The mount contract survives the argv round trip exactly (and is
+        // dropped entirely without full isolation).
+        let mut with_mounts = spec.clone();
+        with_mounts.mounts = vec![
+            crate::api::MountSpec {
+                source_root: "/v/pods/u/volumes/kubernetes.io~configmap/cfg".into(),
+                sub_path: "Corefile".into(),
+                container_path: "/etc/coredns/Corefile".into(),
+                read_only: true,
+                subpath_symlinks_beneath: true,
+                root_identity: Some((2049, 77)),
+            },
+            crate::api::MountSpec {
+                source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
+                sub_path: String::new(),
+                container_path: "/data".into(),
+                read_only: false,
+                subpath_symlinks_beneath: false,
+                root_identity: None,
+            },
+        ];
+        let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
+        ls.volume_root = Some("/v/pods".into());
+        assert_eq!(ls.mounts.len(), 2);
+        assert_eq!(LaunchSpec::parse(ls.to_args()).unwrap(), ls);
+        assert!(
+            launch_spec(&with_mounts, id, Isolation::None, None, None)
+                .mounts
+                .is_empty()
+        );
     }
 }

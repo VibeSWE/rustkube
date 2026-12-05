@@ -27,6 +27,7 @@
     )
 )]
 
+mod addons;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;
