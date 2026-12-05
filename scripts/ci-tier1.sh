@@ -190,6 +190,8 @@ run_step "kubectl-apply-ssa syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir
 run_step "kubectl-apply-ssa run.sh syntax check" bash -n tools/kubectl-apply-ssa/run.sh
 run_step "kubectl-auth syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-auth/test_auth.py
 run_step "kubectl-auth run.sh syntax check" bash -n tools/kubectl-auth/run.sh
+run_step "kubectl-table-and-negotiation syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-table-and-negotiation/test_table_negotiation.py
+run_step "kubectl-table-and-negotiation run.sh syntax check" bash -n tools/kubectl-table-and-negotiation/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh

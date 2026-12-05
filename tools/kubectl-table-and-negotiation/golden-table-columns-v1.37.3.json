@@ -1,0 +1,375 @@
+{
+  "version": "v1.37.3",
+  "source": "k8s.io/kubernetes@v1.37.3/pkg/printers/internalversion/printers.go + tools/kubectl-skew-harness/golden/{kube-apiserver-v1.37.3,k3s-v1.37.3}",
+  "resources": {
+    "pods": {
+      "cellCount": 9,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Ready", "string", "", 0],
+        ["Status", "string", "", 0],
+        ["Restarts", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["IP", "string", "", 1],
+        ["Node", "string", "", 1],
+        ["Nominated Node", "string", "", 1],
+        ["Readiness Gates", "string", "", 1]
+      ]
+    },
+    "services": {
+      "cellCount": 7,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Type", "string", "", 0],
+        ["Cluster-IP", "string", "", 0],
+        ["External-IP", "string", "", 0],
+        ["Port(s)", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Selector", "string", "", 1]
+      ]
+    },
+    "endpoints": {
+      "cellCount": 3,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Endpoints", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "configmaps": {
+      "cellCount": 3,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Data", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "secrets": {
+      "cellCount": 4,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Type", "string", "", 0],
+        ["Data", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "serviceaccounts": {
+      "cellCount": 2,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "namespaces": {
+      "cellCount": 3,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Status", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "nodes": {
+      "cellCount": 10,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Status", "string", "", 0],
+        ["Roles", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Version", "string", "", 0],
+        ["Internal-IP", "string", "", 1],
+        ["External-IP", "string", "", 1],
+        ["OS-Image", "string", "", 1],
+        ["Kernel-Version", "string", "", 1],
+        ["Container-Runtime", "string", "", 1]
+      ]
+    },
+    "persistentvolumes": {
+      "cellCount": 11,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Capacity", "string", "", 0],
+        ["Access Modes", "string", "", 0],
+        ["Reclaim Policy", "string", "", 0],
+        ["Status", "string", "", 0],
+        ["Claim", "string", "", 0],
+        ["StorageClass", "string", "", 0],
+        ["VolumeAttributesClass", "string", "", 0],
+        ["Reason", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["VolumeMode", "string", "", 1]
+      ]
+    },
+    "persistentvolumeclaims": {
+      "cellCount": 9,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Status", "string", "", 0],
+        ["Volume", "string", "", 0],
+        ["Capacity", "string", "", 0],
+        ["Access Modes", "string", "", 0],
+        ["StorageClass", "string", "", 0],
+        ["VolumeAttributesClass", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["VolumeMode", "string", "", 1]
+      ]
+    },
+    "events": {
+      "cellCount": 10,
+      "columns": [
+        ["Last Seen", "string", "", 0],
+        ["Type", "string", "", 0],
+        ["Reason", "string", "", 0],
+        ["Object", "string", "", 0],
+        ["Subobject", "string", "", 1],
+        ["Source", "string", "", 1],
+        ["Message", "string", "", 0],
+        ["First Seen", "string", "", 1],
+        ["Count", "string", "", 1],
+        ["Name", "string", "name", 1]
+      ]
+    },
+    "limitranges": {
+      "cellCount": 2,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Created At", "date", "", 0]
+      ]
+    },
+    "resourcequotas": {
+      "cellCount": 4,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Request", "string", "", 0],
+        ["Limit", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "replicationcontrollers": {
+      "cellCount": 8,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Desired", "integer", "", 0],
+        ["Current", "integer", "", 0],
+        ["Ready", "integer", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ]
+    },
+    "podtemplates": {
+      "cellCount": 4,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Containers", "string", "", 0],
+        ["Images", "string", "", 0],
+        ["Pod Labels", "string", "", 0]
+      ]
+    },
+    "deployments.apps": {
+      "cellCount": 8,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Ready", "string", "", 0],
+        ["Up-to-date", "string", "", 0],
+        ["Available", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ]
+    },
+    "replicasets.apps": {
+      "cellCount": 8,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Desired", "integer", "", 0],
+        ["Current", "integer", "", 0],
+        ["Ready", "integer", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ]
+    },
+    "daemonsets.apps": {
+      "cellCount": 11,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Desired", "integer", "", 0],
+        ["Current", "integer", "", 0],
+        ["Ready", "integer", "", 0],
+        ["Up-to-date", "integer", "", 0],
+        ["Available", "integer", "", 0],
+        ["Node Selector", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ]
+    },
+    "statefulsets.apps": {
+      "cellCount": 5,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Ready", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1]
+      ]
+    },
+    "controllerrevisions.apps": {
+      "cellCount": 4,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Controller", "string", "", 0],
+        ["Revision", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "leases.coordination.k8s.io": {
+      "cellCount": 3,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Holder", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "endpointslices.discovery.k8s.io": {
+      "cellCount": 5,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["AddressType", "string", "", 0],
+        ["Ports", "string", "", 0],
+        ["Endpoints", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "events.events.k8s.io": {
+      "cellCount": 10,
+      "columns": [
+        ["Last Seen", "string", "", 0],
+        ["Type", "string", "", 0],
+        ["Reason", "string", "", 0],
+        ["Object", "string", "", 0],
+        ["Subobject", "string", "", 1],
+        ["Source", "string", "", 1],
+        ["Message", "string", "", 0],
+        ["First Seen", "string", "", 1],
+        ["Count", "string", "", 1],
+        ["Name", "string", "name", 1]
+      ]
+    },
+    "roles.rbac.authorization.k8s.io": {
+      "cellCount": 2,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Created At", "date", "", 0]
+      ]
+    },
+    "rolebindings.rbac.authorization.k8s.io": {
+      "cellCount": 6,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Role", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Users", "string", "", 1],
+        ["Groups", "string", "", 1],
+        ["ServiceAccounts", "string", "", 1]
+      ]
+    },
+    "clusterroles.rbac.authorization.k8s.io": {
+      "cellCount": 2,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Created At", "date", "", 0]
+      ]
+    },
+    "clusterrolebindings.rbac.authorization.k8s.io": {
+      "cellCount": 6,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Role", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Users", "string", "", 1],
+        ["Groups", "string", "", 1],
+        ["ServiceAccounts", "string", "", 1]
+      ]
+    },
+    "ingresses.networking.k8s.io": {
+      "cellCount": 6,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Class", "string", "", 0],
+        ["Hosts", "string", "", 0],
+        ["Address", "string", "", 0],
+        ["Ports", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "networkpolicies.networking.k8s.io": {
+      "cellCount": 3,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Pod-Selector", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "ingressclasses.networking.k8s.io": {
+      "cellCount": 4,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Controller", "string", "", 0],
+        ["Parameters", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "ipaddresses.networking.k8s.io": {
+      "cellCount": 3,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["ParentRef", "string", "", 0]
+      ]
+    },
+    "servicecidrs.networking.k8s.io": {
+      "cellCount": 3,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["CIDRs", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "poddisruptionbudgets.policy": {
+      "cellCount": 5,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Min Available", "string", "", 0],
+        ["Max Unavailable", "string", "", 0],
+        ["Allowed Disruptions", "integer", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "horizontalpodautoscalers.autoscaling": {
+      "cellCount": 7,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Reference", "string", "", 0],
+        ["Targets", "string", "", 0],
+        ["MinPods", "string", "", 0],
+        ["MaxPods", "string", "", 0],
+        ["Replicas", "string", "", 0],
+        ["Age", "string", "", 0]
+      ]
+    },
+    "priorityclasses.scheduling.k8s.io": {
+      "cellCount": 5,
+      "columns": [
+        ["Name", "string", "name", 0],
+        ["Value", "integer", "", 0],
+        ["Global-Default", "boolean", "", 0],
+        ["Age", "string", "", 0],
+        ["PreemptionPolicy", "string", "", 0]
+      ]
+    }
+  }
+}

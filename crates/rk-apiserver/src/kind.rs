@@ -594,7 +594,7 @@ api_kind!(Endpoints, rk_api_core::EndpointsList, ENDPOINTS {
         rk_api_core::validation::validate_endpoints,
         rk_api_core::validation::validate_endpoints_update
     );
-    default_table!();
+    printer_table!();
 });
 
 api_kind!(ConfigMap, rk_api_core::ConfigMapList, CONFIGMAPS {
@@ -658,7 +658,7 @@ api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
         rk_api_core::validation::validate_service_account,
         rk_api_core::validation::validate_service_account_update
     );
-    default_table!();
+    printer_table!();
     admission_variant!(ServiceAccount);
 });
 
@@ -793,7 +793,7 @@ api_kind!(Node, rk_api_core::NodeList, NODES {
 });
 
 api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES {
-    default_table!();
+    printer_table!();
     status_kind!();
 
     /// `persistentvolumeStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -900,7 +900,7 @@ pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeCl
 
 api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSISTENTVOLUMECLAIMS {
     defaults!(rk_api_core::defaults::apply_defaults_persistent_volume_claim);
-    default_table!();
+    printer_table!();
     admission_variant!(PersistentVolumeClaim);
     status_kind!();
 
@@ -946,7 +946,7 @@ api_kind!(LimitRange, rk_api_core::LimitRangeList, LIMITRANGES {
 });
 
 api_kind!(ResourceQuota, rk_api_core::ResourceQuotaList, RESOURCEQUOTAS {
-    default_table!();
+    printer_table!();
     status_kind!(reset);
 
     /// `resourcequotaStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -995,7 +995,7 @@ impl StatusRules {
 }
 
 api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICATIONCONTROLLERS {
-    default_table!();
+    printer_table!();
     status_kind!(reset);
 
     /// `rcStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -1042,7 +1042,7 @@ api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICA
 });
 
 api_kind!(PodTemplate, rk_api_core::PodTemplateList, PODTEMPLATES {
-    default_table!();
+    printer_table!();
 });
 
 // ---------------------------------------------------------------------------
@@ -1194,7 +1194,7 @@ api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
         rk_api_apps::validation::validate_stateful_set,
         rk_api_apps::validation::validate_stateful_set_update
     );
-    default_table!();
+    printer_table!();
     status_kind!(reset);
 
     /// `statefulSetStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -1222,7 +1222,7 @@ api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
 });
 
 api_kind!(ControllerRevision, rk_api_apps::ControllerRevisionList, CONTROLLERREVISIONS {
-    default_table!();
+    printer_table!();
 });
 
 // ---------------------------------------------------------------------------
@@ -1258,7 +1258,14 @@ api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
         rk_api_events::validation::validate_event,
         rk_api_events::validation::validate_event_update
     );
-    default_table!();
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::event_v1(items, list, opts)
+    }
 });
 
 // ---------------------------------------------------------------------------
@@ -1283,7 +1290,7 @@ api_kind!(RoleBinding, rk_api_rbac::RoleBindingList, ROLEBINDINGS {
         rk_api_rbac::validation::validate_role_binding,
         rk_api_rbac::validation::validate_role_binding_update
     );
-    default_table!();
+    printer_table!();
 
     fn rbac(&self) -> Option<RbacObject<'_>> {
         Some(RbacObject::RoleBinding(self))
@@ -1308,7 +1315,7 @@ api_kind!(ClusterRoleBinding, rk_api_rbac::ClusterRoleBindingList, CLUSTERROLEBI
         rk_api_rbac::validation::validate_cluster_role_binding,
         rk_api_rbac::validation::validate_cluster_role_binding_update
     );
-    default_table!();
+    printer_table!();
 
     fn rbac(&self) -> Option<RbacObject<'_>> {
         Some(RbacObject::ClusterRoleBinding(self))
@@ -1320,7 +1327,13 @@ api_kind!(ClusterRoleBinding, rk_api_rbac::ClusterRoleBindingList, CLUSTERROLEBI
 // ---------------------------------------------------------------------------
 
 api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::ingress(items, list, opts)
+    }
     status_kind!(reset);
 
     /// `ingressStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -1330,21 +1343,45 @@ api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
 
 api_kind!(NetworkPolicy, rk_api_networking::NetworkPolicyList, NETWORKPOLICIES {
     defaults!(rk_api_networking::defaults::apply_defaults_network_policy);
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::network_policy(items, list, opts)
+    }
     spec_eq!();
 });
 
 api_kind!(IngressClass, rk_api_networking::IngressClassList, INGRESSCLASSES {
     defaults!(rk_api_networking::defaults::apply_defaults_ingress_class);
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::ingress_class(items, list, opts)
+    }
 });
 
 api_kind!(IPAddress, rk_api_networking::IPAddressList, IPADDRESSES {
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::ip_address(items, list, opts)
+    }
 });
 
 api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::service_cidr(items, list, opts)
+    }
     status_kind!(reset);
 });
 
@@ -1353,7 +1390,13 @@ api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
 // ---------------------------------------------------------------------------
 
 api_kind!(PodDisruptionBudget, rk_api_policy::PodDisruptionBudgetList, PODDISRUPTIONBUDGETS {
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::pod_disruption_budget(items, list, opts)
+    }
     status_kind!(reset);
 
     /// `podDisruptionBudgetStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -1374,7 +1417,13 @@ api_kind!(PodDisruptionBudget, rk_api_policy::PodDisruptionBudgetList, PODDISRUP
 
 api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerList, HORIZONTALPODAUTOSCALERS {
     defaults!(rk_api_autoscaling::defaults::apply_defaults_horizontal_pod_autoscaler);
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::horizontal_pod_autoscaler(items, list, opts)
+    }
     status_kind!(reset);
 
     /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -1400,7 +1449,13 @@ api_kind!(PriorityClass, rk_api_scheduling::PriorityClassList, PRIORITYCLASSES {
         rk_api_scheduling::validation::validate_priority_class,
         rk_api_scheduling::validation::validate_priority_class_update
     );
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::priority_class(items, list, opts)
+    }
 
     fn to_admission(&self) -> AdmissionObject {
         AdmissionObject::priority_class(priority_class_admission(self))

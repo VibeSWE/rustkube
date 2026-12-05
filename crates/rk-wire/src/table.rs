@@ -27,11 +27,12 @@ use std::any::Any as StdAny;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use rk_api_apps::apps_v1::{DaemonSet, Deployment, ReplicaSet};
+use rk_api_apps::apps_v1::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_coordination::coordination_v1::Lease;
 use rk_api_core::core_v1::{
-    ConfigMap, Container, ContainerStatus, Event, Namespace, Node, Pod, PodCondition, Secret,
-    Service, ServicePort,
+    ConfigMap, Container, ContainerStatus, Endpoints, Event, Namespace, Node, PersistentVolume,
+    PersistentVolumeClaim, Pod, PodCondition, PodTemplate, ReplicationController, ResourceQuota,
+    Secret, Service, ServiceAccount, ServicePort,
 };
 use rk_api_discovery::discovery_v1::{Endpoint, EndpointPort, EndpointSlice};
 use rk_api_meta::schema::{FieldVisitor, Message, Value};
@@ -39,7 +40,7 @@ use rk_api_meta::{
     Any, LabelSelector, ListMeta, MicroTime, ObjectMeta, RawExtension, Table,
     TableColumnDefinition, TableRow, TableRowCondition, Time, TypeMeta, write_json_string,
 };
-use rk_api_rbac::rbac_v1::ClusterRole;
+use rk_api_rbac::rbac_v1::{ClusterRole, ClusterRoleBinding, RoleBinding, Subject};
 
 use crate::error::WireError;
 use crate::json::{encode_json, write_i64};
@@ -71,7 +72,9 @@ pub struct Column {
 
 const _: () = assert!(core::mem::size_of::<Column>() <= 72);
 
-const fn col(name: &'static str, type_: &'static str, description: &'static str) -> Column {
+/// Constructs a standard (priority 0) [`Column`].
+#[must_use]
+pub const fn col(name: &'static str, type_: &'static str, description: &'static str) -> Column {
     Column {
         name,
         type_,
@@ -81,7 +84,9 @@ const fn col(name: &'static str, type_: &'static str, description: &'static str)
     }
 }
 
-const fn wide(name: &'static str, type_: &'static str, description: &'static str) -> Column {
+/// Constructs a wide-only (priority 1) [`Column`].
+#[must_use]
+pub const fn wide(name: &'static str, type_: &'static str, description: &'static str) -> Column {
     Column {
         name,
         type_,
@@ -91,15 +96,18 @@ const fn wide(name: &'static str, type_: &'static str, description: &'static str
     }
 }
 
-const NAME: Column = Column {
+/// Standard `Name` column (`format: "name"`, priority 0).
+pub const NAME: Column = Column {
     name: "Name",
     type_: "string",
     format: "name",
     description: NAME_DESCRIPTION,
     priority: 0,
 };
-const AGE: Column = col("Age", "string", CREATION_TIMESTAMP_DESCRIPTION);
-const CREATED_AT: Column = col("Created At", "date", CREATION_TIMESTAMP_DESCRIPTION);
+/// Standard `Age` column (priority 0).
+pub const AGE: Column = col("Age", "string", CREATION_TIMESTAMP_DESCRIPTION);
+/// Standard `Created At` column (priority 0).
+pub const CREATED_AT: Column = col("Created At", "date", CREATION_TIMESTAMP_DESCRIPTION);
 
 /// Table generation options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +164,14 @@ impl Row {
     pub fn push_int(&mut self, v: i64) {
         self.buf.clear();
         write_i64(&mut self.buf, v);
+        self.push_raw();
+    }
+
+    /// Appends a boolean cell (`bool`).
+    pub fn push_bool(&mut self, v: bool) {
+        self.buf.clear();
+        self.buf
+            .extend_from_slice(if v { b"true" } else { b"false" });
         self.push_raw();
     }
 
@@ -355,6 +371,49 @@ pub fn table_for_list<P: Printer>(
         .iter()
         .map(|item| printed_row(item, opts))
         .collect::<Result<Vec<_>, _>>()?;
+    t.rows = Some(rows);
+    Ok(t)
+}
+
+/// `TableConvertor.ConvertToTable` for one object with caller-supplied columns
+/// and row printer (for kinds defined outside `rk-wire`'s dependency set).
+pub fn table_for_object_with<M: Message>(
+    obj: &M,
+    columns: &[Column],
+    opts: &TableOptions,
+    print: impl FnOnce(&M, i64, &mut Row),
+) -> Result<Table, WireError> {
+    let mut t = new_table(columns, opts);
+    let idx = object_meta_field::<M>()?;
+    obj.visit_field(
+        idx,
+        &mut WithMeta(|m: &ObjectMeta| {
+            t.metadata.resource_version.clone_from(&m.resource_version);
+        }),
+    );
+    let mut row = Row::default();
+    print(obj, opts.now_unix, &mut row);
+    t.rows = Some(vec![finish_row(obj, row, opts)?]);
+    Ok(t)
+}
+
+/// `TableConvertor.ConvertToTable` for a list with caller-supplied columns and
+/// row printer (`rows: []` when empty).
+pub fn table_for_list_with<M: Message>(
+    items: &[M],
+    list: &ListMeta,
+    columns: &[Column],
+    opts: &TableOptions,
+    print: impl Fn(&M, i64, &mut Row),
+) -> Result<Table, WireError> {
+    let mut t = new_table(columns, opts);
+    copy_list_meta(&mut t.metadata, list);
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let mut row = Row::default();
+        print(item, opts.now_unix, &mut row);
+        rows.push(finish_row(item, row, opts)?);
+    }
     t.rows = Some(rows);
     Ok(t)
 }
@@ -581,7 +640,9 @@ fn container_cells(containers: &[Container]) -> (String, String) {
     (names.join(","), images.join(","))
 }
 
-fn or_placeholder(s: &str, placeholder: &str) -> String {
+/// Returns `s` when non-empty, otherwise `placeholder`.
+#[must_use]
+pub fn or_placeholder(s: &str, placeholder: &str) -> String {
     (if s.is_empty() { placeholder } else { s }).to_owned()
 }
 
@@ -852,7 +913,13 @@ impl Printer for Pod {
         row.push_str(&s.reason);
         row.push_str(&restarts);
         row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        let ip = self.status.pod_ips.first().map_or("", |p| p.ip.as_str());
+        let ip = self
+            .status
+            .pod_ips
+            .first()
+            .map(|p| p.ip.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.status.pod_ip.as_str());
         row.push_str(&or_placeholder(ip, "<none>"));
         row.push_str(&or_placeholder(&self.spec.node_name, "<none>"));
         row.push_str(&or_placeholder(&self.status.nominated_node_name, "<none>"));
@@ -904,7 +971,10 @@ impl Printer for Service {
             .spec
             .cluster_ips
             .first()
-            .map_or("<none>", String::as_str);
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!self.spec.cluster_ip.is_empty()).then_some(self.spec.cluster_ip.as_str()))
+            .unwrap_or("<none>");
         let ports = port_string(&self.spec.ports);
         row.push_str(&self.metadata.name);
         row.push_str(&self.spec.type_);
@@ -1362,57 +1432,60 @@ impl Printer for Secret {
 // Event / Lease / EndpointSlice / ClusterRole.
 // ===========================================================================
 
+/// Upstream `eventColumnDefinitions` shared by `core/v1` and `events.k8s.io/v1` `Event`.
+pub const EVENT_COLUMNS: &[Column] = &[
+    col(
+        "Last Seen",
+        "string",
+        "The time at which the most recent occurrence of this event was recorded.",
+    ),
+    col(
+        "Type",
+        "string",
+        "Type of this event (Normal, Warning), new types could be added in the future",
+    ),
+    col(
+        "Reason",
+        "string",
+        "This should be a short, machine understandable string that gives the reason for the transition into the object's current status.",
+    ),
+    col("Object", "string", "The object that this event is about."),
+    wide(
+        "Subobject",
+        "string",
+        "If referring to a piece of an object instead of an entire object, this string should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2]. For example, if the object reference is to a container within a pod, this would take on a value like: \"spec.containers{name}\" (where \"name\" refers to the name of the container that triggered the event) or if no container name is specified \"spec.containers[2]\" (container with index 2 in this pod). This syntax is chosen only to have some well-defined way of referencing a part of an object.",
+    ),
+    wide(
+        "Source",
+        "string",
+        "The component reporting this event. Should be a short machine understandable string.",
+    ),
+    col(
+        "Message",
+        "string",
+        "A human-readable description of the status of this operation.",
+    ),
+    wide(
+        "First Seen",
+        "string",
+        "The time at which the event was first recorded. (Time of server receipt is in TypeMeta.)",
+    ),
+    wide(
+        "Count",
+        "string",
+        "The number of times this event has occurred.",
+    ),
+    Column {
+        name: "Name",
+        type_: "string",
+        format: "name",
+        description: NAME_DESCRIPTION,
+        priority: 1,
+    },
+];
+
 impl Printer for Event {
-    const COLUMNS: &'static [Column] = &[
-        col(
-            "Last Seen",
-            "string",
-            "The time at which the most recent occurrence of this event was recorded.",
-        ),
-        col(
-            "Type",
-            "string",
-            "Type of this event (Normal, Warning), new types could be added in the future",
-        ),
-        col(
-            "Reason",
-            "string",
-            "This should be a short, machine understandable string that gives the reason for the transition into the object's current status.",
-        ),
-        col("Object", "string", "The object that this event is about."),
-        wide(
-            "Subobject",
-            "string",
-            "If referring to a piece of an object instead of an entire object, this string should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2]. For example, if the object reference is to a container within a pod, this would take on a value like: \"spec.containers{name}\" (where \"name\" refers to the name of the container that triggered the event) or if no container name is specified \"spec.containers[2]\" (container with index 2 in this pod). This syntax is chosen only to have some well-defined way of referencing a part of an object.",
-        ),
-        wide(
-            "Source",
-            "string",
-            "The component reporting this event. Should be a short machine understandable string.",
-        ),
-        col(
-            "Message",
-            "string",
-            "A human-readable description of the status of this operation.",
-        ),
-        wide(
-            "First Seen",
-            "string",
-            "The time at which the event was first recorded. (Time of server receipt is in TypeMeta.)",
-        ),
-        wide(
-            "Count",
-            "string",
-            "The number of times this event has occurred.",
-        ),
-        Column {
-            name: "Name",
-            type_: "string",
-            format: "name",
-            description: NAME_DESCRIPTION,
-            priority: 1,
-        },
-    ];
+    const COLUMNS: &'static [Column] = EVENT_COLUMNS;
 
     fn object_meta(&self) -> &ObjectMeta {
         &self.metadata
@@ -1576,6 +1649,607 @@ impl Printer for ClusterRole {
     }
 }
 
+// ===========================================================================
+// Additional Phase-1 core / apps / rbac printers (upstream printers.go v1.37).
+// ===========================================================================
+
+/// `formatEndpoints` (`pkg/printers/internalversion/printers.go`).
+fn format_endpoints(ep: &Endpoints) -> String {
+    if ep.subsets.is_empty() {
+        return "<none>".to_owned();
+    }
+    let mut out = String::new();
+    let max = 3_usize;
+    let mut shown = 0_usize;
+    let mut more = false;
+    let mut count = 0_usize;
+    for ss in &ep.subsets {
+        if ss.ports.is_empty() {
+            count = count.saturating_add(ss.addresses.len());
+            for addr in &ss.addresses {
+                if shown == max {
+                    more = true;
+                    break;
+                }
+                if shown > 0 {
+                    out.push(',');
+                }
+                out.push_str(&addr.ip);
+                shown += 1;
+            }
+            continue;
+        }
+        for port in &ss.ports {
+            count = count.saturating_add(ss.addresses.len());
+            for addr in &ss.addresses {
+                if shown == max {
+                    more = true;
+                    break;
+                }
+                if shown > 0 {
+                    out.push(',');
+                }
+                let r = if addr.ip.contains(':') {
+                    write!(out, "[{}]:{}", addr.ip, port.port)
+                } else {
+                    write!(out, "{}:{}", addr.ip, port.port)
+                };
+                if r.is_err() {
+                    break;
+                }
+                shown += 1;
+            }
+        }
+    }
+    if more && write!(out, " + {} more...", count.saturating_sub(max)).is_err() {
+        return out;
+    }
+    out
+}
+
+impl Printer for Endpoints {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Endpoints",
+            "string",
+            "The set of all endpoints is the union of all subsets. Addresses are placed into subsets according to the IPs they share. A single address with multiple ports, some of which are ready and some of which are not (because they come from different containers) will result in the address being displayed in different subsets for the different ports. No address will appear in both Addresses and NotReadyAddresses in the same subset. Sets of addresses and ports that comprise a service.",
+        ),
+        AGE,
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        row.push_str(&self.metadata.name);
+        row.push_str(&format_endpoints(self));
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+    }
+}
+
+impl Printer for ServiceAccount {
+    const COLUMNS: &'static [Column] = &[NAME, AGE];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        row.push_str(&self.metadata.name);
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+    }
+}
+
+const BETA_STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
+
+/// `helper.GetAccessModesAsString` (`pkg/apis/core/helper/helpers.go:354`):
+/// canonical order `RWO,ROX,RWX,RWOP`, deduplicated.
+fn format_access_modes(modes: &[String]) -> String {
+    const ORDER: [(&str, &str); 4] = [
+        ("ReadWriteOnce", "RWO"),
+        ("ReadOnlyMany", "ROX"),
+        ("ReadWriteMany", "RWX"),
+        ("ReadWriteOncePod", "RWOP"),
+    ];
+    let mut mask = 0_u8;
+    for m in modes {
+        for (i, &(full, _)) in ORDER.iter().enumerate() {
+            if m == full {
+                mask |= 1_u8 << i;
+                break;
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, &(_, short)) in ORDER.iter().enumerate() {
+        if (mask & (1_u8 << i)) != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(short);
+        }
+    }
+    out
+}
+
+impl Printer for PersistentVolume {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Capacity",
+            "string",
+            "capacity is the description of the persistent volume's resources and capacity. More info: https://kubernetes.io/docs/concepts/storage/persistent-volumes#capacity",
+        ),
+        col(
+            "Access Modes",
+            "string",
+            "accessModes contains all ways the volume can be mounted. More info: https://kubernetes.io/docs/concepts/storage/persistent-volumes#access-modes",
+        ),
+        col(
+            "Reclaim Policy",
+            "string",
+            "persistentVolumeReclaimPolicy defines what happens to a persistent volume when released from its claim. Valid options are Retain (default for manually created PersistentVolumes), Delete (default for dynamically provisioned PersistentVolumes), and Recycle (deprecated). Recycle must be supported by the volume plugin underlying this PersistentVolume. More info: https://kubernetes.io/docs/concepts/storage/persistent-volumes#reclaiming",
+        ),
+        col(
+            "Status",
+            "string",
+            "phase indicates if a volume is available, bound to a claim, or released by a claim. More info: https://kubernetes.io/docs/concepts/storage/persistent-volumes#phase",
+        ),
+        col(
+            "Claim",
+            "string",
+            "claimRef is part of a bi-directional binding between PersistentVolume and PersistentVolumeClaim. Expected to be non-nil when bound. claim.VolumeName is the authoritative bind between PV and PVC. More info: https://kubernetes.io/docs/concepts/storage/persistent-volumes#binding",
+        ),
+        col("StorageClass", "string", "StorageClass of the pv"),
+        col(
+            "VolumeAttributesClass",
+            "string",
+            "VolumeAttributesClass of the pv",
+        ),
+        col(
+            "Reason",
+            "string",
+            "reason is a brief CamelCase string that describes any failure and is meant for machine parsing and tidy display in the CLI.",
+        ),
+        AGE,
+        wide(
+            "VolumeMode",
+            "string",
+            "volumeMode defines if a volume is intended to be used with a formatted filesystem or to remain in raw block state. Value of Filesystem is implied when not included in spec.",
+        ),
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let claim = match self.spec.claim_ref.as_deref() {
+            Some(c) => format!("{}/{}", c.namespace, c.name),
+            None => String::new(),
+        };
+        let cap = self
+            .spec
+            .capacity
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .map_or_else(|| "0".to_owned(), ToString::to_string);
+        let phase = if self.metadata.deletion_timestamp.is_some() {
+            "Terminating"
+        } else {
+            self.status.phase.as_str()
+        };
+        let storage_class = self
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(BETA_STORAGE_CLASS_ANNOTATION))
+            .map_or(self.spec.storage_class_name.as_str(), String::as_str);
+        let vac = self
+            .spec
+            .volume_attributes_class_name
+            .as_deref()
+            .unwrap_or("<unset>");
+        let vol_mode = self.spec.volume_mode.as_deref().unwrap_or("<unset>");
+        row.push_str(&self.metadata.name);
+        row.push_str(&cap);
+        row.push_str(&format_access_modes(&self.spec.access_modes));
+        row.push_str(&self.spec.persistent_volume_reclaim_policy);
+        row.push_str(phase);
+        row.push_str(&claim);
+        row.push_str(storage_class);
+        row.push_str(vac);
+        row.push_str(&self.status.reason);
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_str(vol_mode);
+    }
+}
+
+impl Printer for PersistentVolumeClaim {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Status",
+            "string",
+            "phase represents the current phase of PersistentVolumeClaim.",
+        ),
+        col(
+            "Volume",
+            "string",
+            "volumeName is the binding reference to the PersistentVolume backing this claim.",
+        ),
+        col(
+            "Capacity",
+            "string",
+            "capacity represents the actual resources of the underlying volume.",
+        ),
+        col(
+            "Access Modes",
+            "string",
+            "accessModes contains the actual access modes the volume backing the PVC has. More info: https://kubernetes.io/docs/concepts/storage/persistent-volumes#access-modes-1",
+        ),
+        col("StorageClass", "string", "StorageClass of the pvc"),
+        col(
+            "VolumeAttributesClass",
+            "string",
+            "VolumeAttributesClass of the pvc",
+        ),
+        AGE,
+        wide(
+            "VolumeMode",
+            "string",
+            "volumeMode defines what type of volume is required by the claim. Value of Filesystem is implied when not included in claim spec.",
+        ),
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let phase = if self.metadata.deletion_timestamp.is_some() {
+            "Terminating"
+        } else {
+            self.status.phase.as_str()
+        };
+        let (capacity, access_modes) = if self.spec.volume_name.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let cap = self
+                .status
+                .capacity
+                .as_ref()
+                .and_then(|m| m.get("storage"))
+                .map_or_else(|| "0".to_owned(), ToString::to_string);
+            (cap, format_access_modes(&self.status.access_modes))
+        };
+        let storage_class = self
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(BETA_STORAGE_CLASS_ANNOTATION))
+            .map(String::as_str)
+            .or(self.spec.storage_class_name.as_deref())
+            .unwrap_or("");
+        let vac = self
+            .spec
+            .volume_attributes_class_name
+            .as_deref()
+            .unwrap_or("<unset>");
+        let vol_mode = self.spec.volume_mode.as_deref().unwrap_or("<unset>");
+        row.push_str(&self.metadata.name);
+        row.push_str(phase);
+        row.push_str(&self.spec.volume_name);
+        row.push_str(&capacity);
+        row.push_str(&access_modes);
+        row.push_str(storage_class);
+        row.push_str(vac);
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_str(vol_mode);
+    }
+}
+
+impl Printer for ResourceQuota {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Request",
+            "string",
+            "Request represents a minimum amount of cpu/memory that a container may consume.",
+        ),
+        col(
+            "Limit",
+            "string",
+            "Limits control the maximum amount of cpu/memory that a container may use independent of contention on the node.",
+        ),
+        AGE,
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let mut req_col = String::new();
+        let mut lim_col = String::new();
+        for (res, hard) in self.status.hard.iter().flatten() {
+            let target = if res.starts_with("limits.") {
+                &mut lim_col
+            } else {
+                &mut req_col
+            };
+            if !target.is_empty() {
+                target.push_str(", ");
+            }
+            let r = match self.status.used.as_ref().and_then(|u| u.get(res)) {
+                Some(used) => write!(target, "{res}: {used}/{hard}"),
+                None => write!(target, "{res}: 0/{hard}"),
+            };
+            if r.is_err() {
+                break;
+            }
+        }
+        row.push_str(&self.metadata.name);
+        row.push_str(&req_col);
+        row.push_str(&lim_col);
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+    }
+}
+
+impl Printer for ReplicationController {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Desired",
+            "integer",
+            "Replicas is the number of desired replicas. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller",
+        ),
+        col(
+            "Current",
+            "integer",
+            "Replicas is the most recently observed number of replicas. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller",
+        ),
+        col(
+            "Ready",
+            "integer",
+            "The number of ready replicas for this replication controller.",
+        ),
+        AGE,
+        CONTAINERS,
+        IMAGES,
+        wide(
+            "Selector",
+            "string",
+            "Selector is a label query over pods that should match the Replicas count. If Selector is empty, it is defaulted to the labels present on the Pod template. Label keys and values that must match in order to be controlled by this replication controller, if empty defaulted to labels on Pod template. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+        ),
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let containers = self
+            .spec
+            .template
+            .as_deref()
+            .and_then(|t| t.spec.containers.as_deref())
+            .unwrap_or_default();
+        let (names, images) = container_cells(containers);
+        row.push_str(&self.metadata.name);
+        row.push_int(i64::from(self.spec.replicas.unwrap_or(0)));
+        row.push_int(i64::from(self.status.replicas));
+        row.push_int(i64::from(self.status.ready_replicas));
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_str(&names);
+        row.push_str(&images);
+        row.push_str(&format_labels(self.spec.selector.as_ref()));
+    }
+}
+
+impl Printer for PodTemplate {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Containers",
+            "string",
+            "Names of each container in the template.",
+        ),
+        col(
+            "Images",
+            "string",
+            "Images referenced by each container in the template.",
+        ),
+        col("Pod Labels", "string", "The labels for the pod template."),
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, _now_unix: i64, row: &mut Row) {
+        let (names, images) =
+            container_cells(self.template.spec.containers.as_deref().unwrap_or_default());
+        row.push_str(&self.metadata.name);
+        row.push_str(&names);
+        row.push_str(&images);
+        row.push_str(&format_labels(self.template.metadata.labels.as_ref()));
+    }
+}
+
+impl Printer for StatefulSet {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col("Ready", "string", "Number of the pod with ready state"),
+        AGE,
+        CONTAINERS,
+        IMAGES,
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let desired = self.spec.replicas.unwrap_or(0);
+        let (names, images) = container_cells(
+            self.spec
+                .template
+                .spec
+                .containers
+                .as_deref()
+                .unwrap_or_default(),
+        );
+        row.push_str(&self.metadata.name);
+        row.push_str(&format!("{}/{desired}", self.status.ready_replicas));
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_str(&names);
+        row.push_str(&images);
+    }
+}
+
+impl Printer for ControllerRevision {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col("Controller", "string", "Controller of the object"),
+        col(
+            "Revision",
+            "string",
+            "Revision indicates the revision of the state represented by Data.",
+        ),
+        AGE,
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let controller = self
+            .metadata
+            .owner_references
+            .iter()
+            .find(|r| r.controller == Some(true))
+            .map_or_else(
+                || "<none>".to_owned(),
+                |r| {
+                    let group = r.api_version.split_once('/').map_or("", |(g, _)| g);
+                    let kind = r.kind.to_ascii_lowercase();
+                    if group.is_empty() {
+                        format!("{kind}/{}", r.name)
+                    } else {
+                        format!("{kind}.{group}/{}", r.name)
+                    }
+                },
+            );
+        row.push_str(&self.metadata.name);
+        row.push_str(&controller);
+        row.push_int(self.revision);
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+    }
+}
+
+/// `rbac.SubjectsStrings`: splits subjects into `(users, groups, service_accounts)`.
+fn rbac_subject_cells(subjects: &[Subject]) -> (String, String, String) {
+    let mut users = String::new();
+    let mut groups = String::new();
+    let mut sas = String::new();
+    for s in subjects {
+        match s.kind.as_str() {
+            "User" => {
+                if !users.is_empty() {
+                    users.push_str(", ");
+                }
+                users.push_str(&s.name);
+            }
+            "Group" => {
+                if !groups.is_empty() {
+                    groups.push_str(", ");
+                }
+                groups.push_str(&s.name);
+            }
+            "ServiceAccount" => {
+                if !sas.is_empty() {
+                    sas.push_str(", ");
+                }
+                sas.push_str(&s.namespace);
+                sas.push('/');
+                sas.push_str(&s.name);
+            }
+            _ => {}
+        }
+    }
+    (users, groups, sas)
+}
+
+impl Printer for RoleBinding {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Role",
+            "string",
+            "RoleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
+        ),
+        AGE,
+        wide("Users", "string", "Users in the roleBinding"),
+        wide("Groups", "string", "Groups in the roleBinding"),
+        wide(
+            "ServiceAccounts",
+            "string",
+            "ServiceAccounts in the roleBinding",
+        ),
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let (users, groups, sas) = rbac_subject_cells(&self.subjects);
+        row.push_str(&self.metadata.name);
+        row.push_str(&format!("{}/{}", self.role_ref.kind, self.role_ref.name));
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_str(&users);
+        row.push_str(&groups);
+        row.push_str(&sas);
+    }
+}
+
+impl Printer for ClusterRoleBinding {
+    const COLUMNS: &'static [Column] = &[
+        NAME,
+        col(
+            "Role",
+            "string",
+            "RoleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
+        ),
+        AGE,
+        wide("Users", "string", "Users in the clusterRoleBinding"),
+        wide("Groups", "string", "Groups in the clusterRoleBinding"),
+        wide(
+            "ServiceAccounts",
+            "string",
+            "ServiceAccounts in the clusterRoleBinding",
+        ),
+    ];
+
+    fn object_meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+
+    fn print_row(&self, now_unix: i64, row: &mut Row) {
+        let (users, groups, sas) = rbac_subject_cells(&self.subjects);
+        row.push_str(&self.metadata.name);
+        row.push_str(&format!("{}/{}", self.role_ref.kind, self.role_ref.name));
+        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_str(&users);
+        row.push_str(&groups);
+        row.push_str(&sas);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,5 +2292,247 @@ mod tests {
         assert_eq!(selector_string(Some(&sel)).unwrap(), "a in (x,y),b=2");
         assert_eq!(format_label_selector(None), "<none>");
         assert_eq!(format_labels(None), "<none>");
+    }
+
+    fn col_summary(t: &Table) -> Vec<(&str, &str, i32)> {
+        t.column_definitions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_.as_str(), c.priority))
+            .collect()
+    }
+
+    fn row_cells(t: &Table) -> Vec<String> {
+        t.rows
+            .as_deref()
+            .and_then(|r| r.first())
+            .and_then(|r| r.cells.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|c| String::from_utf8_lossy(c.as_json()).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn additional_core_rbac_printers_match_upstream() {
+        let opts = TableOptions::at(1000);
+        let ts = Time::from_unix(940, 0);
+
+        let sa = ServiceAccount {
+            metadata: ObjectMeta {
+                name: "tsa".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            ..ServiceAccount::default()
+        };
+        let t = table_for_object(&sa, &opts).unwrap();
+        assert_eq!(
+            col_summary(&t),
+            [("Name", "string", 0), ("Age", "string", 0)]
+        );
+        assert_eq!(row_cells(&t), ["\"tsa\"", "\"60s\""]);
+
+        let rb = RoleBinding {
+            metadata: ObjectMeta {
+                name: "trb".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            role_ref: rk_api_rbac::rbac_v1::RoleRef {
+                kind: "Role".into(),
+                name: "tr".into(),
+                ..Default::default()
+            },
+            subjects: vec![
+                Subject {
+                    kind: "User".into(),
+                    name: "jane".into(),
+                    ..Default::default()
+                },
+                Subject {
+                    kind: "Group".into(),
+                    name: "devs".into(),
+                    ..Default::default()
+                },
+                Subject {
+                    kind: "ServiceAccount".into(),
+                    name: "tsa".into(),
+                    namespace: "ns1".into(),
+                    ..Default::default()
+                },
+            ],
+            ..RoleBinding::default()
+        };
+        let t = table_for_object(&rb, &opts).unwrap();
+        assert_eq!(
+            col_summary(&t),
+            [
+                ("Name", "string", 0),
+                ("Role", "string", 0),
+                ("Age", "string", 0),
+                ("Users", "string", 1),
+                ("Groups", "string", 1),
+                ("ServiceAccounts", "string", 1),
+            ]
+        );
+        assert_eq!(
+            row_cells(&t),
+            [
+                "\"trb\"",
+                "\"Role/tr\"",
+                "\"60s\"",
+                "\"jane\"",
+                "\"devs\"",
+                "\"ns1/tsa\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn additional_apps_endpoints_printers_match_upstream() {
+        let opts = TableOptions::at(1000);
+        let ts = Time::from_unix(940, 0);
+
+        let sts = StatefulSet {
+            metadata: ObjectMeta {
+                name: "db".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_apps::apps_v1::StatefulSetSpec {
+                replicas: Some(3),
+                template: rk_api_core::core_v1::PodTemplateSpec {
+                    spec: rk_api_core::core_v1::PodSpec {
+                        containers: Some(vec![Container {
+                            name: "pg".into(),
+                            image: "postgres:16".into(),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            status: rk_api_apps::apps_v1::StatefulSetStatus {
+                ready_replicas: 2,
+                ..Default::default()
+            },
+            ..StatefulSet::default()
+        };
+        let t = table_for_object(&sts, &opts).unwrap();
+        assert_eq!(
+            col_summary(&t),
+            [
+                ("Name", "string", 0),
+                ("Ready", "string", 0),
+                ("Age", "string", 0),
+                ("Containers", "string", 1),
+                ("Images", "string", 1),
+            ]
+        );
+        assert_eq!(
+            row_cells(&t),
+            ["\"db\"", "\"2/3\"", "\"60s\"", "\"pg\"", "\"postgres:16\""]
+        );
+
+        let ep = Endpoints {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            subsets: vec![rk_api_core::core_v1::EndpointSubset {
+                addresses: vec![rk_api_core::core_v1::EndpointAddress {
+                    ip: "10.0.0.1".into(),
+                    ..Default::default()
+                }],
+                ports: vec![rk_api_core::core_v1::EndpointPort {
+                    port: 8080,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Endpoints::default()
+        };
+        let t = table_for_object(&ep, &opts).unwrap();
+        assert_eq!(
+            col_summary(&t),
+            [
+                ("Name", "string", 0),
+                ("Endpoints", "string", 0),
+                ("Age", "string", 0),
+            ]
+        );
+        assert_eq!(row_cells(&t), ["\"web\"", "\"10.0.0.1:8080\"", "\"60s\""]);
+    }
+
+    #[test]
+    fn pv_pvc_access_modes_canonical_order_and_missing_capacity_zero() {
+        let opts = TableOptions::at(1000);
+        let ts = Time::from_unix(940, 0);
+
+        assert_eq!(
+            format_access_modes(&["ReadWriteMany".into(), "ReadWriteOnce".into()]),
+            "RWO,RWX"
+        );
+        assert_eq!(
+            format_access_modes(&[
+                "ReadWriteOncePod".into(),
+                "ReadWriteMany".into(),
+                "ReadOnlyMany".into(),
+                "ReadWriteOnce".into(),
+                "ReadWriteOnce".into(),
+            ]),
+            "RWO,ROX,RWX,RWOP"
+        );
+
+        let pv = PersistentVolume {
+            metadata: ObjectMeta {
+                name: "pv-empty-cap".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_core::core_v1::PersistentVolumeSpec {
+                capacity: None,
+                access_modes: vec!["ReadWriteMany".into(), "ReadWriteOnce".into()],
+                persistent_volume_reclaim_policy: "Retain".into(),
+                ..Default::default()
+            },
+            ..PersistentVolume::default()
+        };
+        let t = table_for_object(&pv, &opts).unwrap();
+        let cells = row_cells(&t);
+        assert_eq!(cells.first().map(String::as_str), Some("\"pv-empty-cap\""));
+        assert_eq!(cells.get(1).map(String::as_str), Some("\"0\""));
+        assert_eq!(cells.get(2).map(String::as_str), Some("\"RWO,RWX\""));
+
+        let pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: "pvc-bound".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_core::core_v1::PersistentVolumeClaimSpec {
+                volume_name: "pv-empty-cap".into(),
+                ..Default::default()
+            },
+            status: rk_api_core::core_v1::PersistentVolumeClaimStatus {
+                phase: "Bound".into(),
+                access_modes: vec![
+                    "ReadWriteOncePod".into(),
+                    "ReadWriteMany".into(),
+                    "ReadWriteOnce".into(),
+                ],
+                ..Default::default()
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        let t = table_for_object(&pvc, &opts).unwrap();
+        let cells = row_cells(&t);
+        assert_eq!(cells.get(3).map(String::as_str), Some("\"0\""));
+        assert_eq!(cells.get(4).map(String::as_str), Some("\"RWO,RWX,RWOP\""));
     }
 }
