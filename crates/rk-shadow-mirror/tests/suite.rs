@@ -4930,3 +4930,777 @@ async fn r3_p1_8_p1_9_structured_422_and_vanished_status_refetch() {
     );
     tgt_proxy.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Astra R4 regression tests (R4 P1-1 .. P1-6, P1-8; P1-7 is unit-tested in
+// `target.rs`)
+// ---------------------------------------------------------------------------
+
+/// `POST` that retries until the collection is served (a just-created CRD
+/// may not accept instances yet); `409 AlreadyExists` returns the existing
+/// object.
+async fn create_eventually(
+    cluster: &TestCluster,
+    gvr: GroupVersionResource,
+    namespace: Option<&str>,
+    body: &Value,
+) -> Value {
+    let name = body
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .expect("body name")
+        .to_owned();
+    let scope = match namespace {
+        Some(ns) => NamespaceScope::Namespaced(ns.to_owned()),
+        None => NamespaceScope::Cluster,
+    };
+    let col = CollectionRef::new(gvr.clone(), scope);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let bytes = serde_json::to_vec(body).expect("encode json");
+        match cluster
+            .admin
+            .create(
+                &RequestContext::default(),
+                &col,
+                EncodedBody::new(ContentFormat::Json, bytes),
+                &CreateOptions::default(),
+            )
+            .await
+        {
+            Ok(raw) => return serde_json::from_slice(raw.body.as_slice()).expect("decode"),
+            Err(e) if e.is_already_exists() => {
+                return try_get(cluster, gvr, namespace, &name)
+                    .await
+                    .expect("existing object");
+            }
+            Err(e) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "create {body} never succeeded: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+fn source_uid_tag(obj: &Value) -> Option<String> {
+    obj.pointer("/metadata/annotations")
+        .and_then(|a| a.get(rk_shadow_mirror::SOURCE_UID_ANNOTATION))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn crd_established(crd: &Value) -> bool {
+    crd.pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conds| {
+            conds.iter().any(|c| {
+                c.get("type").and_then(Value::as_str) == Some("Established")
+                    && c.get("status").and_then(Value::as_str) == Some("True")
+            })
+        })
+}
+
+async fn wait_crd_established_on(cluster: &TestCluster, name: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(crd) = cluster
+            .get_json(crd_gvr_t(), None, name)
+            .await
+            .filter(crd_established)
+        {
+            return crd;
+        }
+        assert!(Instant::now() < deadline, "CRD {name} never established");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn readyz(addr: SocketAddr) -> StatusCode {
+    http_get_text(&format!("http://{addr}/readyz")).await.0
+}
+
+async fn wait_readyz(addr: SocketAddr, want: StatusCode, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if readyz(addr).await == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "/readyz never became {want}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn target_deletes(proxy: &SourceTripwireProxy, needle: &str) -> Vec<usize> {
+    proxy
+        .requests()
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.starts_with("DELETE ") && r.contains(needle))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+// R4 P1-1 -------------------------------------------------------------------
+
+/// A stale `DELETED` (and terminating `MODIFIED`) event for source CRD A
+/// arrives while an UNANNOTATED replacement CRD B (same name) exists on
+/// both source and target: B and its instances stay intact (no teardown, no
+/// termination, same target uids) and B is adopted (annotated with B's
+/// source uid) once B's own event arrives.
+#[tokio::test]
+async fn r4_p1_1_stale_crd_delete_never_tears_down_unannotated_replacement() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    for cluster in [&source, &target] {
+        let _ = create_ns(cluster, "default").await;
+    }
+    let reps = simple_crd("rep.example.io", "reps", "rep", "Rep");
+    let crd_name = "reps.rep.example.io";
+    let rep_gvr = GroupVersionResource::new("rep.example.io", "v1", "reps");
+    let crd_a = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&reps))
+        .await;
+    wait_served(&source, "/apis/rep.example.io/v1").await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    wait_until(Duration::from_secs(10), || async {
+        handle.is_ready()
+            && target
+                .get_json(crd_gvr_t(), None, crd_name)
+                .await
+                .is_some_and(|c| source_uid_tag(&c) == Some(uid_of(&crd_a)))
+    })
+    .await;
+
+    // Freeze every watch: A's events below stay buffered (stale).
+    proxy.hold_watch("watch=true");
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        source.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+    })
+    .await;
+    let crd_b = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&reps))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        rep_gvr.clone(),
+        Some("default"),
+        &cr_body("rep.example.io", "Rep", "keep", &json!({})),
+    )
+    .await;
+    // Target: the replacement B exists UNANNOTATED (legacy), with an instance.
+    target.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+    })
+    .await;
+    let _ = target
+        .create_json(crd_gvr_t(), None, &build_crd_json(&reps))
+        .await;
+    let tgt_b = wait_crd_established_on(&target, crd_name).await;
+    assert_eq!(source_uid_tag(&tgt_b), None, "legacy target CRD");
+    let tgt_keep = create_eventually(
+        &target,
+        rep_gvr.clone(),
+        Some("default"),
+        &cr_body("rep.example.io", "Rep", "keep", &json!({})),
+    )
+    .await;
+    let crd_deletes = target_deletes(&tgt_proxy, crd_name).len();
+    let keep_deletes = target_deletes(&tgt_proxy, "/reps/keep").len();
+
+    proxy.release_watch();
+    wait_until(Duration::from_secs(15), || async {
+        target
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .is_some_and(|c| source_uid_tag(&c) == Some(uid_of(&crd_b)))
+    })
+    .await;
+    let now_b = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD B");
+    assert_eq!(
+        uid_of(&now_b),
+        uid_of(&tgt_b),
+        "the stale event must never replace the unannotated CRD B"
+    );
+    assert!(!is_terminating(&now_b), "CRD B must not be terminated");
+    let now_keep = try_get(&target, rep_gvr.clone(), Some("default"), "keep")
+        .await
+        .expect("instance of B must survive");
+    assert_eq!(uid_of(&now_keep), uid_of(&tgt_keep));
+    assert!(!is_terminating(&now_keep));
+    assert_eq!(target_deletes(&tgt_proxy, crd_name).len(), crd_deletes);
+    assert_eq!(target_deletes(&tgt_proxy, "/reps/keep").len(), keep_deletes);
+    assert_verify_equal(&src, &tgt, "after stale CRD A events").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R4 P1-2 -------------------------------------------------------------------
+
+/// A legacy (unannotated) target CRD whose source CRD changed the
+/// immutable `spec.scope` (`422` field is immutable) is torn down through
+/// the pinned teardown — its live instances are DELETEd by the mirror
+/// before the CRD itself — and only then is the replacement created.
+#[tokio::test]
+async fn r4_p1_2_legacy_crd_immutable_422_drains_instances_through_teardown() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    for cluster in [&source, &target] {
+        let _ = create_ns(cluster, "default").await;
+    }
+    let namespaced = simple_crd("scope.example.io", "scopes", "scope", "Scope");
+    let cluster_scoped = CrdSpecDef {
+        scope: "Cluster",
+        ..simple_crd("scope.example.io", "scopes", "scope", "Scope")
+    };
+    let crd_name = "scopes.scope.example.io";
+    let scope_gvr = GroupVersionResource::new("scope.example.io", "v1", "scopes");
+    let _ = target
+        .create_json(crd_gvr_t(), None, &build_crd_json(&namespaced))
+        .await;
+    let legacy = wait_crd_established_on(&target, crd_name).await;
+    for name in ["live1", "live2"] {
+        let _ = create_eventually(
+            &target,
+            scope_gvr.clone(),
+            Some("default"),
+            &cr_body("scope.example.io", "Scope", name, &json!({})),
+        )
+        .await;
+    }
+    let src_crd = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&cluster_scoped))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("--once replaces the legacy CRD");
+    let crd_del = target_deletes(&tgt_proxy, crd_name);
+    let first_crd_del = *crd_del.first().expect("legacy CRD DELETE issued");
+    for name in ["live1", "live2"] {
+        let inst_del = target_deletes(&tgt_proxy, &format!("/scopes/{name}"));
+        let first = *inst_del
+            .first()
+            .unwrap_or_else(|| panic!("{name}: instance must be drained by the pinned teardown"));
+        assert!(
+            first < first_crd_del,
+            "{name}: instance DELETE must precede the CRD DELETE"
+        );
+    }
+    let now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("replacement CRD");
+    assert_ne!(uid_of(&now), uid_of(&legacy));
+    assert_eq!(now.pointer("/spec/scope"), Some(&json!("Cluster")));
+    assert_eq!(source_uid_tag(&now), Some(uid_of(&src_crd)));
+    assert_verify_equal(&src, &tgt, "after legacy CRD replacement").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R4 P1-3 -------------------------------------------------------------------
+
+/// Target holds a terminating CRD + held instance; the source's initial CRD
+/// `LIST` returns `503`, so terminating state is unknown. The CR collection
+/// is deferred (never `POST`ed into the terminating CRD): `--once` returns
+/// `Incomplete` (not a `405` error), continuous mode stays alive with
+/// `/readyz` `503`, and mirrors cleanly once the `503` clears.
+#[tokio::test]
+async fn r4_p1_3_unknown_crd_state_defers_cr_collections() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let defs = simple_crd("defer.example.io", "defers", "defer", "Defer");
+    let crd_name = "defers.defer.example.io";
+    let defer_gvr = GroupVersionResource::new("defer.example.io", "v1", "defers");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&defs))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        defer_gvr.clone(),
+        Some("default"),
+        &cr_body(
+            "defer.example.io",
+            "Defer",
+            "held",
+            &json!({"finalizers": ["example.io/hold"]}),
+        ),
+    )
+    .await;
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        try_get(&source, defer_gvr.clone(), Some("default"), "held")
+            .await
+            .is_some_and(|o| is_terminating(&o))
+    })
+    .await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("seed terminating target CRD");
+    let tgt_crd = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD");
+    assert!(is_terminating(&tgt_crd));
+
+    let crd_list = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    proxy.add_fault(crd_list, false, usize::MAX, 503);
+    let err = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect_err("--once must not succeed without the CRD phase");
+    assert_eq!(
+        err.kind(),
+        rk_shadow_mirror::MirrorErrorKind::Incomplete,
+        "{err}"
+    );
+
+    let cfg = MirrorConfig {
+        status_addr: Some("127.0.0.1:0".parse().expect("addr")),
+        retry_interval: Duration::from_millis(150),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("unknown terminating state must not fail startup");
+    let addr = handle.status_addr().expect("status addr");
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        assert_eq!(readyz(addr).await, StatusCode::SERVICE_UNAVAILABLE);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    proxy.clear_faults();
+    wait_readyz(addr, StatusCode::OK, Duration::from_secs(15)).await;
+    let crd_now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD");
+    assert_eq!(uid_of(&crd_now), uid_of(&tgt_crd));
+    assert!(is_terminating(&crd_now));
+    let held = try_get(&target, defer_gvr, Some("default"), "held")
+        .await
+        .expect("held instance");
+    assert!(is_terminating(&held));
+    assert_eq!(
+        held.pointer("/metadata/finalizers"),
+        Some(&json!(["example.io/hold"]))
+    );
+    assert_verify_equal(&src, &tgt, "after deferred CR collection").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R4 P1-4 -------------------------------------------------------------------
+
+/// A live CRD teardown whose target instance `LIST` returns `404` (after
+/// the CR watcher was stopped) drops `/readyz` to `503` until teardown and
+/// the CRD watch handoff succeed, then returns `200`.
+#[tokio::test]
+async fn r4_p1_4_failed_live_crd_teardown_withholds_readiness() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let tds = simple_crd("td.example.io", "tds", "td", "Td");
+    let crd_name = "tds.td.example.io";
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&tds))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+    let cfg = MirrorConfig {
+        status_addr: Some("127.0.0.1:0".parse().expect("addr")),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.status_addr().expect("status addr");
+    wait_readyz(addr, StatusCode::OK, Duration::from_secs(10)).await;
+    let tgt_crd = wait_crd_established_on(&target, crd_name).await;
+
+    tgt_proxy.add_fault("/apis/td.example.io/v1/tds", false, usize::MAX, 404);
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_readyz(
+        addr,
+        StatusCode::SERVICE_UNAVAILABLE,
+        Duration::from_secs(10),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        assert_eq!(readyz(addr).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!handle.is_ready());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let still = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD must survive a failed teardown");
+    assert_eq!(uid_of(&still), uid_of(&tgt_crd));
+    assert!(tgt_proxy.fault_hits() >= 1);
+
+    tgt_proxy.clear_faults();
+    wait_readyz(addr, StatusCode::OK, Duration::from_secs(15)).await;
+    assert!(target.get_json(crd_gvr_t(), None, crd_name).await.is_none());
+    assert_verify_equal(&src, &tgt, "after live CRD teardown recovery").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R4 P1-5 -------------------------------------------------------------------
+
+async fn dependent_has_no_owner_refs(target: &TestCluster, dep: &str) -> bool {
+    target
+        .get_json(
+            GroupVersionResource::core_v1("secrets"),
+            Some("default"),
+            dep,
+        )
+        .await
+        .is_some_and(|d| {
+            d.pointer("/metadata/ownerReferences")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        })
+}
+
+/// With periodic reconciliation disabled, an owner removed via a watch
+/// `DELETED` event, and one removed by orphan pruning (`410` relist), each
+/// immediately wakes the dependent's writer, which re-reconciles the
+/// dependent (dangling owner reference dropped).
+#[tokio::test]
+async fn r4_p1_5_owner_delete_and_prune_wake_dependents_immediately() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let cms = GroupVersionResource::core_v1("configmaps");
+    let wd_owner = create_cm(&source, "default", "wd-owner", json!({})).await;
+    create_owned_secret(&source, "wd-dep", "wd-owner", &uid_of(&wd_owner)).await;
+    let pr_owner = create_cm(&source, "default", "pr-owner", json!({})).await;
+    create_owned_secret(&source, "pr-dep", "pr-owner", &uid_of(&pr_owner)).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let cfg = fast_cfg();
+    assert!(cfg.reconcile_interval.is_none(), "periodic reconcile off");
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start");
+    wait_until(Duration::from_secs(10), || async {
+        dependent_points_at_owner(&target, "wd-dep", "wd-owner").await
+            && dependent_points_at_owner(&target, "pr-dep", "pr-owner").await
+    })
+    .await;
+
+    // (a) owner removed via the watch DELETED event.
+    let repairs = handle.metrics().owner_repairs_total.get();
+    source
+        .delete(cms.clone(), Some("default"), "wd-owner")
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        target
+            .get_json(cms.clone(), Some("default"), "wd-owner")
+            .await
+            .is_none()
+            && dependent_has_no_owner_refs(&target, "wd-dep").await
+    })
+    .await;
+    assert!(handle.metrics().owner_repairs_total.get() > repairs);
+
+    // (b) owner removed by orphan pruning: its DELETED event is lost, the
+    // configmaps watcher relists (410) and prunes the target owner.
+    let repairs = handle.metrics().owner_repairs_total.get();
+    proxy.set_blackout("/api/v1/configmaps?");
+    wait_until(Duration::from_secs(5), || async {
+        proxy.blackout_hits() >= 1
+    })
+    .await;
+    source
+        .delete(cms.clone(), Some("default"), "pr-owner")
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        target
+            .get_json(cms.clone(), Some("default"), "pr-owner")
+            .await
+            .is_none()
+            && dependent_has_no_owner_refs(&target, "pr-dep").await
+    })
+    .await;
+    assert!(handle.metrics().owner_repairs_total.get() > repairs);
+    proxy.clear_blackout();
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R4 P1-6 -------------------------------------------------------------------
+
+async fn cm_owner_uid(target: &TestCluster, name: &str) -> Option<String> {
+    target
+        .get_json(
+            GroupVersionResource::core_v1("configmaps"),
+            Some("default"),
+            name,
+        )
+        .await?
+        .pointer("/metadata/ownerReferences/0/uid")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// A CRD teardown (source CRD removed while its watch events were lost)
+/// evicts the deleted target CRD's old uid from the owner cache: the
+/// dependent owned by the CRD is re-reconciled and never keeps (or is
+/// re-written with) the dead target uid.
+#[tokio::test]
+async fn r4_p1_6_crd_teardown_evicts_old_target_uid_from_owner_cache() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let owns = simple_crd("own.example.io", "owns", "own", "Own");
+    let crd_name = "owns.own.example.io";
+    let own_gvr = GroupVersionResource::new("own.example.io", "v1", "owns");
+    let src_crd = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&owns))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let w1 = create_eventually(
+        &source,
+        own_gvr.clone(),
+        Some("default"),
+        &cr_body("own.example.io", "Own", "w1", &json!({})),
+    )
+    .await;
+    let _ = create_cm(
+        &source,
+        "default",
+        "dep-crd",
+        json!({"ownerReferences": [{"apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition", "name": crd_name, "uid": uid_of(&src_crd)}]}),
+    )
+    .await;
+    let _ = create_cm(
+        &source,
+        "default",
+        "dep-inst",
+        json!({"ownerReferences": [{"apiVersion": "own.example.io/v1",
+            "kind": "Own", "name": "w1", "uid": uid_of(&w1)}]}),
+    )
+    .await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let old_crd_uid = loop {
+        let crd = target.get_json(crd_gvr_t(), None, crd_name).await;
+        let inst = try_get(&target, own_gvr.clone(), Some("default"), "w1").await;
+        if let (Some(crd), Some(inst)) = (crd, inst) {
+            if cm_owner_uid(&target, "dep-crd").await == Some(uid_of(&crd))
+                && cm_owner_uid(&target, "dep-inst").await == Some(uid_of(&inst))
+            {
+                break uid_of(&crd);
+            }
+        }
+        assert!(Instant::now() < deadline, "dependents never resolved");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Lose the CRD watch events and keep the CRD relist failing until the
+    // source CRD is completely gone, so the relist finds the target CRD
+    // orphaned and runs the pinned teardown.
+    let crd_list = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    proxy.add_fault(crd_list, false, usize::MAX, 503);
+    proxy.set_blackout("customresourcedefinitions?");
+    wait_until(Duration::from_secs(5), || async {
+        proxy.blackout_hits() >= 1
+    })
+    .await;
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        source.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+    })
+    .await;
+    proxy.clear_faults();
+    wait_until(Duration::from_secs(15), || async {
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+            && cm_owner_uid(&target, "dep-crd").await.is_none()
+            && cm_owner_uid(&target, "dep-inst").await.is_none()
+    })
+    .await;
+    // Never re-written with the dead target uid afterwards.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        assert_ne!(
+            cm_owner_uid(&target, "dep-crd").await.as_deref(),
+            Some(old_crd_uid.as_str())
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    proxy.clear_blackout();
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R4 P1-8 -------------------------------------------------------------------
+
+/// `--once`: a CRD owner repair deferred to the sequential drain runs
+/// through `mirror_crd`. The source CRD became terminating (with a new held
+/// instance) after Phase 3 synced its collection; the repair must mirror
+/// the extant instances BEFORE terminating the target CRD (the generic path
+/// would terminate it first, so `late` could never be created).
+#[tokio::test]
+async fn r4_p1_8_once_deferred_crd_repair_uses_mirror_crd_sequencing() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let owner_ns = create_ns(&source, "rp-own").await;
+    let lates = simple_crd("late.example.io", "lates", "late", "Late");
+    let crd_name = "lates.late.example.io";
+    let late_gvr = GroupVersionResource::new("late.example.io", "v1", "lates");
+    let mut crd_body = build_crd_json(&lates);
+    set_nested(
+        &mut crd_body,
+        "metadata",
+        "ownerReferences",
+        json!([{"apiVersion": "v1", "kind": "Namespace", "name": "rp-own",
+            "uid": uid_of(&owner_ns)}]),
+    );
+    let _ = source.create_json(crd_gvr_t(), None, &crd_body).await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        late_gvr.clone(),
+        Some("default"),
+        &cr_body("late.example.io", "Late", "early", &json!({})),
+    )
+    .await;
+    let _ = create_cm(&source, "default", "slow", json!({})).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+
+    // Phase 3 is held open by a slow configmap write while the CRD repair
+    // (owner Namespace mapped in Phase 2) waits in the deferred queue.
+    tgt_proxy.pre_delay_next(
+        Method::POST,
+        "/api/v1/namespaces/default/configmaps",
+        false,
+        Duration::from_millis(4000),
+    );
+    let once_src = src.clone();
+    let once_tgt = tgt.clone();
+    let once = tokio::spawn(async move {
+        MirrorEngine::new(once_src, once_tgt, fast_cfg())
+            .sync_once()
+            .await
+    });
+    wait_until(Duration::from_secs(10), || async {
+        tgt_proxy.pre_delay_started() >= 1
+            && try_get(&target, late_gvr.clone(), Some("default"), "early")
+                .await
+                .is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = create_eventually(
+        &source,
+        late_gvr.clone(),
+        Some("default"),
+        &cr_body(
+            "late.example.io",
+            "Late",
+            "late",
+            &json!({"finalizers": ["example.io/hold"]}),
+        ),
+    )
+    .await;
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(5), || async {
+        try_get(&source, late_gvr.clone(), Some("default"), "late")
+            .await
+            .is_some_and(|o| is_terminating(&o))
+    })
+    .await;
+    assert_eq!(
+        tgt_proxy.pre_delay_done(),
+        0,
+        "source changed before the repair drain"
+    );
+    let _ = once
+        .await
+        .expect("join --once")
+        .expect("--once with a terminating CRD repair");
+
+    let crd = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD held by the late instance");
+    assert!(is_terminating(&crd));
+    let tgt_ns = target
+        .get_json(GroupVersionResource::core_v1("namespaces"), None, "rp-own")
+        .await
+        .expect("owner ns");
+    assert_eq!(
+        crd.pointer("/metadata/ownerReferences/0/uid"),
+        tgt_ns.pointer("/metadata/uid"),
+        "the deferred CRD repair ran"
+    );
+    let late = try_get(&target, late_gvr.clone(), Some("default"), "late")
+        .await
+        .expect("late instance mirrored before the CRD termination");
+    assert!(is_terminating(&late));
+    assert_eq!(
+        late.pointer("/metadata/finalizers"),
+        Some(&json!(["example.io/hold"]))
+    );
+    assert_verify_equal(&src, &tgt, "after --once CRD repair").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}

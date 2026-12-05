@@ -38,6 +38,11 @@ pub enum MirrorErrorKind {
     /// One-shot sync finished with failed discovery groups, GVRs missing on
     /// target, or CR watchers that could not be established.
     Incomplete,
+    /// A target CRD incarnation must be torn down (instances drained
+    /// through the engine's pinned CRD teardown) before the source CRD can
+    /// be applied (R4 P1-2); [`MirrorError::replacement_target_uid`] names
+    /// the exact observed target CRD `uid`.
+    ReplacementRequired,
 }
 
 impl fmt::Display for MirrorErrorKind {
@@ -56,6 +61,7 @@ impl fmt::Display for MirrorErrorKind {
             Self::SameCluster => "same cluster",
             Self::ClusterIdentityUnknown => "cluster identity unknown",
             Self::Incomplete => "incomplete",
+            Self::ReplacementRequired => "replacement required",
         };
         f.write_str(label)
     }
@@ -66,6 +72,8 @@ struct MirrorErrorInner {
     kind: MirrorErrorKind,
     message: String,
     source_client: Option<ClientError>,
+    /// Observed target `uid` of a [`MirrorErrorKind::ReplacementRequired`].
+    replacement_uid: Option<String>,
 }
 
 /// Compact boxed error (`<= 24 B`) for all shadow-mirror operations.
@@ -83,6 +91,7 @@ impl MirrorError {
             kind,
             message,
             source_client,
+            replacement_uid: None,
         }))
     }
 
@@ -198,6 +207,26 @@ impl MirrorError {
     #[must_use]
     pub fn incomplete(message: impl Into<String>) -> Self {
         Self::new(MirrorErrorKind::Incomplete, message.into(), None)
+    }
+
+    /// The target CRD incarnation `target_uid` must be torn down by the
+    /// engine (instances drained, uid-pinned) before the replacement is
+    /// created (R4 P1-2).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn replacement_required(message: impl Into<String>, target_uid: &str) -> Self {
+        let mut err = Self::new(MirrorErrorKind::ReplacementRequired, message.into(), None);
+        err.0.replacement_uid = Some(target_uid.to_owned());
+        err
+    }
+
+    /// Observed target `uid` carried by a
+    /// [`MirrorErrorKind::ReplacementRequired`] error.
+    #[inline]
+    #[must_use]
+    pub fn replacement_target_uid(&self) -> Option<&str> {
+        self.0.replacement_uid.as_deref()
     }
 
     /// `true` when this error (or its wrapped [`ClientError`]) indicates a

@@ -218,6 +218,29 @@ impl OwnerTracker {
         }
     }
 
+    /// Forgets every mapping whose TARGET uid is `target_uid` (a target
+    /// object confirmed removed, e.g. by a CRD teardown — R4 P1-6): each
+    /// affected source key's epoch is bumped (invalidating in-flight
+    /// lookups) and its indexed dependents are queued for repair, so no
+    /// dependent keeps (or is ever re-written with) the dead target uid.
+    pub fn forget_target_uid(&self, target_uid: &str) {
+        if target_uid.is_empty() {
+            return;
+        }
+        let mut st = self.state();
+        let stale: Vec<String> = st
+            .uid_map
+            .iter()
+            .filter(|(_src, tgt)| tgt.as_str() == target_uid)
+            .map(|(src, _tgt)| src.clone())
+            .collect();
+        for src in stale {
+            st.bump_epoch(&src);
+            let _removed = st.uid_map.remove(&src);
+            st.queue_dependents_of(&src);
+        }
+    }
+
     /// Starts an epoch-guarded target lookup of owner `source_uid`: the
     /// key's current epoch is captured BEFORE the lookup's `GET` is issued.
     fn begin_lookup(&self, source_uid: &str) -> OwnerLookup<'_> {
@@ -660,6 +683,34 @@ mod tests {
                 "round {round}: the dependent must be queued for repair exactly once"
             );
         }
+    }
+
+    /// R4 P1-6: a confirmed-removed target object (CRD teardown) evicts
+    /// every mapping pointing at its target uid and queues the dependents.
+    #[test]
+    fn forget_target_uid_evicts_mapping_and_queues_dependents() {
+        let t = OwnerTracker::new();
+        let key = ObjectKey::namespaced("ns", "child");
+        assert!(t.record_mapping("crd-src", "crd-tgt-old"));
+        assert!(t.record_mapping("other-src", "other-tgt"));
+        let written = vec![OwnerUse {
+            source_uid: "crd-src".to_owned(),
+            target_uid: Some("crd-tgt-old".to_owned()),
+        }];
+        assert!(!t.record_dependent(&cm(), &key, written.clone()));
+        assert!(t.take_repairs().is_empty());
+
+        t.forget_target_uid("crd-tgt-old");
+        assert_eq!(t.target_uid_of("crd-src"), None, "old target uid evicted");
+        assert_eq!(t.target_uid_of("other-src").as_deref(), Some("other-tgt"));
+        assert_eq!(t.take_repairs().len(), 1, "dependent queued for repair");
+        assert!(
+            t.record_dependent(&cm(), &key, written),
+            "a registration that wrote the evicted target uid is stale"
+        );
+        t.forget_target_uid("");
+        t.forget_target_uid("unknown");
+        assert_eq!(t.mapping_count(), 1);
     }
 
     fn target_owner(src_uid: &str, tgt_uid: &str) -> Value {

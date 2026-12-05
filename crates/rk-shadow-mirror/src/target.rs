@@ -397,6 +397,13 @@ impl TargetClient {
             // other validation error is returned WITHOUT touching the
             // existing target object.
             Err(err) if legacy && err.client_error().is_some_and(is_immutable_field_rejection) => {
+                if res.is_crd() {
+                    // R4 P1-2: a legacy CRD is NEVER replaced here (that
+                    // would skip stopping its CR watcher and draining its
+                    // instances); the engine runs the pinned teardown on
+                    // exactly this target uid, then retries the create.
+                    return Err(crd_replacement_required(obj_ref, &existing));
+                }
                 Box::pin(self.replace_incarnation(res, obj_ref, desired, &existing, metrics)).await
             }
             Err(err) => Err(err),
@@ -892,29 +899,39 @@ fn replaced_during_retry(
 }
 
 /// A CRD incarnation replacement must go through the engine's pinned CRD
-/// teardown (R3 P1-3).
+/// teardown (R3 P1-3, R4 P1-2): the error carries the exact observed target
+/// CRD `uid` the teardown is pinned to.
 #[cold]
 #[inline(never)]
 fn crd_replacement_required(obj_ref: &ObjectRef, existing: &Value) -> MirrorError {
-    MirrorError::codec(format!(
-        "target CRD {obj_ref:?} (uid {:?}) is a stale incarnation; it must be torn down (instances drained) before the replacement is created",
-        object_uid(existing)
-    ))
+    let target_uid = object_uid(existing);
+    MirrorError::replacement_required(
+        format!(
+            "target CRD {obj_ref:?} (uid {target_uid:?}) is a stale incarnation; it must be torn down (instances drained) before the replacement is created"
+        ),
+        target_uid,
+    )
 }
 
 /// `true` only for a `422 Invalid` whose STRUCTURED Status reports an
-/// immutable-field violation (R3 P1-8):
+/// immutable-field violation (R3 P1-8, R4 P1-7):
 ///
-/// * with `details.causes[]`: some cause has reason `FieldValueInvalid` or
-///   `FieldValueForbidden` and its message — with every double-quoted
-///   segment (rejected values) and the object name removed — says the field
-///   `is immutable`;
-/// * without causes: the top-level message, with quoted segments and the
-///   object name removed, contains the exact phrase `field is immutable`.
+/// * with `details.causes[]`: EVERY cause has reason `FieldValueInvalid` or
+///   `FieldValueForbidden` and a message — with every double-quoted segment
+///   (rejected values) removed and the object name stripped ONLY from a
+///   leading diagnostic prefix — saying the field `is immutable`. A mixed
+///   `422` (one immutable cause plus any other invalid field) is NOT an
+///   immutable-field rejection, so the target object is never deleted for
+///   it;
+/// * without causes: the top-level message, with its `<Kind> "<name>" is
+///   invalid: ` prefix and quoted segments removed, contains the exact
+///   phrase `field is immutable`.
 ///
 /// The raw top-level message is never searched for `immutable` (an object
-/// named e.g. `immutable-config` must not match); ambiguous `422`s are NOT
-/// immutable-field rejections.
+/// named e.g. `immutable-config` must not match), and the object name is
+/// never removed from the middle of a message (an object named `a` must not
+/// corrupt `field is immutable`); ambiguous `422`s are NOT immutable-field
+/// rejections.
 #[must_use]
 pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
     if !err.is_invalid() {
@@ -930,19 +947,48 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
         .map(|d| d.causes.as_slice())
         .unwrap_or_default();
     if causes.is_empty() {
-        return unquoted_text(&status.message, object_name).contains("field is immutable");
+        return unquoted_text(strip_name_prefix(&status.message, object_name))
+            .contains("field is immutable");
     }
-    causes.iter().any(|c| {
+    causes.iter().all(|c| {
         matches!(
             c.reason.as_str(),
             "FieldValueInvalid" | "FieldValueForbidden"
-        ) && unquoted_text(&c.message, object_name).contains("is immutable")
+        ) && unquoted_text(strip_name_prefix(&c.message, object_name)).contains("is immutable")
     })
 }
 
-/// Lowercased `text` with every double-quoted segment (escape-aware) and
-/// every occurrence of `object_name` removed.
-fn unquoted_text(text: &str, object_name: &str) -> String {
+/// Strips a leading diagnostic prefix naming `object_name` — `<name>: `,
+/// `"<name>": `, or `<Kind> [\"]<name>[\"] is invalid: ` — and nothing else
+/// (R4 P1-7). The name is never removed from anywhere else in `text`.
+fn strip_name_prefix<'a>(text: &'a str, object_name: &str) -> &'a str {
+    if object_name.is_empty() {
+        return text;
+    }
+    let Some((head, rest)) = text.split_once(": ") else {
+        return text;
+    };
+    let head = head.trim();
+    let names_object = |h: &str| {
+        h == object_name
+            || h.strip_prefix('"')
+                .and_then(|q| q.strip_suffix('"'))
+                .is_some_and(|q| q == object_name)
+    };
+    let prefixed = names_object(head)
+        || head.strip_suffix(" is invalid").is_some_and(|subject| {
+            let subject = subject.trim();
+            names_object(subject)
+                || subject
+                    .rsplit_once(' ')
+                    .is_some_and(|(_kind, name)| names_object(name))
+        });
+    if prefixed { rest } else { text }
+}
+
+/// Lowercased `text` with every double-quoted segment (escape-aware)
+/// replaced by a space.
+fn unquoted_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_quote = false;
     let mut escaped = false;
@@ -963,9 +1009,6 @@ fn unquoted_text(text: &str, object_name: &str) -> String {
             continue;
         }
         out.push(ch);
-    }
-    if !object_name.is_empty() {
-        out = out.replace(object_name, " ");
     }
     out.to_ascii_lowercase()
 }
@@ -1123,6 +1166,88 @@ mod tests {
         assert!(!is_immutable_field_rejection(&invalid(
             "immutable-config",
             "ConfigMap \"immutable-config\" is invalid: something immutable-ish happened",
+            &[],
+        )));
+    }
+
+    /// R4 P1-7 (a): a MIXED `422` — one immutable cause plus one ordinary
+    /// invalid-field cause — is NOT an immutable-field rejection, so the
+    /// target object is never deleted for it.
+    #[test]
+    fn mixed_422_with_one_immutable_cause_is_not_immutable() {
+        assert!(!is_immutable_field_rejection(&invalid(
+            "svc",
+            "Service \"svc\" is invalid: [spec.clusterIP: Invalid value: \"10.0.0.9\": field is immutable, spec.ports[0].port: Invalid value: 0: must be between 1 and 65535]",
+            &[
+                (
+                    "FieldValueInvalid",
+                    "Invalid value: \"10.0.0.9\": field is immutable"
+                ),
+                (
+                    "FieldValueInvalid",
+                    "Invalid value: 0: must be between 1 and 65535, inclusive"
+                ),
+            ],
+        )));
+        // Order-independent.
+        assert!(!is_immutable_field_rejection(&invalid(
+            "svc",
+            "Service \"svc\" is invalid",
+            &[
+                ("FieldValueRequired", "Required value"),
+                ("FieldValueForbidden", "Forbidden: field is immutable"),
+            ],
+        )));
+        // Every cause immutable: still a genuine immutable rejection.
+        assert!(is_immutable_field_rejection(&invalid(
+            "svc",
+            "Service \"svc\" is invalid",
+            &[
+                (
+                    "FieldValueInvalid",
+                    "Invalid value: \"10.0.0.9\": field is immutable"
+                ),
+                (
+                    "FieldValueInvalid",
+                    "Invalid value: \"x\": field is immutable"
+                ),
+            ],
+        )));
+    }
+
+    /// R4 P1-7 (b): the object name is stripped ONLY from the diagnostic
+    /// prefix — an object named `a` must not corrupt `field is immutable`
+    /// (a global replace would yield `field is immut ble`).
+    #[test]
+    fn single_letter_object_name_never_corrupts_immutable_phrase() {
+        assert!(is_immutable_field_rejection(&invalid(
+            "a",
+            "ConfigMap \"a\" is invalid: data: Forbidden: field is immutable when `immutable` is set",
+            &[(
+                "FieldValueForbidden",
+                "Forbidden: field is immutable when `immutable` is set"
+            )],
+        )));
+        assert!(is_immutable_field_rejection(&invalid(
+            "a",
+            "Job \"a\" is invalid: spec.selector: field is immutable",
+            &[],
+        )));
+        assert!(is_immutable_field_rejection(&invalid(
+            "a",
+            "Job a is invalid: spec.selector: field is immutable",
+            &[],
+        )));
+        assert!(is_immutable_field_rejection(&invalid(
+            "e",
+            "e: field is immutable",
+            &[],
+        )));
+        // A prefix that does not name the object is kept (and never
+        // matches on its own).
+        assert!(!is_immutable_field_rejection(&invalid(
+            "a",
+            "ConfigMap \"b\" is invalid: data: too long",
             &[],
         )));
     }
