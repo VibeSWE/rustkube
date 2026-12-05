@@ -49,15 +49,18 @@ spec:
               containerPort: {{ .Values.frontend.port }}
               protocol: TCP
           # Ready only while the backend answers through its Service DNS name
-          # (cluster DNS + ClusterIP + endpoints); the fetched payload is then
-          # published at /backend-message.
+          # (cluster DNS + ClusterIP + endpoints). The fetched payload is then
+          # published at /backend-message, and wget's own record of the
+          # address it connected to ("Connecting to <host> (<ip>:<port>)")
+          # at /backend-connect.
           readinessProbe:
             exec:
               command:
                 - /bin/sh
                 - -c
                 - >-
-                  wget -q -T 2 -O /srv/www/.fetch "${BACKEND_URL}/${TOKEN}/message"
+                  wget -T 2 -O /srv/www/.fetch "${BACKEND_URL}/${TOKEN}/message" 2>/srv/www/.connect
+                  && mv /srv/www/.connect /srv/www/backend-connect
                   && mv /srv/www/.fetch /srv/www/backend-message
             initialDelaySeconds: {{ .Values.probe.initialDelaySeconds }}
             periodSeconds: {{ .Values.probe.periodSeconds }}
