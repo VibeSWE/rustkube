@@ -2134,6 +2134,9 @@ async fn forget_missing_crd(
         ctx.owners.forget_mapping(&retained.source_uid);
         ctx.owners
             .forget_target_uid(&retained.target_uid, Some(retained.source_uid.as_str()));
+        // R15 P2: the gone CRD is no longer a dependent of its own owners.
+        ctx.owners
+            .forget_dependent(&crd_res.gvr, &ObjectKey::cluster(name));
     }
     if let Some(gr) = gr.as_ref() {
         ctx.owners.forget_collection(gr);

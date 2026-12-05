@@ -223,10 +223,20 @@ impl OwnerTracker {
         self.state().kinds.insert(key, res.clone());
     }
 
-    /// Removes one mirrored kind (CRD deleted).
+    /// Removes one mirrored kind (CRD deleted), but only while `(group, kind)`
+    /// is still served by `res`'s own plural: another live CRD may have
+    /// taken over the same kind under a different plural (R15 P1), and its
+    /// registration must survive the removal of the old collection.
     pub fn remove_kind(&self, res: &DiscoveredResource) {
         let key = (res.gvr.group.clone(), res.kind.clone());
-        self.state().kinds.remove(&key);
+        let mut state = self.state();
+        if state
+            .kinds
+            .get(&key)
+            .is_some_and(|cur| cur.gvr.resource == res.gvr.resource)
+        {
+            state.kinds.remove(&key);
+        }
     }
 
     /// Removes any mirrored kind served by `(group, resource)` `gr` (R9 P1-3).

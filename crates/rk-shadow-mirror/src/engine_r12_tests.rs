@@ -578,3 +578,65 @@ async fn r14_p1_missing_pin_eviction_keeps_another_plural_serving_the_same_kind(
         "the live `gadgets` collection serving the same (group, kind) stays registered"
     );
 }
+
+/// R15 (Astra R14 P1): the same guarantee on the PINNED path. B still exists
+/// when its pin resolves, so the teardown evicts the retained A
+/// (`evict_vanished_retained_crd`) and prunes B, both of which remove their
+/// `widgets` kind. `gadgets`, which took over the same `(group, kind)`, must
+/// stay registered: `OwnerTracker::remove_kind` only removes the plural it
+/// was asked to remove.
+#[tokio::test]
+async fn r15_p1_pinned_teardown_keeps_another_plural_serving_the_same_kind() {
+    let source = Cluster::start().await;
+    let target = Cluster::start().await;
+    create_default_ns(&source).await;
+    create_default_ns(&target).await;
+    let crd_r = crd_res();
+    let (ctx, _root) = test_ctx(&source, &target);
+    let seeded = seed_vanished_a_and_unannotated_target_b(&source, &target, &ctx, &crd_r).await;
+
+    let widgets = widget_res();
+    let mut gadgets = widgets.clone();
+    gadgets.gvr.resource = "gadgets".to_owned();
+    ctx.owners.add_kind(&gadgets);
+
+    let crd_ref = ObjectRef::cluster(crd_gvr(), CRD_NAME);
+    repair_crd_once(&ctx, &crd_r, &ObjectKey::cluster(CRD_NAME), &crd_ref, None)
+        .await
+        .expect("repair_crd_once evicts A and prunes orphan B");
+
+    assert_eq!(
+        ctx.owners
+            .lookup_kind(&widgets.gvr.group, &widgets.kind)
+            .map(|r| r.gvr.resource),
+        Some("gadgets".to_owned()),
+        "the live `gadgets` collection serving the same (group, kind) stays registered"
+    );
+    assert_a_evicted_b_pruned_and_cm_repaired(&target, &ctx, &seeded).await;
+}
+
+/// R15 P1, unit level: `remove_kind` is scoped to the plural it is given.
+#[test]
+fn r15_p1_remove_kind_only_removes_its_own_plural() {
+    let owners = crate::owners::OwnerTracker::new();
+    let widgets = widget_res();
+    let mut gadgets = widgets.clone();
+    gadgets.gvr.resource = "gadgets".to_owned();
+
+    owners.add_kind(&gadgets);
+    owners.remove_kind(&widgets);
+    assert_eq!(
+        owners
+            .lookup_kind(&widgets.gvr.group, &widgets.kind)
+            .map(|r| r.gvr.resource),
+        Some("gadgets".to_owned()),
+        "removing the old plural leaves the kind's current plural registered"
+    );
+    owners.remove_kind(&gadgets);
+    assert!(
+        owners
+            .lookup_kind(&widgets.gvr.group, &widgets.kind)
+            .is_none(),
+        "removing the registered plural removes the kind"
+    );
+}
