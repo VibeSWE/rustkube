@@ -1,6 +1,7 @@
 //! `certificates.k8s.io` signer authorization (upstream `certificateapproval`
 //! / `certificatesigning` admission): an `/approval` write needs `approve`
-//! and a certificate-changing `/status` write needs `sign` on
+//! and a `/status` write changing the certificate or the conditions needs
+//! `sign` on
 //! `certificates.k8s.io` `signers/<signerName>` (or `signers/<domain>/*`),
 //! on top of `update` on the subresource itself. CSR creation also verifies
 //! the PKCS#10 structure and proof-of-possession signature. Also: the
@@ -171,16 +172,26 @@ fn issuing_a_certificate_requires_sign_on_the_signer() {
     for user in ["plain-updater", "approver-only"] {
         assert_signer_forbidden(user, put_as(&api, user, &status, &issued), "sign");
     }
-    // A /status write that does not touch the certificate needs no `sign`.
-    let mut failed = csr.clone();
-    failed["status"]["conditions"]
+    // A condition-only /status write is a signer action too (upstream
+    // `signing/admission.go`): refused without `sign`, accepted with it.
+    let mut queued = csr.clone();
+    queued["status"]["conditions"]
         .as_array_mut()
         .unwrap()
         .push(json!({"type": "Pending", "status": "True", "reason": "Queued"}));
-    let (code, body) = put_as(&api, "plain-updater", &status, &failed);
+    for user in ["plain-updater", "approver-only"] {
+        assert_signer_forbidden(user, put_as(&api, user, &status, &queued), "sign");
+    }
+    let (code, body) = put_as(&api, "signer-exact", &status, &queued);
     assert_eq!(code, 200, "{body}");
     issued["metadata"]["resourceVersion"] = body["metadata"]["resourceVersion"].clone();
     issued["status"]["conditions"] = body["status"]["conditions"].clone();
+    // A /status write that changes nothing the signer owns needs no `sign`.
+    let mut relabelled = body.clone();
+    relabelled["metadata"]["labels"] = json!({"x": "y"});
+    let (code, noop) = put_as(&api, "plain-updater", &status, &relabelled);
+    assert_eq!(code, 200, "{noop}");
+    issued["metadata"]["resourceVersion"] = noop["metadata"]["resourceVersion"].clone();
     // `sign` on the exact signer: issued.
     let (code, body) = put_as(&api, "signer-exact", &status, &issued);
     assert_eq!(code, 200, "{body}");
@@ -188,6 +199,54 @@ fn issuing_a_certificate_requires_sign_on_the_signer() {
         body["status"]["certificate"]
             .as_str()
             .is_some_and(|c| !c.is_empty())
+    );
+}
+
+/// Setting `Failed=True` (no certificate change) is a signer decision:
+/// `update` on `/status` alone is refused, `sign` on the signer allows it.
+#[test]
+fn failing_a_request_requires_sign_on_the_signer() {
+    let api = api();
+    let (csr, _) = new_csr(&api, "to-fail");
+    let (code, csr) = put_as(
+        &api,
+        "approver-exact",
+        &format!("{CSRS}/to-fail/approval"),
+        &approved(csr),
+    );
+    assert_eq!(code, 200, "{csr}");
+    let mut failed = csr.clone();
+    failed["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "Failed", "status": "True", "reason": "SignerValidationFailure"}));
+    let status = format!("{CSRS}/to-fail/status");
+    for user in ["plain-updater", "approver-only", "approver-exact"] {
+        assert_signer_forbidden(user, put_as(&api, user, &status, &failed), "sign");
+    }
+    let (_, now) = json_of(call(
+        &api,
+        Method::Get,
+        &format!("{CSRS}/to-fail"),
+        &Value::Null,
+    ));
+    assert!(
+        !now["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "Failed"),
+        "a refused Failed condition must not persist: {now}"
+    );
+    let (code, body) = put_as(&api, "signer-exact", &status, &failed);
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "Failed" && c["status"] == "True"),
+        "{body}"
     );
 }
 

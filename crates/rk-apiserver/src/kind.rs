@@ -1528,8 +1528,10 @@ api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequ
     }
 
     /// Every `/approval` write needs `approve`; a `/status` write that
-    /// changes `status.certificate` needs `sign` (upstream admission
-    /// plugins `CertificateApproval` / `CertificateSigning`).
+    /// changes `status.certificate` **or** `status.conditions` (e.g. a
+    /// signer recording `Failed=True`) needs `sign` (upstream admission
+    /// plugins `CertificateApproval` / `CertificateSigning`,
+    /// `plugin/pkg/admission/certificates/signing/admission.go`).
     fn signer_permission<'s>(
         &'s self,
         old: &Self,
@@ -1539,7 +1541,8 @@ api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequ
         match mode {
             crate::pipeline::UpdateMode::Approval => Some(("approve", signer)),
             crate::pipeline::UpdateMode::Status
-                if self.status.certificate != old.status.certificate =>
+                if self.status.certificate != old.status.certificate
+                    || self.status.conditions != old.status.conditions =>
             {
                 Some(("sign", signer))
             }

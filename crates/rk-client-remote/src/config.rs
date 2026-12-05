@@ -130,6 +130,12 @@ pub enum ClientCertSource {
         key_path: PathBuf,
         /// Minimum interval between disk checks for rotated credentials.
         reload_interval: Duration,
+        /// Private credential files (e.g. a node agent's own key): EVERY
+        /// read and reload refuses a symlink (`O_NOFOLLOW`), anything but a
+        /// regular file, and any group/other permission bit
+        /// ([`ClientCertSource::Files`] built by
+        /// [`RemoteClientConfig::with_private_client_cert_files`]).
+        private: bool,
     },
 }
 
@@ -150,11 +156,13 @@ impl fmt::Debug for ClientCertSource {
                 cert_path,
                 key_path,
                 reload_interval,
+                private,
             } => f
                 .debug_struct("ClientCertSource::Files")
                 .field("cert_path", cert_path)
                 .field("key_path", key_path)
                 .field("reload_interval", reload_interval)
+                .field("private", private)
                 .finish(),
         }
     }
@@ -437,6 +445,29 @@ impl RemoteClientConfig {
             cert_path: cert_path.into(),
             key_path: key_path.into(),
             reload_interval,
+            private: false,
+        };
+        self.auth = combine_mtls(self.auth, src);
+        self
+    }
+
+    /// Like [`Self::with_client_cert_files`] for PRIVATE credential files
+    /// owned by this process: the initial load and EVERY reload open them
+    /// `O_NOFOLLOW` and refuse anything but a regular file without
+    /// group/other permission bits (a credential swapped to a symlink or
+    /// made world-readable is rejected, never trusted).
+    #[must_use]
+    pub fn with_private_client_cert_files(
+        mut self,
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+        reload_interval: Duration,
+    ) -> Self {
+        let src = ClientCertSource::Files {
+            cert_path: cert_path.into(),
+            key_path: key_path.into(),
+            reload_interval,
+            private: true,
         };
         self.auth = combine_mtls(self.auth, src);
         self
@@ -694,6 +725,77 @@ pub(crate) fn read_file_bounded_zeroizing(
         )));
     }
     Ok(buf)
+}
+
+/// Opens a PRIVATE credential file: `O_NOFOLLOW` (a symlink is refused,
+/// never followed), `O_NONBLOCK` (a FIFO cannot hang the open), then
+/// `fstat` on the opened descriptor (no stat-then-open race) requiring a
+/// regular file with no group/other permission bits.
+pub(crate) fn open_private_file(path: &Path, label: &str) -> Result<fs::File, ClientError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        ClientError::transport(format!(
+            "refusing {label} {}: open (must not be a symlink): {e}",
+            path.display()
+        ))
+    })?;
+    let file = fs::File::from(fd);
+    let st = file.metadata().map_err(|e| {
+        ClientError::transport(format!("failed to stat {label} {}: {e}", path.display()))
+    })?;
+    if !st.file_type().is_file() || st.mode() & 0o077 != 0 {
+        return Err(ClientError::transport(format!(
+            "refusing {label} {}: must be a regular file without group/other permissions \
+             (mode {:o})",
+            path.display(),
+            st.mode() & 0o7777
+        )));
+    }
+    Ok(file)
+}
+
+/// Bounded, zeroizing read of a PRIVATE credential file
+/// ([`open_private_file`]).
+pub(crate) fn read_private_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let file = open_private_file(path, label)?;
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(limit).read_to_end(&mut buf).map_err(|e| {
+        ClientError::transport(format!("failed to read {label} {}: {e}", path.display()))
+    })?;
+    if buf.len() > max_bytes {
+        return Err(ClientError::invalid_argument(format!(
+            "{label} {} exceeds size limit (>{max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Async [`read_private_file_bounded`] (the open, `fstat` and read run on
+/// the blocking pool).
+pub(crate) async fn read_private_file_bounded_async(
+    path: &Path,
+    max_bytes: usize,
+    label: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_private_file_bounded(&path, max_bytes, label))
+        .await
+        .map_err(|e| ClientError::transport(format!("{label} read task: {e}")))?
 }
 
 /// Async bounded reader using `tokio::fs::File::open` + `AsyncReadExt::take(max_bytes + 1)`.
@@ -1571,6 +1673,7 @@ fn resolve_user_mtls(
                 cert_path: resolve_kubeconfig_path(cert_file, base_dir),
                 key_path: resolve_kubeconfig_path(key_file, base_dir),
                 reload_interval: DEFAULT_CERT_RELOAD_INTERVAL,
+                private: false,
             }));
         }
     }

@@ -50,6 +50,10 @@ pub const NODES_GROUP: &str = "system:nodes";
 const OID_EXTENSION_REQUEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E];
 /// `[0] IMPLICIT SET OF Attribute` (constructed).
 const TAG_CTX_CONSTRUCTED_0: u8 = 0xA0;
+/// `NULL`.
+const TAG_NULL: u8 = 0x05;
+/// Nesting bound of DER accepted inside attribute values / extensions.
+const MAX_NESTED_DER_DEPTH: u8 = 16;
 /// Upper bound of an accepted request.
 const MAX_CSR_DER_BYTES: usize = 16 * 1024;
 /// `ecdsa-with-SHA384` (1.2.840.10045.4.3.3).
@@ -240,6 +244,7 @@ pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
             "CSR signature algorithm must be ecdsa-with-SHA256",
         ));
     }
+    expect_alg_params(&mut alg, false)?;
     let (&unused, sig) = sig_bits
         .split_first()
         .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
@@ -257,6 +262,7 @@ pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
     let spki = cri.expect_tag(TAG_SEQUENCE)?;
     let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
     cri.ensure_empty()?;
+    validate_attributes(attributes)?;
 
     let public_key = parse_p256_spki(spki)?;
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &public_key)
@@ -315,9 +321,10 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     }
     let subject = cri.expect_tag(TAG_SEQUENCE)?;
     let spki = cri.expect_tag(TAG_SEQUENCE)?;
-    let _attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
+    let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
     cri.ensure_empty()?;
     parse_subject(subject)?;
+    validate_attributes(attributes)?;
 
     let mut alg = DerReader::new(sig_alg);
     let sig_oid = alg.expect_tag(TAG_OID)?;
@@ -348,6 +355,17 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     } else {
         None
     };
+    // Key parameters: the EC curve (read above) and nothing else; NULL (or
+    // absent) for RSA; absent for Ed25519.
+    expect_alg_params(&mut kr, key_oid == OID_RSA_ENCRYPTION)?;
+    // Signature parameters: NULL (or absent) for RSA PKCS#1 v1.5, absent
+    // for ECDSA / Ed25519.
+    expect_alg_params(
+        &mut alg,
+        sig_oid == OID_SHA256_WITH_RSA
+            || sig_oid == OID_SHA384_WITH_RSA
+            || sig_oid == OID_SHA512_WITH_RSA,
+    )?;
     let algorithm: &'static dyn VerificationAlgorithm = match (key_oid, curve, sig_oid) {
         (k, Some(c), s) if k == OID_ID_EC_PUBLIC_KEY && c == OID_PRIME256V1 => {
             if s == OID_ECDSA_WITH_SHA256 {
@@ -384,6 +402,100 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     UnparsedPublicKey::new(algorithm, key)
         .verify(cri_raw, sig)
         .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))
+}
+
+/// The remaining `AlgorithmIdentifier` parameters in `r`: absent, or (when
+/// `null_allowed`) exactly one `NULL`; anything else is refused.
+fn expect_alg_params(r: &mut DerReader<'_>, null_allowed: bool) -> AuthResult<()> {
+    if !r.is_empty() {
+        let (tag, body) = r.read_tlv()?;
+        if !(null_allowed && tag == TAG_NULL && body.is_empty()) {
+            return Err(AuthError::invalid_certificate(
+                "unexpected CSR algorithm parameters",
+            ));
+        }
+    }
+    r.ensure_empty()
+}
+
+/// Every element of `bytes` is well-formed DER (definite minimal lengths,
+/// low tag numbers, `NULL` empty, `BOOLEAN` one byte), recursing into
+/// constructed elements at most `depth` levels.
+fn validate_der_elements(bytes: &[u8], depth: u8) -> AuthResult<()> {
+    if depth == 0 {
+        return Err(AuthError::invalid_certificate(
+            "CSR attribute DER nested too deeply",
+        ));
+    }
+    let mut r = DerReader::new(bytes);
+    while !r.is_empty() {
+        let (tag, body) = r.read_tlv()?;
+        if tag & 0x1F == 0x1F {
+            return Err(AuthError::invalid_certificate(
+                "high-tag-number DER form in CSR attribute",
+            ));
+        }
+        if tag & 0x20 != 0 {
+            validate_der_elements(body, depth - 1)?;
+        } else if (tag == TAG_NULL && !body.is_empty()) || (tag == TAG_BOOLEAN && body.len() != 1) {
+            return Err(AuthError::invalid_certificate(
+                "malformed primitive DER in CSR attribute",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Exactly one well-formed DER element.
+fn validate_single_der(bytes: &[u8], what: &str) -> AuthResult<()> {
+    let check = || -> AuthResult<()> {
+        let mut r = DerReader::new(bytes);
+        let _element = r.read_tlv()?;
+        r.ensure_empty()?;
+        validate_der_elements(bytes, MAX_NESTED_DER_DEPTH)
+    };
+    check().map_err(|e| AuthError::invalid_certificate(format!("malformed DER in CSR {what}: {e}")))
+}
+
+/// Structural validation of the PKCS#10 `attributes` (`[0] SET OF
+/// Attribute`): every `Attribute` is `SEQUENCE { OID, SET OF value }` with
+/// well-formed nested DER values, and every `extensionRequest` extension is
+/// `SEQUENCE { OID, BOOLEAN?, OCTET STRING }` whose `extnValue` is exactly
+/// one well-formed DER element (upstream `x509.ParseCertificateRequest`
+/// parses all of it before accepting a request).
+fn validate_attributes(body: &[u8]) -> AuthResult<()> {
+    let mut r = DerReader::new(body);
+    while !r.is_empty() {
+        let attr = r.expect_tag(TAG_SEQUENCE)?;
+        let mut ar = DerReader::new(attr);
+        let oid = ar.expect_tag(TAG_OID)?;
+        let values = ar.expect_tag(TAG_SET)?;
+        ar.ensure_empty()?;
+        if oid.is_empty() {
+            return Err(AuthError::invalid_certificate("empty CSR attribute OID"));
+        }
+        validate_der_elements(values, MAX_NESTED_DER_DEPTH)?;
+        if oid != OID_EXTENSION_REQUEST {
+            continue;
+        }
+        let mut vr = DerReader::new(values);
+        while !vr.is_empty() {
+            let exts = vr.expect_tag(TAG_SEQUENCE)?;
+            let mut er = DerReader::new(exts);
+            while !er.is_empty() {
+                let ext = er.expect_tag(TAG_SEQUENCE)?;
+                let mut xr = DerReader::new(ext);
+                let _ext_oid = xr.expect_tag(TAG_OID)?;
+                if xr.peek_tag() == Some(TAG_BOOLEAN) {
+                    let _critical = xr.expect_tag(TAG_BOOLEAN)?;
+                }
+                let value = xr.expect_tag(TAG_OCTET_STRING)?;
+                xr.ensure_empty()?;
+                validate_single_der(value, "extension value")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cold]
@@ -740,6 +852,71 @@ mod tests {
         assert!(verify_pkcs10_pem(b"not pem").is_err());
         let junk = der::encode_pem(CSR_PEM_LABEL, &[0x30, 0x03, 0x02, 0x01, 0x00]);
         assert!(verify_pkcs10_pem(junk.as_bytes()).is_err());
+    }
+
+    /// Rebuilds a CSR from its signed `CertificationRequestInfo`, a
+    /// (possibly altered) signature `AlgorithmIdentifier` body and the
+    /// original signature.
+    fn rebuild(der_bytes: &[u8], sig_alg_body: &[u8]) -> String {
+        let mut outer = DerReader::new(der_bytes);
+        let body = outer.expect_tag(TAG_SEQUENCE).unwrap();
+        let mut r = DerReader::new(body);
+        let (_, cri_raw) = r.expect_tag_with_raw(TAG_SEQUENCE).unwrap();
+        let _alg = r.expect_tag(TAG_SEQUENCE).unwrap();
+        let (_, _, sig_raw) = r.read_tlv_with_raw().unwrap();
+        let mut inner = cri_raw.to_vec();
+        inner.extend_from_slice(&der::encode_sequence(sig_alg_body));
+        inner.extend_from_slice(sig_raw);
+        der::encode_pem(CSR_PEM_LABEL, &der::encode_sequence(&inner))
+    }
+
+    /// P2-4: nested DER inside attributes (here a correctly SIGNED
+    /// extension whose `extnValue` is truncated DER) and algorithm
+    /// parameters is validated before a request is accepted.
+    #[test]
+    fn rejects_malformed_nested_attribute_and_algorithm_der() {
+        let orgs = ["system:nodes".to_owned()];
+        // A well-formed unknown extension is fine.
+        let ok_ext = der::encode_extension(&[0x2A, 0x03, 0x04], false, &der::encode_sequence(&[]));
+        let g = generate_csr_with_extensions("system:node:x", &orgs, &[ok_ext]).unwrap();
+        verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+        parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        // extnValue `30 05 02 01` claims 5 body bytes but carries 2.
+        for bad_value in [
+            &[0x30, 0x05, 0x02, 0x01][..],
+            &[0x30, 0x03, 0x05, 0x01, 0x00][..], // NULL with a body
+            &[0x30, 0x00, 0x30, 0x00][..],       // two elements
+            &[0x30, 0x80, 0x00, 0x00][..],       // indefinite length
+        ] {
+            let bad_ext = der::encode_extension(&[0x2A, 0x03, 0x04], false, bad_value);
+            let g = generate_csr_with_extensions("system:node:x", &orgs, &[bad_ext]).unwrap();
+            let err = verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap_err();
+            assert!(
+                err.to_string().contains("DER") || err.to_string().contains("NULL"),
+                "{bad_value:?}: {err}"
+            );
+            assert!(
+                parse_csr_pem(g.csr_pem.as_bytes()).is_err(),
+                "{bad_value:?}"
+            );
+        }
+        // Signature AlgorithmIdentifier parameters are outside the signed
+        // bytes: ECDSA must carry none.
+        let g = generate_node_client_csr("node-a").unwrap();
+        let der_bytes = der::decode_pem_all(&g.csr_pem, CSR_PEM_LABEL)
+            .unwrap()
+            .remove(0);
+        let alg_oid = der::encode_tlv(TAG_OID, OID_ECDSA_WITH_SHA256);
+        let same = rebuild(&der_bytes, &alg_oid);
+        verify_pkcs10_pem(same.as_bytes()).unwrap();
+        parse_csr_pem(same.as_bytes()).unwrap();
+        for params in [&[0x05, 0x00][..], &[0x30, 0x03, 0x02, 0x01][..]] {
+            let mut body = alg_oid.clone();
+            body.extend_from_slice(params);
+            let pem = rebuild(&der_bytes, &body);
+            assert!(verify_pkcs10_pem(pem.as_bytes()).is_err(), "{params:?}");
+            assert!(parse_csr_pem(pem.as_bytes()).is_err(), "{params:?}");
+        }
     }
 
     #[test]

@@ -74,7 +74,7 @@ use rk_proxy::rk_proxy_nft::{FakeNftBackend, NftBackend};
 use rk_proxy::{ProxyController, ProxyControllerConfig, ProxyError, ProxyHandle};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -726,7 +726,9 @@ fn mtls_client(src: &BootstrapSource, cert_path: &Path) -> Result<RemoteClient, 
         }
     };
     let cfg = base
-        .with_client_cert_files(cert_path, cert_path, CERT_RELOAD_INTERVAL)
+        // Private: the initial load and EVERY reload refuse a symlink, a
+        // non-regular file and any group/other permission bit.
+        .with_private_client_cert_files(cert_path, cert_path, CERT_RELOAD_INTERVAL)
         .with_user_agent("rustkube-agent");
     RemoteClient::from_config(cfg).map_err(|e| agent_err(format!("mTLS client: {e}")))
 }
@@ -1008,7 +1010,27 @@ impl AgentHandle {
     /// The Service proxy, when enabled ([`AgentConfig::proxy`]).
     #[must_use]
     pub fn proxy(&self) -> Option<&ProxyHandle> {
-        self.proxy.as_ref().map(|(h, _)| h)
+        self.proxy.as_ref().map(|(h, _, _)| h)
+    }
+
+    /// The proxy's terminal error once it failed while the agent runs
+    /// (`None` while it runs, after a clean exit, or without a proxy).
+    #[must_use]
+    pub fn proxy_failure(&self) -> Option<String> {
+        self.proxy
+            .as_ref()
+            .and_then(|(_, _, failed)| failed.borrow().clone())
+    }
+
+    /// Resolves with the proxy's terminal error as soon as it fails while
+    /// the agent runs (never resolves without a proxy, or after a clean
+    /// exit), so a permanent dataplane failure surfaces promptly instead of
+    /// at shutdown.
+    pub async fn proxy_failed(&self) -> String {
+        let Some((_, _, failed)) = &self.proxy else {
+            return core::future::pending().await;
+        };
+        wait_failure(failed.clone()).await
     }
 
     /// Requests an immediate certificate rotation (normally driven by
@@ -1024,7 +1046,7 @@ impl AgentHandle {
     pub async fn shutdown(self) -> Option<String> {
         self.bg.shutdown();
         let mut proxy_error = None;
-        if let Some((handle, task)) = self.proxy {
+        if let Some((handle, task, _)) = self.proxy {
             handle.shutdown();
             proxy_error = match task.await {
                 Ok(Ok(())) => None,
@@ -1047,10 +1069,28 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| agent_err(format!("blocking task: {e}")))?
 }
 
+/// Within this many seconds of `notAfter`, a reused certificate is renewed
+/// (over mTLS, as the node itself) immediately at startup.
+const RENEW_IMMEDIATELY_WITHIN_SECS: i64 = 60;
+
+/// A certificate found on disk is reused (and renewed over mTLS) for as
+/// long as it is still valid at `now`, however short its remaining
+/// lifetime: falling back to a bootstrap token for a still-valid identity
+/// would needlessly depend on (and be refused by) bootstrap enrollment.
+fn reusable_cert(c: &CertInfo, now: i64) -> bool {
+    c.not_before <= now && c.not_after > now
+}
+
+/// `true` when `c` must be renewed right away rather than at its rotation
+/// deadline.
+fn renew_immediately(c: &CertInfo, now: i64) -> bool {
+    c.not_after.saturating_sub(now) <= RENEW_IMMEDIATELY_WITHIN_SECS
+}
+
 /// Creates `<data-dir>/pki` (`0700`, opened `O_NOFOLLOW | O_DIRECTORY` so a
 /// symlinked `pki` is refused instead of chmod-ed through) and returns the
-/// on-disk client certificate when it belongs to `node` and stays valid for
-/// another minute.
+/// on-disk client certificate when it belongs to `node` and is still valid
+/// ([`reusable_cert`]).
 ///
 /// An existing credential file must be a regular, non-symlink file of at
 /// most [`MAX_CERT_FILE_BYTES`] without group/other permissions; anything
@@ -1123,15 +1163,49 @@ fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, A
     let now = unix_now();
     Ok(inspect_client_cert(&pem, node)
         .ok()
-        .filter(|c| c.not_before <= now && c.not_after > now + 60)
+        .filter(|c| reusable_cert(c, now))
         .map(|mut c| {
             c.issued_at = st.mtime().clamp(c.not_before, c.not_after);
             c
         }))
 }
 
-/// A running Service proxy and its task.
-type ProxyTask = (ProxyHandle, JoinHandle<Result<(), ProxyError>>);
+/// A running Service proxy, its task, and its failure channel
+/// ([`supervised`]).
+type ProxyTask = (
+    ProxyHandle,
+    JoinHandle<Result<(), ProxyError>>,
+    watch::Receiver<Option<String>>,
+);
+
+/// Spawns `fut` and publishes its terminal error (if it fails) on the
+/// returned channel the moment it exits, so the owner can supervise it
+/// while it runs instead of discovering the failure only when joining.
+fn supervised<E>(
+    fut: impl core::future::Future<Output = Result<(), E>> + Send + 'static,
+) -> (JoinHandle<Result<(), E>>, watch::Receiver<Option<String>>)
+where
+    E: core::fmt::Display + Send + 'static,
+{
+    let (tx, rx) = watch::channel(None);
+    let task = tokio::spawn(async move {
+        let res = fut.await;
+        if let Err(e) = &res {
+            tx.send_replace(Some(e.to_string()));
+        }
+        res
+    });
+    (task, rx)
+}
+
+/// Resolves with the first published failure (pending forever after a
+/// clean exit).
+async fn wait_failure(mut rx: watch::Receiver<Option<String>>) -> String {
+    match rx.wait_for(Option::is_some).await {
+        Ok(v) => v.clone().unwrap_or_default(),
+        Err(_) => core::future::pending().await,
+    }
+}
 
 fn spawn_proxy<B: NftBackend + 'static>(
     controller: ProxyController<B>,
@@ -1139,11 +1213,11 @@ fn spawn_proxy<B: NftBackend + 'static>(
     shutdown: ShutdownSignal,
 ) -> ProxyTask {
     let handle = controller.handle();
-    let task = tokio::spawn(async move {
+    let (task, failed) = supervised(async move {
         let factory = SharedInformerFactory::new(client);
         Box::pin(controller.run(&factory, shutdown)).await.map(drop)
     });
-    (handle, task)
+    (handle, task, failed)
 }
 
 /// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled).
@@ -1197,8 +1271,13 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     };
     let client = mtls_client(&cfg.bootstrap, &cert_path)?;
     let status = Arc::new(RotationStatus::default());
+    let renew_now = renew_immediately(&info, unix_now());
     status.set(info);
     let trigger = Arc::new(Notify::new());
+    if renew_now {
+        // Stored permit: the rotator renews over mTLS on its first pass.
+        trigger.notify_one();
+    }
     let kubelet = AgentKubelet::build(&cfg, client.clone())?;
     kubelet.start().await?;
     let bg = ShutdownController::new();
@@ -1266,7 +1345,17 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             handle.node_name(),
             handle.cert_path().display()
         ));
-        wait_for_signal().await;
+        // Supervise the proxy while running: a permanent dataplane failure
+        // stops the agent with an error right away.
+        let proxy_failed = tokio::select! {
+            () = wait_for_signal() => None,
+            e = handle.proxy_failed() => Some(e),
+        };
+        if let Some(e) = proxy_failed {
+            drop(writeln!(err, "rustkube agent: proxy failed: {e}"));
+            drop(handle.shutdown().await);
+            return 1;
+        }
         if let Some(e) = handle.shutdown().await {
             drop(writeln!(err, "rustkube agent: proxy: {e}"));
             return 1;
@@ -1464,6 +1553,76 @@ mod tests {
         // No clientAuth EKU.
         let server_only = issue(&ca, &mine.public_key, "system:node:n1", false);
         assert!(verify_issued_client_cert(&server_only, "n1", &mine.public_key, now).is_err());
+    }
+
+    /// P2-1: a still-valid certificate with under a minute left is reused
+    /// (and renewed immediately over mTLS), never discarded for bootstrap.
+    #[cfg(unix)]
+    #[test]
+    fn nearly_expired_but_valid_certificate_is_reused_and_renewed_now() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("rk-agent-near-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let mine = generate_node_client_csr("n1").unwrap();
+        let issued = ca
+            .sign_public_key(
+                &rk_authn::LeafCertSpec::client("system:node:n1", vec!["system:nodes".to_owned()])
+                    .with_validity_secs(30),
+                &mine.public_key,
+                &rk_authn::SystemClock,
+            )
+            .unwrap();
+        let path = root.join("pki").join(CLIENT_CERT_FILE);
+        write_client_cert(&path, &issued.cert_pem, &mine.key_pem).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let info = load_existing_cert(&root, "n1")
+            .unwrap()
+            .expect("a still-valid certificate must be reused");
+        let now = unix_now();
+        assert!(info.not_after > now && info.not_after - now <= 60);
+        assert!(renew_immediately(&info, now));
+        // Expired or not-yet-valid: never reused.
+        assert!(!reusable_cert(&info, info.not_after));
+        assert!(!reusable_cert(&info, info.not_before - 1));
+        // A comfortably valid certificate waits for its rotation deadline.
+        let mut long = info.clone();
+        long.not_after = now + 3_600;
+        assert!(reusable_cert(&long, now) && !renew_immediately(&long, now));
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// P2-3: a proxy failure is published the moment the task exits, while
+    /// the agent keeps running; a clean exit publishes nothing.
+    #[tokio::test]
+    async fn proxy_failure_is_surfaced_while_running() {
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (task, failed) = supervised(async move {
+            drop(gate_rx.await);
+            Err::<(), String>("nftables: permission denied".to_owned())
+        });
+        assert_eq!(*failed.borrow(), None);
+        gate_tx.send(()).unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(5), wait_failure(failed.clone()))
+            .await
+            .expect("failure must surface before any shutdown");
+        assert_eq!(msg, "nftables: permission denied");
+        assert!(task.await.unwrap().is_err());
+        let (task, clean) = supervised(async { Ok::<(), String>(()) });
+        task.await.unwrap().unwrap();
+        assert_eq!(*clean.borrow(), None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait_failure(clean))
+                .await
+                .is_err(),
+            "a clean exit is not a failure"
+        );
     }
 
     #[cfg(unix)]

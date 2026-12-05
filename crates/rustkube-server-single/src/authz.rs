@@ -47,8 +47,13 @@ use crate::node_graph::{NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS};
 pub const KEY_BOOTSTRAP_MARKER: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
 /// Marker payload written BEFORE Wave 1 of a genuinely fresh first boot.
 pub const MARKER_IN_PROGRESS: &[u8] = b"in-progress";
-/// Marker payload written ONLY AFTER Waves 1-3 completed cleanly.
+/// Marker payload of a store whose bootstrap completed under v2 (before the
+/// v3 `system:node` ServiceAccount narrowing): planned as
+/// [`BootstrapPlan::MigrateV3`].
 pub const MARKER_V2_COMPLETE: &[u8] = b"v2-complete";
+/// Marker payload written ONLY AFTER Waves 1-3 (or a migration) completed
+/// cleanly under the current bootstrap version.
+pub const MARKER_V3_COMPLETE: &[u8] = b"v3-complete";
 /// Marker payload persisted BEFORE any HTTPS accept whenever startup plans
 /// [`BootstrapPlan::UpgradePreMarker`], so a restart after the admin deleted
 /// the LAST (e.g. corrupt) RBAC entry but before `"v2-complete"` committed
@@ -59,16 +64,23 @@ pub const MARKER_UPGRADE_PENDING: &[u8] = b"v2-upgrade-pending";
 pub const BOOTSTRAP_VERSION_KEY: &str = "bootstrap-version";
 /// Current durable bootstrap version (v2 adds the private marker + narrowed
 /// `system:node` stripping `persistentvolumeclaims/status` and dedicated
-/// internal component roles).
-pub const CURRENT_BOOTSTRAP_VERSION: u32 = 2;
+/// internal component roles; v3 additionally narrows the R1 default
+/// `get serviceaccounts` / `create serviceaccounts/token` grants of
+/// `system:node`, now scoped by the Node authorizer graph).
+pub const CURRENT_BOOTSTRAP_VERSION: u32 = 3;
 
 /// Parsed server-private bootstrap marker ([`KEY_BOOTSTRAP_MARKER`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapMarker {
     /// `"in-progress"`: a fresh first boot started but never committed completion.
     InProgress,
-    /// `"v2-complete"` (or legacy `bootstrap-version=<v >= 2>`): Waves 1-3 completed.
+    /// `"v3-complete"` (or legacy `bootstrap-version=<v >= 3>`): Waves 1-3
+    /// completed under the current version.
     Complete,
+    /// `"v2-complete"` (or legacy `bootstrap-version=2`): completed under v2,
+    /// whose `ClusterRole/system:node` may still carry the R1 default
+    /// unrestricted ServiceAccount grants ([`BootstrapPlan::MigrateV3`]).
+    CompleteV2,
     /// `"v2-upgrade-pending"`: a pre-marker upgrade was planned but never
     /// committed `"v2-complete"` (always [`BootstrapPlan::UpgradePreMarker`],
     /// even once zero RBAC objects remain persisted).
@@ -98,6 +110,11 @@ pub enum BootstrapPlan {
     /// Bootstrap already completed: skip recreating any RBAC (preserves all
     /// admin deletions); namespaces / SAs / Service still reconciled.
     Steady,
+    /// Completed under v2: everything [`BootstrapPlan::Steady`] does, plus
+    /// the versioned v3 migration narrowing the R1 default ServiceAccount
+    /// rules of the persisted `ClusterRole/system:node` in place (see
+    /// [`narrow_r1_service_account_rules`]), then commit `"v3-complete"`.
+    MigrateV3,
 }
 
 impl BootstrapPlan {
@@ -107,6 +124,7 @@ impl BootstrapPlan {
     pub const fn decide(marker: Option<BootstrapMarker>, persisted_rbac_objects: usize) -> Self {
         match marker {
             Some(BootstrapMarker::Complete) => Self::Steady,
+            Some(BootstrapMarker::CompleteV2) => Self::MigrateV3,
             Some(BootstrapMarker::InProgress) => Self::Full,
             None if persisted_rbac_objects == 0 => Self::Full,
             Some(BootstrapMarker::UpgradePending | BootstrapMarker::Legacy) | None => {
@@ -127,16 +145,20 @@ pub fn encode_legacy_bootstrap_marker(version: u32) -> Vec<u8> {
 ///
 /// `"in-progress"` -> [`BootstrapMarker::InProgress`];
 /// `"v2-upgrade-pending"` -> [`BootstrapMarker::UpgradePending`];
-/// `"v2-complete"` or a legacy `bootstrap-version=<v>` with `v >= CURRENT_BOOTSTRAP_VERSION` ->
-/// [`BootstrapMarker::Complete`]; anything else -> [`BootstrapMarker::Legacy`].
+/// `"v3-complete"` or a legacy `bootstrap-version=<v>` with `v >= CURRENT_BOOTSTRAP_VERSION` ->
+/// [`BootstrapMarker::Complete`]; `"v2-complete"` or `bootstrap-version=2` ->
+/// [`BootstrapMarker::CompleteV2`]; anything else -> [`BootstrapMarker::Legacy`].
 #[must_use]
 pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
     let trimmed = raw.trim_ascii();
     if trimmed == MARKER_IN_PROGRESS {
         return BootstrapMarker::InProgress;
     }
-    if trimmed == MARKER_V2_COMPLETE {
+    if trimmed == MARKER_V3_COMPLETE {
         return BootstrapMarker::Complete;
+    }
+    if trimmed == MARKER_V2_COMPLETE {
+        return BootstrapMarker::CompleteV2;
     }
     if trimmed == MARKER_UPGRADE_PENDING {
         return BootstrapMarker::UpgradePending;
@@ -148,13 +170,14 @@ pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
         .and_then(|v| v.parse::<u32>().ok());
     match legacy {
         Some(v) if v >= CURRENT_BOOTSTRAP_VERSION => BootstrapMarker::Complete,
+        Some(2) => BootstrapMarker::CompleteV2,
         _ => BootstrapMarker::Legacy,
     }
 }
 
 /// Persists `payload` ([`MARKER_IN_PROGRESS`] / [`MARKER_UPGRADE_PENDING`] /
-/// [`MARKER_V2_COMPLETE`]) as an unconditional put (so `"v2-complete"`
-/// cleanly overwrites `"v2-upgrade-pending"`)
+/// [`MARKER_V3_COMPLETE`]) as an unconditional put (so `"v3-complete"`
+/// cleanly overwrites `"v2-upgrade-pending"` / `"v2-complete"`)
 /// directly in `RaftStore` under [`KEY_BOOTSTRAP_MARKER`] (outside all
 /// Kubernetes API resource prefixes).
 ///
@@ -439,6 +462,36 @@ pub fn strip_node_scoped_resources(rules: &mut Vec<PolicyRule>) {
     rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
 }
 
+/// The R1 (`v2-complete`) default `ClusterRole/system:node` rules granting
+/// ServiceAccount access to EVERY ServiceAccount: `get serviceaccounts`
+/// (`KubeletServiceAccountTokenForCredentialProviders`) and `create
+/// serviceaccounts/token`. Both are now scoped by the Node authorizer graph.
+#[must_use]
+pub fn r1_service_account_rules() -> [PolicyRule; 2] {
+    let rule = |verb: &str, resource: &str| PolicyRule {
+        verbs: Some(vec![verb.to_owned()]),
+        api_groups: vec![String::new()],
+        resources: vec![resource.to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    [
+        rule("get", "serviceaccounts"),
+        rule("create", "serviceaccounts/token"),
+    ]
+}
+
+/// v3 migration: removes from `rules` IN PLACE every rule EXACTLY equal to
+/// one of the R1 defaults ([`r1_service_account_rules`]); every other
+/// (possibly admin-edited, including an admin-widened ServiceAccount) rule
+/// is kept verbatim. Returns `true` when anything was removed.
+pub fn narrow_r1_service_account_rules(rules: &mut Vec<PolicyRule>) -> bool {
+    let r1 = r1_service_account_rules();
+    let before = rules.len();
+    rules.retain(|r| !r1.contains(r));
+    rules.len() != before
+}
+
 /// Returns the bootstrap `ClusterRole`s with:
 /// * unrestricted `secrets`, `configmaps`, `persistentvolumeclaims`, and
 ///   `persistentvolumes` rules (including all `<resource>/*` subresources such
@@ -720,6 +773,8 @@ impl RbacTraitAuthorizer for GraphNodeAuthorizer {
 
 /// Username of the in-process CSR approver/signer.
 pub use rk_controller_manager::csr::CSR_CONTROLLER_USER;
+/// Username of the in-process agent-join EndpointSlice controller.
+pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 
 /// Code-defined (never persisted, so never admin-deletable) grants of
 /// agent-join mode, mirroring upstream's `system:node-bootstrapper` and
@@ -729,10 +784,16 @@ pub use rk_controller_manager::csr::CSR_CONTROLLER_USER;
 ///   unnamed `watch`: a bootstrap token never sees other nodes' requests);
 /// * `system:controller:certificate-controller` may read / list / watch /
 ///   delete (garbage collection) CSRs, update their `approval` and `status`
-///   subresources, `approve`/`sign` the kubelet signers, and `get` Nodes
-///   (to refuse bootstrap requests for an existing node's identity);
+///   subresources, `approve`/`sign` the kubelet signers, `get` Nodes
+///   (to refuse bootstrap requests for an existing node's identity), and
+///   `create` / `get` / `update` its durable node-identity claim
+///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
 /// * `system:controller:node-controller` may read the `kube-node-lease`
-///   Leases (Lease-age readiness of joined workers).
+///   Leases (Lease-age readiness of joined workers);
+/// * `system:controller:endpointslice-controller` holds upstream's
+///   `system:controller:endpointslice-controller` role: read / list / watch
+///   Services, Pods and Nodes, `update services/finalizers`, read / list /
+///   watch / create / update / delete EndpointSlices, and record Events.
 struct AgentJoinAuthorizer;
 
 impl AgentJoinAuthorizer {
@@ -754,7 +815,44 @@ impl AgentJoinAuthorizer {
                     || (user.name == CSR_CONTROLLER_USER
                         && matches!(verb, "get" | "list" | "watch" | "delete"))
             }
+            ("", "services" | "pods" | "nodes", "")
+                if user.name == ENDPOINTSLICE_CONTROLLER_USER =>
+            {
+                matches!(verb, "get" | "list" | "watch")
+            }
+            ("", "services", "finalizers") => {
+                user.name == ENDPOINTSLICE_CONTROLLER_USER && verb == "update"
+            }
+            ("discovery.k8s.io", "endpointslices", "") => {
+                user.name == ENDPOINTSLICE_CONTROLLER_USER
+                    && matches!(
+                        verb,
+                        "get" | "list" | "watch" | "create" | "update" | "patch" | "delete"
+                    )
+            }
+            ("" | "events.k8s.io", "events", "") => {
+                user.name == ENDPOINTSLICE_CONTROLLER_USER
+                    && matches!(verb, "create" | "update" | "patch")
+            }
             ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
+            ("", "configmaps", "") => {
+                user.name == CSR_CONTROLLER_USER
+                    && attrs.request.namespace == rk_controller_manager::csr::CLAIM_NAMESPACE
+                    && match verb {
+                        // A create's name comes from the body (admission
+                        // has not run); claims are only ever created by name.
+                        "create" => {
+                            res.name.is_empty()
+                                || res
+                                    .name
+                                    .starts_with(rk_controller_manager::csr::CLAIM_NAME_PREFIX)
+                        }
+                        "get" | "update" => res
+                            .name
+                            .starts_with(rk_controller_manager::csr::CLAIM_NAME_PREFIX),
+                        _ => false,
+                    }
+            }
             ("coordination.k8s.io", "leases", "") => {
                 user.name == USER_NODE_CONTROLLER
                     && attrs.request.namespace == rk_authz::NODE_LEASE_NAMESPACE

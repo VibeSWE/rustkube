@@ -61,7 +61,8 @@ pub use compile::{
     try_compile_snapshot,
 };
 pub use node::{
-    GraphObject, NODE_LEASE_NAMESPACE, NodeAuthorizer, NodeGraph, NodeScope, node_rules, pod_refs,
+    GraphObject, MIRROR_POD_ANNOTATION, NODE_LEASE_NAMESPACE, NodeAuthorizer, NodeGraph, NodeScope,
+    is_mirror_pod, node_rules, pod_refs,
 };
 pub use rk_authz_eval::{
     AuthzRequest, Decision, RbacSnapshot, ResourceAttrs, Rule, Target, UserInfo,

@@ -16,13 +16,32 @@
 //!   (`selfnodeclient`, certificate rotation), or
 //! * a bootstrap-token identity in `system:bootstrappers` (`nodeclient`,
 //!   TLS bootstrap; disabled with [`CsrControllerConfig::approve_bootstrap`])
-//!   — but ONLY for a node name nobody holds yet: when a `Node` of that
-//!   name exists, or another CSR already obtained a certificate for
-//!   `system:node:<name>`, the request is **Denied**
-//!   (`NodeIdentityAlreadyClaimed`), so a stolen or second bootstrap token
-//!   can never mint credentials for (hijack) an existing node. Existing
-//!   nodes renew strictly as themselves (`selfnodeclient`), which needs no
+//!   — but ONLY for a node name nobody holds yet. The request is **Denied**
+//!   (`NodeIdentityAlreadyClaimed`) when the name is reserved
+//!   ([`CsrControllerConfig::reserved_node_names`], e.g. the control
+//!   plane's own node, even before its `Node` registers), a `Node` of that
+//!   name exists, another CSR already obtained a certificate for
+//!   `system:node:<name>`, or a **durable node-identity claim** of another
+//!   CSR is still live (see below). A stolen or second bootstrap token can
+//!   therefore never mint credentials for (hijack) a node. Existing nodes
+//!   renew strictly as themselves (`selfnodeclient`), which needs no
 //!   bootstrap token at all.
+//!
+//! # Node-identity claims ([`acquire_claim`])
+//!
+//! BEFORE a bootstrap request is approved, the controller atomically
+//! `create`s a claim `ConfigMap` `kube-system/rk-node-claim-<node>`
+//! ([`claim_name`], collision-free: node names are DNS subdomains) holding
+//! the exact `nodeName`, the claiming CSR's `metadata.uid` and `expiresAt`.
+//! `AlreadyExists` means someone else got there first: a claim of the SAME
+//! CSR uid is an idempotent retry (e.g. issuance was interrupted after
+//! approval); a claim of another CSR denies this request until it expires.
+//! An approved bootstrap request re-checks its claim before it is signed
+//! (a lost claim fails it), and the claim's `expiresAt` is raised to the
+//! issued certificate's `notAfter` BEFORE the certificate is published, so
+//! the claim outlives the 1 h CSR garbage collection for the full
+//! credential validity. Only an expired claim (with no `Node` of that name)
+//! is taken over, with a `resourceVersion` precondition.
 //!
 //! A node asking for **another** node's name is never approved (and is
 //! already refused by `NodeRestriction` admission at create time).
@@ -43,11 +62,12 @@
 //! time-ordered serial ([`rk_authn::ClusterCa::sign_public_key`]); an
 //! invalid approved request gets a `Failed` condition instead.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestCondition};
-use rk_api_core::Node;
+use rk_api_core::{ConfigMap, Node};
 use rk_api_meta::Time;
 use rk_authn::csr::{NODE_CN_PREFIX, NODES_GROUP};
 use rk_authn::{
@@ -55,8 +75,8 @@ use rk_authn::{
     SIGNER_KUBELET_SERVING, SystemClock,
 };
 use rk_client_api::{
-    DeleteOptions, GetOptions, Identity, ListOptions, NamespaceScope, ObjectRef, RequestContext,
-    RkClient, Subresource, UpdateOptions,
+    CreateOptions, DeleteOptions, GetOptions, Identity, ListOptions, NamespaceScope, ObjectRef,
+    RequestContext, RkClient, Subresource, UpdateOptions,
 };
 use rk_informer::{
     InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
@@ -85,9 +105,26 @@ pub const DEFAULT_PENDING_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(60);
 /// `Denied` reason for a bootstrap request naming an already-claimed node.
 pub const REASON_NODE_IDENTITY_CLAIMED: &str = "NodeIdentityAlreadyClaimed";
+/// Namespace of the durable node-identity claims.
+pub const CLAIM_NAMESPACE: &str = "kube-system";
+/// Name prefix of a node-identity claim `ConfigMap` ([`claim_name`]).
+pub const CLAIM_NAME_PREFIX: &str = "rk-node-claim-";
+/// Label marking a node-identity claim `ConfigMap`.
+pub const CLAIM_LABEL: &str = "rustkube.io/node-identity-claim";
+/// Claim data key: the exact claimed node name.
+pub const CLAIM_KEY_NODE: &str = "nodeName";
+/// Claim data key: `metadata.uid` of the claiming CSR.
+pub const CLAIM_KEY_CSR_UID: &str = "csrUid";
+/// Claim data key: unix seconds after which the claim may be taken over
+/// (raised to the issued certificate's `notAfter`).
+pub const CLAIM_KEY_EXPIRES_AT: &str = "expiresAt";
+/// Extra lifetime of a fresh claim beyond the requested certificate
+/// validity (covers signing latency until `expiresAt` is set to the exact
+/// `notAfter`).
+pub const CLAIM_SLACK: Duration = Duration::from_secs(300);
 
 /// Approver / signer configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsrControllerConfig {
     /// Upper bound of every issued certificate's lifetime.
     pub max_duration: Duration,
@@ -100,6 +137,9 @@ pub struct CsrControllerConfig {
     pub pending_ttl: Duration,
     /// Garbage-collection sweep interval.
     pub gc_interval: Duration,
+    /// Node names a bootstrap token may NEVER claim (e.g. the control
+    /// plane's own node), whether or not their `Node` exists yet.
+    pub reserved_node_names: Vec<String>,
 }
 
 impl Default for CsrControllerConfig {
@@ -110,6 +150,7 @@ impl Default for CsrControllerConfig {
             completed_ttl: DEFAULT_COMPLETED_TTL,
             pending_ttl: DEFAULT_PENDING_TTL,
             gc_interval: DEFAULT_GC_INTERVAL,
+            reserved_node_names: Vec::new(),
         }
     }
 }
@@ -162,17 +203,11 @@ pub fn is_finished(csr: &CertificateSigningRequest) -> bool {
             .is_some_and(|c| !c.is_empty())
 }
 
-/// The auto-approval policy `csr` matches and the node name it requests
-/// (`None`: leave it pending). A [`ApprovalPath::Bootstrap`] match must
-/// still pass [`node_identity_claimed`] before it is approved.
+/// The requester class of a valid kubelet client request (regardless of
+/// its approval state or [`CsrControllerConfig::approve_bootstrap`]) and
+/// the node name it requests.
 #[must_use]
-pub fn approval_path(
-    csr: &CertificateSigningRequest,
-    cfg: &CsrControllerConfig,
-) -> Option<(ApprovalPath, String)> {
-    if is_finished(csr) || is_approved(csr) {
-        return None;
-    }
+pub fn requester_path(csr: &CertificateSigningRequest) -> Option<(ApprovalPath, String)> {
     if csr.spec.signer_name != SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
         return None;
     }
@@ -188,10 +223,245 @@ pub fn approval_path(
     if self_request {
         return Some((ApprovalPath::SelfNode, node.to_owned()));
     }
-    if cfg.approve_bootstrap && in_group(GROUP_BOOTSTRAPPERS) {
+    if in_group(GROUP_BOOTSTRAPPERS) {
         return Some((ApprovalPath::Bootstrap, node.to_owned()));
     }
     None
+}
+
+/// The auto-approval policy `csr` matches and the node name it requests
+/// (`None`: leave it pending). A [`ApprovalPath::Bootstrap`] match must
+/// still pass the node-identity checks (reserved names, existing `Node`,
+/// [`acquire_claim`]) before it is approved.
+#[must_use]
+pub fn approval_path(
+    csr: &CertificateSigningRequest,
+    cfg: &CsrControllerConfig,
+) -> Option<(ApprovalPath, String)> {
+    if is_finished(csr) || is_approved(csr) {
+        return None;
+    }
+    match requester_path(csr)? {
+        (ApprovalPath::Bootstrap, _) if !cfg.approve_bootstrap => None,
+        found => Some(found),
+    }
+}
+
+/// The claim `ConfigMap` name of `node` (`None` when `node` is not a DNS
+/// subdomain or the name would exceed 253 bytes: such a name is never
+/// claimable). Injective, hence collision-free.
+#[must_use]
+pub fn claim_name(node: &str) -> Option<String> {
+    if node.is_empty() || !rk_api_meta::validation::is_dns1123_subdomain(node).is_empty() {
+        return None;
+    }
+    let name = format!("{CLAIM_NAME_PREFIX}{node}");
+    (name.len() <= 253).then_some(name)
+}
+
+/// A parsed durable node-identity claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeClaim {
+    /// Exact claimed node name.
+    pub node: String,
+    /// `metadata.uid` of the claiming CSR.
+    pub csr_uid: String,
+    /// Unix seconds after which the claim may be taken over.
+    pub expires_at: i64,
+}
+
+impl NodeClaim {
+    /// Parses a claim `ConfigMap` (`None`: not a well-formed claim).
+    #[must_use]
+    pub fn from_config_map(cm: &ConfigMap) -> Option<Self> {
+        let data = cm.data.as_ref()?;
+        Some(Self {
+            node: data.get(CLAIM_KEY_NODE)?.clone(),
+            csr_uid: data.get(CLAIM_KEY_CSR_UID)?.clone(),
+            expires_at: data.get(CLAIM_KEY_EXPIRES_AT)?.parse().ok()?,
+        })
+    }
+
+    fn write_into(&self, cm: &mut ConfigMap) {
+        cm.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(CLAIM_LABEL.to_owned(), "true".to_owned());
+        cm.data = Some(BTreeMap::from([
+            (CLAIM_KEY_NODE.to_owned(), self.node.clone()),
+            (CLAIM_KEY_CSR_UID.to_owned(), self.csr_uid.clone()),
+            (CLAIM_KEY_EXPIRES_AT.to_owned(), self.expires_at.to_string()),
+        ]));
+    }
+
+    /// The claim `ConfigMap` `kube-system/<name>`.
+    #[must_use]
+    pub fn to_config_map(&self, name: &str) -> ConfigMap {
+        let mut cm = ConfigMap {
+            metadata: rk_api_meta::ObjectMeta {
+                name: name.to_owned(),
+                namespace: CLAIM_NAMESPACE.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            ..ConfigMap::default()
+        };
+        self.write_into(&mut cm);
+        cm
+    }
+}
+
+/// Result of [`acquire_claim`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// The claim is held by the requesting CSR (freshly created, an
+    /// idempotent retry, or an expired claim taken over).
+    Ours,
+    /// A live claim of another CSR (or a malformed claim) holds the name.
+    Theirs(NodeClaim),
+}
+
+fn claim_scope() -> NamespaceScope {
+    NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned())
+}
+
+/// Atomically claims `node` for the CSR `csr_uid` until at least
+/// `expires_at` (see the module docs): `create` first; on `AlreadyExists`
+/// the existing claim decides (same uid: extend if needed, `Ours`; another
+/// uid: `Theirs` until it expires at/after `now`, then taken over with a
+/// `resourceVersion` precondition). `None` on a transient API error.
+pub async fn acquire_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    csr_uid: &str,
+    expires_at: i64,
+    now: i64,
+) -> Option<ClaimOutcome> {
+    let name = claim_name(node)?;
+    let mine = NodeClaim {
+        node: node.to_owned(),
+        csr_uid: csr_uid.to_owned(),
+        expires_at,
+    };
+    for _ in 0..8 {
+        match client
+            .create_typed(
+                ctx,
+                &Kube::new(mine.to_config_map(&name)),
+                &CreateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => return Some(ClaimOutcome::Ours),
+            Err(e) if e.is_already_exists() => {}
+            Err(_) => return None,
+        }
+        let mut cm = match client
+            .get_typed::<Kube<ConfigMap>>(ctx, claim_scope(), &name, &GetOptions::default())
+            .await
+        {
+            Ok(cm) => cm,
+            Err(e) if e.is_not_found() => continue,
+            Err(_) => return None,
+        };
+        let held = NodeClaim::from_config_map(&cm.0);
+        let next = match held {
+            // Idempotent retry of the same request.
+            Some(c) if c.csr_uid == csr_uid && c.node == node => {
+                if c.expires_at >= expires_at {
+                    return Some(ClaimOutcome::Ours);
+                }
+                mine.clone()
+            }
+            Some(c) if c.expires_at >= now || c.node != node => {
+                return Some(ClaimOutcome::Theirs(c));
+            }
+            // Malformed: fail closed (an operator must repair or delete it).
+            None => {
+                return Some(ClaimOutcome::Theirs(NodeClaim {
+                    node: node.to_owned(),
+                    csr_uid: String::new(),
+                    expires_at: i64::MAX,
+                }));
+            }
+            // Expired claim of another request: take it over.
+            Some(_) => mine.clone(),
+        };
+        next.write_into(&mut cm.0);
+        // `update_typed` carries the GET's resourceVersion (precondition).
+        match client
+            .update_typed(ctx, &cm, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Some(ClaimOutcome::Ours),
+            Err(e) if e.is_conflict() || e.is_not_found() => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Raises the claim of `node` to cover a certificate valid until
+/// `not_after` (creating it for `csr_uid` when absent; the owning CSR uid
+/// of an existing claim is kept). `false` on a transient API error.
+pub async fn extend_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    csr_uid: &str,
+    not_after: i64,
+) -> bool {
+    let Some(name) = claim_name(node) else {
+        return true;
+    };
+    for _ in 0..8 {
+        let mut cm = match client
+            .get_typed::<Kube<ConfigMap>>(ctx, claim_scope(), &name, &GetOptions::default())
+            .await
+        {
+            Ok(cm) => cm,
+            Err(e) if e.is_not_found() => {
+                let fresh = NodeClaim {
+                    node: node.to_owned(),
+                    csr_uid: csr_uid.to_owned(),
+                    expires_at: not_after,
+                };
+                match client
+                    .create_typed(
+                        ctx,
+                        &Kube::new(fresh.to_config_map(&name)),
+                        &CreateOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(_) => return true,
+                    Err(e) if e.is_already_exists() => continue,
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        };
+        let mut claim = NodeClaim::from_config_map(&cm.0).unwrap_or(NodeClaim {
+            node: node.to_owned(),
+            csr_uid: csr_uid.to_owned(),
+            expires_at: 0,
+        });
+        if claim.expires_at >= not_after && claim.node == node {
+            return true;
+        }
+        claim.node = node.to_owned();
+        claim.expires_at = claim.expires_at.max(not_after);
+        claim.write_into(&mut cm.0);
+        match client
+            .update_typed(ctx, &cm, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return true,
+            Err(e) if e.is_conflict() || e.is_not_found() => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// The auto-approval verdict for `csr` ignoring node-identity claims:
@@ -257,18 +527,34 @@ pub async fn node_identity_claimed<C: RkClient>(
     Some(csrs.items.iter().any(|c| issued_for_node(&c.0, name, node)))
 }
 
-/// Validates and signs an approved `csr`: `Ok(pem)` with the issued
-/// certificate, `Err(reason)` when the request is invalid for its signer
-/// (the caller records a `Failed` condition), or `Ok(None)`-equivalent
-/// [`SignOutcome::NotOurs`] for foreign signers.
+/// Validates and signs an approved `csr`: the issued certificate, a
+/// reason the request is invalid for its signer (the caller records a
+/// `Failed` condition), or [`SignOutcome::NotOurs`] for foreign signers.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SignOutcome {
     /// PEM certificate to store in `status.certificate`.
-    Issued(String),
+    Issued {
+        /// PEM certificate.
+        pem: String,
+        /// Certificate `notAfter` (unix seconds).
+        not_after_unix: i64,
+    },
     /// The approved request is invalid for its signer.
     Failed(String),
     /// Not a signer this controller serves.
     NotOurs,
+}
+
+/// The lifetime a certificate issued for `csr` gets:
+/// `min(spec.expirationSeconds, max)` clamped to at least [`MIN_DURATION`].
+#[must_use]
+pub fn issued_validity(csr: &CertificateSigningRequest, cfg: &CsrControllerConfig) -> Duration {
+    let requested = csr
+        .spec
+        .expiration_seconds
+        .and_then(|s| u64::try_from(s).ok())
+        .map_or(cfg.max_duration, Duration::from_secs);
+    requested.clamp(MIN_DURATION, cfg.max_duration.max(MIN_DURATION))
 }
 
 /// Signs `csr` with `ca` (see the module docs).
@@ -289,12 +575,7 @@ pub fn sign_request(
         Ok(p) => p,
         Err(e) => return SignOutcome::Failed(format!("invalid certificate request: {e}")),
     };
-    let requested = csr
-        .spec
-        .expiration_seconds
-        .and_then(|s| u64::try_from(s).ok())
-        .map_or(cfg.max_duration, Duration::from_secs);
-    let validity = requested.clamp(MIN_DURATION, cfg.max_duration.max(MIN_DURATION));
+    let validity = issued_validity(csr, cfg);
     let spec = if signer == SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
         match rk_authn::validate_kubelet_client_csr(&parsed, &csr.spec.usages) {
             Ok(node) => LeafCertSpec::client(
@@ -319,7 +600,10 @@ pub fn sign_request(
     }
     .with_validity_secs(validity.as_secs());
     match ca.sign_public_key(&spec, &parsed.public_key, &SystemClock) {
-        Ok(issued) => SignOutcome::Issued(issued.cert_pem),
+        Ok(issued) => SignOutcome::Issued {
+            pem: issued.cert_pem,
+            not_after_unix: issued.not_after_unix,
+        },
         Err(e) => SignOutcome::Failed(format!("signing failed: {e}")),
     }
 }
@@ -350,6 +634,48 @@ pub fn csr_controller_identity() -> Identity {
     id
 }
 
+/// Bootstrap verdict for `node`: `Ok(())` when the requesting CSR holds
+/// (or just acquired) the node-identity claim, `Err(message)` to deny /
+/// fail it. `None` on a transient API error (the caller retries).
+async fn bootstrap_identity_verdict<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &CsrControllerConfig,
+    csr: &CertificateSigningRequest,
+    node: &str,
+    now: i64,
+) -> Option<Result<(), String>> {
+    if cfg.reserved_node_names.iter().any(|r| r == node) {
+        return Some(Err(format!(
+            "node name {node:?} is reserved (the control plane's own node) and can never \
+             be claimed with a bootstrap token"
+        )));
+    }
+    if claim_name(node).is_none() {
+        return Some(Err(format!(
+            "node name {node:?} is not a claimable DNS subdomain"
+        )));
+    }
+    if node_identity_claimed(client, ctx, node, &csr.metadata.name).await? {
+        return Some(Err(
+            "a bootstrap token may not request the identity of an existing node; \
+             the node must renew with its own client certificate"
+                .to_owned(),
+        ));
+    }
+    let validity =
+        i64::try_from((issued_validity(csr, cfg) + CLAIM_SLACK).as_secs()).unwrap_or(i64::MAX);
+    let expires_at = now.saturating_add(validity);
+    match acquire_claim(client, ctx, node, &csr.metadata.uid, expires_at, now).await? {
+        ClaimOutcome::Ours => Some(Ok(())),
+        ClaimOutcome::Theirs(c) => Some(Err(format!(
+            "node identity {node:?} is claimed by another request (csr uid {:?}) until \
+             unix {}",
+            c.csr_uid, c.expires_at
+        ))),
+    }
+}
+
 /// One reconcile pass over `name`: approve (if policy allows), then sign.
 /// Returns `false` on a transient API error (the caller retries on the
 /// next event / resync).
@@ -359,6 +685,18 @@ pub async fn reconcile_csr<C: RkClient>(
     ca: &ClusterCa,
     cfg: &CsrControllerConfig,
     name: &str,
+) -> bool {
+    reconcile_csr_at(client, ctx, ca, cfg, name, unix_now()).await
+}
+
+/// [`reconcile_csr`] with an explicit unix `now` for claim expiry.
+pub async fn reconcile_csr_at<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ca: &ClusterCa,
+    cfg: &CsrControllerConfig,
+    name: &str,
+    now: i64,
 ) -> bool {
     for _ in 0..5 {
         let mut csr = match client
@@ -377,34 +715,32 @@ pub async fn reconcile_csr<C: RkClient>(
             NamespaceScope::Cluster,
             name,
         );
+        let requester = requester_path(&csr.0);
         if !is_approved(&csr.0) {
             let Some((path, node)) = approval_path(&csr.0, cfg) else {
                 return true;
             };
-            let claimed = match path {
-                ApprovalPath::SelfNode => false,
+            // The claim is durably created BEFORE the approval is written.
+            let verdict = match path {
+                ApprovalPath::SelfNode => Ok(()),
                 ApprovalPath::Bootstrap => {
-                    match node_identity_claimed(client, ctx, &node, name).await {
-                        Some(c) => c,
+                    match bootstrap_identity_verdict(client, ctx, cfg, &csr.0, &node, now).await {
+                        Some(v) => v,
                         None => return false,
                     }
                 }
             };
-            let verdict = if claimed {
-                condition(
-                    "Denied",
-                    REASON_NODE_IDENTITY_CLAIMED,
-                    "a bootstrap token may not request the identity of an existing node; \
-                     the node must renew with its own client certificate",
-                )
-            } else {
-                let (reason, message) = approval_decision(&csr.0, cfg).unwrap_or((
-                    "AutoApproved",
-                    "Auto approving kubelet client certificate after SubjectAccessReview.",
-                ));
-                condition("Approved", reason, message)
-            };
-            csr.0.status.conditions.push(verdict);
+            let denied = verdict.is_err();
+            csr.0.status.conditions.push(match verdict {
+                Err(message) => condition("Denied", REASON_NODE_IDENTITY_CLAIMED, &message),
+                Ok(()) => {
+                    let (reason, message) = approval_decision(&csr.0, cfg).unwrap_or((
+                        "AutoApproved",
+                        "Auto approving kubelet client certificate after SubjectAccessReview.",
+                    ));
+                    condition("Approved", reason, message)
+                }
+            });
             match client
                 .update_subresource_typed(
                     ctx,
@@ -419,13 +755,47 @@ pub async fn reconcile_csr<C: RkClient>(
                 Err(e) if e.is_conflict() => continue,
                 Err(_) => return false,
             }
-            if claimed {
+            if denied {
                 return true;
+            }
+        } else if let Some((ApprovalPath::Bootstrap, node)) = &requester {
+            // An approved bootstrap request (e.g. a retry after interrupted
+            // issuance) must STILL hold its claim before it is signed.
+            match bootstrap_identity_verdict(client, ctx, cfg, &csr.0, node, now).await {
+                Some(Ok(())) => {}
+                Some(Err(why)) => {
+                    csr.0.status.conditions.push(condition(
+                        "Failed",
+                        REASON_NODE_IDENTITY_CLAIMED,
+                        &why,
+                    ));
+                    match client
+                        .update_status(ctx, &csr, &UpdateOptions::default())
+                        .await
+                    {
+                        Ok(_) => return true,
+                        Err(e) if e.is_conflict() => continue,
+                        Err(_) => return false,
+                    }
+                }
+                None => return false,
             }
         }
         match sign_request(ca, &csr.0, cfg) {
             SignOutcome::NotOurs => return true,
-            SignOutcome::Issued(pem) => csr.0.status.certificate = Some(pem.into_bytes()),
+            SignOutcome::Issued {
+                pem,
+                not_after_unix,
+            } => {
+                // The claim covers the full credential validity BEFORE the
+                // certificate becomes visible (independent of CSR GC).
+                if let Some((_, node)) = &requester {
+                    if !extend_claim(client, ctx, node, &csr.0.metadata.uid, not_after_unix).await {
+                        return false;
+                    }
+                }
+                csr.0.status.certificate = Some(pem.into_bytes());
+            }
             SignOutcome::Failed(why) => {
                 csr.0
                     .status
@@ -576,7 +946,7 @@ mod tests {
         assert!(approval_decision(&c, &cfg).is_some());
         let no_bootstrap = CsrControllerConfig {
             approve_bootstrap: false,
-            ..cfg
+            ..cfg.clone()
         };
         assert!(approval_decision(&c, &no_bootstrap).is_none());
         // Node B asking for node A's identity: never approved.
@@ -639,8 +1009,11 @@ mod tests {
             &[NODES_GROUP],
             SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
         );
-        let pem = match sign_request(&ca, &c, &cfg) {
-            SignOutcome::Issued(pem) => Some(pem),
+        let (pem, not_after) = match sign_request(&ca, &c, &cfg) {
+            SignOutcome::Issued {
+                pem,
+                not_after_unix,
+            } => Some((pem, not_after_unix)),
             _ => None,
         }
         .unwrap();
@@ -652,6 +1025,7 @@ mod tests {
         assert_eq!(cert.subject_orgs, vec![NODES_GROUP.to_owned()]);
         // Requested 3600 s, capped at 1800 s (+300 s backdate).
         assert!(cert.not_after_unix - cert.not_before_unix <= 1800 + 300);
+        assert_eq!(cert.not_after_unix, not_after);
         let mut bad = c.clone();
         bad.spec.usages = vec![usages::SERVER_AUTH.to_owned()];
         assert!(matches!(

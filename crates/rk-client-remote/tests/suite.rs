@@ -1405,6 +1405,109 @@ async fn live_client_cert_atomic_rotation() {
     assert_eq!(r2.0.status.phase, "system:node:worker-2");
 }
 
+/// Private credential files (`with_private_client_cert_files`) are
+/// re-checked on EVERY reload: a credential swapped to a symlink, or made
+/// group/world-readable, is refused (no request is sent with it), and a
+/// restored private regular file works again.
+#[cfg(unix)]
+#[tokio::test]
+async fn private_client_cert_reload_rejects_symlink_and_world_readable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let handler: HandlerFn = Arc::new(|req: ObservedRequest| {
+        let fmt = negotiate_wire_format(&req.headers);
+        let cn = req.peer_cert_cn.unwrap_or_default();
+        respond_msg(StatusCode::OK, fmt, &make_pod("default", "p", &cn, "1"))
+    });
+    let server = MockK8sServer::start(handler).await;
+    let cert = server
+        .ca
+        .sign_leaf(
+            &LeafCertSpec::client("system:node:w1", vec!["system:nodes".to_owned()]),
+            &SystemClock,
+        )
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("kubelet-client.pem");
+    let combined = format!("{}{}", cert.cert_pem, cert.key_pem.as_str());
+    let write_private = |p: &std::path::Path| {
+        fs::write(p, &combined).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_private(&path);
+
+    // The initial load already refuses a world-readable file.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let cfg = || {
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes())
+            .with_private_client_cert_files(&path, &path, Duration::ZERO)
+    };
+    assert!(RemoteClient::from_config(cfg()).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let client = RemoteClient::from_config(cfg()).unwrap();
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let get = || async {
+        client
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "p",
+                &GetOptions::default(),
+            )
+            .await
+    };
+    assert_eq!(get().await.unwrap().0.status.phase, "system:node:w1");
+    let before = server.recorded().len();
+
+    // Made world-readable before a reload: refused.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = get().await.unwrap_err().to_string();
+    assert!(err.contains("refusing"), "{err}");
+
+    // Swapped (atomically) for a symlink to a perfectly private file: refused.
+    let target = tmp.path().join("elsewhere.pem");
+    write_private(&target);
+    let link = tmp.path().join("link.tmp");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    fs::rename(&link, &path).unwrap();
+    let err = get().await.unwrap_err().to_string();
+    assert!(err.contains("refusing") && err.contains("symlink"), "{err}");
+    assert_eq!(
+        server.recorded().len(),
+        before,
+        "no request may be sent with a refused credential"
+    );
+
+    // A private regular file again: accepted.
+    fs::remove_file(&path).unwrap();
+    write_private(&path);
+    assert_eq!(get().await.unwrap().0.status.phase, "system:node:w1");
+
+    // The non-private variant keeps following symlinks (e.g. Secret mounts).
+    let plain = tmp.path().join("plain.pem");
+    std::os::unix::fs::symlink(&target, &plain).unwrap();
+    let relaxed = RemoteClient::from_config(
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes())
+            .with_client_cert_files(&plain, &plain, Duration::ZERO),
+    )
+    .unwrap();
+    assert!(
+        relaxed
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "p",
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok()
+    );
+}
+
 // ============================================================================
 // 4. Impersonation Headers, Status Errors, Body Cap & TLS Verification
 // ============================================================================

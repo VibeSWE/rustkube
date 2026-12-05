@@ -132,7 +132,8 @@ pub struct PodRefs {
     pub configmaps: Vec<String>,
     /// PersistentVolumeClaim names.
     pub pvcs: Vec<String>,
-    /// ServiceAccount name.
+    /// ServiceAccount name (empty: no ServiceAccount edge; upstream never
+    /// defaults an empty `spec.serviceAccountName` to `default`).
     pub service_account: String,
     /// `status.phase` is `Succeeded` or `Failed`.
     pub terminal: bool,
@@ -165,7 +166,25 @@ fn visit_env(env: &[EnvVar], env_from: &[EnvFromSource], refs: &mut PodRefs) {
     }
 }
 
+/// `metadata.annotations` key marking a kubelet mirror Pod.
+pub const MIRROR_POD_ANNOTATION: &str = "kubernetes.io/config.mirror";
+
+/// `true` for a mirror Pod (carries [`MIRROR_POD_ANNOTATION`]).
+#[must_use]
+pub fn is_mirror_pod(pod: &Pod) -> bool {
+    pod.metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(MIRROR_POD_ANNOTATION))
+}
+
 /// Extracts every graph-relevant reference of `pod` (`None` when unbound).
+///
+/// Mirrors upstream `plugin/pkg/auth/authorizer/node/graph.go` `AddPod`:
+/// a **mirror Pod** keeps only its Pod -> Node edge (a node must never be
+/// able to create a Pod that grants it access to other API objects), and a
+/// ServiceAccount edge exists only for an explicitly non-empty
+/// `spec.serviceAccountName` (never a synthesized `default`).
 #[must_use]
 pub fn pod_refs(pod: &Pod) -> Option<PodRefs> {
     let spec = &pod.spec;
@@ -174,14 +193,13 @@ pub fn pod_refs(pod: &Pod) -> Option<PodRefs> {
     }
     let mut refs = PodRefs {
         node: spec.node_name.clone(),
-        service_account: if spec.service_account_name.is_empty() {
-            "default".to_owned()
-        } else {
-            spec.service_account_name.clone()
-        },
         terminal: matches!(pod.status.phase.as_str(), "Succeeded" | "Failed"),
         ..PodRefs::default()
     };
+    if is_mirror_pod(pod) {
+        return Some(refs);
+    }
+    refs.service_account.clone_from(&spec.service_account_name);
     for s in &spec.image_pull_secrets {
         push_unique(&mut refs.secrets, &s.name);
     }
@@ -272,11 +290,13 @@ impl GraphInner {
         if !refs.terminal {
             ns_add(&mut edges.live_pvcs, ns, &refs.pvcs);
         }
-        ns_add(
-            &mut edges.service_accounts,
-            ns,
-            core::slice::from_ref(&refs.service_account),
-        );
+        if !refs.service_account.is_empty() {
+            ns_add(
+                &mut edges.service_accounts,
+                ns,
+                core::slice::from_ref(&refs.service_account),
+            );
+        }
     }
 
     fn remove_pod_edges(&mut self, ns: &str, refs: &PodRefs) {
@@ -290,11 +310,13 @@ impl GraphInner {
         if !refs.terminal {
             ns_remove(&mut edges.live_pvcs, ns, &refs.pvcs);
         }
-        ns_remove(
-            &mut edges.service_accounts,
-            ns,
-            core::slice::from_ref(&refs.service_account),
-        );
+        if !refs.service_account.is_empty() {
+            ns_remove(
+                &mut edges.service_accounts,
+                ns,
+                core::slice::from_ref(&refs.service_account),
+            );
+        }
         if edges.is_empty() {
             self.nodes.remove(refs.node.as_str());
         }
@@ -1097,6 +1119,7 @@ mod tests {
         assert!(!graph.has_path("a", s));
         assert_eq!(graph.node_count(), 0);
         assert_eq!(graph.pod_count(), 0);
+        assert_eq!(graph.node_count(), 0);
     }
 
     fn bound_pvc(ns: &str, name: &str, uid: &str, pv: &str, phase: &str) -> PersistentVolumeClaim {
@@ -1266,6 +1289,74 @@ mod tests {
         }
     }
 
+    /// Upstream `graph.go` `AddPod`: a mirror Pod grants its node nothing
+    /// beyond the Pod itself, and an empty `serviceAccountName` never
+    /// synthesizes a `default` ServiceAccount edge.
+    #[test]
+    fn mirror_pods_and_empty_service_account_add_no_edges() {
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let nodes = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let u = "system:node:a";
+        let sa = |n| ResourceAttrs::new("", "serviceaccounts").name(n);
+        let secret = |n| ResourceAttrs::new("", "secrets").name(n);
+        let mut mirror = pod("ns", "static-web", "a", "mirror-secret", "mirror-claim");
+        mirror.spec.service_account_name = "default".to_owned();
+        mirror.metadata.annotations = Some(
+            [(MIRROR_POD_ANNOTATION.to_owned(), "hash".to_owned())]
+                .into_iter()
+                .collect(),
+        );
+        assert!(is_mirror_pod(&mirror));
+        graph.upsert_pod(&mirror);
+        let refs = pod_refs(&mirror).unwrap();
+        assert_eq!(refs.node, "a");
+        assert!(refs.secrets.is_empty() && refs.configmaps.is_empty() && refs.pvcs.is_empty());
+        assert!(refs.service_account.is_empty());
+        assert_eq!(decide(&authz, u, &nodes, "get", "ns", sa("default")), NO);
+        assert_eq!(
+            decide(&authz, u, &nodes, "get", "ns", secret("mirror-secret")),
+            NO
+        );
+        assert_eq!(
+            decide(
+                &authz,
+                u,
+                &nodes,
+                "get",
+                "ns",
+                ResourceAttrs::new("", "persistentvolumeclaims").name("mirror-claim")
+            ),
+            NO
+        );
+        // A normal Pod with an empty serviceAccountName: its Secret is
+        // reachable, but no `default` ServiceAccount edge appears.
+        let plain = pod("ns", "plain", "a", "plain-secret", "");
+        assert!(plain.spec.service_account_name.is_empty());
+        graph.upsert_pod(&plain);
+        assert_eq!(pod_refs(&plain).unwrap().service_account, "");
+        assert_eq!(
+            decide(&authz, u, &nodes, "get", "ns", secret("plain-secret")),
+            Decision::Allow
+        );
+        assert_eq!(decide(&authz, u, &nodes, "get", "ns", sa("default")), NO);
+        assert_eq!(decide(&authz, u, &nodes, "get", "ns", sa("")), NO);
+        // The authoritative-snapshot fallback applies identical rules.
+        let fallback = NodeGraph::new();
+        fallback.upsert_pod(&mirror);
+        fallback.upsert_pod(&plain);
+        let fb = NodeAuthorizer::new(Arc::new(fallback));
+        assert_eq!(decide(&fb, u, &nodes, "get", "ns", sa("default")), NO);
+        assert_eq!(
+            decide(&fb, u, &nodes, "get", "ns", secret("mirror-secret")),
+            NO
+        );
+        // Deleting both leaves no dangling edges.
+        graph.delete_pod("ns", "static-web");
+        graph.delete_pod("ns", "plain");
+        assert_eq!(graph.pod_count(), 0);
+    }
+
     #[test]
     fn serviceaccount_get_follows_pod_binding() {
         let graph = Arc::new(NodeGraph::new());
@@ -1301,7 +1392,11 @@ mod tests {
     #[test]
     fn leases_nodes_tokens_and_rules() {
         let graph = Arc::new(NodeGraph::new());
-        graph.upsert_pod(&pod("ns", "p", "a", "s", ""));
+        // ServiceAccount admission sets `default` explicitly; the graph
+        // never synthesizes it from an empty name.
+        let mut p = pod("ns", "p", "a", "s", "");
+        p.spec.service_account_name = "default".to_owned();
+        graph.upsert_pod(&p);
         let authz = NodeAuthorizer::new(Arc::clone(&graph));
         let g = vec![GROUP_SYSTEM_NODES.to_owned()];
         let lease = |n| ResourceAttrs::new("coordination.k8s.io", "leases").name(n);

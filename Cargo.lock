@@ -1770,6 +1770,7 @@ dependencies = [
  "rk-authn",
  "rk-client-api",
  "rk-wire",
+ "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
  "tempfile",

@@ -48,7 +48,10 @@ use crate::error::{
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::node_graph::run_node_graph_feeder;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
-use rk_controller_manager::csr::{CsrControllerConfig, run_csr_controller};
+use rk_controller_manager::csr::run_csr_controller;
+use rk_controller_manager::endpointslice::{
+    endpointslice_controller_identity, run_endpointslice_controller,
+};
 
 /// In-process `RkClient` Loopback transport type used by all single-node
 /// components (`bootstrap`, controllers, `rk-scheduler`, `rk-kubelet`),
@@ -589,17 +592,28 @@ impl SingleNodeServer {
             node_graph,
             bg_shutdown.signal(),
         )));
-        if let (Some(ca), Some(join)) = (csr_ca, config.agent_join.as_ref()) {
+        // The reserved control-plane node name is part of the controller's
+        // config from its very first reconcile, so a bootstrap CSR for it is
+        // Denied even if it was created before the local Node registers.
+        if let (Some(ca), Some(csr_cfg)) = (csr_ca, config.csr_controller_config()) {
             bg_tasks.push(tokio::spawn(run_csr_controller(
                 loopback.clone(),
                 ca,
-                CsrControllerConfig {
-                    max_duration: join.kubelet_cert_ttl,
-                    // Enrollment closed (`--enable-agent-join` without tokens):
-                    // only `selfnodeclient` renewals are approved.
-                    approve_bootstrap: !join.bootstrap_tokens.is_empty(),
-                    ..CsrControllerConfig::default()
-                },
+                csr_cfg,
+                None,
+                bg_shutdown.signal(),
+            )));
+        }
+        // Agent-join mode: joined workers' `rk-proxy` programs Services from
+        // EndpointSlices, maintained by the in-process EndpointSlice
+        // controller under its own least-privilege identity
+        // (`system:controller:endpointslice-controller`, see
+        // `AgentJoinAuthorizer`).
+        if config.agent_join.is_some() {
+            bg_tasks.push(tokio::spawn(run_endpointslice_controller(
+                loopback.clone(),
+                RequestContext::new(endpointslice_controller_identity()),
+                ENDPOINTSLICE_WORKERS,
                 None,
                 bg_shutdown.signal(),
             )));
@@ -1077,6 +1091,9 @@ fn spawn_controllers(
         spawn_sa_controller(config, loopback, bg_signal),
     ]
 }
+
+/// Concurrent EndpointSlice syncs of agent-join mode.
+const ENDPOINTSLICE_WORKERS: usize = 2;
 
 /// Initial backoff between failed degraded-bringup attempts.
 const DEGRADED_RETRY_INITIAL: Duration = Duration::from_millis(50);

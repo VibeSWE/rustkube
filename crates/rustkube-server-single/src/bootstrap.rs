@@ -22,9 +22,10 @@ use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
 
 use crate::authz::{
-    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER,
+    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER,
     ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, rbac_syncer_identity, strip_node_scoped_resources, write_bootstrap_marker,
+    bootstrap_identity, narrow_r1_service_account_rules, rbac_syncer_identity,
+    strip_node_scoped_resources, write_bootstrap_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -446,6 +447,56 @@ async fn narrow_persisted_system_node_role<C: RkClient>(
         .map_err(|e| err_bootstrap(format!("update ClusterRole/system:node: {e}")))
 }
 
+/// v3 migration of a `v2-complete` store: narrows the PERSISTED
+/// `ClusterRole/system:node` by removing ONLY the exact R1 default
+/// ServiceAccount rules ([`narrow_r1_service_account_rules`]) with an
+/// optimistic `resourceVersion` precondition (the GET's version; a conflict
+/// re-reads and re-applies), so a concurrent or earlier admin edit of any
+/// other rule is preserved verbatim. No-op if the role is absent or narrow.
+async fn migrate_v3_system_node_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<(), ServerError> {
+    for _ in 0..8 {
+        let mut existing = match client
+            .get_typed::<ClusterRoleObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                "system:node",
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(cr) => cr,
+            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) => return Err(err_bootstrap(format!("get ClusterRole/system:node: {e}"))),
+        };
+        let Some(rules) = existing.0.rules.as_mut() else {
+            return Ok(());
+        };
+        if !narrow_r1_service_account_rules(rules) {
+            return Ok(());
+        }
+        // `update_typed` carries `metadata.resourceVersion` from the GET:
+        // the write only lands on exactly the version that was inspected.
+        match client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_conflict() => {}
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "migrate (v3) ClusterRole/system:node: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_bootstrap(
+        "migrate (v3) ClusterRole/system:node: too many resourceVersion conflicts",
+    ))
+}
+
 /// Bootstraps namespaces, default ServiceAccounts, the `kubernetes` Service,
 /// and RBAC roles/bindings over authenticated `Loopback` using least-privilege
 /// `system:rk-bootstrap` (NEVER `system:masters`), driven by the
@@ -457,16 +508,20 @@ async fn narrow_persisted_system_node_role<C: RkClient>(
 ///   marker `"in-progress"` / no marker and zero persisted RBAC): writes
 ///   `"in-progress"` BEFORE Wave 1, runs full idempotent Waves 1-3 (creating
 ///   any missing roles/bindings and reconciling server-managed internal
-///   ClusterRoles), then commits `"v2-complete"`.
+///   ClusterRoles), then commits `"v3-complete"`.
 /// * [`BootstrapPlan::UpgradePreMarker`] (existing pre-marker store WITH
 ///   persisted RBAC): NEVER recreates admin-deleted roles/bindings; only
 ///   narrows `ClusterRole/system:node` (if present), ensures namespaces,
 ///   default ServiceAccounts and the `default/kubernetes` Service, reconciles
 ///   the active node subject of `ClusterRoleBinding/system:node` (if present),
-///   then commits `"v2-complete"`.
-/// * [`BootstrapPlan::Steady`] (`"v2-complete"`): no RBAC recreation at all
+///   then commits `"v3-complete"`.
+/// * [`BootstrapPlan::Steady`] (`"v3-complete"`): no RBAC recreation at all
 ///   (admin deletions preserved); namespaces, SAs, Service and the active
 ///   node subject are still reconciled idempotently.
+/// * [`BootstrapPlan::MigrateV3`] (`"v2-complete"`): `Steady` plus the
+///   versioned v3 narrowing of the R1 default ServiceAccount rules of the
+///   persisted `ClusterRole/system:node` ([`migrate_v3_system_node_role`]),
+///   then commits `"v3-complete"`.
 ///
 /// # Errors
 /// [`ServerError`] if any bootstrap API call, marker write, or config validation fails.
@@ -536,6 +591,11 @@ where
         let ctx = ctx.clone();
         wave2.spawn(async move { narrow_persisted_system_node_role(&c, &ctx).await });
     }
+    if plan == BootstrapPlan::MigrateV3 {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave2.spawn(async move { migrate_v3_system_node_role(&c, &ctx).await });
+    }
     if needs_full_bootstrap {
         for cr in bootstrap_cluster_roles() {
             let c = client.clone();
@@ -602,10 +662,10 @@ where
     }
     drain_wave(wave3).await?;
 
-    // Wave 4: commit the server-private `"v2-complete"` marker directly in
+    // Wave 4: commit the server-private `"v3-complete"` marker directly in
     // RaftStore ONLY AFTER all bootstrap waves succeeded.
     if plan != BootstrapPlan::Steady {
-        write_bootstrap_marker(store, MARKER_V2_COMPLETE).await?;
+        write_bootstrap_marker(store, MARKER_V3_COMPLETE).await?;
     }
 
     Ok(())

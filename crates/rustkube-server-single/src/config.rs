@@ -328,6 +328,24 @@ impl core::fmt::Debug for AgentJoin {
 }
 
 impl ServerConfig {
+    /// The in-process CSR approver / signer configuration of agent-join mode
+    /// (`None` without `--enable-agent-join`). The control plane's own
+    /// [`ServerConfig::node_name`] is RESERVED from the start, so a
+    /// bootstrap token can never claim it, even before the local kubelet
+    /// registers its `Node`.
+    #[must_use]
+    pub fn csr_controller_config(&self) -> Option<rk_controller_manager::csr::CsrControllerConfig> {
+        let join = self.agent_join.as_ref()?;
+        Some(rk_controller_manager::csr::CsrControllerConfig {
+            max_duration: join.kubelet_cert_ttl,
+            // Enrollment closed (`--enable-agent-join` without tokens): only
+            // `selfnodeclient` renewals are approved.
+            approve_bootstrap: !join.bootstrap_tokens.is_empty(),
+            reserved_node_names: vec![self.node_name.clone()],
+            ..rk_controller_manager::csr::CsrControllerConfig::default()
+        })
+    }
+
     /// Defaults rooted at `data_dir`: durable store, `rustkube-rt` runtime.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
