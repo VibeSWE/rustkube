@@ -19,7 +19,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read as _, Write as _};
@@ -38,6 +38,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use rk_admission::AdmissionChain;
+use rk_api_admissionregistration::{MutatingWebhookConfiguration, ValidatingWebhookConfiguration};
+use rk_api_apiextensions::CustomResourceDefinition;
 use rk_api_core::{
     Binding, ContainerState, ContainerStateRunning, ContainerStatus, DaemonEndpoint, Event,
     EventSource, Namespace, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints, ObjectReference,
@@ -47,23 +49,24 @@ use rk_api_meta::{DeleteOptions, ObjectMeta, Preconditions, Quantity, Time};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
-    ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision,
-    KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, LoopbackClient, NodeProxy, NodeProxyConfig,
-    ObservedImpersonation, ObservedRequest, ObservedUpgrade, PipelineConfig, ResourceInfo,
-    TlsConfig, UpdateMode, VersionInfo, WatchItem, WatchParams, WriteOpts,
+    ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, ClientIdentity,
+    Decision, KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, ListParams, LoopbackClient,
+    NodeProxy, NodeProxyConfig, ObservedImpersonation, ObservedRequest, ObservedUpgrade,
+    PipelineConfig, ResourceInfo, TlsConfig, UpdateMode, VersionInfo, WatchItem, WatchParams,
+    WebhookOptions, WriteOpts,
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AuthenticatorChain, BootstrapToken,
     BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle, ClusterCa, InMemoryBoundObjectStore,
     LeafCertSpec, ServiceAccountTokenAuthenticator, SignedCertificate, SigningKey, SigningKeyRing,
-    SystemClock, X509Authenticator,
+    SystemClock, X509Authenticator, encode_pem,
 };
 use rk_authz::{
     Attributes, Authorizer as _, AuthorizerChain, AuthorizerResult, AuthzRequest,
     Decision as RbacDecision, PrivilegedGroups, RbacAuthorizer, RbacObjectCache, ResourceAttrs,
     RuleResolution, SnapshotStore, Subject, Target, UserInfo, bootstrap,
 };
-use rk_client_api::{Identity, RequestContext};
+use rk_client_api::{ContentFormat, Identity, RequestContext};
 use rk_controller_manager::{
     ControllerManager, ControllerManagerConfig, ControllerName, ResourceInfo as CtrlResourceInfo,
     ResourceRegistry,
@@ -316,6 +319,8 @@ struct Args {
     readonly_kubeconfig: Option<PathBuf>,
     enable_rbac: bool,
     enable_admission: bool,
+    enable_crds: bool,
+    enable_webhooks: bool,
     enable_controllers: bool,
     simulate_pod_lifecycle: bool,
     enable_node_proxy: bool,
@@ -354,6 +359,8 @@ fn parse_args() -> Result<Args, String> {
     let mut readonly_kubeconfig: Option<PathBuf> = None;
     let mut enable_rbac = false;
     let mut enable_admission = false;
+    let mut enable_crds = false;
+    let mut enable_webhooks = false;
     let mut enable_controllers = false;
     let mut simulate_pod_lifecycle = false;
     let mut enable_node_proxy = false;
@@ -384,6 +391,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--enable-rbac" => enable_rbac = true,
             "--enable-admission" => enable_admission = true,
+            "--enable-crds" => enable_crds = true,
+            "--enable-webhooks" => enable_webhooks = true,
             "--enable-controllers" => enable_controllers = true,
             "--simulate-pod-lifecycle" => simulate_pod_lifecycle = true,
             "--enable-node-proxy" => enable_node_proxy = true,
@@ -450,6 +459,8 @@ fn parse_args() -> Result<Args, String> {
         readonly_kubeconfig,
         enable_rbac,
         enable_admission,
+        enable_crds,
+        enable_webhooks,
         enable_controllers,
         simulate_pod_lifecycle,
         enable_node_proxy,
@@ -806,10 +817,89 @@ type SimAndControllers = (
     Option<oneshot::Sender<()>>,
     Option<tokio::task::JoinHandle<Result<(), String>>>,
     Option<rk_controller_manager::ManagerHandle>,
+    Option<oneshot::Sender<()>>,
+    Option<tokio::task::JoinHandle<Result<(), String>>>,
 );
+
+fn register_crd_in_registry(
+    crd: &CustomResourceDefinition,
+    registry: &ResourceRegistry,
+    seen: &mut HashSet<(String, String, String)>,
+) {
+    if !rk_crd::status::is_condition_true(crd, rk_crd::condition::ESTABLISHED) {
+        return;
+    }
+    let names = if crd.status.accepted_names.plural.is_empty() {
+        &crd.spec.names
+    } else {
+        &crd.status.accepted_names
+    };
+    if names.plural.is_empty() || names.kind.is_empty() {
+        return;
+    }
+    let namespaced = crd.spec.scope != "Cluster";
+    for ver in crd.spec.versions.as_deref().unwrap_or_default() {
+        if !ver.served || !ver.storage {
+            continue;
+        }
+        let key = (
+            crd.spec.group.clone(),
+            ver.name.clone(),
+            names.plural.clone(),
+        );
+        if seen.insert(key) {
+            registry.register(CtrlResourceInfo::new(
+                &crd.spec.group,
+                &ver.name,
+                &names.plural,
+                &names.kind,
+                namespaced,
+            ));
+        }
+    }
+}
+
+async fn run_crd_registry_sync(
+    pipeline: Arc<ApiPipeline<MvccCacher>>,
+    registry: ResourceRegistry,
+    mut shutdown: oneshot::Receiver<()>,
+) -> Result<(), String> {
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let (meta, items) =
+        Box::pin(pipeline.list::<CustomResourceDefinition>("", &ListParams::default()))
+            .await
+            .map_err(|e| format!("crd registry sync list failed: {e}"))?;
+    for crd in &items {
+        register_crd_in_registry(crd, &registry, &mut seen);
+    }
+    let watch_params = WatchParams {
+        resource_version: meta.resource_version,
+        ..WatchParams::default()
+    };
+    let mut watch = pipeline
+        .watch::<CustomResourceDefinition>("", &watch_params)
+        .map_err(|e| format!("crd registry sync watch start failed: {e}"))?;
+    loop {
+        let next = tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            item = std::future::poll_fn(|cx| watch.poll_item(cx)) => item,
+        };
+        match next {
+            Some(WatchItem::Added(crd) | WatchItem::Modified(crd)) => {
+                register_crd_in_registry(&crd, &registry, &mut seen);
+            }
+            Some(WatchItem::Deleted(_) | WatchItem::Bookmark { .. }) => {}
+            Some(WatchItem::Error(s)) => {
+                return Err(format!("crd registry sync watch error: {}", s.message));
+            }
+            None => return Ok(()),
+        }
+    }
+}
 
 async fn start_sim_and_controllers(
     args: &Args,
+    crds_enabled: bool,
     pipeline: &Arc<ApiPipeline<MvccCacher>>,
 ) -> Result<SimAndControllers, String> {
     let (sim_shutdown_tx, sim_task) = if args.simulate_pod_lifecycle {
@@ -821,20 +911,39 @@ async fn start_sim_and_controllers(
     } else {
         (None, None)
     };
-    let controller_handle = if args.enable_controllers {
-        Some(Box::pin(start_controllers(pipeline)).await?)
+    let (controller_handle, crd_sync_tx, crd_sync_task) = if args.enable_controllers {
+        let (handle, tx, task) = Box::pin(start_controllers(pipeline, crds_enabled)).await?;
+        (Some(handle), tx, task)
     } else {
-        None
+        (None, None, None)
     };
-    Ok((sim_shutdown_tx, sim_task, controller_handle))
+    Ok((
+        sim_shutdown_tx,
+        sim_task,
+        controller_handle,
+        crd_sync_tx,
+        crd_sync_task,
+    ))
 }
 
 async fn shutdown_sim_and_controllers(
     sim_shutdown_tx: Option<oneshot::Sender<()>>,
     sim_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
     controller_handle: Option<rk_controller_manager::ManagerHandle>,
+    crd_sync_tx: Option<oneshot::Sender<()>>,
+    crd_sync_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
 ) -> Vec<String> {
     let mut shutdown_errors: Vec<String> = Vec::new();
+    if let Some(tx) = crd_sync_tx {
+        let _sent = tx.send(());
+    }
+    if let Some(task) = crd_sync_task {
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => shutdown_errors.push(e),
+            Err(e) => shutdown_errors.push(format!("crd registry sync task failed: {e}")),
+        }
+    }
     if let Some(tx) = sim_shutdown_tx {
         let _sent = tx.send(());
     }
@@ -856,8 +965,21 @@ async fn shutdown_sim_and_controllers(
 
 async fn start_controllers(
     pipeline: &Arc<ApiPipeline<MvccCacher>>,
-) -> Result<rk_controller_manager::ManagerHandle, String> {
-    let loopback = LoopbackClient::new(Arc::clone(pipeline));
+    crds_enabled: bool,
+) -> Result<
+    (
+        rk_controller_manager::ManagerHandle,
+        Option<oneshot::Sender<()>>,
+        Option<tokio::task::JoinHandle<Result<(), String>>>,
+    ),
+    String,
+> {
+    let loopback = if crds_enabled {
+        LoopbackClient::new(Arc::clone(pipeline)).with_format(ContentFormat::Json)
+    } else {
+        LoopbackClient::new(Arc::clone(pipeline))
+    };
+    let registry = controller_registry();
     let ctrl_cfg = ControllerManagerConfig {
         controllers: vec![
             ControllerName::ReplicaSet,
@@ -869,7 +991,7 @@ async fn start_controllers(
         request: RequestContext::new(
             Identity::new("system:kube-controller-manager").with_group("system:masters"),
         ),
-        registry: controller_registry(),
+        registry: registry.clone(),
         ..ControllerManagerConfig::default()
     };
     let handle = ControllerManager::new(loopback, ctrl_cfg)
@@ -879,7 +1001,15 @@ async fn start_controllers(
         .wait_for_cache_sync()
         .await
         .map_err(|e| format!("controller cache sync: {e}"))?;
-    Ok(handle)
+    let (crd_sync_tx, crd_sync_task) = if crds_enabled {
+        let (tx, rx) = oneshot::channel();
+        let sync_pipe = Arc::clone(pipeline);
+        let task = tokio::spawn(run_crd_registry_sync(sync_pipe, registry, rx));
+        (Some(tx), Some(task))
+    } else {
+        (None, None)
+    };
+    Ok((handle, crd_sync_tx, crd_sync_task))
 }
 
 fn exit_status_code(status: ExitStatus) -> i32 {
@@ -2755,9 +2885,11 @@ impl Authorizer for RbacChainAdapter {
 struct PreparedMaterial {
     tls: TlsConfig,
     ca_der: Vec<u8>,
+    ca_pem: String,
     kubelet_serving: Option<SignedCertificate>,
     kubelet_spdy_serving: Option<SignedCertificate>,
     kubelet_client: Option<SignedCertificate>,
+    webhook_client: Option<SignedCertificate>,
     bootstrap_token: BootstrapToken,
     server_url: String,
     admin_url: String,
@@ -2770,6 +2902,7 @@ fn prepare_tls_and_kubeconfig(
     readonly_kubeconfig_path: Option<&std::path::Path>,
     kubelet_node_name: Option<&str>,
     kubelet_spdy_node_name: Option<&str>,
+    enable_webhooks: bool,
 ) -> Result<PreparedMaterial, String> {
     let clock = SystemClock;
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock)
@@ -2850,7 +2983,23 @@ fn prepare_tls_and_kubeconfig(
             (None, None, None)
         };
 
+    let webhook_client = if enable_webhooks {
+        Some(
+            ca.sign_leaf(
+                &LeafCertSpec::client(
+                    "system:apiserver-webhook-client",
+                    vec!["system:masters".to_owned()],
+                ),
+                &clock,
+            )
+            .map_err(|e| format!("sign webhook client cert: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let ca_der = ca.cert_der().to_vec();
+    let ca_pem = encode_pem("CERTIFICATE", &ca_der);
     let tls = TlsConfig {
         cert_chain: vec![CertificateDer::from(server_cert.cert_der)],
         key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_pkcs8_der.to_vec())),
@@ -2862,9 +3011,11 @@ fn prepare_tls_and_kubeconfig(
     Ok(PreparedMaterial {
         tls,
         ca_der,
+        ca_pem,
         kubelet_serving,
         kubelet_spdy_serving,
         kubelet_client,
+        webhook_client,
         bootstrap_token,
         server_url,
         admin_url,
@@ -3070,9 +3221,71 @@ fn kubelet_requests_snapshot_json(requests: &KubeletRequestLog) -> String {
     serde_json::Value::Array(entries).to_string()
 }
 
+fn decode_json_list_or_single<M: rk_api_meta::schema::Message + Default>(
+    req_body: &[u8],
+) -> Result<Vec<M>, String> {
+    if req_body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(req_body).map_err(|e| format!("invalid JSON body: {e}"))?;
+    let items: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        serde_json::Value::Object(_) => vec![&val],
+        _ => return Err("expected JSON object or array".to_owned()),
+    };
+    let opts = rk_wire::DecodeOptions::default();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let raw = serde_json::to_vec(item).map_err(|e| format!("re-encode item: {e}"))?;
+        let mut warnings = Vec::new();
+        let decoded =
+            rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| format!("{e}"))?;
+        out.push(decoded);
+    }
+    Ok(out)
+}
+
+fn install_webhooks_admin_route(
+    path: &str,
+    req_body: &[u8],
+    pipeline: &ApiPipeline<MvccCacher>,
+) -> (&'static str, String, bool) {
+    let result = if path == "/webhooks/mutating" {
+        decode_json_list_or_single::<MutatingWebhookConfiguration>(req_body).and_then(|cfgs| {
+            let n = cfgs.len();
+            pipeline
+                .set_mutating_webhook_configurations(&cfgs)
+                .map(|()| n)
+                .map_err(|e| e.to_string())
+        })
+    } else {
+        decode_json_list_or_single::<ValidatingWebhookConfiguration>(req_body).and_then(|cfgs| {
+            let n = cfgs.len();
+            pipeline
+                .set_validating_webhook_configurations(&cfgs)
+                .map(|()| n)
+                .map_err(|e| e.to_string())
+        })
+    };
+    match result {
+        Ok(n) => (
+            "200 OK",
+            serde_json::json!({ "installed": n }).to_string(),
+            false,
+        ),
+        Err(e) => (
+            "400 Bad Request",
+            serde_json::json!({ "error": e }).to_string(),
+            false,
+        ),
+    }
+}
+
 async fn dispatch_admin_route(
     method: &str,
     path: &str,
+    req_body: &[u8],
     pipeline: &ApiPipeline<MvccCacher>,
     requests: &RequestLog,
     kubelet_requests: Option<&KubeletRequestLog>,
@@ -3177,6 +3390,9 @@ async fn dispatch_admin_route(
                 false,
             ),
         },
+        ("POST", "/webhooks/mutating" | "/webhooks/validating") => {
+            install_webhooks_admin_route(path, req_body, pipeline)
+        }
         ("POST", "/shutdown") => ("200 OK", r#"{"ok":true}"#.to_owned(), true),
         _ => (
             "404 Not Found",
@@ -3187,6 +3403,91 @@ async fn dispatch_admin_route(
 }
 
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ADMIN_HEADER_BYTES: usize = 64 * 1024;
+const MAX_ADMIN_BODY_BYTES: usize = 1024 * 1024;
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_content_length(headers: &str) -> Option<usize> {
+    for line in headers.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                return v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    Some(0)
+}
+
+async fn read_admin_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = vec![0_u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&raw) {
+            break pos;
+        }
+        if raw.len() >= MAX_ADMIN_HEADER_BYTES {
+            return None;
+        }
+        let n = match tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return None,
+        };
+        if let Some(slice) = chunk.get(..n) {
+            raw.extend_from_slice(slice);
+        }
+    };
+    let head = String::from_utf8_lossy(raw.get(..header_end).unwrap_or_default()).into_owned();
+    let content_length = parse_content_length(&head)?;
+    if content_length > MAX_ADMIN_BODY_BYTES {
+        return None;
+    }
+    let body_start = header_end + 4;
+    let total_needed = body_start.saturating_add(content_length);
+    while raw.len() < total_needed {
+        let n = match tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return None,
+        };
+        if let Some(slice) = chunk.get(..n) {
+            raw.extend_from_slice(slice);
+        }
+    }
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let path = parts.next().unwrap_or("").to_owned();
+    let body = raw
+        .get(body_start..total_needed)
+        .unwrap_or_default()
+        .to_vec();
+    Some((method, path, body))
+}
+
+/// Rejects loopback admin routes whose backing feature flag is off.
+///
+/// `POST /webhooks/{mutating,validating}` installs live admission webhooks on
+/// the pipeline, so it is only served when the harness was started with
+/// `--enable-webhooks`; otherwise it answers `404 Not Found` without touching
+/// the pipeline.
+fn reject_disabled_admin_route(
+    method: &str,
+    path: &str,
+    enable_webhooks: bool,
+) -> Option<(&'static str, String, bool)> {
+    let is_webhook_route =
+        method == "POST" && matches!(path, "/webhooks/mutating" | "/webhooks/validating");
+    (is_webhook_route && !enable_webhooks).then(|| {
+        (
+            "404 Not Found",
+            r#"{"error":"admission webhooks disabled (start the harness with --enable-webhooks)"}"#
+                .to_owned(),
+            false,
+        )
+    })
+}
 
 async fn handle_admin_conn(
     mut stream: TcpStream,
@@ -3194,27 +3495,27 @@ async fn handle_admin_conn(
     requests: &RequestLog,
     kubelet_requests: Option<&KubeletRequestLog>,
     rbac_store: Option<&SnapshotStore>,
+    enable_webhooks: bool,
 ) -> bool {
-    let mut buf = vec![0_u8; 4096];
-    let n = match tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => n,
-        Ok(Ok(_) | Err(_)) | Err(_) => return false,
+    let Some((method, path, req_body)) = read_admin_request(&mut stream).await else {
+        return false;
     };
-    let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
-    let first_line = head.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
 
-    let (status, body, should_shutdown) = dispatch_admin_route(
-        method,
-        path,
-        pipeline,
-        requests,
-        kubelet_requests,
-        rbac_store,
-    )
-    .await;
+    let (status, body, should_shutdown) =
+        if let Some(rejected) = reject_disabled_admin_route(&method, &path, enable_webhooks) {
+            rejected
+        } else {
+            dispatch_admin_route(
+                &method,
+                &path,
+                &req_body,
+                pipeline,
+                requests,
+                kubelet_requests,
+                rbac_store,
+            )
+            .await
+        };
 
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -3463,13 +3764,23 @@ async fn run_admin_loop_until<F>(
     requests: &RequestLog,
     kubelet_requests: Option<&KubeletRequestLog>,
     rbac_store: Option<&SnapshotStore>,
+    enable_webhooks: bool,
     shutdown: F,
 ) where
     F: Future<Output = ()>,
 {
     let serve_admin = async {
         while let Ok((stream, _)) = admin_listener.accept().await {
-            if handle_admin_conn(stream, pipeline, requests, kubelet_requests, rbac_store).await {
+            if handle_admin_conn(
+                stream,
+                pipeline,
+                requests,
+                kubelet_requests,
+                rbac_store,
+                enable_webhooks,
+            )
+            .await
+            {
                 break;
             }
         }
@@ -3488,6 +3799,7 @@ async fn run_admin_loop(
     requests: &RequestLog,
     kubelet_requests: Option<&KubeletRequestLog>,
     rbac_store: Option<&SnapshotStore>,
+    enable_webhooks: bool,
 ) -> Result<(), String> {
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .map_err(|e| format!("install SIGINT handler: {e}"))?;
@@ -3508,16 +3820,21 @@ async fn run_admin_loop(
         requests,
         kubelet_requests,
         rbac_store,
+        enable_webhooks,
         signal_fut,
     )
     .await;
     Ok(())
 }
 
-fn maybe_enable_crds(pipeline: ApiPipeline<MvccCacher>) -> ApiPipeline<MvccCacher> {
-    // `RK_HARNESS_CRDS=1` also serves `apiextensions.k8s.io/v1` CRDs
+fn crds_enabled(args: &Args) -> bool {
+    args.enable_crds || std::env::var_os("RK_HARNESS_CRDS").is_some_and(|v| v == "1")
+}
+
+fn maybe_enable_crds(pipeline: ApiPipeline<MvccCacher>, enable: bool) -> ApiPipeline<MvccCacher> {
+    // `--enable-crds` or `RK_HARNESS_CRDS=1` also serves `apiextensions.k8s.io/v1` CRDs
     // (off by default: the Phase-1 discovery goldens stay unchanged).
-    if std::env::var_os("RK_HARNESS_CRDS").is_some_and(|v| v == "1") {
+    if enable {
         pipeline.with_crds()
     } else {
         pipeline
@@ -3573,7 +3890,20 @@ async fn run_harness(
         watch_queue_capacity: args.watch_queue_capacity,
         ..MvccConfig::default()
     };
-    let mut raw_pipeline = maybe_enable_crds(ApiPipeline::new(MvccCacher::with_config(cfg)));
+    let enable_crds = crds_enabled(&args);
+    let mut raw_pipeline =
+        maybe_enable_crds(ApiPipeline::new(MvccCacher::with_config(cfg)), enable_crds);
+    if args.enable_webhooks {
+        let client_identity = material.webhook_client.map(|cert| ClientIdentity {
+            chain: vec![CertificateDer::from(cert.cert_der)],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pkcs8_der.to_vec())),
+        });
+        raw_pipeline = raw_pipeline.with_webhook_options(WebhookOptions {
+            client_identity,
+            dial_override: None,
+            allow_loopback_for_tests: true,
+        });
+    }
     if args.enable_admission {
         raw_pipeline = raw_pipeline.with_config(PipelineConfig {
             elide_noop_updates: true,
@@ -3603,6 +3933,11 @@ async fn run_harness(
         (None, None)
     };
     let pipeline = Arc::new(raw_pipeline);
+    if args.enable_webhooks && enable_crds {
+        pipeline
+            .enable_conversion_webhooks()
+            .map_err(|e| format!("enable conversion webhooks: {e}"))?;
+    }
     Box::pin(seed_namespaces(
         &pipeline,
         args.enable_admission || args.enable_rbac,
@@ -3617,8 +3952,8 @@ async fn run_harness(
             .map_err(|e| format!("refresh RBAC snapshot: {e}"))?;
     }
 
-    let (sim_shutdown_tx, sim_task, controller_handle) =
-        start_sim_and_controllers(&args, &pipeline).await?;
+    let (sim_shutdown_tx, sim_task, controller_handle, crd_sync_tx, crd_sync_task) =
+        start_sim_and_controllers(&args, enable_crds, &pipeline).await?;
 
     let ca_bundle =
         CaBundle::from_single_der(&material.ca_der).map_err(|e| format!("CA bundle: {e}"))?;
@@ -3682,6 +4017,9 @@ async fn run_harness(
         "kubeconfig": args.kubeconfig.display().to_string(),
         "bootstrap_token": token_str,
     });
+    if args.enable_webhooks {
+        ready_obj["webhook_client_ca_pem"] = serde_json::json!(material.ca_pem);
+    }
     if let Some(ro_path) = &args.readonly_kubeconfig {
         ready_obj["readonly_kubeconfig"] = serde_json::json!(ro_path.display().to_string());
     }
@@ -3702,6 +4040,7 @@ async fn run_harness(
         &requests,
         kubelet_requests.as_ref(),
         rbac_store.as_deref(),
+        args.enable_webhooks,
     )
     .await?;
 
@@ -3710,8 +4049,14 @@ async fn run_harness(
             mgr.shutdown();
         }
     }
-    let shutdown_errors =
-        shutdown_sim_and_controllers(sim_shutdown_tx, sim_task, controller_handle).await;
+    let shutdown_errors = shutdown_sim_and_controllers(
+        sim_shutdown_tx,
+        sim_task,
+        controller_handle,
+        crd_sync_tx,
+        crd_sync_task,
+    )
+    .await;
     server.shutdown().await;
     shutdown_kubelet_rig(kubelet_rig).await;
     if !shutdown_errors.is_empty() {
@@ -3736,6 +4081,7 @@ fn main() -> Result<(), String> {
         args.enable_node_proxy
             .then_some(args.kubelet_node_name.as_str()),
         args.kubelet_spdy_node_name.as_deref(),
+        args.enable_webhooks,
     )?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3842,7 +4188,15 @@ mod tests {
         let reqs_srv = Arc::clone(&requests);
         let srv = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            handle_admin_conn(stream, &pipe_srv, &reqs_srv, None, Some(store_srv.as_ref())).await
+            handle_admin_conn(
+                stream,
+                &pipe_srv,
+                &reqs_srv,
+                None,
+                Some(store_srv.as_ref()),
+                false,
+            )
+            .await
         });
 
         let mut client = TcpStream::connect(addr).await.expect("connect");
@@ -4968,6 +5322,61 @@ mod tests {
         mgr.shutdown();
     }
 
+    async fn post_admin_once(
+        pipeline: &Arc<ApiPipeline<MvccCacher>>,
+        path: &str,
+        body: &str,
+        enable_webhooks: bool,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests: RequestLog = Arc::new(Mutex::new(RequestRing::new()));
+        let pipe_srv = Arc::clone(pipeline);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_admin_conn(stream, &pipe_srv, &requests, None, None, enable_webhooks).await
+        });
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.expect("read");
+        assert!(
+            !srv.await.expect("join"),
+            "webhook admin route must not shut down"
+        );
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn webhook_admin_routes_rejected_without_enable_webhooks() {
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        for path in ["/webhooks/mutating", "/webhooks/validating"] {
+            assert!(reject_disabled_admin_route("POST", path, false).is_some());
+            assert!(reject_disabled_admin_route("POST", path, true).is_none());
+            assert!(reject_disabled_admin_route("GET", path, false).is_none());
+
+            // Disabled: 404 before the body is even decoded, nothing installed.
+            let resp = post_admin_once(&pipeline, path, "[]", false).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 404 Not Found"),
+                "{path} must be rejected without --enable-webhooks: {resp}"
+            );
+            assert!(resp.contains("--enable-webhooks"), "{resp}");
+
+            // Enabled: the route is served (invalid body reaches the decoder -> 400).
+            let resp = post_admin_once(&pipeline, path, "\"not-a-config\"", true).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "{path} must be served with --enable-webhooks: {resp}"
+            );
+        }
+        assert!(reject_disabled_admin_route("POST", "/shutdown", false).is_none());
+    }
+
     #[tokio::test]
     async fn admin_loop_interrupts_idle_connection_promptly_on_shutdown() {
         let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
@@ -4979,7 +5388,7 @@ mod tests {
         let p = Arc::clone(&pipeline);
         let r = Arc::clone(&requests);
         let loop_task = tokio::spawn(async move {
-            run_admin_loop_until(listener, &p, &r, None, None, async move {
+            run_admin_loop_until(listener, &p, &r, None, None, false, async move {
                 let _ = shutdown_rx.await;
             })
             .await;

@@ -214,6 +214,7 @@ run_step "single-node-crash-recovery unit tests" env PYTHONPYCACHEPREFIX="$py_ca
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
 run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh
+run_step "controller-runtime-operator run.sh syntax check" bash -n tools/controller-runtime-operator/run.sh
 run_step "etcd-robustness-k8s JSON manifest check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -c 'import json; json.load(open("tools/etcd-robustness-k8s/versions.json")); json.load(open("tools/etcd-robustness-k8s/failpoints_manifest.json"))'
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 

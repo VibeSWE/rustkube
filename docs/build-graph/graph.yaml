@@ -2417,7 +2417,7 @@
   title: kubebuilder/controller-runtime operator and dynamic client
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-crd
   - rk-admission-policy-webhooks
