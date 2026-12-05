@@ -76,7 +76,8 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
 
     on_build_signal() {
         local code="$1"
-        trap - EXIT INT TERM
+        trap - EXIT
+        trap '' INT TERM
         cleanup_build
         exit "${code}"
     }

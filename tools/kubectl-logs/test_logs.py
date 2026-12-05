@@ -14,9 +14,9 @@ Executes BOTH:
      - `--tail=N` (`2` and `0`), `--limit-bytes=N` (line-aligned and mid-line),
        `--since=Ns`, `--since-time=<RFC3339>` (past and future, plus mutually
        exclusive `--since`+`--since-time` error), and `--timestamps` matching
-       upstream Kubernetes `RFC3339NanoFixed` (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`)
-       even when CRI source lines have short/zero fractional digits or non-UTC
-       timezone offsets.
+       upstream Kubernetes `RFC3339NanoFixed`
+       (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnn(Z|±HH:MM)`), preserving source timezone
+       offsets while zero-padding fractional digits to 9 places.
      - `--previous` clean failure when no previous terminated container exists
        and exact previous-attempt log retrieval after container restart
        (`0.log` -> `1.log`), including `--previous --timestamps` and `--tail`.
@@ -87,7 +87,7 @@ from skewharness.util import (  # noqa: E402
 
 DEFAULT_STARTUP_TIMEOUT_S = 30.0
 RFC3339_NANO_LINE_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z .+$"
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}(?:Z|[+-]\d{2}:\d{2}) .+$"
 )
 
 # Independently pinned step IDs from `GROUPS["logs"]` (30 total: 4 API-profile,
@@ -150,8 +150,14 @@ def expect_fail(res: subprocess.CompletedProcess[str], context: str) -> None:
 
 
 def _fmt_rfc3339_nano(dt: datetime.datetime, nanos: int = 0) -> str:
-    utc = dt.astimezone(datetime.timezone.utc)
-    return utc.strftime("%Y-%m-%dT%H:%M:%S") + f".{nanos:09d}Z"
+    off = dt.utcoffset()
+    if off is None or off == datetime.timedelta(0):
+        utc = dt.astimezone(datetime.timezone.utc)
+        return utc.strftime("%Y-%m-%dT%H:%M:%S") + f".{nanos:09d}Z"
+    total_min = int(off.total_seconds() // 60)
+    sign = "+" if total_min >= 0 else "-"
+    hh, mm = divmod(abs(total_min), 60)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") + f".{nanos:09d}{sign}{hh:02d}:{mm:02d}"
 
 
 def _cri_line(ts: str, msg: str, *, stream: str = "stdout", tag: str = "F") -> str:
@@ -241,18 +247,31 @@ class HarnessServer:
         return b"".join(chunks).decode("utf-8", errors="replace")
 
     def _cleanup(self, *, graceful: bool) -> None:
+        shutdown_error: str | None = None
         with self.guard.deferred():
             proc = self.proc
             pgid = self.pgid
             if proc is None:
                 return
             try:
-                if graceful and self.guard.received is None and self.admin_url and proc.poll() is None:
-                    try:
-                        self.admin_request("POST", "/shutdown")
-                        proc.wait(timeout=10)
-                    except Exception:  # noqa: BLE001 - fall back to hard kill
-                        pass
+                if graceful and self.guard.received is None:
+                    if proc.poll() is not None:
+                        shutdown_error = (
+                            f"harness exited prematurely before /shutdown "
+                            f"(returncode={proc.returncode})"
+                        )
+                    elif not self.admin_url:
+                        shutdown_error = "harness admin_url missing during graceful shutdown"
+                    else:
+                        try:
+                            self.admin_request("POST", "/shutdown")
+                            rc = proc.wait(timeout=10)
+                            if rc != 0:
+                                shutdown_error = (
+                                    f"harness exited non-zero after /shutdown (returncode={rc})"
+                                )
+                        except Exception as exc:  # noqa: BLE001 - still hard-kill below
+                            shutdown_error = f"graceful harness /shutdown failed: {exc}"
                 elif proc.poll() is None and pgid is not None:
                     try:
                         os.killpg(pgid, signal.SIGTERM)
@@ -274,6 +293,10 @@ class HarnessServer:
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
+                if shutdown_error is not None:
+                    stderr = self._drain_stderr(proc)
+                    if stderr:
+                        shutdown_error = f"{shutdown_error} (stderr={stderr!r})"
             finally:
                 for pipe in (proc.stdout, proc.stderr):
                     if pipe is not None:
@@ -283,6 +306,8 @@ class HarnessServer:
                             pass
                 self.proc = None
                 self.pgid = None
+        if shutdown_error is not None and self.guard.received is None:
+            raise RuntimeError(shutdown_error)
 
     def __enter__(self) -> HarnessServer:
         try:
@@ -850,26 +875,36 @@ class Runner:
         t_new_3 = now - datetime.timedelta(seconds=8)
         t_new_4 = now - datetime.timedelta(seconds=7)
         t_new_5 = now - datetime.timedelta(seconds=6)
+        t_new_6 = now - datetime.timedelta(seconds=5)
 
-        # Include full-nano, short-frac (.5Z), zero-frac (Z), and +02:00 offset
-        # CRI lines to verify canonical upstream RFC3339NanoFixed output!
+        # Include full-nano, short-frac (.5Z), zero-frac (Z), positive (+02:00 / +05:00),
+        # and negative (-05:30) offset CRI lines to verify upstream RFC3339NanoFixed
+        # preserves source timezone offsets while filtering --since / --since-time by UTC!
+        tz_plus5 = datetime.timezone(datetime.timedelta(hours=5))
+        t_old_2_plus5 = t_old_2.astimezone(tz_plus5)
+        ts_old_2 = t_old_2_plus5.strftime("%Y-%m-%dT%H:%M:%S+05:00")
         ts_new_1 = _fmt_rfc3339_nano(t_new_1, 123456789)
         ts_new_2 = t_new_2.strftime("%Y-%m-%dT%H:%M:%S.5Z")
         ts_new_3 = t_new_3.strftime("%Y-%m-%dT%H:%M:%SZ")
         tz_plus2 = datetime.timezone(datetime.timedelta(hours=2))
-        ts_new_4 = t_new_4.astimezone(tz_plus2).strftime("%Y-%m-%dT%H:%M:%S.25+02:00")
-        ts_new_5 = _fmt_rfc3339_nano(t_new_5, 42)
+        t_new_4_plus2 = t_new_4.astimezone(tz_plus2)
+        ts_new_4 = t_new_4_plus2.strftime("%Y-%m-%dT%H:%M:%S.123456+02:00")
+        tz_minus530 = datetime.timezone(datetime.timedelta(hours=-5, minutes=-30))
+        t_new_5_minus530 = t_new_5.astimezone(tz_minus530)
+        ts_new_5 = t_new_5_minus530.strftime("%Y-%m-%dT%H:%M:%S.5-05:30")
+        ts_new_6 = _fmt_rfc3339_nano(t_new_6, 42)
 
         self._cri_log_path(p, "app", 0).write_text(
             "".join(
                 [
                     _cri_line(_fmt_rfc3339_nano(t_old_1, 0), "old-1"),
-                    _cri_line(_fmt_rfc3339_nano(t_old_2, 0), "old-2"),
+                    _cri_line(ts_old_2, "old-2"),
                     _cri_line(ts_new_1, "line-1"),
                     _cri_line(ts_new_2, "line-2"),
                     _cri_line(ts_new_3, "line-3"),
                     _cri_line(ts_new_4, "line-4"),
                     _cri_line(ts_new_5, "line-5"),
+                    _cri_line(ts_new_6, "line-6"),
                 ]
             ),
             encoding="utf-8",
@@ -879,7 +914,7 @@ class Runner:
         self.server.clear_requests()
         r_t2 = self.run_kubectl("logs", "pod-opts", "-n", self.ns, "--tail=2")
         expect(r_t2.returncode == 0, r_t2.stderr)
-        expect(r_t2.stdout.splitlines() == ["line-4", "line-5"], f"--tail=2 got: {r_t2.stdout!r}")
+        expect(r_t2.stdout.splitlines() == ["line-5", "line-6"], f"--tail=2 got: {r_t2.stdout!r}")
         self._expect_log_request(
             self.server.get_requests(), "pod-opts", query_has={"tailLines": "2"}, context="--tail=2"
         )
@@ -909,12 +944,12 @@ class Runner:
         expect(r_lb4.returncode == 0, r_lb4.stderr)
         expect(r_lb4.stdout == "old-", f"--limit-bytes=4 got: {r_lb4.stdout!r}")
 
-        # --since=60s excludes 2h-old lines
+        # --since=60s excludes 2h-old lines (including old-2 with +05:00 local clock)
         self.server.clear_requests()
         r_since = self.run_kubectl("logs", "pod-opts", "-n", self.ns, "--since=60s")
         expect(r_since.returncode == 0, r_since.stderr)
         expect(
-            r_since.stdout.splitlines() == [f"line-{i}" for i in range(1, 6)],
+            r_since.stdout.splitlines() == [f"line-{i}" for i in range(1, 7)],
             f"--since=60s got: {r_since.stdout!r}",
         )
         self._expect_log_request(
@@ -924,13 +959,13 @@ class Runner:
             context="--since=60s",
         )
 
-        # --since-time=<cutoff> excludes 2h-old lines
+        # --since-time=<cutoff> excludes 2h-old lines (filtering by UTC epoch)
         cutoff_str = t_cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
         self.server.clear_requests()
         r_st = self.run_kubectl("logs", "pod-opts", "-n", self.ns, f"--since-time={cutoff_str}")
         expect(r_st.returncode == 0, r_st.stderr)
         expect(
-            r_st.stdout.splitlines() == [f"line-{i}" for i in range(1, 6)],
+            r_st.stdout.splitlines() == [f"line-{i}" for i in range(1, 7)],
             f"--since-time got: {r_st.stdout!r}",
         )
         self._expect_log_request(
@@ -962,14 +997,18 @@ class Runner:
         r_ts = self.run_kubectl("logs", "pod-opts", "-n", self.ns, "--timestamps")
         expect(r_ts.returncode == 0, r_ts.stderr)
         ts_lines = r_ts.stdout.splitlines()
-        expect(len(ts_lines) == 7, f"expected 7 timestamped lines, got {len(ts_lines)}: {ts_lines}")
+        expect(len(ts_lines) == 8, f"expected 8 timestamped lines, got {len(ts_lines)}: {ts_lines}")
         for ln in ts_lines:
             expect(
                 RFC3339_NANO_LINE_RE.match(ln) is not None,
                 f"timestamp line does not match RFC3339NanoFixed: {ln!r}",
             )
-        # Verify exact UTC normalization of short-frac (.5Z -> .500000000Z),
-        # zero-frac (Z -> .000000000Z), and +02:00 offset -> UTC .250000000Z!
+        # Verify exact RFC3339NanoFixed output: 9 zero-padded fractional digits
+        # while preserving source timezone offsets (+05:00, Z, +02:00, -05:30).
+        expect(
+            ts_lines[1] == f"{_fmt_rfc3339_nano(t_old_2_plus5, 0)} old-2",
+            f"old-2 +05:00 offset preservation mismatch: {ts_lines[1]!r}",
+        )
         expect(
             ts_lines[2] == f"{ts_new_1} line-1",
             f"line-1 timestamp mismatch: {ts_lines[2]!r}",
@@ -983,12 +1022,16 @@ class Runner:
             f"line-3 zero-frac normalization mismatch: {ts_lines[4]!r}",
         )
         expect(
-            ts_lines[5] == f"{_fmt_rfc3339_nano(t_new_4, 250_000_000)} line-4",
-            f"line-4 +02:00 UTC normalization mismatch: {ts_lines[5]!r}",
+            ts_lines[5] == f"{_fmt_rfc3339_nano(t_new_4_plus2, 123_456_000)} line-4",
+            f"line-4 +02:00 offset preservation mismatch: {ts_lines[5]!r}",
         )
         expect(
-            ts_lines[6] == f"{ts_new_5} line-5",
-            f"line-5 nano timestamp mismatch: {ts_lines[6]!r}",
+            ts_lines[6] == f"{_fmt_rfc3339_nano(t_new_5_minus530, 500_000_000)} line-5",
+            f"line-5 -05:30 offset preservation mismatch: {ts_lines[6]!r}",
+        )
+        expect(
+            ts_lines[7] == f"{ts_new_6} line-6",
+            f"line-6 nano timestamp mismatch: {ts_lines[7]!r}",
         )
         self._expect_log_request(
             self.server.get_requests(),

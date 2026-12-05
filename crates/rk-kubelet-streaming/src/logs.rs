@@ -68,23 +68,61 @@ fn fnv1a_update(mut hash: u128, bytes: &[u8]) -> u128 {
     hash
 }
 
-/// Nanosecond-precision UTC timestamp (Unix epoch seconds + `[0, 999_999_999]` nanos).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Nanosecond-precision timestamp (UTC Unix epoch seconds + `[0, 999_999_999]`
+/// nanos) together with its parsed source timezone offset in minutes for
+/// upstream Kubernetes `RFC3339NanoFixed` (`2006-01-02T15:04:05.000000000Z07:00`)
+/// rendering.
+///
+/// Equality, ordering, and hashing compare only the UTC instant (`secs`, `nanos`)
+/// so `--since` / `--since-time` filtering is timezone-agnostic.
+#[derive(Debug, Clone, Copy)]
 pub struct Timestamp {
     /// Seconds since 1970-01-01T00:00:00Z.
     pub secs: i64,
     /// Sub-second nanoseconds (`0..1_000_000_000`).
     pub nanos: u32,
+    /// Source timezone offset east of UTC in minutes (`-1439..=1439`; `0` renders `Z`).
+    pub offset_minutes: i16,
+}
+
+const _: () = assert!(core::mem::size_of::<Timestamp>() <= 16);
+
+impl PartialEq for Timestamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.secs == other.secs && self.nanos == other.nanos
+    }
+}
+
+impl Eq for Timestamp {}
+
+impl PartialOrd for Timestamp {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Timestamp {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (self.secs, self.nanos).cmp(&(other.secs, other.nanos))
+    }
+}
+
+impl core::hash::Hash for Timestamp {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.secs.hash(state);
+        self.nanos.hash(state);
+    }
 }
 
 impl Timestamp {
-    /// Current wall-clock timestamp.
+    /// Current wall-clock timestamp (UTC).
     #[must_use]
     pub fn now() -> Self {
         match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => Self {
                 secs: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
                 nanos: d.subsec_nanos(),
+                offset_minutes: 0,
             },
             Err(e) => {
                 let d = e.duration();
@@ -94,11 +132,13 @@ impl Timestamp {
                     Self {
                         secs: -secs,
                         nanos: 0,
+                        offset_minutes: 0,
                     }
                 } else {
                     Self {
                         secs: -secs - 1,
                         nanos: 1_000_000_000 - nanos,
+                        offset_minutes: 0,
                     }
                 }
             }
@@ -119,6 +159,7 @@ impl Timestamp {
         Self {
             secs: self.secs.saturating_sub(delta),
             nanos: self.nanos,
+            offset_minutes: self.offset_minutes,
         }
     }
 
@@ -173,7 +214,7 @@ impl Timestamp {
         } else {
             0
         };
-        let tz_offset_secs: i64 = match b.get(pos)? {
+        let offset_minutes: i16 = match b.get(pos)? {
             b'Z' | b'z' => {
                 pos += 1;
                 0
@@ -188,38 +229,57 @@ impl Timestamp {
                     return None;
                 }
                 pos += 6;
-                let total = i64::from(off_h) * 3600 + i64::from(off_m) * 60;
-                if *sign == b'+' { total } else { -total }
+                let total_min = i16::try_from(off_h * 60 + off_m).ok()?;
+                if *sign == b'+' { total_min } else { -total_min }
             }
             _ => return None,
         };
         if pos != b.len() {
             return None;
         }
+        let tz_offset_secs = i64::from(offset_minutes) * 60;
         let days = days_from_civil(i64::from(year), month, day);
         let sec_clamped = second.min(59);
         let secs = days
             .checked_mul(86_400)?
             .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(sec_clamped))?
             .checked_sub(tz_offset_secs)?;
-        Some(Self { secs, nanos })
+        Some(Self {
+            secs,
+            nanos,
+            offset_minutes,
+        })
     }
 
-    /// Format as upstream Kubernetes `RFC3339NanoFixed` UTC
-    /// (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`, always 9 zero-padded fractional digits).
-    pub fn write_rfc3339_nano_utc(self, out: &mut Vec<u8>) {
+    /// Format as upstream Kubernetes `RFC3339NanoFixed`
+    /// (`2006-01-02T15:04:05.000000000Z07:00`): 9 zero-padded fractional digits
+    /// in the parsed source timezone (`Z` for UTC offset 0, `±HH:MM` otherwise).
+    pub fn write_rfc3339_nano_fixed(self, out: &mut Vec<u8>) {
         use std::io::Write as _;
-        let days = self.secs.div_euclid(86_400);
-        let sod = u32::try_from(self.secs.rem_euclid(86_400)).unwrap_or(0);
+        let offset_minutes = self.offset_minutes.clamp(-1439, 1439);
+        let local_secs = self.secs.saturating_add(i64::from(offset_minutes) * 60);
+        let days = local_secs.div_euclid(86_400);
+        let sod = u32::try_from(local_secs.rem_euclid(86_400)).unwrap_or(0);
         let (year, month, day) = civil_from_days(days);
         let hour = sod / 3600;
         let minute = (sod % 3600) / 60;
         let second = sod % 60;
         let nanos = self.nanos.min(999_999_999);
-        drop(write!(
-            out,
-            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z"
-        ));
+        if offset_minutes == 0 {
+            drop(write!(
+                out,
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z"
+            ));
+        } else {
+            let sign = if offset_minutes > 0 { '+' } else { '-' };
+            let abs_min = offset_minutes.unsigned_abs();
+            let off_h = abs_min / 60;
+            let off_m = abs_min % 60;
+            drop(write!(
+                out,
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}{sign}{off_h:02}:{off_m:02}"
+            ));
+        }
     }
 }
 
@@ -532,13 +592,15 @@ impl LogicalLine {
         } else {
             None
         };
-        let mut out = Vec::with_capacity(
-            self.payload.len()
-                + usize::from(self.trailing_newline)
-                + if ts.is_some() { 31 } else { 0 },
-        );
+        let ts_cap = match ts {
+            Some(t) if t.offset_minutes == 0 => 31,
+            Some(_) => 36,
+            None => 0,
+        };
+        let mut out =
+            Vec::with_capacity(self.payload.len() + usize::from(self.trailing_newline) + ts_cap);
         if let Some(t) = ts {
-            t.write_rfc3339_nano_utc(&mut out);
+            t.write_rfc3339_nano_fixed(&mut out);
             out.push(b' ');
         }
         out.extend_from_slice(&self.payload);
@@ -1863,10 +1925,23 @@ mod tests {
     #[test]
     fn rfc3339_parsing() {
         let z = Timestamp::parse_rfc3339("1970-01-01T00:00:00Z").unwrap();
-        assert_eq!(z, Timestamp { secs: 0, nanos: 0 });
+        assert_eq!(
+            z,
+            Timestamp {
+                secs: 0,
+                nanos: 0,
+                offset_minutes: 0
+            }
+        );
+        assert_eq!(z.offset_minutes, 0);
         let nano = Timestamp::parse_rfc3339("2026-03-01T12:34:56.123456789Z").unwrap();
         let off = Timestamp::parse_rfc3339("2026-03-01T14:34:56.123456789+02:00").unwrap();
+        let neg = Timestamp::parse_rfc3339("2026-03-01T07:04:56.123456789-05:30").unwrap();
         assert_eq!(nano, off);
+        assert_eq!(nano, neg);
+        assert_eq!(off.offset_minutes, 120);
+        assert_eq!(neg.offset_minutes, -330);
+        assert!(neg >= nano && nano >= neg);
         let leap = Timestamp::parse_rfc3339("2024-02-29T23:59:59.5Z").unwrap();
         assert_eq!(leap.nanos, 500_000_000);
         assert!(Timestamp::parse_rfc3339("2025-02-29T00:00:00Z").is_none());
@@ -1958,7 +2033,10 @@ mod tests {
                 "2026-01-01T00:00:01Z stdout F zero-frac\n",
                 "2026-01-01T00:00:02.5Z stdout F short-frac\n",
                 "2024-02-29T23:59:59.000000042Z stdout F leap-day\n",
-                "2026-03-01T14:34:56.123456+02:00 stdout F tz-offset\n",
+                "2026-03-01T14:34:56.123456+02:00 stdout F tz-offset-pos\n",
+                "2026-03-01T07:04:56.5-05:30 stdout F tz-offset-neg\n",
+                "2026-03-01T00:34:56.1+02:00 stdout F tz-date-rollover\n",
+                "2026-03-01T12:34:56+00:00 stdout F tz-zero-offset\n",
                 "2026-03-01T12:34:56.123456789Z stdout F full-nano\n",
             ),
         )
@@ -1969,14 +2047,37 @@ mod tests {
             timestamps: true,
             ..LogOptions::default()
         };
-        let got = read_log_snapshot(target, opts, Timestamp::now()).unwrap();
+        let got = read_log_snapshot(target.clone(), opts, Timestamp::now()).unwrap();
         assert_eq!(
             String::from_utf8(got).unwrap(),
             concat!(
                 "2026-01-01T00:00:01.000000000Z zero-frac\n",
                 "2026-01-01T00:00:02.500000000Z short-frac\n",
                 "2024-02-29T23:59:59.000000042Z leap-day\n",
-                "2026-03-01T12:34:56.123456000Z tz-offset\n",
+                "2026-03-01T14:34:56.123456000+02:00 tz-offset-pos\n",
+                "2026-03-01T07:04:56.500000000-05:30 tz-offset-neg\n",
+                "2026-03-01T00:34:56.100000000+02:00 tz-date-rollover\n",
+                "2026-03-01T12:34:56.000000000Z tz-zero-offset\n",
+                "2026-03-01T12:34:56.123456789Z full-nano\n",
+            )
+        );
+
+        // Verify since_time filters by UTC instant even when offsets differ from UTC.
+        // Cutoff 2026-03-01T12:34:56.123456Z matches +02:00 (same UTC instant), -05:30
+        // (12:34:56.5Z), and full-nano (12:34:56.123456789Z), while excluding earlier
+        // lines including tz-date-rollover (UTC 2026-02-28T22:34:56.1Z) and tz-zero-offset
+        // (12:34:56.000000000Z).
+        let since_opts = LogOptions {
+            timestamps: true,
+            since_time: Timestamp::parse_rfc3339("2026-03-01T12:34:56.123456Z"),
+            ..LogOptions::default()
+        };
+        let filtered = read_log_snapshot(target, since_opts, Timestamp::now()).unwrap();
+        assert_eq!(
+            String::from_utf8(filtered).unwrap(),
+            concat!(
+                "2026-03-01T14:34:56.123456000+02:00 tz-offset-pos\n",
+                "2026-03-01T07:04:56.500000000-05:30 tz-offset-neg\n",
                 "2026-03-01T12:34:56.123456789Z full-nano\n",
             )
         );
