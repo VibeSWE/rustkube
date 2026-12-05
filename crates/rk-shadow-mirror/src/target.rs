@@ -12,10 +12,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use rk_api_meta::Preconditions;
 use rk_client_api::{
-    CollectionRef, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
-    GroupVersionResource, ListOptions, NamespaceScope, ObjectRef, RequestContext, RkClient as _,
-    Subresource, UpdateOptions,
+    ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteOptions, EncodedBody,
+    GetOptions, GroupVersionResource, ListOptions, NamespaceScope, ObjectRef, RequestContext,
+    RkClient as _, Subresource, UpdateOptions,
 };
 use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
 use rk_informer::BackoffConfig;
@@ -25,10 +26,11 @@ use crate::discovery::{DiscoveredResource, DiscoveryFilter, crd_gvr};
 use crate::error::MirrorError;
 use crate::metrics::MirrorMetrics;
 use crate::normalize::{
-    extract_identity, main_body_equal, prepare_clear_finalizers, prepare_for_create,
-    prepare_for_update, prepare_status_update, status_equal,
+    extract_identity, main_body_equal, object_uid, prepare_clear_finalizers, prepare_for_create,
+    prepare_for_update, prepare_status_update, source_uid_annotation, status_equal,
 };
-use crate::source::{DEFAULT_MAX_LIST_PAGES, ListedCollection};
+use crate::pager::{ListEndpoint, Pager};
+use crate::source::{ListPage, ListedCollection};
 
 /// Maximum `409 Conflict` / optimistic-concurrency retries per replay write.
 const MAX_CONFLICT_RETRIES: usize = 6;
@@ -40,12 +42,52 @@ const MAX_DELETE_ROUNDS: usize = 6;
 pub enum ApplyOutcome {
     /// Object was created on target.
     Created,
+    /// A stale target incarnation (different source UID, or terminating on
+    /// target while live on source, or an immutable-field `422`) was deleted
+    /// with a target `uid` precondition and the new incarnation created.
+    Replaced,
     /// Existing target object was updated.
     Updated,
     /// Only the `/status` subresource was updated.
     StatusUpdated,
     /// Target object was already semantically identical (no-op).
     Unchanged,
+}
+
+/// Result of [`TargetClient::apply_object`].
+#[derive(Clone, Debug)]
+pub struct Applied {
+    /// Replay outcome.
+    pub outcome: ApplyOutcome,
+    /// Latest known target object after the replay (target `uid`,
+    /// `resourceVersion`, lifecycle state).
+    pub target: Value,
+}
+
+impl Applied {
+    /// Target object `metadata.uid` (`""` if unknown).
+    #[must_use]
+    pub fn target_uid(&self) -> &str {
+        object_uid(&self.target)
+    }
+
+    /// Whether the target object has `metadata.deletionTimestamp` set.
+    #[must_use]
+    pub fn target_deleting(&self) -> bool {
+        is_deleting(&self.target)
+    }
+}
+
+/// Which target incarnation a confirmed-removal delete may touch.
+#[derive(Copy, Clone, Debug)]
+pub enum DeletePin<'a> {
+    /// Only the target object with exactly this `metadata.uid`.
+    TargetUid(&'a str),
+    /// Only a target object mirrored from this source UID (or a legacy object
+    /// with no source-UID annotation); pinned to the observed target `uid`.
+    SourceUid(&'a str),
+    /// Whatever target object is currently observed (pinned to its `uid`).
+    Observed,
 }
 
 /// Target RustKube API server client used by the shadow mirror for replays and
@@ -147,55 +189,46 @@ impl TargetClient {
             .map_err(|e| MirrorError::codec(format!("decode target discovery {path}: {e}")))
     }
 
-    /// Lists all objects of `gvr` from the target API server with bounded caps.
+    /// Fetches one target list page (cluster-wide).
+    pub async fn list_page_json(
+        &self,
+        gvr: &GroupVersionResource,
+        opts: &ListOptions,
+    ) -> Result<ListPage, MirrorError> {
+        let col = CollectionRef::cluster(gvr.clone());
+        let listed = self
+            .client
+            .list(&self.ctx, &col, opts)
+            .await
+            .map_err(|e| MirrorError::target_api(&format!("LIST {gvr}"), e))?;
+        let mut items = Vec::with_capacity(listed.items.len());
+        for raw in listed.items {
+            let val: Value = serde_json::from_slice(raw.body.as_slice()).map_err(|e| {
+                MirrorError::codec(format!("decode target list item for {gvr}: {e}"))
+            })?;
+            items.push(val);
+        }
+        Ok(ListPage {
+            resource_version: listed.metadata.resource_version,
+            continue_token: listed.metadata.continue_,
+            items,
+        })
+    }
+
+    /// Lists all objects of `gvr` from the target API server with bounded caps
+    /// and adaptive page halving.
     pub async fn list_all_json(
         &self,
         gvr: &GroupVersionResource,
         page_limit: i64,
         max_objects: usize,
     ) -> Result<ListedCollection, MirrorError> {
-        let col = CollectionRef::cluster(gvr.clone());
-        let mut all_items = Vec::new();
-        let mut first_rv = String::new();
-        let mut continue_token = String::new();
-
-        for page_idx in 0..DEFAULT_MAX_LIST_PAGES {
-            let opts = ListOptions {
-                limit: page_limit.max(0),
-                continue_: continue_token,
-                ..ListOptions::default()
-            };
-            let listed = self
-                .client
-                .list(&self.ctx, &col, &opts)
-                .await
-                .map_err(|e| MirrorError::target_api(&format!("LIST {gvr}"), e))?;
-            if page_idx == 0 {
-                first_rv = listed.metadata.resource_version;
-            }
-            if all_items.len().saturating_add(listed.items.len()) > max_objects {
-                return Err(MirrorError::codec(format!(
-                    "target list for {gvr} exceeded max_objects cap ({max_objects})"
-                )));
-            }
-            for raw in listed.items {
-                let val: Value = serde_json::from_slice(raw.body.as_slice()).map_err(|e| {
-                    MirrorError::codec(format!("decode target list item for {gvr}: {e}"))
-                })?;
-                all_items.push(val);
-            }
-            if listed.metadata.continue_.is_empty() {
-                return Ok(ListedCollection {
-                    resource_version: first_rv,
-                    items: all_items,
-                });
-            }
-            continue_token = listed.metadata.continue_;
-        }
-
-        Err(MirrorError::codec(format!(
-            "target list for {gvr} exceeded max page cap ({DEFAULT_MAX_LIST_PAGES})"
-        )))
+        let pager = Pager::new(ListEndpoint::Target(self), gvr, page_limit, max_objects);
+        let (resource_version, items) = Box::pin(pager.collect_all()).await?;
+        Ok(ListedCollection {
+            resource_version,
+            items,
+        })
     }
 
     /// Gets a single object from target (`Ok(None)` on `404 NotFound`).
@@ -219,72 +252,89 @@ impl TargetClient {
         }
     }
 
-    /// Replays a source object into target idempotently (create or update +
-    /// `/status` subresource replay when applicable).
+    /// Replays a desired object (source object with the source-UID
+    /// annotation set and ownerReferences already translated to target UIDs)
+    /// into target idempotently: create or update, incarnation replacement,
+    /// and `/status` subresource replay (including clearing a status that
+    /// disappeared on source).
     pub async fn apply_object(
         &self,
         res: &DiscoveredResource,
-        source_obj: &Value,
+        desired: &Value,
         prefer_update: bool,
         metrics: &Arc<MirrorMetrics>,
-    ) -> Result<ApplyOutcome, MirrorError> {
-        let id = extract_identity(source_obj, res.namespaced)?;
+    ) -> Result<Applied, MirrorError> {
+        let id = extract_identity(desired, res.namespaced)?;
         let obj_ref = id.object_ref(res.gvr.clone());
 
-        let (mut outcome, mut current_target) = if prefer_update {
-            match self.get_json_optional(&obj_ref).await? {
-                Some(existing) => {
-                    let (updated, latest) = self
-                        .update_existing_loop(res, &obj_ref, source_obj, existing, metrics)
-                        .await?;
-                    let out = if updated {
-                        ApplyOutcome::Updated
-                    } else {
-                        ApplyOutcome::Unchanged
-                    };
-                    (out, latest)
-                }
-                None => {
-                    self.create_or_update(res, &obj_ref, &id.namespace, source_obj, metrics)
-                        .await?
-                }
-            }
+        let existing = if prefer_update {
+            self.get_json_optional(&obj_ref).await?
         } else {
-            self.create_or_update(res, &obj_ref, &id.namespace, source_obj, metrics)
-                .await?
+            None
+        };
+        let (mut outcome, current) = match existing {
+            Some(existing) => {
+                Box::pin(self.reconcile_existing(res, &obj_ref, desired, existing, metrics)).await?
+            }
+            None => Box::pin(self.create_or_update(res, &obj_ref, desired, metrics)).await?,
         };
 
         // Replay `/status` subresource when supported and divergent.
-        if res.has_status && !res.is_crd() && !status_equal(source_obj, &current_target, res) {
-            let status_updated = self
-                .update_status_loop(res, &obj_ref, source_obj, current_target, metrics)
+        let current = if res.has_status && !res.is_crd() && !status_equal(desired, &current, res) {
+            let (status_updated, latest) = self
+                .update_status_loop(res, &obj_ref, desired, current, metrics)
                 .await?;
             if status_updated && outcome == ApplyOutcome::Unchanged {
                 outcome = ApplyOutcome::StatusUpdated;
             }
+            latest
         } else {
-            let _ = &mut current_target;
-        }
+            current
+        };
 
-        Ok(outcome)
+        Ok(Applied {
+            outcome,
+            target: current,
+        })
     }
 
     async fn create_or_update(
         &self,
         res: &DiscoveredResource,
         obj_ref: &ObjectRef,
-        namespace: &Option<String>,
-        source_obj: &Value,
+        desired: &Value,
         metrics: &Arc<MirrorMetrics>,
     ) -> Result<(ApplyOutcome, Value), MirrorError> {
-        let create_body = prepare_for_create(source_obj, res)?;
+        match self.create_raw(res, obj_ref, desired, metrics).await? {
+            Ok(created) => Ok((ApplyOutcome::Created, created)),
+            Err(err) => {
+                let existing = self.get_json_optional(obj_ref).await?.ok_or_else(|| {
+                    MirrorError::target_api(
+                        &format!("GET after 409 AlreadyExists for {obj_ref:?}"),
+                        err,
+                    )
+                })?;
+                self.reconcile_existing(res, obj_ref, desired, existing, metrics)
+                    .await
+            }
+        }
+    }
+
+    /// `POST`s `desired`; `Ok(Err(e))` carries a `409 AlreadyExists`.
+    async fn create_raw(
+        &self,
+        res: &DiscoveredResource,
+        obj_ref: &ObjectRef,
+        desired: &Value,
+        metrics: &Arc<MirrorMetrics>,
+    ) -> Result<Result<Value, ClientError>, MirrorError> {
+        let create_body = prepare_for_create(desired, res)?;
         let encoded = encode_json_body(&create_body)?;
-        let scope = match namespace.as_deref() {
+        let scope = match obj_ref.namespace.as_deref() {
             Some(ns) if !ns.is_empty() => NamespaceScope::Namespaced(ns.to_owned()),
             _ => NamespaceScope::Cluster,
         };
         let col = CollectionRef::new(res.gvr.clone(), scope);
-
         match self
             .client
             .create(&self.ctx, &col, encoded, &CreateOptions::default())
@@ -295,26 +345,75 @@ impl TargetClient {
                 let created: Value = serde_json::from_slice(raw.body.as_slice()).map_err(|e| {
                     MirrorError::codec(format!("decode target CREATE {obj_ref:?}: {e}"))
                 })?;
-                Ok((ApplyOutcome::Created, created))
+                Ok(Ok(created))
             }
-            Err(err) if err.is_already_exists() => {
-                let existing = self.get_json_optional(obj_ref).await?.ok_or_else(|| {
-                    MirrorError::target_api(
-                        &format!("GET after 409 AlreadyExists for {obj_ref:?}"),
-                        err,
-                    )
-                })?;
-                let (updated, latest) = self
-                    .update_existing_loop(res, obj_ref, source_obj, existing, metrics)
-                    .await?;
-                let outcome = if updated {
+            Err(err) if err.is_already_exists() => Ok(Err(err)),
+            Err(err) => Err(MirrorError::target_api(&format!("CREATE {obj_ref:?}"), err)),
+        }
+    }
+
+    /// Updates an existing target object, replacing it first when it is a
+    /// stale incarnation (P1-6).
+    async fn reconcile_existing(
+        &self,
+        res: &DiscoveredResource,
+        obj_ref: &ObjectRef,
+        desired: &Value,
+        existing: Value,
+        metrics: &Arc<MirrorMetrics>,
+    ) -> Result<(ApplyOutcome, Value), MirrorError> {
+        if needs_replacement(desired, &existing) {
+            return Box::pin(self.replace_incarnation(res, obj_ref, desired, &existing, metrics))
+                .await;
+        }
+        let legacy = source_uid_annotation(&existing).is_none();
+        match self
+            .update_existing_loop(res, obj_ref, desired, existing.clone(), metrics)
+            .await
+        {
+            Ok((updated, latest)) => {
+                let out = if updated {
                     ApplyOutcome::Updated
                 } else {
                     ApplyOutcome::Unchanged
                 };
-                Ok((outcome, latest))
+                Ok((out, latest))
             }
-            Err(err) => Err(MirrorError::target_api(&format!("CREATE {obj_ref:?}"), err)),
+            // Fallback for target objects without incarnation tracking: an
+            // immutable-field rejection means source replaced the object.
+            Err(err) if legacy && err.client_error().is_some_and(ClientError::is_invalid) => {
+                Box::pin(self.replace_incarnation(res, obj_ref, desired, &existing, metrics)).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Deletes the exact stale target incarnation (target `uid`
+    /// precondition; finalizers stripped only on that uid) and creates the
+    /// new incarnation.
+    async fn replace_incarnation(
+        &self,
+        res: &DiscoveredResource,
+        obj_ref: &ObjectRef,
+        desired: &Value,
+        stale: &Value,
+        metrics: &Arc<MirrorMetrics>,
+    ) -> Result<(ApplyOutcome, Value), MirrorError> {
+        let stale_uid = object_uid(stale).to_owned();
+        let _deleted = Box::pin(self.delete_confirmed(
+            res,
+            obj_ref.namespace.as_deref(),
+            &obj_ref.name,
+            DeletePin::TargetUid(&stale_uid),
+            metrics,
+        ))
+        .await?;
+        match self.create_raw(res, obj_ref, desired, metrics).await? {
+            Ok(created) => Ok((ApplyOutcome::Replaced, created)),
+            Err(err) => Err(MirrorError::target_api(
+                &format!("re-CREATE replaced incarnation {obj_ref:?}"),
+                err,
+            )),
         }
     }
 
@@ -371,13 +470,13 @@ impl TargetClient {
         source_obj: &Value,
         mut current: Value,
         metrics: &Arc<MirrorMetrics>,
-    ) -> Result<bool, MirrorError> {
+    ) -> Result<(bool, Value), MirrorError> {
         for _attempt in 0..MAX_CONFLICT_RETRIES {
             if status_equal(source_obj, &current, res) {
-                return Ok(false);
+                return Ok((false, current));
             }
             let Some(payload) = prepare_status_update(source_obj, &current, res)? else {
-                return Ok(false);
+                return Ok((false, current));
             };
             let encoded = encode_json_body(&payload)?;
             match self
@@ -391,13 +490,14 @@ impl TargetClient {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(raw) => {
                     metrics.status_updates_total.inc();
-                    return Ok(true);
+                    let latest = serde_json::from_slice(raw.body.as_slice()).unwrap_or(current);
+                    return Ok((true, latest));
                 }
                 Err(err) if err.is_conflict() => {
                     let Some(refreshed) = self.get_json_optional(obj_ref).await? else {
-                        return Ok(false);
+                        return Ok((false, current));
                     };
                     current = refreshed;
                 }
@@ -414,139 +514,201 @@ impl TargetClient {
         )))
     }
 
-    /// Idempotently deletes an object from target, stripping any target
-    /// finalizers (`metadata.finalizers` and, for `Namespace`, `spec.finalizers`
-    /// via `/finalize`) so objects deleted on source never remain stuck in
-    /// `Terminating` on target.
+    /// Issues a normal (finalizer-preserving) target `DELETE` pinned to
+    /// `target_uid` so the target object enters the same terminating state as
+    /// a finalizer-held terminating source object (P1-8). Never strips
+    /// finalizers. `404` / uid-precondition `409` are treated as no-ops.
+    pub async fn mark_terminating(
+        &self,
+        obj_ref: &ObjectRef,
+        target_uid: &str,
+    ) -> Result<(), MirrorError> {
+        let opts = DeleteOptions {
+            preconditions: Some(Box::new(Preconditions {
+                uid: Some(target_uid.to_owned()),
+                resource_version: None,
+            })),
+            ..DeleteOptions::default()
+        };
+        match self.client.delete(&self.ctx, obj_ref, &opts).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_not_found() || err.is_conflict() => Ok(()),
+            Err(err) => Err(MirrorError::target_api(
+                &format!("DELETE (mark terminating) {obj_ref:?}"),
+                err,
+            )),
+        }
+    }
+
+    /// Deletes a target object whose source counterpart is CONFIRMED gone
+    /// (watch `DELETED`, `404`-rechecked orphan, or replaced incarnation),
+    /// stripping target finalizers (`metadata.finalizers` and, for
+    /// `Namespace`, `spec.finalizers` via `/finalize`) so it never stalls in
+    /// `Terminating`.
     ///
-    /// Returns `Ok(true)` if the object existed and was deleted, `Ok(false)` if
-    /// already absent (`404 NotFound`).
-    pub async fn delete_object(
+    /// EVERY write is pinned to the exact target incarnation selected by
+    /// `pin`: the `DELETE`s carry a `uid` precondition and the finalizer-strip
+    /// `PUT`s carry the pinned `uid` plus the observed `resourceVersion`. If a
+    /// same-name replacement with a different `uid` appears at any point, the
+    /// delete/strip is aborted and the replacement is left untouched.
+    ///
+    /// Returns `Ok(true)` if the pinned incarnation was removed, `Ok(false)`
+    /// if it was already absent or a different incarnation now holds the name.
+    pub async fn delete_confirmed(
         &self,
         res: &DiscoveredResource,
         namespace: Option<&str>,
         name: &str,
+        pin: DeletePin<'_>,
         metrics: &Arc<MirrorMetrics>,
     ) -> Result<bool, MirrorError> {
         let obj_ref = match namespace {
             Some(ns) if !ns.is_empty() => ObjectRef::namespaced(res.gvr.clone(), ns, name),
             _ => ObjectRef::cluster(res.gvr.clone(), name),
         };
+        let Some(observed) = self.get_json_optional(&obj_ref).await? else {
+            return Ok(false);
+        };
+        let observed_uid = object_uid(&observed).to_owned();
+        let pinned_uid = match pin {
+            DeletePin::TargetUid(uid) => {
+                if uid != observed_uid {
+                    return Ok(false);
+                }
+                observed_uid
+            }
+            DeletePin::SourceUid(src_uid) => {
+                if source_uid_annotation(&observed).is_some_and(|tagged| tagged != src_uid) {
+                    return Ok(false);
+                }
+                observed_uid
+            }
+            DeletePin::Observed => observed_uid,
+        };
         let delete_opts = DeleteOptions {
             grace_period_seconds: Some(0),
             propagation_policy: Some("Orphan".to_owned()),
+            preconditions: Some(Box::new(Preconditions {
+                uid: Some(pinned_uid.clone()),
+                resource_version: None,
+            })),
             ..DeleteOptions::default()
         };
 
-        let existed = match self.client.delete(&self.ctx, &obj_ref, &delete_opts).await {
-            Ok(_) => true,
+        match self.client.delete(&self.ctx, &obj_ref, &delete_opts).await {
+            Ok(_) => {}
             Err(err) if err.is_not_found() => return Ok(false),
+            // uid precondition failed: a replacement holds the name.
+            Err(err) if err.is_conflict() => return Ok(false),
             Err(err) => {
                 return Err(MirrorError::target_api(&format!("DELETE {obj_ref:?}"), err));
             }
-        };
+        }
 
-        // If the object had finalizers, DELETE only set deletionTimestamp.
-        // Strip finalizers and confirm complete removal.
         for _round in 0..MAX_DELETE_ROUNDS {
-            let Some(remaining) = self.get_json_optional(&obj_ref).await? else {
+            match Box::pin(self.strip_round(res, &obj_ref, &pinned_uid, &delete_opts)).await? {
+                StripRound::Gone => {
+                    metrics.deletes_total.inc();
+                    return Ok(true);
+                }
+                StripRound::Replaced => return Ok(false),
+                StripRound::Again => {}
+            }
+        }
+
+        match self.get_json_optional(&obj_ref).await? {
+            None => {
                 metrics.deletes_total.inc();
-                return Ok(existed);
-            };
-            let has_meta_fin = remaining
-                .get("metadata")
-                .and_then(|m| m.get("finalizers"))
+                Ok(true)
+            }
+            Some(obj) if object_uid(&obj) != pinned_uid => Ok(false),
+            Some(_) => Err(MirrorError::codec(format!(
+                "target object {obj_ref:?} remained present after {MAX_DELETE_ROUNDS} finalizer-strip rounds"
+            ))),
+        }
+    }
+
+    /// One uid-pinned finalizer-strip / re-delete round.
+    async fn strip_round(
+        &self,
+        res: &DiscoveredResource,
+        obj_ref: &ObjectRef,
+        pinned_uid: &str,
+        delete_opts: &DeleteOptions,
+    ) -> Result<StripRound, MirrorError> {
+        let Some(remaining) = self.get_json_optional(obj_ref).await? else {
+            return Ok(StripRound::Gone);
+        };
+        if object_uid(&remaining) != pinned_uid {
+            return Ok(StripRound::Replaced);
+        }
+        let has_meta_fin = remaining
+            .get("metadata")
+            .and_then(|m| m.get("finalizers"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_spec_fin = res.has_finalize
+            && remaining
+                .get("spec")
+                .and_then(|s| s.get("finalizers"))
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
-            let has_spec_fin = res.has_finalize
-                && remaining
-                    .get("spec")
-                    .and_then(|s| s.get("finalizers"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
 
-            if has_meta_fin {
-                let cleared = prepare_clear_finalizers(&remaining, res, false)?;
-                let encoded = encode_json_body(&cleared)?;
-                match self
-                    .client
-                    .update(&self.ctx, &obj_ref, encoded, &UpdateOptions::default())
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(err) if err.is_not_found() => {
-                        metrics.deletes_total.inc();
-                        return Ok(existed);
-                    }
-                    Err(err) if err.is_conflict() => continue,
-                    Err(err) => {
-                        return Err(MirrorError::target_api(
-                            &format!("strip metadata.finalizers on {obj_ref:?}"),
-                            err,
-                        ));
-                    }
-                }
-            }
-
-            if has_spec_fin {
-                let Some(latest) = self.get_json_optional(&obj_ref).await? else {
-                    metrics.deletes_total.inc();
-                    return Ok(existed);
-                };
-                let cleared = prepare_clear_finalizers(&latest, res, true)?;
-                let encoded = encode_json_body(&cleared)?;
-                let finalize_sub = Subresource::Custom("finalize".to_owned());
-                match self
-                    .client
-                    .update_subresource(
-                        &self.ctx,
-                        &obj_ref,
-                        &finalize_sub,
-                        encoded,
-                        &UpdateOptions::default(),
-                    )
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(err) if err.is_not_found() => {
-                        metrics.deletes_total.inc();
-                        return Ok(existed);
-                    }
-                    Err(err) if err.is_conflict() => continue,
-                    Err(err) => {
-                        return Err(MirrorError::target_api(
-                            &format!("finalize {obj_ref:?}"),
-                            err,
-                        ));
-                    }
-                }
-            }
-
-            if !has_meta_fin && !has_spec_fin {
-                match self.client.delete(&self.ctx, &obj_ref, &delete_opts).await {
-                    Ok(_) => {}
-                    Err(err) if err.is_not_found() => {
-                        metrics.deletes_total.inc();
-                        return Ok(existed);
-                    }
-                    Err(err) => {
-                        return Err(MirrorError::target_api(
-                            &format!("re-DELETE {obj_ref:?}"),
-                            err,
-                        ));
-                    }
-                }
-            }
+        if has_meta_fin {
+            // `prepare_clear_finalizers` keeps the observed `uid` and
+            // `resourceVersion`, so this PUT can only land on the pinned
+            // incarnation at exactly the observed revision.
+            let cleared = prepare_clear_finalizers(&remaining, res, false)?;
+            let encoded = encode_json_body(&cleared)?;
+            return match self
+                .client
+                .update(&self.ctx, obj_ref, encoded, &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => Ok(StripRound::Again),
+                Err(err) if err.is_not_found() => Ok(StripRound::Gone),
+                Err(err) if err.is_conflict() || err.is_invalid() => Ok(StripRound::Again),
+                Err(err) => Err(MirrorError::target_api(
+                    &format!("strip metadata.finalizers on {obj_ref:?}"),
+                    err,
+                )),
+            };
         }
 
-        if self.get_json_optional(&obj_ref).await?.is_none() {
-            metrics.deletes_total.inc();
-            return Ok(existed);
+        if has_spec_fin {
+            let cleared = prepare_clear_finalizers(&remaining, res, true)?;
+            let encoded = encode_json_body(&cleared)?;
+            let finalize_sub = Subresource::Custom("finalize".to_owned());
+            return match self
+                .client
+                .update_subresource(
+                    &self.ctx,
+                    obj_ref,
+                    &finalize_sub,
+                    encoded,
+                    &UpdateOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => Ok(StripRound::Again),
+                Err(err) if err.is_not_found() => Ok(StripRound::Gone),
+                Err(err) if err.is_conflict() || err.is_invalid() => Ok(StripRound::Again),
+                Err(err) => Err(MirrorError::target_api(
+                    &format!("finalize {obj_ref:?}"),
+                    err,
+                )),
+            };
         }
 
-        Err(MirrorError::codec(format!(
-            "target object {obj_ref:?} remained present after {MAX_DELETE_ROUNDS} finalizer-strip rounds"
-        )))
+        match self.client.delete(&self.ctx, obj_ref, delete_opts).await {
+            Ok(_) => Ok(StripRound::Again),
+            Err(err) if err.is_not_found() => Ok(StripRound::Gone),
+            Err(err) if err.is_conflict() => Ok(StripRound::Replaced),
+            Err(err) => Err(MirrorError::target_api(
+                &format!("re-DELETE {obj_ref:?}"),
+                err,
+            )),
+        }
     }
 
     /// Waits until CRD `name` reports `Established=True` on target and its
@@ -609,6 +771,32 @@ impl TargetClient {
                 })
             })
     }
+}
+
+enum StripRound {
+    Gone,
+    Replaced,
+    Again,
+}
+
+fn is_deleting(obj: &Value) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("deletionTimestamp"))
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+}
+
+/// `true` when `existing` (target) is a stale incarnation of `desired`:
+/// tagged with a different source UID, or terminating on target while the
+/// source object is live.
+fn needs_replacement(desired: &Value, existing: &Value) -> bool {
+    let different_incarnation = match (
+        source_uid_annotation(desired),
+        source_uid_annotation(existing),
+    ) {
+        (Some(want), Some(have)) => want != have,
+        _ => false,
+    };
+    different_incarnation || (is_deleting(existing) && !is_deleting(desired))
 }
 
 /// Checks whether a CRD JSON document has condition `Established` = `"True"`.

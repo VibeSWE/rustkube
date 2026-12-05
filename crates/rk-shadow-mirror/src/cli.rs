@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::discovery::DiscoveryFilter;
-use crate::engine::{DEFAULT_MAX_CONCURRENCY, MirrorConfig};
+use crate::engine::{DEFAULT_LIST_PAGE_LIMIT, DEFAULT_MAX_CONCURRENCY, MirrorConfig};
 use crate::error::MirrorError;
 
 /// Help text printed for `-h` / `--help`.
@@ -28,6 +28,8 @@ Options:
   --include-gvr <pattern>          Include group, group/version, or GVR (overrides defaults)
   --status-addr <ip:port>          Optional HTTP bind address for /healthz, /readyz, /metrics
   --max-concurrency <N>            Max concurrent GVR sync workers (default: 16)
+  --list-page-size <N>             LIST page size (default: 500; halved automatically on
+                                   response-too-large errors down to 1)
   --reconcile-interval-secs <N>    Periodic full relist + prune seconds (default: 300, 0=off)
   -h, --help                       Show this help
 ";
@@ -72,6 +74,7 @@ struct ParseBuilder {
     json_output: bool,
     filter: DiscoveryFilter,
     max_concurrency: usize,
+    list_page_limit: i64,
     reconcile_interval: Option<Duration>,
     status_addr: Option<SocketAddr>,
 }
@@ -80,6 +83,7 @@ struct ParseBuilder {
 pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, MirrorError> {
     let mut b = ParseBuilder {
         max_concurrency: DEFAULT_MAX_CONCURRENCY,
+        list_page_limit: DEFAULT_LIST_PAGE_LIMIT,
         reconcile_interval: MirrorConfig::default().reconcile_interval,
         ..ParseBuilder::default()
     };
@@ -125,6 +129,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, MirrorError> {
         mirror_config: MirrorConfig {
             filter: b.filter,
             max_concurrency: b.max_concurrency,
+            list_page_limit: b.list_page_limit,
             reconcile_interval: b.reconcile_interval,
             status_addr: b.status_addr,
             ..MirrorConfig::default()
@@ -194,6 +199,16 @@ fn apply_flag(
             }
             b.max_concurrency = n;
         }
+        "--list-page-size" => {
+            let val = take_value(args, idx, inline, flag)?;
+            let n: i64 = val.parse().map_err(|e| {
+                MirrorError::config(format!("invalid --list-page-size {val:?}: {e}"))
+            })?;
+            if n < 1 {
+                return Err(MirrorError::config("--list-page-size must be >= 1"));
+            }
+            b.list_page_limit = n;
+        }
         "--reconcile-interval-secs" => {
             let val = take_value(args, idx, inline, flag)?;
             let secs: u64 = val.parse().map_err(|e| {
@@ -255,6 +270,8 @@ mod tests {
             "--include-gvr",
             "events.k8s.io",
             "--max-concurrency=8",
+            "--list-page-size",
+            "25",
             "--reconcile-interval-secs=0",
             "--json",
         ]))
@@ -265,6 +282,7 @@ mod tests {
         assert_eq!(parsed.source_context.as_deref(), Some("k3s"));
         assert!(parsed.json_output);
         assert_eq!(parsed.mirror_config.max_concurrency, 8);
+        assert_eq!(parsed.mirror_config.list_page_limit, 25);
         assert_eq!(parsed.mirror_config.reconcile_interval, None);
         assert!(
             parsed
@@ -292,5 +310,16 @@ mod tests {
         ]))
         .expect_err("mutually exclusive");
         assert!(err.message().contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn rejects_zero_list_page_size() {
+        let err = parse_args(&s(&[
+            "--source-kubeconfig=/tmp/src.yaml",
+            "--target-kubeconfig=/tmp/tgt.yaml",
+            "--list-page-size=0",
+        ]))
+        .expect_err("page size 0 rejected");
+        assert!(err.message().contains("--list-page-size"));
     }
 }

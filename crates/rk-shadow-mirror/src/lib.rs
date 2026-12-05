@@ -46,29 +46,33 @@ pub mod engine;
 pub mod error;
 pub mod metrics;
 pub mod normalize;
+pub mod owners;
+pub mod pager;
 pub mod source;
 pub mod target;
 pub mod verify;
 
 pub use cli::{CliOptions, RunMode, USAGE, parse_args};
 pub use discovery::{
-    DEFAULT_EXCLUDED_PATTERNS, DiscoveredResource, DiscoveryFilter, DiscoverySnapshot, crd_gvr,
-    discover_source, namespace_gvr, resource_from_crd_json,
+    DEFAULT_EXCLUDED_PATTERNS, DiscoveredResource, DiscoveryFailure, DiscoveryFilter,
+    DiscoverySnapshot, GroupResource, crd_gvr, discover_source, group_resource, namespace_gvr,
+    resource_from_crd_json,
 };
 pub use engine::{
     DEFAULT_CRD_ESTABLISHED_TIMEOUT, DEFAULT_LIST_PAGE_LIMIT, DEFAULT_MAX_CONCURRENCY,
-    DEFAULT_RECONCILE_INTERVAL, DEFAULT_WATCH_TIMEOUT_SECS, MirrorConfig, MirrorEngine,
-    MirrorHandle, SyncSummary,
+    DEFAULT_RECONCILE_INTERVAL, DEFAULT_RETRY_INTERVAL, DEFAULT_WATCH_TIMEOUT_SECS, MirrorConfig,
+    MirrorEngine, MirrorHandle, SyncSummary, ensure_distinct_clusters, normalize_endpoint,
 };
 pub use error::{MirrorError, MirrorErrorKind};
 pub use metrics::{MetricsSnapshot, MirrorMetrics, StatusServerHandle, spawn_status_server};
 pub use normalize::{
-    ObjectIdentity, canonicalize_for_compare, diff_json_paths, extract_identity, main_body_equal,
-    prepare_clear_finalizers, prepare_for_create, prepare_for_update, prepare_status_update,
-    status_equal,
+    ObjectIdentity, SOURCE_UID_ANNOTATION, TERMINATING_MARKER, canonicalize_for_compare,
+    diff_json_paths, extract_identity, main_body_equal, prepare_clear_finalizers,
+    prepare_for_create, prepare_for_update, prepare_status_update, status_equal,
 };
+pub use pager::{ListEndpoint, PageChunk, Pager};
 pub use source::{
     DEFAULT_MAX_LIST_PAGES, DEFAULT_MAX_OBJECTS_PER_GVR, ListPage, ListedCollection, ReadOnlySource,
 };
-pub use target::{ApplyOutcome, TargetClient, crd_is_established};
+pub use target::{Applied, ApplyOutcome, DeletePin, TargetClient, crd_is_established};
 pub use verify::{ObjectDiff, ObjectDiffKind, VerifyReport, verify_mirror};

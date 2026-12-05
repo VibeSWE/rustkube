@@ -50,6 +50,10 @@ pub struct MirrorMetrics {
     pub synced_gvrs: Gauge,
     /// Current number of active per-GVR watch tasks.
     pub active_watchers: Gauge,
+    /// Current number of incomplete items (failed discovery group/versions,
+    /// source GVRs missing on target, and CR watchers awaiting retry).
+    /// `/readyz` stays `503` until this is `0`.
+    pub pending_gvrs: Gauge,
     bootstrap_complete: AtomicBool,
 }
 
@@ -82,6 +86,8 @@ pub struct MetricsSnapshot {
     pub synced_gvrs: i64,
     /// Active watcher count.
     pub active_watchers: i64,
+    /// Incomplete discovery / missing-GVR / watcher-retry items.
+    pub pending_gvrs: i64,
 }
 
 impl MirrorMetrics {
@@ -102,6 +108,13 @@ impl MirrorMetrics {
         self.bootstrap_complete.load(Ordering::Acquire)
     }
 
+    /// Ready = bootstrap complete AND every non-excluded GVR discovered,
+    /// served on target, and watched (`pending_gvrs == 0`).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.is_bootstrap_complete() && self.pending_gvrs.get() == 0
+    }
+
     /// Captures a point-in-time snapshot of all counters and gauges.
     #[must_use]
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -119,6 +132,7 @@ impl MirrorMetrics {
             crds_mirrored: self.crds_mirrored.get(),
             synced_gvrs: self.synced_gvrs.get(),
             active_watchers: self.active_watchers.get(),
+            pending_gvrs: self.pending_gvrs.get(),
         }
     }
 
@@ -198,6 +212,12 @@ impl MirrorMetrics {
             "rk_shadow_mirror_active_watchers",
             "Current number of active per-GVR watch tasks.",
             snap.active_watchers,
+        );
+        write_gauge(
+            &mut out,
+            "rk_shadow_mirror_pending_gvrs",
+            "Failed discovery groups, GVRs missing on target, and watchers awaiting retry.",
+            snap.pending_gvrs,
         );
         write_gauge(
             &mut out,
@@ -308,7 +328,7 @@ fn handle_status_request(
             }
         }
         "/readyz" => {
-            let status = if metrics.is_bootstrap_complete() {
+            let status = if metrics.is_ready() {
                 StatusCode::OK
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -318,7 +338,7 @@ fn handle_status_request(
             } else if status == StatusCode::OK {
                 text_response(StatusCode::OK, "ok\n")
             } else {
-                text_response(StatusCode::SERVICE_UNAVAILABLE, "bootstrapping\n")
+                text_response(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
             }
         }
         "/metrics" => {

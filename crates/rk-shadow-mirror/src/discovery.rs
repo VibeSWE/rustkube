@@ -2,7 +2,7 @@
 //! `/apis/<group>/<version>`), preferred-version deduplication, and GVR
 //! filtering.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rk_client_api::GroupVersionResource;
 use serde_json::Value;
@@ -68,6 +68,21 @@ impl DiscoveredResource {
     }
 }
 
+/// One `/apis/<group>/<version>` discovery document that could not be
+/// fetched for a non-excluded group/version (P1-2): never silently dropped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveryFailure {
+    /// `<group>/<version>` that failed.
+    pub group_version: String,
+    /// Diagnostic error message.
+    pub reason: String,
+}
+
+/// `(group, resource)` identity of a mirrored collection — the single key
+/// used for watchers so at most ONE writer exists per collection regardless
+/// of version (P1-4).
+pub type GroupResource = (String, String);
+
 /// Result of running full cluster discovery on a Kubernetes API server.
 #[derive(Clone, Debug, Default)]
 pub struct DiscoverySnapshot {
@@ -77,8 +92,12 @@ pub struct DiscoverySnapshot {
     pub namespaces: Option<DiscoveredResource>,
     /// All remaining mirrorable resources (cluster-scoped and namespaced,
     /// built-ins and custom resources), deduplicated by `(group, resource)`
-    /// preferring each group's `preferredVersion`.
+    /// preferring each group's `preferredVersion` (custom resources are then
+    /// re-pinned to their CRD's storage version by
+    /// [`DiscoverySnapshot::apply_crd_version_policy`]).
     pub resources: Vec<DiscoveredResource>,
+    /// Non-excluded group/versions whose discovery document failed.
+    pub failures: Vec<DiscoveryFailure>,
 }
 
 impl DiscoverySnapshot {
@@ -98,6 +117,43 @@ impl DiscoverySnapshot {
         }
         out.extend(self.resources.iter().cloned());
         out
+    }
+
+    /// Re-pins every custom resource collection to the version selected by
+    /// [`resource_from_crd_json`] (storage version when served), the ONE
+    /// version policy used by bootstrap, live CRD events, 410 recovery, and
+    /// the verifier (P1-4).
+    pub fn apply_crd_version_policy(&mut self, crds: &[Value], filter: &DiscoveryFilter) {
+        let mut by_gr: BTreeMap<GroupResource, DiscoveredResource> = BTreeMap::new();
+        for crd in crds {
+            if let Some(res) = resource_from_crd_json(crd) {
+                by_gr.insert(group_resource(&res), res);
+            }
+        }
+        let mut out = Vec::with_capacity(self.resources.len());
+        for res in self.resources.drain(..) {
+            match by_gr.get(&group_resource(&res)) {
+                Some(pinned) if filter.is_excluded(&pinned.gvr) => {}
+                Some(pinned) => out.push(pinned.clone()),
+                None => out.push(res),
+            }
+        }
+        out.sort_by(|a, b| {
+            a.namespaced
+                .cmp(&b.namespaced)
+                .then_with(|| a.gvr.cmp(&b.gvr))
+        });
+        self.resources = out;
+    }
+
+    /// `(group, kind)` -> resource index used to resolve `ownerReferences`.
+    #[must_use]
+    pub fn kind_index(&self) -> BTreeMap<(String, String), DiscoveredResource> {
+        self.all_phased()
+            .into_iter()
+            .filter(|r| !r.kind.is_empty())
+            .map(|r| ((r.gvr.group.clone(), r.kind.clone()), r))
+            .collect()
     }
 
     /// Set of served `(group, version, resource)` keys across all phases.
@@ -165,6 +221,23 @@ impl DiscoveryFilter {
         self.matches_any(&self.excludes, gvr)
     }
 
+    /// `true` when EVERY resource of `<group>/<version>` is excluded (the
+    /// group or group/version is excluded and no include pattern reaches
+    /// into it), so a discovery failure there is deliberately optional.
+    #[must_use]
+    pub fn excludes_group_version(&self, group: &str, version: &str) -> bool {
+        let gv = format!("{group}/{version}");
+        let group_prefix = format!("{group}/");
+        let included = self
+            .includes
+            .iter()
+            .any(|p| p == group || p.starts_with(&group_prefix));
+        if included {
+            return false;
+        }
+        self.excludes.contains(group) || self.excludes.contains(&gv)
+    }
+
     fn matches_any(&self, patterns: &BTreeSet<String>, gvr: &GroupVersionResource) -> bool {
         let full = gvr.to_string();
         if patterns.contains(&full) {
@@ -230,10 +303,20 @@ pub async fn discover_source(
             let ordered_versions = ordered_group_versions(group_val);
             for version in ordered_versions {
                 let path = format!("/apis/{group_name}/{version}");
-                let Ok(doc) = source.get_discovery_json(&path).await else {
-                    // An unavailable aggregated APIService group (e.g. metrics.k8s.io
-                    // when metrics-server is down) must not abort cluster discovery.
-                    continue;
+                let doc = match source.get_discovery_json(&path).await {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        // An unavailable group must not abort cluster discovery,
+                        // but it is RECORDED (never silently dropped) unless the
+                        // group/version is deliberately excluded.
+                        if !filter.excludes_group_version(group_name, &version) {
+                            snapshot.failures.push(DiscoveryFailure {
+                                group_version: format!("{group_name}/{version}"),
+                                reason: err.to_string(),
+                            });
+                        }
+                        continue;
+                    }
                 };
                 ingest_resource_list(
                     group_name,
@@ -381,6 +464,12 @@ fn ingest_resource_list(
     }
 }
 
+/// `(group, resource)` watcher key of `res`.
+#[must_use]
+pub fn group_resource(res: &DiscoveredResource) -> GroupResource {
+    (res.gvr.group.clone(), res.gvr.resource.clone())
+}
+
 /// Derives the preferred mirrorable [`DiscoveredResource`] directly from a
 /// `CustomResourceDefinition` JSON object (used when a CRD is added dynamically
 /// during live watch).
@@ -493,6 +582,39 @@ mod tests {
         assert!(first.has_status);
         assert_eq!(second.gvr.resource, "legacycerts");
         assert_eq!(second.gvr.version, "v1beta1");
+    }
+
+    #[test]
+    fn excluded_group_versions_are_optional() {
+        let mut filter = DiscoveryFilter::default();
+        assert!(filter.excludes_group_version("metrics.k8s.io", "v1beta1"));
+        assert!(!filter.excludes_group_version("cert-manager.io", "v1"));
+        filter.include("metrics.k8s.io/v1beta1/pods");
+        assert!(!filter.excludes_group_version("metrics.k8s.io", "v1beta1"));
+    }
+
+    #[test]
+    fn crd_version_policy_pins_storage_version() {
+        let filter = DiscoveryFilter::default();
+        let mut snap = DiscoverySnapshot::default();
+        snap.resources.push(crate::discovery::DiscoveredResource {
+            gvr: GroupVersionResource::new("example.io", "v1", "widgets"),
+            kind: "Widget".to_owned(),
+            namespaced: true,
+            has_status: false,
+            has_finalize: false,
+        });
+        let crd = json!({"spec": {"group": "example.io", "scope": "Namespaced",
+        "names": {"plural": "widgets", "kind": "Widget"},
+        "versions": [
+            {"name": "v1", "served": true, "storage": false},
+            {"name": "v1beta1", "served": true, "storage": true, "subresources": {"status": {}}}
+        ]}});
+        snap.apply_crd_version_policy(&[crd], &filter);
+        assert_eq!(snap.resources.len(), 1);
+        let only = snap.resources.first().expect("one resource");
+        assert_eq!(only.gvr.version, "v1beta1");
+        assert!(only.has_status);
     }
 
     #[test]

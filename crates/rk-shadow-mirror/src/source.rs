@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::error::MirrorError;
 use crate::metrics::MirrorMetrics;
+use crate::pager::{ListEndpoint, Pager};
 
 /// Maximum number of list continuation pages fetched for one GVR snapshot.
 pub const DEFAULT_MAX_LIST_PAGES: usize = 2_000;
@@ -181,6 +182,25 @@ impl ReadOnlySource {
             .map_err(|e| MirrorError::codec(format!("decode object JSON {target:?}: {e}")))
     }
 
+    /// Issues a strict `GET` for a single object, returning `Ok(None)` on
+    /// `404 NotFound` (used for orphan-prune rechecks and cluster identity).
+    pub async fn get_json_optional(
+        &self,
+        target: &ObjectRef,
+    ) -> Result<Option<Value>, MirrorError> {
+        match self.get_json(target).await {
+            Ok(v) => Ok(Some(v)),
+            Err(err)
+                if err
+                    .client_error()
+                    .is_some_and(rk_client_api::ClientError::is_not_found) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Issues a strict `GET` list page for `gvr` across all namespaces (or cluster scope).
     pub async fn list_page_json(
         &self,
@@ -208,45 +228,20 @@ impl ReadOnlySource {
     }
 
     /// Fetches all pages of `gvr` via paginated `GET` requests with bounded
-    /// memory (`max_objects`) and page (`max_pages`) caps.
+    /// memory (`max_objects`) and adaptive page halving on response-too-large
+    /// errors (see [`crate::pager::Pager`]).
     pub async fn list_all_json(
         &self,
         gvr: &GroupVersionResource,
         page_limit: i64,
         max_objects: usize,
     ) -> Result<ListedCollection, MirrorError> {
-        let mut all_items = Vec::new();
-        let mut first_rv = String::new();
-        let mut continue_token = String::new();
-
-        for page_idx in 0..DEFAULT_MAX_LIST_PAGES {
-            let opts = ListOptions {
-                limit: page_limit.max(0),
-                continue_: continue_token,
-                ..ListOptions::default()
-            };
-            let page = self.list_page_json(gvr, &opts).await?;
-            if page_idx == 0 {
-                first_rv = page.resource_version;
-            }
-            if all_items.len().saturating_add(page.items.len()) > max_objects {
-                return Err(MirrorError::codec(format!(
-                    "source list for {gvr} exceeded max_objects cap ({max_objects})"
-                )));
-            }
-            all_items.extend(page.items);
-            if page.continue_token.is_empty() {
-                return Ok(ListedCollection {
-                    resource_version: first_rv,
-                    items: all_items,
-                });
-            }
-            continue_token = page.continue_token;
-        }
-
-        Err(MirrorError::codec(format!(
-            "source list for {gvr} exceeded max page cap ({DEFAULT_MAX_LIST_PAGES})"
-        )))
+        let pager = Pager::new(ListEndpoint::Source(self), gvr, page_limit, max_objects);
+        let (resource_version, items) = Box::pin(pager.collect_all()).await?;
+        Ok(ListedCollection {
+            resource_version,
+            items,
+        })
     }
 
     /// Opens a strict `GET` watch stream for `gvr` starting at `resource_version`

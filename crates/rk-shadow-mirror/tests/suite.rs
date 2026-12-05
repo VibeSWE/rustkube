@@ -19,9 +19,12 @@
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity, clippy::panic)]
 
 use core::convert::Infallible;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use core::time::Duration;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -186,6 +189,13 @@ impl TestCluster {
     }
 }
 
+fn uid_of(obj: &Value) -> String {
+    obj.pointer("/metadata/uid")
+        .and_then(Value::as_str)
+        .expect("object uid")
+        .to_owned()
+}
+
 fn set_field(val: &mut Value, key: &str, new_val: Value) {
     if let Some(map) = val.as_object_mut() {
         map.insert(key.to_owned(), new_val);
@@ -205,48 +215,98 @@ fn obj_ref(gvr: GroupVersionResource, namespace: Option<&str>, name: &str) -> Ob
     }
 }
 
-/// Strict HTTP write-tripwire proxy placed in front of the source cluster.
+/// Async hook run by the proxy right after forwarding a matching `DELETE`.
+type DeleteHook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// Fault-injection rule: requests whose PATH (query stripped) equals `path`
+/// (and whose watch-ness matches) get `status` while `remaining > 0`.
+struct Fault {
+    path: String,
+    watch: bool,
+    remaining: usize,
+    status: u16,
+}
+
+/// Oversize rule: non-watch LISTs of `path` with `limit` absent/0 or above
+/// `max_limit` get `413` (only for `continue` pages when `only_continue`).
+struct Oversize {
+    path: String,
+    max_limit: i64,
+    only_continue: bool,
+}
+
+#[derive(Default)]
+struct ProxyState {
+    tripwire: bool,
+    get_count: AtomicUsize,
+    non_get_violations: AtomicUsize,
+    violation_log: Mutex<Vec<String>>,
+    request_log: Mutex<Vec<String>>,
+    inject_410_path: Mutex<Option<String>>,
+    injected_410_count: AtomicUsize,
+    blackout: Mutex<Option<String>>,
+    blackout_hits: AtomicUsize,
+    faults: Mutex<Vec<Fault>>,
+    fault_hits: AtomicUsize,
+    oversize: Mutex<Option<Oversize>>,
+    oversize_hits: AtomicUsize,
+    delay_once: Mutex<Option<(String, Duration)>>,
+    delay_started: AtomicUsize,
+    delay_done: AtomicUsize,
+    delete_hook: Mutex<Option<(String, DeleteHook)>>,
+    delete_hook_fired: AtomicUsize,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ProxyState {
+    fn blackout_matches(&self, pq: &str) -> bool {
+        lock(&self.blackout)
+            .as_deref()
+            .is_some_and(|needle| pq.contains(needle))
+    }
+}
+
+/// HTTP proxy placed in front of a test cluster.
 ///
-/// Any non-GET request increments `non_get_violations` and returns `403`.
-/// Also supports one-shot `410 Gone` watch fault injection for a target path
-/// substring to exercise `410 Gone` relist + orphan pruning end-to-end.
+/// In tripwire mode (source) any non-GET request increments
+/// `non_get_violations` and returns `403`. Supports one-shot and persistent
+/// (`blackout`: cut live watch streams + `410` new watches) `410 Gone`
+/// injection, per-path `503`/`500` faults, delayed responses, `413` oversize
+/// list rejection, and post-`DELETE` hooks.
 struct SourceTripwireProxy {
     url: String,
-    get_count: Arc<AtomicUsize>,
-    non_get_violations: Arc<AtomicUsize>,
-    violation_log: Arc<Mutex<Vec<String>>>,
-    inject_410_path: Arc<Mutex<Option<String>>>,
-    injected_410_count: Arc<AtomicUsize>,
-    block_watch_once: Arc<AtomicBool>,
+    state: Arc<ProxyState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
 
 impl SourceTripwireProxy {
     async fn start(upstream_url: &str) -> Self {
+        Self::start_with(upstream_url, true).await
+    }
+
+    async fn start_passthrough(upstream_url: &str) -> Self {
+        Self::start_with(upstream_url, false).await
+    }
+
+    async fn start_with(upstream_url: &str, tripwire: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind tripwire proxy");
         let local_addr = listener.local_addr().expect("proxy addr");
-        let get_count = Arc::new(AtomicUsize::new(0));
-        let non_get_violations = Arc::new(AtomicUsize::new(0));
-        let violation_log = Arc::new(Mutex::new(Vec::new()));
-        let inject_410_path = Arc::new(Mutex::new(None));
-        let injected_410_count = Arc::new(AtomicUsize::new(0));
-        let block_watch_once = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(ProxyState {
+            tripwire,
+            ..ProxyState::default()
+        });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-
         let upstream = upstream_url.to_owned();
         let client: HyperClient<HttpConnector, Incoming> =
             HyperClient::builder(TokioExecutor::new()).build_http();
 
-        let gc = Arc::clone(&get_count);
-        let ng = Arc::clone(&non_get_violations);
-        let vlog = Arc::clone(&violation_log);
-        let i410 = Arc::clone(&inject_410_path);
-        let i410_cnt = Arc::clone(&injected_410_count);
-        let bwo = Arc::clone(&block_watch_once);
-
+        let st = Arc::clone(&state);
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -255,28 +315,15 @@ impl SourceTripwireProxy {
                         let Ok((stream, _)) = accepted else { break; };
                         let upstream_c = upstream.clone();
                         let client_c = client.clone();
-                        let gc_c = Arc::clone(&gc);
-                        let ng_c = Arc::clone(&ng);
-                        let vlog_c = Arc::clone(&vlog);
-                        let i410_c = Arc::clone(&i410);
-                        let i410_cnt_c = Arc::clone(&i410_cnt);
-                        let bwo_c = Arc::clone(&bwo);
-
+                        let st_c = Arc::clone(&st);
                         drop(tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let up = upstream_c.clone();
                                 let cl = client_c.clone();
-                                let gc = Arc::clone(&gc_c);
-                                let ng = Arc::clone(&ng_c);
-                                let vl = Arc::clone(&vlog_c);
-                                let i410 = Arc::clone(&i410_c);
-                                let i410_cnt = Arc::clone(&i410_cnt_c);
-                                let bwo = Arc::clone(&bwo_c);
+                                let st = Arc::clone(&st_c);
                                 async move {
-                                    Ok::<_, Infallible>(
-                                        proxy_request(req, &up, &cl, &gc, &ng, &vl, &i410, &i410_cnt, &bwo).await,
-                                    )
+                                    Ok::<_, Infallible>(proxy_request(req, &up, &cl, &st).await)
                                 }
                             });
                             drop(
@@ -292,42 +339,104 @@ impl SourceTripwireProxy {
 
         Self {
             url: format!("http://{local_addr}"),
-            get_count,
-            non_get_violations,
-            violation_log,
-            inject_410_path,
-            injected_410_count,
-            block_watch_once,
+            state,
             shutdown_tx: Some(shutdown_tx),
             task,
         }
     }
 
     fn get_requests(&self) -> usize {
-        self.get_count.load(Ordering::SeqCst)
+        self.state.get_count.load(Ordering::SeqCst)
     }
 
     fn non_get_violations(&self) -> usize {
-        self.non_get_violations.load(Ordering::SeqCst)
+        self.state.non_get_violations.load(Ordering::SeqCst)
     }
 
     fn violations(&self) -> Vec<String> {
-        self.violation_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.state.violation_log).clone()
+    }
+
+    fn requests(&self) -> Vec<String> {
+        lock(&self.state.request_log).clone()
     }
 
     fn arm_410_watch(&self, path_substring: &str) {
-        *self
-            .inject_410_path
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(path_substring.to_owned());
-        self.block_watch_once.store(true, Ordering::SeqCst);
+        *lock(&self.state.inject_410_path) = Some(path_substring.to_owned());
     }
 
     fn injected_410_count(&self) -> usize {
-        self.injected_410_count.load(Ordering::SeqCst)
+        self.state.injected_410_count.load(Ordering::SeqCst)
+    }
+
+    /// Persistent watch blackout for `needle`: live matching watch streams
+    /// are cut (no further frames forwarded) and new matching watches get
+    /// `410 Gone` until [`Self::clear_blackout`].
+    fn set_blackout(&self, needle: &str) {
+        *lock(&self.state.blackout) = Some(needle.to_owned());
+    }
+
+    fn clear_blackout(&self) {
+        *lock(&self.state.blackout) = None;
+    }
+
+    fn blackout_hits(&self) -> usize {
+        self.state.blackout_hits.load(Ordering::SeqCst)
+    }
+
+    fn add_fault(&self, path: &str, watch: bool, remaining: usize, status: u16) {
+        lock(&self.state.faults).push(Fault {
+            path: path.to_owned(),
+            watch,
+            remaining,
+            status,
+        });
+    }
+
+    fn clear_faults(&self) {
+        lock(&self.state.faults).clear();
+    }
+
+    fn fault_hits(&self) -> usize {
+        self.state.fault_hits.load(Ordering::SeqCst)
+    }
+
+    fn set_oversize(&self, path: &str, max_limit: i64, only_continue: bool) {
+        *lock(&self.state.oversize) = Some(Oversize {
+            path: path.to_owned(),
+            max_limit,
+            only_continue,
+        });
+    }
+
+    fn clear_oversize(&self) {
+        *lock(&self.state.oversize) = None;
+    }
+
+    fn oversize_hits(&self) -> usize {
+        self.state.oversize_hits.load(Ordering::SeqCst)
+    }
+
+    /// Delays the next non-watch GET of exactly `path` by `delay` AFTER the
+    /// upstream response was obtained (stale snapshot delivered late).
+    fn delay_next_list(&self, path: &str, delay: Duration) {
+        *lock(&self.state.delay_once) = Some((path.to_owned(), delay));
+    }
+
+    fn delay_started(&self) -> usize {
+        self.state.delay_started.load(Ordering::SeqCst)
+    }
+
+    fn delay_done(&self) -> usize {
+        self.state.delay_done.load(Ordering::SeqCst)
+    }
+
+    fn on_next_delete(&self, path: &str, hook: DeleteHook) {
+        *lock(&self.state.delete_hook) = Some((path.to_owned(), hook));
+    }
+
+    fn delete_hook_fired(&self) -> usize {
+        self.state.delete_hook_fired.load(Ordering::SeqCst)
     }
 
     async fn shutdown(mut self) {
@@ -338,73 +447,135 @@ impl SourceTripwireProxy {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+type ProxyBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
+
+/// Watch response body that stops forwarding frames once a blackout covering
+/// its request is armed (simulates a dropped connection that loses events).
+struct CuttableBody {
+    inner: ProxyBody,
+    state: Arc<ProxyState>,
+    pq: String,
+}
+
+impl http_body::Body for CuttableBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, hyper::Error>>> {
+        if self.state.blackout_matches(&self.pq) {
+            self.state.blackout_hits.fetch_add(1, Ordering::SeqCst);
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+}
+
+fn status_json(code: u16, reason: &str, message: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Status",
+        "status": "Failure",
+        "message": message,
+        "reason": reason,
+        "code": code
+    })
+}
+
+fn query_param<'a>(pq: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = pq.split_once('?')?;
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+/// Returns an injected response for GET `pq` if any rule matches.
+fn injected_get_response(state: &ProxyState, path: &str, pq: &str) -> Option<Response<ProxyBody>> {
+    let is_watch = pq.contains("watch=true");
+    if is_watch {
+        let one_shot = {
+            let mut guard = lock(&state.inject_410_path);
+            if guard.as_deref().is_some_and(|needle| pq.contains(needle)) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if one_shot || state.blackout_matches(pq) {
+            state.injected_410_count.fetch_add(1, Ordering::SeqCst);
+            let gone = status_json(
+                410,
+                "Expired",
+                "too old resource version: injected 410 Gone",
+            );
+            return Some(boxed_json_response(StatusCode::GONE, &gone));
+        }
+    }
+    {
+        let mut faults = lock(&state.faults);
+        if let Some(f) = faults
+            .iter_mut()
+            .find(|f| f.path == path && f.watch == is_watch && f.remaining > 0)
+        {
+            f.remaining -= 1;
+            state.fault_hits.fetch_add(1, Ordering::SeqCst);
+            let code = StatusCode::from_u16(f.status).expect("valid status");
+            let body = status_json(f.status, "ServiceUnavailable", "injected fault");
+            return Some(boxed_json_response(code, &body));
+        }
+    }
+    if !is_watch {
+        let guard = lock(&state.oversize);
+        if let Some(rule) = guard.as_ref().filter(|r| r.path == path) {
+            let limit: i64 = query_param(pq, "limit")
+                .and_then(|l| l.parse().ok())
+                .unwrap_or(0);
+            let has_continue = query_param(pq, "continue").is_some_and(|c| !c.is_empty());
+            let too_big = limit <= 0 || limit > rule.max_limit;
+            if too_big && (!rule.only_continue || has_continue) {
+                state.oversize_hits.fetch_add(1, Ordering::SeqCst);
+                let body = status_json(413, "RequestEntityTooLarge", "response too large");
+                return Some(boxed_json_response(StatusCode::PAYLOAD_TOO_LARGE, &body));
+            }
+        }
+    }
+    None
+}
+
 async fn proxy_request(
     mut req: Request<Incoming>,
     upstream_base: &str,
     client: &HyperClient<HttpConnector, Incoming>,
-    get_count: &AtomicUsize,
-    non_get_violations: &AtomicUsize,
-    violation_log: &Mutex<Vec<String>>,
-    inject_410_path: &Mutex<Option<String>>,
-    injected_410_count: &AtomicUsize,
-    block_watch_once: &AtomicBool,
-) -> Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>> {
+    state: &Arc<ProxyState>,
+) -> Response<ProxyBody> {
     let method = req.method().clone();
+    let path = req.uri().path().to_owned();
     let pq = req
         .uri()
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str)
         .to_owned();
+    lock(&state.request_log).push(format!("{method} {pq}"));
 
-    if method != Method::GET {
-        non_get_violations.fetch_add(1, Ordering::SeqCst);
-        violation_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(format!("{method} {pq}"));
-        let status_body = json!({
-            "apiVersion": "v1",
-            "kind": "Status",
-            "status": "Failure",
-            "message": format!("WRITE TRIPWIRE TRIGGERED: {method} {pq}"),
-            "reason": "Forbidden",
-            "code": 403
-        });
-        return boxed_json_response(StatusCode::FORBIDDEN, &status_body);
+    if state.tripwire && method != Method::GET {
+        state.non_get_violations.fetch_add(1, Ordering::SeqCst);
+        lock(&state.violation_log).push(format!("{method} {pq}"));
+        let body = status_json(
+            403,
+            "Forbidden",
+            &format!("WRITE TRIPWIRE TRIGGERED: {method} {pq}"),
+        );
+        return boxed_json_response(StatusCode::FORBIDDEN, &body);
     }
 
-    get_count.fetch_add(1, Ordering::SeqCst);
-
-    // Optional one-shot 410 Gone watch fault injection.
-    if pq.contains("watch=true") && block_watch_once.load(Ordering::SeqCst) {
-        let should_inject = {
-            let mut guard = inject_410_path
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(needle) = guard.as_deref() {
-                if pq.contains(needle) {
-                    *guard = None;
-                    block_watch_once.store(false, Ordering::SeqCst);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if should_inject {
-            injected_410_count.fetch_add(1, Ordering::SeqCst);
-            let gone = json!({
-                "apiVersion": "v1",
-                "kind": "Status",
-                "status": "Failure",
-                "message": "too old resource version: injected 410 Gone",
-                "reason": "Expired",
-                "code": 410
-            });
-            return boxed_json_response(StatusCode::GONE, &gone);
+    if method == Method::GET {
+        state.get_count.fetch_add(1, Ordering::SeqCst);
+        if let Some(resp) = injected_get_response(state, &path, &pq) {
+            return resp;
         }
     }
 
@@ -414,26 +585,73 @@ async fn proxy_request(
     *req.uri_mut() = upstream_uri;
     req.headers_mut().remove(http::header::HOST);
 
-    match client.request(req).await {
+    let resp = match client.request(req).await {
         Ok(resp) => resp.map(http_body_util::BodyExt::boxed),
         Err(err) => {
-            let body = json!({
-                "apiVersion": "v1",
-                "kind": "Status",
-                "status": "Failure",
-                "message": format!("proxy upstream error: {err}"),
-                "reason": "InternalError",
-                "code": 502
-            });
-            boxed_json_response(StatusCode::BAD_GATEWAY, &body)
+            let body = status_json(
+                502,
+                "InternalError",
+                &format!("proxy upstream error: {err}"),
+            );
+            return boxed_json_response(StatusCode::BAD_GATEWAY, &body);
+        }
+    };
+
+    if method == Method::DELETE {
+        let hook = {
+            let mut guard = lock(&state.delete_hook);
+            if guard.as_ref().is_some_and(|(p, _)| *p == path) {
+                guard.take().map(|(_, h)| h)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = hook {
+            hook().await;
+            state.delete_hook_fired.fetch_add(1, Ordering::SeqCst);
         }
     }
+
+    if method == Method::GET && !pq.contains("watch=true") {
+        let delay = {
+            let mut guard = lock(&state.delay_once);
+            if guard.as_ref().is_some_and(|(p, _)| *p == path) {
+                guard.take().map(|(_, d)| d)
+            } else {
+                None
+            }
+        };
+        if let Some(delay) = delay {
+            // Buffer the (stale) upstream snapshot, then deliver it late.
+            let (parts, body) = resp.into_parts();
+            let bytes = body
+                .collect()
+                .await
+                .map(http_body_util::Collected::to_bytes);
+            state.delay_started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            state.delay_done.fetch_add(1, Ordering::SeqCst);
+            let bytes = bytes.unwrap_or_default();
+            let body = Full::new(bytes)
+                .map_err(|never: Infallible| match never {})
+                .boxed();
+            return Response::from_parts(parts, body);
+        }
+    }
+
+    if pq.contains("watch=true") {
+        let (parts, inner) = resp.into_parts();
+        let body = CuttableBody {
+            inner,
+            state: Arc::clone(state),
+            pq,
+        };
+        return Response::from_parts(parts, body.boxed());
+    }
+    resp
 }
 
-fn boxed_json_response(
-    status: StatusCode,
-    val: &Value,
-) -> Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>> {
+fn boxed_json_response(status: StatusCode, val: &Value) -> Response<ProxyBody> {
     let bytes = serde_json::to_vec(val).expect("serialize status");
     let body = Full::new(Bytes::from(bytes))
         .map_err(|never: Infallible| match never {})
@@ -790,8 +1008,9 @@ async fn seed_builtins_and_28_crds(source: &TestCluster) {
 
     // 1. Namespaces
     let ns_gvr = GroupVersionResource::core_v1("namespaces");
+    let mut app_prod_uid = String::new();
     for ns in ["default", "app-prod", "monitoring"] {
-        let _ = source
+        let created = source
             .create_json(
                 ns_gvr.clone(),
                 None,
@@ -802,6 +1021,9 @@ async fn seed_builtins_and_28_crds(source: &TestCluster) {
                 }),
             )
             .await;
+        if ns == "app-prod" {
+            app_prod_uid = uid_of(&created);
+        }
     }
 
     // 2. Built-in resources
@@ -822,7 +1044,7 @@ async fn seed_builtins_and_28_crds(source: &TestCluster) {
                         "apiVersion": "v1",
                         "kind": "Namespace",
                         "name": "app-prod",
-                        "uid": "11111111-1111-1111-1111-111111111111"
+                        "uid": app_prod_uid
                     }]
                 },
                 "data": {"mode": "v1", "region": "us-central"}
@@ -1794,4 +2016,1255 @@ users:
   user: {{}}
 "#
     )
+}
+
+// ---------------------------------------------------------------------------
+// Astra R1 regression tests (P1-1 .. P1-10, P2-4)
+// ---------------------------------------------------------------------------
+
+fn ro_source(url: &str) -> ReadOnlySource {
+    ReadOnlySource::from_config(RemoteClientConfig::new(url).expect("source cfg"))
+        .expect("ro source")
+}
+
+fn target_client(url: &str) -> TargetClient {
+    TargetClient::from_config(RemoteClientConfig::new(url).expect("target cfg"))
+        .expect("target client")
+}
+
+fn fast_cfg() -> MirrorConfig {
+    MirrorConfig {
+        watch_timeout_seconds: Some(1),
+        reconcile_interval: None,
+        retry_interval: Duration::from_millis(100),
+        backoff: BackoffConfig {
+            initial: Duration::from_millis(20),
+            max: Duration::from_millis(100),
+            ..BackoffConfig::default()
+        },
+        ..MirrorConfig::default()
+    }
+}
+
+async fn verify_now(src: &ReadOnlySource, tgt: &TargetClient) -> rk_shadow_mirror::VerifyReport {
+    verify_mirror(src, tgt, &DiscoveryFilter::default(), 500, 100_000)
+        .await
+        .expect("verify")
+}
+
+async fn assert_verify_equal(src: &ReadOnlySource, tgt: &TargetClient, label: &str) {
+    let mut last = verify_now(src, tgt).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !last.is_equal() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        last = verify_now(src, tgt).await;
+    }
+    assert!(last.is_equal(), "{label}: verify drift:\n{last}");
+}
+
+async fn create_ns(cluster: &TestCluster, name: &str) -> Value {
+    cluster
+        .create_json(
+            GroupVersionResource::core_v1("namespaces"),
+            None,
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}}),
+        )
+        .await
+}
+
+async fn create_cm(cluster: &TestCluster, ns: &str, name: &str, extra_meta: Value) -> Value {
+    let mut meta = json!({"name": name, "namespace": ns});
+    if let (Some(m), Some(extra)) = (meta.as_object_mut(), extra_meta.as_object()) {
+        for (k, v) in extra {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    cluster
+        .create_json(
+            GroupVersionResource::core_v1("configmaps"),
+            Some(ns),
+            &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta, "data": {"k": name}}),
+        )
+        .await
+}
+
+fn crd_gvr_t() -> GroupVersionResource {
+    GroupVersionResource::new("apiextensions.k8s.io", "v1", "customresourcedefinitions")
+}
+
+fn cm_resource() -> rk_shadow_mirror::DiscoveredResource {
+    rk_shadow_mirror::DiscoveredResource {
+        gvr: GroupVersionResource::core_v1("configmaps"),
+        kind: "ConfigMap".to_owned(),
+        namespaced: true,
+        has_status: false,
+        has_finalize: false,
+    }
+}
+
+// P1-1 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_1_same_cluster_guard_refuses_identical_and_aliased_endpoints() {
+    let cluster = TestCluster::start().await;
+    let _ = create_ns(&cluster, "kube-system").await;
+    let _ = create_ns(&cluster, "default").await;
+    let _ = create_cm(&cluster, "default", "precious", json!({})).await;
+    let proxy_a = SourceTripwireProxy::start(&cluster.url).await;
+    let proxy_b = SourceTripwireProxy::start(&cluster.url).await;
+
+    // (a) identical normalized endpoint (trailing slash / localhost alias).
+    let port = proxy_a.url.rsplit(':').next().expect("port").to_owned();
+    for tgt_url in [
+        format!("{}/", proxy_a.url),
+        format!("http://localhost:{port}"),
+    ] {
+        let engine =
+            MirrorEngine::new(ro_source(&proxy_a.url), target_client(&tgt_url), fast_cfg());
+        let err = engine
+            .sync_once()
+            .await
+            .expect_err("identical endpoint refused");
+        assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::SameCluster);
+        let engine =
+            MirrorEngine::new(ro_source(&proxy_a.url), target_client(&tgt_url), fast_cfg());
+        let err = engine
+            .start()
+            .await
+            .err()
+            .expect("identical endpoint refused");
+        assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::SameCluster);
+    }
+
+    // (b) aliased endpoint: a second proxy to the SAME cluster (same
+    // kube-system UID) at a different address.
+    let engine = MirrorEngine::new(
+        ro_source(&proxy_a.url),
+        target_client(&proxy_b.url),
+        fast_cfg(),
+    );
+    let err = engine
+        .sync_once()
+        .await
+        .expect_err("aliased cluster refused");
+    assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::SameCluster);
+    assert!(err.message().contains("kube-system"), "{err}");
+    let engine = MirrorEngine::new(
+        ro_source(&proxy_a.url),
+        target_client(&proxy_b.url),
+        fast_cfg(),
+    );
+    let err = engine.start().await.err().expect("aliased cluster refused");
+    assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::SameCluster);
+
+    // ZERO non-GET requests reached the cluster through either endpoint.
+    assert_eq!(
+        proxy_a.non_get_violations(),
+        0,
+        "{:?}",
+        proxy_a.violations()
+    );
+    assert_eq!(
+        proxy_b.non_get_violations(),
+        0,
+        "{:?}",
+        proxy_b.violations()
+    );
+    assert!(
+        cluster
+            .get_json(
+                GroupVersionResource::core_v1("configmaps"),
+                Some("default"),
+                "precious"
+            )
+            .await
+            .is_some()
+    );
+    proxy_a.shutdown().await;
+    proxy_b.shutdown().await;
+}
+
+// P1-2 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_2_discovery_failure_fails_verify_and_once_and_withholds_readiness() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let widgets = CrdSpecDef {
+        group: "example.io",
+        plural: "widgets",
+        singular: "widget",
+        kind: "Widget",
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: false,
+    };
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&widgets))
+        .await;
+    let widget_gvr = GroupVersionResource::new("example.io", "v1", "widgets");
+    wait_until(Duration::from_secs(10), || async {
+        source
+            .admin
+            .get_path(&RequestContext::default(), "/apis/example.io/v1")
+            .await
+            .is_ok()
+    })
+    .await;
+    let _ = source
+        .create_json(
+            widget_gvr.clone(),
+            Some("default"),
+            &json!({"apiVersion": "example.io/v1", "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "default"},
+                "spec": {"target": "a", "replicas": 1, "enabled": true}}),
+        )
+        .await;
+
+    // Transient 503 on the group's discovery document.
+    proxy.add_fault("/apis/example.io/v1", false, usize::MAX, 503);
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+
+    let report = verify_now(&src, &tgt).await;
+    assert!(!report.is_equal());
+    assert!(
+        report.diffs.iter().any(|d| d.gvr == "example.io/v1"
+            && matches!(d.detail, ObjectDiffKind::SourceDiscoveryFailed { .. })),
+        "verify must flag the failed group:\n{report}"
+    );
+
+    let once = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg());
+    let err = once
+        .sync_once()
+        .await
+        .expect_err("--once must be incomplete");
+    assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::Incomplete);
+    assert!(err.message().contains("example.io/v1"), "{err}");
+
+    let cfg = MirrorConfig {
+        status_addr: Some("127.0.0.1:0".parse().expect("addr")),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("continuous bootstrap tolerates a failed group");
+    let status_addr = handle.status_addr().expect("status addr");
+    let (code, _) = http_get_text(&format!("http://{status_addr}/readyz")).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!handle.is_ready());
+    assert!(handle.metrics().pending_gvrs.get() >= 1);
+    assert!(
+        target
+            .get_json(widget_gvr.clone(), Some("default"), "w1")
+            .await
+            .is_none(),
+        "CRs of an undiscoverable group cannot be mirrored yet"
+    );
+
+    // Recovery: retry loop discovers + syncs the group, then readiness flips.
+    proxy.clear_faults();
+    wait_until(Duration::from_secs(15), || async {
+        let (code, _) = http_get_text(&format!("http://{status_addr}/readyz")).await;
+        code == StatusCode::OK
+            && target
+                .get_json(widget_gvr.clone(), Some("default"), "w1")
+                .await
+                .is_some()
+    })
+    .await;
+    assert!(proxy.fault_hits() >= 3);
+    assert_verify_equal(&src, &tgt, "after discovery recovery").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// P1-3 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_3_failed_initial_cr_list_is_retried_without_crd_edit() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+
+    // The FIRST initial list of the new CR collection fails.
+    proxy.add_fault("/apis/velero.io/v1/backups", false, 1, 503);
+    let backups = CrdSpecDef {
+        group: "velero.io",
+        plural: "backups",
+        singular: "backup",
+        kind: "Backup",
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: true,
+    };
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&backups))
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        proxy.fault_hits() >= 1
+    })
+    .await;
+
+    // No further CRD modification: only a CR creation.
+    let backup_gvr = GroupVersionResource::new("velero.io", "v1", "backups");
+    let _ = source
+        .create_json(
+            backup_gvr.clone(),
+            Some("default"),
+            &json!({"apiVersion": "velero.io/v1", "kind": "Backup",
+                "metadata": {"name": "after-retry", "namespace": "default"},
+                "spec": {"target": "s3://b", "replicas": 1, "enabled": true}}),
+        )
+        .await;
+    wait_until(Duration::from_secs(15), || async {
+        target
+            .get_json(backup_gvr.clone(), Some("default"), "after-retry")
+            .await
+            .is_some()
+    })
+    .await;
+    wait_until(Duration::from_secs(10), || async { handle.is_ready() }).await;
+    let backup_watchers = handle
+        .watched_resources()
+        .into_iter()
+        .filter(|r| r.gvr.group == "velero.io" && r.gvr.resource == "backups")
+        .count();
+    assert_eq!(backup_watchers, 1);
+    assert_verify_equal(&src, &tgt, "after CR watcher retry").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// P1-4 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_4_single_writer_crd_watchers_version_policy_status_toggle_and_410_deletion() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+
+    // preferred (v1) != storage (v1beta1).
+    let gadgets = CrdSpecDef {
+        group: "example.io",
+        plural: "gadgets",
+        singular: "gadget",
+        kind: "Gadget",
+        scope: "Namespaced",
+        versions: &[("v1", false), ("v1beta1", true)],
+        has_status: false,
+    };
+    let toggles = CrdSpecDef {
+        group: "example.io",
+        plural: "toggles",
+        singular: "toggle",
+        kind: "Toggle",
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: false,
+    };
+    let doomed = CrdSpecDef {
+        group: "doomed.io",
+        plural: "doomeds",
+        singular: "doomed",
+        kind: "Doomed",
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: false,
+    };
+    for def in [&gadgets, &toggles, &doomed] {
+        let _ = source
+            .create_json(crd_gvr_t(), None, &build_crd_json(def))
+            .await;
+    }
+    wait_until(Duration::from_secs(10), || async {
+        source
+            .admin
+            .get_path(&RequestContext::default(), "/apis/doomed.io/v1")
+            .await
+            .is_ok()
+            && source
+                .admin
+                .get_path(&RequestContext::default(), "/apis/example.io/v1beta1")
+                .await
+                .is_ok()
+    })
+    .await;
+    for (gvr, kind) in [
+        (
+            GroupVersionResource::new("example.io", "v1beta1", "gadgets"),
+            "Gadget",
+        ),
+        (
+            GroupVersionResource::new("example.io", "v1", "toggles"),
+            "Toggle",
+        ),
+        (
+            GroupVersionResource::new("doomed.io", "v1", "doomeds"),
+            "Doomed",
+        ),
+    ] {
+        let _ = source
+            .create_json(
+                gvr.clone(),
+                Some("default"),
+                &json!({"apiVersion": gvr.api_version(), "kind": kind,
+                    "metadata": {"name": "one", "namespace": "default"},
+                    "spec": {"target": "x", "replicas": 1, "enabled": true},
+                    "status": {"ready": false, "observedState": "boot"}}),
+            )
+            .await;
+    }
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+
+    let watchers_for = |plural: &'static str| {
+        handle
+            .watched_resources()
+            .into_iter()
+            .filter(move |r| r.gvr.resource == plural)
+            .collect::<Vec<_>>()
+    };
+    let gadget_watchers = watchers_for("gadgets");
+    assert_eq!(gadget_watchers.len(), 1, "{gadget_watchers:?}");
+    assert_eq!(
+        gadget_watchers.first().map(|r| r.gvr.version.as_str()),
+        Some("v1beta1"),
+        "CR watcher must use the CRD storage version, not discovery's preferred version"
+    );
+    let toggle_watchers = watchers_for("toggles");
+    assert_eq!(toggle_watchers.len(), 1);
+    assert!(toggle_watchers.iter().all(|r| !r.has_status));
+    assert_verify_equal(&src, &tgt, "initial").await;
+
+    // Toggle the /status subresource on: the watcher is replaced (joined
+    // first) by exactly one watcher with has_status.
+    let mut toggle_crd = source
+        .get_json(crd_gvr_t(), None, "toggles.example.io")
+        .await
+        .expect("toggle crd");
+    if let Some(v) = toggle_crd
+        .pointer_mut("/spec/versions/0")
+        .and_then(Value::as_object_mut)
+    {
+        v.insert("subresources".to_owned(), json!({"status": {}}));
+    }
+    let _ = source
+        .update_json(crd_gvr_t(), None, "toggles.example.io", &toggle_crd)
+        .await;
+    wait_until(Duration::from_secs(15), || async {
+        let w = watchers_for("toggles");
+        w.len() == 1 && w.iter().all(|r| r.has_status)
+    })
+    .await;
+    let toggle_gvr = GroupVersionResource::new("example.io", "v1", "toggles");
+    let mut toggle_cr = source
+        .get_json(toggle_gvr.clone(), Some("default"), "one")
+        .await
+        .expect("toggle cr");
+    set_field(
+        &mut toggle_cr,
+        "status",
+        json!({"ready": true, "observedState": "via-status"}),
+    );
+    let _ = source
+        .update_status_json(toggle_gvr.clone(), Some("default"), "one", &toggle_cr)
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(toggle_gvr.clone(), Some("default"), "one")
+            .await
+            .is_some_and(|o| o.pointer("/status/observedState") == Some(&json!("via-status")))
+    })
+    .await;
+
+    // CRD deletion missed by the live CRD watch (cut stream + 410 Gone):
+    // only the relist observes it.
+    proxy.set_blackout("/apis/apiextensions.k8s.io/v1/customresourcedefinitions");
+    source.delete(crd_gvr_t(), None, "doomeds.doomed.io").await;
+    wait_until(Duration::from_secs(15), || async {
+        source
+            .get_json(crd_gvr_t(), None, "doomeds.doomed.io")
+            .await
+            .is_none()
+    })
+    .await;
+    wait_until(Duration::from_secs(15), || async {
+        watchers_for("doomeds").is_empty()
+            && target
+                .get_json(crd_gvr_t(), None, "doomeds.doomed.io")
+                .await
+                .is_none()
+    })
+    .await;
+    assert!(proxy.injected_410_count() + proxy.blackout_hits() >= 1);
+    proxy.clear_blackout();
+
+    assert_eq!(watchers_for("gadgets").len(), 1);
+    assert_verify_equal(&src, &tgt, "after toggle + 410 CRD deletion").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// P1-5 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_5_owner_reference_uids_translated_and_dangling_detected() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+
+    let owner_ref = |name: &str, uid: &str| {
+        json!({"ownerReferences": [{"apiVersion": "v1", "kind": "ConfigMap",
+            "name": name, "uid": uid, "controller": true}]})
+    };
+    // Owner-first (lists before dependent) and dependent-first ordering.
+    let owner_a = create_cm(&source, "default", "a-owner", json!({})).await;
+    let _ = create_cm(
+        &source,
+        "default",
+        "b-dependent",
+        owner_ref("a-owner", &uid_of(&owner_a)),
+    )
+    .await;
+    let owner_z = create_cm(&source, "default", "z-owner", json!({})).await;
+    let _ = create_cm(
+        &source,
+        "default",
+        "c-dependent",
+        owner_ref("z-owner", &uid_of(&owner_z)),
+    )
+    .await;
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+
+    // Live: dependent Secret owned by a live ConfigMap (cross-watcher race).
+    let live_owner = create_cm(&source, "default", "live-owner", json!({})).await;
+    let _ = source
+        .create_json(
+            GroupVersionResource::core_v1("secrets"),
+            Some("default"),
+            &json!({"apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "live-dep", "namespace": "default",
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "ConfigMap",
+                        "name": "live-owner", "uid": uid_of(&live_owner)}]},
+                "type": "Opaque", "data": {"k": "dg=="}}),
+        )
+        .await;
+
+    let check = |dep_gvr: GroupVersionResource, dep: &'static str, owner: &'static str| {
+        let target = &target;
+        let cm_gvr = cm_gvr.clone();
+        async move {
+            let Some(dep_obj) = target.get_json(dep_gvr, Some("default"), dep).await else {
+                return false;
+            };
+            let Some(owner_obj) = target.get_json(cm_gvr, Some("default"), owner).await else {
+                return false;
+            };
+            dep_obj.pointer("/metadata/ownerReferences/0/uid") == owner_obj.pointer("/metadata/uid")
+        }
+    };
+    wait_until(Duration::from_secs(15), || async {
+        check(cm_gvr.clone(), "b-dependent", "a-owner").await
+            && check(cm_gvr.clone(), "c-dependent", "z-owner").await
+            && check(
+                GroupVersionResource::core_v1("secrets"),
+                "live-dep",
+                "live-owner",
+            )
+            .await
+    })
+    .await;
+    let tgt_dep = target
+        .get_json(cm_gvr.clone(), Some("default"), "c-dependent")
+        .await
+        .expect("dependent");
+    assert_ne!(
+        tgt_dep.pointer("/metadata/ownerReferences/0/uid"),
+        Some(&json!(uid_of(&owner_z))),
+        "target must never carry the SOURCE owner uid"
+    );
+    assert_verify_equal(&src, &tgt, "owner translation").await;
+    handle.shutdown().await;
+
+    // Tamper: a dangling owner uid on target is caught by verify.
+    let mut dangling = target
+        .get_json(cm_gvr.clone(), Some("default"), "b-dependent")
+        .await
+        .expect("dep");
+    if let Some(r) = dangling
+        .pointer_mut("/metadata/ownerReferences/0")
+        .and_then(Value::as_object_mut)
+    {
+        r.insert("uid".to_owned(), json!(uid_of(&owner_a)));
+    }
+    let _ = target
+        .update_json(cm_gvr.clone(), Some("default"), "b-dependent", &dangling)
+        .await;
+    let report = verify_now(&src, &tgt).await;
+    assert!(
+        report.diffs.iter().any(|d| d.name == "b-dependent"
+            && matches!(d.detail, ObjectDiffKind::DanglingOwnerReference { .. })),
+        "verify must flag the dangling owner uid:\n{report}"
+    );
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+}
+
+// P1-6 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_6_rolebinding_recreated_with_new_roleref_across_410_gap() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let role_gvr = GroupVersionResource::new("rbac.authorization.k8s.io", "v1", "roles");
+    let rb_gvr = GroupVersionResource::new("rbac.authorization.k8s.io", "v1", "rolebindings");
+    for role in ["role-one", "role-two"] {
+        let _ = source
+            .create_json(
+                role_gvr.clone(),
+                Some("default"),
+                &json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+                    "metadata": {"name": role, "namespace": "default"},
+                    "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}]}),
+            )
+            .await;
+    }
+    let binding = |role: &str| {
+        json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+            "metadata": {"name": "rb", "namespace": "default"},
+            "subjects": [{"kind": "ServiceAccount", "name": "default", "namespace": "default"}],
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": role}})
+    };
+    let _ = source
+        .create_json(rb_gvr.clone(), Some("default"), &binding("role-one"))
+        .await;
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    let old_target = target
+        .get_json(rb_gvr.clone(), Some("default"), "rb")
+        .await
+        .expect("rb mirrored");
+
+    // Delete + recreate with a different (immutable) roleRef while the
+    // rolebindings watch is cut and answered with 410 Gone.
+    proxy.set_blackout("/apis/rbac.authorization.k8s.io/v1/rolebindings");
+    source.delete(rb_gvr.clone(), Some("default"), "rb").await;
+    let recreated = source
+        .create_json(rb_gvr.clone(), Some("default"), &binding("role-two"))
+        .await;
+    wait_until(Duration::from_secs(15), || async {
+        target
+            .get_json(rb_gvr.clone(), Some("default"), "rb")
+            .await
+            .is_some_and(|o| {
+                o.pointer("/roleRef/name") == Some(&json!("role-two"))
+                    && o.pointer(&format!(
+                        "/metadata/annotations/{}",
+                        rk_shadow_mirror::SOURCE_UID_ANNOTATION.replace('/', "~1")
+                    )) == Some(&json!(uid_of(&recreated)))
+            })
+    })
+    .await;
+    proxy.clear_blackout();
+    let new_target = target
+        .get_json(rb_gvr.clone(), Some("default"), "rb")
+        .await
+        .expect("rb");
+    assert_ne!(
+        uid_of(&new_target),
+        uid_of(&old_target),
+        "new target incarnation"
+    );
+    assert_verify_equal(&src, &tgt, "after RoleBinding replacement").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// P1-7 + P1-8 ---------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_7_p1_8_status_clearing_and_finalizer_held_termination() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let probes = CrdSpecDef {
+        group: "example.io",
+        plural: "probes",
+        singular: "probe",
+        kind: "Probe",
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: true,
+    };
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&probes))
+        .await;
+    let probe_gvr = GroupVersionResource::new("example.io", "v1", "probes");
+    wait_until(Duration::from_secs(10), || async {
+        source
+            .admin
+            .get_path(&RequestContext::default(), "/apis/example.io/v1")
+            .await
+            .is_ok()
+    })
+    .await;
+    let mut cr = source
+        .create_json(
+            probe_gvr.clone(),
+            Some("default"),
+            &json!({"apiVersion": "example.io/v1", "kind": "Probe",
+                "metadata": {"name": "statusful", "namespace": "default"},
+                "spec": {"target": "x", "replicas": 1, "enabled": true}}),
+        )
+        .await;
+    set_field(
+        &mut cr,
+        "status",
+        json!({"ready": true, "observedState": "populated"}),
+    );
+    let _ = source
+        .update_status_json(probe_gvr.clone(), Some("default"), "statusful", &cr)
+        .await;
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(probe_gvr.clone(), Some("default"), "statusful")
+            .await
+            .is_some_and(|o| o.pointer("/status/observedState") == Some(&json!("populated")))
+    })
+    .await;
+
+    // P1-7: populated -> absent status on source clears target status.
+    let mut cleared = source
+        .get_json(probe_gvr.clone(), Some("default"), "statusful")
+        .await
+        .expect("cr");
+    if let Some(m) = cleared.as_object_mut() {
+        m.remove("status");
+    }
+    let _ = source
+        .update_status_json(probe_gvr.clone(), Some("default"), "statusful", &cleared)
+        .await;
+    assert!(
+        source
+            .get_json(probe_gvr.clone(), Some("default"), "statusful")
+            .await
+            .is_some_and(|o| o.get("status").is_none_or(Value::is_null)),
+        "source status must be absent"
+    );
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(probe_gvr.clone(), Some("default"), "statusful")
+            .await
+            .is_some_and(|o| {
+                o.get("status").is_none_or(|s| {
+                    s.is_null() || s.as_object().is_some_and(serde_json::Map::is_empty)
+                })
+            })
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "after status clear").await;
+
+    // P1-8: finalizer-held termination on source is mirrored as termination.
+    let _ = source
+        .create_json(
+            probe_gvr.clone(),
+            Some("default"),
+            &json!({"apiVersion": "example.io/v1", "kind": "Probe",
+                "metadata": {"name": "held", "namespace": "default",
+                    "finalizers": ["example.io/hold"]},
+                "spec": {"target": "y", "replicas": 1, "enabled": true}}),
+        )
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(probe_gvr.clone(), Some("default"), "held")
+            .await
+            .is_some()
+    })
+    .await;
+    source
+        .delete(probe_gvr.clone(), Some("default"), "held")
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(probe_gvr.clone(), Some("default"), "held")
+            .await
+            .is_some_and(|o| {
+                o.pointer("/metadata/deletionTimestamp")
+                    .is_some_and(|v| !v.is_null())
+                    && o.pointer("/metadata/finalizers") == Some(&json!(["example.io/hold"]))
+            })
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "both terminating").await;
+
+    // Source finalizer removal completes the deletion on both sides.
+    let mut held = source
+        .get_json(probe_gvr.clone(), Some("default"), "held")
+        .await
+        .expect("held still terminating");
+    set_nested(&mut held, "metadata", "finalizers", json!([]));
+    let _ = source
+        .update_json(probe_gvr.clone(), Some("default"), "held", &held)
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        source
+            .get_json(probe_gvr.clone(), Some("default"), "held")
+            .await
+            .is_none()
+            && target
+                .get_json(probe_gvr.clone(), Some("default"), "held")
+                .await
+                .is_none()
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "after termination completes").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// P1-9 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_9_namespace_prune_rechecks_source_during_concurrent_creation() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_cm(&source, "default", "seed", json!({})).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    let metrics = handle.metrics();
+    let prunes_before = metrics.orphan_prunes_total.get();
+
+    // The next namespace relist gets a STALE source snapshot, delivered late.
+    proxy.delay_next_list("/api/v1/namespaces", Duration::from_secs(2));
+    proxy.arm_410_watch("/api/v1/namespaces?");
+    wait_until(Duration::from_secs(10), || async {
+        proxy.delay_started() >= 1
+    })
+    .await;
+
+    // Meanwhile a namespace + object appear on source and are mirrored while
+    // the namespace watcher is still stuck on its stale relist. (The test
+    // apiserver does not enforce NamespaceLifecycle, so the configmap
+    // watcher's namespace guard would not fire; materialize the legitimate
+    // mirror of `race-ns` -- source-uid annotated -- exactly as
+    // `ensure_namespace_mirrored` would.)
+    let src_ns = create_ns(&source, "race-ns").await;
+    let ns_gvr = GroupVersionResource::core_v1("namespaces");
+    let _ = target
+        .create_json(
+            ns_gvr.clone(),
+            None,
+            &json!({"apiVersion": "v1", "kind": "Namespace",
+                "metadata": {"name": "race-ns", "annotations": {
+                    rk_shadow_mirror::SOURCE_UID_ANNOTATION: uid_of(&src_ns)}}}),
+        )
+        .await;
+    let _ = create_cm(&source, "race-ns", "inside", json!({})).await;
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(
+                GroupVersionResource::core_v1("configmaps"),
+                Some("race-ns"),
+                "inside",
+            )
+            .await
+            .is_some()
+    })
+    .await;
+    let race_uid = uid_of(
+        &target
+            .get_json(ns_gvr.clone(), None, "race-ns")
+            .await
+            .expect("ns"),
+    );
+
+    wait_until(Duration::from_secs(10), || async {
+        proxy.delay_done() >= 1
+    })
+    .await;
+    // Give the relist's prune phase time to run; the namespace must survive
+    // untouched (same uid, never terminating).
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        let ns = target
+            .get_json(ns_gvr.clone(), None, "race-ns")
+            .await
+            .expect("ns kept");
+        assert_eq!(uid_of(&ns), race_uid, "namespace was deleted and recreated");
+        assert!(
+            ns.pointer("/metadata/deletionTimestamp")
+                .is_none_or(Value::is_null)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(metrics.orphan_prunes_total.get(), prunes_before);
+    assert_verify_equal(&src, &tgt, "after namespace race").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn p1_9_uid_pinned_delete_never_touches_same_name_replacement() {
+    let target = TestCluster::start().await;
+    let target_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&target, "default").await;
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+    let fin = json!({"finalizers": ["shadow.rk.io/keep"]});
+    let tgt = target_client(&target_proxy.url);
+    let metrics = rk_shadow_mirror::MirrorMetrics::new();
+
+    // (a) DELETE pinned to a stale uid never touches the live object.
+    let live = create_cm(&target, "default", "victim", fin.clone()).await;
+    let deleted = tgt
+        .delete_confirmed(
+            &cm_resource(),
+            Some("default"),
+            "victim",
+            rk_shadow_mirror::DeletePin::TargetUid("00000000-0000-0000-0000-000000000000"),
+            &metrics,
+        )
+        .await
+        .expect("pinned delete");
+    assert!(!deleted);
+    let still = target
+        .get_json(cm_gvr.clone(), Some("default"), "victim")
+        .await
+        .expect("live");
+    assert_eq!(uid_of(&still), uid_of(&live));
+    assert!(
+        still
+            .pointer("/metadata/deletionTimestamp")
+            .is_none_or(Value::is_null)
+    );
+
+    // (b) Same-name replacement appears between the pinned DELETE and the
+    // finalizer strip: the strip must abort and leave the replacement alone.
+    let admin = target.admin.clone();
+    let hook: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            let ctx = RequestContext::default();
+            let obj_ref = ObjectRef::namespaced(
+                GroupVersionResource::core_v1("configmaps"),
+                "default",
+                "victim",
+            );
+            let raw = admin
+                .get(&ctx, &obj_ref, &GetOptions::default())
+                .await
+                .expect("get victim");
+            let mut obj: Value = serde_json::from_slice(raw.body.as_slice()).expect("decode");
+            set_nested(&mut obj, "metadata", "finalizers", json!([]));
+            let _ = admin
+                .update(
+                    &ctx,
+                    &obj_ref,
+                    EncodedBody::new(ContentFormat::Json, serde_json::to_vec(&obj).expect("enc")),
+                    &UpdateOptions::default(),
+                )
+                .await
+                .expect("strip old");
+            let replacement = json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "victim", "namespace": "default",
+                    "finalizers": ["shadow.rk.io/keep"]},
+                "data": {"k": "replacement"}});
+            let _ = admin
+                .create(
+                    &ctx,
+                    &CollectionRef::new(
+                        GroupVersionResource::core_v1("configmaps"),
+                        NamespaceScope::Namespaced("default".to_owned()),
+                    ),
+                    EncodedBody::new(
+                        ContentFormat::Json,
+                        serde_json::to_vec(&replacement).expect("enc"),
+                    ),
+                    &CreateOptions::default(),
+                )
+                .await
+                .expect("create replacement");
+        })
+    });
+    target_proxy.on_next_delete("/api/v1/namespaces/default/configmaps/victim", hook);
+    let deleted = tgt
+        .delete_confirmed(
+            &cm_resource(),
+            Some("default"),
+            "victim",
+            rk_shadow_mirror::DeletePin::TargetUid(&uid_of(&live)),
+            &metrics,
+        )
+        .await
+        .expect("pinned delete with replacement");
+    assert_eq!(target_proxy.delete_hook_fired(), 1);
+    assert!(
+        !deleted,
+        "pinned incarnation was replaced: delete must report not-deleted"
+    );
+    let replacement = target
+        .get_json(cm_gvr.clone(), Some("default"), "victim")
+        .await
+        .expect("replacement must survive");
+    assert_ne!(uid_of(&replacement), uid_of(&live));
+    assert_eq!(replacement.pointer("/data/k"), Some(&json!("replacement")));
+    assert_eq!(
+        replacement.pointer("/metadata/finalizers"),
+        Some(&json!(["shadow.rk.io/keep"]))
+    );
+    assert!(
+        replacement
+            .pointer("/metadata/deletionTimestamp")
+            .is_none_or(Value::is_null)
+    );
+    target_proxy.shutdown().await;
+}
+
+// P1-10 ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_10_multi_page_continue_and_oversized_page_halving() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    for idx in 0..9 {
+        let _ = create_cm(&source, "default", &format!("cm-{idx}"), json!({})).await;
+    }
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+
+    // (a) Multi-page `continue` pagination with --list-page-size 2.
+    let cfg = MirrorConfig {
+        list_page_limit: 2,
+        ..fast_cfg()
+    };
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .sync_once()
+        .await
+        .expect("paged sync");
+    let cm_pages = proxy
+        .requests()
+        .iter()
+        .filter(|r| r.starts_with("GET /api/v1/configmaps?") && r.contains("continue="))
+        .count();
+    assert!(
+        cm_pages >= 4,
+        "expected >= 4 continue pages, saw {cm_pages}"
+    );
+    assert_verify_equal(&src, &tgt, "after paged sync").await;
+
+    // (b) Oversized first page: 8 -> 4 -> 2.
+    let _ = target
+        .create_json(
+            GroupVersionResource::core_v1("configmaps"),
+            Some("default"),
+            &json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "orphan-1", "namespace": "default"}}),
+        )
+        .await;
+    proxy.set_oversize("/api/v1/configmaps", 2, false);
+    let cfg = MirrorConfig {
+        list_page_limit: 8,
+        ..fast_cfg()
+    };
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .sync_once()
+        .await
+        .expect("halving sync");
+    assert!(proxy.oversize_hits() >= 2);
+    let limits: Vec<String> = proxy
+        .requests()
+        .into_iter()
+        .filter(|r| r.starts_with("GET /api/v1/configmaps?"))
+        .collect();
+    assert!(limits.iter().any(|r| r.contains("limit=8")));
+    assert!(limits.iter().any(|r| r.contains("limit=4")));
+    assert!(
+        target
+            .get_json(
+                GroupVersionResource::core_v1("configmaps"),
+                Some("default"),
+                "orphan-1"
+            )
+            .await
+            .is_none()
+    );
+    proxy.clear_oversize();
+
+    // (c) A LATER page is too large: restart from page 1 at half size; the
+    // keys from the abandoned snapshot are discarded and the orphan is still
+    // pruned only after the complete snapshot.
+    let _ = target
+        .create_json(
+            GroupVersionResource::core_v1("configmaps"),
+            Some("default"),
+            &json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "orphan-2", "namespace": "default"}}),
+        )
+        .await;
+    let hits_before = proxy.oversize_hits();
+    proxy.set_oversize("/api/v1/configmaps", 2, true);
+    let cfg = MirrorConfig {
+        list_page_limit: 4,
+        ..fast_cfg()
+    };
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .sync_once()
+        .await
+        .expect("restart sync");
+    assert!(proxy.oversize_hits() > hits_before);
+    proxy.clear_oversize();
+    assert!(
+        target
+            .get_json(
+                GroupVersionResource::core_v1("configmaps"),
+                Some("default"),
+                "orphan-2"
+            )
+            .await
+            .is_none()
+    );
+    for idx in 0..9 {
+        assert!(
+            target
+                .get_json(
+                    GroupVersionResource::core_v1("configmaps"),
+                    Some("default"),
+                    &format!("cm-{idx}")
+                )
+                .await
+                .is_some()
+        );
+    }
+    assert_verify_equal(&src, &tgt, "after halving restarts").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+}
+
+// P2-4 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn p2_4_periodic_reconcile_heals_drift_on_quiet_long_lived_watches() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_cm(&source, "default", "quiet", json!({})).await;
+    let quiet_crd = CrdSpecDef {
+        group: "quiet.io",
+        plural: "silents",
+        singular: "silent",
+        kind: "Silent",
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: false,
+    };
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&quiet_crd))
+        .await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let cfg = MirrorConfig {
+        // Long-lived watches that never time out during the test.
+        watch_timeout_seconds: Some(300),
+        reconcile_interval: Some(Duration::from_millis(700)),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start");
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+
+    // Drift on target only (no source events on any watch).
+    let mut drifted = target
+        .get_json(cm_gvr.clone(), Some("default"), "quiet")
+        .await
+        .expect("mirrored");
+    set_nested(&mut drifted, "data", "k", json!("tampered"));
+    let _ = target
+        .update_json(cm_gvr.clone(), Some("default"), "quiet", &drifted)
+        .await;
+    let mut crd_drift = target
+        .get_json(crd_gvr_t(), None, "silents.quiet.io")
+        .await
+        .expect("crd mirrored");
+    set_nested(
+        &mut crd_drift,
+        "metadata",
+        "labels",
+        json!({"suite": "tampered"}),
+    );
+    let _ = target
+        .update_json(crd_gvr_t(), None, "silents.quiet.io", &crd_drift)
+        .await;
+
+    wait_until(Duration::from_secs(10), || async {
+        let cm_ok = target
+            .get_json(cm_gvr.clone(), Some("default"), "quiet")
+            .await
+            .is_some_and(|o| o.pointer("/data/k") == Some(&json!("quiet")));
+        let crd_ok = target
+            .get_json(crd_gvr_t(), None, "silents.quiet.io")
+            .await
+            .is_some_and(|o| o.pointer("/metadata/labels/suite") == Some(&json!("shadow-mirror")));
+        cm_ok && crd_ok
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "after periodic heal").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
 }

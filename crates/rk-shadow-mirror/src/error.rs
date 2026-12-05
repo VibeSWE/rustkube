@@ -28,6 +28,12 @@ pub enum MirrorErrorKind {
     StatusServer,
     /// Operation was cancelled via shutdown signal.
     Cancelled,
+    /// Source and target resolve to the same cluster (identical endpoint or
+    /// identical `kube-system` / `default` Namespace UID).
+    SameCluster,
+    /// One-shot sync finished with failed discovery groups, GVRs missing on
+    /// target, or CR watchers that could not be established.
+    Incomplete,
 }
 
 impl fmt::Display for MirrorErrorKind {
@@ -43,6 +49,8 @@ impl fmt::Display for MirrorErrorKind {
             Self::VerifyDrift => "verify drift",
             Self::StatusServer => "status server",
             Self::Cancelled => "cancelled",
+            Self::SameCluster => "same cluster",
+            Self::Incomplete => "incomplete",
         };
         f.write_str(label)
     }
@@ -157,6 +165,43 @@ impl MirrorError {
     #[must_use]
     pub fn cancelled(message: impl Into<String>) -> Self {
         Self::new(MirrorErrorKind::Cancelled, message.into(), None)
+    }
+
+    /// Source and target are the same cluster (refused before any write).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn same_cluster(message: impl Into<String>) -> Self {
+        Self::new(MirrorErrorKind::SameCluster, message.into(), None)
+    }
+
+    /// One-shot sync could not mirror every non-excluded GVR.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn incomplete(message: impl Into<String>) -> Self {
+        Self::new(MirrorErrorKind::Incomplete, message.into(), None)
+    }
+
+    /// `true` when this error (or its wrapped [`ClientError`]) indicates a
+    /// response that was too large to buffer: HTTP `413`, a server message
+    /// mentioning "too large", or the client-side `max_response_bytes` cap
+    /// ("response body exceeded limit").
+    #[must_use]
+    pub fn is_response_too_large(&self) -> bool {
+        fn mentions_too_large(msg: &str) -> bool {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("exceeded limit")
+                || lower.contains("too large")
+                || lower.contains("entity too large")
+        }
+        if let Some(ce) = self.client_error() {
+            if ce.status_code() == Some(413) || ce.reason() == Some("RequestEntityTooLarge") {
+                return true;
+            }
+            return mentions_too_large(ce.message());
+        }
+        mentions_too_large(&self.0.message)
     }
 
     /// Error category.

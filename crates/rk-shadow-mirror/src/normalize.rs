@@ -24,6 +24,81 @@ const SERVER_MANAGED_META_KEYS: &[&str] = &[
 /// Deletion-lifecycle metadata keys stripped from replay create/update payloads.
 const DELETION_META_KEYS: &[&str] = &["deletionTimestamp", "deletionGracePeriodSeconds"];
 
+/// Internal annotation recording the SOURCE object's `metadata.uid` on every
+/// mirrored target object (incarnation identity, P1-6) — also the key used to
+/// rebuild the source-UID -> target-UID owner mapping across restarts (P1-5).
+/// Stripped during equality verification.
+pub const SOURCE_UID_ANNOTATION: &str = "rk-shadow-mirror.rustkube.io/source-uid";
+
+/// Placeholder replacing raw `deletionTimestamp` values in canonical forms so
+/// only the lifecycle state (terminating vs live) is compared, never the
+/// server-generated timestamps (P1-8).
+pub const TERMINATING_MARKER: &str = "<terminating>";
+
+/// `metadata.uid` of a Kubernetes JSON object (`""` if absent).
+#[must_use]
+pub fn object_uid(obj: &Value) -> &str {
+    obj.get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// Source UID recorded in [`SOURCE_UID_ANNOTATION`] on `obj`, if any.
+#[must_use]
+pub fn source_uid_annotation(obj: &Value) -> Option<&str> {
+    obj.get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(SOURCE_UID_ANNOTATION))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Stamps `obj` (a copy of a SOURCE object) with [`SOURCE_UID_ANNOTATION`]
+/// set to its own `metadata.uid`, so replay payloads carry the source
+/// incarnation identity. No-op when the source object has no uid.
+pub fn stamp_source_uid(obj: &mut Value) {
+    let uid = object_uid(obj).to_owned();
+    if uid.is_empty() {
+        return;
+    }
+    let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let annotations = meta
+        .entry("annotations".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !annotations.is_object() {
+        *annotations = Value::Object(Map::new());
+    }
+    if let Some(map) = annotations.as_object_mut() {
+        map.insert(SOURCE_UID_ANNOTATION.to_owned(), Value::String(uid));
+    }
+}
+
+/// Removes [`SOURCE_UID_ANNOTATION`] (and an emptied `annotations` map).
+pub fn strip_source_uid(obj: &mut Value) {
+    let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let now_empty = match meta.get_mut("annotations").and_then(Value::as_object_mut) {
+        Some(ann) => {
+            ann.remove(SOURCE_UID_ANNOTATION);
+            ann.is_empty()
+        }
+        None => false,
+    };
+    if now_empty {
+        meta.remove("annotations");
+    }
+}
+
+/// `true` for an absent-equivalent `status` (`null` or `{}`).
+#[must_use]
+pub fn status_is_empty(status: Option<&Value>) -> bool {
+    status.is_none_or(|v| v.is_null() || v.as_object().is_some_and(Map::is_empty))
+}
+
 /// Extracted identity and metadata fields from a raw Kubernetes JSON object.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectIdentity {
@@ -216,7 +291,11 @@ pub fn prepare_for_update(
 /// Prepares a `/status` subresource `PUT` payload using `target`'s latest
 /// metadata (`resourceVersion`) and `source`'s `status` object.
 ///
-/// Returns `None` when `source` has no non-null `status` field or `res.is_crd()`.
+/// When `source` has no `status` (absent / `null` / `{}`) but `target` still
+/// carries one, returns `target` with `status` OMITTED so the `/status`
+/// endpoint actually clears the stale target status (P1-7).
+///
+/// Returns `None` when there is nothing to write or `res.is_crd()`.
 pub fn prepare_status_update(
     source: &Value,
     target: &Value,
@@ -225,10 +304,8 @@ pub fn prepare_status_update(
     if !res.has_status || res.is_crd() {
         return Ok(None);
     }
-    let Some(src_status) = source.get("status") else {
-        return Ok(None);
-    };
-    if src_status.is_null() {
+    let src_status = source.get("status").filter(|s| !status_is_empty(Some(s)));
+    if src_status.is_none() && status_is_empty(target.get("status")) {
         return Ok(None);
     }
 
@@ -237,7 +314,14 @@ pub fn prepare_status_update(
     let map = out
         .as_object_mut()
         .ok_or_else(|| MirrorError::codec("target object is not a JSON object"))?;
-    map.insert("status".to_owned(), src_status.clone());
+    match src_status {
+        Some(st) => {
+            map.insert("status".to_owned(), st.clone());
+        }
+        None => {
+            map.remove("status");
+        }
+    }
     Ok(Some(out))
 }
 
@@ -267,19 +351,33 @@ pub fn prepare_clear_finalizers(
 
 /// Canonicalizes a Kubernetes JSON object for semantic equality verification,
 /// stripping ONLY server-generated volatile fields (`uid`, `resourceVersion`,
-/// `creationTimestamp`, `generation`, `managedFields`, `selfLink`, and CRD
-/// condition timestamps / server cleanup finalizer).
+/// `creationTimestamp`, `generation`, `managedFields`, `selfLink`, CRD
+/// condition timestamps / `storedVersions` / server cleanup finalizer),
+/// replacing a raw `deletionTimestamp` with [`TERMINATING_MARKER`] (lifecycle
+/// state only, P1-8) and treating `status: null` / `status: {}` as absent.
 #[must_use]
 pub fn canonicalize_for_compare(obj: &Value, res: &DiscoveredResource) -> Value {
     let mut out = obj.clone();
     ensure_type_meta(&mut out, res);
     if let Some(map) = out.as_object_mut() {
         if let Some(meta) = map.get_mut("metadata").and_then(Value::as_object_mut) {
-            strip_server_metadata(meta, false);
+            let deleting = meta
+                .get("deletionTimestamp")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+            strip_server_metadata(meta, true);
+            if deleting {
+                meta.insert(
+                    "deletionTimestamp".to_owned(),
+                    Value::String(TERMINATING_MARKER.to_owned()),
+                );
+            }
             if res.is_crd() {
                 strip_crd_cleanup_finalizer(meta);
             }
             prune_empty_optional_meta_fields(meta);
+        }
+        if status_is_empty(map.get("status")) {
+            map.remove("status");
         }
         if res.is_crd() {
             normalize_crd_status_for_compare(map);
@@ -294,6 +392,12 @@ pub fn canonicalize_for_compare(obj: &Value, res: &DiscoveredResource) -> Value 
 pub fn main_body_equal(source: &Value, target: &Value, res: &DiscoveredResource) -> bool {
     let mut a = canonicalize_for_compare(source, res);
     let mut b = canonicalize_for_compare(target, res);
+    // Lifecycle state cannot be changed by a PUT; it is driven by DELETE.
+    for v in [&mut a, &mut b] {
+        if let Some(meta) = v.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.remove("deletionTimestamp");
+        }
+    }
     if res.has_status || res.is_crd() {
         if let Some(m) = a.as_object_mut() {
             m.remove("status");
@@ -440,6 +544,9 @@ fn normalize_crd_status_for_compare(map: &mut Map<String, Value>) {
     let Some(status) = map.get_mut("status").and_then(Value::as_object_mut) else {
         return;
     };
+    // `storedVersions` is migration history; the verifier checks target
+    // invariants separately instead of comparing it literally (P2-3).
+    status.remove("storedVersions");
     if let Some(conds) = status.get_mut("conditions").and_then(Value::as_array_mut) {
         for cond in conds.iter_mut() {
             if let Some(cm) = cond.as_object_mut() {
@@ -488,8 +595,9 @@ mod tests {
 
     use crate::discovery::DiscoveredResource;
     use crate::normalize::{
-        canonicalize_for_compare, diff_json_paths, main_body_equal, prepare_for_create,
-        prepare_for_update, prepare_status_update,
+        SOURCE_UID_ANNOTATION, canonicalize_for_compare, diff_json_paths, main_body_equal,
+        prepare_for_create, prepare_for_update, prepare_status_update, source_uid_annotation,
+        stamp_source_uid, status_equal, strip_source_uid,
     };
 
     fn cm_res() -> DiscoveredResource {
@@ -590,5 +698,65 @@ mod tests {
         let cb = canonicalize_for_compare(&tgt, &res);
         let diffs = diff_json_paths(&ca, &cb, 16);
         assert_eq!(diffs, vec!["status.readyReplicas"]);
+    }
+
+    #[test]
+    fn status_clearing_payload_omits_target_status() {
+        let res = deploy_res();
+        let src = json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"replicas": 2}
+        });
+        let tgt = json!({
+            "metadata": {"name": "web", "namespace": "default", "resourceVersion": "7"},
+            "spec": {"replicas": 2},
+            "status": {"readyReplicas": 2}
+        });
+        assert!(!status_equal(&src, &tgt, &res));
+        let body = prepare_status_update(&src, &tgt, &res)
+            .expect("payload")
+            .expect("clearing payload");
+        assert!(body.get("status").is_none());
+        assert_eq!(body["metadata"]["resourceVersion"], "7");
+
+        let cleared = json!({"metadata": {"name": "web"}, "status": {}});
+        assert!(status_equal(&src, &cleared, &res));
+        assert!(
+            prepare_status_update(&src, &cleared, &res)
+                .expect("payload")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn deletion_lifecycle_compares_state_not_timestamps() {
+        let res = cm_res();
+        let a = json!({"metadata": {"name": "x", "namespace": "n",
+            "deletionTimestamp": "2026-01-01T00:00:00Z", "deletionGracePeriodSeconds": 0}});
+        let b = json!({"metadata": {"name": "x", "namespace": "n",
+            "deletionTimestamp": "2026-02-02T00:00:00Z", "deletionGracePeriodSeconds": 30}});
+        let live = json!({"metadata": {"name": "x", "namespace": "n"}});
+        assert_eq!(
+            canonicalize_for_compare(&a, &res),
+            canonicalize_for_compare(&b, &res)
+        );
+        assert_ne!(
+            canonicalize_for_compare(&a, &res),
+            canonicalize_for_compare(&live, &res)
+        );
+        assert!(main_body_equal(&a, &live, &res));
+    }
+
+    #[test]
+    fn source_uid_annotation_roundtrip() {
+        let mut obj = json!({"metadata": {"name": "x", "uid": "src-1"}});
+        stamp_source_uid(&mut obj);
+        assert_eq!(source_uid_annotation(&obj), Some("src-1"));
+        assert_eq!(
+            obj["metadata"]["annotations"][SOURCE_UID_ANNOTATION],
+            "src-1"
+        );
+        strip_source_uid(&mut obj);
+        assert!(obj["metadata"].get("annotations").is_none());
     }
 }
