@@ -9,22 +9,25 @@
 //! `application/json` and `application/vnd.kubernetes.protobuf`.
 //!
 //! # Workload coverage
+//! * Independently allocated per-run unique nonce in object names AND selector
+//!   labels (independent of workload PRNG `seed`), pre-flight collision checks,
+//!   and UID-guarded cleanup (`preconditions.uid`) that runs even on error paths.
 //! * Concurrent `Create`, `Get` (quorum + `resourceVersion=0`), `List` (quorum,
 //!   `resourceVersion=0`, `NotOlderThan`, and `Exact`), `Update` (optimistic
 //!   concurrency CAS on `resourceVersion`), and `Delete` (with and without
 //!   `preconditions.resourceVersion`).
 //! * Concurrent `Watch` streams (standard watch with `allowWatchBookmarks=true`
 //!   and KEP-3157 WatchList with `sendInitialEvents=true`) in JSON and Protobuf.
-//! * Deterministic drain via a tracked sentinel `Create` so watch streams drain
-//!   up to the final revision without arbitrary sleeps.
-//! * Full verification via [`crate::porcupine::check_operations`] with
-//!   [`crate::kv_model::KvModel`] and [`crate::watch_validator::WatchValidator`].
+//! * Required seed creation and required unique drain sentinel write so every
+//!   watch stream positively proves coverage of the scoped sentinel fence RV.
+//! * Full verification via [`crate::porcupine::check_operations`] with joint
+//!   watch-causality [`crate::kv_model::KvModel`] and [`crate::watch_validator::WatchValidator`].
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rk_api_core::ConfigMap;
 use rk_api_meta::{ObjectMeta, Preconditions, TypeMeta};
@@ -50,6 +53,29 @@ use crate::watch_validator::{
 
 const DATA_FIELD: &str = "v";
 const RUN_LABEL_KEY: &str = "rk-lincheck-run";
+
+static RUN_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a globally unique lowercase hex nonce per driver invocation,
+/// completely independent of [`DriverConfig::seed`].
+fn allocate_run_nonce() -> String {
+    let seq = RUN_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    // SplitMix64 mixing so concurrent/rapid runs produce collision-free 12-hex-char nonces.
+    let mut z = nanos
+        .wrapping_add(pid.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(seq.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Include low 16 bits of monotonic `seq` explicitly to guarantee distinctness
+    // within the same process even on coarse clocks.
+    let mixed = ((z & 0xFFFF_FFFF_0000) | (seq & 0xFFFF)) & 0xFFFF_FFFF_FFFF;
+    format!("{mixed:012x}")
+}
 
 /// Target Kubernetes API server connection specification.
 #[derive(Clone, Debug)]
@@ -99,8 +125,28 @@ impl TargetConfig {
                 }
                 c
             }
-            Self::KubeconfigFile(path) => RemoteClientConfig::from_kubeconfig_file(path)?,
-            Self::KubeconfigYaml(yaml) => RemoteClientConfig::from_kubeconfig_yaml(yaml)?,
+            Self::KubeconfigFile(path) => {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    ClientError::invalid_argument(format!(
+                        "failed to read kubeconfig {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if raw.trim_start().starts_with('{') {
+                    let yaml = json_kubeconfig_to_yaml(&raw)?;
+                    RemoteClientConfig::from_kubeconfig_yaml(&yaml)?
+                } else {
+                    RemoteClientConfig::from_kubeconfig_file(path)?
+                }
+            }
+            Self::KubeconfigYaml(yaml) => {
+                if yaml.trim_start().starts_with('{') {
+                    let converted = json_kubeconfig_to_yaml(yaml)?;
+                    RemoteClientConfig::from_kubeconfig_yaml(&converted)?
+                } else {
+                    RemoteClientConfig::from_kubeconfig_yaml(yaml)?
+                }
+            }
         };
         cfg = cfg.with_wire_format(wire);
         RemoteClient::from_config(cfg)
@@ -148,9 +194,13 @@ pub struct DriverConfig {
     pub secondary_read_targets: Vec<TargetConfig>,
     /// Kubernetes namespace for test `ConfigMap`s.
     pub namespace: String,
-    /// Unique object name prefix isolating this run from unrelated ConfigMaps
-    /// (such as `kube-root-ca.crt` on external `kube-apiserver` clusters).
+    /// Base object name prefix; combined with an independently allocated
+    /// per-run nonce (`<key_prefix><nonce>-`) to isolate every run.
     pub key_prefix: String,
+    /// Optional explicit run nonce override (primarily for deterministic
+    /// collision-detection tests). Leave `None` in normal runs to auto-allocate
+    /// a fresh unique nonce per invocation.
+    pub run_nonce_override: Option<String>,
     /// Deterministic PRNG seed controlling workload generation.
     pub seed: u64,
     /// Number of concurrent CRUD/List worker tasks.
@@ -164,7 +214,8 @@ pub struct DriverConfig {
     pub watches: usize,
     /// Wire format mode (`Json`, `Protobuf`, or `Mixed`).
     pub wire_mode: WireMode,
-    /// Whether to delete created ConfigMaps after verification completes.
+    /// Whether to delete created ConfigMaps (guarded by `preconditions.uid`)
+    /// after verification completes or on error.
     pub cleanup: bool,
     /// Maximum duration to wait for watches to drain up to the final sentinel RV.
     pub watch_drain_timeout: Duration,
@@ -183,6 +234,7 @@ impl DriverConfig {
             secondary_read_targets: Vec::new(),
             namespace: "default".to_owned(),
             key_prefix: "lincheck-".to_owned(),
+            run_nonce_override: None,
             seed: 1,
             workers: 4,
             ops_per_worker: 20,
@@ -235,13 +287,20 @@ pub struct OpCounts {
     pub unknown_writes: usize,
     /// Transient read errors observed.
     pub read_errors: usize,
+    /// Successful linearizable quorum reads explicitly served by a secondary
+    /// read target (e.g. a Raft follower via `ReadIndex`).
+    pub secondary_quorum_reads_succeeded: usize,
 }
 
 /// Complete output of [`run_http_linearizability`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LinearizabilityRunReport {
+    /// Independently allocated unique run nonce isolating names and labels.
+    pub run_nonce: String,
     /// Initial baseline revision observed prior to concurrent traffic.
     pub initial_rv: u64,
+    /// Scoped drain sentinel revision covered by all watch streams.
+    pub sentinel_rv: u64,
     /// Final revision observed after draining traffic.
     pub final_rv: u64,
     /// Operation counts executed.
@@ -268,12 +327,16 @@ impl LinearizabilityRunReport {
 
 struct SharedState {
     epoch: Instant,
+    min_epoch_rv: AtomicU64,
     next_op_id: AtomicUsize,
     ops: Mutex<Vec<Operation<KvInput, KvOutput>>>,
     known_rvs: Mutex<Vec<u64>>,
     last_key_rv: Mutex<BTreeMap<String, u64>>,
+    /// Recorded `object_name -> metadata.uid` for UID-guarded cleanup.
+    owned_uids: Mutex<BTreeMap<String, String>>,
     wire_json: AtomicUsize,
     wire_proto: AtomicUsize,
+    secondary_quorum_reads_succeeded: AtomicUsize,
 }
 
 impl SharedState {
@@ -294,16 +357,33 @@ impl SharedState {
         }
     }
 
+    fn set_min_epoch_rv(&self, rv: u64) {
+        self.min_epoch_rv.store(rv, Ordering::SeqCst);
+    }
+
+    fn record_uid(&self, key: &str, uid: &str) {
+        if !uid.is_empty() {
+            if let Ok(mut m) = self.owned_uids.lock() {
+                m.insert(key.to_owned(), uid.to_owned());
+            }
+        }
+    }
+
     fn record_rv(&self, key: Option<&str>, rv: u64) {
         if rv == 0 {
             return;
         }
-        if let Ok(mut g) = self.known_rvs.lock() {
-            if !g.contains(&rv) {
-                g.push(rv);
-                if g.len() > 64 {
-                    let drop_n = g.len() - 64;
-                    g.drain(..drop_n);
+        let min_epoch = self.min_epoch_rv.load(Ordering::SeqCst);
+        // Restrict generated Exact / NotOlderThan list targets to the modeled
+        // epoch (`>= initial_rv`) so we don't accidentally query pre-epoch RVs.
+        if rv >= min_epoch {
+            if let Ok(mut g) = self.known_rvs.lock() {
+                if !g.contains(&rv) {
+                    g.push(rv);
+                    if g.len() > 64 {
+                        let drop_n = g.len() - 64;
+                        g.drain(..drop_n);
+                    }
                 }
             }
         }
@@ -329,15 +409,52 @@ impl SharedState {
     }
 }
 
+enum ListScopedError {
+    DuplicateItem { name: String, list_rv: u64 },
+    Client(ClientError),
+}
+
+impl std::fmt::Display for ListScopedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateItem { name, list_rv } => {
+                write!(
+                    f,
+                    "duplicate ConfigMap {name:?} in List response at rv={list_rv}"
+                )
+            }
+            Self::Client(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Returns `true` for definite client/auth/validation rejections that NEVER
+/// commit a mutation on the server (so they must NOT become `KvOutput::Unknown`).
+fn is_hard_client_error(e: &ClientError) -> bool {
+    e.is_unauthorized()
+        || e.is_forbidden()
+        || e.is_bad_request()
+        || e.is_invalid()
+        || e.is_method_not_allowed()
+        || matches!(
+            e.status_code(),
+            Some(400 | 401 | 403 | 405 | 406 | 411 | 413 | 415 | 422)
+        )
+}
+
 /// Runs a full concurrent HTTP/Protobuf CRUD + CAS + List + Watch workload
 /// against the configured Kubernetes API server and validates linearizability
 /// (Porcupine `KvModel`) and watch invariants (`WatchValidator`).
-#[allow(clippy::too_many_lines)]
 pub async fn run_http_linearizability(
     config: &DriverConfig,
 ) -> Result<LinearizabilityRunReport, String> {
-    let run_label = format!("r{:x}", config.seed);
+    let run_nonce = config
+        .run_nonce_override
+        .clone()
+        .unwrap_or_else(allocate_run_nonce);
+    let run_label = format!("r-{run_nonce}");
     let label_selector = format!("{RUN_LABEL_KEY}={run_label}");
+    let scoped_prefix = format!("{}{run_nonce}-", config.key_prefix);
     let collection = CollectionRef::namespaced(
         GroupVersionResource::core_v1("configmaps"),
         config.namespace.clone(),
@@ -348,6 +465,75 @@ pub async fn run_http_linearizability(
         .build_client(config.wire_mode.preference_for(0))
         .map_err(|e| format!("failed to build primary client: {e}"))?;
 
+    let shared = Arc::new(SharedState {
+        epoch: Instant::now(),
+        min_epoch_rv: AtomicU64::new(0),
+        next_op_id: AtomicUsize::new(0),
+        ops: Mutex::new(Vec::new()),
+        known_rvs: Mutex::new(Vec::new()),
+        last_key_rv: Mutex::new(BTreeMap::new()),
+        owned_uids: Mutex::new(BTreeMap::new()),
+        wire_json: AtomicUsize::new(0),
+        wire_proto: AtomicUsize::new(0),
+        secondary_quorum_reads_succeeded: AtomicUsize::new(0),
+    });
+
+    // 0. Pre-flight collision check BEFORE creating any object or starting
+    //    workers: reject pre-existing ownership or name collisions (P1-1).
+    check_no_preflight_collisions(
+        &admin_client,
+        &collection,
+        &scoped_prefix,
+        &run_label,
+        &shared,
+    )
+    .await?;
+
+    let res = Box::pin(run_http_linearizability_inner(
+        config,
+        &admin_client,
+        &collection,
+        &run_nonce,
+        &run_label,
+        &label_selector,
+        &scoped_prefix,
+        &shared,
+    ))
+    .await;
+
+    // Cleanup ALWAYS runs (even when final List or workers fail!) and guards
+    // every delete by the recorded object UID (`preconditions.uid`) (P1-1 + P1-2).
+    if config.cleanup {
+        cleanup_owned_objects(
+            &admin_client,
+            &collection,
+            &config.namespace,
+            &scoped_prefix,
+            &label_selector,
+            &run_label,
+            &shared,
+        )
+        .await;
+    }
+
+    res
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
+async fn run_http_linearizability_inner(
+    config: &DriverConfig,
+    admin_client: &RemoteClient,
+    collection: &CollectionRef,
+    run_nonce: &str,
+    run_label: &str,
+    label_selector: &str,
+    scoped_prefix: &str,
+    shared: &Arc<SharedState>,
+) -> Result<LinearizabilityRunReport, String> {
     let mut worker_clients = Vec::with_capacity(config.workers.max(1));
     for w in 0..config.workers.max(1) {
         let c = config
@@ -365,46 +551,71 @@ pub async fn run_http_linearizability(
         secondary_clients.push(c);
     }
 
-    let shared = Arc::new(SharedState {
-        epoch: Instant::now(),
-        next_op_id: AtomicUsize::new(0),
-        ops: Mutex::new(Vec::new()),
-        known_rvs: Mutex::new(Vec::new()),
-        last_key_rv: Mutex::new(BTreeMap::new()),
-        wire_json: AtomicUsize::new(0),
-        wire_proto: AtomicUsize::new(0),
-    });
-
     // 1. Seed one initial key BEFORE taking the baseline snapshot so KEP-3157
     //    WatchList streams always receive at least one real initial ADDED event
     //    followed by the `k8s.io/initial-events-end` BOOKMARK.
-    let seed_key = format!("{}seed", config.key_prefix);
+    //    Seed creation MUST succeed (P1-10).
+    let seed_key = format!("{scoped_prefix}seed");
     let seed_val = format!("seed-{run_label}");
-    let _ = create_configmap(
-        &admin_client,
-        &collection,
+    let seed_out = create_configmap(
+        admin_client,
+        collection,
         &config.namespace,
         &seed_key,
         &seed_val,
-        &run_label,
-        &shared,
+        run_label,
+        shared,
     )
-    .await;
+    .await
+    .map_err(|e| format!("seed ConfigMap creation failed: {e}"))?;
+    let seed_rv = match seed_out {
+        KvOutput::Created { rv } if rv > 0 => rv,
+        other => {
+            return Err(format!(
+                "seed ConfigMap {seed_key:?} did not commit cleanly: {other:?}"
+            ));
+        }
+    };
 
     // 2. Initial baseline quorum List.
-    let (initial_rv, initial_live) = list_scoped(
-        &admin_client,
-        &collection,
-        &config.key_prefix,
-        &label_selector,
+    let (initial_rv, initial_live, initial_uids) = list_scoped(
+        admin_client,
+        collection,
+        scoped_prefix,
+        label_selector,
         ListRvMode::Quorum,
-        &shared,
+        shared,
     )
     .await
     .map_err(|e| format!("initial baseline list failed: {e}"))?;
+    for (k, uid) in &initial_uids {
+        shared.record_uid(k, uid);
+    }
+    if initial_live.get(&seed_key).map(|e| e.rv) != Some(seed_rv) {
+        return Err(format!(
+            "initial baseline list missing newly created seed {seed_key:?}@rv={seed_rv}: {initial_live:?}"
+        ));
+    }
+
+    shared.set_min_epoch_rv(initial_rv);
     shared.record_rv(None, initial_rv);
     for (k, entry) in &initial_live {
         shared.record_rv(Some(k), entry.rv);
+    }
+
+    // Seed exact pre-baseline snapshot for `seed_rv` if cluster RV advanced
+    // between seed creation and baseline List (P1-9).
+    let mut pre_baseline_snapshots = Vec::new();
+    if seed_rv < initial_rv {
+        let mut seed_snap = BTreeMap::new();
+        seed_snap.insert(
+            seed_key.clone(),
+            LiveEntry {
+                value: seed_val,
+                rv: seed_rv,
+            },
+        );
+        pre_baseline_snapshots.push((seed_rv, seed_snap));
     }
 
     // 3. Start concurrent Watch streams (standard watch + KEP-3157 WatchList).
@@ -419,11 +630,11 @@ pub async fn run_http_linearizability(
         let use_watchlist = w_idx % 2 == 1;
         let opts = if use_watchlist {
             WatchOptions::watch_list()
-                .with_label_selector(label_selector.clone())
+                .with_label_selector(label_selector.to_owned())
                 .with_timeout_seconds(60)
         } else {
             WatchOptions::from_resource_version(initial_rv.to_string())
-                .with_label_selector(label_selector.clone())
+                .with_label_selector(label_selector.to_owned())
                 .with_timeout_seconds(60)
         };
         let label = format!(
@@ -441,15 +652,14 @@ pub async fn run_http_linearizability(
             client,
             collection: collection.clone(),
             opts,
-            start_rv: if use_watchlist { 0 } else { initial_rv },
+            // Pass baseline `initial_rv` & `initial_live` for BOTH standard
+            // watch AND pre-worker WatchList so WatchValidator checks the
+            // WatchList initial map and bookmark RV floor against baseline (P1-6).
+            start_rv: initial_rv,
             send_initial_events: use_watchlist,
-            key_prefix: config.key_prefix.clone(),
-            initial_state: if use_watchlist {
-                None
-            } else {
-                Some(initial_live.clone())
-            },
-            shared: Arc::clone(&shared),
+            key_prefix: scoped_prefix.to_owned(),
+            initial_state: Some(initial_live.clone()),
+            shared: Arc::clone(shared),
             drain_rx: drain_rx.clone(),
             drain_timeout: config.watch_drain_timeout,
         })
@@ -468,16 +678,16 @@ pub async fn run_http_linearizability(
         };
         let collection = collection.clone();
         let namespace = config.namespace.clone();
-        let key_prefix = config.key_prefix.clone();
-        let label_selector = label_selector.clone();
-        let run_label = run_label.clone();
+        let key_prefix = scoped_prefix.to_owned();
+        let label_selector = label_selector.to_owned();
+        let run_label = run_label.to_owned();
         let key_count = config.key_count.max(1);
         let ops_per_worker = config.ops_per_worker;
         let seed = config
             .seed
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(u64::try_from(worker_id).unwrap_or(0) + 1);
-        let shared = Arc::clone(&shared);
+        let shared = Arc::clone(shared);
         // PERF-ALLOW(spawn-in-loop): bounded to config.workers concurrent test clients.
         worker_handles.push(tokio::spawn(async move {
             Box::pin(run_worker(WorkerParams {
@@ -494,39 +704,68 @@ pub async fn run_http_linearizability(
                 seed,
                 shared,
             }))
-            .await;
+            .await
         }));
     }
 
+    let mut worker_err: Option<String> = None;
     for h in worker_handles {
-        h.await
-            .map_err(|e| format!("worker task panicked or cancelled: {e}"))?;
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if worker_err.is_none() {
+                    worker_err = Some(format!("worker task panicked or cancelled: {e}"));
+                }
+            }
+        }
+    }
+    if let Some(err) = worker_err {
+        drop(drain_tx);
+        for h in watch_handles {
+            h.abort();
+        }
+        return Err(err);
     }
 
-    // 5. Write a tracked drain sentinel so every active watch stream deterministically
-    //    advances to `drain_rv`, then perform a final quorum List.
-    let sentinel_key = format!("{}drain", config.key_prefix);
+    // 5. Write a REQUIRED unique drain sentinel so every active watch stream
+    //    deterministically receives a matching scoped event at `sentinel_rv`
+    //    (P1-3 + P1-10), then perform a final quorum List.
+    let sentinel_key = format!("{scoped_prefix}drain");
     let sentinel_val = format!("drain-{run_label}");
     let sentinel_call = shared.now_ns();
     let sentinel_out = create_configmap(
-        &admin_client,
-        &collection,
+        admin_client,
+        collection,
         &config.namespace,
         &sentinel_key,
         &sentinel_val,
-        &run_label,
-        &shared,
+        run_label,
+        shared,
     )
-    .await;
+    .await
+    .map_err(|e| format!("drain sentinel ConfigMap creation failed: {e}"))?;
     let sentinel_ret = shared.now_ns();
     let sentinel_rv = match &sentinel_out {
-        KvOutput::Created { rv } => *rv,
-        _ => 0,
+        KvOutput::Created { rv } if *rv > 0 => *rv,
+        other => {
+            drop(drain_tx);
+            for h in watch_handles {
+                h.abort();
+            }
+            return Err(format!(
+                "drain sentinel ConfigMap {sentinel_key:?} did not commit cleanly: {other:?}"
+            ));
+        }
     };
     shared.push_op(
         config.workers,
         KvInput::Create {
-            key: sentinel_key.clone(),
+            key: sentinel_key,
             value: sentinel_val,
         },
         sentinel_call,
@@ -535,17 +774,25 @@ pub async fn run_http_linearizability(
     );
 
     let final_call = shared.now_ns();
-    let (final_rv, final_live) = list_scoped(
-        &admin_client,
-        &collection,
-        &config.key_prefix,
-        &label_selector,
+    let (final_rv, final_live, final_uids) = list_scoped(
+        admin_client,
+        collection,
+        scoped_prefix,
+        label_selector,
         ListRvMode::Quorum,
-        &shared,
+        shared,
     )
     .await
-    .map_err(|e| format!("final quorum list failed: {e}"))?;
+    .map_err(|e| {
+        for h in &watch_handles {
+            h.abort();
+        }
+        format!("final quorum list failed: {e}")
+    })?;
     let final_ret = shared.now_ns();
+    for (k, uid) in &final_uids {
+        shared.record_uid(k, uid);
+    }
     shared.push_op(
         config.workers,
         KvInput::List {
@@ -559,8 +806,10 @@ pub async fn run_http_linearizability(
         final_ret,
     );
 
-    let drain_target = final_rv.max(sentinel_rv);
-    let _sent = drain_tx.send(Some(drain_target));
+    // Scoped drain fence is `sentinel_rv` (which is guaranteed to match the
+    // watch label selector even on busy external clusters where unrelated
+    // controllers advance `final_rv > sentinel_rv`).
+    let _sent = drain_tx.send(Some(sentinel_rv));
 
     let mut watches = Vec::with_capacity(watch_handles.len());
     for h in watch_handles {
@@ -570,46 +819,41 @@ pub async fn run_http_linearizability(
         watches.push(rec);
     }
 
-    // 6. Optional cleanup of test ConfigMaps (not recorded in the verified history).
-    if config.cleanup {
-        let ctx = RequestContext::default();
-        for key in final_live.keys() {
-            let target = ObjectRef::namespaced(
-                GroupVersionResource::core_v1("configmaps"),
-                config.namespace.clone(),
-                key.clone(),
-            );
-            drop(
-                admin_client
-                    .delete(&ctx, &target, &DeleteOptions::default())
-                    .await,
-            );
-        }
-    }
-
-    // 7. Run WatchValidator and Porcupine linearizability checker.
+    // 6. Run WatchValidator and joint Porcupine linearizability checker.
     let operations = shared
         .ops
         .lock()
         .map_err(|_poisoned| "operations mutex poisoned".to_owned())?
         .clone();
 
-    let op_counts = summarize_ops(&operations);
+    let mut op_counts = summarize_ops(&operations);
+    op_counts.secondary_quorum_reads_succeeded = shared
+        .secondary_quorum_reads_succeeded
+        .load(Ordering::Relaxed);
     let wire_formats = WireFormatCounts {
         json: shared.wire_json.load(Ordering::Relaxed),
         protobuf: shared.wire_proto.load(Ordering::Relaxed),
     };
 
     let watch_validator = WatchValidator::new(config.watch_validator_config.clone());
-    let watch_validation =
-        watch_validator.validate(&watches, &operations, &initial_live, final_rv, &final_live);
+    let watch_validation = watch_validator.validate_with_baseline(
+        &watches,
+        &operations,
+        initial_rv,
+        &initial_live,
+        final_rv,
+        &final_live,
+    );
 
-    let model =
-        KvModel::with_initial(initial_rv, initial_live).with_history_hints(&operations, &watches);
+    let model = KvModel::with_initial(initial_rv, initial_live)
+        .with_pre_baseline_snapshots(pre_baseline_snapshots)
+        .with_history_hints(&operations, &watches);
     let porcupine = check_operations(&model, &operations, &config.check_config);
 
     Ok(LinearizabilityRunReport {
+        run_nonce: run_nonce.to_owned(),
         initial_rv,
+        sentinel_rv,
         final_rv,
         op_counts,
         wire_formats,
@@ -618,6 +862,100 @@ pub async fn run_http_linearizability(
         operations,
         watches,
     })
+}
+
+async fn check_no_preflight_collisions(
+    client: &RemoteClient,
+    collection: &CollectionRef,
+    scoped_prefix: &str,
+    run_label: &str,
+    shared: &SharedState,
+) -> Result<(), String> {
+    let ctx = RequestContext::default();
+    let list = client
+        .list(&ctx, collection, &ListOptions::default())
+        .await
+        .map_err(|e| format!("pre-flight collision check list failed: {e}"))?;
+    let mut collisions = Vec::new();
+    for raw in list.items {
+        shared.record_format(raw.body.format);
+        let cm: ConfigMap = decode_kube_message(&raw.body)
+            .map_err(|e| format!("pre-flight decode ConfigMap failed: {e}"))?;
+        let name_hit = cm.metadata.name.starts_with(scoped_prefix);
+        let label_hit = cm
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(RUN_LABEL_KEY))
+            .is_some_and(|v| v == run_label);
+        if name_hit || label_hit {
+            collisions.push(cm.metadata.name);
+        }
+    }
+    if !collisions.is_empty() {
+        return Err(format!(
+            "pre-existing object collision for prefix {scoped_prefix:?} / label {RUN_LABEL_KEY}={run_label}: {collisions:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn cleanup_owned_objects(
+    admin_client: &RemoteClient,
+    collection: &CollectionRef,
+    namespace: &str,
+    scoped_prefix: &str,
+    label_selector: &str,
+    run_label: &str,
+    shared: &SharedState,
+) {
+    // Best-effort scoped list to discover any committed Unknown creates and
+    // refresh their exact current UIDs.
+    if let Ok((_, _, listed_uids)) = list_scoped(
+        admin_client,
+        collection,
+        scoped_prefix,
+        label_selector,
+        ListRvMode::Quorum,
+        shared,
+    )
+    .await
+    {
+        for (k, uid) in listed_uids {
+            shared.record_uid(&k, &uid);
+        }
+    }
+
+    let targets: Vec<(String, String)> = shared
+        .owned_uids
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, uid)| k.starts_with(scoped_prefix) && !uid.is_empty())
+                .map(|(k, uid)| (k.clone(), uid.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let ctx = RequestContext::default();
+    for (key, uid) in targets {
+        let target = ObjectRef::namespaced(
+            GroupVersionResource::core_v1("configmaps"),
+            namespace.to_owned(),
+            key.clone(),
+        );
+        // Guard EVERY cleanup delete by recorded object UID (`preconditions.uid`)
+        // so cleanup can NEVER delete an object created by another run or user.
+        let opts = DeleteOptions {
+            preconditions: Some(Box::new(Preconditions {
+                uid: Some(uid),
+                ..Preconditions::default()
+            })),
+            ..DeleteOptions::default()
+        };
+        drop(admin_client.delete(&ctx, &target, &opts).await);
+    }
+    let _ = run_label;
 }
 
 struct WatchTaskParams {
@@ -658,7 +996,11 @@ async fn spawn_watch_task(
     // bookmark to arrive before starting writers so the initial phase is cleanly
     // established.
     let mut events = Vec::new();
-    let mut max_rv = params.start_rv;
+    let mut max_rv = if params.send_initial_events {
+        0
+    } else {
+        params.start_rv
+    };
     let mut completed_cleanly = true;
 
     if params.send_initial_events {
@@ -666,6 +1008,7 @@ async fn spawn_watch_task(
         loop {
             match tokio::time::timeout_at(init_deadline, stream.next_event()).await {
                 Ok(Some(Ok(ev))) => {
+                    let is_err = matches!(ev, ClientWatchEvent::Error(_));
                     if let Some(rec) = decode_watch_event(
                         ev,
                         &params.key_prefix,
@@ -681,6 +1024,10 @@ async fn spawn_watch_task(
                             break;
                         }
                     }
+                    if is_err {
+                        completed_cleanly = false;
+                        break;
+                    }
                 }
                 Ok(Some(Err(_)) | None) | Err(_) => {
                     completed_cleanly = false;
@@ -695,16 +1042,20 @@ async fn spawn_watch_task(
         let mut drain_target: Option<u64> = *drain_rx.borrow();
         let mut drain_deadline: Option<tokio::time::Instant> =
             drain_target.map(|_| tokio::time::Instant::now() + params.drain_timeout);
+        let mut reached_fence = false;
 
         while completed_cleanly {
             if let Some(target) = drain_target {
                 if max_rv >= target {
+                    reached_fence = true;
                     break;
                 }
             }
             let remaining =
                 drain_deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
             if remaining == Some(Duration::ZERO) {
+                // Timed out before reaching drain sentinel fence!
+                completed_cleanly = false;
                 break;
             }
             let wait_dur = remaining.unwrap_or(Duration::from_secs(30));
@@ -735,7 +1086,8 @@ async fn spawn_watch_task(
                             break;
                         }
                         Err(_) => {
-                            // Drain timeout reached.
+                            // Timed out waiting for events / drain fence!
+                            completed_cleanly = false;
                             break;
                         }
                     }
@@ -747,10 +1099,22 @@ async fn spawn_watch_task(
                             drain_deadline = Some(tokio::time::Instant::now() + params.drain_timeout);
                         }
                     } else {
+                        completed_cleanly = false;
                         break;
                     }
                 }
             }
+        }
+
+        // If a drain target was set, stream is only cleanly complete when it
+        // positively reached `drain_target` (P1-3).
+        if let Some(target) = drain_target {
+            if !reached_fence || max_rv < target {
+                completed_cleanly = false;
+            }
+        } else {
+            // Stream exited before drain target was even announced (early EOF/error).
+            completed_cleanly = false;
         }
 
         WatchStreamRecord {
@@ -763,6 +1127,7 @@ async fn spawn_watch_task(
             initial_state: params.initial_state,
             events,
             completed_cleanly,
+            required_fence_rv: drain_target,
         }
     });
 
@@ -823,6 +1188,9 @@ fn decode_data_watch_event(
     if !name.starts_with(key_prefix) {
         return None;
     }
+    if matches!(kind, WatchEventKind::Added | WatchEventKind::Modified) {
+        shared.record_uid(&name, &cm.metadata.uid);
+    }
     let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
     let value = cm
         .data
@@ -856,7 +1224,7 @@ struct WorkerParams {
 }
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-async fn run_worker(p: WorkerParams) {
+async fn run_worker(p: WorkerParams) -> Result<(), String> {
     let mut rng = DstRng::new(p.seed);
     let ctx = RequestContext::default();
 
@@ -879,7 +1247,7 @@ async fn run_worker(p: WorkerParams) {
                     &p.run_label,
                     &p.shared,
                 )
-                .await;
+                .await?;
                 let ret = p.shared.now_ns();
                 if let KvOutput::Created { rv } = &out {
                     p.shared.record_rv(Some(&key), *rv);
@@ -901,7 +1269,7 @@ async fn run_worker(p: WorkerParams) {
                     &p.run_label,
                     &p.shared,
                 )
-                .await;
+                .await?;
                 let ret = p.shared.now_ns();
                 if let KvOutput::Updated { rv } = &out {
                     p.shared.record_rv(Some(&key), *rv);
@@ -928,7 +1296,7 @@ async fn run_worker(p: WorkerParams) {
                 let call = p.shared.now_ns();
                 let out =
                     delete_configmap(&p.client, &p.namespace, &key, precondition_rv, &p.shared)
-                        .await;
+                        .await?;
                 let ret = p.shared.now_ns();
                 p.shared.push_op(
                     p.worker_id,
@@ -948,9 +1316,9 @@ async fn run_worker(p: WorkerParams) {
                 } else {
                     GetRvMode::Any
                 };
-                let read_client = match (&p.secondary, mode) {
-                    (Some(sec), GetRvMode::Quorum) if rng.gen_bool() => sec,
-                    _ => &p.client,
+                let (read_client, used_secondary) = match (&p.secondary, mode) {
+                    (Some(sec), GetRvMode::Quorum) if rng.gen_bool() => (sec, true),
+                    _ => (&p.client, false),
                 };
                 let target = ObjectRef::namespaced(
                     GroupVersionResource::core_v1("configmaps"),
@@ -970,6 +1338,7 @@ async fn run_worker(p: WorkerParams) {
                         p.shared.record_format(raw.body.format);
                         match decode_kube_message::<ConfigMap>(&raw.body) {
                             Ok(cm) => {
+                                p.shared.record_uid(&key, &cm.metadata.uid);
                                 let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
                                 let value = cm
                                     .data
@@ -978,6 +1347,11 @@ async fn run_worker(p: WorkerParams) {
                                     .cloned()
                                     .unwrap_or_default();
                                 p.shared.record_rv(Some(&key), rv);
+                                if used_secondary {
+                                    p.shared
+                                        .secondary_quorum_reads_succeeded
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                                 KvOutput::Found { value, rv }
                             }
                             Err(e) => KvOutput::ReadError {
@@ -985,8 +1359,18 @@ async fn run_worker(p: WorkerParams) {
                             },
                         }
                     }
-                    Err(e) if e.is_not_found() => KvOutput::NotFound,
+                    Err(e) if e.is_not_found() => {
+                        if used_secondary {
+                            p.shared
+                                .secondary_quorum_reads_succeeded
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        KvOutput::NotFound
+                    }
                     Err(e) if e.is_gone() => KvOutput::Expired,
+                    Err(e) if is_hard_client_error(&e) => {
+                        return Err(format!("hard read rejection on GET {key:?}: {e}"));
+                    }
                     Err(e) => KvOutput::ReadError {
                         detail: e.to_string(),
                     },
@@ -1005,9 +1389,9 @@ async fn run_worker(p: WorkerParams) {
                     _ => pick_known_rv(&p.shared, &mut rng)
                         .map_or(ListRvMode::Quorum, ListRvMode::Exact),
                 };
-                let read_client = match (&p.secondary, mode) {
-                    (Some(sec), ListRvMode::Quorum) if rng.gen_bool() => sec,
-                    _ => &p.client,
+                let (read_client, used_secondary) = match (&p.secondary, mode) {
+                    (Some(sec), ListRvMode::Quorum) if rng.gen_bool() => (sec, true),
+                    _ => (&p.client, false),
                 };
                 let call = p.shared.now_ns();
                 let out = match list_scoped(
@@ -1020,16 +1404,34 @@ async fn run_worker(p: WorkerParams) {
                 )
                 .await
                 {
-                    Ok((list_rv, items)) => {
+                    Ok((list_rv, items, uids)) => {
                         p.shared.record_rv(None, list_rv);
                         for (k, entry) in &items {
                             p.shared.record_rv(Some(k), entry.rv);
                         }
+                        for (k, uid) in &uids {
+                            p.shared.record_uid(k, uid);
+                        }
+                        if used_secondary {
+                            p.shared
+                                .secondary_quorum_reads_succeeded
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         KvOutput::ListOk { list_rv, items }
                     }
-                    Err(e) if e.is_gone() => KvOutput::Expired,
-                    Err(e) if is_too_large_error(&e) => KvOutput::TooLarge,
-                    Err(e) => KvOutput::ReadError {
+                    Err(ListScopedError::DuplicateItem { name, list_rv }) => {
+                        KvOutput::ProtocolError {
+                            detail: format!(
+                                "duplicate ConfigMap {name:?} in List response at rv={list_rv}"
+                            ),
+                        }
+                    }
+                    Err(ListScopedError::Client(e)) if e.is_gone() => KvOutput::Expired,
+                    Err(ListScopedError::Client(e)) if is_too_large_error(&e) => KvOutput::TooLarge,
+                    Err(ListScopedError::Client(e)) if is_hard_client_error(&e) => {
+                        return Err(format!("hard read rejection on LIST ({mode:?}): {e}"));
+                    }
+                    Err(ListScopedError::Client(e)) => KvOutput::ReadError {
                         detail: e.to_string(),
                     },
                 };
@@ -1039,6 +1441,7 @@ async fn run_worker(p: WorkerParams) {
             }
         }
     }
+    Ok(())
 }
 
 fn is_too_large_error(e: &ClientError) -> bool {
@@ -1102,16 +1505,10 @@ async fn create_configmap(
     value: &str,
     run_label: &str,
     shared: &SharedState,
-) -> KvOutput {
+) -> Result<KvOutput, String> {
     let cm = build_configmap(namespace, key, value, run_label, None);
-    let body = match encode_kube_message(&cm, client.wire_preference().preferred_content_format()) {
-        Ok(b) => b,
-        Err(e) => {
-            return KvOutput::Unknown {
-                detail: format!("encode create: {e}"),
-            };
-        }
-    };
+    let body = encode_kube_message(&cm, client.wire_preference().preferred_content_format())
+        .map_err(|e| format!("local encode error on CREATE {key:?}: {e}"))?;
     let ctx = RequestContext::default();
     match client
         .create(&ctx, collection, body, &CreateOptions::default())
@@ -1121,22 +1518,26 @@ async fn create_configmap(
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
                 Ok(created) => {
+                    shared.record_uid(key, &created.metadata.uid);
                     let rv = created
                         .metadata
                         .resource_version
                         .parse::<u64>()
                         .unwrap_or(0);
-                    KvOutput::Created { rv }
+                    Ok(KvOutput::Created { rv })
                 }
-                Err(e) => KvOutput::Unknown {
+                Err(e) => Ok(KvOutput::Unknown {
                     detail: format!("decode create: {e}"),
-                },
+                }),
             }
         }
-        Err(e) if e.is_already_exists() => KvOutput::AlreadyExists,
-        Err(e) => KvOutput::Unknown {
+        Err(e) if e.is_already_exists() => Ok(KvOutput::AlreadyExists),
+        Err(e) if is_hard_client_error(&e) => {
+            Err(format!("hard write rejection on CREATE {key:?}: {e}"))
+        }
+        Err(e) => Ok(KvOutput::Unknown {
             detail: e.to_string(),
-        },
+        }),
     }
 }
 
@@ -1148,16 +1549,10 @@ async fn update_configmap(
     value: &str,
     run_label: &str,
     shared: &SharedState,
-) -> KvOutput {
+) -> Result<KvOutput, String> {
     let cm = build_configmap(namespace, key, value, run_label, Some(expected_rv));
-    let body = match encode_kube_message(&cm, client.wire_preference().preferred_content_format()) {
-        Ok(b) => b,
-        Err(e) => {
-            return KvOutput::Unknown {
-                detail: format!("encode update: {e}"),
-            };
-        }
-    };
+    let body = encode_kube_message(&cm, client.wire_preference().preferred_content_format())
+        .map_err(|e| format!("local encode error on UPDATE {key:?}: {e}"))?;
     let target = ObjectRef::namespaced(
         GroupVersionResource::core_v1("configmaps"),
         namespace.to_owned(),
@@ -1172,23 +1567,27 @@ async fn update_configmap(
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
                 Ok(updated) => {
+                    shared.record_uid(key, &updated.metadata.uid);
                     let rv = updated
                         .metadata
                         .resource_version
                         .parse::<u64>()
                         .unwrap_or(0);
-                    KvOutput::Updated { rv }
+                    Ok(KvOutput::Updated { rv })
                 }
-                Err(e) => KvOutput::Unknown {
+                Err(e) => Ok(KvOutput::Unknown {
                     detail: format!("decode update: {e}"),
-                },
+                }),
             }
         }
-        Err(e) if e.is_conflict() => KvOutput::Conflict,
-        Err(e) if e.is_not_found() => KvOutput::NotFound,
-        Err(e) => KvOutput::Unknown {
+        Err(e) if e.is_conflict() => Ok(KvOutput::Conflict),
+        Err(e) if e.is_not_found() => Ok(KvOutput::NotFound),
+        Err(e) if is_hard_client_error(&e) => {
+            Err(format!("hard write rejection on UPDATE {key:?}: {e}"))
+        }
+        Err(e) => Ok(KvOutput::Unknown {
             detail: e.to_string(),
-        },
+        }),
     }
 }
 
@@ -1198,7 +1597,7 @@ async fn delete_configmap(
     key: &str,
     precondition_rv: Option<u64>,
     shared: &SharedState,
-) -> KvOutput {
+) -> Result<KvOutput, String> {
     let target = ObjectRef::namespaced(
         GroupVersionResource::core_v1("configmaps"),
         namespace.to_owned(),
@@ -1221,26 +1620,29 @@ async fn delete_configmap(
                 Ok(cm) => {
                     let prev_rv = cm.metadata.resource_version.parse::<u64>().ok();
                     let prev_value = cm.data.as_ref().and_then(|d| d.get(DATA_FIELD)).cloned();
-                    KvOutput::Deleted {
+                    Ok(KvOutput::Deleted {
                         prev_rv,
                         prev_value,
-                    }
+                    })
                 }
-                Err(_) => KvOutput::Deleted {
+                Err(_) => Ok(KvOutput::Deleted {
                     prev_rv: None,
                     prev_value: None,
-                },
+                }),
             }
         }
-        Ok(DeleteResult::Status(_)) => KvOutput::Deleted {
+        Ok(DeleteResult::Status(_)) => Ok(KvOutput::Deleted {
             prev_rv: None,
             prev_value: None,
-        },
-        Err(e) if e.is_not_found() => KvOutput::NotFound,
-        Err(e) if e.is_conflict() => KvOutput::Conflict,
-        Err(e) => KvOutput::Unknown {
+        }),
+        Err(e) if e.is_not_found() => Ok(KvOutput::NotFound),
+        Err(e) if e.is_conflict() => Ok(KvOutput::Conflict),
+        Err(e) if is_hard_client_error(&e) => {
+            Err(format!("hard write rejection on DELETE {key:?}: {e}"))
+        }
+        Err(e) => Ok(KvOutput::Unknown {
             detail: e.to_string(),
-        },
+        }),
     }
 }
 
@@ -1251,7 +1653,7 @@ async fn list_scoped(
     label_selector: &str,
     mode: ListRvMode,
     shared: &SharedState,
-) -> Result<(u64, BTreeMap<String, LiveEntry>), ClientError> {
+) -> Result<(u64, BTreeMap<String, LiveEntry>, BTreeMap<String, String>), ListScopedError> {
     let (resource_version, resource_version_match) = match mode {
         ListRvMode::Quorum => (String::new(), String::new()),
         ListRvMode::Any => ("0".to_owned(), String::new()),
@@ -1271,15 +1673,21 @@ async fn list_scoped(
         ..ListOptions::default()
     };
     let ctx = RequestContext::default();
-    let list = client.list(&ctx, collection, &opts).await?;
+    let list = client
+        .list(&ctx, collection, &opts)
+        .await
+        .map_err(ListScopedError::Client)?;
     let list_rv = list.metadata.resource_version.parse::<u64>().unwrap_or(0);
     let mut items = BTreeMap::new();
+    let mut uids = BTreeMap::new();
     for raw in list.items {
         shared.record_format(raw.body.format);
-        let cm: ConfigMap = decode_kube_message(&raw.body)?;
+        let cm: ConfigMap = decode_kube_message(&raw.body).map_err(ListScopedError::Client)?;
         if !cm.metadata.name.starts_with(key_prefix) {
             continue;
         }
+        let name = cm.metadata.name;
+        let uid = cm.metadata.uid;
         let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
         let value = cm
             .data
@@ -1287,9 +1695,17 @@ async fn list_scoped(
             .and_then(|d| d.get(DATA_FIELD))
             .cloned()
             .unwrap_or_default();
-        items.insert(cm.metadata.name, LiveEntry { value, rv });
+        if items
+            .insert(name.clone(), LiveEntry { value, rv })
+            .is_some()
+        {
+            return Err(ListScopedError::DuplicateItem { name, list_rv });
+        }
+        if !uid.is_empty() {
+            uids.insert(name, uid);
+        }
     }
-    Ok((list_rv, items))
+    Ok((list_rv, items, uids))
 }
 
 fn summarize_ops(ops: &[Operation<KvInput, KvOutput>]) -> OpCounts {
@@ -1331,4 +1747,123 @@ fn summarize_ops(ops: &[Operation<KvInput, KvOutput>]) -> OpCounts {
         }
     }
     c
+}
+
+/// Converts a JSON-encoded Kubernetes kubeconfig (valid YAML 1.2, as emitted by
+/// `kubectl config view -o json` or `controlplane.py`) into clean block YAML
+/// accepted by [`RemoteClientConfig::from_kubeconfig_yaml`].
+fn json_kubeconfig_to_yaml(json_str: &str) -> Result<String, ClientError> {
+    let val: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| ClientError::invalid_argument(format!("invalid JSON kubeconfig: {e}")))?;
+    let mut out = String::with_capacity(json_str.len());
+    write_yaml_value(&val, 0, &mut out);
+    Ok(out)
+}
+
+fn write_yaml_value(val: &serde_json::Value, indent: usize, out: &mut String) {
+    use std::fmt::Write as _;
+    let pad = " ".repeat(indent);
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match v {
+                    serde_json::Value::Object(sub) if sub.is_empty() => {
+                        let _written = writeln!(out, "{pad}{k}:");
+                    }
+                    serde_json::Value::Array(arr) if arr.is_empty() => {
+                        let _written = writeln!(out, "{pad}{k}:");
+                    }
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        let _written = writeln!(out, "{pad}{k}:");
+                        write_yaml_value(v, indent + 2, out);
+                    }
+                    _ => {
+                        let _written = writeln!(out, "{pad}{k}: {}", format_yaml_scalar(v));
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    serde_json::Value::Object(map) if !map.is_empty() => {
+                        let mut first = true;
+                        for (k, v) in map {
+                            let prefix = if first {
+                                first = false;
+                                format!("{pad}- ")
+                            } else {
+                                format!("{pad}  ")
+                            };
+                            match v {
+                                serde_json::Value::Object(sub) if sub.is_empty() => {
+                                    let _written = writeln!(out, "{prefix}{k}:");
+                                }
+                                serde_json::Value::Array(sub) if sub.is_empty() => {
+                                    let _written = writeln!(out, "{prefix}{k}:");
+                                }
+                                serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                                    let _written = writeln!(out, "{prefix}{k}:");
+                                    write_yaml_value(v, indent + 4, out);
+                                }
+                                _ => {
+                                    let _written =
+                                        writeln!(out, "{prefix}{k}: {}", format_yaml_scalar(v));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let _written = writeln!(out, "{pad}- {}", format_yaml_scalar(item));
+                    }
+                }
+            }
+        }
+        _ => {
+            let _written = writeln!(out, "{pad}{}", format_yaml_scalar(val));
+        }
+    }
+}
+
+fn format_yaml_scalar(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| s.clone()),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocate_run_nonce_is_unique_across_calls() {
+        let a = allocate_run_nonce();
+        let b = allocate_run_nonce();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 12);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn json_kubeconfig_converts_to_valid_block_yaml() {
+        let json = r#"{
+          "apiVersion": "v1",
+          "kind": "Config",
+          "current-context": "ctrl",
+          "clusters": [{"name": "ctrl", "cluster": {"server": "http://127.0.0.1:6443"}}],
+          "users": [{"name": "admin", "user": {}}],
+          "contexts": [{"name": "ctrl", "context": {"cluster": "ctrl", "user": "admin"}}]
+        }"#;
+        let yaml = json_kubeconfig_to_yaml(json).expect("convert json kubeconfig");
+        let cfg = RemoteClientConfig::from_kubeconfig_yaml(&yaml)
+            .expect("RemoteClientConfig must parse converted YAML");
+        assert_eq!(cfg.server_url, "http://127.0.0.1:6443");
+    }
 }

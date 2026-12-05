@@ -36,6 +36,7 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rk_apiserver::auth::{Authorizer, AuthzAttributes, Decision};
 use rk_apiserver::{ApiPipeline, ApiServer, ServerHandle};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_client_api::{
@@ -350,46 +351,62 @@ impl<S: KvStore> KvStore for SharedStore<S> {
 fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
     // Part A: Live HTTP rk-apiserver backed by FaultInjectingStore<MvccCacher>
     // with seeded TransientRead, WriteNotCommitted, and CommittedThenError faults.
+    // Every retry attempt gets a FRESH store + server (P1-2) and the accepted run
+    // MUST actually exercise CommittedThenError (P2-7).
     rt().block_on(async {
-        let plan = FaultPlan::none()
-            .rate(Fault::TransientRead, 1, 10)
-            .rate(Fault::WriteNotCommitted, 1, 10)
-            .rate(Fault::CommittedThenError, 1, 8);
-        let faulty = Arc::new(FaultInjectingStore::new(
-            MvccCacher::new(),
-            DstRng::new(0x5EED_F001),
-            plan,
-            Trace::new(),
-        ));
-        let server = bind_apiserver(SharedStore(Arc::clone(&faulty))).await;
-        let url = format!("http://{}", server.local_addr());
+        let mut last_err: Option<String> = None;
+        let mut accepted = None;
+        for attempt in 0..16u64 {
+            let plan = FaultPlan::none()
+                .rate(Fault::TransientRead, 1, 10)
+                .rate(Fault::WriteNotCommitted, 1, 10)
+                .rate(Fault::CommittedThenError, 1, 7);
+            let faulty = Arc::new(FaultInjectingStore::new(
+                MvccCacher::new(),
+                DstRng::new(0x5EED_F001 ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                plan,
+                Trace::new(),
+            ));
+            let server = bind_apiserver(SharedStore(Arc::clone(&faulty))).await;
+            let url = format!("http://{}", server.local_addr());
 
-        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
-        cfg.seed = 99;
-        cfg.workers = 3;
-        cfg.ops_per_worker = 24;
-        cfg.key_count = 3;
-        cfg.watches = 2;
-        cfg.wire_mode = WireMode::Mixed;
-
-        // Baseline/final list could hit TransientRead; retry up to 3 times if so.
-        let mut last_err = None;
-        let mut report = None;
-        for attempt in 0..4 {
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
             cfg.seed = 99 + attempt;
-            match run_http_linearizability(&cfg).await {
-                Ok(r) => {
-                    report = Some(r);
+            cfg.workers = 3;
+            cfg.ops_per_worker = 30;
+            cfg.key_count = 3;
+            cfg.watches = 2;
+            cfg.wire_mode = WireMode::Mixed;
+
+            let res = run_http_linearizability(&cfg).await;
+            let committed_then_err = faulty.trace_count("committed_then_error");
+            let total_faults = faulty.trace_count("transient_read")
+                + faulty.trace_count("write_not_committed")
+                + committed_then_err;
+            server.shutdown().await;
+
+            match res {
+                Ok(r) if committed_then_err > 0 => {
+                    accepted = Some((r, committed_then_err, total_faults));
                     break;
                 }
-                Err(e) => last_err = Some(e),
+                Ok(_) => {
+                    last_err = Some(format!(
+                        "attempt {attempt} succeeded without firing committed_then_error"
+                    ));
+                }
+                Err(e) => {
+                    last_err = Some(format!("attempt {attempt}: {e}"));
+                }
             }
         }
-        let report = report.unwrap_or_else(|| panic!("fault-injected run failed: {last_err:?}"));
+        let (report, committed_then_err, total_faults) = accepted
+            .unwrap_or_else(|| panic!("fault-injected run failed after retries: {last_err:?}"));
 
-        let total_faults = faulty.trace_count("transient_read")
-            + faulty.trace_count("write_not_committed")
-            + faulty.trace_count("committed_then_error");
+        assert!(
+            committed_then_err > 0,
+            "expected CommittedThenError fault to fire in accepted run"
+        );
         assert!(
             total_faults > 0,
             "expected seeded DST faults to fire during HTTP workload"
@@ -404,8 +421,6 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
             "watch validation failed under DST faults: {:?}",
             report.watch_validation
         );
-
-        server.shutdown().await;
     });
 
     // Part B: Deterministic multi-seed ActorScheduler + SimKvStore Porcupine + WatchValidator sweep.
@@ -629,6 +644,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                 initial_state: Some(BTreeMap::new()),
                 events,
                 completed_cleanly: true,
+                required_fence_rv: None,
             };
             let final_rv = store.current_revision().get();
             let final_live: BTreeMap<String, LiveEntry> = store
@@ -837,6 +853,11 @@ fn rk_apiserver_three_voter_raft_cluster_linearizability_and_watch() {
             report.wire_formats.json > 0 && report.wire_formats.protobuf > 0,
             "expected both JSON and Protobuf on 3-voter cluster: {:?}",
             report.wire_formats
+        );
+        assert!(
+            report.op_counts.secondary_quorum_reads_succeeded > 0,
+            "expected at least one successful quorum read explicitly served by Raft follower: {:?}",
+            report.op_counts
         );
 
         leader_srv.shutdown().await;
@@ -1515,4 +1536,430 @@ fn external_kubeconfig_and_url_control_path_verified() {
     });
 
     drop(fs::remove_dir_all(&tmp));
+}
+
+// ============================================================================
+// 6. R2 Regression & Counterexample Reproducer Tests (P1-1, P1-2, P1-3, P1-10, P2-4)
+// ============================================================================
+
+#[test]
+fn p1_1_isolated_nonces_collision_rejection_and_uid_guarded_cleanup() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let url = format!("http://{}", server.local_addr());
+
+        // 1. Two runs with IDENTICAL seed and cleanup=false allocate distinct
+        //    nonces in object names & selector labels and never collide!
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(&url));
+        cfg.seed = 42;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 8;
+        cfg.key_count = 2;
+        cfg.watches = 1;
+        cfg.cleanup = false;
+
+        let r1 = run_http_linearizability(&cfg).await.expect("run 1");
+        let r2 = run_http_linearizability(&cfg).await.expect("run 2");
+        assert_ne!(
+            r1.run_nonce, r2.run_nonce,
+            "runs with identical seed MUST allocate independent unique nonces"
+        );
+        assert!(r1.passed(), "run 1 failed: {r1:?}");
+        assert!(r2.passed(), "run 2 failed: {r2:?}");
+
+        // 2. Pre-existing object name collision with matching nonce MUST be rejected
+        //    before workers run!
+        let mut collide_cfg = DriverConfig::new(TargetConfig::plain_url(&url));
+        collide_cfg.run_nonce_override = Some(r1.run_nonce.clone());
+        collide_cfg.workers = 1;
+        collide_cfg.ops_per_worker = 4;
+        collide_cfg.watches = 0;
+        let err = run_http_linearizability(&collide_cfg)
+            .await
+            .expect_err("pre-existing object collision MUST be rejected");
+        assert!(
+            err.contains("pre-existing object collision"),
+            "unexpected collision error: {err}"
+        );
+
+        server.shutdown().await;
+    });
+}
+
+struct FailFinalListStore {
+    inner: MvccCacher,
+    list_calls: AtomicUsize,
+}
+
+impl KvStore for FailFinalListStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        async move { self.inner.get(&k, at).await }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let n = self.list_calls.fetch_add(1, Ordering::SeqCst);
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move {
+            // Call 0: pre-flight collision list; Call 1: baseline list; Call 2: final list -> FAIL!
+            // Call 3+: cleanup list -> succeed so cleanup can verify and purge all owned objects.
+            if n == 2 && p.starts_with(b"/registry/configmaps/") {
+                return Err(StoreError::Transient("injected final list failure"));
+            }
+            self.inner.list_page(&p, a.as_deref(), limit, at).await
+        }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        self.inner.txn(req)
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.inner.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+#[test]
+fn p1_2_cleanup_runs_even_when_final_list_fails() {
+    rt().block_on(async {
+        let store = Arc::new(FailFinalListStore {
+            inner: MvccCacher::new(),
+            list_calls: AtomicUsize::new(0),
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let url = format!("http://{}", server.local_addr());
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(&url));
+        cfg.workers = 0; // Only pre-flight (0), baseline (1), and final list (2) run!
+        cfg.ops_per_worker = 0;
+        cfg.watches = 0;
+        cfg.cleanup = true;
+
+        let err = run_http_linearizability(&cfg)
+            .await
+            .expect_err("injected final list failure should return Err");
+        assert!(err.contains("final quorum list failed"), "{err}");
+
+        // Seed AND drain ConfigMaps created prior to final list MUST be cleaned up!
+        let remaining = store
+            .inner
+            .list_page(b"/registry/configmaps/default/", None, 100, None)
+            .await
+            .unwrap();
+        assert!(
+            remaining.entries.is_empty(),
+            "cleanup MUST purge owned ConfigMaps even when final List fails, remaining={}",
+            remaining.entries.len()
+        );
+
+        server.shutdown().await;
+    });
+}
+
+struct ImmediateEofWatch;
+impl WatchCursor for ImmediateEofWatch {
+    fn rev_has_more(&self) -> bool {
+        false
+    }
+    fn is_closed(&self) -> bool {
+        true
+    }
+    fn poll_event(&mut self, _cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
+        Poll::Ready(Err(StoreError::Transient("watch eof")))
+    }
+}
+
+struct EofWatchStore(MvccCacher);
+impl KvStore for EofWatchStore {
+    type Watch = ImmediateEofWatch;
+    fn current_revision(&self) -> Revision {
+        self.0.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.0.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.0.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.0.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        async move { self.0.get(&k, at).await }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move { self.0.list_page(&p, a.as_deref(), limit, at).await }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        self.0.txn(req)
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.0.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.0.compact(rev)
+    }
+    fn subscribe(&self, _prefix: &[u8], _from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        Ok(ImmediateEofWatch)
+    }
+    fn watch_list(&self, _prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        Ok(ImmediateEofWatch)
+    }
+}
+
+#[test]
+fn p1_3_early_eof_watch_fails_with_incomplete_coverage() {
+    rt().block_on(async {
+        let server = bind_apiserver(EofWatchStore(MvccCacher::new())).await;
+        let url = format!("http://{}", server.local_addr());
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.watches = 1;
+        cfg.watch_drain_timeout = Duration::from_secs(1);
+
+        let report = run_http_linearizability(&cfg)
+            .await
+            .expect("driver should complete and report watch IncompleteCoverage");
+        let errs = report
+            .watch_validation
+            .as_ref()
+            .expect_err("HTTP 200 watch that EOFs with 0 events MUST NOT pass clean");
+        assert!(
+            errs.iter()
+                .any(|v| v.kind == WatchViolationKind::IncompleteCoverage),
+            "expected IncompleteCoverage, got {errs:?}"
+        );
+        assert!(!report.passed());
+
+        server.shutdown().await;
+    });
+}
+
+struct ReadOnlyAuthorizer {
+    allow_seed_create: bool,
+    creates_seen: AtomicUsize,
+}
+
+impl Authorizer for ReadOnlyAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
+        match attrs.verb {
+            "get" | "list" | "watch" => Decision::Allow,
+            "create" if self.allow_seed_create => {
+                if self.creates_seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Decision::Allow
+                } else {
+                    Decision::Deny("read-only worker account".to_owned())
+                }
+            }
+            "delete" if self.allow_seed_create => Decision::Allow,
+            _ => Decision::Deny("read-only account cannot mutate ConfigMaps".to_owned()),
+        }
+    }
+}
+
+#[test]
+fn p1_10_read_only_403_account_fails_cleanly() {
+    rt().block_on(async {
+        // Case A: pure read-only account denied with 403 at seed creation.
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()).with_authorizer(
+            ReadOnlyAuthorizer {
+                allow_seed_create: false,
+                creates_seen: AtomicUsize::new(0),
+            },
+        ));
+        let server = ApiServer::new(pipeline)
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 6;
+        cfg.watches = 1;
+        let err = run_http_linearizability(&cfg)
+            .await
+            .expect_err("403 read-only account MUST fail cleanly, never pass");
+        assert!(
+            err.contains("Forbidden") || err.contains("403") || err.contains("read-only"),
+            "expected 403/Forbidden error, got: {err}"
+        );
+        server.shutdown().await;
+
+        // Case B: seed succeeds, worker writes denied with 403 -> hard error (never Unknown!).
+        let store = Arc::new(MvccCacher::new());
+        let pipeline = Arc::new(
+            ApiPipeline::new(SharedStore(Arc::clone(&store))).with_authorizer(ReadOnlyAuthorizer {
+                allow_seed_create: true,
+                creates_seen: AtomicUsize::new(0),
+            }),
+        );
+        let server = ApiServer::new(pipeline)
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.workers = 2;
+        cfg.ops_per_worker = 12;
+        cfg.watches = 0;
+        let err = run_http_linearizability(&cfg)
+            .await
+            .expect_err("403 worker write MUST fail hard, never become Unknown");
+        assert!(
+            err.contains("hard write rejection")
+                || err.contains("Forbidden")
+                || err.contains("403"),
+            "expected hard write rejection error, got: {err}"
+        );
+        // Seed must also have been cleaned up on worker error!
+        let remaining = store
+            .list_page(b"/registry/configmaps/default/", None, 100, None)
+            .await
+            .unwrap();
+        assert!(
+            remaining.entries.is_empty(),
+            "seed should be cleaned up after worker 403 failure"
+        );
+        server.shutdown().await;
+    });
+}
+
+struct DuplicateListItemStore(MvccCacher);
+impl KvStore for DuplicateListItemStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+    fn current_revision(&self) -> Revision {
+        self.0.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.0.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.0.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.0.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        async move { self.0.get(&k, at).await }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move {
+            let mut page = self.0.list_page(&p, a.as_deref(), limit, at).await?;
+            // Duplicate the first ConfigMap entry in the list response!
+            if p.starts_with(b"/registry/configmaps/") && !page.entries.is_empty() {
+                let dup = page.entries[0].clone();
+                page.entries.push(dup);
+            }
+            Ok(page)
+        }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        self.0.txn(req)
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.0.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.0.compact(rev)
+    }
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.0.subscribe(prefix, from_rev)
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.0.watch_list(prefix)
+    }
+}
+
+#[test]
+fn p2_4_duplicate_list_items_rejected_instead_of_overwriting() {
+    rt().block_on(async {
+        let server = bind_apiserver(DuplicateListItemStore(MvccCacher::new())).await;
+        let url = format!("http://{}", server.local_addr());
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.watches = 0;
+
+        let err = run_http_linearizability(&cfg)
+            .await
+            .expect_err("duplicate ConfigMap in List response MUST be rejected");
+        assert!(
+            err.contains("duplicate ConfigMap"),
+            "expected duplicate ConfigMap error, got: {err}"
+        );
+
+        server.shutdown().await;
+    });
 }

@@ -68,6 +68,35 @@ pub trait Model {
         out: &mut Vec<Self::State>,
     );
 
+    /// Operation-aware transition hook receiving the full [`Operation`] (including
+    /// `id`, `call`, and `return_`). Defaults to [`Self::steps`].
+    fn steps_op(
+        &self,
+        state: &Self::State,
+        op: &Operation<Self::Input, Self::Output>,
+        out: &mut Vec<Self::State>,
+    ) {
+        self.steps(state, &op.input, &op.output, out);
+    }
+
+    /// Returns the effective WGL linearization upper-bound timestamp for `op`.
+    ///
+    /// Defaults to `op.return_.max(op.call)`. Models may:
+    /// * Extend indeterminate / timed-out writes' horizon (e.g. `u64::MAX`) while
+    ///   preserving `op.return_` intact for diagnostics.
+    /// * Tighten writes' commit deadline to an earlier watch receipt timestamp
+    ///   (`t_recv`), or return a value `< op.call` to flag impossible causality.
+    fn effective_return(&self, op: &Operation<Self::Input, Self::Output>) -> u64 {
+        op.return_.max(op.call)
+    }
+
+    /// Optional hook marking a completed final state as inconclusive rather than
+    /// fully verified (e.g. when a read could only be explained by unmodeled
+    /// pre-epoch historical state or undecidable revision bounds).
+    fn inconclusive_reason(&self, _state: &Self::State) -> Option<UnknownReason> {
+        None
+    }
+
     /// Splits operation indices into independent partitions checked separately.
     ///
     /// Default implementation places all operations in a single partition.
@@ -110,6 +139,11 @@ pub enum UnknownReason {
     StepBudgetExceeded,
     /// Memoization table budget (`CheckConfig::max_cache_entries`) was exceeded.
     CacheBudgetExceeded,
+    /// History depended on unmodeled pre-epoch historical state (`rv < initial_rev`
+    /// or stale `rv=0` snapshot predating the baseline).
+    PreEpochHistory,
+    /// Hidden revision intervals were undecidable within model bounds.
+    UndecidableRevisionBounds,
 }
 
 impl fmt::Display for UnknownReason {
@@ -118,6 +152,10 @@ impl fmt::Display for UnknownReason {
             Self::Timeout => f.write_str("timeout exceeded"),
             Self::StepBudgetExceeded => f.write_str("DFS step budget exceeded"),
             Self::CacheBudgetExceeded => f.write_str("memoization cache budget exceeded"),
+            Self::PreEpochHistory => f.write_str("unverifiable pre-epoch historical state"),
+            Self::UndecidableRevisionBounds => {
+                f.write_str("undecidable revision bounds within model constraints")
+            }
         }
     }
 }
@@ -246,11 +284,15 @@ struct EventList {
 }
 
 impl EventList {
-    fn build<I, O>(ops: &[&Operation<I, O>]) -> Self {
+    fn build<I, O>(ops: &[&Operation<I, O>], effective_returns: &[u64]) -> Self {
         let n = ops.len();
         let mut raw: Vec<(u64, u8, usize, EventKind)> = Vec::with_capacity(n * 2);
         for (local_idx, op) in ops.iter().enumerate() {
-            let ret = op.return_.max(op.call);
+            let ret = effective_returns
+                .get(local_idx)
+                .copied()
+                .unwrap_or(op.return_)
+                .max(op.call);
             // Put Call (0) before Return (1) at identical timestamps so zero-duration
             // ops have Call before Return and touching ops remain concurrent.
             raw.push((op.call, 0, local_idx, EventKind::Call));
@@ -376,14 +418,25 @@ pub fn check_operations<M: Model>(
     config: &CheckConfig,
 ) -> CheckResult<M::Input, M::Output> {
     let deadline = config.timeout.map(|d| Instant::now() + d);
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return CheckResult::Unknown {
+                reason: UnknownReason::Timeout,
+                steps: 0,
+                cache_hits: 0,
+            };
+        }
+    }
+
     let partitions = model.partition(ops);
-    let mut combined_linearization = Vec::with_capacity(ops.len());
+    let mut part_witnesses: Vec<Vec<usize>> = Vec::with_capacity(partitions.len());
     let mut total_steps = 0usize;
     let mut total_cache_hits = 0usize;
 
     for (part_idx, indices) in partitions.into_iter().enumerate() {
+        let valid_indices: Vec<usize> = indices.into_iter().filter(|&i| i < ops.len()).collect();
         let part_ops: Vec<&Operation<M::Input, M::Output>> =
-            indices.iter().filter_map(|&i| ops.get(i)).collect();
+            valid_indices.iter().map(|&i| &ops[i]).collect();
         if part_ops.is_empty() {
             continue;
         }
@@ -394,21 +447,23 @@ pub fn check_operations<M: Model>(
             max_cache_entries: config.max_cache_entries,
         };
         match check_partition(model, &part_ops, part_idx, &sub_cfg, deadline) {
-            CheckResult::Linearizable {
-                linearization,
+            PartitionOutcome::Linearizable {
+                local_order,
                 steps,
                 cache_hits,
             } => {
                 total_steps = total_steps.saturating_add(steps);
                 total_cache_hits = total_cache_hits.saturating_add(cache_hits);
-                combined_linearization.extend(linearization);
+                let global_order: Vec<usize> =
+                    local_order.into_iter().map(|l| valid_indices[l]).collect();
+                part_witnesses.push(global_order);
             }
-            CheckResult::Illegal(mut ce) => {
+            PartitionOutcome::Illegal(mut ce) => {
                 ce.steps = ce.steps.saturating_add(total_steps);
                 ce.cache_hits = ce.cache_hits.saturating_add(total_cache_hits);
                 return CheckResult::Illegal(ce);
             }
-            CheckResult::Unknown {
+            PartitionOutcome::Unknown {
                 reason,
                 steps,
                 cache_hits,
@@ -422,11 +477,64 @@ pub fn check_operations<M: Model>(
         }
     }
 
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return CheckResult::Unknown {
+                reason: UnknownReason::Timeout,
+                steps: total_steps,
+                cache_hits: total_cache_hits,
+            };
+        }
+    }
+
+    let combined_linearization = merge_partition_witnesses(ops, &part_witnesses);
+
     CheckResult::Linearizable {
         linearization: combined_linearization,
         steps: total_steps,
         cache_hits: total_cache_hits,
     }
+}
+
+/// Merges per-partition global-index linearizations into a single total order
+/// preserving BOTH every partition's internal sequential order AND global
+/// real-time happens-before order (`x.return_ < y.call => x before y`).
+fn merge_partition_witnesses<I, O>(
+    ops: &[Operation<I, O>],
+    part_witnesses: &[Vec<usize>],
+) -> Vec<usize> {
+    if part_witnesses.len() <= 1 {
+        return part_witnesses
+            .first()
+            .map(|seq| seq.iter().map(|&idx| ops[idx].id).collect())
+            .unwrap_or_default();
+    }
+    let total_len: usize = part_witnesses.iter().map(Vec::len).sum();
+    let mut tagged: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(total_len);
+    for (part_idx, seq) in part_witnesses.iter().enumerate() {
+        let mut earliest_lin = 0u64;
+        for (pos, &global_idx) in seq.iter().enumerate() {
+            let op = &ops[global_idx];
+            earliest_lin = earliest_lin.max(op.call);
+            tagged.push((earliest_lin, part_idx, pos, op.id));
+        }
+    }
+    tagged.sort_by_key(|&(lin_t, part_idx, pos, _)| (lin_t, part_idx, pos));
+    tagged.into_iter().map(|(_, _, _, id)| id).collect()
+}
+
+enum PartitionOutcome<I, O> {
+    Linearizable {
+        local_order: Vec<usize>,
+        steps: usize,
+        cache_hits: usize,
+    },
+    Illegal(Box<Counterexample<I, O>>),
+    Unknown {
+        reason: UnknownReason,
+        steps: usize,
+        cache_hits: usize,
+    },
 }
 
 #[allow(clippy::too_many_lines)]
@@ -436,13 +544,45 @@ fn check_partition<M: Model>(
     partition_index: usize,
     config: &CheckConfig,
     deadline: Option<Instant>,
-) -> CheckResult<M::Input, M::Output> {
+) -> PartitionOutcome<M::Input, M::Output> {
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return PartitionOutcome::Unknown {
+                reason: UnknownReason::Timeout,
+                steps: 0,
+                cache_hits: 0,
+            };
+        }
+    }
+
     let n = ops.len();
-    let mut list = EventList::build(ops);
+    let mut effective_returns = Vec::with_capacity(n);
+    for op in ops {
+        let eff_ret = model.effective_return(op);
+        if eff_ret < op.call {
+            let blocking = vec![(*op).clone()];
+            let summary = format!(
+                "partition {partition_index}: impossible causality on op#{} (effective_return {eff_ret} < call {})",
+                op.id, op.call
+            );
+            return PartitionOutcome::Illegal(Box::new(Counterexample {
+                partition_index,
+                max_linearized_prefix: Vec::new(),
+                blocking_ops: blocking,
+                summary,
+                steps: 0,
+                cache_hits: 0,
+            }));
+        }
+        effective_returns.push(eff_ret);
+    }
+
+    let mut list = EventList::build(ops, &effective_returns);
     let mut linearized = BitSet::new(n);
     let mut state = model.init();
     let mut visited: HashSet<(BitSet, M::State)> = HashSet::new();
     let mut stack: Vec<Frame<M::State>> = Vec::with_capacity(n);
+    let mut path_local: Vec<usize> = Vec::with_capacity(n);
     let mut path_ids: Vec<usize> = Vec::with_capacity(n);
     let mut next_states: Vec<M::State> = Vec::with_capacity(4);
 
@@ -450,19 +590,35 @@ fn check_partition<M: Model>(
     let mut cache_hits = 0usize;
     let mut best_prefix: Vec<usize> = Vec::new();
     let mut best_frontier: Vec<usize> = list.frontier_ops();
+    let mut found_inconclusive: Option<UnknownReason> = None;
     let mut cur = list.first();
 
     loop {
         if list.is_empty() {
-            return CheckResult::Linearizable {
-                linearization: path_ids,
-                steps,
-                cache_hits,
-            };
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return PartitionOutcome::Unknown {
+                        reason: UnknownReason::Timeout,
+                        steps,
+                        cache_hits,
+                    };
+                }
+            }
+            if let Some(reason) = model.inconclusive_reason(&state) {
+                found_inconclusive.get_or_insert(reason);
+                // Keep searching for a strictly verified linearization before
+                // falling back to `Unknown`.
+            } else {
+                return PartitionOutcome::Linearizable {
+                    local_order: path_local,
+                    steps,
+                    cache_hits,
+                };
+            }
         }
 
         if steps >= config.max_steps {
-            return CheckResult::Unknown {
+            return PartitionOutcome::Unknown {
                 reason: UnknownReason::StepBudgetExceeded,
                 steps,
                 cache_hits,
@@ -471,7 +627,7 @@ fn check_partition<M: Model>(
         if (steps & 0x3FF) == 0 {
             if let Some(dl) = deadline {
                 if Instant::now() >= dl {
-                    return CheckResult::Unknown {
+                    return PartitionOutcome::Unknown {
                         reason: UnknownReason::Timeout,
                         steps,
                         cache_hits,
@@ -480,12 +636,13 @@ fn check_partition<M: Model>(
             }
         }
 
-        let advanced = if cur != NONE && list.nodes[cur].kind == EventKind::Call {
+        let advanced = if !list.is_empty() && cur != NONE && list.nodes[cur].kind == EventKind::Call
+        {
             let local_op = list.nodes[cur].local_op;
             let op = ops[local_op];
             steps += 1;
             next_states.clear();
-            model.steps(&state, &op.input, &op.output, &mut next_states);
+            model.steps_op(&state, op, &mut next_states);
 
             let mut candidate_iter = next_states.drain(..);
             let mut chosen: Option<M::State> = None;
@@ -509,6 +666,7 @@ fn check_partition<M: Model>(
                     saved_state,
                     alt_states: alts,
                 });
+                path_local.push(local_op);
                 path_ids.push(op.id);
                 if path_ids.len() > best_prefix.len() {
                     best_prefix.clone_from(&path_ids);
@@ -522,16 +680,18 @@ fn check_partition<M: Model>(
                 false
             }
         } else {
-            // Reached a Return boundary (or end) without finding any extensible Call:
-            // memoize this dead (linearized, state) pair and backtrack.
-            if visited.len() >= config.max_cache_entries {
-                return CheckResult::Unknown {
-                    reason: UnknownReason::CacheBudgetExceeded,
-                    steps,
-                    cache_hits,
-                };
+            // Reached a Return boundary, end, or inconclusive leaf without finding
+            // a verified extension: memoize non-leaf dead states and backtrack.
+            if !list.is_empty() {
+                if visited.len() >= config.max_cache_entries {
+                    return PartitionOutcome::Unknown {
+                        reason: UnknownReason::CacheBudgetExceeded,
+                        steps,
+                        cache_hits,
+                    };
+                }
+                visited.insert((linearized.clone(), state.clone()));
             }
-            visited.insert((linearized.clone(), state.clone()));
 
             let mut resumed = false;
             while let Some(mut frame) = stack.pop() {
@@ -548,6 +708,7 @@ fn check_partition<M: Model>(
                     stack.push(frame);
                     continue;
                 }
+                path_local.pop();
                 path_ids.pop();
                 linearized.clear(frame.local_op);
                 list.unlift(frame.call_idx);
@@ -557,6 +718,13 @@ fn check_partition<M: Model>(
                 break;
             }
             if !resumed {
+                if let Some(reason) = found_inconclusive {
+                    return PartitionOutcome::Unknown {
+                        reason,
+                        steps,
+                        cache_hits,
+                    };
+                }
                 let blocking_ops: Vec<Operation<M::Input, M::Output>> =
                     best_frontier.iter().map(|&idx| ops[idx].clone()).collect();
                 let summary = format_counterexample_summary(
@@ -565,7 +733,7 @@ fn check_partition<M: Model>(
                     ops.len(),
                     partition_index,
                 );
-                return CheckResult::Illegal(Box::new(Counterexample {
+                return PartitionOutcome::Illegal(Box::new(Counterexample {
                     partition_index,
                     max_linearized_prefix: best_prefix,
                     blocking_ops,
@@ -795,6 +963,102 @@ mod tests {
             check_operations(&RegisterModel, &ops, &cfg),
             CheckResult::Unknown {
                 reason: UnknownReason::StepBudgetExceeded,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn partitioned_witness_preserves_realtime_order() {
+        struct TwoPartReg;
+        impl Model for TwoPartReg {
+            type State = u64;
+            type Input = (usize, RegIn);
+            type Output = RegOut;
+
+            fn init(&self) -> u64 {
+                0
+            }
+
+            fn steps(
+                &self,
+                state: &u64,
+                input: &(usize, RegIn),
+                output: &RegOut,
+                out: &mut Vec<u64>,
+            ) {
+                RegisterModel.steps(state, &input.1, output, out);
+            }
+
+            fn partition(&self, ops: &[Operation<Self::Input, Self::Output>]) -> Vec<Vec<usize>> {
+                let mut p0 = Vec::new();
+                let mut p1 = Vec::new();
+                for (i, op) in ops.iter().enumerate() {
+                    if op.input.0 == 0 {
+                        p0.push(i);
+                    } else {
+                        p1.push(i);
+                    }
+                }
+                vec![p0, p1]
+            }
+        }
+
+        // Partition 0 runs at t=100..110, Partition 1 runs strictly earlier at t=10..20.
+        let ops = vec![
+            Operation {
+                id: 10,
+                client_id: 0,
+                input: (0, RegIn::Write(1)),
+                call: 100,
+                output: RegOut::Ok,
+                return_: 110,
+            },
+            Operation {
+                id: 20,
+                client_id: 1,
+                input: (1, RegIn::Write(2)),
+                call: 10,
+                output: RegOut::Ok,
+                return_: 20,
+            },
+            Operation {
+                id: 21,
+                client_id: 1,
+                input: (1, RegIn::Read),
+                call: 30,
+                output: RegOut::Val(2),
+                return_: 40,
+            },
+        ];
+        match check_operations(&TwoPartReg, &ops, &CheckConfig::default()) {
+            CheckResult::Linearizable { linearization, .. } => {
+                // Ops 20 and 21 completed strictly before op 10 was invoked.
+                assert_eq!(linearization, vec![20, 21, 10]);
+            }
+            other => panic!("expected Linearizable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expired_deadline_never_returns_success_witness() {
+        let ops = vec![Operation {
+            id: 0,
+            client_id: 0,
+            input: RegIn::Write(1),
+            call: 0,
+            output: RegOut::Ok,
+            return_: 10,
+        }];
+        let cfg = CheckConfig {
+            timeout: Some(Duration::ZERO),
+            max_steps: 1024,
+            max_cache_entries: 1024,
+        };
+        assert!(matches!(
+            check_operations(&RegisterModel, &ops, &cfg),
+            CheckResult::Unknown {
+                reason: UnknownReason::Timeout,
                 ..
             }
         ));

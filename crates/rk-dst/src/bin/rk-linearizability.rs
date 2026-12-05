@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rk_dst::k8s_driver::{DriverConfig, TargetConfig, WireMode, run_http_linearizability};
+use rk_dst::kv_model::{KvInput, KvOutput};
 use rk_dst::porcupine::{CheckConfig, CheckResult};
+use rk_dst::watch_validator::{WatchReport, WatchViolation};
 
 const USAGE: &str = "\
 rk-linearizability — Porcupine KVModel + WatchValidator HTTP/Protobuf harness
@@ -172,6 +174,21 @@ where
         .map_err(|e| format!("invalid value for {flag} ({raw:?}): {e}"))
 }
 
+/// Computes the CLI exit code with proven violations (exit 1) strictly taking
+/// precedence over inconclusive WGL `Unknown` (exit 2).
+fn compute_exit_code(
+    porcupine: &CheckResult<KvInput, KvOutput>,
+    watch_validation: &Result<WatchReport, Vec<WatchViolation>>,
+) -> i32 {
+    if porcupine.is_illegal() || watch_validation.is_err() {
+        1
+    } else if matches!(porcupine, CheckResult::Unknown { .. }) {
+        2
+    } else {
+        0
+    }
+}
+
 fn main() {
     let parsed = match parse_args(std::env::args()) {
         Ok(Some(args)) => args,
@@ -241,7 +258,6 @@ fn main() {
         report.final_rv
     );
 
-    let mut exit_code = 0;
     match &report.porcupine {
         CheckResult::Linearizable {
             linearization,
@@ -255,7 +271,6 @@ fn main() {
         }
         CheckResult::Illegal(ce) => {
             eprintln!("porcupine: ILLEGAL — {ce}");
-            exit_code = 1;
         }
         CheckResult::Unknown {
             reason,
@@ -263,7 +278,6 @@ fn main() {
             cache_hits,
         } => {
             eprintln!("porcupine: UNKNOWN ({reason}; steps={steps}, cache_hits={cache_hits})");
-            exit_code = 2;
         }
     }
 
@@ -286,12 +300,10 @@ fn main() {
             for v in violations {
                 eprintln!("  - {v}");
             }
-            if exit_code == 0 {
-                exit_code = 1;
-            }
         }
     }
 
+    let exit_code = compute_exit_code(&report.porcupine, &report.watch_validation);
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -346,5 +358,42 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn proven_watch_violation_takes_precedence_over_wgl_unknown() {
+        use rk_dst::porcupine::UnknownReason;
+        use rk_dst::watch_validator::WatchViolationKind;
+
+        let ok_w = Ok(WatchReport {
+            streams_checked: 1,
+            total_events: 1,
+            bookmarks_observed: 0,
+            initial_events_end_observed: 0,
+            crud_mutations_verified: 1,
+        });
+        let err_w = Err(vec![WatchViolation {
+            kind: WatchViolationKind::MissedEvent,
+            watch_id: 0,
+            event_index: None,
+            key: Some("k1".to_owned()),
+            rv: Some(2),
+            message: "missed".to_owned(),
+        }]);
+        let lin = CheckResult::Linearizable {
+            linearization: vec![0],
+            steps: 1,
+            cache_hits: 0,
+        };
+        let unk = CheckResult::Unknown {
+            reason: UnknownReason::StepBudgetExceeded,
+            steps: 100,
+            cache_hits: 0,
+        };
+
+        assert_eq!(compute_exit_code(&lin, &ok_w), 0);
+        assert_eq!(compute_exit_code(&unk, &ok_w), 2);
+        assert_eq!(compute_exit_code(&lin, &err_w), 1);
+        assert_eq!(compute_exit_code(&unk, &err_w), 1);
     }
 }
