@@ -74,8 +74,9 @@ use rk_controller_manager::{
 use rk_kubelet_streaming::auth::{AuthzAdapter, ChainAuthenticator as KubeletAuthn};
 use rk_kubelet_streaming::backend::{BoxFuture, locate_cri_log_confined};
 use rk_kubelet_streaming::{
-    BackendError, ConfinedLogTarget, ContainerRef, KubeletServer, ObservedKubeletUpgrade, PodRef,
-    ProcessIo, ProcessStdio, ServerLimits, StreamRequest, StreamingBackend, TlsMaterial,
+    AttemptState, BackendError, ConfinedLogTarget, ContainerRef, KubeletServer,
+    ObservedKubeletUpgrade, PodRef, ProcessIo, ProcessStdio, ServerLimits, StreamRequest,
+    StreamingBackend, TlsMaterial,
 };
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
 use rk_store_api::KvStore as _;
@@ -2758,6 +2759,38 @@ struct HarnessStreamingBackend {
     log_root: PathBuf,
     exec_attach: Option<Arc<ExecAttachManager>>,
     port_map: Arc<BTreeMap<u16, u16>>,
+    pipeline: Arc<ApiPipeline<MvccCacher>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl HarnessStreamingBackend {
+    fn new(
+        log_root: PathBuf,
+        exec_attach: Option<Arc<ExecAttachManager>>,
+        ports: &BTreeMap<u16, u16>,
+        pipeline: &Arc<ApiPipeline<MvccCacher>>,
+    ) -> Self {
+        Self {
+            log_root,
+            exec_attach,
+            port_map: Arc::new(ports.clone()),
+            pipeline: Arc::clone(pipeline),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
+
+fn container_is_terminated(pod: &Pod, container: &str) -> bool {
+    if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
+        return true;
+    }
+    pod.status
+        .container_statuses
+        .iter()
+        .chain(pod.status.init_container_statuses.iter())
+        .chain(pod.status.ephemeral_container_statuses.iter())
+        .find(|cs| cs.name == container)
+        .is_some_and(|cs| cs.state.terminated.is_some())
 }
 
 impl StreamingBackend for HarnessStreamingBackend {
@@ -2826,7 +2859,35 @@ impl StreamingBackend for HarnessStreamingBackend {
         target: &ContainerRef,
         previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
-        locate_cri_log_confined(&self.log_root, target, previous, None)
+        let live_pod = self
+            .runtime
+            .block_on(
+                self.pipeline
+                    .get::<Pod>(&target.pod.namespace, &target.pod.name, ""),
+            )
+            .ok();
+        let matching_pod = live_pod.as_ref().filter(|pod| {
+            target
+                .pod
+                .uid
+                .as_deref()
+                .is_none_or(|req| pod.metadata.uid.is_empty() || pod.metadata.uid == req)
+        });
+        let mut resolved_ref = target.clone();
+        if resolved_ref.pod.uid.is_none() {
+            if let Some(pod) = matching_pod {
+                if !pod.metadata.uid.is_empty() {
+                    resolved_ref.pod.uid = Some(pod.metadata.uid.clone());
+                }
+            }
+        }
+        let mut confined = locate_cri_log_confined(&self.log_root, &resolved_ref, previous, None)?;
+        if !previous
+            && matching_pod.is_some_and(|pod| container_is_terminated(pod, &target.container))
+        {
+            confined = confined.with_attempt_state(AttemptState::Terminated);
+        }
+        Ok(confined)
     }
 }
 
@@ -3629,6 +3690,27 @@ fn prepare_kubelet_dirs(
     })
 }
 
+type KubeletAuthPair = (
+    Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator>,
+    Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer>,
+);
+
+fn build_kubelet_auth(ca_der: &[u8]) -> Result<KubeletAuthPair, String> {
+    let kubelet_ca_bundle =
+        CaBundle::from_single_der(ca_der).map_err(|e| format!("kubelet CA bundle: {e}"))?;
+    let kubelet_chain =
+        AuthenticatorChain::new().with_x509(Arc::new(X509Authenticator::new(kubelet_ca_bundle)));
+    let kubelet_lookup: Arc<dyn rk_authn::BoundObjectLookup> =
+        Arc::new(InMemoryBoundObjectStore::new());
+    let kauthn: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator> =
+        Arc::new(KubeletAuthn::new(Arc::new(kubelet_chain), kubelet_lookup));
+    let kauthz: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer> =
+        Arc::new(AuthzAdapter::new(Arc::new(PrivilegedGroups::new(vec![
+            "system:masters".to_owned(),
+        ]))));
+    Ok((kauthn, kauthz))
+}
+
 async fn start_kubelet_node_proxy(
     args: &Args,
     pipeline: &Arc<ApiPipeline<MvccCacher>>,
@@ -3647,23 +3729,13 @@ async fn start_kubelet_node_proxy(
     let kubelet_serving =
         kubelet_serving.ok_or_else(|| "missing kubelet serving cert".to_owned())?;
     let kubelet_client = kubelet_client.ok_or_else(|| "missing kubelet client cert".to_owned())?;
-    let kubelet_ca_bundle =
-        CaBundle::from_single_der(ca_der).map_err(|e| format!("kubelet CA bundle: {e}"))?;
-    let kubelet_chain =
-        AuthenticatorChain::new().with_x509(Arc::new(X509Authenticator::new(kubelet_ca_bundle)));
-    let kubelet_lookup: Arc<dyn rk_authn::BoundObjectLookup> =
-        Arc::new(InMemoryBoundObjectStore::new());
-    let kauthn: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator> =
-        Arc::new(KubeletAuthn::new(Arc::new(kubelet_chain), kubelet_lookup));
-    let kauthz: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer> =
-        Arc::new(AuthzAdapter::new(Arc::new(PrivilegedGroups::new(vec![
-            "system:masters".to_owned(),
-        ]))));
-    let backend: Arc<dyn StreamingBackend> = Arc::new(HarnessStreamingBackend {
-        log_root: log_root.clone(),
-        exec_attach: exec_attach.clone(),
-        port_map: Arc::new(args.pod_backend_ports.clone()),
-    });
+    let (kauthn, kauthz) = build_kubelet_auth(ca_der)?;
+    let backend: Arc<dyn StreamingBackend> = Arc::new(HarnessStreamingBackend::new(
+        log_root.clone(),
+        exec_attach.clone(),
+        &args.pod_backend_ports,
+        pipeline,
+    ));
     let kubelet_requests: KubeletRequestLog = Arc::new(Mutex::new(KubeletRequestRing::new()));
     let kobs_log = Arc::clone(&kubelet_requests);
     let upgrade_observer: rk_kubelet_streaming::UpgradeObserver = Arc::new(move |rec| {
@@ -5057,6 +5129,177 @@ mod tests {
             },
             container: "main".to_owned(),
         }
+    }
+
+    fn log_test_container_status(name: &str, terminated: bool) -> ContainerStatus {
+        let state = if terminated {
+            ContainerState {
+                terminated: Some(Box::new(rk_api_core::ContainerStateTerminated {
+                    exit_code: 0,
+                    reason: "Completed".to_owned(),
+                    ..Default::default()
+                })),
+                ..ContainerState::default()
+            }
+        } else {
+            ContainerState {
+                running: Some(Box::new(ContainerStateRunning {
+                    started_at: Time::default(),
+                })),
+                ..ContainerState::default()
+            }
+        };
+        ContainerStatus {
+            name: name.to_owned(),
+            image: "busybox".to_owned(),
+            state,
+            ..ContainerStatus::default()
+        }
+    }
+
+    /// R3 P1-1: a container counts as terminated when the Pod phase is terminal or its own
+    /// (regular / init / ephemeral) status carries `state.terminated`; another container's
+    /// exit, a `Running` phase or a missing status never does.
+    #[test]
+    fn container_is_terminated_reads_phase_and_own_container_state() {
+        let mut pod = Pod::default();
+        assert!(!container_is_terminated(&pod, "main"));
+        pod.status.phase = "Running".to_owned();
+        pod.status.container_statuses = vec![
+            log_test_container_status("main", false),
+            log_test_container_status("sidecar", true),
+        ];
+        assert!(!container_is_terminated(&pod, "main"));
+        assert!(container_is_terminated(&pod, "sidecar"));
+        assert!(!container_is_terminated(&pod, "missing"));
+
+        pod.status.init_container_statuses = vec![log_test_container_status("init", true)];
+        pod.status.ephemeral_container_statuses = vec![log_test_container_status("debug", true)];
+        assert!(container_is_terminated(&pod, "init"));
+        assert!(container_is_terminated(&pod, "debug"));
+
+        for phase in ["Succeeded", "Failed"] {
+            pod.status.phase = phase.to_owned();
+            assert!(container_is_terminated(&pod, "main"), "phase {phase}");
+        }
+        for phase in ["Pending", "Unknown", ""] {
+            pod.status.phase = phase.to_owned();
+            assert!(!container_is_terminated(&pod, "main"), "phase {phase}");
+        }
+    }
+
+    /// R3 P1-1: the harness log resolver takes the attempt state from the live Pod status
+    /// in the API store (the filesystem cannot tell: a completed Pod's `0.log` stays
+    /// readable) and pins the log directory to the live Pod's UID, so `follow=true` on a
+    /// completed Pod drains and ends instead of waiting at EOF forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn log_target_reports_terminated_from_live_pod_status() {
+        async fn resolve(
+            backend: &Arc<HarnessStreamingBackend>,
+            target: &ContainerRef,
+            previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            let (backend, target) = (Arc::clone(backend), target.clone());
+            // Same calling convention as `rk-kubelet-streaming`: a blocking thread.
+            tokio::task::spawn_blocking(move || backend.log_target(&target, previous))
+                .await
+                .expect("log_target task")
+        }
+        async fn set_status(pipeline: &ApiPipeline<MvccCacher>, f: impl FnOnce(&mut Pod)) {
+            let admin = Identity::new("admin").with_group("system:masters");
+            let opts = WriteOpts::new(&admin, false);
+            let mut pod = pipeline
+                .get::<Pod>("default", "done-job", "")
+                .await
+                .expect("pod");
+            f(&mut pod);
+            Box::pin(pipeline.update::<Pod>("default", "done-job", pod, UpdateMode::Status, &opts))
+                .await
+                .expect("status update");
+        }
+
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(&pipeline, "done-job", vec!["true".to_owned()]).await;
+        let uid = pipeline
+            .get::<Pod>("default", "done-job", "")
+            .await
+            .expect("pod")
+            .metadata
+            .uid;
+        assert!(!uid.is_empty(), "created pod has no uid");
+        let live_dir = format!("default_done-job_{uid}");
+        let live_log = td.path().join(&live_dir).join("main").join("0.log");
+        std::fs::create_dir_all(live_log.parent().expect("parent")).expect("live log dir");
+        std::fs::write(&live_log, "2026-01-01T00:00:01Z stdout F done\n").expect("live 0.log");
+        // A same-named pod's older log directory with a newer mtime and a higher attempt:
+        // filesystem-only discovery would pick it; the live Pod's UID must win.
+        let stale_dir = "default_done-job_0000-beef".to_owned();
+        let stale_log = td.path().join(&stale_dir).join("main").join("3.log");
+        std::fs::create_dir_all(stale_log.parent().expect("parent")).expect("stale log dir");
+        std::fs::write(&stale_log, "2026-01-01T00:00:00Z stdout F stale\n").expect("stale 3.log");
+
+        let backend = Arc::new(HarnessStreamingBackend::new(
+            td.path().to_path_buf(),
+            None,
+            &BTreeMap::new(),
+            &pipeline,
+        ));
+        let live_dirs = vec![live_dir, "main".to_owned()];
+
+        // No container status yet, then an explicitly running container: still Running.
+        let fresh = resolve(&backend, &target, false).await.expect("fresh");
+        assert_eq!(
+            (&fresh.dirs, fresh.file_name.as_str()),
+            (&live_dirs, "0.log")
+        );
+        assert!(!fresh.is_terminated());
+        set_status(&pipeline, |pod| {
+            pod.status.phase = "Running".to_owned();
+            pod.status.container_statuses = vec![log_test_container_status("main", false)];
+        })
+        .await;
+        let running = resolve(&backend, &target, false).await.expect("running");
+        assert!(!running.is_terminated());
+
+        // The container's own `state.terminated` (phase still Running) ends the attempt
+        // while `0.log` stays intact on disk.
+        set_status(&pipeline, |pod| {
+            pod.status.container_statuses = vec![log_test_container_status("main", true)];
+        })
+        .await;
+        let exited = resolve(&backend, &target, false).await.expect("exited");
+        assert_eq!(
+            (&exited.dirs, exited.file_name.as_str()),
+            (&live_dirs, "0.log")
+        );
+        assert!(
+            exited.is_terminated(),
+            "state.terminated must report Terminated"
+        );
+        assert!(live_log.is_file());
+
+        // A terminal Pod phase alone is enough.
+        set_status(&pipeline, |pod| {
+            pod.status.phase = "Succeeded".to_owned();
+            pod.status.container_statuses.clear();
+        })
+        .await;
+        let succeeded = resolve(&backend, &target, false).await.expect("succeeded");
+        assert_eq!(succeeded.dirs, live_dirs);
+        assert!(
+            succeeded.is_terminated(),
+            "phase Succeeded must report Terminated"
+        );
+
+        // A request pinned to a different pod UID resolves that pod's directory and never
+        // inherits the live Pod's terminated state.
+        let mut other = target.clone();
+        other.pod.uid = Some("0000-beef".to_owned());
+        let stale = resolve(&backend, &other, false).await.expect("stale uid");
+        assert_eq!(stale.dirs, vec![stale_dir, "main".to_owned()]);
+        assert_eq!(stale.file_name, "3.log");
+        assert!(!stale.is_terminated());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

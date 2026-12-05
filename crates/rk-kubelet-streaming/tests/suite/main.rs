@@ -38,8 +38,8 @@ use rk_kubelet_streaming::auth::{
     SUBRESOURCE_LOG, SUBRESOURCE_METRICS, SUBRESOURCE_PROXY,
 };
 use rk_kubelet_streaming::backend::{
-    AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogState, InMemoryLogResolver, ProcessIo,
-    StreamingBackend, locate_cri_log_confined,
+    AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogState, ContainerLogStatus,
+    InMemoryLogResolver, ProcessIo, StreamingBackend, locate_cri_log_confined,
 };
 use rk_kubelet_streaming::portforward::{NetnsDialer, NetnsPathDialer};
 use rk_kubelet_streaming::scm::{HelperHandler, HelperServer, ScmBackend, Spawned, dial_in_netns};
@@ -1666,6 +1666,170 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
     assert_eq!(tail, "job-final-partial\n");
 
     rig.handle.shutdown().await;
+}
+
+/// R3 P1-2: a final CRI rotation that lands between the follower's caught-up EOF poll and
+/// the liveness probe reporting the *same* attempt `Terminated` must not lose the lines in
+/// the replacement `0.log`: `/containerLogs?follow=true` drains the old inode's tail, then
+/// the rotated replacement, and only then ends cleanly with EOF.
+///
+/// The race is reproduced deterministically: the backend's `log_status` (called by the
+/// stream driver only after `poll_batch` returned `wait_for_more` on the old inode)
+/// performs the rotation + final writes itself before answering `Terminated`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination() {
+    struct RotateAtProbeBackend {
+        log_root: PathBuf,
+        armed: AtomicBool,
+        rotated: AtomicBool,
+    }
+    impl StreamingBackend for RotateAtProbeBackend {
+        fn exec<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn attach<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn dial<'a>(
+            &'a self,
+            _pod: &'a PodRef,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn log_target(
+            &self,
+            target: &ContainerRef,
+            previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            locate_cri_log_confined(&self.log_root, target, previous, None)
+        }
+        fn log_status(&self, target: &ContainerRef) -> Result<ContainerLogStatus, BackendError> {
+            let current = self.log_target(target, false)?;
+            if !self.armed.load(Ordering::SeqCst) {
+                return Ok(ContainerLogStatus::Active(current));
+            }
+            if !self.rotated.swap(true, Ordering::SeqCst) {
+                // The follower is caught up at EOF on the old inode right now. Rotate
+                // `0.log` away, flush one trailing line to the old inode, and write the
+                // container's last line to the replacement `0.log`.
+                let log_path = current.full_path();
+                let rotated = log_path.with_file_name("0.log.20260101-000002");
+                std::fs::rename(&log_path, &rotated)?;
+                let mut old = OpenOptions::new().append(true).open(&rotated)?;
+                old.write_all(b"2026-01-01T00:00:02Z stdout F tail-on-old-inode\n")?;
+                old.flush()?;
+                std::fs::write(
+                    &log_path,
+                    "2026-01-01T00:00:03Z stdout F final-line-after-rotate\n",
+                )?;
+            }
+            Ok(ContainerLogStatus::Active(
+                current.with_attempt_state(AttemptState::Terminated),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_root = dir.path().join("pods");
+    let ctr_dir = log_root.join("default_rot-job_0002-beef").join("worker");
+    std::fs::create_dir_all(&ctr_dir).unwrap();
+    let log_path = ctr_dir.join("0.log");
+    std::fs::write(
+        &log_path,
+        "2026-01-01T00:00:01Z stdout F before-final-rot\n",
+    )
+    .unwrap();
+
+    let pki = TestPki::new();
+    let backend = Arc::new(RotateAtProbeBackend {
+        log_root: log_root.clone(),
+        armed: AtomicBool::new(false),
+        rotated: AtomicBool::new(false),
+    });
+    let server = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend.clone(),
+    )
+    .unwrap()
+    .with_limits(ServerLimits {
+        log_poll_interval: Duration::from_millis(15),
+        ..ServerLimits::default()
+    });
+    let handle = server
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+
+    let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(&pki.admin_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let _conn_task = tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/containerLogs/default/rot-job/worker?follow=true")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    let mut collected = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !collected.contains("before-final-rot\n") {
+            let frame = body.frame().await.expect("stream ended early").unwrap();
+            if let Ok(data) = frame.into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for initial line before final rotation");
+
+    // Arm the probe: the next liveness check rotates, writes the final lines and reports
+    // the same attempt `Terminated`.
+    backend.armed.store(true, Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("follow stream hung after final rotation + termination");
+    assert!(
+        backend.rotated.load(Ordering::SeqCst),
+        "liveness probe never performed the final rotation"
+    );
+    assert_eq!(
+        collected, "before-final-rot\ntail-on-old-inode\nfinal-line-after-rotate\n",
+        "old-inode tail and rotated replacement 0.log must both be delivered before EOF"
+    );
+
+    handle.shutdown().await;
 }
 
 /// P1-2: Under filesystem-only discovery (`locate_cri_log_confined(..., None)`), a slow
