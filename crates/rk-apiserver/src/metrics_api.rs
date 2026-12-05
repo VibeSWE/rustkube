@@ -93,10 +93,16 @@ pub(crate) const RESERVED_NAMES: [rk_crd::BuiltinNames; 2] = [
     },
 ];
 
-fn resource(plural: &str, singular: &str, kind: &str, namespaced: bool) -> ResourceInfo {
+/// One discovery entry. `singularName` is empty, exactly as metrics-server
+/// advertises it (its storages implement `GetSingularName() == ""`): clients
+/// then derive the singular from the kind, so `kubectl get nodemetrics` /
+/// `kubectl get podmetrics` resolve exactly as against upstream. (Advertising
+/// `node` / `pod` instead made both fail with "the server doesn't have a
+/// resource type"; found by `tools/kubectl-top`.)
+fn resource(plural: &str, kind: &str, namespaced: bool) -> ResourceInfo {
     ResourceInfo {
         resource: plural.to_owned(),
-        singular: singular.to_owned(),
+        singular: String::new(),
         kind: kind.to_owned(),
         list_kind: format!("{kind}List"),
         namespaced,
@@ -118,8 +124,8 @@ pub fn version_info() -> VersionInfo {
     VersionInfo {
         version: VERSION.to_owned(),
         resources: vec![
-            resource("nodes", "node", "NodeMetrics", false),
-            resource("pods", "pod", "PodMetrics", true),
+            resource("nodes", "NodeMetrics", false),
+            resource("pods", "PodMetrics", true),
         ],
     }
 }

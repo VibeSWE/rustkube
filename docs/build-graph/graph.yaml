@@ -2374,7 +2374,7 @@
   title: kubectl top node/pod
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-metrics-api
   - kubectl-core-green
