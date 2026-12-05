@@ -18,15 +18,18 @@ and then judges it with pure `check_*` functions:
       (type `helm.sh/release.v1`) exists, `kubectl get secret -l owner=helm`
       lists it, and `helm list|status|history|get manifest` agree with its
       decoded payload.
-  EC2 `--wait` observes readiness: `install --wait` returns only once every
-      Deployment is Available (pod Ready times <= helm's return time, the
-      wait lasted at least the chart's readiness delay), and an install whose
-      readiness is impossible fails with the timeout. With real containers
-      the frontend is Ready only while it reaches the backend through its
-      Service DNS name, and the fetched payload is read back from the pod.
-  EC3 uninstall leaves no orphans: `uninstall --wait` removes every object
-      of the release, ReplicaSets and Pods go through garbage collection,
-      release Secrets are kept with `--keep-history` and purged without it.
+  EC2 `--wait` observes readiness: for `install`, `upgrade` and `rollback`
+      a watch opened before the command shows the requested revision rolled
+      out before Helm recorded it as deployed (see `analyze_rollout` for the
+      exact ordering that is proven), and an install whose readiness is
+      impossible (running containers, failing readiness probe) fails with
+      the timeout. With real containers the frontend is Ready only while it
+      reaches the backend through its Service: the address it connected to
+      is the backend ClusterIP and the fetched payload is read back.
+  EC3 uninstall leaves no orphans: `uninstall --wait` of a healthy deployed
+      release removes every object of the release, ReplicaSets and Pods go
+      through garbage collection, release Secrets are kept with
+      `--keep-history` and purged without it.
 
 plus upgrade (new ReplicaSet, old one scaled down, ConfigMap changed,
 revision 2, out-of-band fields the chart does not own preserved; Helm 3 sends
@@ -41,6 +44,10 @@ Modes:
   --fake-runtime   unprivileged pre-flight of everything that does not need a
                    real pod network (`rustkube server --fake-runtime`); it
                    reports `PREFLIGHT-PASS`, never `PASS`.
+
+Node state: everything a run creates on the node is acquired exclusively,
+journalled in a `Ledger` and removed by `run_teardown`, which touches nothing
+else (see `Ledger` for the exact list of paths).
 
 Runtime verdicts never rely on Python `assert` (safe under PYTHONOPTIMIZE=1).
 """
@@ -62,9 +69,12 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -81,6 +91,7 @@ HELM_SLOTS = ("3", "4")
 KUBECTL_SLOT = "1.37"
 RELEASE = "demo"
 WAIT_RELEASE = "demo-wait"
+PLAIN_RELEASE = "demo-plain"
 CHART_NAME = "rk-two-tier"
 FIELD_MANAGER_OOB = "oob-editor"
 OOB_ANNOTATION = "example.com/out-of-band"
@@ -95,13 +106,35 @@ CONFLICT_TEXT = f'Apply failed with 1 conflict: conflict with "{FIELD_MANAGER_OO
 MODE_REAL = "real"
 MODE_FAKE = "fake-runtime"
 RUN_DIR_PREFIX = "rk-helm-run-"
+DEFAULT_WORK_DIR = "/tmp/rk-helm-chart-installs"
+# Real mode: runtime socket directory and cgroup parent, `<prefix><random>`
+# (never derived from the PID), created under these parents.
+NODE_DIR_PREFIX = "rkhc-"
+RECOVERY_NOTE_PREFIX = "rk-helm-chart-installs-recovery-"
 NODE_NAME = "rk-helm-node"
 INSTALL_TIMEOUT_S = 180
+# Kinds watched around every `--wait` command (one watch stream each).
+WATCH_KINDS = ("deployments", "replicasets", "pods", "secrets")
+# A watch that ends on its own is resumed from the last resourceVersion seen.
+WATCH_MAX_RECONNECTS = 5
+# After helm exits the watches stay open until the roll-out and helm's
+# `deployed` record were both received, at most this long (so a roll-out that
+# completes AFTER helm returned is recorded, and reported as such).
+WATCH_LINGER_S = 15.0
+# Client-clock rule of `analyze_rollout`: how much later than the reaped helm
+# process the roll-out event may be RECEIVED (watch delivery + thread wake-up).
+WATCH_DELIVERY_TOLERANCE_S = 0.25
+# The three `--wait` operations and the Helm revision each one produces.
+WAIT_OPS = {"install": 1, "upgrade": 2, "rollback": 3}
+CHECKSUM_ANNOTATION = "checksum/config"
+REVISION_ANNOTATION = "deployment.kubernetes.io/revision"
 # Real mode: pods get source NAT for off-node traffic (see `Cluster` bring-up).
 POD_EGRESS_MASQUERADE = True
 # Bytes of `kubectl get events` kept in the report when `helm install --wait` fails.
 EVENTS_TAIL_BYTES = 6000
 WAIT_FAIL_TIMEOUT_S = 20
+WAIT_VARIANT_REAL = "backend-never-listens"
+WAIT_VARIANT_FAKE = "unschedulable"
 SETTLE_TIMEOUT_S = 90.0
 REMOTE_CACHE_DIR = "/var/cache/rustkube-helm-chart-installs"
 
@@ -156,8 +189,13 @@ def check(condition: bool, message: str) -> None:
 
 
 def log(msg: str) -> None:
-    sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] [{GATE}] {msg}\n")
-    sys.stderr.flush()
+    """Progress line on stderr. Never raises: a closed or broken stderr (the
+    SSH connection went away) must not stop the run, let alone its teardown."""
+    try:
+        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] [{GATE}] {msg}\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +296,23 @@ def chart_inputs(chart_dir: pathlib.Path = CHART_DIR) -> dict[str, Any]:
         "probe_initial_delay_s": initial,
         "replicas": dict(values["replicas"]),
         "frontend_port": values["frontend"]["port"],
+        "backend_port": values["backend"]["port"],
+        "token": values["token"],
+        "cluster_domain": values["clusterDomain"],
     }
+
+
+def config_checksum(message: str, token: str) -> str:
+    """The chart's `checksum/config` pod-template annotation for these values
+    (`printf "%s/%s" .Values.message .Values.token | sha256sum`): it names the
+    pod template a Helm revision asks for."""
+    return hashlib.sha256(f"{message}/{token}".encode("utf-8")).hexdigest()
+
+
+def backend_host(release: str, namespace: str, cluster_domain: str) -> str:
+    """The backend's ABSOLUTE Service DNS name (trailing dot: resolved as it
+    stands, never expanded with the pod's or the node's search domains)."""
+    return f"{release}-backend.{namespace}.svc.{cluster_domain}."
 
 
 def min_wait_seconds(chart: dict[str, Any], mode: str) -> int:
@@ -440,12 +494,353 @@ def history_statuses(cmd: dict[str, Any]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# `--wait` ordering: analysis of the watch evidence (pure)
+# ---------------------------------------------------------------------------
+
+
+def rollout_expectation(release: str, chart: dict[str, Any], op: str, message: str) -> dict[str, Any]:
+    """What one `--wait` operation asks for: the pod template (by its
+    `checksum/config` annotation), the Deployment revision, and the release
+    Secret Helm marks `deployed` once its wait has returned."""
+    revision = WAIT_OPS[op]
+    return {
+        "op": op,
+        "deployments": release_deployments(release),
+        "checksum": config_checksum(message, need(chart, "token")),
+        "revision": revision,
+        "record": release_secret_name(release, revision),
+    }
+
+
+def expectation_from_evidence(ev: dict[str, Any], op: str) -> dict[str, Any]:
+    chart = need(ev, "chart")
+    message = need(ev, "upgrade", "message") if op == "upgrade" else need(chart, "message")
+    return rollout_expectation(need(ev, "release"), chart, op, message)
+
+
+def template_checksum(obj: dict[str, Any]) -> Any:
+    return (((obj.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations", {}).get(CHECKSUM_ANNOTATION)
+
+
+def requested_rollout_gaps(
+    dep: dict[str, Any], rsets: list[dict[str, Any]], pods: list[dict[str, Any]], expect: dict[str, Any]
+) -> tuple[list[str], dict[str, Any]]:
+    """Why `dep` is not (yet) the complete roll-out of the requested revision
+    ([] when it is), plus the facts that identify the revision.
+
+    Complete means, all in one store state: the Deployment carries the
+    requested pod template; the controller has seen that spec
+    (`status.observedGeneration >= metadata.generation`) and numbered it
+    (`deployment.kubernetes.io/revision`); `updatedReplicas` equals
+    `spec.replicas`, `readyReplicas` and `availableReplicas` are at least
+    that, and condition `Available` is True; the one ReplicaSet with the
+    requested template (the "new" ReplicaSet, identified by its
+    `pod-template-hash`) has every replica ready and available; and that many
+    of its Pods are Ready and not terminating. Pods of older ReplicaSets may
+    still exist: their removal is the later settle poll's business."""
+    meta, spec, status = dep.get("metadata") or {}, dep.get("spec") or {}, dep.get("status") or {}
+    name = meta.get("name")
+    checksum = template_checksum(dep)
+    facts: dict[str, Any] = {
+        "requested": checksum == expect["checksum"],
+        "generation": meta.get("generation"),
+        "observed_generation": status.get("observedGeneration"),
+        "revision": (meta.get("annotations") or {}).get(REVISION_ANNOTATION),
+        "replicas": spec.get("replicas"),
+        "updated": status.get("updatedReplicas", 0),
+        "ready": status.get("readyReplicas", 0),
+        "available": status.get("availableReplicas", 0),
+        "available_condition": condition(dep, "Available").get("status"),
+        "available_since": condition(dep, "Available").get("lastTransitionTime"),
+    }
+    if not facts["requested"]:
+        return [f"deployment {name}: pod template is not the requested one ({CHECKSUM_ANNOTATION}={str(checksum)[:12]!r})"], facts
+    gaps: list[str] = []
+    want = facts["replicas"]
+    if not isinstance(want, int) or want < 1:
+        return [f"deployment {name}: spec.replicas={want!r}"], facts
+    gen, seen = facts["generation"], facts["observed_generation"]
+    if not isinstance(gen, int) or not isinstance(seen, int) or seen < gen:
+        gaps.append(f"deployment {name}: status.observedGeneration={seen!r} is behind metadata.generation={gen!r}")
+    if facts["revision"] != str(expect["revision"]):
+        gaps.append(f"deployment {name}: {REVISION_ANNOTATION}={facts['revision']!r}, want {str(expect['revision'])!r}")
+    if facts["updated"] != want:
+        gaps.append(f"deployment {name}: status.updatedReplicas={facts['updated']} want {want}")
+    for key, field in (("ready", "readyReplicas"), ("available", "availableReplicas")):
+        if not isinstance(facts[key], int) or facts[key] < want:
+            gaps.append(f"deployment {name}: status.{field}={facts[key]} want {want}")
+    if facts["available_condition"] != "True":
+        gaps.append(f"deployment {name}: condition Available is {facts['available_condition']!r}")
+    new = [
+        rs
+        for rs in rsets
+        if owned_by(rs, dep) and template_checksum(rs) == expect["checksum"] and not (rs.get("metadata") or {}).get("deletionTimestamp")
+    ]
+    if len(new) != 1:
+        gaps.append(f"deployment {name}: {len(new)} ReplicaSets carry the requested pod template, want 1")
+        return gaps, facts
+    rs = new[0]
+    rs_meta, rs_status = rs.get("metadata") or {}, rs.get("status") or {}
+    facts["new_replicaset"] = rs_meta.get("name")
+    facts["pod_template_hash"] = (rs_meta.get("labels") or {}).get("pod-template-hash")
+    if not facts["pod_template_hash"] or not str(facts["new_replicaset"]).endswith(f"-{facts['pod_template_hash']}"):
+        gaps.append(f"replicaset {facts['new_replicaset']}: no pod-template-hash label matching its name ({facts['pod_template_hash']!r})")
+    if (rs.get("spec") or {}).get("replicas") != want or rs_status.get("readyReplicas", 0) != want or rs_status.get("availableReplicas", 0) != want:
+        gaps.append(
+            f"replicaset {facts['new_replicaset']}: spec.replicas={(rs.get('spec') or {}).get('replicas')} "
+            f"readyReplicas={rs_status.get('readyReplicas', 0)} availableReplicas={rs_status.get('availableReplicas', 0)}, want {want}"
+        )
+    ready = [
+        p
+        for p in pods
+        if owned_by(p, rs) and not (p.get("metadata") or {}).get("deletionTimestamp") and condition(p, "Ready").get("status") == "True"
+    ]
+    facts["ready_pods"] = {p["metadata"]["name"]: condition(p, "Ready").get("lastTransitionTime") for p in ready}
+    if len(ready) < want:
+        gaps.append(f"replicaset {facts['new_replicaset']}: {len(ready)} Ready pods, want {want}")
+    return gaps, facts
+
+
+def replay_rollout(rollout: dict[str, Any], expect: dict[str, Any]) -> dict[str, Any]:
+    """Replay a recorded watch in SERVER order (resourceVersion; arrival order
+    within one revision) and note, per Deployment, the first event at which
+    the requested pod template was present (`requested`) and the first at
+    which its roll-out was complete (`ready`), and the first event at which
+    Helm's release Secret said `deployed` (`record.deployed`)."""
+    problems: list[str] = []
+    streams = need(rollout, "streams")
+    for kind in WATCH_KINDS:
+        st = streams.get(kind) or {}
+        if not isinstance(st.get("list_rv"), str) or not st["list_rv"].isdigit():
+            problems.append(f"watch {kind}: no initial list ({st.get('error') or 'resourceVersion ' + repr(st.get('list_rv'))})")
+        elif st.get("error"):
+            problems.append(f"watch {kind}: {st['error']}")
+    ordered: list[tuple[int, int, dict[str, Any]]] = []
+    last: dict[str, int] = {}
+    for idx, event in enumerate(need(rollout, "events")):
+        kind, rv = event.get("kind"), event.get("rv")
+        if kind not in WATCH_KINDS or event.get("type") not in ("ADDED", "MODIFIED", "DELETED") or not (isinstance(rv, str) and rv.isdigit()):
+            problems.append(f"watch event #{idx} is malformed (kind={kind!r} type={event.get('type')!r} resourceVersion={rv!r})")
+            continue
+        if int(rv) < last.get(kind, 0):
+            problems.append(f"watch {kind}: resourceVersion went backwards ({rv} after {last[kind]})")
+        last[kind] = int(rv)
+        ordered.append((int(rv), idx, event))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    state: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in WATCH_KINDS}
+
+    def key(obj: dict[str, Any]) -> str:
+        meta = obj.get("metadata") or {}
+        return str(meta.get("uid") or meta.get("name"))
+
+    for kind in WATCH_KINDS:
+        for obj in need(rollout, "baseline").get(kind) or []:
+            state[kind][key(obj)] = obj
+    track: dict[str, dict[str, Any]] = {
+        name: {"requested": None, "waited": False, "ready": None, "gaps": ["the Deployment does not exist"], "facts": {}}
+        for name in expect["deployments"]
+    }
+    record: dict[str, Any] = {"name": expect["record"], "statuses": [], "deployed": None}
+
+    def observe(point: dict[str, Any] | None) -> None:
+        deps = by_name(list(state["deployments"].values()))
+        for name, tr in track.items():
+            if tr["ready"] is not None:
+                continue
+            dep = deps.get(name)
+            if dep is None:
+                tr["gaps"] = ["the Deployment does not exist"]
+                continue
+            gaps, facts = requested_rollout_gaps(dep, list(state["replicasets"].values()), list(state["pods"].values()), expect)
+            tr["gaps"], tr["facts"] = gaps, facts
+            if not facts["requested"]:
+                continue
+            if point is None:
+                tr["requested"] = {"baseline": True}
+                continue
+            if tr["requested"] is None:
+                tr["requested"] = point
+            if gaps:
+                tr["waited"] = True
+            else:
+                tr["ready"] = point
+        secret = by_name(list(state["secrets"].values())).get(expect["record"])
+        status = ((secret or {}).get("metadata") or {}).get("labels", {}).get("status") if secret else None
+        if status is not None and (not record["statuses"] or record["statuses"][-1] != status):
+            record["statuses"].append(status)
+        if status == "deployed" and record["deployed"] is None:
+            record["deployed"] = point if point is not None else {"baseline": True}
+
+    observe(None)
+    for rv, _, event in ordered:
+        obj = event.get("object") or {}
+        if event["type"] == "DELETED":
+            state[event["kind"]].pop(key(obj), None)
+        else:
+            state[event["kind"]][key(obj)] = obj
+        observe({"rv": str(rv), "t_mono": event.get("t_mono"), "t_wall": event.get("t_wall")})
+    return {"problems": problems, "track": track, "record": record, "events": len(ordered)}
+
+
+def rollout_observed(rollout: dict[str, Any], expect: dict[str, Any]) -> bool:
+    """Whether the watch has already seen every roll-out and Helm's record."""
+    try:
+        replay = replay_rollout(rollout, expect)
+    except (VerificationError, KeyError, TypeError, AttributeError, ValueError):
+        return False
+    return replay["record"]["deployed"] is not None and all(tr["ready"] is not None for tr in replay["track"].values())
+
+
+def analyze_rollout(rollout: dict[str, Any], cmd: dict[str, Any], expect: dict[str, Any]) -> dict[str, Any]:
+    """EC2 for one `--wait` command (`install`, `upgrade` or `rollback`):
+    `{"failures": [...], "facts": {...}}` over its recorded watch.
+
+    OBSERVER. Before the command starts the harness lists the namespace's
+    Deployments, ReplicaSets, Pods and Secrets and opens one watch per kind
+    from that list's resourceVersion; the watches are closed only after the
+    command has exited. Each event is stored with the object's
+    resourceVersion and with this process's `time.monotonic()` at receipt.
+    RustKube's resourceVersion is ONE store-wide MVCC revision shared by all
+    kinds (`rk-store-api::Revision`, like an etcd revision), so sorting the
+    four streams by it reproduces the order in which the server committed
+    the writes; `replay_rollout` rebuilds the namespace state after each one.
+
+    REQUESTED REVISION. The pod template the command asks for is named by
+    its `checksum/config` annotation (`config_checksum` of the message the
+    command sets). `requested_rollout_gaps` defines "rolled out" for it:
+    generation observed, the Deployment revision number, updated / ready /
+    available replica counts, condition `Available`, and the new ReplicaSet
+    (reported with its `pod-template-hash`) with all its Pods Ready.
+
+    PROVEN ORDER (server revisions only, no clock, no tolerance):
+
+        rv(template applied)  <  rv(roll-out complete)  <  rv(release Secret `status=deployed`)
+
+    for every Deployment of the release. Helm stores `status=deployed` in
+    `sh.helm.release.v1.<release>.v<N>` only after its wait has returned,
+    and a process cannot write after it has exited. So the strict order
+    proves that the server had committed the complete roll-out of the
+    requested revision before Helm's wait returned, hence no later than the
+    command's exit. Equal revisions prove nothing and fail. The roll-out must
+    also have been incomplete in at least one state after the template was
+    applied (there was something to wait for), and neither the template nor
+    the `deployed` record may predate the watch.
+
+    CLOCK RULES (corroboration; server and harness run on the same node):
+      * client clock: the event completing the roll-out must have been
+        RECEIVED no later than `WATCH_DELIVERY_TOLERANCE_S` after the harness
+        reaped the command (`m_end`, same monotonic clock). The tolerance
+        only absorbs watch delivery and thread wake-up. A slow observer can
+        turn a pass into a failure, never a failure into a pass: the order
+        itself comes from the revisions above.
+      * server timestamps: `Available.lastTransitionTime` and the new Pods'
+        `Ready.lastTransitionTime` must not be later than the command's
+        wall-clock exit `t_end`. The server truncates them to whole seconds
+        (never later than the real transition), so no tolerance is given and
+        an early return of a second or more is caught by this rule alone.
+    """
+    failures: list[str] = []
+    m_start, m_end, t_end = need(cmd, "m_start"), need(cmd, "m_end"), need(cmd, "t_end")
+    replay = replay_rollout(rollout, expect)
+    failures += replay["problems"]
+    streams = need(rollout, "streams")
+    for kind in WATCH_KINDS:
+        opened = (streams.get(kind) or {}).get("opened_mono")
+        if not isinstance(opened, (int, float)) or opened > m_start:
+            failures.append(f"watch {kind}: the stream was not open before the command started")
+    record = replay["record"]
+    revision = expect["revision"]
+    deployed = record["deployed"]
+    facts: dict[str, Any] = {
+        "op": expect["op"],
+        "requested_checksum": expect["checksum"],
+        "record": {"name": record["name"], "statuses": record["statuses"], "deployed_rv": (deployed or {}).get("rv")},
+        "watch_events": replay["events"],
+        "deployments": {},
+    }
+    if deployed is None:
+        failures.append(f"release Secret {record['name']} was never observed with status 'deployed' (statuses seen: {record['statuses']})")
+    elif deployed.get("baseline"):
+        failures.append(f"release Secret {record['name']} was already 'deployed' before the command started")
+        deployed = None
+    for name, tr in replay["track"].items():
+        ready, requested = tr["ready"], tr["requested"]
+        info: dict[str, Any] = {k: v for k, v in tr["facts"].items() if k != "requested"}
+        facts["deployments"][name] = info
+        if requested is None:
+            failures.append(f"deployment {name}: the requested pod template was never applied ({'; '.join(tr['gaps'])})")
+            continue
+        if requested.get("baseline"):
+            failures.append(f"deployment {name}: the requested pod template was already there before the command started (nothing was requested)")
+            continue
+        info["requested_rv"] = requested["rv"]
+        if ready is None:
+            failures.append(f"deployment {name}: revision {revision} was not rolled out when the watch stopped: {'; '.join(tr['gaps'])}")
+            continue
+        info.update(ready_rv=ready["rv"], waited_s=round(ready["t_mono"] - requested["t_mono"], 3), ready_before_exit_s=round(m_end - ready["t_mono"], 3))
+        if not tr["waited"]:
+            failures.append(f"deployment {name}: revision {revision} was rolled out by the very write that requested it (nothing to wait for)")
+        if deployed is not None and not int(ready["rv"]) < int(deployed["rv"]):
+            failures.append(
+                f"deployment {name}: helm recorded revision {revision} as deployed at resourceVersion {deployed['rv']}, "
+                f"before its roll-out was complete at resourceVersion {ready['rv']} (--wait returned early)"
+            )
+        if ready["t_mono"] - m_end > WATCH_DELIVERY_TOLERANCE_S:
+            failures.append(
+                f"deployment {name}: the roll-out of revision {revision} was first observed {ready['t_mono'] - m_end:.3f}s "
+                f"after helm exited (tolerance {WATCH_DELIVERY_TOLERANCE_S}s)"
+            )
+        stamps = {"condition Available": info.get("available_since"), **{f"pod {p} Ready": at for p, at in (info.get("ready_pods") or {}).items()}}
+        for what, stamp in stamps.items():
+            try:
+                late = parse_k8s_time(stamp) > t_end
+            except VerificationError as exc:
+                failures.append(f"deployment {name}: {what} has no usable lastTransitionTime ({exc})")
+                continue
+            if late:
+                failures.append(f"deployment {name}: {what} since {stamp}, after helm exited at {ts_utc(t_end)}")
+    return {"failures": failures, "facts": facts}
+
+
+def ts_utc(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(epoch)) + f"{epoch % 1:.3f}"[1:] + "Z"
+
+
+def check_waited_command(ev: dict[str, Any], op: str) -> list[str]:
+    """The parts of EC2 common to `install`, `upgrade` and `rollback`."""
+    step = need(ev, op)
+    cmd = need(step, "cmd")
+    if not cmd_ok(cmd):
+        return [f"helm {op} --wait failed: {describe_cmd(cmd)}"]
+    out = []
+    if "--wait" not in need(cmd, "argv"):
+        out.append(f"the recorded {op} did not pass --wait")
+    min_wait = need(step, "min_wait_s")
+    if need(cmd, "duration_s") < min_wait:
+        out.append(f"helm {op} --wait returned after {cmd['duration_s']:.2f}s, before the chart's readiness delay of {min_wait}s")
+    return out + analyze_rollout(need(step, "rollout"), cmd, expectation_from_evidence(ev, op))["failures"]
+
+
+def wait_ordering_facts(ev: dict[str, Any]) -> dict[str, Any]:
+    """Per `--wait` operation, the facts `analyze_rollout` derived (report)."""
+    out: dict[str, Any] = {}
+    for op in WAIT_OPS:
+        try:
+            out[op] = analyze_rollout(need(ev, op, "rollout"), need(ev, op, "cmd"), expectation_from_evidence(ev, op))["facts"]
+        except (VerificationError, KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+            out[op] = {"unavailable": f"{type(exc).__name__}: {exc}"}
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Checks over recorded evidence (pure; one list of failures each)
 # ---------------------------------------------------------------------------
 
 
 def check_helm_version(ev: dict[str, Any]) -> list[str]:
     want = need(ev, "helm", "version")
+    if not cmd_ok(need(ev, "helm_version")):
+        return [f"helm version failed: {describe_cmd(ev['helm_version'])}"]
     got = need(ev, "helm_version", "stdout").strip()
     out = []
     if got != want:
@@ -456,22 +851,18 @@ def check_helm_version(ev: dict[str, Any]) -> list[str]:
 
 
 def check_install_wait(ev: dict[str, Any]) -> list[str]:
-    """EC2: `install --wait` returned only after every Deployment was Available."""
+    """EC2: `install --wait` returned only after the release was rolled out
+    (`analyze_rollout`), which took at least the chart's readiness delay."""
+    out = check_waited_command(ev, "install")
     ins = need(ev, "install")
     cmd = need(ins, "cmd")
-    out = []
     if not cmd_ok(cmd):
-        return [f"helm install --wait failed: {describe_cmd(cmd)}"]
-    if "--wait" not in need(cmd, "argv"):
-        out.append("the recorded install did not pass --wait")
+        return out
     if "STATUS: deployed" not in cmd.get("stdout", ""):
         out.append("helm install did not print STATUS: deployed")
     returned = need(cmd, "t_end")
     min_wait = need(ins, "min_wait_s")
-    if need(cmd, "duration_s") < min_wait:
-        out.append(
-            f"helm install --wait returned after {cmd['duration_s']:.2f}s, before the chart's readiness delay of {min_wait}s"
-        )
+    # A second, independent read: the namespace as listed right after helm exited.
     snap = need(ins, "at_return")
     if snap.get("errors"):
         out.append(f"snapshot at helm's return is incomplete: {snap['errors']}")
@@ -495,17 +886,60 @@ def check_install_wait(ev: dict[str, Any]) -> list[str]:
             # Both API timestamps are truncated to whole seconds: allow one second.
             if took < min_wait - 1:
                 out.append(f"pod {pname} was Ready {took:.0f}s after creation: readiness took no measurable time")
-    # While helm was waiting, the Deployments existed and were not yet Available.
-    if not any(s.get("present") and not all(s.get("available", {}).values()) for s in need(ins, "samples")):
-        out.append("no sample taken during the wait saw the Deployments present but unavailable (nothing to wait for)")
+    return out
+
+
+def check_upgrade_wait(ev: dict[str, Any]) -> list[str]:
+    """EC2: `upgrade --wait` returned only after revision 2 was rolled out."""
+    return check_waited_command(ev, "upgrade")
+
+
+def check_rollback_wait(ev: dict[str, Any]) -> list[str]:
+    """EC2: `rollback --wait` returned only after revision 3 (revision 1's
+    content) was rolled out."""
+    return check_waited_command(ev, "rollback")
+
+
+def container_running(pod: dict[str, Any]) -> bool:
+    """Every container of the pod has a started, running process."""
+    statuses = (pod.get("status") or {}).get("containerStatuses") or []
+    wanted = len((pod.get("spec") or {}).get("containers") or []) or 1
+    return (
+        (pod.get("status") or {}).get("phase") == "Running"
+        and len(statuses) >= wanted
+        and all(isinstance((c.get("state") or {}).get("running"), dict) for c in statuses)
+    )
+
+
+def probe_failure_events(events: list[dict[str, Any]], pod: dict[str, Any]) -> list[str]:
+    """Messages of the `Unhealthy` readiness-probe events recorded for `pod`."""
+    meta = pod.get("metadata") or {}
+    out = []
+    for event in events:
+        ref = event.get("involvedObject") or event.get("regarding") or {}
+        message = event.get("message") or event.get("note") or ""
+        if ref.get("kind") != "Pod" or ref.get("name") != meta.get("name") or ref.get("uid") not in (None, meta.get("uid")):
+            continue
+        if event.get("reason") == "Unhealthy" and message.startswith("Readiness probe failed"):
+            out.append(message)
     return out
 
 
 def check_wait_timeout(ev: dict[str, Any]) -> list[str]:
-    """EC2: when readiness is impossible `--wait` fails with the timeout."""
+    """EC2: when readiness is impossible `--wait` fails with the timeout.
+
+    With real containers the control is only valid if the READINESS PROBE is
+    what kept the release from becoming ready: both workloads must have a
+    running container, the backend's readiness probe must be recorded as
+    failing (`Unhealthy` event), and NEITHER Deployment may be Available. A
+    pod that was never scheduled, or whose image never started, would time
+    out as well and proves nothing about probes. (The fake runtime answers
+    every exec probe, so the pre-flight makes the pods unschedulable and
+    requires exactly that.)"""
     wt = need(ev, "wait_timeout")
     cmd = need(wt, "cmd")
     timeout_s = need(wt, "timeout_s")
+    variant = need(wt, "variant")
     out = []
     if cmd.get("timed_out"):
         return [f"helm install --wait hung past its own --timeout: {describe_cmd(cmd)}"]
@@ -515,13 +949,45 @@ def check_wait_timeout(ev: dict[str, Any]) -> list[str]:
         out.append(f"helm did not report the timeout ({TIMEOUT_TEXT!r}): {describe_cmd(cmd)}")
     if need(cmd, "duration_s") < timeout_s - 0.5:
         out.append(f"helm gave up after {cmd['duration_s']:.2f}s, before its --timeout of {timeout_s}s")
+    want_variant = WAIT_VARIANT_REAL if need(ev, "mode") == MODE_REAL else WAIT_VARIANT_FAKE
+    if variant != want_variant:
+        out.append(f"the impossible-readiness control ran variant {variant!r}, want {want_variant!r} in mode {ev['mode']!r}")
     snap = need(wt, "at_return")
+    if snap.get("errors"):
+        out.append(f"snapshot at the timeout is incomplete: {snap['errors']}")
     deps = by_name(need(snap, "objects", "deployments"))
     names = release_deployments(need(wt, "release"))
     if any(n not in deps for n in names):
         out.append(f"the timed-out install did not create its Deployments {names}")
-    elif not any(deployment_unavailable_reasons(deps[n]) for n in names):
-        out.append("every Deployment was Available although --wait timed out (the control is vacuous)")
+    else:
+        for name in names:
+            dep, _, pods = current_pods(snap, name)
+            status = dep.get("status") or {}
+            if condition(dep, "Available").get("status") == "True" or status.get("availableReplicas", 0) or status.get("readyReplicas", 0):
+                out.append(f"deployment {name} was Available at the timeout although its readiness is impossible")
+            if len(pods) != dep.get("spec", {}).get("replicas"):
+                out.append(f"deployment {name} had {len(pods)} pods at the timeout, want {dep.get('spec', {}).get('replicas')}: the timeout was not caused by readiness")
+                continue
+            for pod in pods:
+                pname = pod["metadata"]["name"]
+                if condition(pod, "Ready").get("status") == "True":
+                    out.append(f"pod {pname} was Ready at the timeout")
+                if variant == WAIT_VARIANT_REAL and not container_running(pod):
+                    out.append(
+                        f"pod {pname} had no running container at the timeout (phase {(pod.get('status') or {}).get('phase')!r}): "
+                        "the timeout was not caused by the readiness probe"
+                    )
+                if variant == WAIT_VARIANT_FAKE and ((pod.get("spec") or {}).get("nodeName") or (pod.get("status") or {}).get("phase") != "Pending"):
+                    out.append(f"pod {pname} was scheduled although its nodeSelector matches no node")
+            if variant == WAIT_VARIANT_REAL and name.endswith("-backend"):
+                listing = need(wt, "events")
+                if not cmd_ok(listing):
+                    out.append(f"kubectl get events failed at the timeout: {describe_cmd(listing)}")
+                else:
+                    items = need(listing, "json", "items")
+                    for pod in pods:
+                        if not probe_failure_events(items, pod):
+                            out.append(f"no `Unhealthy` (Readiness probe failed) event was recorded for backend pod {pod['metadata']['name']}")
     if need(wt, "status", "json", "info", "status") != "failed":
         out.append(f"release status after the timeout is {wt['status']['json']['info']['status']!r}, want 'failed'")
     un = need(wt, "uninstall")
@@ -582,6 +1048,8 @@ def check_release_secret(ev: dict[str, Any]) -> list[str]:
     hist = need(rs, "helm_history", "json")
     if [(h.get("revision"), h.get("status"), h.get("chart")) for h in hist] != [(1, "deployed", chart_ref)]:
         out.append(f"helm history disagrees with the release Secret: {hist}")
+    if not cmd_ok(need(rs, "helm_get_manifest")):
+        out.append(f"helm get manifest failed: {describe_cmd(rs['helm_get_manifest'])}")
     manifest = need(rs, "helm_get_manifest", "stdout")
     if manifest.strip() != (rel.get("manifest") or "").strip() or not manifest.strip():
         out.append("helm get manifest differs from the manifest stored in the release Secret")
@@ -613,16 +1081,15 @@ def check_apply_method(ev: dict[str, Any]) -> list[str]:
 
 
 def check_upgrade(ev: dict[str, Any]) -> list[str]:
-    """`upgrade --wait` rolls the Deployments, changes the ConfigMap, adds revision 2."""
+    """`upgrade` rolls the Deployments, changes the ConfigMap, adds revision 2
+    (after the settle poll: old ReplicaSets scaled down, old Pods collected;
+    that the roll-out was complete at helm's exit is `check_upgrade_wait`)."""
     up = need(ev, "upgrade")
     cmd = need(up, "cmd")
     if not cmd_ok(cmd):
         return [f"helm upgrade --wait failed: {describe_cmd(cmd)}"]
     release = need(ev, "release")
     out = []
-    for name in release_deployments(release):
-        dep, _, _ = current_pods(need(up, "at_return"), name)
-        out += [f"at helm upgrade's return, {r}" for r in deployment_unavailable_reasons(dep)]
     if not need(up, "settle", "ok"):
         out.append(f"old ReplicaSets were not scaled down within {up['settle'].get('timeout_s')}s")
     before, after = need(ev, "install", "at_return"), need(up, "settled")
@@ -729,6 +1196,41 @@ def check_conflict(ev: dict[str, Any]) -> list[str]:
     return out
 
 
+def manifest_message(manifest: str) -> list[str]:
+    """Values of the ConfigMap's `message` key in a rendered chart manifest."""
+    return re.findall(r'^  message: "?([^"\n]*)"?$', manifest, re.M)
+
+
+def stored_manifest_failures(rb: dict[str, Any], message_1: str, message_2: str) -> list[str]:
+    """Revisions 1, 2 and 3 as `helm get manifest --revision N` returns them:
+    every read must SUCCEED with a non-empty manifest before anything is
+    compared (a failed read prints nothing, and nothing differs from
+    everything); revision 2 carries the upgraded value, revisions 1 and 3
+    the original one, and revision 3 equals revision 1."""
+    out = []
+    texts: dict[int, str] = {}
+    for n in (1, 2, 3):
+        cmd = need(rb, f"manifest_{n}")
+        text = cmd.get("stdout") or ""
+        if not cmd_ok(cmd):
+            out.append(f"helm get manifest --revision {n} failed: {describe_cmd(cmd)}")
+        elif not text.strip() or re.search(r"^kind: Deployment$", text, re.M) is None:
+            out.append(f"helm get manifest --revision {n} returned no chart manifest")
+        else:
+            texts[n] = text
+    if len(texts) != 3:
+        return out
+    for n, want in ((1, message_1), (2, message_2), (3, message_1)):
+        got = manifest_message(texts[n])
+        if got != [want]:
+            out.append(f"revision {n}'s manifest has ConfigMap message {got}, want [{want!r}]")
+    if texts[1] != texts[3]:
+        out.append("helm get manifest --revision 3 differs from revision 1")
+    if texts[1] == texts[2]:
+        out.append("revision 2's manifest equals revision 1's (the upgrade changed nothing)")
+    return out
+
+
 def check_rollback(ev: dict[str, Any]) -> list[str]:
     """`rollback 1` brings revision 1's content back as revision 3."""
     rb = need(ev, "rollback")
@@ -744,11 +1246,7 @@ def check_rollback(ev: dict[str, Any]) -> list[str]:
         out.append(f"helm history after rollback: {[h.get('status') for h in hist]}")
     elif hist[2].get("revision") != 3 or hist[2].get("description") != "Rollback to 1":
         out.append(f"revision 3 is not the rollback to 1: {hist[2]}")
-    m1, m3 = need(rb, "manifest_1", "stdout"), need(rb, "manifest_3", "stdout")
-    if not m1.strip() or m1 != m3:
-        out.append("helm get manifest --revision 3 differs from revision 1")
-    if m1 == need(rb, "manifest_2", "stdout"):
-        out.append("revision 2's manifest equals revision 1's (the upgrade changed nothing)")
+    out += stored_manifest_failures(rb, need(ev, "chart", "message"), need(ev, "upgrade", "message"))
     first, after = need(ev, "install", "at_return"), need(rb, "settled")
     cm = by_name(need(after, "objects", "configmaps")).get(f"{release}-config", {})
     if cm.get("data", {}).get("message") != need(ev, "chart", "message"):
@@ -773,6 +1271,29 @@ def check_rollback(ev: dict[str, Any]) -> list[str]:
     return out
 
 
+def owned_workload_gaps(snap: dict[str, Any], release: str) -> list[str]:
+    """What is missing for `snap` to show a healthy release whose uninstall
+    exercises garbage collection: every Deployment rolled out, owning a
+    ReplicaSet that owns Ready Pods ([] when nothing is missing)."""
+    out = []
+    if snap.get("errors"):
+        out.append(f"snapshot is incomplete: {snap['errors']}")
+    for name in release_deployments(release):
+        dep, rsets, pods = current_pods(snap, name)
+        out += deployment_unavailable_reasons(dep)
+        if not rsets:
+            out.append(f"deployment {name} owns no ReplicaSet (nothing to garbage-collect)")
+        if not pods or any(condition(p, "Ready").get("status") != "True" for p in pods):
+            out.append(f"deployment {name} has no Ready pods owned through its ReplicaSet (nothing to garbage-collect)")
+    return out
+
+
+def release_not_found(cmd: dict[str, Any]) -> bool:
+    """`helm status` failed BECAUSE the release does not exist (any other
+    failure, an unreachable server for one, is not evidence of that)."""
+    return cmd.get("rc") == 1 and not cmd.get("timed_out") and "Error: release: not found" in (cmd.get("stderr") or "")
+
+
 def check_uninstall(ev: dict[str, Any]) -> list[str]:
     """EC3: uninstall removes everything (GC included); history is kept only on request."""
     un = need(ev, "uninstall")
@@ -783,10 +1304,7 @@ def check_uninstall(ev: dict[str, Any]) -> list[str]:
         return [f"helm uninstall --wait --keep-history failed: {describe_cmd(keep['cmd'])}"]
     if "--wait" not in keep["cmd"]["argv"] or "--keep-history" not in keep["cmd"]["argv"]:
         out.append("the recorded uninstall did not pass --wait --keep-history")
-    before = need(un, "before")
-    owned = [k for k in ("replicasets", "pods") if not need(before, "objects", k)]
-    if owned:
-        out.append(f"nothing to garbage-collect before uninstall (no {owned}): the check would be vacuous")
+    out += [f"before uninstall --keep-history: {m}" for m in owned_workload_gaps(need(un, "before"), release)]
     if not need(keep, "settle", "ok"):
         out.append(f"objects were still present {keep['settle'].get('timeout_s')}s after uninstall --wait")
     left = leftovers(need(keep, "final"), keep_release_secrets=True)
@@ -815,8 +1333,8 @@ def check_uninstall(ev: dict[str, Any]) -> list[str]:
     listing = need(purge, "kubectl_owner_helm")
     if not cmd_ok(listing) or need(listing, "json", "items"):
         out.append("release Secrets are still listed by kubectl get secret -l owner=helm after the purge")
-    if need(purge, "status").get("rc") == 0 or "not found" not in (purge["status"].get("stderr") or ""):
-        out.append("helm status still finds the release after the purge")
+    if not release_not_found(need(purge, "status")):
+        out.append(f"helm status does not say the release is gone after the purge: {describe_cmd(purge['status'])}")
     if need(purge, "list", "json") or need(purge, "list_uninstalled", "json"):
         out.append("helm list still shows the release after the purge")
     left = leftovers(need(purge, "final"))
@@ -825,18 +1343,95 @@ def check_uninstall(ev: dict[str, Any]) -> list[str]:
     return out
 
 
+def check_plain_uninstall(ev: dict[str, Any]) -> list[str]:
+    """EC3: plain `helm uninstall --wait` of a DEPLOYED, healthy release (a
+    fresh one, with its ReplicaSets and Ready Pods shown to exist) leaves
+    nothing in the namespace: no chart object, ReplicaSet or Pod, and no
+    release Secret."""
+    pu = need(ev, "plain_uninstall")
+    release = need(pu, "release")
+    install = need(pu, "install")
+    if not cmd_ok(install):
+        return [f"helm install --wait of the release to uninstall failed: {describe_cmd(install)}"]
+    out = [f"before uninstall: {m}" for m in owned_workload_gaps(need(pu, "before"), release)]
+    before = need(pu, "before")
+    for kind, names in chart_objects(release).items():
+        have = by_name(need(before, "objects", kind))
+        out += [f"before uninstall: {kind}/{n} is missing" for n in names if n not in have]
+    statuses = {
+        s["metadata"]["name"]: (s["metadata"].get("labels") or {}).get("status")
+        for s in need(before, "objects", "secrets")
+        if s.get("type") == RELEASE_SECRET_TYPE
+    }
+    if statuses != {release_secret_name(release, 1): "deployed"}:
+        out.append(f"before uninstall the release was not deployed at revision 1: {statuses}")
+    if need(pu, "status_before", "json", "info", "status") != "deployed":
+        out.append(f"helm status before uninstall is {pu['status_before']['json']['info']['status']!r}, want 'deployed'")
+    cmd = need(pu, "cmd")
+    if not cmd_ok(cmd):
+        return out + [f"helm uninstall --wait failed: {describe_cmd(cmd)}"]
+    if "--wait" not in need(cmd, "argv") or "--keep-history" in cmd["argv"]:
+        out.append("the recorded uninstall was not a plain `uninstall --wait`")
+    if not need(pu, "settle", "ok"):
+        out.append(f"objects were still present {pu['settle'].get('timeout_s')}s after uninstall --wait")
+    left = leftovers(need(pu, "final"))
+    if left:
+        out.append(f"the namespace is not empty after uninstall: {left}")
+    listing = need(pu, "kubectl_owner_helm")
+    if not cmd_ok(listing) or need(listing, "json", "items"):
+        out.append("release Secrets are still listed by kubectl get secret -l owner=helm after uninstall")
+    if not release_not_found(need(pu, "status")):
+        out.append(f"helm status does not say the release is gone after uninstall: {describe_cmd(pu['status'])}")
+    if need(pu, "list", "json") or need(pu, "list_uninstalled", "json"):
+        out.append("helm list still shows the release after uninstall")
+    return out
+
+
+def parse_wget_connect(text: str) -> dict[str, Any] | None:
+    """The address BusyBox `wget` connected to, from its own progress output
+    (`Connecting to <host[:port]> (<ip>:<port>)`; the last line wins: it is
+    the attempt that produced the saved file)."""
+    found = re.findall(r"^Connecting to (\S+) \((\d{1,3}(?:\.\d{1,3}){3}):(\d+)\)\s*$", text or "", re.M)
+    if not found:
+        return None
+    host, ip, port = found[-1]
+    return {"host": host, "ip": ip, "port": int(port)}
+
+
 def check_cross_pod(ev: dict[str, Any]) -> list[str]:
-    """EC2 (real containers only): the Ready frontend really fetched the
-    backend's payload through the backend Service DNS name."""
+    """EC2 (real containers only): the Ready frontend fetched the backend's
+    payload THROUGH THE BACKEND SERVICE. The frontend's probe records the
+    address its successful fetch connected to; that address must be the
+    Service's `spec.clusterIP` (not a pod IP that DNS might have handed out
+    behind a broken proxy), reached under the absolute Service DNS name."""
     if need(ev, "mode") != MODE_REAL:
         raise VerificationError("cross-pod traffic can only be judged with real containers")
     out = []
     for stage, want in need(ev, "cross_pod", "expected").items():
         got = need(ev, "cross_pod", "observed").get(stage) or {}
         if got.get("status") != 200 or (got.get("body") or "").strip() != want:
-            out.append(f"{stage}: frontend served {got!r} for the backend payload, want {want!r}")
+            out.append(f"{stage}: frontend served {got.get('status')!r} {got.get('body')!r} for the backend payload, want {want!r}")
         if not got.get("backend_endpoint_ready"):
             out.append(f"{stage}: the backend Service has no ready EndpointSlice endpoint for the backend pod")
+        service = got.get("backend_service") or {}
+        cluster_ip, port = service.get("cluster_ip"), service.get("port")
+        record = got.get("connect") or {}
+        used = parse_wget_connect(record.get("body") or "") if record.get("status") == 200 else None
+        if not isinstance(cluster_ip, str) or re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", cluster_ip) is None:
+            out.append(f"{stage}: the backend Service has no ClusterIP ({cluster_ip!r})")
+        elif used is None:
+            out.append(f"{stage}: the frontend did not record the address its fetch connected to ({record.get('status')!r} {str(record.get('body'))[:120]!r})")
+        else:
+            if used["ip"] != cluster_ip or used["port"] != port:
+                out.append(
+                    f"{stage}: the frontend's fetch connected to {used['ip']}:{used['port']}, "
+                    f"not to the backend Service ClusterIP {cluster_ip}:{port}"
+                )
+            if used["ip"] in (got.get("backend_pod_ips") or []):
+                out.append(f"{stage}: the frontend's fetch connected to the backend pod IP {used['ip']} directly")
+            host = need(got, "backend_host")
+            if not host.endswith(".") or used["host"] not in (host, f"{host}:{port}"):
+                out.append(f"{stage}: the frontend connected to {used['host']!r}, want the absolute Service name {host!r}")
     if set(need(ev, "cross_pod", "expected")) != {"install", "upgrade", "rollback"}:
         out.append("cross-pod payload was not recorded after install, upgrade and rollback")
     return out
@@ -846,6 +1441,8 @@ def check_cross_pod(ev: dict[str, Any]) -> list[str]:
 CHECKS: tuple[tuple[str, str | None, tuple[str, ...], tuple[str, ...], Callable[[dict[str, Any]], list[str]]], ...] = (
     ("helm-version-pinned", None, HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_helm_version),
     ("install-wait-observes-readiness", "EC2", HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_install_wait),
+    ("upgrade-wait-observes-readiness", "EC2", HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_upgrade_wait),
+    ("rollback-wait-observes-readiness", "EC2", HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_rollback_wait),
     ("cross-pod-service-traffic", "EC2", HELM_SLOTS, (MODE_REAL,), check_cross_pod),
     ("wait-fails-with-timeout", "EC2", HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_wait_timeout),
     ("release-secret-stored-and-listed", "EC1", HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_release_secret),
@@ -855,6 +1452,7 @@ CHECKS: tuple[tuple[str, str | None, tuple[str, ...], tuple[str, ...], Callable[
     ("rollback-restores-revision-1", None, HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_rollback),
     ("ssa-conflict-like-upstream", None, ("4",), (MODE_REAL, MODE_FAKE), check_conflict),
     ("uninstall-leaves-no-orphans", "EC3", HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_uninstall),
+    ("plain-uninstall-leaves-no-orphans", "EC3", HELM_SLOTS, (MODE_REAL, MODE_FAKE), check_plain_uninstall),
 )
 EXIT_CRITERIA = {
     "EC1": "release Secrets stored and listed",
@@ -962,6 +1560,59 @@ def summarize_object(kind: str, obj: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def summarize_watch_object(kind: str, obj: dict[str, Any]) -> dict[str, Any]:
+    """One line of a watch timeline: the facts `requested_rollout_gaps` reads."""
+    meta, spec, status = obj.get("metadata") or {}, obj.get("spec") or {}, obj.get("status") or {}
+    out: dict[str, Any] = {"name": meta.get("name")}
+    if meta.get("deletionTimestamp"):
+        out["terminating"] = True
+    if kind in ("deployments", "replicasets"):
+        out.update(
+            checksum=str(template_checksum(obj) or "")[:12], revision=(meta.get("annotations") or {}).get(REVISION_ANNOTATION),
+            spec_replicas=spec.get("replicas"), ready=status.get("readyReplicas", 0), available=status.get("availableReplicas", 0),
+        )  # fmt: skip
+    if kind == "deployments":
+        out.update(
+            generation=meta.get("generation"), observed=status.get("observedGeneration"), updated=status.get("updatedReplicas", 0),
+            available_condition=condition(obj, "Available").get("status"), available_since=condition(obj, "Available").get("lastTransitionTime"),
+        )  # fmt: skip
+    elif kind == "replicasets":
+        out["pod_template_hash"] = (meta.get("labels") or {}).get("pod-template-hash")
+    elif kind == "pods":
+        ready = condition(obj, "Ready")
+        out.update(phase=status.get("phase"), ready=ready.get("status"), ready_since=ready.get("lastTransitionTime"), owners=[r.get("name") for r in meta.get("ownerReferences") or []])
+    elif kind == "secrets":
+        out.update(type=obj.get("type"), release_status=(meta.get("labels") or {}).get("status"))
+    return out
+
+
+def compact_rollout(rollout: dict[str, Any]) -> dict[str, Any]:
+    """Report form of a recorded watch: per event its kind, type,
+    resourceVersion, receipt time relative to the watch's start, and the
+    object's summary (server order)."""
+    t0 = rollout.get("t0_mono") or 0.0
+
+    def order(event: dict[str, Any]) -> tuple[int, float]:
+        rv = event.get("rv")
+        return (int(rv) if isinstance(rv, str) and rv.isdigit() else 0, event.get("t_mono") or 0.0)
+
+    return {
+        "namespace": rollout.get("namespace"),
+        "streams": {
+            kind: {k: (round(v - t0, 4) if k.endswith("_mono") and isinstance(v, (int, float)) else v) for k, v in st.items()}
+            for kind, st in (rollout.get("streams") or {}).items()
+        },
+        "baseline": {kind: [summarize_watch_object(kind, o) for o in objs] for kind, objs in (rollout.get("baseline") or {}).items()},
+        "timeline": [
+            {
+                "rv": e.get("rv"), "t_s": round((e.get("t_mono") or 0.0) - t0, 4), "kind": e.get("kind"), "type": e.get("type"),
+                **summarize_watch_object(str(e.get("kind")), e.get("object") or {}),
+            }
+            for e in sorted(rollout.get("events") or [], key=order)
+        ],  # fmt: skip
+    }
+
+
 def compact(value: Any) -> Any:
     """Report form of recorded evidence: API snapshots become per-object
     summaries and command outputs are truncated (the full evidence is written
@@ -975,6 +1626,8 @@ def compact(value: Any) -> Any:
             **{k: v for k, v in value.items() if k != "objects"},
             "objects": {kind: [summarize_object(kind, o) for o in objs] for kind, objs in value["objects"].items()},
         }
+    if "baseline" in value and "streams" in value and "events" in value:  # a recorded watch
+        return compact_rollout(value)
     if "argv" in value and "rc" in value:  # a recorded command
         out = {k: v for k, v in value.items() if k not in ("argv", "json", "stdout", "stderr")}
         for stream in ("stdout", "stderr"):
@@ -1001,21 +1654,25 @@ class Recorder:
     def run(self, step: str, tool: str, args: list[str], timeout: float = 60.0, parse_json: bool = False) -> dict[str, Any]:
         argv = [str(self.bins[tool]), *args]
         rec: dict[str, Any] = {"step": step, "tool": tool, "argv": argv, "display": [tool, *args]}
+        # `m_*`: this process's monotonic clock, the one watch events are
+        # stamped with; `m_end` is read as soon as the child has been reaped.
         t0, m0 = time.time(), time.monotonic()
         try:
             proc = subprocess.run(
                 argv, env=self.env, cwd=self.cwd, capture_output=True, text=True, timeout=timeout, check=False,
                 stdin=subprocess.DEVNULL,
             )
+            m1, t1 = time.monotonic(), time.time()
             rec.update(rc=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
         except subprocess.TimeoutExpired as exc:
+            m1, t1 = time.monotonic(), time.time()
             rec.update(
                 rc=None,
                 timed_out=True,
                 stdout=exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
                 stderr=exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""),
             )
-        rec.update(t_start=t0, t_end=time.time(), duration_s=round(time.monotonic() - m0, 3))
+        rec.update(t_start=t0, t_end=t1, m_start=m0, m_end=m1, duration_s=round(m1 - m0, 3))
         if parse_json and rec.get("rc") == 0:
             try:
                 rec["json"] = json.loads(rec["stdout"])
@@ -1062,37 +1719,169 @@ def poll(fn: Callable[[], Any], ok: Callable[[Any], bool], timeout_s: float, int
         time.sleep(interval_s)
 
 
-class AvailabilitySampler:
-    """Samples Deployment availability of a namespace while helm is waiting."""
+def slim_watch_object(kind: str, obj: dict[str, Any]) -> dict[str, Any]:
+    """What a watch event keeps of its object: identity, owners, labels and
+    annotations, the pod template's metadata, and the whole status (no
+    managedFields, no Secret payload, no container specs)."""
+    meta = {k: v for k, v in (obj.get("metadata") or {}).items() if k != "managedFields"}
+    spec = obj.get("spec") or {}
+    out: dict[str, Any] = {"metadata": meta}
+    if kind == "secrets":
+        out["type"] = obj.get("type")
+        return out
+    if kind == "pods":
+        out["spec"] = {"nodeName": spec.get("nodeName")}
+    else:
+        out["spec"] = {"replicas": spec.get("replicas"), "template": {"metadata": (spec.get("template") or {}).get("metadata") or {}}}
+    out["status"] = obj.get("status") or {}
+    return out
 
-    def __init__(self, kube: Any, ns: str, names: list[str], interval_s: float = 0.2) -> None:
-        self.kube, self.ns, self.names, self.interval_s = kube, ns, names, interval_s
-        self.samples: list[dict[str, Any]] = []
+
+def open_watch(kube: Any, path: str, timeout: float = 10.0) -> tuple[Any, Any]:
+    """Open one watch stream on its own connection: `(connection, response)`.
+    The response headers are in (the server has registered the watch) when
+    this returns; reads then block until an event arrives."""
+    conn = http.client.HTTPSConnection(kube.host, kube.port, context=kube.ctx, timeout=timeout)
+    conn.request("GET", path, headers={"Accept": "application/json"})
+    resp = conn.getresponse()
+    if resp.status != 200:
+        body = resp.read(300).decode("utf-8", "replace")
+        conn.close()
+        raise VerificationError(f"watch {path}: HTTP {resp.status}: {body}")
+    if conn.sock is not None:
+        conn.sock.settimeout(None)
+    return conn, resp
+
+
+class RolloutWatch:
+    """The observer of `analyze_rollout`: lists, then watches from the list's
+    resourceVersion, every kind of `WATCH_KINDS` in one namespace (a stream
+    and a reader thread per kind). `start()` returns once every stream is
+    open; `stop()` closes them. A reader only ever appends events, stamped
+    on receipt with this process's monotonic clock."""
+
+    def __init__(self, kube: Any, ns: str) -> None:
+        self.kube, self.ns = kube, ns
+        self.t0_mono = time.monotonic()
+        self.baseline: dict[str, list[dict[str, Any]]] = {kind: [] for kind in WATCH_KINDS}
+        self.streams: dict[str, dict[str, Any]] = {kind: {} for kind in WATCH_KINDS}
+        self._events: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._start = time.monotonic()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._conns: dict[str, Any] = {}
+        self._threads: list[threading.Thread] = []
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            sample: dict[str, Any] = {"t_s": round(time.monotonic() - self._start, 3), "present": False, "available": {}}
+    def _open(self, kind: str, rv: str) -> None:
+        path = RESOURCES[kind].format(ns=self.ns)
+        self._conns[kind] = open_watch(self.kube, f"{path}?watch=1&resourceVersion={rv}")
+
+    def _close(self, kind: str) -> None:
+        pair = self._conns.get(kind)
+        if pair is None:
+            return
+        conn = pair[0]
+        try:
+            # Unblocks a reader parked in `readline()` (plain socket shutdown:
+            # the TLS object stays the reader thread's alone).
+            if conn.sock is not None:
+                socket.socket.shutdown(conn.sock, socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+
+    def start(self) -> "RolloutWatch":
+        for kind in WATCH_KINDS:
+            st = self.streams[kind]
             try:
-                status, data = self.kube.get(RESOURCES["deployments"].format(ns=self.ns), timeout=5.0)
-                deps = by_name(data.get("items") or []) if status == 200 and isinstance(data, dict) else {}
-                sample["present"] = all(name in deps for name in self.names)
-                for name in self.names:
-                    sample["available"][name] = name in deps and not deployment_unavailable_reasons(deps[name])
-            except Exception as exc:  # noqa: BLE001 - a failed sample is recorded, not fatal
-                sample["error"] = f"{type(exc).__name__}: {exc}"
-            self.samples.append(sample)
-            self._stop.wait(self.interval_s)
-
-    def __enter__(self) -> "AvailabilitySampler":
-        self._thread.start()
+                status, data = self.kube.get(RESOURCES[kind].format(ns=self.ns))
+                if status != 200 or not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                    raise VerificationError(f"list HTTP {status}")
+                st["list_rv"] = str((data.get("metadata") or {}).get("resourceVersion"))
+                self.baseline[kind] = [slim_watch_object(kind, o) for o in data["items"]]
+                self._open(kind, st["list_rv"])
+                st["opened_mono"] = time.monotonic()
+            except (OSError, http.client.HTTPException, VerificationError) as exc:
+                st["error"] = f"could not start: {type(exc).__name__}: {exc}"
+                continue
+            thread = threading.Thread(target=self._pump, args=(kind,), daemon=True, name=f"watch-{kind}")
+            thread.start()
+            self._threads.append(thread)
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def _pump(self, kind: str) -> None:
+        st = self.streams[kind]
+        last_rv = st["list_rv"]
+        while True:
+            try:
+                line = self._conns[kind][1].readline()
+            except (OSError, http.client.HTTPException, ValueError):
+                line = b""
+            received = time.monotonic(), time.time()
+            if self._stop.is_set():
+                st["end"] = "stopped"
+                break
+            if not line:
+                # Ended without being asked to: resume from the last
+                # resourceVersion seen, as a client-go reflector would.
+                st["reconnects"] = st.get("reconnects", 0) + 1
+                if st["reconnects"] > WATCH_MAX_RECONNECTS:
+                    st["error"] = f"stream ended {st['reconnects']} times"
+                    break
+                try:
+                    self._conns[kind][0].close()
+                    self._open(kind, last_rv)
+                except (OSError, http.client.HTTPException, VerificationError) as exc:
+                    st["error"] = f"could not resume after resourceVersion {last_rv}: {type(exc).__name__}: {exc}"
+                    break
+                continue
+            try:
+                event = json.loads(line)
+                etype, obj = event["type"], event["object"]
+            except (ValueError, KeyError, TypeError):
+                st["error"] = f"undecodable watch line {line[:120]!r}"
+                break
+            if etype == "BOOKMARK":
+                continue
+            if etype not in ("ADDED", "MODIFIED", "DELETED") or not isinstance(obj, dict):
+                st["error"] = f"watch sent {etype}: {json.dumps(obj)[:300]}"
+                break
+            last_rv = str((obj.get("metadata") or {}).get("resourceVersion"))
+            with self._lock:
+                self._events.append(
+                    {"kind": kind, "type": etype, "rv": last_rv, "t_mono": received[0], "t_wall": received[1], "object": slim_watch_object(kind, obj)}
+                )
+        st["ended_mono"] = time.monotonic()
+
+    def wait_for(self, done: Callable[[dict[str, Any]], bool], timeout_s: float, interval_s: float = 0.05) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if done(self.evidence()):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval_s)
+
+    def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=10.0)
+        for _ in range(3):
+            for kind in list(self._conns):
+                self._close(kind)
+            for thread in self._threads:
+                thread.join(timeout=2.0)
+            if not any(thread.is_alive() for thread in self._threads):
+                break
+        for pair in self._conns.values():
+            try:
+                pair[0].close()
+            except (OSError, ValueError):
+                pass
+        for kind, st in self.streams.items():
+            if "opened_mono" in st and "end" not in st and "error" not in st:
+                st["error"] = "the reader did not stop"
+
+    def evidence(self) -> dict[str, Any]:
+        with self._lock:
+            events = list(self._events)
+        return {"namespace": self.ns, "t0_mono": self.t0_mono, "baseline": self.baseline, "streams": self.streams, "events": events}
 
 
 def http_get_text(host: str, port: int, path: str, timeout: float = 3.0) -> dict[str, Any]:
@@ -1118,17 +1907,22 @@ class Abort(Exception):
 
 
 class Lifecycle:
-    def __init__(self, slot: str, pin: dict[str, Any], rec: Recorder, kube: Any, mode: str, chart: dict[str, Any], chart_dir: pathlib.Path) -> None:
+    def __init__(
+        self, slot: str, pin: dict[str, Any], rec: Recorder, kube: Any, mode: str, chart: dict[str, Any], chart_dir: pathlib.Path,
+        watch_factory: Callable[[Any, str], Any] = RolloutWatch,
+    ) -> None:  # fmt: skip
         self.slot, self.rec, self.kube, self.mode, self.chart, self.chart_dir = slot, rec, kube, mode, chart, chart_dir
+        self.watch_factory = watch_factory
         self.ns = f"hci-helm{slot}"
         self.wait_ns = f"hci-helm{slot}-wait"
+        self.plain_ns = f"hci-helm{slot}-plain"
         self.tool = f"helm{slot}"
         self.ev: dict[str, Any] = {
             "helm": {"slot": slot, **pin},
             "mode": mode,
             "namespace": self.ns,
             "release": RELEASE,
-            "chart": {k: chart[k] for k in ("name", "version", "message", "image")},
+            "chart": {k: chart[k] for k in ("name", "version", "message", "image", "token", "cluster_domain")},
         }
 
     def helm(self, step: str, *args: str, ns: str | None = None, timeout: float = 60.0, parse_json: bool = False) -> dict[str, Any]:
@@ -1160,9 +1954,40 @@ class Lifecycle:
             return False
         return True
 
+    def waited(self, op: str, message: str, *args: str) -> dict[str, Any]:
+        """Run one `--wait` command with the roll-out watch around it: the
+        watch is open before the command starts and closed after it exited
+        (and, when it succeeded, after the roll-out and helm's `deployed`
+        record were both received, or `WATCH_LINGER_S` passed)."""
+        expect = rollout_expectation(RELEASE, self.chart, op, message)
+        watch = self.watch_factory(self.kube, self.ns)
+        watch.start()
+        try:
+            cmd = self.helm(op, *args, "--wait", "--timeout", f"{INSTALL_TIMEOUT_S}s", timeout=INSTALL_TIMEOUT_S + 60)
+            at_return = snapshot(self.kube, self.ns)
+            lingered = cmd_ok(cmd) and watch.wait_for(lambda rollout: rollout_observed(rollout, expect), WATCH_LINGER_S)
+        finally:
+            watch.stop()
+        return {
+            "cmd": cmd,
+            "min_wait_s": min_wait_seconds(self.chart, self.mode),
+            "at_return": at_return,
+            "rollout": watch.evidence(),
+            "rollout_seen_before_watch_closed": bool(lingered),
+        }
+
+    def failure_events(self, step: str, ns: str | None = None) -> str:
+        """What explains a failed wait (probe failures, image pulls), for the report."""
+        events = self.kubectl(step, "get", "events", "--sort-by=.lastTimestamp", ns=ns)
+        tail = (events.get("stdout") or "")[-EVENTS_TAIL_BYTES:]
+        log(f"events after the failed {step}:\n{tail}")
+        return tail
+
     def cross_pod(self, stage: str, snap: dict[str, Any], want: str) -> None:
-        """Real mode: read the payload the frontend's readiness probe fetched
-        through the backend Service, straight from the frontend pod."""
+        """Real mode: read, straight from the frontend pod, the payload its
+        readiness probe fetched through the backend Service and the address
+        that fetch connected to (`wget`'s own record), next to the backend
+        Service's ClusterIP and the backend pod IPs."""
         if self.mode != MODE_REAL:
             return
         cp = self.ev.setdefault("cross_pod", {"expected": {}, "observed": {}})
@@ -1180,14 +2005,24 @@ class Lifecycle:
                 if (ep.get("conditions") or {}).get("ready") is True
                 for addr in ep.get("addresses") or []
             }
+            service = by_name(snap["objects"]["services"]).get(f"{RELEASE}-backend", {})
             ip = fpods[0]["status"]["podIP"]
+            port = int(self.chart["frontend_port"])
             got, _ = poll(
-                lambda: http_get_text(ip, int(self.chart["frontend_port"]), "/backend-message"),
+                lambda: http_get_text(ip, port, "/backend-message"),
                 lambda r: r.get("status") == 200 and (r.get("body") or "").strip() == want,
                 10.0,
                 0.5,
             )
-            observed = {**got, "frontend_pod_ip": ip, "backend_endpoint_ready": bool(backend_ips) and backend_ips <= ready_ips}
+            observed = {
+                **got,
+                "frontend_pod_ip": ip,
+                "connect": http_get_text(ip, port, "/backend-connect"),
+                "backend_service": {"cluster_ip": (service.get("spec") or {}).get("clusterIP"), "port": int(self.chart["backend_port"])},
+                "backend_pod_ips": sorted(str(a) for a in backend_ips),
+                "backend_host": backend_host(RELEASE, self.ns, self.chart["cluster_domain"]),
+                "backend_endpoint_ready": bool(backend_ips) and backend_ips <= ready_ips,
+            }
         except (VerificationError, KeyError, IndexError) as exc:
             observed["error"] = f"{type(exc).__name__}: {exc}"
         cp["observed"][stage] = observed
@@ -1204,6 +2039,7 @@ class Lifecycle:
             if self.slot == "4":
                 self.step_conflict()
             self.step_uninstall()
+            self.step_plain_uninstall()
             self.step_wait_timeout()
         except Abort as exc:
             log(f"helm {self.slot}: ABORTED: {exc}")
@@ -1215,22 +2051,12 @@ class Lifecycle:
 
     def step_install(self) -> None:
         self.must(self.rec.run(f"helm{self.slot}/create-namespace", "kubectl", ["create", "namespace", self.ns]), "namespace creation")
-        with AvailabilitySampler(self.kube, self.ns, release_deployments(RELEASE)) as sampler:
-            cmd = self.helm("install", "install", RELEASE, str(self.chart_dir), "--wait", "--timeout", f"{INSTALL_TIMEOUT_S}s", timeout=INSTALL_TIMEOUT_S + 60)
-            at_return = snapshot(self.kube, self.ns)
-        self.ev["install"] = {
-            "cmd": cmd,
-            "min_wait_s": min_wait_seconds(self.chart, self.mode),
-            "at_return": at_return,
-            "samples": sampler.samples,
-        }
-        if not cmd_ok(cmd):
-            # Keep what explains a failed wait (probe failures, image pulls) in the report.
-            events = self.kubectl("install-failure-events", "get", "events", "--sort-by=.lastTimestamp")
-            self.ev["install"]["events_on_failure"] = (events.get("stdout") or "")[-EVENTS_TAIL_BYTES:]
-            log("events after the failed install:\n" + self.ev["install"]["events_on_failure"])
-        self.must(cmd, "helm install --wait")
-        self.cross_pod("install", at_return, self.chart["message"])
+        ins = self.waited("install", self.chart["message"], "install", RELEASE, str(self.chart_dir))
+        self.ev["install"] = ins
+        if not cmd_ok(ins["cmd"]):
+            ins["events_on_failure"] = self.failure_events("install-failure-events")
+        self.must(ins["cmd"], "helm install --wait")
+        self.cross_pod("install", ins["at_return"], self.chart["message"])
 
     def step_release_secret(self) -> None:
         self.ev["release_secret"] = {
@@ -1250,26 +2076,27 @@ class Lifecycle:
         ]
         self.ev["out_of_band"] = {"cmds": cmds, "applied": snapshot(self.kube, self.ns)}
         message = "v2"
-        cmd = self.helm("upgrade", "upgrade", RELEASE, str(self.chart_dir), "--wait", "--timeout", f"{INSTALL_TIMEOUT_S}s", "--set", f"message={message}", timeout=INSTALL_TIMEOUT_S + 60)
-        at_return = snapshot(self.kube, self.ns)
+        up = self.waited("upgrade", message, "upgrade", RELEASE, str(self.chart_dir), "--set", f"message={message}")
+        # Old ReplicaSets scaled down and their Pods collected: bounded poll.
         settled, settle = poll(lambda: snapshot(self.kube, self.ns), self.rollout_settled, SETTLE_TIMEOUT_S)
         self.ev["upgrade"] = {
-            "cmd": cmd,
+            **up,
             "message": message,
-            "at_return": at_return,
             "settled": settled,
             "settle": settle,
             "history": self.helm("history-after-upgrade", "history", RELEASE, "-o", "json", parse_json=True),
             "status": self.helm("status-after-upgrade", "status", RELEASE, "-o", "json", parse_json=True),
         }
-        self.must(cmd, "helm upgrade --wait")
+        if not cmd_ok(up["cmd"]):
+            self.ev["upgrade"]["events_on_failure"] = self.failure_events("upgrade-failure-events")
+        self.must(up["cmd"], "helm upgrade --wait")
         self.cross_pod("upgrade", settled, message)
 
     def step_rollback(self) -> None:
-        cmd = self.helm("rollback", "rollback", RELEASE, "1", "--wait", "--timeout", f"{INSTALL_TIMEOUT_S}s", timeout=INSTALL_TIMEOUT_S + 60)
+        rb = self.waited("rollback", self.chart["message"], "rollback", RELEASE, "1")
         settled, settle = poll(lambda: snapshot(self.kube, self.ns), self.rollout_settled, SETTLE_TIMEOUT_S)
         self.ev["rollback"] = {
-            "cmd": cmd,
+            **rb,
             "settled": settled,
             "settle": settle,
             "history": self.helm("history-after-rollback", "history", RELEASE, "-o", "json", parse_json=True),
@@ -1278,7 +2105,9 @@ class Lifecycle:
                 for n in (1, 2, 3)
             },
         }
-        self.must(cmd, "helm rollback")
+        if not cmd_ok(rb["cmd"]):
+            self.ev["rollback"]["events_on_failure"] = self.failure_events("rollback-failure-events")
+        self.must(rb["cmd"], "helm rollback")
         self.cross_pod("rollback", settled, self.chart["message"])
 
     def step_conflict(self) -> None:
@@ -1337,15 +2166,38 @@ class Lifecycle:
             "list_uninstalled": self.helm("list-uninstalled-after-purge", "list", "--uninstalled", "-o", "json", parse_json=True),
         }
 
+    def step_plain_uninstall(self) -> None:
+        """A fresh, healthy release in its own namespace, then plain
+        `helm uninstall --wait` (no `--keep-history`): the one uninstall that
+        starts from a deployed release with live Pods."""
+        ns = self.plain_ns
+        self.must(self.rec.run(f"helm{self.slot}/create-plain-namespace", "kubectl", ["create", "namespace", ns]), "namespace creation")
+        install = self.helm("plain-install", "install", PLAIN_RELEASE, str(self.chart_dir), "--wait", "--timeout", f"{INSTALL_TIMEOUT_S}s", ns=ns, timeout=INSTALL_TIMEOUT_S + 60)
+        pu: dict[str, Any] = {"namespace": ns, "release": PLAIN_RELEASE, "install": install}
+        self.ev["plain_uninstall"] = pu
+        if not cmd_ok(install):
+            pu["events_on_failure"] = self.failure_events("plain-install-failure-events", ns=ns)
+        self.must(install, "helm install --wait (release for the plain uninstall)")
+        pu["before"] = snapshot(self.kube, ns)
+        pu["status_before"] = self.helm("plain-status-before", "status", PLAIN_RELEASE, "-o", "json", ns=ns, parse_json=True)
+        pu["cmd"] = self.helm("plain-uninstall", "uninstall", PLAIN_RELEASE, "--wait", "--timeout", "120s", ns=ns, timeout=180)
+        pu["at_return"] = snapshot(self.kube, ns)
+        pu["final"], pu["settle"] = poll(lambda: snapshot(self.kube, ns), self.namespace_clean(False), SETTLE_TIMEOUT_S)
+        pu["kubectl_owner_helm"] = self.kubectl("plain-secret-owner-helm", "get", "secret", "-l", "owner=helm", "-o", "json", ns=ns, parse_json=True)
+        pu["status"] = self.helm("plain-status-after", "status", PLAIN_RELEASE, ns=ns)
+        pu["list"] = self.helm("plain-list-after", "list", "-o", "json", ns=ns, parse_json=True)
+        pu["list_uninstalled"] = self.helm("plain-list-uninstalled-after", "list", "--uninstalled", "-o", "json", ns=ns, parse_json=True)
+
     def step_wait_timeout(self) -> None:
         """Readiness made impossible by a chart value: with real containers the
         backend never listens (its probe and the frontend's can never succeed);
         the fake runtime answers every exec probe, so there the pods are made
-        unschedulable instead."""
+        unschedulable instead. The snapshot and the events at the timeout show
+        which of the two actually kept the release from becoming ready."""
         if self.mode == MODE_REAL:
-            variant, extra = "backend-never-listens", ["--set", "backend.serve=false"]
+            variant, extra = WAIT_VARIANT_REAL, ["--set", "backend.serve=false"]
         else:
-            variant, extra = "unschedulable", ["--set-string", r"nodeSelector.rustkube\.io/no-such-node=true"]
+            variant, extra = WAIT_VARIANT_FAKE, ["--set-string", r"nodeSelector.rustkube\.io/no-such-node=true"]
         ns = self.wait_ns
         self.must(self.rec.run(f"helm{self.slot}/create-wait-namespace", "kubectl", ["create", "namespace", ns]), "namespace creation")
         cmd = self.helm("install-impossible", "install", WAIT_RELEASE, str(self.chart_dir), "--wait", "--timeout", f"{WAIT_FAIL_TIMEOUT_S}s", *extra, ns=ns, timeout=WAIT_FAIL_TIMEOUT_S + 60)
@@ -1356,6 +2208,7 @@ class Lifecycle:
             "timeout_s": WAIT_FAIL_TIMEOUT_S,
             "cmd": cmd,
             "at_return": snapshot(self.kube, ns),
+            "events": self.kubectl("events-impossible", "get", "events", "-o", "json", ns=ns, parse_json=True),
             "status": self.helm("status-impossible", "status", WAIT_RELEASE, "-o", "json", ns=ns, parse_json=True),
         }
         self.ev["wait_timeout"] = wt
@@ -1390,6 +2243,360 @@ def resolve_clients(cache: pathlib.Path) -> tuple[dict[str, pathlib.Path], dict[
 
 
 # ---------------------------------------------------------------------------
+# Node state: trusted parents, exclusive acquisition, journalled teardown
+# ---------------------------------------------------------------------------
+
+GUARDED_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+class SignalGuard:
+    """SIGTERM, SIGHUP and SIGINT unwind the run as `SystemExit(128 + n)`, so
+    its `finally` blocks tear the node state down. That happens AT MOST ONCE:
+    after the first such signal, and from the moment teardown begins
+    (`hush()`), further signals are only counted. Teardown can therefore
+    never be interrupted, nor skipped by a signal that arrives while the
+    `finally` block is being entered. SIGPIPE stays ignored: a write to a
+    closed pipe is an `OSError` at the write, which `log()` swallows."""
+
+    def __init__(self) -> None:
+        self.fired: int | None = None
+        self.quiet = False
+        self.ignored: list[int] = []
+
+    def install(self) -> "SignalGuard":
+        for signum in GUARDED_SIGNALS:
+            signal.signal(signum, self.handle)
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        return self
+
+    def handle(self, signum: int, _frame: Any = None) -> None:
+        if self.fired is not None or self.quiet:
+            self.ignored.append(signum)
+            return
+        self.fired = signum
+        raise SystemExit(128 + signum)
+
+    def hush(self) -> None:
+        self.quiet = True
+
+
+class signals_deferred:
+    """Hold SIGTERM / SIGHUP / SIGINT back while a resource is created AND
+    journalled, so the two can never be separated by a signal."""
+
+    def __enter__(self) -> None:
+        try:
+            self.previous: Any = signal.pthread_sigmask(signal.SIG_BLOCK, GUARDED_SIGNALS)
+        except (ValueError, OSError):  # not the main thread
+            self.previous = None
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.previous is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.previous)
+
+
+def run_guarded(body: Callable[[], Any], teardown: Callable[[], None], guard: SignalGuard) -> Any:
+    """`body()`, then ALWAYS `teardown()`, exactly once. `guard` raises for
+    one signal at most, so whichever `finally` that single exception lands
+    in, the outer one still runs `teardown()` to its end."""
+    try:
+        try:
+            return body()
+        finally:
+            guard.hush()
+    finally:
+        guard.hush()
+        teardown()
+
+
+def run_teardown(steps: list[tuple[str, Callable[[], str | None]]]) -> list[str]:
+    """Attempt EVERY teardown step whatever the earlier ones did: a step
+    returns `None` once it has VERIFIED its own result, or what went wrong;
+    an exception of any kind (a closed stderr, a failed command, a signal)
+    counts as that step's failure and never stops the following steps."""
+    failures: list[str] = []
+    for name, step in steps:
+        try:
+            problem = step()
+        except BaseException as exc:  # noqa: BLE001 - nothing may stop the remaining steps
+            problem = f"{type(exc).__name__}: {exc}"
+        if problem:
+            failures.append(f"{name}: {problem}")
+        log(f"teardown: {name}: {problem or 'ok'}")
+    return failures
+
+
+def invoking_uids() -> frozenset[int]:
+    """Whose directories this run may build on: root's, the effective user's
+    and, under sudo, those of the user who invoked it."""
+    uids = {0, os.geteuid()}
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    if os.geteuid() == 0 and sudo_uid.isdigit():
+        uids.add(int(sudo_uid))
+    return frozenset(uids)
+
+
+def untrusted_reasons(path: str, trusted_uids: frozenset[int], anchor: str = "/", sticky_ok: bool = False) -> list[str]:
+    """Why `path` cannot be trusted as a place to create (and later remove)
+    directories ([] when it can).
+
+    `path` must be a normalized absolute path, and EVERY component from
+    `anchor` (`/` outside tests) down to `path` itself must be a real
+    directory (never a symbolic link) owned by one of `trusted_uids` and not
+    writable by group or others: nobody else can then replace any component
+    between this check and its use. One exception, the classic `/tmp`: a
+    root-owned directory with the sticky bit may be group/world-writable when
+    it is an ANCESTOR, because nobody but the owner can rename or remove the
+    (trusted-owner) entry checked next. `path` itself gets that exception
+    only with `sticky_ok`, which is for one use: creating a single new entry
+    with an exclusive `mkdir`."""
+    if not path.startswith("/") or os.path.normpath(path) != path:
+        return [f"{path!r} is not a normalized absolute path"]
+    if path != anchor and not path.startswith(anchor.rstrip("/") + "/"):
+        return [f"{path!r} is not beneath {anchor!r}"]
+    out: list[str] = []
+    current = anchor
+    rest = [part for part in path[len(anchor) :].split("/") if part]
+    while True:
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            return out + [f"{current}: {exc.strerror}"]
+        if stat.S_ISLNK(st.st_mode):
+            return out + [f"{current} is a symbolic link"]
+        if not stat.S_ISDIR(st.st_mode):
+            return out + [f"{current} is not a directory"]
+        if st.st_uid not in trusted_uids:
+            out.append(f"{current} is owned by uid {st.st_uid}, not by root or the invoking user")
+        if st.st_mode & 0o022:
+            sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
+            if not sticky_root or (current == path and not sticky_ok):
+                out.append(f"{current} is group/world-writable (mode {stat.S_IMODE(st.st_mode):o})")
+        if not rest:
+            return out
+        current = os.path.join(current, rest.pop(0))
+
+
+def unescape_mount_path(field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def mounts_beneath(path: str, mountinfo: str) -> list[str]:
+    """Mount points strictly beneath `path` (deepest first), from the text of
+    `/proc/self/mountinfo`."""
+    prefix = path.rstrip("/") + "/"
+    points = set()
+    for line in mountinfo.splitlines():
+        fields = line.split(" ")
+        if len(fields) >= 5 and unescape_mount_path(fields[4]).startswith(prefix):
+            points.add(unescape_mount_path(fields[4]))
+    return sorted(points, key=lambda p: (-len(p), p))
+
+
+class Ledger:
+    """Journal of the node state THIS invocation acquired. Teardown undoes
+    exactly these entries and nothing else: no path is ever derived from a
+    PID or a name pattern, so a refused start-up, a stale directory of an
+    earlier run or a reused PID can never make it touch anything foreign.
+
+    What a `--node-local` run (root) may create, and removes again:
+      <work-dir>                        only its last component and only when
+                                        missing (0755); removed with `rmdir`,
+                                        and only if this run created it and
+                                        `--work-dir` was not given
+      <work-dir>/rk-helm-run-XXXXXXXX/  `mkdtemp`; removed recursively unless
+                                        `--keep-workdir`, never while a mount
+                                        is left beneath it
+      /run/rkhc-XXXXXXXX/               `mkdtemp`; runtime socket directory
+      /sys/fs/cgroup/rkhc-XXXXXXXX/     `mkdtemp`; removed with `rmdir` only
+      /run/rk-helm-chart-installs-recovery-XXXXXXXX.txt
+                                        this journal (0600), see below
+    It sets `/proc/sys/net/ipv4/ip_forward` to 1 (restored and read back),
+    starts the rustkube server (stopped), lazily unmounts mount points
+    strictly beneath its own work directory, and never deletes the server's
+    nftables table (the server must). The pinned-client cache and
+    `/var/cache/rustkube-cni` are caches: created when missing, never removed.
+
+    Every directory is created exclusively under a parent that passes
+    `untrusted_reasons`, and remembered with its device and inode: a path
+    that no longer names that very directory is not touched.
+
+    RECOVERY NOTE. Each entry is written to the journal file BEFORE the state
+    it describes is used, with the command that undoes it. An entry is
+    struck only after teardown has verified that it is gone; the file is
+    deleted when no entry is left. If it still exists after a run (teardown
+    failed, or the process was killed), it lists what is still running or
+    changed on the node and how to undo it, and its path is in the report."""
+
+    def __init__(self, note_dir: pathlib.Path, trusted_uids: frozenset[int], anchor: str = "/") -> None:
+        self.note_dir, self.trusted_uids, self.anchor = note_dir, trusted_uids, anchor
+        self.items: list[dict[str, Any]] = []
+        self.note_path: pathlib.Path | None = None
+        self._fd: int | None = None
+
+    def note_text(self) -> str:
+        lines = [
+            f"# {GATE}: node state acquired by pid {os.getpid()} (journal of a run in progress).",
+            "# The run deletes this file once it has verified its own clean-up. If the file is",
+            "# still here and that process is gone, undo the entries below from top to bottom.",
+        ]
+        for item in reversed(self.items):
+            lines += [f"what: {item['what']}", f"undo: {item['undo']}"]
+        return "\n".join(lines) + "\n"
+
+    def _write(self) -> None:
+        if self._fd is None:
+            if not self.items:
+                return
+            reasons = untrusted_reasons(str(self.note_dir), self.trusted_uids, self.anchor)
+            check(not reasons, f"cannot keep a recovery note in {self.note_dir}: {'; '.join(reasons)}")
+            self._fd, name = tempfile.mkstemp(prefix=RECOVERY_NOTE_PREFIX, suffix=".txt", dir=str(self.note_dir))
+            self.note_path = pathlib.Path(name)
+        data = self.note_text().encode("utf-8")
+        os.ftruncate(self._fd, 0)
+        os.pwrite(self._fd, data, 0)
+        os.fsync(self._fd)
+
+    def add(self, kind: str, what: str, undo: str, **data: Any) -> dict[str, Any]:
+        """Journal one acquisition (call it BEFORE the state is put to use)."""
+        item = {"kind": kind, "what": what, "undo": undo, **data}
+        self.items.append(item)
+        try:
+            self._write()
+        except BaseException:
+            self.items.remove(item)
+            raise
+        return item
+
+    def done(self, item: dict[str, Any] | None) -> None:
+        """Strike an entry whose state teardown has verified to be gone."""
+        if item is None:
+            return
+        self.items = [i for i in self.items if i is not item]
+        self._write()
+
+    def acquire_dir(self, parent: pathlib.Path, prefix: str, mode: int | None, what: str, kind: str = "dir") -> pathlib.Path:
+        """A fresh directory `parent/<prefix><random>`, created exclusively
+        (`mkdtemp`) under a trusted parent, journalled with device and inode."""
+        reasons = untrusted_reasons(str(parent), self.trusted_uids, self.anchor)
+        check(not reasons, f"refusing to create the {what} under {parent}: {'; '.join(reasons)}")
+        with signals_deferred():
+            path = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+            st = os.lstat(path)
+            undo = f"rmdir {shlex.quote(str(path))}/*/ {shlex.quote(str(path))}" if kind == "cgroup" else f"rm -rf --one-file-system -- {shlex.quote(str(path))}"
+            try:
+                self.add(kind, f"{what} {path}", undo, path=str(path), dev=st.st_dev, ino=st.st_ino)
+            except BaseException:
+                os.rmdir(path)
+                raise
+        if mode is not None:
+            os.chmod(path, mode)
+        return path
+
+    def item_for(self, path: pathlib.Path | None) -> dict[str, Any] | None:
+        return next((i for i in self.items if path is not None and i.get("path") == str(path)), None)
+
+    def finish(self) -> str | None:
+        """Delete the journal when nothing is left; otherwise keep it as the
+        recovery note and say what it holds."""
+        if self._fd is None:
+            return None
+        if self.items:
+            self._write()
+            return f"left behind: {'; '.join(i['what'] for i in self.items)} (recovery note: {self.note_path})"
+        os.close(self._fd)
+        self._fd = None
+        os.unlink(str(self.note_path))
+        self.note_path = None
+        return None
+
+
+def acquired_dir_state(item: dict[str, Any]) -> str:
+    """`same` when `item`'s path still names the directory this run created
+    (device and inode), `gone` when nothing is there, else `replaced`."""
+    try:
+        st = os.lstat(item["path"])
+    except FileNotFoundError:
+        return "gone"
+    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (item["dev"], item["ino"]):
+        return "replaced"
+    return "same"
+
+
+def remove_acquired_tree(item: dict[str, Any], mountinfo: Callable[[], str]) -> str | None:
+    """Remove a directory this run acquired, recursively; `None` once it is
+    verified gone. Never follows a replaced path, and never descends into a
+    mount: with one left beneath it nothing is removed at all."""
+    path = item["path"]
+    state = acquired_dir_state(item)
+    if state == "gone":
+        return None
+    if state == "replaced":
+        return f"{path} is no longer the directory this run created (not touched)"
+    mounted = mounts_beneath(path, mountinfo())
+    if mounted:
+        return f"{len(mounted)} mount(s) are left beneath {path}, which is therefore not removed: {mounted[:5]}"
+    for _ in range(3):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.lexists(path):
+            return None
+        time.sleep(0.3)
+    return f"could not remove {path}"
+
+
+def remove_acquired_cgroup(item: dict[str, Any], timeout_s: float = 5.0) -> str | None:
+    """Remove a cgroup this run acquired with `rmdir` only, children first
+    (a cgroup with live processes refuses, and nothing in it is unlinked)."""
+    path = item["path"]
+    state = acquired_dir_state(item)
+    if state == "gone":
+        return None
+    if state == "replaced":
+        return f"{path} is no longer the cgroup this run created (not touched)"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        for root, dirs, _ in os.walk(path, topdown=False):
+            for name in dirs:
+                try:
+                    os.rmdir(os.path.join(root, name))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(path)
+            return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                return f"cgroup {path} could not be removed ({exc.strerror}): processes may still be running in it"
+        time.sleep(0.2)
+
+
+class Node:
+    """Where node-global state lives. Tests point these at a temporary tree."""
+
+    def __init__(
+        self,
+        run_parent: str = "/run",
+        cgroup_root: str = "/sys/fs/cgroup",
+        ip_forward: str = "/proc/sys/net/ipv4/ip_forward",
+        mountinfo: str = "/proc/self/mountinfo",
+        anchor: str = "/",
+        note_dir: str | None = None,
+    ) -> None:
+        self.run_parent, self.cgroup_root = pathlib.Path(run_parent), pathlib.Path(cgroup_root)
+        self.ip_forward, self.mountinfo_path = pathlib.Path(ip_forward), pathlib.Path(mountinfo)
+        self.anchor = anchor
+        self.note_dir = pathlib.Path(note_dir) if note_dir else None
+
+    def mountinfo(self) -> str:
+        return self.mountinfo_path.read_text(encoding="utf-8", errors="replace")
+
+    def umount(self, mount_point: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["umount", "-l", mount_point], capture_output=True, text=True, check=False)
+
+
+# ---------------------------------------------------------------------------
 # Clusters under test
 # ---------------------------------------------------------------------------
 
@@ -1415,9 +2622,9 @@ def stop_server(proc: subprocess.Popen[Any] | None, teardown: dict[str, Any]) ->
             proc.wait(timeout=60)
             teardown["server_exit"] = "sigterm"
         except subprocess.TimeoutExpired:
+            teardown["server_exit"] = "killed"
             proc.kill()
             proc.wait(timeout=10)
-            teardown["server_exit"] = "killed"
     else:
         teardown["server_exit"] = "exited-early"
     teardown["server_rc"] = proc.returncode
@@ -1436,21 +2643,206 @@ def wait_api_ready(proc: subprocess.Popen[Any], kubeconfig: pathlib.Path, tls_di
     return cds.wait_until("/readyz == 200", 60.0, 0.25, ready)
 
 
+# -- cluster DNS (stock CoreDNS, applied with the pinned kubectl) ------------
+
+KUBE_DNS_SELECTOR = {"k8s-app": "kube-dns"}
+
+
+def coredns_fixture_list(image: str, cluster_dns: str, cluster_domain: str) -> dict[str, Any]:
+    """The CoreDNS gate's own fixtures (ServiceAccount, RBAC, ConfigMap,
+    Deployment, `kube-dns` Service) as one `v1 List` for `kubectl create -f`."""
+    manifests = cds.build_coredns_manifests(coredns_image=image, cluster_dns=cluster_dns, cluster_domain=cluster_domain)
+    return {"apiVersion": "v1", "kind": "List", "items": [obj for _, obj in manifests]}
+
+
+def fixture_key(obj: dict[str, Any]) -> str:
+    meta = obj.get("metadata") or {}
+    return "/".join(str(part) for part in (obj.get("kind"), meta.get("namespace") or "-", meta.get("name")))
+
+
+def parse_kubectl_objects(stdout: str) -> list[dict[str, Any]]:
+    """Objects of a `kubectl get -o json` (nothing, one object, or a List)."""
+    if not stdout.strip():
+        return []
+    try:
+        doc = json.loads(stdout)
+    except ValueError as exc:
+        raise VerificationError(f"kubectl printed no JSON: {exc}") from exc
+    if isinstance(doc, dict) and isinstance(doc.get("items"), list):
+        return list(doc["items"])
+    if isinstance(doc, dict) and doc.get("kind"):
+        return [doc]
+    raise VerificationError(f"unexpected kubectl JSON output: {stdout[:200]!r}")
+
+
+def cluster_dns_state(kube: Any) -> dict[str, Any]:
+    """What `cluster_dns_gaps` judges, read from the API (`None` / [] when a read fails)."""
+
+    def one(path: str) -> Any:
+        status, data = kube.get(path)
+        return data if status == 200 and isinstance(data, dict) else None
+
+    def many(path: str) -> list[dict[str, Any]]:
+        data = one(path)
+        return list(data.get("items") or []) if data else []
+
+    return {
+        "deployment": one("/apis/apps/v1/namespaces/kube-system/deployments/coredns"),
+        "service": one("/api/v1/namespaces/kube-system/services/kube-dns"),
+        "replicasets": many("/apis/apps/v1/namespaces/kube-system/replicasets"),
+        "pods": many("/api/v1/namespaces/kube-system/pods"),
+        "endpointslices": many("/apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices"),
+    }
+
+
+def cluster_dns_gaps(state: dict[str, Any], created: dict[str, str], image: str, cluster_dns: str, require_ready: bool) -> list[str]:
+    """Why cluster DNS is not (yet) the stock CoreDNS THIS run created ([]
+    when it is). Identity first: the Deployment and the `kube-dns` Service
+    carry the UIDs `kubectl create` returned, the Deployment's only container
+    is the digest-pinned image, the Service has the requested ClusterIP,
+    selector and DNS ports, and every Pod the Service selects belongs to that
+    Deployment. With `require_ready` (real containers) also: the Deployment
+    is rolled out, each Pod is Ready and RUNS the pinned digest (container
+    status `image` carries the pinned digest and `imageID` a digest of the
+    CoreDNS repository), and the Service's EndpointSlices are owned by it and
+    list exactly those Pods' addresses, all ready."""
+    out: list[str] = []
+    dep, svc = state.get("deployment") or {}, state.get("service") or {}
+    digest = image.rsplit("@", 1)[-1]
+    if not dep or dep.get("metadata", {}).get("uid") != created.get("Deployment/kube-system/coredns"):
+        out.append(f"Deployment kube-system/coredns is not the object this run created (uid {dep.get('metadata', {}).get('uid')!r})")
+    images = [c.get("image") for c in ((dep.get("spec") or {}).get("template", {}).get("spec") or {}).get("containers") or []]
+    if images != [image]:
+        out.append(f"Deployment kube-system/coredns runs {images}, want only {image!r}")
+    if not svc or svc.get("metadata", {}).get("uid") != created.get("Service/kube-system/kube-dns"):
+        out.append(f"Service kube-system/kube-dns is not the object this run created (uid {svc.get('metadata', {}).get('uid')!r})")
+    spec = svc.get("spec") or {}
+    if spec.get("clusterIP") != cluster_dns:
+        out.append(f"Service kube-dns has clusterIP {spec.get('clusterIP')!r}, want {cluster_dns!r}")
+    if spec.get("selector") != KUBE_DNS_SELECTOR:
+        out.append(f"Service kube-dns selects {spec.get('selector')!r}, want {KUBE_DNS_SELECTOR!r}")
+    ports = {(p.get("protocol", "TCP"), p.get("port")) for p in spec.get("ports") or []}
+    if not {("UDP", 53), ("TCP", 53)} <= ports:
+        out.append(f"Service kube-dns does not serve DNS on 53/UDP and 53/TCP: {sorted(ports, key=str)}")
+    rsets = [rs for rs in state.get("replicasets") or [] if dep and owned_by(rs, dep)]
+    live = [p for p in state.get("pods") or [] if not p.get("metadata", {}).get("deletionTimestamp")]
+    pods = [p for p in live if any(owned_by(p, rs) for rs in rsets)]
+    uids = {p["metadata"].get("uid") for p in pods}
+    foreign = sorted(
+        p["metadata"].get("name", "")
+        for p in live
+        if KUBE_DNS_SELECTOR.items() <= (p["metadata"].get("labels") or {}).items() and p["metadata"].get("uid") not in uids
+    )
+    if foreign:
+        out.append(f"pods {foreign} match the kube-dns Service selector but do not belong to the Deployment this run created")
+    if not pods:
+        out.append("the CoreDNS Deployment has no pod yet")
+    for pod in pods:
+        got = [c.get("image") for c in (pod.get("spec") or {}).get("containers") or []]
+        if got != [image]:
+            out.append(f"pod {pod['metadata'].get('name')} was created with {got}, want only {image!r}")
+    if not require_ready:
+        return out
+    out += deployment_unavailable_reasons(dep) if dep else []
+    for pod in pods:
+        name = pod["metadata"].get("name")
+        statuses = (pod.get("status") or {}).get("containerStatuses") or []
+        if condition(pod, "Ready").get("status") != "True" or not container_running(pod) or not all(c.get("ready") for c in statuses):
+            out.append(f"pod {name} is not Ready with a running container")
+            continue
+        for cs in statuses:
+            if f"@{digest}" not in (cs.get("image") or ""):
+                out.append(f"pod {name} runs image {cs.get('image')!r}, not the pinned digest {digest}")
+            if re.fullmatch(rf"{re.escape(cds.COREDNS_REPO)}@sha256:[0-9a-f]{{64}}", cs.get("imageID") or "") is None:
+                out.append(f"pod {name} reports imageID {cs.get('imageID')!r}, not a digest of {cds.COREDNS_REPO}")
+    slices = [sl for sl in state.get("endpointslices") or [] if (sl.get("metadata", {}).get("labels") or {}).get("kubernetes.io/service-name") == "kube-dns"]
+    if not slices or any(not owned_by(sl, svc) for sl in slices):
+        out.append("the kube-dns EndpointSlices are missing or not owned by the Service this run created")
+    endpoints = [ep for sl in slices for ep in sl.get("endpoints") or []]
+    listed = {a for ep in endpoints for a in ep.get("addresses") or []}
+    ready = {a for ep in endpoints if (ep.get("conditions") or {}).get("ready") is True for a in ep.get("addresses") or []}
+    pod_ips = {(p.get("status") or {}).get("podIP") for p in pods}
+    if not pod_ips or None in pod_ips or listed != pod_ips or ready != pod_ips:
+        out.append(f"kube-dns endpoints {sorted(listed)} (ready: {sorted(ready)}) are not exactly the CoreDNS pods {sorted(str(a) for a in pod_ips)}")
+    return out
+
+
+def setup_cluster_dns(
+    rec: Any, kube: Any, run_dir: pathlib.Path, image: str, cluster_dns: str, cluster_domain: str, require_ready: bool, timeout_s: float
+) -> dict[str, Any]:
+    """Deploy stock CoreDNS as cluster DNS with the pinned `kubectl` and
+    verify, before Helm starts, that the DNS behind `kube-dns` is exactly
+    that deployment (`cluster_dns_gaps`).
+
+    `kubectl get -f` must first find NONE of the fixtures (anything already
+    there was not made by this run: refuse), and `kubectl create -f` — which
+    never adopts or updates an existing object — must create all of them."""
+    fixtures = coredns_fixture_list(image, cluster_dns, cluster_domain)
+    wanted = [fixture_key(obj) for obj in fixtures["items"]]
+    path = run_dir / "coredns-fixtures.json"
+    path.write_text(json.dumps(fixtures, indent=1) + "\n", encoding="utf-8")
+    before = rec.run("cluster-dns/preexisting", "kubectl", ["get", "-f", str(path), "--ignore-not-found", "-o", "json"])
+    check(cmd_ok(before), f"kubectl get of the CoreDNS fixtures failed: {describe_cmd(before)}")
+    existing = [fixture_key(obj) for obj in parse_kubectl_objects(before["stdout"])]
+    check(not existing, f"unexpected pre-existing cluster DNS object(s) {existing}: not created by this run (refusing)")
+    create = rec.run("cluster-dns/create", "kubectl", ["create", "-f", str(path)])
+    check(cmd_ok(create), f"kubectl create of the CoreDNS fixtures failed: {describe_cmd(create)}")
+    after = rec.run("cluster-dns/created", "kubectl", ["get", "-f", str(path), "-o", "json"])
+    check(cmd_ok(after), f"kubectl get of the created CoreDNS fixtures failed: {describe_cmd(after)}")
+    created = {fixture_key(obj): str(obj.get("metadata", {}).get("uid") or "") for obj in parse_kubectl_objects(after["stdout"])}
+    missing = [key for key in wanted if not created.get(key)]
+    check(not missing, f"kubectl create did not create {missing}")
+
+    def judge() -> tuple[list[str], dict[str, Any]]:
+        state = cluster_dns_state(kube)
+        return cluster_dns_gaps(state, created, image, cluster_dns, require_ready), state
+
+    (gaps, state), how = poll(judge, lambda result: not result[0], timeout_s, 0.5)
+    dep = state.get("deployment") or {}
+    rsets = [rs for rs in state.get("replicasets") or [] if dep and owned_by(rs, dep)]
+    info = {
+        "image": image,
+        "applied_with": "kubectl create -f",
+        "created": created,
+        "readiness_verified": require_ready,
+        "waited_s": how["elapsed_s"],
+        "service_cluster_ip": ((state.get("service") or {}).get("spec") or {}).get("clusterIP"),
+        "pods": [
+            {
+                "name": p["metadata"].get("name"),
+                "pod_ip": (p.get("status") or {}).get("podIP"),
+                "containers": [{k: cs.get(k) for k in ("name", "image", "imageID", "ready")} for cs in (p.get("status") or {}).get("containerStatuses") or []],
+            }
+            for p in state.get("pods") or []
+            if any(owned_by(p, rs) for rs in rsets)
+        ],
+    }
+    if gaps:
+        events = rec.run("cluster-dns/failure-events", "kubectl", ["get", "events", "--namespace", "kube-system", "--sort-by=.lastTimestamp"])
+        raise VerificationError(
+            f"cluster DNS is not the stock CoreDNS this run created after {how['elapsed_s']}s: {'; '.join(gaps)}\n"
+            f"kube-system events:\n{(events.get('stdout') or '')[-EVENTS_TAIL_BYTES:]}"
+        )
+    return info
+
+
 class Cluster:
-    """A started single-node server: `kube` (API client), `kubeconfig`, and
-    after `stop()` the `teardown` record plus `teardown_failures()`."""
+    """A single-node server under test: `kube` (API client), `kubeconfig`,
+    and `teardown_steps()` undoing exactly what `ledger` says it acquired."""
 
     mode = ""
+    dns_ready = False
+    dns_timeout_s = 30.0
 
-    def __init__(self, args: argparse.Namespace, run_dir: pathlib.Path) -> None:
-        self.args, self.run_dir = args, run_dir
+    def __init__(self, args: argparse.Namespace, run_dir: pathlib.Path, ledger: Ledger, node: Node, teardown: dict[str, Any]) -> None:
+        self.args, self.run_dir, self.ledger, self.node, self.teardown = args, run_dir, ledger, node, teardown
         self.bin_dir = pathlib.Path(args.bin_dir).resolve()
         self.data_dir = run_dir / "data"
         self.kubeconfig = self.data_dir / "admin.kubeconfig"
         self.server_log = run_dir / "server.log"
         self.proc: subprocess.Popen[Any] | None = None
+        self.server_item: dict[str, Any] | None = None
         self.kube: Any = None
-        self.teardown: dict[str, Any] = {}
         self.info: dict[str, Any] = {}
 
     def spawn(self, bind_host: str, extra: list[str]) -> None:
@@ -1468,18 +2860,46 @@ class Cluster:
         ]  # fmt: skip
         self.info["server_argv"] = cmd[1:]
         log(f"starting {' '.join(cmd)}")
-        with open(self.server_log, "wb") as fh:
+        with open(self.server_log, "wb") as fh, signals_deferred():
             self.proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            pid = self.proc.pid
+            try:
+                self.server_item = self.ledger.add(
+                    "process", f"rustkube server, pid {pid} ({self.bin_dir / 'rustkube'} server --single-node)",
+                    f"kill -TERM {pid}; sleep 60; kill -KILL {pid}", pid=pid,
+                )  # fmt: skip
+            except BaseException:
+                self.proc.kill()
+                raise
         self.kube = wait_api_ready(self.proc, self.kubeconfig, self.run_dir / "tls", self.server_log)
         status, version = self.kube.get("/version")
         self.info["server_version"] = version if status == 200 else None
         log("apiserver /readyz = 200")
 
-    def teardown_failures(self) -> list[str]:
-        out = []
+    def setup_dns(self, rec: Any) -> None:
+        """Cluster DNS through the pinned kubectl. The fake runtime cannot run
+        CoreDNS, so the pre-flight takes the same path up to (not including)
+        readiness: fixtures created by this run, identity, pinned image."""
+        log(f"deploying stock CoreDNS ({self.args.coredns_image}) as cluster DNS {self.args.cluster_dns} with kubectl")
+        self.info["cluster_dns"] = setup_cluster_dns(
+            rec, self.kube, self.run_dir, self.args.coredns_image, self.args.cluster_dns, self.args.cluster_domain,
+            self.dns_ready, self.dns_timeout_s,
+        )  # fmt: skip
+        log(f"cluster DNS: {self.info['cluster_dns']['pods']}")
+
+    def stop_server_step(self) -> str | None:
+        if self.proc is None:
+            return None
+        stop_server(self.proc, self.teardown)
+        if self.proc.poll() is None:
+            return f"rustkube server pid {self.proc.pid} is still running"
+        self.ledger.done(self.server_item)
         if self.teardown.get("server_exit") != "sigterm" or self.teardown.get("server_rc") != 0:
-            out.append(f"rustkube server did not shut down cleanly on SIGTERM: {self.teardown}")
-        return out
+            return f"rustkube server did not shut down cleanly on SIGTERM (exit {self.teardown.get('server_exit')!r}, rc {self.teardown.get('server_rc')!r})"
+        return None
+
+    def teardown_steps(self) -> list[tuple[str, Callable[[], str | None]]]:
+        return [("rustkube server", self.stop_server_step)]
 
 
 class FakeRuntimeCluster(Cluster):
@@ -1493,47 +2913,51 @@ class FakeRuntimeCluster(Cluster):
             check((self.bin_dir / b).is_file(), f"missing required binary {self.bin_dir / b}")
         self.spawn("127.0.0.1", ["--fake-runtime", "--no-proxy"])
 
-    def stop(self) -> None:
-        stop_server(self.proc, self.teardown)
-
 
 class RealCluster(Cluster):
     """The gate: `--spawn-runtime` with real containers, CNI (ptp), rk-proxy
     and stock CoreDNS as cluster DNS — the CoreDNS gate's bring-up."""
 
     mode = MODE_REAL
+    dns_ready = True
+    dns_timeout_s = 180.0
 
-    def __init__(self, args: argparse.Namespace, run_dir: pathlib.Path) -> None:
-        super().__init__(args, run_dir)
-        self.rt_run_dir = pathlib.Path(f"/run/rkhc-{os.getpid()}")
-        self.cg_parent = pathlib.Path(f"/sys/fs/cgroup/rkhc-{os.getpid()}")
-        self.ip_fwd_path = pathlib.Path("/proc/sys/net/ipv4/ip_forward")
-        self.prev_ip_fwd: str | None = None
+    def __init__(self, args: argparse.Namespace, run_dir: pathlib.Path, ledger: Ledger, node: Node, teardown: dict[str, Any]) -> None:
+        super().__init__(args, run_dir, ledger, node, teardown)
+        self.rt_run_dir: pathlib.Path | None = None
+        self.cg_parent: pathlib.Path | None = None
+        self.ip_forward_item: dict[str, Any] | None = None
+        self.nft_item: dict[str, Any] | None = None
 
     def start(self) -> None:
         check(os.geteuid() == 0, "--node-local requires root (CAP_NET_ADMIN + mount/cgroup)")
         for b in cds.REQUIRED_BINS:
             check((self.bin_dir / b).is_file(), f"missing required binary {self.bin_dir / b}")
-        # This run must own the proxy table it later verifies is torn down.
-        check(
-            not cds.nft_table_exists(),
-            f"nftables table {' '.join(cds.PROXY_NFT_TABLE)} already exists before this run (not ours; refusing)",
-        )
-        self.rt_run_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(self.rt_run_dir, 0o700)
-        self.cg_parent.mkdir(parents=True, exist_ok=True)
-        prev = self.ip_fwd_path.read_text(encoding="utf-8").strip()
-        if prev != "1":
-            self.ip_fwd_path.write_text("1\n", encoding="utf-8")
-            self.prev_ip_fwd = prev
+        # This run must own the proxy table it later verifies is torn down:
+        # checked before anything node-global is acquired.
+        table = " ".join(cds.PROXY_NFT_TABLE)
+        check(not cds.nft_table_exists(), f"nftables table {table} already exists before this run (not ours; refusing)")
+        self.rt_run_dir = self.ledger.acquire_dir(self.node.run_parent, NODE_DIR_PREFIX, 0o700, "runtime socket directory")
+        self.cg_parent = self.ledger.acquire_dir(self.node.cgroup_root, NODE_DIR_PREFIX, None, "cgroup", kind="cgroup")
+        previous = self.node.ip_forward.read_text(encoding="utf-8").strip()
+        if previous != "1":
+            with signals_deferred():
+                self.ip_forward_item = self.ledger.add(
+                    "sysctl", f"net.ipv4.ip_forward set to 1 (was {previous})",
+                    f"echo {shlex.quote(previous)} > {shlex.quote(str(self.node.ip_forward))}", previous=previous,
+                )  # fmt: skip
+                self.node.ip_forward.write_text("1\n", encoding="utf-8")
         cni_bin_dir = cds.ensure_cni_plugins(self.run_dir, pathlib.Path(self.args.cni_bin_dir) if self.args.cni_bin_dir else None)
-        # Pods need off-node egress here: the frontend resolves the backend's
-        # full Service name, which the resolver first expands with the node's
-        # own search domains; CoreDNS must be able to forward those to the
-        # upstream resolver and get NXDOMAIN back, or every lookup stalls past
-        # the readiness probe's timeout.
+        # Source NAT for off-node traffic of the pods (CoreDNS forwards
+        # non-cluster names to the node's upstream resolver, which has no
+        # route back to the pod subnet). The chart's own probe does not need
+        # it: it resolves an absolute name that cluster DNS answers itself.
         cni_conf_dir, _ = cds.write_cni_config(self.run_dir, ip_masq=POD_EGRESS_MASQUERADE)
         host_ipv4 = cds.detect_host_ipv4()
+        self.nft_item = self.ledger.add(
+            "nft-table", f"nftables table {table} (created by the rustkube server, which removes it on SIGTERM; this harness never deletes it)",
+            f"nft delete table {table}",
+        )  # fmt: skip
         # Pods reach the API server through the `kubernetes` Service: listen on every address.
         self.spawn("0.0.0.0", [
             "--spawn-runtime",
@@ -1551,68 +2975,78 @@ class RealCluster(Cluster):
             "kube-system/kube-root-ca.crt ConfigMap", 20.0, 0.25,
             lambda: kube.get("/api/v1/namespaces/kube-system/configmaps/kube-root-ca.crt")[0] == 200,
         )
-        check(cds.nft_table_exists(), f"rk-proxy nftables table {' '.join(cds.PROXY_NFT_TABLE)} missing")
-        log(f"deploying stock CoreDNS ({self.args.coredns_image}) as cluster DNS {self.args.cluster_dns}")
-        for path, obj in cds.build_coredns_manifests(
-            coredns_image=self.args.coredns_image, cluster_dns=self.args.cluster_dns, cluster_domain=self.args.cluster_domain
-        ):
-            kube.create_or_ok(path, obj)
+        check(cds.nft_table_exists(), f"rk-proxy nftables table {table} missing")
 
-        def coredns_ready() -> Any:
-            status, data = kube.get("/apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices")
-            if status != 200 or not isinstance(data, dict):
-                return None
-            for sl in data.get("items") or []:
-                if (sl.get("metadata", {}).get("labels") or {}).get("kubernetes.io/service-name") != "kube-dns":
-                    continue
-                ready = [a for ep in sl.get("endpoints") or [] if (ep.get("conditions") or {}).get("ready") is True for a in ep.get("addresses") or []]
-                if ready:
-                    return ready
+    # -- teardown steps: each one verifies its own result ---------------------
+
+    def nft_step(self) -> str | None:
+        if self.nft_item is None:
             return None
+        cds.record_nft_teardown(self.teardown)
+        if self.teardown.get("nft_table_removed_by_server") is True:
+            self.ledger.done(self.nft_item)
+            return None
+        return (
+            f"rustkube server left nftables table {' '.join(cds.PROXY_NFT_TABLE)} behind "
+            f"(or it could not be inspected: {self.teardown.get('nft_inspection_error')})"
+        )
 
-        self.info["coredns"] = {
-            "image": self.args.coredns_image,
-            "ready_endpoints": cds.wait_until("CoreDNS Ready behind the kube-dns Service", 180.0, 0.5, coredns_ready),
-        }
-        log(f"cluster DNS ready: kube-dns -> {self.info['coredns']['ready_endpoints']}")
+    def ip_forward_step(self) -> str | None:
+        item = self.ip_forward_item
+        if item is None:
+            return None
+        self.node.ip_forward.write_text(f"{item['previous']}\n", encoding="utf-8")
+        now = self.node.ip_forward.read_text(encoding="utf-8").strip()
+        self.teardown["ip_forward_restored_to"] = now
+        if now != item["previous"]:
+            return f"net.ipv4.ip_forward is {now!r} after restoring {item['previous']!r}"
+        self.ledger.done(item)
+        return None
 
-    def stop(self) -> None:
-        started = self.proc is not None
-        stop_server(self.proc, self.teardown)
-        # The server must remove its own proxy table on SIGTERM (never the harness).
-        if started:
-            cds.record_nft_teardown(self.teardown)
-        if self.prev_ip_fwd is not None:
-            try:
-                self.ip_fwd_path.write_text(f"{self.prev_ip_fwd}\n", encoding="utf-8")
-            except OSError:
-                pass
-        if self.cg_parent.is_dir():
-            for root, dirs, _ in os.walk(self.cg_parent, topdown=False):
-                for d in dirs:
-                    try:
-                        (pathlib.Path(root) / d).rmdir()
-                    except OSError:
-                        pass
-            try:
-                self.cg_parent.rmdir()
-            except OSError:
-                self.teardown["cgroup_left_behind"] = str(self.cg_parent)
-        shutil.rmtree(self.rt_run_dir, ignore_errors=True)
-        # Unmount pod mounts strictly beneath run_dir (deepest first) before it is removed.
-        prefix = str(self.run_dir) + "/"
-        try:
-            mounts = [ln.split(" ")[1] for ln in pathlib.Path("/proc/mounts").read_text(encoding="utf-8", errors="replace").splitlines() if len(ln.split(" ")) >= 2]
-            for mp in sorted({m for m in mounts if m.startswith(prefix)}, key=len, reverse=True):
-                subprocess.run(["umount", "-l", mp], capture_output=True, check=False)
-        except OSError:
-            pass
+    def cgroup_step(self) -> str | None:
+        item = self.ledger.item_for(self.cg_parent)
+        if item is None:
+            return None
+        problem = remove_acquired_cgroup(item)
+        if problem is None:
+            self.ledger.done(item)
+        return problem
 
-    def teardown_failures(self) -> list[str]:
-        out = super().teardown_failures()
-        if self.teardown.get("nft_table_removed_by_server") is not True:
-            out.append(f"rustkube server left nftables table {' '.join(cds.PROXY_NFT_TABLE)} behind (or it could not be inspected): {self.teardown}")
-        return out
+    def rt_dir_step(self) -> str | None:
+        item = self.ledger.item_for(self.rt_run_dir)
+        if item is None:
+            return None
+        problem = remove_acquired_tree(item, self.node.mountinfo)
+        if problem is None:
+            self.ledger.done(item)
+        return problem
+
+    def unmount_step(self) -> str | None:
+        """Unmount what the pods left mounted strictly beneath this run's work
+        directory (deepest first), and verify that nothing is left."""
+        if self.ledger.item_for(self.run_dir) is None:
+            return None
+        mounted = mounts_beneath(str(self.run_dir), self.node.mountinfo())
+        errors = []
+        for mount_point in mounted:
+            proc = self.node.umount(mount_point)
+            if proc.returncode != 0:
+                errors.append(f"umount -l {mount_point}: {(proc.stderr or '').strip()}")
+        self.teardown["unmounted"] = len(mounted)
+        left = mounts_beneath(str(self.run_dir), self.node.mountinfo())
+        if left:
+            return f"{len(left)} mount(s) could not be unmounted: {left[:5]} {errors[:3]}"
+        return None
+
+    def teardown_steps(self) -> list[tuple[str, Callable[[], str | None]]]:
+        return [
+            ("rustkube server", self.stop_server_step),
+            ("nftables table", self.nft_step),
+            ("net.ipv4.ip_forward", self.ip_forward_step),
+            ("cgroup", self.cgroup_step),
+            ("runtime socket directory", self.rt_dir_step),
+            ("pod mounts", self.unmount_step),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -1637,51 +3071,139 @@ def client_env(run_dir: pathlib.Path, kubeconfig: pathlib.Path) -> dict[str, str
     }
 
 
-def run_local(args: argparse.Namespace) -> dict[str, Any]:
+class LocalRun:
+    """One local invocation: what it acquires on the node (`acquire`, then
+    the cluster's own acquisitions) and the steps that undo exactly that."""
+
+    def __init__(self, args: argparse.Namespace, node: Node | None = None, trusted_uids: frozenset[int] | None = None) -> None:
+        self.args = args
+        self.node = node or Node()
+        self.trusted_uids = trusted_uids if trusted_uids is not None else invoking_uids()
+        self.base = pathlib.Path(args.work_dir)
+        self.base_created = False
+        self.ledger: Ledger | None = None
+        self.run_dir: pathlib.Path | None = None
+        self.cluster: Cluster | None = None
+        self.teardown: dict[str, Any] = {}
+
+    def acquire(self) -> pathlib.Path:
+        """The base work directory (trusted, or created as one new entry of a
+        trusted parent) and, inside it, this run's fresh work directory."""
+        base, anchor = self.base, self.node.anchor
+        reasons = untrusted_reasons(str(base.parent), self.trusted_uids, anchor, sticky_ok=True)
+        check(not reasons, f"--work-dir {base}: its parent cannot be trusted: {'; '.join(reasons)}")
+        with signals_deferred():
+            try:
+                os.mkdir(base, 0o755)
+                os.chmod(base, 0o755)
+                self.base_created = True
+            except FileExistsError:
+                pass
+        reasons = untrusted_reasons(str(base), self.trusted_uids, anchor)
+        check(not reasons, f"--work-dir {base} cannot be trusted: {'; '.join(reasons)}")
+        # The journal lives where only root writes (/run); an unprivileged
+        # pre-flight keeps it in its own base directory.
+        note_dir = self.node.note_dir or (self.node.run_parent if os.geteuid() == 0 else base)
+        self.ledger = Ledger(note_dir, self.trusted_uids, anchor)
+        # 0755 like the CoreDNS gate: pod mounts live beneath it (data/ itself is 0700).
+        self.run_dir = self.ledger.acquire_dir(base, RUN_DIR_PREFIX, 0o755, "work directory")
+        return self.run_dir
+
+    def make_cluster(self) -> Cluster:
+        check(self.ledger is not None and self.run_dir is not None, "the work directory was not acquired")
+        kind = FakeRuntimeCluster if self.args.fake_runtime else RealCluster
+        self.cluster = kind(self.args, self.run_dir, self.ledger, self.node, self.teardown)  # type: ignore[arg-type]
+        return self.cluster
+
+    def run_dir_step(self) -> str | None:
+        item = self.ledger.item_for(self.run_dir) if self.ledger else None
+        if item is None:
+            return None
+        if self.args.keep_workdir:
+            self.teardown["kept_workdir"] = item["path"]
+            self.ledger.done(item)  # type: ignore[union-attr]
+            return None
+        problem = remove_acquired_tree(item, self.node.mountinfo)
+        if problem is None:
+            self.ledger.done(item)  # type: ignore[union-attr]
+        return problem
+
+    def note_step(self) -> str | None:
+        if self.ledger is None:
+            return None
+        problem = self.ledger.finish()
+        if problem:
+            self.teardown["left_behind"] = [item["what"] for item in self.ledger.items]
+            self.teardown["recovery_note"] = str(self.ledger.note_path)
+        return problem
+
+    def base_step(self) -> str | None:
+        """The base directory is the caller's whenever `--work-dir` named it
+        or it existed already: then it is left alone. One this run created is
+        removed with `rmdir`, so only when nothing is left in it."""
+        if self.base_created and not self.args.work_dir_explicit:
+            try:
+                os.rmdir(self.base)
+            except OSError:
+                self.teardown["base_dir_kept"] = str(self.base)
+        return None
+
+    def steps(self) -> list[tuple[str, Callable[[], str | None]]]:
+        cluster_steps = self.cluster.teardown_steps() if self.cluster is not None else []
+        return [*cluster_steps, ("work directory", self.run_dir_step), ("recovery note", self.note_step), ("base directory", self.base_step)]
+
+
+def run_local(args: argparse.Namespace, node: Node | None = None, guard: SignalGuard | None = None) -> dict[str, Any]:
     chart = chart_inputs(CHART_DIR)
-    base_work = pathlib.Path(args.work_dir).resolve()
-    base_work.mkdir(parents=True, exist_ok=True)
-    run_dir = base_work / f"{RUN_DIR_PREFIX}{int(time.time())}-{os.getpid()}"
-    validate_run_dir_under_base(str(run_dir), str(base_work))
-    run_dir.mkdir(mode=0o755)  # like the CoreDNS gate: pod mounts live beneath it (data/ itself is 0700)
-    cache = pathlib.Path(args.cache_dir) if args.cache_dir else pins.default_cache_dir()
-    bins, helm_meta = resolve_clients(cache)
-    cluster: Cluster = FakeRuntimeCluster(args, run_dir) if args.fake_runtime else RealCluster(args, run_dir)
+    mode = MODE_FAKE if args.fake_runtime else MODE_REAL
+    run = LocalRun(args, node)
     report: dict[str, Any] = {
         "gate": GATE,
-        "mode": cluster.mode,
+        "mode": mode,
         "chart": chart,
         "kubectl": pins.load_versions(SKEW_VERSIONS)["kubectl"][KUBECTL_SLOT]["version"],
         "helm": {},
     }
     slots = [s for s in HELM_SLOTS if s in args.helm.split(",")]
     full_evidence: dict[str, Any] = {}
-    try:
-        cluster.start()
-        rec = Recorder(client_env(run_dir, cluster.kubeconfig), run_dir, bins)
-        for slot in slots:
-            log(f"=== Helm {slot}.x ({helm_meta[slot]['version']}) ===")
-            ev = Lifecycle(slot, helm_meta[slot], rec, cluster.kube, cluster.mode, chart, CHART_DIR).run()
-            checks = evaluate(ev)
-            for res in checks:
-                verdict = "SKIP" if res["ok"] is None else ("PASS" if res["ok"] else "FAIL")
-                log(f"  [{verdict}] helm {slot}: {res['id']}" + ("" if res["ok"] is not False else f": {'; '.join(res['failures'])}"))
-            report["helm"][slot] = {**helm_meta[slot], "checks": checks, "evidence": compact(ev)}
-            full_evidence[slot] = ev
-    finally:
-        log("tearing down the single-node server")
-        cluster.stop()
-        report["server"] = cluster.info
-        report["teardown"] = cluster.teardown
-        if args.keep_workdir:
-            log(f"kept work dir {run_dir}")
-        else:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            try:
-                base_work.rmdir()
-            except OSError:
-                pass
-    report.update(summarize(report["helm"], cluster.mode, cluster.teardown_failures()))
+    aborted: list[str] = []
+    teardown_failures: list[str] = []
+
+    def body() -> None:
+        try:
+            run_dir = run.acquire()
+            cache = pathlib.Path(args.cache_dir) if args.cache_dir else pins.default_cache_dir()
+            bins, helm_meta = resolve_clients(cache)
+            cluster = run.make_cluster()
+            cluster.start()  # type: ignore[attr-defined]
+            rec = Recorder(client_env(run_dir, cluster.kubeconfig), run_dir, bins)
+            cluster.setup_dns(rec)
+            for slot in slots:
+                log(f"=== Helm {slot}.x ({helm_meta[slot]['version']}) ===")
+                ev = Lifecycle(slot, helm_meta[slot], rec, cluster.kube, mode, chart, CHART_DIR).run()
+                checks = evaluate(ev)
+                for res in checks:
+                    verdict = "SKIP" if res["ok"] is None else ("PASS" if res["ok"] else "FAIL")
+                    log(f"  [{verdict}] helm {slot}: {res['id']}" + ("" if res["ok"] is not False else f": {'; '.join(res['failures'])}"))
+                report["helm"][slot] = {**helm_meta[slot], "checks": checks, "wait_ordering": wait_ordering_facts(ev), "evidence": compact(ev)}
+                full_evidence[slot] = ev
+        except VerificationError as exc:
+            aborted.append(str(exc))
+            log(f"FAIL: {exc}")
+
+    def teardown() -> None:
+        log("tearing down: only what this run acquired")
+        teardown_failures.extend(run_teardown(run.steps()))
+        for failure in teardown_failures:
+            log(f"TEARDOWN FAILED: {failure}")
+
+    run_guarded(body, teardown, guard or SignalGuard())
+    report["server"] = run.cluster.info if run.cluster is not None else {}
+    report["teardown"] = run.teardown
+    report.update(summarize(report["helm"], mode, teardown_failures))
+    if aborted:
+        report["status"] = "FAIL"
+        report["failures"] = [f"run aborted: {reason}" for reason in aborted] + report["failures"]
     if args.evidence_out:
         pathlib.Path(args.evidence_out).write_text(json.dumps(full_evidence) + "\n", encoding="utf-8")
     return report
@@ -1721,20 +3243,42 @@ def build_stage_tar() -> bytes:
 
 
 def remote_stage_script(parent: str) -> str:
-    """Shell snippet (run as the SSH user) creating an exclusive 0700 staging
-    dir under `parent`, which must be a real directory owned by that user and
-    not group/world-writable (nobody else may swap what `sudo python3` runs)."""
-    q = shlex.quote(parent.rstrip("/"))
+    """Shell snippet (run as the SSH user) that prints `<created> <dir>`: an
+    exclusive 0700 staging directory under `parent`, and whether `parent`
+    itself had to be created (only its last component ever is).
+
+    What `sudo python3` later runs from there must not be swappable by anyone
+    else, so the rule of `untrusted_reasons` is applied to `parent` AND every
+    ancestor up to `/`: a real directory (no symbolic link), owned by the SSH
+    user or root, not group/world-writable — except a root-owned sticky
+    ancestor such as `/tmp`, never `parent` itself."""
+    clean = parent.rstrip("/")
+    if not clean.startswith("/") or os.path.normpath(clean) != clean:
+        raise VerificationError(f"refusing unsafe --work-dir {parent!r}")
+    q = shlex.quote(clean)
     return (
         "set -eu; umask 077; "
-        f"p={q}; "
-        'mkdir -p -m 0700 -- "$p"; '
-        'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "stage parent is not a real directory" >&2; exit 3; fi; '
-        'if [ "$(stat -c %u -- "$p")" != "$(id -u)" ]; then echo "stage parent not owned by $(id -un)" >&2; exit 3; fi; '
-        'm=$(stat -c %a -- "$p"); if [ $(( 0$m & 022 )) -ne 0 ]; then echo "stage parent is group/world-writable ($m)" >&2; exit 3; fi; '
+        f"p={q}; me=$(id -u); created=0; "
+        'if [ ! -e "$p" ] && [ ! -L "$p" ]; then mkdir -m 0700 -- "$p"; created=1; fi; '
+        'c="$p"; while :; do '
+        'if [ -L "$c" ] || [ ! -d "$c" ]; then echo "stage path component $c is not a real directory" >&2; exit 3; fi; '
+        'o=$(stat -c %u -- "$c"); m=$(stat -c %a -- "$c"); '
+        'if [ "$o" != "$me" ] && [ "$o" != 0 ]; then echo "stage path component $c is owned by uid $o" >&2; exit 3; fi; '
+        'if [ $(( 0$m & 022 )) -ne 0 ]; then '
+        'if [ "$c" = "$p" ] || [ "$o" != 0 ] || [ $(( 0$m & 01000 )) -eq 0 ]; then '
+        'echo "stage path component $c is group/world-writable ($m)" >&2; exit 3; fi; fi; '
+        'if [ "$c" = / ]; then break; fi; c=$(dirname -- "$c"); done; '
         f'd=$(mktemp -d -- "$p/{RUN_DIR_PREFIX}stage-XXXXXXXXXX"); chmod 0700 -- "$d"; '
-        'mkdir -m 0700 -- "$d/bin"; printf "%s\\n" "$d"'
+        'mkdir -m 0700 -- "$d/bin"; printf "%s %s\\n" "$created" "$d"'
     )
+
+
+def parse_stage_output(out: str, work_dir: str) -> tuple[bool, str]:
+    """`<created> <dir>` of `remote_stage_script` -> (parent created, staging dir)."""
+    created, _, stage_dir = out.strip().partition(" ")
+    if created not in ("0", "1") or not stage_dir:
+        raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
+    return created == "1", validate_run_dir_under_base(stage_dir, work_dir)
 
 
 def remote_argv(args: argparse.Namespace, stage_dir: str) -> list[str]:
@@ -1756,13 +3300,27 @@ def remote_argv(args: argparse.Namespace, stage_dir: str) -> list[str]:
     return argv
 
 
+def remote_report(returncode: int, stdout: str) -> dict[str, Any]:
+    """The node's JSON report. A verdict the node did not also signal with
+    its exit status is not taken at its word."""
+    try:
+        report = json.loads(stdout)
+    except ValueError as exc:
+        raise VerificationError(f"remote {GATE} produced no JSON report (rc={returncode})") from exc
+    check(isinstance(report, dict) and "status" in report, f"remote {GATE} report is malformed")
+    if (returncode == 0) != (report["status"] == "PASS"):
+        report["failures"] = [f"remote exit status {returncode} contradicts reported status {report['status']!r}", *(report.get("failures") or [])]
+        report["status"] = "FAIL"
+    return report
+
+
 def run_remote(args: argparse.Namespace) -> dict[str, Any]:
     ssh_host = cds.validate_ssh_host(args.ssh_host)
     bin_dir = pathlib.Path(args.bin_dir).resolve()
     for b in cds.REQUIRED_BINS:
         check((bin_dir / b).is_file(), f"missing local binary {bin_dir / b}")
     ssh_cmd = cds.build_ssh_base_cmd(ssh_host, args.ssh_config)
-    stage_dir = ""
+    stage_dir, parent_created = "", False
 
     def ssh_run(remote_cmd: str, data: bytes | None = None, must: bool = True) -> subprocess.CompletedProcess[bytes]:
         proc = subprocess.run([*ssh_cmd, remote_cmd], input=data, capture_output=True, check=False)
@@ -1771,8 +3329,8 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
         return proc
 
     try:
-        out = ssh_run(remote_stage_script(args.work_dir)).stdout.decode("utf-8").strip()
-        stage_dir = validate_run_dir_under_base(out, args.work_dir)
+        out = ssh_run(remote_stage_script(args.work_dir)).stdout.decode("utf-8")
+        parent_created, stage_dir = parse_stage_output(out, args.work_dir)
         log(f"staging binaries, chart and harness onto {ssh_host}:{stage_dir} (exclusive 0700)")
         ssh_run(f"tar -xzf - -C {shlex.quote(stage_dir)}", data=build_stage_tar())
         scp = ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
@@ -1786,16 +3344,14 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
             [*ssh_cmd, " ".join(shlex.quote(x) for x in remote_argv(args, stage_dir))],
             stdout=subprocess.PIPE, stderr=sys.stderr, text=True, check=False,
         )  # fmt: skip
-        try:
-            report = json.loads(run_proc.stdout)
-        except ValueError as exc:
-            raise VerificationError(f"remote {GATE} produced no JSON report (rc={run_proc.returncode})") from exc
-        check(isinstance(report, dict) and "status" in report, f"remote {GATE} report is malformed")
-        return report
+        return remote_report(run_proc.returncode, run_proc.stdout)
     finally:
+        # Only what this invocation staged: its own staging directory, and
+        # the parent only if the staging script created it for a default path.
         if stage_dir and not args.keep_workdir:
-            ssh_run(f"sudo rm -rf -- {shlex.quote(stage_dir)}", must=False)
-            ssh_run(f"rmdir -- {shlex.quote(args.work_dir.rstrip('/'))} 2>/dev/null || true", must=False)
+            ssh_run(f"sudo rm -rf --one-file-system -- {shlex.quote(stage_dir)}", must=False)
+            if parent_created and not args.work_dir_explicit:
+                ssh_run(f"rmdir -- {shlex.quote(args.work_dir.rstrip('/'))} 2>/dev/null || true", must=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1810,7 +3366,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--node-local", action="store_true", help="Run the gate on this Linux node (requires root)")
     p.add_argument("--fake-runtime", action="store_true", help="Unprivileged pre-flight against `rustkube server --fake-runtime` (never a PASS)")
     p.add_argument("--bin-dir", default="target/release", help="Directory containing the release rustkube* binaries")
-    p.add_argument("--work-dir", default="/tmp/rk-helm-chart-installs", help="Base work directory on the node")
+    p.add_argument(
+        "--work-dir", default=None,
+        help=f"Base work directory on the node (default {DEFAULT_WORK_DIR}); one given here is never removed",
+    )  # fmt: skip
     p.add_argument("--cache-dir", default="", help="Pinned client binary cache (default: the kubectl gates' cache)")
     p.add_argument("--cni-bin-dir", default="", help="Optional pre-installed CNI plugins directory")
     p.add_argument("--coredns-image", default=cds.DEFAULT_COREDNS_IMAGE, help="Digest-pinned upstream CoreDNS image")
@@ -1820,35 +3379,52 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--keep-workdir", action="store_true", help="Preserve the work directory after exit")
     p.add_argument("--report-out", default="", help="Optional path to write the JSON report")
     p.add_argument("--evidence-out", default="", help="Optional path for the full recorded evidence (local runs)")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    args.work_dir_explicit = args.work_dir is not None
+    if args.work_dir is None:
+        args.work_dir = DEFAULT_WORK_DIR
+    return args
 
 
 def validate_cli_args(args: argparse.Namespace) -> None:
     modes = [bool(args.ssh_host), args.node_local, args.fake_runtime]
     check(sum(modes) == 1, "exactly one of --ssh-host <host>, --node-local or --fake-runtime is required")
     check(
-        bool(args.work_dir) and args.work_dir.startswith("/") and args.work_dir.rstrip("/") != "",
-        f"--work-dir must be a non-root absolute path (got {args.work_dir!r})",
+        bool(args.work_dir) and args.work_dir.startswith("/") and args.work_dir != "/" and os.path.normpath(args.work_dir) == args.work_dir,
+        f"--work-dir must be a normalized absolute path other than / (got {args.work_dir!r})",
     )
     slots = args.helm.split(",")
     check(bool(slots) and all(s in HELM_SLOTS for s in slots) and len(set(slots)) == len(slots), f"--helm must list distinct majors out of {HELM_SLOTS}")
     check(args.cluster_domain == cds.DEFAULT_CLUSTER_DOMAIN, "the chart's default clusterDomain is cluster.local; --cluster-domain must match it")
-    if not args.fake_runtime:
-        cds.validate_coredns_image(args.coredns_image)
+    cds.validate_coredns_image(args.coredns_image)
     if args.ssh_host:
         cds.validate_ssh_host(args.ssh_host)
+
+
+def emit_report(text: str) -> None:
+    """The report on stdout. A reader that went away must not turn a finished
+    run into a crash (the verdict is also in `--report-out` and the exit status)."""
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     validate_cli_args(args)
-    # SIGTERM unwinds like Ctrl-C, so the server and its node state are torn down.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    report = run_remote(args) if args.ssh_host else run_local(args)
+    # SIGTERM / SIGHUP / SIGINT unwind once, so the server and the node state
+    # are torn down; nothing can interrupt the teardown itself.
+    guard = SignalGuard().install()
+    report = run_remote(args) if args.ssh_host else run_local(args, guard=guard)
     encoded = json.dumps(report, indent=1)
     if args.report_out:
         pathlib.Path(args.report_out).write_text(encoded + "\n", encoding="utf-8")
-    print(encoded)
+    emit_report(encoded)
     for failure in report.get("failures") or []:
         log(f"FAIL: {failure}")
     log(f"{GATE}: {report.get('status')} (mode={report.get('mode')})")

@@ -13,9 +13,13 @@ app.kubernetes.io/instance: {{ .root.Release.Name }}
 app.kubernetes.io/component: {{ .tier }}
 {{- end }}
 
-{{/* Fully qualified Service DNS name of the backend. */}}
+{{/*
+Absolute Service DNS name of the backend. The trailing dot makes the resolver
+ask for exactly this name: no search domain of the pod (or of the node) is
+tried first, so the lookup needs nothing but cluster DNS.
+*/}}
 {{- define "rk-two-tier.backendHost" -}}
-{{ .Release.Name }}-backend.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}
+{{ .Release.Name }}-backend.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}.
 {{- end }}
 
 {{/* Checksum of everything the pods consume from the ConfigMap and Secret. */}}
