@@ -1916,7 +1916,7 @@
   title: Dynamic CRD registry, routes, discovery and OpenAPI publication
   phase: 2
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - rk-schema
   - rk-apiserver-core
@@ -1938,6 +1938,8 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-5)
+  notes: "Landed in 35285e2 (80th workspace crate crates/rk-crd + full ApiPipeline::with_crds integration; ArcSwap TypeRegistry, dynamic CR CRUD/watch/SSA/status/scale/finalization, multi-version None conversion, CEL/OpenAPI defaulting & validation, Table printer columns, discovery + order-independent OpenAPI v2/v3 bundle merging & PATCH media-type pruning, rk-apiserver::alloc zero-boxed-dispatch guard, 12/12 kubectl-crd normal + PYTHONOPTIMIZE=1; Astra 6.2 R11 APPROVED, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-admission-policy-webhooks
   kind: crate
   title: VAP/MAP, admission webhooks and conversion webhooks
