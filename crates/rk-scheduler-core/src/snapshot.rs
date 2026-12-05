@@ -40,6 +40,14 @@ impl NodeId {
     pub const fn index(self) -> u32 {
         self.0
     }
+
+    /// Handle for a raw slot index (as passed to
+    /// [`crate::NodeExtension::prepare_score`]).
+    #[inline]
+    #[must_use]
+    pub const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
 }
 
 const NOT_LIVE: u32 = u32::MAX;

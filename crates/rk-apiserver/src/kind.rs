@@ -47,6 +47,7 @@ pub mod types {
     pub use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
     pub use rk_api_policy::PodDisruptionBudget;
     pub use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
+    pub use rk_api_resource::ResourceClaim;
     pub use rk_api_scheduling::PriorityClass;
 }
 
@@ -1883,6 +1884,33 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         crate::aggregation::validation::validate_api_service_status_update(self, old)
     }
+});
+
+// ---------------------------------------------------------------------------
+// resource.k8s.io/v1 (opt-in)
+// ---------------------------------------------------------------------------
+
+api_kind!(ResourceClaim, rk_api_resource::ResourceClaimList, RESOURCECLAIMS {
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::resource_claim(items, list, opts)
+    }
+    status_kind!(reset);
+    spec_eq!();
+
+    /// `resourceclaim.statusStrategy.PrepareForUpdate`: `spec` is kept and
+    /// `metav1.ResetObjectMetaForStatus` keeps labels, annotations,
+    /// finalizers and owner references from the stored object.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[
+        &["spec"],
+        &["metadata", "labels"],
+        &["metadata", "annotations"],
+        &["metadata", "finalizers"],
+        &["metadata", "ownerReferences"],
+    ]);
 });
 
 /// Labels of `meta` as a lookup closure for selector matching.

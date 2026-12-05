@@ -73,8 +73,8 @@ use tokio::task::JoinSet;
 
 use crate::defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 use crate::dra::{
-    DraControllerState, DraEvent, DraFilter, DraKind, DraOptions, DraPreBindPlan, DraWrittenClaims,
-    bind_pod_dra, rollback_dra_claims,
+    DraControllerState, DraCycleResources, DraEvent, DraFilter, DraKind, DraOptions,
+    DraPreBindPlan, bind_pod_dra, rollback_dra_claims,
 };
 use crate::objects::{
     CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject, NamespaceObject,
@@ -87,8 +87,8 @@ use crate::queue::{BackoffPolicy, Clock, ClusterEvent, SchedulingQueue, TokioClo
 use crate::report::{
     BindVerdict, EventType, REASON_FAILED_SCHEDULING, REASON_PREEMPTED, REASON_SCHEDULED,
     REASON_SCHEDULER_ERROR, REASON_UNSCHEDULABLE, bind_error_is_ambiguous, bind_verdict,
-    binding_for, clear_nominated_node_patch, has_pod_scheduled_false, pod_event,
-    pod_status_patch_with_nomination, report_is_current,
+    binding_for, clear_nominated_node_patch, disruption_target_patch, has_pod_scheduled_false,
+    pod_event, pod_status_patch_with_nomination, report_is_current,
 };
 use crate::rv::RvTracker;
 use crate::translate::{
@@ -327,6 +327,44 @@ pub struct PreemptRequest {
     pub message: String,
     /// Plugins that rejected at least one node in the Filter phase.
     pub plugins: PluginSet,
+    /// Closed when this preemption is superseded or the preemptor was
+    /// deleted / replaced / bound: the task then stops before its next
+    /// victim write or nomination patch. `None`: never cancelled.
+    pub cancel: Option<watch::Receiver<()>>,
+    /// Lower-priority pods nominated on `nominated_node` whose nomination
+    /// this preemption clears (upstream `prepareCandidate`).
+    pub clear_nominees: Vec<NomineeRef>,
+}
+
+/// A pod whose `status.nominatedNodeName` a preemption clears (patched with
+/// UID + resourceVersion preconditions).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NomineeRef {
+    /// `namespace/name`.
+    pub key: Arc<str>,
+    /// Namespace.
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+    /// UID precondition.
+    pub uid: String,
+    /// resourceVersion precondition.
+    pub resource_version: String,
+}
+
+/// Outcome of an executed preemption ([`SchedulerCore::on_preemption_done`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreemptionResult {
+    /// Every victim is gone or deleting and the nomination patch was
+    /// acknowledged at `resourceVersion` `ack_rv` (`None`: unknown).
+    Nominated {
+        /// resourceVersion of the acknowledged nomination.
+        ack_rv: Option<u64>,
+    },
+    /// A victim write or the nomination patch failed (nothing nominated).
+    Failed(String),
+    /// Cancelled: the preemptor is gone, bound, replaced or re-preempted.
+    Cancelled,
 }
 
 /// A scheduling cycle that failed with an error (invalid pod resources, a
@@ -412,8 +450,6 @@ struct BindTicket {
     confirmed: bool,
     /// Reserved volume bindings (reverted on Unreserve).
     volumes: Option<Arc<BindPlan>>,
-    /// Reserved DRA allocations/consumers (reverted on Unreserve).
-    dra: Option<Arc<DraPreBindPlan>>,
     /// Dropped with the ticket: cancels the bind task's in-flight PreBind.
     _retire: Option<watch::Sender<()>>,
 }
@@ -467,8 +503,19 @@ impl NodeExtension for CombinedExtension<'_> {
         ExtVerdict::PASS
     }
 
+    fn prepare_score(&mut self, feasible_node_indices: &[u32]) {
+        if let Some(v) = self.volume.as_mut() {
+            v.prepare_score(feasible_node_indices);
+        }
+        if let Some(d) = self.dra.as_mut() {
+            d.prepare_score(feasible_node_indices);
+        }
+    }
+
     fn score(&mut self, node: NodeId, name: &str) -> i64 {
-        self.volume.as_mut().map_or(0, |v| v.score(node, name))
+        let vol = self.volume.as_mut().map_or(0, |v| v.score(node, name));
+        let dra = self.dra.as_mut().map_or(0, |d| d.score(node, name));
+        vol.saturating_add(dra)
     }
 }
 
@@ -525,6 +572,28 @@ pub struct SchedulerCore<K: Clock> {
     /// Dynamic Resource Allocation (`resource.k8s.io/v1`) state (`None` when
     /// disabled).
     dra: Option<DraControllerState>,
+    /// Persistent DRA CEL evaluator + solver scratch lent to each cycle.
+    dra_res: DraCycleResources,
+    /// `attempt` -> `(pod uid, PreBind plan)` of DRA reservations whose bind
+    /// has not completed: released (and their persisted writes recorded)
+    /// only once the bind task can no longer write
+    /// ([`Self::finish_dra_attempt`]), whatever happened to the ticket.
+    dra_attempts: std::collections::BTreeMap<u64, (Arc<str>, Arc<DraPreBindPlan>)>,
+    /// In-memory nominations from preemptions, authoritative over Pod watch
+    /// updates until the informer observes the acknowledged patch.
+    active_nominations: HashMap<Arc<str>, ActiveNomination>,
+    /// Cancellation tokens of running preemptions (dropping one cancels).
+    preempt_tokens: HashMap<Arc<str>, (Arc<str>, watch::Sender<()>)>,
+}
+
+/// A nomination this scheduler made, pending informer confirmation.
+#[derive(Clone, Debug)]
+struct ActiveNomination {
+    uid: Arc<str>,
+    node: String,
+    /// resourceVersion of the acknowledged nomination patch (`None` while
+    /// the preemption runs).
+    ack_rv: Option<u64>,
 }
 
 impl<K: Clock> SchedulerCore<K> {
@@ -558,7 +627,134 @@ impl<K: Clock> SchedulerCore<K> {
             priority_classes: HashMap::new(),
             pc_rv: RvTracker::default(),
             dra: options.dra.map(DraControllerState::new),
+            dra_res: DraCycleResources::new(),
+            dra_attempts: std::collections::BTreeMap::new(),
+            active_nominations: HashMap::new(),
+            preempt_tokens: HashMap::new(),
         }
+    }
+
+    /// Cancels `key`'s running preemption and forgets its in-memory
+    /// nomination (when owned by `uid`, or any incarnation for `None`).
+    fn forget_preemption(&mut self, key: &str, uid: Option<&str>) {
+        if self
+            .preempt_tokens
+            .get(key)
+            .is_some_and(|(u, _)| uid.is_none_or(|x| &**u == x))
+        {
+            self.preempt_tokens.remove(key);
+        }
+        if self
+            .active_nominations
+            .get(key)
+            .is_some_and(|a| uid.is_none_or(|x| &*a.uid == x))
+        {
+            self.active_nominations.remove(key);
+        }
+    }
+
+    /// In-memory nomination of `key` (node name) while a preemption's patch
+    /// is not yet observed by the informer.
+    pub fn active_nomination(&self, key: &str) -> Option<&str> {
+        self.active_nominations.get(key).map(|a| a.node.as_str())
+    }
+
+    /// `true` while a preemption for `key` may still write.
+    pub fn preemption_running(&self, key: &str) -> bool {
+        self.preempt_tokens.contains_key(key)
+    }
+
+    /// Applies an executed preemption's outcome for preemptor `(key, uid)`
+    /// nominated on `node`: an acknowledged nomination is kept in memory
+    /// until the informer observes `ack_rv`; a failed or cancelled one is
+    /// dropped (falling back to the last observed object) and the pod is
+    /// requeued with backoff.
+    pub fn on_preemption_done(
+        &mut self,
+        key: &str,
+        uid: &str,
+        node: &str,
+        result: &PreemptionResult,
+    ) {
+        let ours = self
+            .preempt_tokens
+            .get(key)
+            .is_some_and(|(u, _)| &**u == uid);
+        let current = self
+            .active_nominations
+            .get(key)
+            .is_some_and(|a| &*a.uid == uid && a.node == node);
+        if ours && current {
+            // This run (not a superseded one) finished.
+            self.preempt_tokens.remove(key);
+        }
+        if !current {
+            return;
+        }
+        match result {
+            PreemptionResult::Nominated { ack_rv } => {
+                let observed = self
+                    .pending
+                    .get(key)
+                    .filter(|p| p.0.metadata.uid == uid)
+                    .map(|p| {
+                        (
+                            p.0.metadata.resource_version.parse::<u64>().unwrap_or(0),
+                            p.0.status.nominated_node_name == node,
+                        )
+                    });
+                let caught_up =
+                    matches!((observed, ack_rv), (Some((rv, true)), Some(ack)) if rv >= *ack);
+                if caught_up || ack_rv.is_none() {
+                    self.active_nominations.remove(key);
+                } else if let Some(a) = self.active_nominations.get_mut(key) {
+                    a.ack_rv = *ack_rv;
+                }
+            }
+            PreemptionResult::Failed(_) | PreemptionResult::Cancelled => {
+                self.active_nominations.remove(key);
+                let latest = self
+                    .pending
+                    .get_key_value(key)
+                    .filter(|(_, p)| p.0.metadata.uid == uid)
+                    .map(|(k, p)| (Arc::clone(k), Arc::clone(p)));
+                match latest {
+                    Some((k, obj)) => {
+                        self.update_nomination(&k, &obj);
+                        if matches!(result, PreemptionResult::Failed(_)) {
+                            self.queue.requeue_backoff(key);
+                        }
+                    }
+                    None => self.drop_nomination(uid),
+                }
+            }
+        }
+    }
+
+    /// Releases DRA attempt `(uid, attempt)` once its bind task finished
+    /// (any completion, even a stale one): its persisted claim writes keep
+    /// counting until the claim informer observes them.
+    fn finish_dra_attempt(&mut self, uid: &str, attempt: u64) {
+        let Some((owner, plan)) = self.dra_attempts.remove(&attempt) else {
+            return;
+        };
+        if &*owner != uid {
+            self.dra_attempts.insert(attempt, (owner, plan));
+            return;
+        }
+        let log = plan.log_snapshot();
+        let changed = self
+            .dra
+            .as_mut()
+            .is_some_and(|d| d.finish_attempt(uid, attempt, &log));
+        if changed {
+            self.queue.on_event(ClusterEvent::RESOURCE_CLAIM_CHANGE);
+        }
+    }
+
+    /// Number of DRA reservations whose bind has not completed yet.
+    pub fn dra_attempts_in_flight(&self) -> usize {
+        self.dra_attempts.len()
     }
 
     /// `VolumeBinding` state (`None` when the plugin is disabled).
@@ -740,15 +936,9 @@ impl<K: Clock> SchedulerCore<K> {
         if let Some(plan) = t.volumes.as_deref() {
             self.release_volumes(plan);
         }
-        if t.dra.is_some() {
-            let released = self
-                .dra
-                .as_mut()
-                .is_some_and(|d| d.unreserve(&t.uid, t.attempt));
-            if released {
-                self.queue.on_event(ClusterEvent::RESOURCE_CLAIM_CHANGE);
-            }
-        }
+        // DRA: the dropped ticket cancels the PreBind, whose bind task rolls
+        // back and completes; the reservation is released there
+        // ([`Self::finish_dra_attempt`]) so nothing it wrote can leak.
     }
 
     /// Forgets `uid`'s node volume usage (CSI limits).
@@ -994,6 +1184,7 @@ impl<K: Clock> SchedulerCore<K> {
             return;
         }
         if is_assigned(pod) {
+            self.forget_preemption(&key, None);
             self.confirm_or_drop_ticket(&key, uid, &pod.spec.node_name);
             if let Some(v) = self.volumes.as_mut() {
                 v.binder_mut().set_pod_node(pod, &pod.spec.node_name);
@@ -1058,6 +1249,15 @@ impl<K: Clock> SchedulerCore<K> {
     /// stranded), bind ticket, accounted / assumed pod, nomination and
     /// compiled cache — so the new incarnation enters `activeQ` fresh.
     fn release_previous_incarnation(&mut self, key: &str, uid: &str) {
+        let stale_preemption = self
+            .preempt_tokens
+            .get(key)
+            .map(|(u, _)| &**u != uid)
+            .or_else(|| self.active_nominations.get(key).map(|a| &*a.uid != uid))
+            .unwrap_or(false);
+        if stale_preemption {
+            self.forget_preemption(key, None);
+        }
         let mut replaced = false;
         let old_pending = self
             .pending
@@ -1128,14 +1328,9 @@ impl<K: Clock> SchedulerCore<K> {
         if !keep {
             let t = self.tickets.remove(key);
             if matches {
-                if let Some(t) = t {
-                    if t.dra.is_some() {
-                        if let Some(dra) = self.dra.as_mut() {
-                            dra.confirm_reservation(&t.uid, t.attempt);
-                        }
-                    }
-                }
-                // Bound: the assumptions are superseded by informer updates.
+                // Bound: volume assumptions are superseded by informer
+                // updates; DRA claims stay assumed until the bind completion
+                // records what PreBind persisted.
                 return;
             }
             self.unreserve(t);
@@ -1148,6 +1343,27 @@ impl<K: Clock> SchedulerCore<K> {
     fn update_nomination(&mut self, key: &Arc<str>, obj: &Arc<PodObject>) {
         let pod = &obj.0;
         let uid = pod.metadata.uid.as_str();
+        if let Some(a) = self.active_nominations.get(key) {
+            if &*a.uid != uid {
+                self.forget_preemption(key, None);
+            } else {
+                let rv: u64 = pod.metadata.resource_version.parse().unwrap_or(0);
+                let caught_up = a.ack_rv.is_some_and(|ack| rv >= ack);
+                if !caught_up {
+                    // A Pod watch update older than our acknowledged (or
+                    // still running) nomination patch: keep the in-memory
+                    // nomination instead of the stale observed one.
+                    let node = a.node.clone();
+                    let mut input = self.pod_input(pod);
+                    input.nominated_node_name = node;
+                    if let Ok(info) = self.snapshot.compile_pod(&input) {
+                        self.snapshot.upsert_nominated(info);
+                    }
+                    return;
+                }
+                self.active_nominations.remove(key);
+            }
+        }
         let want = pod.status.nominated_node_name.as_str();
         if want.is_empty() {
             self.drop_nomination(uid);
@@ -1176,6 +1392,7 @@ impl<K: Clock> SchedulerCore<K> {
     /// profile): dequeue it, drop its nomination and release any assumption
     /// of the same incarnation immediately.
     fn drop_unassigned(&mut self, key: &str, uid: &str) {
+        self.forget_preemption(key, Some(uid));
         self.pending.remove(key);
         self.queue.delete(key);
         self.compiled.remove(key);
@@ -1192,6 +1409,7 @@ impl<K: Clock> SchedulerCore<K> {
     }
 
     fn delete_pod(&mut self, key: &str, uid: &str) {
+        self.forget_preemption(key, Some(uid));
         self.pending.remove(key);
         self.queue.delete(key);
         let t = self.tickets.remove(key);
@@ -1352,6 +1570,7 @@ impl<K: Clock> SchedulerCore<K> {
                 let clear_nominated_node =
                     self.preemption.is_some() && !obj.0.status.nominated_node_name.is_empty();
                 if clear_nominated_node {
+                    self.forget_preemption(&popped.key, Some(&info.uid));
                     self.drop_nomination(&info.uid);
                 }
                 self.queue.done_unschedulable(&popped.key, plugins);
@@ -1364,9 +1583,33 @@ impl<K: Clock> SchedulerCore<K> {
                 }));
             }
         };
+        if let Some(message) = run.dra_error {
+            // Upstream: a Filter `Error` status (CEL evaluation failure)
+            // aborts the cycle; it is never treated as a non-match.
+            self.queue.requeue_backoff(&popped.key);
+            return Some(CycleOutcome::Error(ErrorReport {
+                key: popped.key,
+                pod: obj,
+                message: format!("running Filter plugin \"DynamicResources\": {message}"),
+            }));
+        }
         match run.outcome {
             ScheduleOutcome::Scheduled(res) => {
-                Some(self.reserve_and_assume(popped.key, obj, info, res, run.vols, run.dra_plan))
+                let dra_plan = match run.dra_plan {
+                    Some(Ok(p)) => Some(p),
+                    Some(Err(message)) => {
+                        self.queue.requeue_backoff(&popped.key);
+                        return Some(CycleOutcome::Error(ErrorReport {
+                            key: popped.key,
+                            pod: obj,
+                            message: format!(
+                                "running Reserve plugin \"DynamicResources\": {message}"
+                            ),
+                        }));
+                    }
+                    None => None,
+                };
+                Some(self.reserve_and_assume(popped.key, obj, info, res, run.vols, dra_plan))
             }
             ScheduleOutcome::Unschedulable => {
                 let diagnosis = self.scratch.diagnosis();
@@ -1451,6 +1694,7 @@ impl<K: Clock> SchedulerCore<K> {
                 outcome,
                 vols: None,
                 dra_plan: None,
+                dra_error: None,
                 vol_claims: None,
                 dra_prefilter: None,
             });
@@ -1460,10 +1704,11 @@ impl<K: Clock> SchedulerCore<K> {
             .as_ref()
             .zip(self.volumes.as_ref())
             .map(|(claims, state)| VolumeFilter::new(state, &obj.0, claims));
+        let dra_res = &mut self.dra_res;
         let dra_ext = dra_prefilter
             .as_ref()
             .zip(self.dra.as_ref())
-            .map(|(pf, state)| DraFilter::new(&self.snapshot, state, pf));
+            .map(|(pf, state)| DraFilter::new(&self.snapshot, state, pf, dra_res));
         let mut ext = CombinedExtension {
             volume: vol_ext,
             dra: dra_ext,
@@ -1471,10 +1716,11 @@ impl<K: Clock> SchedulerCore<K> {
         let outcome =
             self.algorithm
                 .schedule_pod_with(&self.snapshot, info, &mut self.scratch, &mut ext);
+        let dra_error = ext.dra.as_ref().and_then(|d| d.error().map(str::to_owned));
         let (vols, dra_plan) = match &outcome {
             ScheduleOutcome::Scheduled(res) => (
                 ext.volume.map(|v| v.take_volumes(res.node)),
-                ext.dra.and_then(|d| d.take_plan(res.node)),
+                ext.dra.map(|d| d.take_plan(res.node)),
             ),
             _ => (None, None),
         };
@@ -1482,6 +1728,7 @@ impl<K: Clock> SchedulerCore<K> {
             outcome,
             vols,
             dra_plan,
+            dra_error,
             vol_claims,
             dra_prefilter,
         })
@@ -1498,19 +1745,62 @@ impl<K: Clock> SchedulerCore<K> {
         message: String,
         plugins: PluginSet,
     ) -> CycleOutcome {
+        // Own eligibility uses the in-memory nomination (a stale watch
+        // update may not carry it yet).
+        let overlay_node = self
+            .active_nominations
+            .get(&key)
+            .filter(|a| *a.uid == *info.uid)
+            .filter(|a| self.snapshot.interner().resolve(info.nominated_node) != a.node)
+            .map(|a| a.node.clone());
+        let overlay = overlay_node.and_then(|node| {
+            let mut input = self.pod_input(&obj.0);
+            input.nominated_node_name = node;
+            self.snapshot.compile_pod(&input).ok()
+        });
         let vol_ext = vol_claims
             .zip(self.volumes.as_ref())
             .map(|(claims, state)| VolumeFilter::new(state, &obj.0, claims));
+        let dra_res = &mut self.dra_res;
         let dra_ext = dra_prefilter
             .zip(self.dra.as_ref())
-            .map(|(pf, state)| DraFilter::new(&self.snapshot, state, pf));
+            .map(|(pf, state)| DraFilter::new(&self.snapshot, state, pf, dra_res));
         let mut ext = CombinedExtension {
             volume: vol_ext,
             dra: dra_ext,
         };
 
-        match select_preemption_candidate_with(&self.snapshot, info, &mut ext) {
+        let preemptor: &PodInfo = overlay.as_deref().unwrap_or(info);
+        let outcome = select_preemption_candidate_with(&self.snapshot, preemptor, &mut ext);
+        let dra_error = ext.dra.as_ref().and_then(|d| d.error().map(str::to_owned));
+        drop(ext);
+        if let Some(message) = dra_error {
+            self.queue.requeue_backoff(&key);
+            return CycleOutcome::Error(ErrorReport {
+                key,
+                pod: obj,
+                message: format!("running PostFilter plugin \"DefaultPreemption\": {message}"),
+            });
+        }
+        match outcome {
             PreemptionOutcome::Preempt(cand) => {
+                let uid: Arc<str> = Arc::from(&*info.uid);
+                // Supersede any running preemption of this pod; the new run
+                // gets a fresh cancellation token.
+                self.preempt_tokens.remove(&key);
+                let (tx, rx) = watch::channel(());
+                self.preempt_tokens
+                    .insert(Arc::clone(&key), (Arc::clone(&uid), tx));
+                self.active_nominations.insert(
+                    Arc::clone(&key),
+                    ActiveNomination {
+                        uid: Arc::clone(&uid),
+                        node: cand.node_name.clone(),
+                        ack_rv: None,
+                    },
+                );
+                let clear_nominees =
+                    self.clear_lower_priority_nominees(&key, info, &cand.node_name);
                 // Immediately nominate in memory so lower-priority pods cannot
                 // steal the reserved capacity before the API status patch lands.
                 let mut nom_input = self.pod_input(&obj.0);
@@ -1528,13 +1818,15 @@ impl<K: Clock> SchedulerCore<K> {
                 self.queue.done_unschedulable(&key, wake_plugins);
                 CycleOutcome::Preempt(PreemptRequest {
                     key,
-                    uid: Arc::from(&*info.uid),
+                    uid,
                     pod: obj,
                     nominated_node: cand.node_name,
                     victims: cand.victims,
                     num_pdb_violations: cand.num_pdb_violations,
                     message,
                     plugins: wake_plugins,
+                    cancel: Some(rx),
+                    clear_nominees,
                 })
             }
             PreemptionOutcome::KeepNomination { .. } => {
@@ -1551,6 +1843,7 @@ impl<K: Clock> SchedulerCore<K> {
             }
             PreemptionOutcome::NoCandidate { clear_nomination } => {
                 if clear_nomination {
+                    self.forget_preemption(&key, Some(&info.uid));
                     self.drop_nomination(&info.uid);
                 }
                 self.queue.done_unschedulable(&key, plugins);
@@ -1563,6 +1856,48 @@ impl<K: Clock> SchedulerCore<K> {
                 })
             }
         }
+    }
+
+    /// Upstream `prepareCandidate` / `getLowerPriorityNominatedPods`: every
+    /// other pending pod nominated on `node` with a lower priority than the
+    /// preemptor loses its nomination (in memory now; its running
+    /// preemption is cancelled) and is re-activated. Returns the pods whose
+    /// `status.nominatedNodeName` the preemption task clears.
+    fn clear_lower_priority_nominees(
+        &mut self,
+        preemptor_key: &str,
+        preemptor: &PodInfo,
+        node: &str,
+    ) -> Vec<NomineeRef> {
+        let lower: Vec<(Arc<str>, Arc<PodObject>)> = self
+            .pending
+            .iter()
+            .filter(|(k, p)| {
+                &***k != preemptor_key
+                    && p.0.metadata.uid != *preemptor.uid
+                    && self.snapshot.nominated_node(&p.0.metadata.uid) == Some(node)
+                    && self.resolved_priority(&p.0) < preemptor.priority
+            })
+            .map(|(k, p)| (Arc::clone(k), Arc::clone(p)))
+            .collect();
+        let mut out = Vec::with_capacity(lower.len());
+        for (k, p) in lower {
+            let m = &p.0.metadata;
+            self.forget_preemption(&k, Some(&m.uid));
+            self.drop_nomination(&m.uid);
+            self.queue.activate(&k);
+            if !p.0.status.nominated_node_name.is_empty() {
+                out.push(NomineeRef {
+                    key: Arc::clone(&k),
+                    namespace: m.namespace.clone(),
+                    name: m.name.clone(),
+                    uid: m.uid.clone(),
+                    resource_version: m.resource_version.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
     }
 
     /// Reserve (`VolumeBinding` + `DynamicResources`) + `assume_pod` + bind ticket.
@@ -1638,11 +1973,17 @@ impl<K: Clock> SchedulerCore<K> {
             return CycleOutcome::Skipped(key);
         }
         self.queue.binding(&key);
+        // Scheduled: a still-running preemption for this pod must stop.
+        self.forget_preemption(&key, None);
         if was_nominated && self.snapshot.nominated_node(&uid).is_none() {
             // The released nomination may have been what blocked
             // equal / lower-priority pods on its nominated node
             // (host port, resources): wake them now.
             self.queue.on_event(ClusterEvent::NOMINATED_POD_REMOVED);
+        }
+        if let Some(pb) = dra_prebind.as_ref() {
+            self.dra_attempts
+                .insert(attempt, (Arc::clone(&uid), Arc::clone(pb)));
         }
         let has_prebind = plan.is_some() || dra_prebind.is_some();
         let (retire, retired) = if has_prebind {
@@ -1662,7 +2003,6 @@ impl<K: Clock> SchedulerCore<K> {
                 completed: false,
                 confirmed: false,
                 volumes: plan.clone(),
-                dra: dra_prebind.clone(),
                 _retire: retire,
             },
         );
@@ -1753,6 +2093,9 @@ impl<K: Clock> SchedulerCore<K> {
         outcome: BindOutcome,
         assume_deadline: Option<Duration>,
     ) -> BindCompletion {
+        // The bind task finished (whatever the ticket's fate): record what
+        // its DRA PreBind persisted and release the in-flight reservation.
+        self.finish_dra_attempt(uid, attempt);
         let confirmed = self
             .confirmed_binds
             .iter()
@@ -1780,13 +2123,7 @@ impl<K: Clock> SchedulerCore<K> {
         }
         match outcome {
             BindOutcome::Bound => {
-                if let Some(t) = self.tickets.remove(key) {
-                    if t.dra.is_some() {
-                        if let Some(dra) = self.dra.as_mut() {
-                            dra.confirm_reservation(&t.uid, t.attempt);
-                        }
-                    }
-                }
+                self.tickets.remove(key);
                 self.queue.delete(key);
                 if !self.snapshot.is_assumed(key) {
                     self.pending.remove(key);
@@ -1857,7 +2194,10 @@ impl<K: Clock> SchedulerCore<K> {
 struct KernelRun {
     outcome: ScheduleOutcome,
     vols: Option<PodVolumes>,
-    dra_plan: Option<DraPodAllocationPlan>,
+    /// Materialized DRA plan of the selected node (`Err`: inconsistent).
+    dra_plan: Option<Result<DraPodAllocationPlan, String>>,
+    /// First DRA CEL evaluation error of the cycle (a scheduling error).
+    dra_error: Option<String>,
     vol_claims: Option<rk_volume_binding::PodClaims>,
     dra_prefilter: Option<DraPodPreFilter>,
 }
@@ -1871,6 +2211,9 @@ fn scheduling_equal(a: &Pod, b: &Pod) -> bool {
         && a.metadata.deletion_timestamp == b.metadata.deletion_timestamp
         && a.metadata.owner_references == b.metadata.owner_references
         && a.spec == b.spec
+        // DRA: the ResourceClaim controller publishes generated template
+        // claims here; a change must requeue the pod.
+        && a.status.resource_claim_statuses == b.status.resource_claim_statuses
 }
 
 /// Classifies a node update (`nodeSchedulingPropertiesChange`).
@@ -1927,6 +2270,20 @@ pub enum SchedulerEvent {
         /// `namespace/name` keys of the evicted victim pods.
         victims: Vec<String>,
     },
+    /// A preemption stopped on a failed victim eviction or nomination
+    /// patch: nothing was nominated and the preemptor was requeued.
+    PreemptionFailed {
+        /// `namespace/name` of the preemptor pod.
+        pod: String,
+        /// Failure.
+        message: String,
+    },
+    /// A preemption was cancelled (preemptor deleted, replaced, bound or
+    /// re-preempted) before publishing its nomination.
+    PreemptionCancelled {
+        /// `namespace/name` of the preemptor pod.
+        pod: String,
+    },
     /// No feasible node; emitted once the `FailedScheduling` Event and the
     /// `PodScheduled=False` patch (when needed) completed.
     Unschedulable {
@@ -1977,8 +2334,13 @@ pub struct RunStats {
     pub unschedulable: u64,
     /// Preemption actions triggered (`DefaultPreemption`).
     pub preemptions: u64,
-    /// Victim pods requested for deletion by preemption.
+    /// Victim pods actually evicted by preemption (deleted, or already gone).
     pub victims_evicted: u64,
+    /// Preemptions that failed (a victim write or the nomination patch).
+    pub preemption_failures: u64,
+    /// Preemptions cancelled because the preemptor went away, was bound or
+    /// was re-preempted.
+    pub preemptions_cancelled: u64,
     /// Scheduling-cycle errors.
     pub scheduling_errors: u64,
     /// `PodScheduled=False` status patches applied.
@@ -2129,6 +2491,63 @@ struct ReportDone {
     patch: PatchResult,
     nominated_node: String,
     preempted_victims: Vec<String>,
+    /// Victims actually evicted (deleted or already gone).
+    victims_evicted: u64,
+    /// `(preemptor uid, outcome)` of a preemption report.
+    preemption: Option<(Arc<str>, PreemptionResult)>,
+}
+
+/// Outcome of evicting one preemption victim.
+enum VictimEvict {
+    /// Deleted by this call.
+    Deleted,
+    /// Already gone (`404` or UID mismatch).
+    AlreadyGone,
+    /// Preemptor became stale/cancelled before the DELETE was issued.
+    Cancelled,
+}
+
+/// Evicts one preemption victim: `DisruptionTarget=True` status condition,
+/// revalidates the preemptor, then a graceful delete, both with a UID
+/// precondition.
+async fn evict_victim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    component: &str,
+    v: &VictimPod,
+    preemptor_live: &impl Fn() -> bool,
+) -> Result<VictimEvict, String> {
+    let target = ObjectRef::namespaced(PodObject::gvr(), &v.namespace, &v.name);
+    let body = disruption_target_patch(&v.uid, component, SystemTime::now());
+    match client
+        .patch_subresource(
+            ctx,
+            &target,
+            &Subresource::Status,
+            PatchBody::strategic_merge_patch(body),
+            &PatchOptions::default(),
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(e) if e.is_not_found() || e.is_conflict() => return Ok(VictimEvict::AlreadyGone),
+        Err(e) => return Err(format!("setting DisruptionTarget: {}", e.message())),
+    }
+    if !preemptor_live() {
+        return Ok(VictimEvict::Cancelled);
+    }
+    let mut opts = DeleteOptions::default();
+    if !v.uid.is_empty() {
+        opts.preconditions = Some(Box::new(Preconditions {
+            uid: Some(v.uid.to_string()),
+            resource_version: None,
+        }));
+    }
+    match client.delete(ctx, &target, &opts).await {
+        Ok(_) => Ok(VictimEvict::Deleted),
+        Err(e) if e.is_not_found() || e.is_conflict() => Ok(VictimEvict::AlreadyGone),
+        Err(e) => Err(format!("deleting: {}", e.message())),
+    }
 }
 
 /// Selector-source subscriptions (system-default spread).
@@ -2777,7 +3196,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             }
             Some(done) = reports.tasks.join_next(), if !reports.tasks.is_empty() => {
                 if let Ok(done) = done {
-                    on_report_done(io, &mut stats, done);
+                    on_report_done(core, io, &mut stats, done);
                 }
                 reports.pump(io, &mut stats);
             }
@@ -2818,44 +3237,58 @@ fn ticket_is_retired(rx: Option<&watch::Receiver<()>>) -> bool {
     rx.is_some_and(|r| r.has_changed().is_err())
 }
 
-/// The bind task's API work for `req`: `VolumeBinding` PreBind (when `req`
-/// carries a plan and `volume_opts` enables the plugin), then
-/// `POST pods/<name>/binding`.
-///
-/// A retired ticket ([`BindRequest::retired`] closed) never issues a PV /
-/// PVC write, a completion read or a binding: retirement is checked
-/// synchronously before PreBind starts and again before `pods/binding`,
-/// and while PreBind runs a ready retirement always wins (`biased`
-/// select), however the task is first polled.
+/// Message of a bind request carrying DRA PreBind work while the
+/// `DynamicResources` plugin options are absent.
+pub const DRA_PREBIND_DISABLED: &str = "running PreBind plugin \"DynamicResources\": the bind \
+     request carries ResourceClaim writes but DRA options are not configured";
+
+/// The bind task's API work for `req` without DRA options: `VolumeBinding`
+/// PreBind (when `req` carries a plan and `volume_opts` enables the plugin),
+/// then `POST pods/<name>/binding`. A request carrying a DRA plan is
+/// rejected ([`DRA_PREBIND_DISABLED`]) before any write.
 ///
 /// # Errors
 ///
-/// `Err(message)`: PreBind failed or the ticket was retired
-/// ([`PREBIND_CANCELLED`]); no binding was issued. `Ok(result)` carries
-/// the `pods/binding` outcome.
+/// See [`prebind_and_bind_with_dra`].
 pub async fn prebind_and_bind<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     req: &BindRequest,
     volume_opts: Option<VolumeBindingOptions>,
 ) -> Result<Result<Status, ClientError>, String> {
-    let (res, _) = prebind_and_bind_with_dra(client, ctx, req, volume_opts, None).await?;
-    Ok(res)
+    prebind_and_bind_with_dra(client, ctx, req, volume_opts, None).await
 }
 
-/// Runs `VolumeBinding` PreBind and `DynamicResources` PreBind (persisting
-/// `ResourceClaim.status.allocation` + `status.reservedFor` with
-/// `resourceVersion` preconditions) before `POST pods/<name>/binding`.
+/// Runs `VolumeBinding` PreBind and `DynamicResources` PreBind before
+/// `POST pods/<name>/binding`.
 ///
-/// Returns `(bind_result, dra_written)` so the caller can roll back any
-/// persisted DRA claim status updates if `pods/binding` definitely fails.
+/// A retired ticket ([`BindRequest::retired`] closed) never issues a new
+/// write or a binding: retirement is checked synchronously before each
+/// PreBind and before `pods/binding`, and while PreBind runs a ready
+/// retirement always wins (`biased` select). DRA writes are recorded in the
+/// plan's shared [`crate::DraWriteLog`]; on a DRA PreBind error, timeout or
+/// cancellation they are reconciled and rolled back here (outside the
+/// cancellable future) before returning.
+///
+/// # Errors
+///
+/// `Err(message)`: a DRA plan without `dra_opts` ([`DRA_PREBIND_DISABLED`],
+/// nothing written), PreBind failed, or the ticket was retired
+/// ([`PREBIND_CANCELLED`]); no binding was issued. `Ok(result)` carries the
+/// `pods/binding` outcome (the caller rolls the DRA writes back if it
+/// definitely failed).
 pub async fn prebind_and_bind_with_dra<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     req: &BindRequest,
     volume_opts: Option<VolumeBindingOptions>,
     dra_opts: Option<DraOptions>,
-) -> Result<(Result<Status, ClientError>, Option<DraWrittenClaims>), String> {
+) -> Result<Result<Status, ClientError>, String> {
+    let dra = match (req.dra.as_deref(), dra_opts) {
+        (Some(_), None) => return Err(DRA_PREBIND_DISABLED.to_owned()),
+        (Some(plan), Some(opts)) => Some((plan, opts)),
+        (None, _) => None,
+    };
     if ticket_is_retired(req.retired.as_ref()) {
         return Err(PREBIND_CANCELLED.to_owned());
     }
@@ -2869,30 +3302,31 @@ pub async fn prebind_and_bind_with_dra<C: RkClient>(
             r = work => r?,
         }
     }
-    let mut dra_written: Option<DraWrittenClaims> = None;
-    if let (Some(plan), Some(opts)) = (req.dra.as_deref(), dra_opts) {
+    if let Some((plan, opts)) = dra {
         if ticket_is_retired(req.retired.as_ref()) {
             return Err(PREBIND_CANCELLED.to_owned());
         }
         let work = Box::pin(bind_pod_dra(client, ctx, plan, opts));
-        let written = tokio::select! {
+        let res = tokio::select! {
             biased;
-            () = ticket_retired(req.retired.clone()) => {
-                return Err(PREBIND_CANCELLED.to_owned());
-            }
-            r = work => r?,
+            () = ticket_retired(req.retired.clone()) => Err(PREBIND_CANCELLED.to_owned()),
+            r = work => r,
         };
-        dra_written = Some(written);
+        if let Err(m) = res {
+            Box::pin(rollback_dra_claims(client, ctx, plan, opts)).await;
+            return Err(m);
+        }
+        if ticket_is_retired(req.retired.as_ref()) {
+            Box::pin(rollback_dra_claims(client, ctx, plan, opts)).await;
+            return Err(PREBIND_CANCELLED.to_owned());
+        }
     }
     if ticket_is_retired(req.retired.as_ref()) {
-        if let Some(written) = dra_written.as_ref() {
-            rollback_dra_claims(client, ctx, written).await;
-        }
         return Err(PREBIND_CANCELLED.to_owned());
     }
     let pod = &req.pod.0;
     let binding = binding_for(pod, &req.node);
-    let bind_res = client
+    Ok(client
         .bind_pod(
             ctx,
             &pod.metadata.namespace,
@@ -2900,8 +3334,7 @@ pub async fn prebind_and_bind_with_dra<C: RkClient>(
             &binding,
             &CreateOptions::default(),
         )
-        .await;
-    Ok((bind_res, dra_written))
+        .await)
 }
 
 /// Earliest of the next `backoffQ` expiry and ambiguous-bind deadline
@@ -2965,7 +3398,6 @@ fn run_cycle<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
         }
         Some(CycleOutcome::Preempt(req)) => {
             stats.preemptions += 1;
-            stats.victims_evicted += req.victims.len() as u64;
             reports.submit(io, stats, ReportJob::Preempt(Box::new(req)));
         }
         Some(CycleOutcome::Unschedulable(rep)) => {
@@ -3084,7 +3516,8 @@ fn on_bind_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     }
 }
 
-fn on_report_done<C: RkClient + Clone + Send + Sync + 'static>(
+fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
+    core: &mut SchedulerCore<K>,
     io: &Io<C>,
     stats: &mut RunStats,
     done: ReportDone,
@@ -3092,7 +3525,27 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static>(
     if !done.event_ok {
         stats.event_failures += 1;
     }
+    stats.victims_evicted += done.victims_evicted;
     let pod = done.key.to_string();
+    if let Some((uid, result)) = &done.preemption {
+        core.on_preemption_done(&done.key, uid, &done.nominated_node, result);
+        match result {
+            PreemptionResult::Nominated { .. } => {}
+            PreemptionResult::Failed(message) => {
+                stats.preemption_failures += 1;
+                io.notify(SchedulerEvent::PreemptionFailed {
+                    pod,
+                    message: message.clone(),
+                });
+                return;
+            }
+            PreemptionResult::Cancelled => {
+                stats.preemptions_cancelled += 1;
+                io.notify(SchedulerEvent::PreemptionCancelled { pod });
+                return;
+            }
+        }
+    }
     let event = match done.patch {
         PatchResult::Obsolete => {
             stats.obsolete_reports += 1;
@@ -3178,7 +3631,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         let dra_opts = self.dra_opts;
         async move {
             // `VolumeBinding` + `DynamicResources` PreBind before `pods/binding`.
-            let (res, dra_written) = match Box::pin(prebind_and_bind_with_dra(
+            let res = match Box::pin(prebind_and_bind_with_dra(
                 &client,
                 &ctx,
                 &req,
@@ -3187,7 +3640,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
             ))
             .await
             {
-                Ok(pair) => pair,
+                Ok(res) => res,
                 Err(m) => {
                     return BindDone {
                         req,
@@ -3232,8 +3685,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
             };
             match &result {
                 BindResult::Failed(_) => {
-                    if let Some(written) = dra_written.as_ref() {
-                        rollback_dra_claims(&client, &ctx, written).await;
+                    if let (Some(plan), Some(opts)) = (req.dra.as_deref(), dra_opts) {
+                        Box::pin(rollback_dra_claims(&client, &ctx, plan, opts)).await;
                     }
                 }
                 BindResult::Bound => {
@@ -3301,14 +3754,29 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 patch: PatchResult::NotNeeded,
                 nominated_node: String::new(),
                 preempted_victims: Vec::new(),
+                victims_evicted: 0,
+                preemption: None,
             }
         }
     }
 
-    /// Executes `DefaultPreemption`: gracefully deletes each chosen victim
-    /// (with UID precondition), emits a `Preempted` Event on each victim,
-    /// patches the preemptor's `/status` with `nominatedNodeName` and
-    /// `PodScheduled=False`, and emits a `FailedScheduling` Event.
+    /// Executes `DefaultPreemption` (upstream `prepareCandidate`):
+    ///
+    /// 1. Before every victim write and before the nomination patch, the
+    ///    preemptor is revalidated (cancellation token still live; the lister
+    ///    still has the same UID, unassigned, not terminating) — a stale
+    ///    preemptor never evicts more pods nor publishes a nomination.
+    /// 2. Each victim gets `DisruptionTarget=True` (reason
+    ///    `PreemptionByScheduler`), then a graceful delete with a UID
+    ///    precondition; `404` / UID mismatch count as already gone. Any other
+    ///    failure stops the preemption: no nomination is published and the
+    ///    preemptor is requeued.
+    /// 3. Lower-priority nominees on the node lose their
+    ///    `status.nominatedNodeName` (UID + RV preconditions).
+    /// 4. The preemptor's `/status` gets `nominatedNodeName` +
+    ///    `PodScheduled=False`; the acknowledged resourceVersion is reported
+    ///    back ([`SchedulerCore::on_preemption_done`]).
+    #[allow(clippy::too_many_lines)]
     fn preempt_report(
         &self,
         req: PreemptRequest,
@@ -3320,82 +3788,155 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         let attempts = self.patch_attempts;
         async move {
             let p = &req.pod.0;
+            let preemptor_live = || {
+                !ticket_is_retired(req.cancel.as_ref())
+                    && lister
+                        .get(&p.metadata.namespace, &p.metadata.name)
+                        .is_some_and(|cur| {
+                            cur.0.metadata.uid == *req.uid
+                                && cur.0.spec.node_name.is_empty()
+                                && cur.0.metadata.deletion_timestamp.is_none()
+                        })
+            };
             let mut victim_keys = Vec::with_capacity(req.victims.len());
+            let mut evicted = 0u64;
+            let mut result: Option<PreemptionResult> = None;
             for v in &req.victims {
-                victim_keys.push(v.key.to_string());
-                let target = ObjectRef::namespaced(PodObject::gvr(), &v.namespace, &v.name);
-                let mut opts = DeleteOptions::default();
-                if !v.uid.is_empty() {
-                    opts.preconditions = Some(Box::new(Preconditions {
-                        uid: Some(v.uid.to_string()),
-                        resource_version: None,
-                    }));
+                if !preemptor_live() {
+                    result = Some(PreemptionResult::Cancelled);
+                    break;
                 }
-                let deleted = client.delete(&ctx, &target, &opts).await;
-                if deleted.is_ok() {
-                    let mut vpod = Pod::default();
-                    vpod.metadata.namespace.clone_from(&v.namespace);
-                    vpod.metadata.name.clone_from(&v.name);
-                    vpod.metadata.uid = v.uid.to_string();
-                    let ev = pod_event(
-                        &vpod,
-                        &component,
-                        EventType::Normal,
-                        REASON_PREEMPTED,
-                        "Preempting",
-                        &format!(
-                            "Preempted by {}/{} on node {}",
-                            p.metadata.namespace, p.metadata.name, req.nominated_node
-                        ),
-                        event_suffix(),
-                    );
+                match evict_victim(&client, &ctx, &component, v, &preemptor_live).await {
+                    Ok(VictimEvict::Cancelled) => {
+                        result = Some(PreemptionResult::Cancelled);
+                        break;
+                    }
+                    Ok(evict) => {
+                        evicted += 1;
+                        victim_keys.push(v.key.to_string());
+                        if matches!(evict, VictimEvict::Deleted) {
+                            let mut vpod = Pod::default();
+                            vpod.metadata.namespace.clone_from(&v.namespace);
+                            vpod.metadata.name.clone_from(&v.name);
+                            vpod.metadata.uid = v.uid.to_string();
+                            let ev = pod_event(
+                                &vpod,
+                                &component,
+                                EventType::Normal,
+                                REASON_PREEMPTED,
+                                "Preempting",
+                                &format!(
+                                    "Preempted by {}/{} on node {}",
+                                    p.metadata.namespace, p.metadata.name, req.nominated_node
+                                ),
+                                event_suffix(),
+                            );
+                            drop(
+                                client
+                                    .create_typed(&ctx, &ev, &CreateOptions::default())
+                                    .await,
+                            );
+                        }
+                    }
+                    Err(m) => {
+                        result = Some(PreemptionResult::Failed(format!(
+                            "preempting victim {}: {m}",
+                            v.key
+                        )));
+                        break;
+                    }
+                }
+            }
+            if result.is_none() && !preemptor_live() {
+                result = Some(PreemptionResult::Cancelled);
+            }
+            if result.is_none() {
+                for n in &req.clear_nominees {
+                    let target = ObjectRef::namespaced(PodObject::gvr(), &n.namespace, &n.name);
+                    let body = clear_nominated_node_patch(&n.uid, &n.resource_version);
                     drop(
                         client
-                            .create_typed(&ctx, &ev, &CreateOptions::default())
+                            .patch_subresource(
+                                &ctx,
+                                &target,
+                                &Subresource::Status,
+                                PatchBody::strategic_merge_patch(body),
+                                &PatchOptions::default(),
+                            )
                             .await,
                     );
                 }
             }
-            let fail_ev = pod_event(
-                p,
-                &component,
-                EventType::Warning,
-                REASON_FAILED_SCHEDULING,
-                "Scheduling",
-                &req.message,
-                event_suffix(),
-            );
-            let event_ok = client
-                .create_typed(&ctx, &fail_ev, &CreateOptions::default())
-                .await
-                .is_ok();
-            let current = lister.get(&p.metadata.namespace, &p.metadata.name);
-            let patch = if !report_is_current(current.as_deref().map(|c| &c.0), p) {
-                PatchResult::Obsolete
-            } else if has_pod_scheduled_false(p, REASON_UNSCHEDULABLE, &req.message)
-                && p.status.nominated_node_name == req.nominated_node
-            {
-                PatchResult::NotNeeded
+            let message = match &result {
+                Some(PreemptionResult::Failed(m)) => format!("{}; {m}", req.message),
+                _ => req.message.clone(),
+            };
+            let event_ok = if matches!(result, Some(PreemptionResult::Cancelled)) {
+                true
             } else {
-                patch_pod_status(
-                    &client,
-                    &ctx,
+                let fail_ev = pod_event(
                     p,
-                    REASON_UNSCHEDULABLE,
-                    &req.message,
-                    Some(&req.nominated_node),
-                    attempts,
-                )
-                .await
+                    &component,
+                    EventType::Warning,
+                    REASON_FAILED_SCHEDULING,
+                    "Scheduling",
+                    &message,
+                    event_suffix(),
+                );
+                client
+                    .create_typed(&ctx, &fail_ev, &CreateOptions::default())
+                    .await
+                    .is_ok()
+            };
+            let (patch, result) = match result {
+                Some(r) => (PatchResult::NotNeeded, r),
+                None => {
+                    let current = lister.get(&p.metadata.namespace, &p.metadata.name);
+                    if !preemptor_live() || !report_is_current(current.as_deref().map(|c| &c.0), p)
+                    {
+                        (PatchResult::Obsolete, PreemptionResult::Cancelled)
+                    } else if has_pod_scheduled_false(p, REASON_UNSCHEDULABLE, &req.message)
+                        && p.status.nominated_node_name == req.nominated_node
+                    {
+                        let ack_rv = current
+                            .as_deref()
+                            .and_then(|c| c.0.metadata.resource_version.parse().ok());
+                        (
+                            PatchResult::NotNeeded,
+                            PreemptionResult::Nominated { ack_rv },
+                        )
+                    } else {
+                        let (patch, ack_rv) = patch_pod_status(
+                            &client,
+                            &ctx,
+                            p,
+                            REASON_UNSCHEDULABLE,
+                            &req.message,
+                            Some(&req.nominated_node),
+                            attempts,
+                        )
+                        .await;
+                        let result = match &patch {
+                            PatchResult::Patched | PatchResult::NotNeeded => {
+                                PreemptionResult::Nominated { ack_rv }
+                            }
+                            PatchResult::Obsolete => PreemptionResult::Cancelled,
+                            PatchResult::Failed(m) => PreemptionResult::Failed(m.clone()),
+                        };
+                        (patch, result)
+                    }
+                }
             };
             ReportDone {
                 key: req.key,
                 kind: ReportKind::Preempted,
-                message: req.message,
+                message,
                 event_ok,
                 patch,
                 nominated_node: req.nominated_node,
                 preempted_victims: victim_keys,
+                victims_evicted: evicted,
+                preemption: Some((req.uid, result)),
             }
         }
     }
@@ -3455,6 +3996,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                     attempts,
                 )
                 .await
+                .0
             };
             ReportDone {
                 key,
@@ -3464,6 +4006,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 patch,
                 nominated_node: String::new(),
                 preempted_victims: Vec::new(),
+                victims_evicted: 0,
+                preemption: None,
             }
         }
     }
@@ -3477,7 +4021,7 @@ async fn patch_pod_status<C: RkClient>(
     message: &str,
     nominated_node: Option<&str>,
     attempts: u32,
-) -> PatchResult {
+) -> (PatchResult, Option<u64>) {
     let target = ObjectRef::namespaced(PodObject::gvr(), &p.metadata.namespace, &p.metadata.name);
     let body = pod_status_patch_with_nomination(
         &p.metadata.uid,
@@ -3500,12 +4044,21 @@ async fn patch_pod_status<C: RkClient>(
             )
             .await;
         match res {
-            Ok(_) => break PatchResult::Patched,
-            Err(e) if e.is_conflict() || e.is_not_found() => break PatchResult::Obsolete,
+            Ok(raw) => {
+                let rv = if raw.resource_version.is_empty() {
+                    PodObject::decode(&raw.body)
+                        .ok()
+                        .and_then(|o| o.0.metadata.resource_version.parse().ok())
+                } else {
+                    raw.resource_version.parse().ok()
+                };
+                break (PatchResult::Patched, rv);
+            }
+            Err(e) if e.is_conflict() || e.is_not_found() => break (PatchResult::Obsolete, None),
             Err(e) if e.is_retryable() && attempt < attempts => {
                 tokio::time::sleep(patch_retry_delay(attempt)).await;
             }
-            Err(e) => break PatchResult::Failed(e.message().to_owned()),
+            Err(e) => break (PatchResult::Failed(e.message().to_owned()), None),
         }
     }
 }

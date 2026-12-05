@@ -80,6 +80,11 @@ pub trait NodeExtension {
         self.filter(node, name)
     }
 
+    /// Called once before [`Self::score`] with every feasible node's
+    /// [`NodeId::index`] (so a plugin can normalize its raw scores across the
+    /// feasible set, like upstream `NormalizeScore`).
+    fn prepare_score(&mut self, _feasible_node_indices: &[u32]) {}
+
     /// Weighted score contribution for a feasible `node`.
     fn score(&mut self, _node: NodeId, _name: &str) -> i64 {
         0

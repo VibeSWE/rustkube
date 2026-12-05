@@ -387,6 +387,35 @@ impl NodeExtension for VolumeFilter<'_> {
         verdict_of(self.evaluate(node, name).0)
     }
 
+    /// Preemption simulation: `NodeVolumeLimits` stops charging the volumes
+    /// of the hypothetically removed victims (their live `VolumeAttachment`s
+    /// still count until detached); `VolumeBinding` itself does not depend on
+    /// other pods.
+    fn filter_without_pods(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        removed_pod_uids: &[&str],
+    ) -> ExtVerdict {
+        if removed_pod_uids.is_empty() {
+            return self.filter(node, name);
+        }
+        let state = self.state;
+        let labels = state.node_labels(name);
+        let view = NodeView {
+            name,
+            labels: &labels,
+        };
+        let (reasons, vols) = state.binder.find_pod_volumes(self.claims, view);
+        if !state
+            .binder
+            .volume_limits_ok_without(self.pod, view, &vols, removed_pod_uids)
+        {
+            return verdict_of(ConflictReasons::MAX_VOLUME_COUNT);
+        }
+        verdict_of(reasons)
+    }
+
     fn score(&mut self, node: NodeId, name: &str) -> i64 {
         let weight = self.state.options.score_weight;
         if weight == 0 {

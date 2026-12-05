@@ -164,6 +164,33 @@ pub fn pod_status_patch_with_nomination(
     out
 }
 
+/// Upstream `DisruptionTarget` condition reason set on scheduler-preempted
+/// victims.
+pub const REASON_PREEMPTION_BY_SCHEDULER: &str = "PreemptionByScheduler";
+
+/// Strategic-merge patch body for a victim's `pods/status` adding
+/// `DisruptionTarget=True` (reason `PreemptionByScheduler`) before its
+/// deletion, with a `metadata.uid` precondition.
+#[must_use]
+pub fn disruption_target_patch(uid: &str, scheduler: &str, now: SystemTime) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + uid.len() + scheduler.len());
+    out.extend_from_slice(br#"{"metadata":{"uid":"#);
+    write_json_string(uid, &mut out);
+    out.extend_from_slice(
+        br#"},"status":{"conditions":[{"type":"DisruptionTarget","status":"True","reason":"#,
+    );
+    write_json_string(REASON_PREEMPTION_BY_SCHEDULER, &mut out);
+    out.extend_from_slice(br#","message":"#);
+    write_json_string(
+        &format!("{scheduler}: preempting to accommodate a higher priority pod"),
+        &mut out,
+    );
+    out.extend_from_slice(br#","lastTransitionTime":""#);
+    Time::from_system_time(now).write_rfc3339(&mut out);
+    out.extend_from_slice(br#""}]}}"#);
+    out
+}
+
 /// Strategic-merge patch body for `pods/status` clearing a stale
 /// `status.nominatedNodeName` (e.g. once the pod has been bound).
 #[must_use]

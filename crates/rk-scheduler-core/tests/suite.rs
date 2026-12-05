@@ -1990,10 +1990,13 @@ mod preemption_tests {
     }
 
     #[test]
-    fn preemption_shared_pdb_pass_b_avoids_pdb_violation() {
+    fn preemption_upstream_pdb_preclassified_reprieve_order() {
         // Single node (3000m CPU) with 3 pods of 1000m each; preemptor needs 2000m (2 pods).
-        // v_high (prio 50, no PDB), v_mid (prio 30, pdb-a allowed=1), v_low (prio 10, pdb-a allowed=1).
-        // Evicting v_mid + v_low would cause 1 PDB violation; evicting v_high + v_low causes 0!
+        // v_high (prio 50, no PDB), v_mid (prio 30, pdb-a), v_low (prio 10, pdb-a);
+        // pdb-a allows 1 disruption. Upstream `filterPodsWithPDBViolation`
+        // walks pods in importance order: v_mid consumes the budget, so only
+        // v_low is "violating" and is reprieved first; v_high and v_mid are
+        // the victims with 0 counted violations.
         let mut s = snap_with(&[NodeInput::new("n1", 3000, 8 * GI, 110)]);
         bind(
             &mut s,
@@ -2031,7 +2034,22 @@ mod preemption_tests {
         };
         assert_eq!(cand.num_pdb_violations, 0);
         let names: Vec<&str> = cand.victims.iter().map(|v| v.name.as_str()).collect();
-        assert_eq!(names, vec!["v-low", "v-high"]);
+        assert_eq!(names, vec!["v-high", "v-mid"]);
+        assert_eq!(cand.sum_victim_priorities, 80 + 2 * (1i64 << 31));
+        assert_eq!(cand.max_victim_priority, 50);
+
+        // A pod already in `status.disruptedPods` is not decremented again:
+        // with v-mid listed, v-low no longer violates and the plain
+        // importance order applies (lowest-priority pods are victims).
+        let mut pdb = PdbInput::new("ns", "pdb-a", LabelSelectorInput::labels(&[("g", "a")]), 0);
+        pdb.disrupted_pods = vec!["v-mid".to_owned(), "v-low".to_owned()];
+        s.upsert_pdb(&pdb);
+        let PreemptionOutcome::Preempt(cand) = select_preemption_candidate(&s, &hi) else {
+            panic!("expected preemption candidate");
+        };
+        assert_eq!(cand.num_pdb_violations, 0);
+        let names: Vec<&str> = cand.victims.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["v-mid", "v-low"]);
     }
 
     #[test]
@@ -2169,9 +2187,11 @@ mod preemption_tests {
             NodeInput::new("n1", 2000, 4 * GI, 110),
             NodeInput::new("n2", 2000, 4 * GI, 110),
         ]);
+        // Terminating, but NOT because of scheduler preemption (no
+        // DisruptionTarget=True/PreemptionByScheduler): never keeps a nomination.
         let mut term = PodInput::new("ns", "dying").request(2000, GI).priority(10);
         term.terminating = true;
-        bind(&mut s, term, "n1");
+        bind(&mut s, term.clone(), "n1");
         bind(
             &mut s,
             PodInput::new("ns", "live").request(2000, GI).priority(10),
@@ -2188,7 +2208,23 @@ mod preemption_tests {
         assert_eq!(c.node_name, "n1");
         assert!(c.victims.is_empty());
 
-        // Already nominated on n1 while dying pod is still terminating -> KeepNomination.
+        let hi_nom = s
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(2000, GI)
+                    .priority(100)
+                    .nominated_on("n1"),
+            )
+            .unwrap();
+        assert!(matches!(
+            select_preemption_candidate(&s, &hi_nom),
+            PreemptionOutcome::Preempt(_)
+        ));
+
+        // Already nominated on n1 while the pod we preempted is still
+        // terminating -> KeepNomination.
+        s.remove_pod("ns", "dying");
+        bind(&mut s, term.terminating_by_preemption(), "n1");
         let hi_nom = s
             .compile_pod(
                 &PodInput::new("ns", "hi")
@@ -2309,6 +2345,17 @@ mod dra_tests {
         RESOURCE_CLAIM_MAX_RESERVED_FOR, ResourceClaimInput, ResourceSliceInput,
         select_preemption_candidate_with,
     };
+    use rk_scheduler_core::{DraCapacity, DraPodAllocationPlan, DraPodPreFilter, NANO};
+
+    fn alloc(
+        dra: &DraState,
+        snap: &ClusterSnapshot,
+        node: NodeId,
+        pf: &DraPodPreFilter,
+    ) -> Result<DraPodAllocationPlan, FailReason> {
+        dra.allocate_for_node(snap, node, pf, &[], &mut AcceptAllSelectors)
+            .map_err(|e| e.fail_reason())
+    }
 
     fn gpu_dev(name: &str, model: &str, mem_gi: i64, nvlink_domain: &str) -> DraDeviceInput {
         DraDeviceInput {
@@ -2323,8 +2370,11 @@ mod dra_tests {
                     DraAttributeValue::String(nvlink_domain.to_owned()),
                 ),
             ],
-            capacity_milli: vec![("memory".to_owned(), units(mem_gi * GI))],
-            capacity_raw: vec![("memory".to_owned(), format!("{mem_gi}Gi"))],
+            capacity: vec![DraCapacity::new(
+                "memory",
+                i128::from(mem_gi * GI) * NANO,
+                &format!("{mem_gi}Gi"),
+            )],
             ..DraDeviceInput::default()
         }
     }
@@ -2385,9 +2435,7 @@ mod dra_tests {
                 }],
             )
             .unwrap();
-        let plan = dra
-            .allocate_for_node(&snap, n1, &pf, &[], &mut AcceptAllSelectors)
-            .unwrap();
+        let plan = alloc(&dra, &snap, n1, &pf).unwrap();
         assert_eq!(plan.new_allocations.len(), 1);
         assert_eq!(plan.new_allocations[0].1.results.len(), 1);
         assert_eq!(plan.new_allocations[0].1.results[0].device, "new-gpu");
@@ -2459,12 +2507,10 @@ mod dra_tests {
             .unwrap();
         // Not visible on n2 (rack=r2).
         assert_eq!(
-            dra.allocate_for_node(&snap, n2, &pf, &[], &mut AcceptAllSelectors),
+            alloc(&dra, &snap, n2, &pf),
             Err(FailReason::DraCannotAllocate)
         );
-        let plan = dra
-            .allocate_for_node(&snap, n1, &pf, &[], &mut AcceptAllSelectors)
-            .unwrap();
+        let plan = alloc(&dra, &snap, n1, &pf).unwrap();
         let devs: Vec<&str> = plan.new_allocations[0]
             .1
             .results
@@ -2496,9 +2542,7 @@ mod dra_tests {
                 }],
             )
             .unwrap();
-        let plan_all = dra
-            .allocate_for_node(&snap, n1, &pf_all, &[], &mut AcceptAllSelectors)
-            .unwrap();
+        let plan_all = alloc(&dra, &snap, n1, &pf_all).unwrap();
         assert_eq!(plan_all.new_allocations[0].1.results.len(), 3);
     }
 
@@ -2540,7 +2584,7 @@ mod dra_tests {
                     device_class_name: "gpu".to_owned(),
                     allocation_mode: DraAllocationMode::ExactCount(1),
                     admin_access: admin,
-                    capacity_requests: vec![("memory".to_owned(), units(40 * GI))],
+                    capacity_requests: vec![("memory".to_owned(), i128::from(40 * GI) * NANO)],
                     ..DraSubRequestInput::default()
                 }),
             }],
@@ -2560,9 +2604,7 @@ mod dra_tests {
                 }],
             )
             .unwrap();
-        let plan1 = dra
-            .allocate_for_node(&snap, n1, &pf1, &[], &mut AcceptAllSelectors)
-            .unwrap();
+        let plan1 = alloc(&dra, &snap, n1, &pf1).unwrap();
         assert_eq!(plan1.new_allocations[0].1.results[0].device, "g-excl");
 
         // Reserve c1 in memory: c2 must now be blocked (no double-booking!).
@@ -2585,7 +2627,7 @@ mod dra_tests {
             )
             .unwrap();
         assert_eq!(
-            dra.allocate_for_node(&snap, n1, &pf2, &[], &mut AcceptAllSelectors),
+            alloc(&dra, &snap, n1, &pf2),
             Err(FailReason::DraCannotAllocate)
         );
 
@@ -2600,9 +2642,7 @@ mod dra_tests {
                 }],
             )
             .unwrap();
-        let plan_admin = dra
-            .allocate_for_node(&snap, n1, &pf_admin, &[], &mut AcceptAllSelectors)
-            .unwrap();
+        let plan_admin = alloc(&dra, &snap, n1, &pf_admin).unwrap();
         assert_eq!(plan_admin.new_allocations[0].1.results[0].device, "g-excl");
         assert!(plan_admin.new_allocations[0].1.results[0].admin_access);
 
@@ -2618,19 +2658,20 @@ mod dra_tests {
                         name: "clean-80g".to_owned(),
                         device_class_name: "gpu".to_owned(),
                         allocation_mode: DraAllocationMode::ExactCount(1),
-                        capacity_requests: vec![("memory".to_owned(), units(80 * GI))],
+                        capacity_requests: vec![("memory".to_owned(), i128::from(80 * GI) * NANO)],
                         ..DraSubRequestInput::default()
                     },
                     DraSubRequestInput {
                         name: "tainted-80g".to_owned(),
                         device_class_name: "gpu".to_owned(),
                         allocation_mode: DraAllocationMode::ExactCount(1),
-                        capacity_requests: vec![("memory".to_owned(), units(80 * GI))],
+                        capacity_requests: vec![("memory".to_owned(), i128::from(80 * GI) * NANO)],
                         tolerations: vec![DraDeviceToleration {
                             key: "maintenance".to_owned(),
                             operator: "Exists".to_owned(),
                             value: String::new(),
                             effect: "NoSchedule".to_owned(),
+                            toleration_seconds: None,
                         }],
                         ..DraSubRequestInput::default()
                     },
@@ -2648,9 +2689,7 @@ mod dra_tests {
                 }],
             )
             .unwrap();
-        let plan_fa = dra
-            .allocate_for_node(&snap, n1, &pf_fa, &[], &mut AcceptAllSelectors)
-            .unwrap();
+        let plan_fa = alloc(&dra, &snap, n1, &pf_fa).unwrap();
         assert_eq!(
             plan_fa.new_allocations[0].1.results[0].request,
             "pick/tainted-80g"
@@ -2659,9 +2698,7 @@ mod dra_tests {
 
         // Unreserve pod-1 -> c2 can now allocate g-excl!
         assert!(dra.unreserve("pod-1", 1));
-        let plan2 = dra
-            .allocate_for_node(&snap, n1, &pf2, &[], &mut AcceptAllSelectors)
-            .unwrap();
+        let plan2 = alloc(&dra, &snap, n1, &pf2).unwrap();
         assert_eq!(plan2.new_allocations[0].1.results[0].device, "g-excl");
     }
 
@@ -2732,6 +2769,7 @@ mod dra_tests {
                     device: "g0".to_owned(),
                     admin_access: false,
                     share_id: None,
+                    ..rk_scheduler_core::DraAllocatedDevice::default()
                 }],
                 node_selector: None,
             }),
@@ -2766,7 +2804,7 @@ mod dra_tests {
             .unwrap();
         // Currently g0 is held by low -> cannot allocate on n1.
         assert_eq!(
-            dra.allocate_for_node(&snap, n1, &pf, &[], &mut AcceptAllSelectors),
+            alloc(&dra, &snap, n1, &pf),
             Err(FailReason::DraCannotAllocate)
         );
 
@@ -2797,7 +2835,7 @@ mod dra_tests {
                     &mut AcceptAllSelectors,
                 ) {
                     Ok(_) => ExtVerdict::PASS,
-                    Err(r) => ExtVerdict::fail(r),
+                    Err(r) => ExtVerdict::fail(r.fail_reason()),
                 }
             }
         }
@@ -2814,5 +2852,889 @@ mod dra_tests {
         assert_eq!(cand.node_name, "n1");
         assert_eq!(cand.victims.len(), 1);
         assert_eq!(cand.victims[0].name, "low");
+    }
+
+    #[test]
+    fn preemption_r2_tiebreak_bias_top_start_mirror_keep_nomination_and_anti_affinity() {
+        use rk_scheduler_core::{
+            LabelSelectorInput, PodAffinityTermInput, PodInput, PreemptionOutcome,
+            select_preemption_candidate, select_preemption_candidate_with,
+        };
+
+        // 1. Tie-breaking `+ 2^31`: 1 victim at prio -10 (sum = 2^31 - 10)
+        //    has a LOWER shifted sum than 2 victims at prio -100 each
+        //    (sum = 2*2^31 - 200), even though both have max_victim_priority -10
+        //    vs -100? Wait: check equal max_victim_priority!
+        //    n1: 1 victim at prio -50 (sum = 2^31 - 50)
+        //    n2: 2 victims at prio -50 and -100 (max = -50, sum = 2*2^31 - 150)
+        //    Without +2^31, n2's raw sum (-150) < n1's raw sum (-50), wrongly picking n2!
+        //    With +2^31, n1's sum < n2's sum, so n1 wins!
+        let mut s = ClusterSnapshot::new();
+        s.upsert_node(&NodeInput::new("n1", 2000, 4 * GI, 110))
+            .unwrap();
+        s.upsert_node(&NodeInput::new("n2", 2000, 4 * GI, 110))
+            .unwrap();
+        let bind = |s: &mut ClusterSnapshot, mut p: PodInput, node: &str| {
+            p.node_name = node.to_owned();
+            s.upsert_pod(&p).unwrap();
+        };
+        bind(
+            &mut s,
+            PodInput::new("ns", "v1").request(2000, GI).priority(-50),
+            "n1",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "v2a").request(1000, GI).priority(-50),
+            "n2",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "v2b").request(1000, GI).priority(-100),
+            "n2",
+        );
+        let hi = s
+            .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(10))
+            .unwrap();
+        let PreemptionOutcome::Preempt(cand) = select_preemption_candidate(&s, &hi) else {
+            panic!("expected preemption candidate");
+        };
+        assert_eq!(
+            cand.node_name, "n1",
+            "+2^31 bias must prefer 1 victim at -50 over 2 at -50,-100"
+        );
+
+        // 2. Earliest start time ONLY among highest-priority victims:
+        //    n1: top victim prio 50 started at t=200 + lower victim prio 10 started at t=10
+        //    n2: top victim prio 50 started at t=100 + lower victim prio 10 started at t=300
+        //    Both have max=50, sum=60+2*2^31, count=2.
+        //    Earliest among highest-priority (50): n1=200 > n2=100 -> n1 wins!
+        let mut s2 = ClusterSnapshot::new();
+        s2.upsert_node(&NodeInput::new("n1", 2000, 4 * GI, 110))
+            .unwrap();
+        s2.upsert_node(&NodeInput::new("n2", 2000, 4 * GI, 110))
+            .unwrap();
+        bind(
+            &mut s2,
+            PodInput::new("ns", "a-hi")
+                .request(1000, GI)
+                .priority(50)
+                .start_time(200),
+            "n1",
+        );
+        bind(
+            &mut s2,
+            PodInput::new("ns", "a-lo")
+                .request(1000, GI)
+                .priority(10)
+                .start_time(10),
+            "n1",
+        );
+        bind(
+            &mut s2,
+            PodInput::new("ns", "b-hi")
+                .request(1000, GI)
+                .priority(50)
+                .start_time(100),
+            "n2",
+        );
+        bind(
+            &mut s2,
+            PodInput::new("ns", "b-lo")
+                .request(1000, GI)
+                .priority(10)
+                .start_time(300),
+            "n2",
+        );
+        let hi2 = s2
+            .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+            .unwrap();
+        let PreemptionOutcome::Preempt(cand2) = select_preemption_candidate(&s2, &hi2) else {
+            panic!("expected preemption candidate");
+        };
+        assert_eq!(cand2.node_name, "n1");
+        assert_eq!(cand2.earliest_top_priority_start, 200);
+
+        // 3. Mirror pods are NEVER preempted, AND cannot be assumed removable in KeepNomination.
+        let mut s3 = ClusterSnapshot::new();
+        s3.upsert_node(&NodeInput::new("n1", 2000, 4 * GI, 110))
+            .unwrap();
+        let mut mirror = PodInput::new("ns", "static-kube")
+            .request(1500, GI)
+            .priority(1);
+        mirror.mirror = true;
+        bind(&mut s3, mirror, "n1");
+        let dying = PodInput::new("ns", "dying")
+            .request(500, GI)
+            .priority(1)
+            .terminating_by_preemption();
+        bind(&mut s3, dying, "n1");
+        let hi3 = s3
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(1000, GI)
+                    .priority(100)
+                    .nominated_on("n1"),
+            )
+            .unwrap();
+        // Only 500m can be freed because mirror pod holds 1500m -> NoCandidate (not KeepNomination!).
+        assert_eq!(
+            select_preemption_candidate(&s3, &hi3),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: true
+            }
+        );
+
+        // 4. KeepNomination checks full NodeExtension feasibility (rejects if extension rejects).
+        let mut s4 = ClusterSnapshot::new();
+        s4.upsert_node(&NodeInput::new("n1", 2000, 4 * GI, 110))
+            .unwrap();
+        bind(
+            &mut s4,
+            PodInput::new("ns", "dying")
+                .request(2000, GI)
+                .priority(1)
+                .terminating_by_preemption(),
+            "n1",
+        );
+        let hi4 = s4
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(1000, GI)
+                    .priority(100)
+                    .nominated_on("n1"),
+            )
+            .unwrap();
+        struct RejectExt;
+        impl NodeExtension for RejectExt {
+            fn active(&self) -> bool {
+                true
+            }
+            fn filter(&mut self, _node: NodeId, _name: &str) -> ExtVerdict {
+                ExtVerdict::fail(FailReason::DraCannotAllocate)
+            }
+        }
+        assert_eq!(
+            select_preemption_candidate_with(&s4, &hi4, &mut RejectExt),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: true
+            }
+        );
+
+        // 5. Multi-term incoming anti-affinity sharing the same topology_key:
+        //    victim matches BOTH terms on the same node -> removing victim must
+        //    subtract 2 (one per matching term), making the node feasible!
+        let mut s5 = ClusterSnapshot::new();
+        s5.upsert_node(
+            &NodeInput::new("n1", 4000, 8 * GI, 110).label("kubernetes.io/hostname", "n1"),
+        )
+        .unwrap();
+        bind(
+            &mut s5,
+            PodInput::new("ns", "v-dual")
+                .request(500, GI)
+                .priority(10)
+                .label("app", "web")
+                .label("tier", "fe"),
+            "n1",
+        );
+        let mut hi5_in = PodInput::new("ns", "hi").request(500, GI).priority(100);
+        hi5_in.pod_anti_affinity.required = vec![
+            PodAffinityTermInput::new(
+                "kubernetes.io/hostname",
+                LabelSelectorInput::labels(&[("app", "web")]),
+            ),
+            PodAffinityTermInput::new(
+                "kubernetes.io/hostname",
+                LabelSelectorInput::labels(&[("tier", "fe")]),
+            ),
+        ];
+        let hi5 = s5.compile_pod(&hi5_in).unwrap();
+        let PreemptionOutcome::Preempt(cand5) = select_preemption_candidate(&s5, &hi5) else {
+            panic!("removing v-dual must clear both anti-affinity terms on the same topology pair");
+        };
+        assert_eq!(cand5.node_name, "n1");
+        assert_eq!(cand5.victims.len(), 1);
+        assert_eq!(cand5.victims[0].name, "v-dual");
+    }
+
+    #[test]
+    fn dra_r2_shared_capacity_policy_uuid_exclusive_and_deleting_claims() {
+        use rk_scheduler_core::{
+            DraAllocatedDevice, DraClaimAllocation, DraConsumerRef, DraRequestPolicy,
+            DraValidRange, is_lowercase_uuid, share_uuid,
+        };
+
+        let mut snap = ClusterSnapshot::new();
+        let n1 = snap
+            .upsert_node(&NodeInput::new("n1", 8_000, 16 * GI, 110))
+            .unwrap();
+        let mut dra = DraState::new();
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+
+        // Shareable device with:
+        // - memory: 10 units, validRange { min: 2, max: 6, step: 2 }, default: 4
+        // - bw: 500u (500_000 nano-units), exact sub-milli precision!
+        let mut mem_cap = DraCapacity::new("memory", 10 * NANO, "10");
+        mem_cap.request_policy = Some(DraRequestPolicy {
+            default: Some(4 * NANO),
+            valid_values: Vec::new(),
+            valid_range: Some(DraValidRange {
+                min: 2 * NANO,
+                max: Some(6 * NANO),
+                step: Some(2 * NANO),
+            }),
+        });
+        let mut bw_cap = DraCapacity::new("bw", 500_000, "500u");
+        bw_cap.request_policy = Some(DraRequestPolicy {
+            default: Some(100_000),
+            valid_values: vec![100_000, 200_000, 400_000],
+            valid_range: None,
+        });
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "s1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![DraDeviceInput {
+                name: "g0".to_owned(),
+                capacity: vec![mem_cap, bw_cap],
+                allow_multiple_allocations: true,
+                ..DraDeviceInput::default()
+            }],
+        });
+
+        // Claim 1 requests memory=3 (rounds up to 4 via step=2), bw=150u (rounds up to 200u via validValues).
+        let mk_shared_claim = |name: &str, mem: Option<i128>, bw: Option<i128>| {
+            let mut caps = Vec::new();
+            if let Some(m) = mem {
+                caps.push(("memory".to_owned(), m));
+            }
+            if let Some(b) = bw {
+                caps.push(("bw".to_owned(), b));
+            }
+            ResourceClaimInput {
+                namespace: "ns".to_owned(),
+                name: name.to_owned(),
+                uid: format!("uid-{name}"),
+                resource_version: "1".to_owned(),
+                requests: vec![DraRequestInput {
+                    name: "r".to_owned(),
+                    mode: DraRequestMode::Exactly(DraSubRequestInput {
+                        device_class_name: "gpu".to_owned(),
+                        allocation_mode: DraAllocationMode::ExactCount(1),
+                        capacity_requests: caps,
+                        ..DraSubRequestInput::default()
+                    }),
+                }],
+                ..ResourceClaimInput::default()
+            }
+        };
+
+        dra.upsert_resource_claim(mk_shared_claim("c1", Some(3 * NANO), Some(150_000)));
+        let pf1 = dra
+            .prefilter_pod(
+                "p1",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c1".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan1 = alloc(&dra, &snap, n1, &pf1).unwrap();
+        let r1 = &plan1.new_allocations[0].1.results[0];
+        let sid1 = r1.share_id.as_deref().expect("shared device gets shareID");
+        assert!(
+            is_lowercase_uuid(sid1),
+            "shareID must be lowercase UUID: {sid1}"
+        );
+        // Deterministic across retries:
+        let plan1_retry = alloc(&dra, &snap, n1, &pf1).unwrap();
+        assert_eq!(
+            plan1_retry.new_allocations[0].1.results[0]
+                .share_id
+                .as_deref(),
+            Some(sid1)
+        );
+        assert_eq!(
+            sid1,
+            share_uuid("uid-c1", "r", &r1.key(), 0),
+            "share_uuid deterministic"
+        );
+        // Policy applied: memory=3->4, bw=150u->200u.
+        assert_eq!(
+            r1.consumed_capacity,
+            vec![("memory".to_owned(), 4 * NANO), ("bw".to_owned(), 200_000)]
+        );
+
+        // Reserve c1 in memory (assumed): remaining memory=6, bw=300u.
+        let cons1 = DraConsumerRef {
+            api_group: String::new(),
+            resource: "pods".to_owned(),
+            name: "p1".to_owned(),
+            uid: "p1".to_owned(),
+        };
+        dra.reserve("p1", 1, &cons1, &plan1).unwrap();
+
+        // Simulate informer delivering c1's allocation BEFORE unreserve: must NOT double-count!
+        let mut c1_persisted = mk_shared_claim("c1", Some(3 * NANO), Some(150_000));
+        c1_persisted.resource_version = "2".to_owned();
+        c1_persisted.allocation = Some(plan1.new_allocations[0].1.clone());
+        c1_persisted.reserved_for = vec![cons1.clone()];
+        dra.upsert_resource_claim(c1_persisted.clone());
+
+        // Claim 2 omits memory & bw -> uses defaults (memory=4, bw=100u). Total = 8 memory, 300u bw <= (10, 500u)!
+        dra.upsert_resource_claim(mk_shared_claim("c2", None, None));
+        let pf2 = dra
+            .prefilter_pod(
+                "p2",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c2".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan2 = alloc(&dra, &snap, n1, &pf2).unwrap();
+        assert_eq!(
+            plan2.new_allocations[0].1.results[0].consumed_capacity,
+            vec![("memory".to_owned(), 4 * NANO), ("bw".to_owned(), 100_000)]
+        );
+        let cons2 = DraConsumerRef {
+            api_group: String::new(),
+            resource: "pods".to_owned(),
+            name: "p2".to_owned(),
+            uid: "p2".to_owned(),
+        };
+        dra.reserve("p2", 2, &cons2, &plan2).unwrap();
+
+        // Claim 3 asks for memory=4 -> would need 4+4+4=12 > 10 -> fails!
+        dra.upsert_resource_claim(mk_shared_claim("c3", Some(4 * NANO), Some(100_000)));
+        let pf3 = dra
+            .prefilter_pod(
+                "p3",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c3".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf3),
+            Err(FailReason::DraCannotAllocate)
+        );
+
+        // Claim 3 asks for memory=2, bw=200u -> exact sub-milli 200u+100u+200u=500u fits!
+        dra.upsert_resource_claim(mk_shared_claim("c3", Some(2 * NANO), Some(200_000)));
+        assert!(alloc(&dra, &snap, n1, &pf3).is_ok());
+        // Sub-milli overflow: bw=201u rounds to 400u -> 200u+100u+400u=700u > 500u -> fails!
+        dra.upsert_resource_claim(mk_shared_claim("c3", Some(2 * NANO), Some(201_000)));
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf3),
+            Err(FailReason::DraCannotAllocate)
+        );
+
+        // Unreserve p1 & p2; mark c1 as deleting (`deletionTimestamp != None`) while still allocated:
+        // c1 MUST still occupy its capacity until deallocated or deleted!
+        dra.unreserve("p1", 1);
+        dra.unreserve("p2", 2);
+        c1_persisted.deleting = true;
+        c1_persisted.resource_version = "3".to_owned();
+        dra.upsert_resource_claim(c1_persisted.clone());
+        // c3 wants memory=8 (violates max=6 anyway; try memory=6 -> 4+6=10 fits; bw=400u -> 200u+400u=600u > 500u fails!)
+        dra.upsert_resource_claim(mk_shared_claim("c3", Some(6 * NANO), Some(400_000)));
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf3),
+            Err(FailReason::DraCannotAllocate),
+            "allocated claim with deletionTimestamp must still consume capacity"
+        );
+        // Once c1 is deallocated (or removed), c3 fits!
+        c1_persisted.allocation = None;
+        c1_persisted.resource_version = "4".to_owned();
+        dra.upsert_resource_claim(c1_persisted);
+        assert!(alloc(&dra, &snap, n1, &pf3).is_ok());
+
+        // Existing exclusive allocation (`share_id: None`) stays exclusive even when slice sets allowMultipleAllocations!
+        let mut excl = mk_shared_claim("c-excl", None, None);
+        excl.allocation = Some(DraClaimAllocation {
+            results: vec![DraAllocatedDevice {
+                request: "r".to_owned(),
+                driver: "gpu.example.com".to_owned(),
+                pool: "n1".to_owned(),
+                device: "g0".to_owned(),
+                share_id: None,
+                ..DraAllocatedDevice::default()
+            }],
+            node_selector: None,
+        });
+        dra.upsert_resource_claim(excl);
+        dra.upsert_resource_claim(mk_shared_claim("c4", Some(2 * NANO), Some(100_000)));
+        let pf4 = dra
+            .prefilter_pod(
+                "p4",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c4".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf4),
+            Err(FailReason::DraCannotAllocate),
+            "existing exclusive allocation must stay exclusive"
+        );
+    }
+
+    #[test]
+    fn dra_r2_pool_completeness_backtracking_32_limit_errors_list_constraints_and_selectors() {
+        use rk_scheduler_core::{
+            DeviceSelectorEval, DraAllocError, DraAllocatedDevice, DraClaimAllocation,
+            DraDeviceToleration, DraDeviceView, MAX_ALLOCATION_RESULTS, NodeSelectorTermInput,
+            RequirementInput,
+        };
+
+        let mut snap = ClusterSnapshot::new();
+        let n1 = snap
+            .upsert_node(
+                &NodeInput::new("n1", 8_000, 16 * GI, 110)
+                    .label("zone", "a")
+                    .label("rack", "r1"),
+            )
+            .unwrap();
+        let mut dra = DraState::new();
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+
+        // 1. Incomplete pool (resourceSliceCount=2, only 1 slice present):
+        //    ExactCount skips it AND All defers (even if another complete pool exists).
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "inc-1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "inc-pool".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 2,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: Vec::new(),
+        });
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![
+                gpu_dev("g0", "A100", 40, "d0"),
+                gpu_dev("g1", "A100", 40, "d0"),
+            ],
+        });
+        assert!(!dra.pool_complete("gpu.example.com", "inc-pool"));
+        assert!(dra.pool_complete("gpu.example.com", "ok-pool"));
+
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-all".to_owned(),
+            uid: "u-all".to_owned(),
+            requests: vec![exact_req("r", "gpu", DraAllocationMode::All)],
+            ..ResourceClaimInput::default()
+        });
+        let pf_all = dra
+            .prefilter_pod(
+                "p-all",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c-all".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf_all),
+            Err(FailReason::DraCannotAllocate),
+            "All must defer when a visible pool on the node is incomplete"
+        );
+
+        // Complete the pool (remove incomplete slice) -> All succeeds on ok-pool (2 devices).
+        dra.remove_resource_slice("inc-1");
+        let plan_all = alloc(&dra, &snap, n1, &pf_all).unwrap();
+        assert_eq!(plan_all.new_allocations[0].1.results.len(), 2);
+
+        // If ANY matching device is occupied, All MUST fail (never partial subset!).
+        let mut occupied = ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-occ".to_owned(),
+            uid: "u-occ".to_owned(),
+            allocation: Some(DraClaimAllocation {
+                results: vec![DraAllocatedDevice {
+                    request: "r".to_owned(),
+                    driver: "gpu.example.com".to_owned(),
+                    pool: "ok-pool".to_owned(),
+                    device: "g0".to_owned(),
+                    ..DraAllocatedDevice::default()
+                }],
+                node_selector: None,
+            }),
+            ..ResourceClaimInput::default()
+        };
+        dra.upsert_resource_claim(occupied.clone());
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf_all),
+            Err(FailReason::DraCannotAllocate),
+            "All must fail if any matching device is occupied"
+        );
+        occupied.allocation = None;
+        dra.remove_resource_claim("ns/c-occ");
+
+        // 2. Multi-claim pod-level backtracking across claim boundaries:
+        //    Claim A (`ns/ca`) matches g0 or g1; Claim B (`ns/cb`) ONLY matches g0
+        //    (via a capacity request satisfied only by g0). Solver picks g0 for ca,
+        //    fails cb, backtracks ca -> g1, then picks g0 for cb!
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool".to_owned(),
+            pool_generation: 2,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![
+                gpu_dev("g0", "H100", 80, "d0"),
+                gpu_dev("g1", "A100", 40, "d0"),
+            ],
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "ca".to_owned(),
+            uid: "u-ca".to_owned(),
+            requests: vec![exact_req("r", "gpu", DraAllocationMode::ExactCount(1))],
+            ..ResourceClaimInput::default()
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "cb".to_owned(),
+            uid: "u-cb".to_owned(),
+            requests: vec![DraRequestInput {
+                name: "r".to_owned(),
+                mode: DraRequestMode::Exactly(DraSubRequestInput {
+                    device_class_name: "gpu".to_owned(),
+                    allocation_mode: DraAllocationMode::ExactCount(1),
+                    capacity_requests: vec![("memory".to_owned(), i128::from(80 * GI) * NANO)],
+                    ..DraSubRequestInput::default()
+                }),
+            }],
+            ..ResourceClaimInput::default()
+        });
+        let pf_multi = dra
+            .prefilter_pod(
+                "p-multi",
+                &[
+                    PodDraClaimRef {
+                        pod_claim_name: "a".to_owned(),
+                        claim_key: "ns/ca".to_owned(),
+                        from_template: false,
+                    },
+                    PodDraClaimRef {
+                        pod_claim_name: "b".to_owned(),
+                        claim_key: "ns/cb".to_owned(),
+                        from_template: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let plan_multi = alloc(&dra, &snap, n1, &pf_multi).unwrap();
+        assert_eq!(plan_multi.new_allocations[0].0, "ns/ca");
+        assert_eq!(plan_multi.new_allocations[0].1.results[0].device, "g1");
+        assert_eq!(plan_multi.new_allocations[1].0, "ns/cb");
+        assert_eq!(plan_multi.new_allocations[1].1.results[0].device, "g0");
+
+        // 3. 32-result per-claim API limit enforced during search (`All` and `ExactCount(33)`
+        //    both backtrack in `firstAvailable` to feasible `ExactCount(2)`).
+        let many_devs: Vec<DraDeviceInput> = (0..35)
+            .map(|i| gpu_dev(&format!("d{i:02}"), "A100", 40, "nv0"))
+            .collect();
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool".to_owned(),
+            pool_generation: 3,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: many_devs,
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-lim".to_owned(),
+            uid: "u-lim".to_owned(),
+            requests: vec![DraRequestInput {
+                name: "pick".to_owned(),
+                mode: DraRequestMode::FirstAvailable(vec![
+                    DraSubRequestInput {
+                        name: "too-many-all".to_owned(),
+                        device_class_name: "gpu".to_owned(),
+                        allocation_mode: DraAllocationMode::All,
+                        ..DraSubRequestInput::default()
+                    },
+                    DraSubRequestInput {
+                        name: "too-many-exact".to_owned(),
+                        device_class_name: "gpu".to_owned(),
+                        allocation_mode: DraAllocationMode::ExactCount(
+                            (MAX_ALLOCATION_RESULTS + 1) as u64,
+                        ),
+                        ..DraSubRequestInput::default()
+                    },
+                    DraSubRequestInput {
+                        name: "just-two".to_owned(),
+                        device_class_name: "gpu".to_owned(),
+                        allocation_mode: DraAllocationMode::ExactCount(2),
+                        tolerations: vec![DraDeviceToleration {
+                            key: "maint".to_owned(),
+                            operator: "Exists".to_owned(),
+                            value: String::new(),
+                            effect: "NoSchedule".to_owned(),
+                            toleration_seconds: Some(30),
+                        }],
+                        ..DraSubRequestInput::default()
+                    },
+                ]),
+            }],
+            ..ResourceClaimInput::default()
+        });
+        let pf_lim = dra
+            .prefilter_pod(
+                "p-lim",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c-lim".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan_lim = alloc(&dra, &snap, n1, &pf_lim).unwrap();
+        let res_lim = &plan_lim.new_allocations[0].1.results;
+        assert_eq!(res_lim.len(), 2);
+        assert_eq!(res_lim[0].request, "pick/just-two");
+        // Tolerations carried into AllocationResult:
+        assert_eq!(res_lim[0].tolerations.len(), 1);
+        assert_eq!(res_lim[0].tolerations[0].toleration_seconds, Some(30));
+
+        // 4. Unsupported `bindingConditions` devices are never allocated; CEL eval errors
+        //    are propagated as `DraAllocError::Eval` (never coerced to false).
+        let mut bc_dev = gpu_dev("bc-gpu", "A100", 40, "nv0");
+        bc_dev.binding_conditions = vec!["FabricReady".to_owned()];
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool".to_owned(),
+            pool_generation: 4,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![bc_dev],
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-bc".to_owned(),
+            uid: "u-bc".to_owned(),
+            requests: vec![exact_req("r", "gpu", DraAllocationMode::ExactCount(1))],
+            ..ResourceClaimInput::default()
+        });
+        let pf_bc = dra
+            .prefilter_pod(
+                "p-bc",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c-bc".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf_bc),
+            Err(FailReason::DraCannotAllocate),
+            "device with unsupported bindingConditions must never be allocated"
+        );
+
+        // Selector error propagation:
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool".to_owned(),
+            pool_generation: 5,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![gpu_dev("g0", "A100", 40, "nv0")],
+        });
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: vec!["boom()".to_owned()],
+        });
+        struct BoomEval;
+        impl DeviceSelectorEval for BoomEval {
+            fn eval_selector(
+                &mut self,
+                _expr: &str,
+                _dev: DraDeviceView<'_>,
+            ) -> Result<bool, rk_scheduler_core::Error> {
+                Err(rk_scheduler_core::Error::new(
+                    rk_scheduler_core::ErrorKind::InvalidInput,
+                    "cel boom",
+                ))
+            }
+        }
+        assert!(matches!(
+            dra.allocate_for_node(&snap, n1, &pf_bc, &[], &mut BoomEval),
+            Err(DraAllocError::Eval(_))
+        ));
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+
+        // 5. List-valued constraints (`matchAttribute` 3-way intersection & `distinctAttribute`
+        //    pairwise disjoint sets) + conjunction of `AllocationResult.nodeSelector`!
+        let mk_list_dev = |name: &str, groups: &[&str], tags: &[&str]| DraDeviceInput {
+            name: name.to_owned(),
+            attributes: vec![
+                (
+                    "groups".to_owned(),
+                    DraAttributeValue::Strings(groups.iter().map(|s| (*s).to_owned()).collect()),
+                ),
+                (
+                    "tags".to_owned(),
+                    DraAttributeValue::Strings(tags.iter().map(|s| (*s).to_owned()).collect()),
+                ),
+            ],
+            ..DraDeviceInput::default()
+        };
+        // Pairwise overlapping {a,b}, {b,c}, {a,c} have EMPTY 3-way intersection!
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool".to_owned(),
+            pool_generation: 6,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeSelector(vec![NodeSelectorTermInput {
+                match_expressions: vec![RequirementInput::new("zone", "In", &["a"])],
+                match_fields: Vec::new(),
+            }]),
+            devices: vec![
+                mk_list_dev("l0", &["a", "b"], &["t0", "t1"]),
+                mk_list_dev("l1", &["b", "c"], &["t2", "t3"]),
+                mk_list_dev("l2", &["a", "c"], &["t4", "t5"]),
+            ],
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-list-match".to_owned(),
+            uid: "u-lm".to_owned(),
+            requests: vec![exact_req("r", "gpu", DraAllocationMode::ExactCount(3))],
+            constraints: vec![DraConstraintInput {
+                requests: vec!["r".to_owned()],
+                match_attribute: Some("groups".to_owned()),
+                distinct_attribute: None,
+            }],
+            ..ResourceClaimInput::default()
+        });
+        let pf_lm = dra
+            .prefilter_pod(
+                "p-lm",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c-list-match".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf_lm),
+            Err(FailReason::DraCannotAllocate),
+            "pairwise intersection without 3-way common element must fail matchAttribute"
+        );
+
+        // Add a second slice with `rack=r1` nodeSelector containing l3 = {b, d} ->
+        // {l0, l1, l3} share "b" AND have disjoint tags! Allocation nodeSelector MUST be
+        // the conjunction `zone=a AND rack=r1`!
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-2".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool-2".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeSelector(vec![NodeSelectorTermInput {
+                match_expressions: vec![RequirementInput::new("rack", "In", &["r1"])],
+                match_fields: Vec::new(),
+            }]),
+            devices: vec![mk_list_dev("l3", &["b", "d"], &["t6", "t7"])],
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-list-match".to_owned(),
+            uid: "u-lm".to_owned(),
+            requests: vec![exact_req("r", "gpu", DraAllocationMode::ExactCount(3))],
+            constraints: vec![
+                DraConstraintInput {
+                    requests: vec!["r".to_owned()],
+                    match_attribute: Some("groups".to_owned()),
+                    distinct_attribute: None,
+                },
+                DraConstraintInput {
+                    requests: vec!["r".to_owned()],
+                    match_attribute: None,
+                    distinct_attribute: Some("tags".to_owned()),
+                },
+            ],
+            ..ResourceClaimInput::default()
+        });
+        let plan_conj = alloc(&dra, &snap, n1, &pf_lm).unwrap();
+        let alloc_conj = &plan_conj.new_allocations[0].1;
+        let chosen: Vec<&str> = alloc_conj
+            .results
+            .iter()
+            .map(|r| r.device.as_str())
+            .collect();
+        assert_eq!(chosen, vec!["l0", "l1", "l3"]);
+        let terms = alloc_conj
+            .node_selector
+            .as_deref()
+            .expect("conjunction of zone=a and rack=r1");
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].match_expressions.len(), 2);
+        assert!(
+            terms[0]
+                .match_expressions
+                .contains(&RequirementInput::new("zone", "In", &["a"]))
+        );
+        assert!(
+            terms[0]
+                .match_expressions
+                .contains(&RequirementInput::new("rack", "In", &["r1"]))
+        );
+
+        // Overlapping `tags` on l3 (`t1` overlaps l0's `{t0, t1}`) must fail `distinctAttribute`!
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "ok-2".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "ok-pool-2".to_owned(),
+            pool_generation: 2,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeSelector(vec![NodeSelectorTermInput {
+                match_expressions: vec![RequirementInput::new("rack", "In", &["r1"])],
+                match_fields: Vec::new(),
+            }]),
+            devices: vec![mk_list_dev("l3", &["b", "d"], &["t1", "t7"])],
+        });
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf_lm),
+            Err(FailReason::DraCannotAllocate),
+            "overlapping list-valued distinctAttribute must fail"
+        );
     }
 }

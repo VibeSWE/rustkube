@@ -1184,12 +1184,13 @@ where
                 return Ok(reply);
             }
         }
-        let Some(def) = registry::lookup_opt(
+        let Some(def) = registry::lookup_served(
             info.api_group,
             info.api_version,
             info.resource,
             self.crds.is_some(),
             self.aggregation.is_some(),
+            self.dynamic_resources,
         ) else {
             if self.crds.is_some() {
                 // Cold: only requests no built-in serves reach the CRD path.

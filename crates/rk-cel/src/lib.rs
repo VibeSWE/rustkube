@@ -42,6 +42,7 @@ mod parser;
 pub mod program;
 pub mod regex_nfa;
 pub mod schema;
+pub mod semver;
 mod stdlib;
 pub mod typecheck;
 pub mod value;
@@ -63,5 +64,6 @@ pub use schema::{
     CelListType, CelSchemaView, CelStringFormat, CelType, ListSchema, MapSchema, ObjectSchema,
     UNBOUNDED, escape_cel_ident, unescape_cel_ident,
 };
+pub use semver::SemVer;
 pub use typecheck::CompileEnv;
 pub use value::{CelTypeKind, EvalValue, FormatValidatorKind, ParsedCidr, ParsedUrl};

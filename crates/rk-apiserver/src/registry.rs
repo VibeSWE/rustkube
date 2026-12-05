@@ -68,6 +68,10 @@ pub enum ResourceId {
     /// `apiregistration.k8s.io/v1` `apiservices` (opt-in: served only by a
     /// pipeline built with the aggregation layer enabled, never in [`ALL`]).
     ApiServices,
+    /// `resource.k8s.io/v1` `resourceclaims` (opt-in: served only by a
+    /// pipeline built with dynamic resource allocation enabled, never in
+    /// [`ALL`]).
+    ResourceClaims,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -134,6 +138,7 @@ impl ResourceDef {
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
+            ("resource.k8s.io", _) => "resource.k8s.io/v1",
             _ => "",
         }
     }
@@ -404,6 +409,15 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
     prefix = "/registry/apiregistration.k8s.io/apiservices/", sub = SUB_STATUS, gen = false,
     ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
 
+// ---- resource.k8s.io/v1 (opt-in) -------------------------------------------
+// Upstream `pkg/registry/resource/resourceclaim/storage`: `/status` carries the
+// allocation and `reservedFor`; the claim spec is immutable, so no generation
+// bump is observable.
+def!(RESOURCECLAIMS, ResourceClaims, "resource.k8s.io", "v1", "resourceclaims",
+    "resourceclaim", "ResourceClaim", "ResourceClaimList", ns = true,
+    prefix = "/registry/resourceclaims/", sub = SUB_STATUS, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+
 /// Every registered resource in discovery order.
 pub static ALL: [&ResourceDef; 35] = [
     &PODS,
@@ -474,6 +488,26 @@ pub fn lookup_with(
     crds: bool,
 ) -> Option<&'static ResourceDef> {
     lookup_opt(group, version, resource, crds, false)
+}
+
+/// [`lookup_opt`] plus the opt-in [`RESOURCECLAIMS`] when
+/// `dynamic_resources`.
+#[must_use]
+pub fn lookup_served(
+    group: &str,
+    version: &str,
+    resource: &str,
+    crds: bool,
+    aggregation: bool,
+    dynamic_resources: bool,
+) -> Option<&'static ResourceDef> {
+    lookup_opt(group, version, resource, crds, aggregation).or_else(|| {
+        (dynamic_resources
+            && RESOURCECLAIMS.group == group
+            && RESOURCECLAIMS.version == version
+            && RESOURCECLAIMS.resource == resource)
+            .then_some(&RESOURCECLAIMS)
+    })
 }
 
 /// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds` and
@@ -665,6 +699,10 @@ macro_rules! with_kind {
             }
             __Rid::ApiServices => {
                 type $K = $crate::kind::types::APIService;
+                $body
+            }
+            __Rid::ResourceClaims => {
+                type $K = $crate::kind::types::ResourceClaim;
                 $body
             }
         }

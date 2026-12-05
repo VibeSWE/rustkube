@@ -724,6 +724,18 @@ fn sim_interpod_ok(
                 .count(),
         )
         .unwrap_or(i64::MAX);
+        // Upstream increments `(term.topologyKey, value)` once per term for a
+        // pod matching all terms, so removing one such pod decrements a pair
+        // once per term sharing that topology key.
+        let terms_with_key = |tk| {
+            i64::try_from(
+                pod.required_affinity
+                    .iter()
+                    .filter(|t| t.topology_key == tk)
+                    .count(),
+            )
+            .unwrap_or(i64::MAX)
+        };
         let mut pods_exist = true;
         for t in &pod.required_affinity {
             let Some(v) = node.labels.get(t.topology_key) else {
@@ -731,7 +743,7 @@ fn sim_interpod_ok(
             };
             let rem = lookup(&pre.aff_counts, (t.topology_key, v))
                 .unwrap_or(0)
-                .saturating_sub(removed_all_match);
+                .saturating_sub(removed_all_match.saturating_mul(terms_with_key(t.topology_key)));
             if rem <= 0 {
                 pods_exist = false;
             }
@@ -742,7 +754,7 @@ fn sim_interpod_ok(
                 .iter()
                 .map(|&((tk, v), c)| {
                     if node.labels.get(tk) == Some(v) {
-                        c.saturating_sub(removed_all_match)
+                        c.saturating_sub(removed_all_match.saturating_mul(terms_with_key(tk)))
                     } else {
                         c
                     }
@@ -758,11 +770,22 @@ fn sim_interpod_ok(
             if let Some(v) = node.labels.get(t.topology_key) {
                 let base = lookup(&pre.anti_counts, (t.topology_key, v)).unwrap_or(0);
                 if base > 0 {
+                    // The pair aggregates every anti-affinity term with this
+                    // topology key: subtract each removed pod once per
+                    // matching term sharing the key (upstream `RemovePod`).
                     let rem = i64::try_from(
                         removed
                             .iter()
-                            .filter(|p| cy.incoming_term_matches(t, p))
-                            .count(),
+                            .map(|p| {
+                                pod.required_anti_affinity
+                                    .iter()
+                                    .filter(|t2| {
+                                        t2.topology_key == t.topology_key
+                                            && cy.incoming_term_matches(t2, p)
+                                    })
+                                    .count()
+                            })
+                            .sum::<usize>(),
                     )
                     .unwrap_or(i64::MAX);
                     if base.saturating_sub(rem) > 0 {

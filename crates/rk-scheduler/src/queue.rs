@@ -737,6 +737,31 @@ impl<K: Clock> SchedulingQueue<K> {
         matching.len()
     }
 
+    /// Upstream `Activate`: moves `key` from `unschedulableQ` / `backoffQ`
+    /// straight to `activeQ` (e.g. a lower-priority pod whose nomination a
+    /// preemption cleared). In-flight / binding / active pods are untouched
+    /// (an in-flight pod is marked dirty so it retries promptly). Returns
+    /// `true` when it moved.
+    pub fn activate(&mut self, key: &str) -> bool {
+        let Some((k, p)) = self.pods.get_key_value(key) else {
+            return false;
+        };
+        let key = Arc::clone(k);
+        match p.location {
+            QueueLocation::Unschedulable | QueueLocation::Backoff => {
+                self.push_active(&key);
+                true
+            }
+            QueueLocation::InFlight => {
+                if let Some(p) = self.pods.get_mut(&key) {
+                    p.dirty = true;
+                }
+                false
+            }
+            QueueLocation::Active | QueueLocation::Binding => false,
+        }
+    }
+
     /// Explicit `flushUnschedulablePodsLeftover` equivalent: moves every
     /// unschedulable pod regardless of plugins.
     pub fn flush_unschedulable(&mut self) -> usize {

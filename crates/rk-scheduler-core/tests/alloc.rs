@@ -371,3 +371,100 @@ fn unschedulable_diagnosis_path_is_allocation_free() {
     assert!(msg.contains("Insufficient cpu"), "{msg}");
     assert!(msg.contains("Insufficient example.com/fpga"), "{msg}");
 }
+
+#[test]
+fn dra_steady_state_solve_node_is_allocation_free() {
+    use rk_scheduler_core::{
+        AcceptAllSelectors, DeviceClassInput, DraAllocationMode, DraAttributeValue, DraCapacity,
+        DraConstraintInput, DraDeviceInput, DraNodeSelection, DraRequestInput, DraRequestMode,
+        DraScratch, DraState, DraSubRequestInput, NANO, PodDraClaimRef, ResourceClaimInput,
+        ResourceSliceInput,
+    };
+
+    let mut snap = ClusterSnapshot::new();
+    let n1 = snap
+        .upsert_node(&NodeInput::new("n1", 8_000, 32 * GI, 110))
+        .unwrap();
+    let mut dra = DraState::new();
+    dra.upsert_device_class(DeviceClassInput {
+        name: "gpu".to_owned(),
+        cel_selectors: Vec::new(),
+    });
+    dra.upsert_resource_slice(ResourceSliceInput {
+        name: "s-n1".to_owned(),
+        driver: "gpu.example.com".to_owned(),
+        pool_name: "n1".to_owned(),
+        pool_generation: 1,
+        resource_slice_count: 1,
+        node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+        devices: (0..8)
+            .map(|i| DraDeviceInput {
+                name: format!("g{i}"),
+                attributes: vec![(
+                    "fabric".to_owned(),
+                    DraAttributeValue::Strings(vec![format!("f{}", i / 4), "shared".to_owned()]),
+                )],
+                capacity: vec![DraCapacity::new("memory", 40 * NANO, "40")],
+                allow_multiple_allocations: true,
+                ..DraDeviceInput::default()
+            })
+            .collect(),
+    });
+    dra.upsert_resource_claim(ResourceClaimInput {
+        namespace: "ns".to_owned(),
+        name: "c1".to_owned(),
+        uid: "uid-c1".to_owned(),
+        resource_version: "1".to_owned(),
+        requests: vec![DraRequestInput {
+            name: "r1".to_owned(),
+            mode: DraRequestMode::FirstAvailable(vec![DraSubRequestInput {
+                name: "sub0".to_owned(),
+                device_class_name: "gpu".to_owned(),
+                allocation_mode: DraAllocationMode::ExactCount(2),
+                capacity_requests: vec![("memory".to_owned(), 10 * NANO)],
+                ..DraSubRequestInput::default()
+            }]),
+        }],
+        constraints: vec![DraConstraintInput {
+            requests: vec!["r1".to_owned()],
+            match_attribute: Some("fabric".to_owned()),
+            distinct_attribute: None,
+        }],
+        ..ResourceClaimInput::default()
+    });
+    let pf = dra
+        .prefilter_pod(
+            "pod-uid",
+            &[PodDraClaimRef {
+                pod_claim_name: "gpu".to_owned(),
+                claim_key: "ns/c1".to_owned(),
+                from_template: false,
+            }],
+        )
+        .unwrap();
+    let usage = dra.usage(&[]);
+    let mut scratch = DraScratch::new();
+    let mut eval = AcceptAllSelectors;
+
+    // Warm up reusable scratch buffers once.
+    dra.solve_node(&snap, n1, &pf, &[], &usage, &mut eval, &mut scratch)
+        .unwrap();
+
+    // Steady-state node evaluation must perform zero heap allocations.
+    let (res, calls, bytes) = measure_allocs(|| {
+        let mut last = 0i64;
+        for _ in 0..50 {
+            last = black_box(
+                dra.solve_node(&snap, n1, &pf, &[], &usage, &mut eval, &mut scratch)
+                    .unwrap(),
+            );
+        }
+        last
+    });
+    assert_eq!(res, 0);
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "steady-state DRA solve_node must not allocate"
+    );
+}

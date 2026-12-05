@@ -2,46 +2,56 @@
 //! (`DeviceClass`, `ResourceSlice`, `ResourceClaim`, `ResourceClaimTemplate`).
 //!
 //! * [`DraCelEvaluator`]: compiles and caches `CELDeviceSelector` expressions
-//!   with `rk-cel` (`CompiledProgram` + `ProgramCache`) over an exact
-//!   `device.{driver, attributes, capacity, allowMultipleAllocations}` schema,
-//!   implementing [`rk_scheduler_core::DeviceSelectorEval`].
+//!   with `rk-cel` (`CompiledProgram` + `ProgramCache`) over the Kubernetes
+//!   `device.{driver, attributes, capacity, allowMultipleAllocations}`
+//!   schema. Each device gets a runtime schema so `version` / `versions`
+//!   attributes are typed `kubernetes.Semver`; compile errors, runtime errors
+//!   and non-boolean results are **errors** (never a silent non-match).
 //! * [`DraControllerState`]: informer-fed state wrapping
-//!   [`rk_scheduler_core::DraState`] + raw `ResourceClaim` /
-//!   `ResourceClaimTemplate` caches + per-kind `(uid, resourceVersion)`
-//!   admission.
-//! * [`DraFilter`]: statically dispatched kernel [`NodeExtension`] supporting
-//!   normal Filter (with per-node plan memoization for Reserve) AND preemption
-//!   simulation (`filter_without_pods`).
-//! * [`bind_pod_dra`] / [`rollback_dra_claims`]: async PreBind persisting
-//!   `ResourceClaim.status.allocation` and `status.reservedFor` with
-//!   `resourceVersion` preconditions before `pods/binding`, rolling back cleanly
-//!   on partial PreBind failure or subsequent bind failure so devices never leak.
+//!   [`rk_scheduler_core::DraState`] + raw caches + per-kind
+//!   `(uid, resourceVersion)` admission; resolves template claims strictly
+//!   (controller owner reference + exact claim slot identity).
+//! * [`DraFilter`]: statically dispatched kernel [`NodeExtension`] (Filter
+//!   memoizes compact per-node solutions, Score normalizes `firstAvailable`
+//!   preference, preemption simulation via `filter_without_pods`).
+//! * [`bind_pod_dra`] / [`rollback_dra_claims`]: PreBind adds the
+//!   `resource.kubernetes.io/delete-protection` finalizer (metadata update)
+//!   before writing `status.allocation` + `status.reservedFor` with the
+//!   returned `resourceVersion`; every write is recorded in a shared
+//!   [`DraWriteLog`] outside the cancellable future so a timeout, ticket
+//!   retirement or partial failure is reconciled (`GET`) and rolled back with
+//!   claim-UID / allocation-identity checks and `409` retries.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1::{NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod};
-use rk_api_meta::{ObjectMeta, Time, write_json_string};
+use rk_api_meta::{ObjectMeta, Quantity, Time, write_json_string};
 use rk_api_resource::{
-    AllocationResult, Device, DeviceAllocationResult, DeviceAttribute, DeviceClass,
-    DeviceConstraint, DeviceRequest, DeviceRequestAllocationResult, DeviceSubRequest,
-    ResourceClaim, ResourceClaimConsumerReference, ResourceClaimTemplate, ResourceSlice,
+    AllocationResult, CapacityRequestPolicy, Device, DeviceAllocationConfiguration,
+    DeviceAllocationResult, DeviceAttribute, DeviceClass, DeviceConstraint, DeviceRequest,
+    DeviceRequestAllocationResult, DeviceSubRequest, DeviceToleration, ResourceClaim,
+    ResourceClaimConsumerReference, ResourceClaimTemplate, ResourceSlice,
 };
 use rk_cel::{
     CelType, CompileConfig, CompileEnv, EvalContext, EvalScratch, EvalValue, ExtraVar,
     ObjectSchema, ProgramCache,
 };
-use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions};
+use rk_client_api::{
+    ClientError, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+};
 use rk_dyndoc::DynDoc;
 use rk_informer::InformerEvent;
 use rk_scheduler_core::{
-    ClusterSnapshot, DeviceClassInput, DeviceSelectorEval, DraAllocatedDevice, DraAllocationMode,
-    DraAttributeValue, DraClaimAllocation, DraConstraintInput, DraConsumerRef, DraDeviceInput,
-    DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraNodeSelection, DraPodAllocationPlan,
-    DraPodPreFilter, DraRequestInput, DraRequestMode, DraState, DraSubRequestInput, Error,
-    ErrorKind, ExtVerdict, FailReason, NodeExtension, NodeId, NodeSelectorTermInput,
-    PodDraClaimRef, RequirementInput, ResourceClaimInput, ResourceSliceInput,
+    ClusterSnapshot, DELETE_PROTECTION_FINALIZER, DeviceClassInput, DeviceSelectorEval,
+    DraAllocError, DraAllocatedDevice, DraAllocationMode, DraAttributeValue, DraCapacity,
+    DraClaimAllocation, DraConstraintInput, DraConsumerRef, DraDeviceInput, DraDeviceTaint,
+    DraDeviceToleration, DraDeviceView, DraNodeSelection, DraNodeSolution, DraPodAllocationPlan,
+    DraPodPreFilter, DraRequestInput, DraRequestMode, DraRequestPolicy, DraScratch, DraState,
+    DraSubRequestInput, DraUsage, DraValidRange, Error, ErrorKind, ExtVerdict, FailReason, NANO,
+    NodeExtension, NodeId, NodeSelectorTermInput, PodDraClaimRef, RequirementInput,
+    ResourceClaimInput, ResourceSliceInput,
 };
 
 use crate::objects::{
@@ -49,11 +59,17 @@ use crate::objects::{
 };
 use crate::queue::ClusterEvent;
 use crate::rv::RvTracker;
-use crate::translate::{node_term, quantity_milli};
+use crate::translate::node_term;
 
 /// Annotation stamped by the ResourceClaim controller linking a template-created
 /// claim back to its `pod.spec.resourceClaims[].name`.
-const POD_CLAIM_NAME_ANNOTATION: &str = "resource.kubernetes.io/pod-claim-name";
+pub const POD_CLAIM_NAME_ANNOTATION: &str = "resource.kubernetes.io/pod-claim-name";
+
+/// Conflict retries for one claim write (PreBind and rollback).
+const CLAIM_WRITE_ATTEMPTS: usize = 5;
+
+/// Weight of the normalized (`0..=100`) DRA `firstAvailable` score.
+const DRA_SCORE_WEIGHT: i64 = 1;
 
 /// DRA scheduler plugin configuration.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -145,6 +161,10 @@ impl DraRv {
 /// `rk-cel`-backed [`DeviceSelectorEval`] evaluating Kubernetes DRA
 /// `CELDeviceSelector` expressions against `device.{driver, attributes,
 /// capacity, allowMultipleAllocations}`.
+///
+/// Persistent across cycles: compiled programs live in a [`ProgramCache`]
+/// and each device's encoded document + runtime schema is cached until the
+/// DRA inventory generation changes ([`Self::begin`]).
 pub struct DraCelEvaluator {
     env: CompileEnv,
     config: CompileConfig,
@@ -152,12 +172,17 @@ pub struct DraCelEvaluator {
     scratch: EvalScratch,
     empty_self: DynDoc,
     json_buf: Vec<u8>,
+    /// `device pointer` -> (document, runtime schema), valid for
+    /// `devices_generation`.
+    devices: BTreeMap<usize, (DynDoc, CelType)>,
+    devices_generation: Option<u64>,
 }
 
 impl std::fmt::Debug for DraCelEvaluator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DraCelEvaluator")
             .field("cached_programs", &self.cache.len())
+            .field("cached_devices", &self.devices.len())
             .finish()
     }
 }
@@ -168,62 +193,104 @@ impl Default for DraCelEvaluator {
     }
 }
 
+fn domain_str() -> CelType {
+    CelType::string_bounded(256)
+}
+
+fn capacity_type() -> CelType {
+    CelType::map_bounded(
+        domain_str(),
+        CelType::map_bounded(domain_str(), CelType::Quantity, 64),
+        64,
+    )
+}
+
+fn attr_cel_type(v: &DraAttributeValue) -> CelType {
+    match v {
+        DraAttributeValue::Int(_) => CelType::Int,
+        DraAttributeValue::Bool(_) => CelType::Bool,
+        DraAttributeValue::String(_) => CelType::string(),
+        DraAttributeValue::Version(_) => CelType::Semver,
+        DraAttributeValue::Ints(_) => CelType::list(CelType::Int),
+        DraAttributeValue::Bools(_) => CelType::list(CelType::Bool),
+        DraAttributeValue::Strings(_) => CelType::list(CelType::string()),
+        DraAttributeValue::Versions(_) => CelType::list(CelType::Semver),
+    }
+}
+
 impl DraCelEvaluator {
     /// Creates an evaluator with the Kubernetes DRA `device` CEL schema.
     #[must_use]
     pub fn new() -> Self {
-        let domain_str = CelType::string_bounded(256);
         let attr_map = CelType::map_bounded(
-            domain_str.clone(),
-            CelType::map_bounded(domain_str.clone(), CelType::Dyn, 64),
-            64,
-        );
-        let cap_map = CelType::map_bounded(
-            domain_str.clone(),
-            CelType::map_bounded(domain_str.clone(), CelType::Quantity, 64),
+            domain_str(),
+            CelType::map_bounded(domain_str(), CelType::Dyn, 64),
             64,
         );
         let device_schema = ObjectSchema::new()
-            .with_field("driver", domain_str)
+            .with_field("driver", domain_str())
             .with_field("allowMultipleAllocations", CelType::Bool)
             .with_field("attributes", attr_map)
-            .with_field("capacity", cap_map);
+            .with_field("capacity", capacity_type());
         let env = CompileEnv::new(CelType::Dyn)
             .without_old_self()
             .with_var("device", CelType::object(device_schema));
         Self {
             env,
-            config: CompileConfig::default(),
+            // DRA `device.attributes` values are `Dyn` (may be lists of up to
+            // 64 elements); enforce the runtime step budget like upstream DRA
+            // instead of OpenAPI CRD static cost rejection on `Dyn` iterations.
+            config: CompileConfig {
+                static_cost_budget: u64::MAX,
+                ..CompileConfig::default()
+            },
             cache: ProgramCache::new(),
             scratch: EvalScratch::new(),
             empty_self: DynDoc::empty_object(),
             json_buf: Vec::with_capacity(512),
+            devices: BTreeMap::new(),
+            devices_generation: None,
         }
     }
 
+    /// Starts evaluation against DRA inventory `generation`: drops cached
+    /// device documents of older inventories.
+    pub fn begin(&mut self, generation: u64) {
+        if self.devices_generation != Some(generation) {
+            self.devices.clear();
+            self.devices_generation = Some(generation);
+        }
+    }
+
+    /// Groups `(qualified name, value)` pairs by domain (unqualified names
+    /// default to `driver`).
+    fn by_domain<'v, T>(
+        driver: &'v str,
+        items: impl Iterator<Item = (&'v str, T)>,
+    ) -> BTreeMap<&'v str, Vec<(&'v str, T)>> {
+        let mut out: BTreeMap<&str, Vec<(&str, T)>> = BTreeMap::new();
+        out.entry(driver).or_default();
+        for (k, v) in items {
+            let (dom, short) = k.split_once('/').unwrap_or((driver, k));
+            out.entry(dom).or_default().push((short, v));
+        }
+        out
+    }
+
     /// Encodes `view` into a `DynDoc` matching the Kubernetes DRA CEL `device`
-    /// variable layout (`driver`, `allowMultipleAllocations`, `attributes[domain][name]`,
-    /// `capacity[domain][name]`).
-    fn encode_device_doc(&mut self, view: DraDeviceView<'_>) -> Result<DynDoc, Error> {
-        // Group attributes and capacities by domain (defaulting unqualified
-        // names to `view.driver`).
-        let mut attr_domains: BTreeMap<&str, Vec<(&str, &DraAttributeValue)>> = BTreeMap::new();
-        attr_domains.entry(view.driver).or_default();
-        for (k, v) in &view.device.attributes {
-            let (dom, short) = k.split_once('/').unwrap_or((view.driver, k.as_str()));
-            attr_domains.entry(dom).or_default().push((short, v));
-        }
-
-        let mut cap_domains: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
-        cap_domains.entry(view.driver).or_default();
-        for (k, raw) in &view.device.capacity_raw {
-            let (dom, short) = k.split_once('/').unwrap_or((view.driver, k.as_str()));
-            cap_domains
-                .entry(dom)
-                .or_default()
-                .push((short, raw.as_str()));
-        }
-
+    /// variable plus its per-device runtime schema.
+    fn encode_device(&mut self, view: DraDeviceView<'_>) -> Result<(DynDoc, CelType), Error> {
+        let attrs = Self::by_domain(
+            view.driver,
+            view.device.attributes.iter().map(|(k, v)| (k.as_str(), v)),
+        );
+        let caps = Self::by_domain(
+            view.driver,
+            view.device
+                .capacity
+                .iter()
+                .map(|c| (c.name.as_str(), c.raw.as_str())),
+        );
         self.json_buf.clear();
         if self.json_buf.capacity() > 64 * 1024 {
             self.json_buf = Vec::with_capacity(512);
@@ -237,14 +304,15 @@ impl DraCelEvaluator {
         } else {
             b"false"
         });
-
         out.extend_from_slice(br#","attributes":{"#);
-        for (di, (dom, entries)) in attr_domains.iter().enumerate() {
+        let mut attr_schema = ObjectSchema::new();
+        for (di, (dom, entries)) in attrs.iter().enumerate() {
             if di > 0 {
                 out.push(b',');
             }
             write_json_string(dom, out);
             out.extend_from_slice(b":{");
+            let mut dom_schema = ObjectSchema::new();
             for (ei, (name, val)) in entries.iter().enumerate() {
                 if ei > 0 {
                     out.push(b',');
@@ -252,13 +320,13 @@ impl DraCelEvaluator {
                 write_json_string(name, out);
                 out.push(b':');
                 write_attr_json(val, out);
+                dom_schema = dom_schema.with_field(*name, attr_cel_type(val));
             }
             out.push(b'}');
+            attr_schema = attr_schema.with_field(*dom, CelType::object(dom_schema));
         }
-        out.push(b'}');
-
-        out.extend_from_slice(br#","capacity":{"#);
-        for (di, (dom, entries)) in cap_domains.iter().enumerate() {
+        out.extend_from_slice(br#"},"capacity":{"#);
+        for (di, (dom, entries)) in caps.iter().enumerate() {
             if di > 0 {
                 out.push(b',');
             }
@@ -275,13 +343,20 @@ impl DraCelEvaluator {
             out.push(b'}');
         }
         out.extend_from_slice(b"}}");
-
-        DynDoc::parse(out).map_err(|e| {
-            rk_scheduler_core::Error::new(
+        let doc = DynDoc::parse(out).map_err(|e| {
+            Error::new(
                 ErrorKind::InvalidInput,
                 format!("DRA device doc encode: {e}"),
             )
-        })
+        })?;
+        let schema = CelType::object(
+            ObjectSchema::new()
+                .with_field("driver", domain_str())
+                .with_field("allowMultipleAllocations", CelType::Bool)
+                .with_field("attributes", CelType::object(attr_schema))
+                .with_field("capacity", capacity_type()),
+        );
+        Ok((doc, schema))
     }
 }
 
@@ -296,21 +371,42 @@ impl DeviceSelectorEval for DraCelEvaluator {
                     format!("DRA CEL compile error for {expr:?}: {e}"),
                 )
             })?;
-        let doc = self.encode_device_doc(device)?;
+        let dev_key = core::ptr::from_ref(device.device) as usize;
+        if !self.devices.contains_key(&dev_key) {
+            let enc = self.encode_device(device)?;
+            self.devices.insert(dev_key, enc);
+        }
+        let Some((doc, schema)) = self.devices.get(&dev_key) else {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "DRA device doc missing",
+            ));
+        };
         let vars = [ExtraVar {
             name: "device",
             value: doc.root_ref(),
+            schema: Some(schema),
         }];
         let ctx = EvalContext::new(self.empty_self.root_ref(), None).with_extra_vars(&vars);
         self.scratch.reset();
         match prog.eval_with_context(&ctx, &mut self.scratch) {
             Ok(outcome) => match outcome.value {
                 EvalValue::Bool(b) => Ok(b),
-                _ => Ok(false),
+                other => Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "CEL selector {expr:?} on device {}/{}/{} returned non-boolean {other:?}",
+                        device.driver, device.pool, device.device.name
+                    ),
+                )),
             },
-            // Missing domain/attribute on a non-matching device evaluates to
-            // non-match (false) cleanly.
-            Err(_) => Ok(false),
+            Err(e) => Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "CEL runtime error evaluating {expr:?} on device {}/{}/{}: {e}",
+                    device.driver, device.pool, device.device.name
+                ),
+            )),
         }
     }
 }
@@ -382,14 +478,19 @@ fn write_attr_json(val: &DraAttributeValue, out: &mut Vec<u8>) {
 }
 
 /// Scheduler-side DRA state (informer-fed kernel [`DraState`] + raw API
-/// objects for `ResourceClaim` PreBind status updates).
+/// objects for `ResourceClaim` PreBind writes and allocation config).
 #[derive(Debug)]
 pub struct DraControllerState {
     options: DraOptions,
     core: DraState,
+    raw_classes: HashMap<String, Arc<DeviceClass>>,
     raw_claims: HashMap<String, Arc<ResourceClaim>>,
     templates: HashMap<String, Arc<ResourceClaimTemplate>>,
     rv: DraRv,
+}
+
+fn claim_rv(c: &ResourceClaim) -> u64 {
+    c.metadata.resource_version.parse().unwrap_or(0)
 }
 
 impl DraControllerState {
@@ -399,6 +500,7 @@ impl DraControllerState {
         Self {
             options,
             core: DraState::new(),
+            raw_classes: HashMap::new(),
             raw_claims: HashMap::new(),
             templates: HashMap::new(),
             rv: DraRv::default(),
@@ -450,8 +552,11 @@ impl DraControllerState {
             DraEvent::DeviceClass(e) => {
                 let (o, del) = split_event(e);
                 if del {
+                    self.raw_classes.remove(&o.0.metadata.name);
                     self.core.remove_device_class(&o.0.metadata.name);
                 } else {
+                    self.raw_classes
+                        .insert(o.0.metadata.name.clone(), Arc::new(o.0.clone()));
                     self.core.upsert_device_class(device_class_to_input(&o.0));
                 }
                 ClusterEvent::DEVICE_CLASS_CHANGE
@@ -473,7 +578,14 @@ impl DraControllerState {
                     self.raw_claims.remove(&key);
                     self.core.remove_resource_claim(&key);
                 } else {
-                    self.raw_claims.insert(key, Arc::new(o.0.clone()));
+                    // Never regress the raw snapshot below a newer object this
+                    // scheduler wrote itself (same UID).
+                    let newer_raw = self.raw_claims.get(&key).is_some_and(|r| {
+                        r.metadata.uid == o.0.metadata.uid && claim_rv(r) > claim_rv(&o.0)
+                    });
+                    if !newer_raw {
+                        self.raw_claims.insert(key, Arc::new(o.0.clone()));
+                    }
                     self.core
                         .upsert_resource_claim(resource_claim_to_input(&o.0));
                 }
@@ -492,9 +604,19 @@ impl DraControllerState {
         }
     }
 
-    /// Resolves `pod.spec.resourceClaims` into concrete `ResourceClaim` keys,
-    /// handling both `resourceClaimName` and `resourceClaimTemplateName` (via
-    /// `pod.status.resourceClaimStatuses` or ownerReference lookup).
+    /// Resolves `pod.spec.resourceClaims` into concrete `ResourceClaim` keys.
+    ///
+    /// * `resourceClaimName`: used as is.
+    /// * `resourceClaimTemplateName`: `pod.status.resourceClaimStatuses`
+    ///   (exact `name` match; an entry without `resourceClaimName` means no
+    ///   claim is needed), else a claim in the namespace **controller-owned**
+    ///   by this pod whose `resource.kubernetes.io/pod-claim-name` annotation
+    ///   equals the entry name exactly — or, without that annotation, whose
+    ///   name is `<pod>-<entry>-<suffix>` with a dash-free suffix (so slot
+    ///   `gpu` never resolves `gpu-fast`'s claim).
+    ///
+    /// Template claims are then validated as controller-owned by the pod
+    /// **before** de-duplication ([`DraState::prefilter_pod`]).
     ///
     /// Returns `Ok(None)` when the pod declares no `resourceClaims`.
     pub fn prefilter_pod(&self, pod: &Pod) -> Result<Option<DraPodPreFilter>, FailReason> {
@@ -504,7 +626,6 @@ impl DraControllerState {
         let ns = &pod.metadata.namespace;
         let pod_uid = &pod.metadata.uid;
         let mut refs = Vec::with_capacity(pod.spec.resource_claims.len());
-
         for rc in &pod.spec.resource_claims {
             if let Some(claim_name) = rc.resource_claim_name.as_deref() {
                 if claim_name.is_empty() {
@@ -515,71 +636,84 @@ impl DraControllerState {
                     claim_key: format!("{ns}/{claim_name}"),
                     from_template: false,
                 });
-            } else if let Some(tpl_name) = rc.resource_claim_template_name.as_deref() {
-                if tpl_name.is_empty() {
-                    return Err(FailReason::DraClaimNotFound);
-                }
-                // 1. Primary upstream path: `pod.status.resourceClaimStatuses`.
-                let status_name = pod
-                    .status
-                    .resource_claim_statuses
-                    .iter()
-                    .find(|s| s.name == rc.name)
-                    .and_then(|s| s.resource_claim_name.as_deref())
-                    .filter(|s| !s.is_empty());
-
-                let resolved_name = if let Some(name) = status_name {
-                    Some(name.to_owned())
-                } else {
-                    // 2. Fallback: find a claim in `ns` owned by this pod UID
-                    //    matching `pod-claim-name` annotation or `<pod>-<claim>-` prefix.
-                    let prefix = format!("{}-{}-", pod.metadata.name, rc.name);
-                    self.raw_claims.values().find_map(|c| {
-                        if c.metadata.namespace != *ns {
-                            return None;
-                        }
-                        let owned_by_pod = !pod_uid.is_empty()
-                            && c.metadata
-                                .owner_references
-                                .iter()
-                                .any(|r| r.kind == "Pod" && r.uid == *pod_uid);
-                        if !owned_by_pod {
-                            return None;
-                        }
-                        let ann_match = c
-                            .metadata
-                            .annotations
-                            .as_ref()
-                            .and_then(|a| a.get(POD_CLAIM_NAME_ANNOTATION))
-                            .is_some_and(|v| v == &rc.name);
-                        if ann_match || c.metadata.name.starts_with(&prefix) {
-                            Some(c.metadata.name.clone())
-                        } else {
-                            None
-                        }
-                    })
-                };
-
-                let Some(claim_name) = resolved_name else {
-                    return Err(FailReason::DraClaimNotFound);
-                };
-                refs.push(PodDraClaimRef {
-                    pod_claim_name: rc.name.clone(),
-                    claim_key: format!("{ns}/{claim_name}"),
-                    from_template: true,
-                });
-            } else {
+                continue;
+            }
+            let Some(tpl) = rc.resource_claim_template_name.as_deref() else {
+                return Err(FailReason::DraClaimNotFound);
+            };
+            if tpl.is_empty() {
                 return Err(FailReason::DraClaimNotFound);
             }
+            let status = pod
+                .status
+                .resource_claim_statuses
+                .iter()
+                .find(|s| s.name == rc.name);
+            let claim_name = match status {
+                Some(s) => match s.resource_claim_name.as_deref() {
+                    Some(n) if !n.is_empty() => n.to_owned(),
+                    // The controller decided no claim is needed.
+                    _ => continue,
+                },
+                None => self
+                    .find_template_claim(pod, &rc.name)
+                    .ok_or(FailReason::DraClaimNotFound)?,
+            };
+            refs.push(PodDraClaimRef {
+                pod_claim_name: rc.name.clone(),
+                claim_key: format!("{ns}/{claim_name}"),
+                from_template: true,
+            });
         }
-
+        if refs.is_empty() {
+            return Ok(None);
+        }
         let pf = self.core.prefilter_pod(pod_uid, &refs)?;
         Ok(Some(pf))
     }
 
+    fn find_template_claim(&self, pod: &Pod, slot: &str) -> Option<String> {
+        let ns = &pod.metadata.namespace;
+        let pod_uid = &pod.metadata.uid;
+        if pod_uid.is_empty() {
+            return None;
+        }
+        let prefix = format!("{}-{}-", pod.metadata.name, slot);
+        let mut found: Vec<&str> = self
+            .raw_claims
+            .values()
+            .filter(|c| {
+                c.metadata.namespace == *ns && controller_pod_uid(&c.metadata) == Some(pod_uid)
+            })
+            .filter(|c| {
+                match c
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(POD_CLAIM_NAME_ANNOTATION))
+                {
+                    Some(v) => v == slot,
+                    None => c
+                        .metadata
+                        .name
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rest| !rest.is_empty() && !rest.contains('-')),
+                }
+            })
+            .map(|c| c.metadata.name.as_str())
+            .collect();
+        found.sort_unstable();
+        found.first().map(|s| (*s).to_owned())
+    }
+
     /// Reserves `plan` in memory under `(pod_uid, attempt)` and builds the
-    /// [`DraPreBindPlan`] carrying the raw `ResourceClaim`s (with their current
-    /// `resourceVersion` preconditions) to persist in PreBind.
+    /// [`DraPreBindPlan`] carrying the raw `ResourceClaim`s (with their
+    /// current `resourceVersion` preconditions) plus the allocation
+    /// configuration (`DeviceClass` then claim config) to persist in PreBind.
+    ///
+    /// # Errors
+    ///
+    /// A claim disappeared or a concurrent reservation took its devices.
     pub fn reserve(
         &mut self,
         pod: &Pod,
@@ -598,9 +732,11 @@ impl DraControllerState {
             let Some(raw) = self.raw_claims.get(key) else {
                 return Err(format!("resource claim {key} disappeared before Reserve"));
             };
+            let config = self.allocation_config(raw, alloc);
             updates.push(DraClaimUpdate {
                 claim: Arc::clone(raw),
                 set_allocation: Some(alloc.clone()),
+                config,
             });
         }
         for key in &plan.existing_claims {
@@ -616,6 +752,7 @@ impl DraControllerState {
                 updates.push(DraClaimUpdate {
                     claim: Arc::clone(raw),
                     set_allocation: None,
+                    config: Vec::new(),
                 });
             }
         }
@@ -624,19 +761,143 @@ impl DraControllerState {
             .map_err(|e| e.to_string())?;
         Ok(DraPreBindPlan {
             node_name: plan.node_name.clone(),
+            log: Arc::new(Mutex::new(DraWriteLog {
+                consumer_uid: consumer.uid.clone(),
+                ..DraWriteLog::default()
+            })),
             consumer,
             updates,
         })
     }
 
-    /// Reverts in-memory DRA reservations for `(pod_uid, attempt)`.
-    pub fn unreserve(&mut self, pod_uid: &str, attempt: u64) -> bool {
-        self.core.unreserve(pod_uid, attempt)
+    /// Upstream allocator config: every `DeviceClass` config entry
+    /// (`FromClass`, scoped to the results allocated from that class) then
+    /// the claim's `spec.devices.config` (`FromClaim`).
+    fn allocation_config(
+        &self,
+        claim: &ResourceClaim,
+        alloc: &DraClaimAllocation,
+    ) -> Vec<DeviceAllocationConfiguration> {
+        let mut by_class: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for res in &alloc.results {
+            let (parent, sub) = match res.request.split_once('/') {
+                Some((p, s)) => (p, Some(s)),
+                None => (res.request.as_str(), None),
+            };
+            let Some(req) = claim
+                .spec
+                .devices
+                .requests
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|r| r.name == parent)
+            else {
+                continue;
+            };
+            let class = match (sub, req.exactly.as_deref()) {
+                (None, Some(ex)) => Some(ex.device_class_name.as_str()),
+                (Some(s), _) => req
+                    .first_available
+                    .iter()
+                    .find(|x| x.name == s)
+                    .map(|x| x.device_class_name.as_str()),
+                _ => None,
+            };
+            if let Some(c) = class {
+                let reqs = by_class.entry(c).or_default();
+                if !reqs.contains(&res.request) {
+                    reqs.push(res.request.clone());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (class, requests) in by_class {
+            let Some(dc) = self.raw_classes.get(class) else {
+                continue;
+            };
+            for cfg in &dc.spec.config {
+                out.push(DeviceAllocationConfiguration {
+                    source: "FromClass".to_owned(),
+                    requests: requests.clone(),
+                    device_configuration: cfg.device_configuration.clone(),
+                });
+            }
+        }
+        for cfg in &claim.spec.devices.config {
+            if cfg.requests.is_empty() {
+                out.push(DeviceAllocationConfiguration {
+                    source: "FromClaim".to_owned(),
+                    requests: Vec::new(),
+                    device_configuration: cfg.device_configuration.clone(),
+                });
+                continue;
+            }
+            let matched: Vec<String> = cfg
+                .requests
+                .iter()
+                .filter(|r| {
+                    alloc.results.iter().any(|res| {
+                        res.request == **r
+                            || res
+                                .request
+                                .split_once('/')
+                                .is_some_and(|(parent, _)| parent == r.as_str())
+                    })
+                })
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                out.push(DeviceAllocationConfiguration {
+                    source: "FromClaim".to_owned(),
+                    requests: matched,
+                    device_configuration: cfg.device_configuration.clone(),
+                });
+            }
+        }
+        out
     }
 
-    /// Confirms an in-memory DRA reservation once the Pod bind succeeded.
-    pub fn confirm_reservation(&mut self, pod_uid: &str, attempt: u64) {
-        self.core.confirm_reservation(pod_uid, attempt);
+    /// Releases the in-flight reservation of `(pod_uid, attempt)` when its
+    /// bind can no longer write (bind completion of any kind, or a failed
+    /// Reserve / assume). Every claim state the attempt persisted (forward
+    /// writes, reconciled reads and rollbacks) recorded in `log` keeps
+    /// overriding the informer view until the informer observes it, so the
+    /// devices can never be double-booked meanwhile. Returns `true` when
+    /// anything changed.
+    pub fn finish_attempt(&mut self, pod_uid: &str, attempt: u64, log: &DraWriteLog) -> bool {
+        let mut changed = false;
+        for entry in &log.entries {
+            let Some(last) = entry.last.as_ref() else {
+                continue;
+            };
+            let key = format!("{}/{}", last.metadata.namespace, last.metadata.name);
+            let rv = claim_rv(last);
+            let allocation = last.status.allocation.as_deref().map(allocation_from_api);
+            let reserved = last
+                .status
+                .reserved_for
+                .iter()
+                .map(|r| r.uid.clone())
+                .collect();
+            self.core
+                .record_persisted(&key, &last.metadata.uid, rv, allocation, reserved);
+            let replace_raw = self
+                .raw_claims
+                .get(&key)
+                .is_none_or(|r| r.metadata.uid == last.metadata.uid && claim_rv(r) < rv);
+            if replace_raw {
+                self.raw_claims.insert(key, Arc::clone(last));
+            }
+            changed = true;
+        }
+        changed | self.core.unreserve(pod_uid, attempt)
+    }
+
+    /// Reverts in-memory DRA reservations for `(pod_uid, attempt)` without a
+    /// write log (no PreBind ever ran).
+    pub fn unreserve(&mut self, pod_uid: &str, attempt: u64) -> bool {
+        self.core.unreserve(pod_uid, attempt)
     }
 
     /// Gets a cached `ResourceClaimTemplate` by `namespace/name`.
@@ -646,7 +907,15 @@ impl DraControllerState {
     }
 }
 
-/// One `ResourceClaim` status update to persist in PreBind.
+/// UID of the controlling `Pod` owner reference (`controller: true`).
+fn controller_pod_uid(meta: &ObjectMeta) -> Option<&String> {
+    meta.owner_references
+        .iter()
+        .find(|r| r.kind == "Pod" && r.controller == Some(true))
+        .map(|r| &r.uid)
+}
+
+/// One `ResourceClaim` write to persist in PreBind.
 #[derive(Clone, Debug)]
 pub struct DraClaimUpdate {
     /// Cached `ResourceClaim` snapshot (carries `metadata.resourceVersion`).
@@ -654,6 +923,80 @@ pub struct DraClaimUpdate {
     /// `Some` when PreBind must populate `status.allocation`; `None` when
     /// only appending the consumer to `status.reservedFor`.
     pub set_allocation: Option<DraClaimAllocation>,
+    /// `AllocationResult.devices.config` for `set_allocation`.
+    pub config: Vec<DeviceAllocationConfiguration>,
+}
+
+/// One claim this PreBind attempt touched, with the last server state it
+/// observed.
+#[derive(Clone, Debug, Default)]
+pub struct DraLogEntry {
+    /// `metadata.namespace`.
+    pub namespace: String,
+    /// `metadata.name`.
+    pub name: String,
+    /// `metadata.uid` the writes targeted.
+    pub uid: String,
+    /// The allocation this attempt wrote to `status.allocation`.
+    pub our_allocation: Option<DraClaimAllocation>,
+    /// This attempt added the delete-protection finalizer.
+    pub added_finalizer: bool,
+    /// This attempt added its consumer to `status.reservedFor`.
+    pub consumer_added: bool,
+    /// Last server object returned by a write / reconcile `GET`.
+    pub last: Option<Arc<ResourceClaim>>,
+}
+
+/// A claim write whose outcome is not known yet (issued, no response).
+#[derive(Clone, Debug, Default)]
+pub struct DraInFlightWrite {
+    /// `metadata.namespace`.
+    pub namespace: String,
+    /// `metadata.name`.
+    pub name: String,
+    /// `metadata.uid`.
+    pub uid: String,
+    /// The write sets this allocation.
+    pub allocation: Option<DraClaimAllocation>,
+    /// The write adds the finalizer (absent from the pre-write snapshot).
+    pub adds_finalizer: bool,
+}
+
+/// Record of every `ResourceClaim` write of one PreBind attempt, shared
+/// (`Arc<Mutex<_>>`) with the scheduler so it survives cancellation of the
+/// PreBind future; drives rollback and the post-bind assumption.
+#[derive(Clone, Debug, Default)]
+pub struct DraWriteLog {
+    /// Consumer (pod) UID written to `status.reservedFor`.
+    pub consumer_uid: String,
+    /// Claims touched, in write order.
+    pub entries: Vec<DraLogEntry>,
+    /// A write issued without a response yet.
+    pub in_flight: Option<DraInFlightWrite>,
+}
+
+impl DraWriteLog {
+    fn entry_mut(&mut self, ns: &str, name: &str, uid: &str) -> &mut DraLogEntry {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.namespace == ns && e.name == name && e.uid == uid);
+        let idx = match pos {
+            Some(i) => i,
+            None => {
+                self.entries.push(DraLogEntry {
+                    namespace: ns.to_owned(),
+                    name: name.to_owned(),
+                    uid: uid.to_owned(),
+                    ..DraLogEntry::default()
+                });
+                self.entries.len() - 1
+            }
+        };
+        // `idx` is in bounds by construction.
+        let len = self.entries.len();
+        &mut self.entries[idx.min(len - 1)]
+    }
 }
 
 /// Planned DRA PreBind work attached to a [`crate::BindRequest`].
@@ -663,18 +1006,41 @@ pub struct DraPreBindPlan {
     pub node_name: String,
     /// Consumer reference for the pod being bound.
     pub consumer: DraConsumerRef,
-    /// Claims to update via `resourceclaims/status` before `pods/binding`.
+    /// Claims to update before `pods/binding`.
     pub updates: Vec<DraClaimUpdate>,
+    /// Shared write log (outlives the cancellable PreBind future).
+    pub log: Arc<Mutex<DraWriteLog>>,
 }
 
-/// Record of claims actually written by [`bind_pod_dra`], used to roll back
-/// API state if a later claim write or `pods/binding` fails.
-#[derive(Clone, Debug, Default)]
-pub struct DraWrittenClaims {
-    /// Consumer reference written to `status.reservedFor`.
-    pub consumer_uid: String,
-    /// `(namespace, name, we_set_allocation)`.
-    pub entries: Vec<(String, String, bool)>,
+impl DraPreBindPlan {
+    /// Locks the write log (a poisoned lock still yields the data).
+    pub fn lock_log(&self) -> MutexGuard<'_, DraWriteLog> {
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Snapshot of the write log.
+    #[must_use]
+    pub fn log_snapshot(&self) -> DraWriteLog {
+        self.lock_log().clone()
+    }
+}
+
+/// Persistent per-scheduler DRA cycle resources (CEL evaluator + reusable
+/// solver scratch), lent to each cycle's [`DraFilter`].
+#[derive(Debug, Default)]
+pub struct DraCycleResources {
+    eval: DraCelEvaluator,
+    scratch: DraScratch,
+}
+
+impl DraCycleResources {
+    /// Fresh resources.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 /// Per-cycle kernel [`NodeExtension`] for `DynamicResources`.
@@ -682,33 +1048,76 @@ pub struct DraFilter<'a> {
     snap: &'a ClusterSnapshot,
     state: &'a DraControllerState,
     prefilter: &'a DraPodPreFilter,
-    eval: DraCelEvaluator,
-    /// `node_slot` -> planned allocation (memoized only on real scheduling
-    /// passes where `removed_pod_uids` is empty).
-    memo: BTreeMap<u32, Result<DraPodAllocationPlan, FailReason>>,
+    res: &'a mut DraCycleResources,
+    usage: DraUsage,
+    /// `node_slot` -> compact solution (normal Filter passes only).
+    memo: BTreeMap<u32, Result<DraNodeSolution, FailReason>>,
+    /// Normalization maximum of the feasible nodes' `firstAvailable` ranks.
+    max_rank: i64,
+    /// First selector-evaluation error (a scheduling error, not a non-match).
+    error: Option<String>,
 }
 
 impl<'a> DraFilter<'a> {
     /// Creates a DRA filter for one pod whose PreFilter produced `prefilter`.
-    #[must_use]
     pub fn new(
         snap: &'a ClusterSnapshot,
         state: &'a DraControllerState,
         prefilter: &'a DraPodPreFilter,
+        res: &'a mut DraCycleResources,
     ) -> Self {
+        res.eval.begin(state.core.generation());
+        res.scratch.begin_pod();
         Self {
             snap,
             state,
             prefilter,
-            eval: DraCelEvaluator::new(),
+            usage: state.core.usage(&[]),
+            res,
             memo: BTreeMap::new(),
+            max_rank: 0,
+            error: None,
         }
     }
 
-    /// Takes the memoized [`DraPodAllocationPlan`] for the chosen node.
+    /// The first CEL evaluation error hit during this cycle (the cycle must
+    /// then fail with a scheduling error).
     #[must_use]
-    pub fn take_plan(mut self, node: NodeId) -> Option<DraPodAllocationPlan> {
-        self.memo.remove(&node.index()).and_then(Result::ok)
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Materializes the [`DraPodAllocationPlan`] for the chosen node.
+    ///
+    /// # Errors
+    ///
+    /// The node was not feasible for DRA or the solution no longer matches.
+    pub fn take_plan(mut self, node: NodeId) -> Result<DraPodAllocationPlan, String> {
+        let sol = match self.memo.remove(&node.index()) {
+            Some(Ok(sol)) => sol,
+            Some(Err(r)) => return Err(r.message().to_owned()),
+            None => return Err("no DRA allocation computed for the selected node".to_owned()),
+        };
+        self.state
+            .core
+            .materialize(self.snap, node, self.prefilter, &sol)
+            .map_err(|e| match e {
+                DraAllocError::Unschedulable(r) => r.message().to_owned(),
+                DraAllocError::Eval(e) => e.to_string(),
+            })
+    }
+
+    fn verdict(&mut self, res: Result<i64, DraAllocError>) -> Result<i64, FailReason> {
+        match res {
+            Ok(rank) => Ok(rank),
+            Err(DraAllocError::Unschedulable(r)) => Err(r),
+            Err(DraAllocError::Eval(e)) => {
+                if self.error.is_none() {
+                    self.error = Some(e.to_string());
+                }
+                Err(FailReason::DraCannotAllocate)
+            }
+        }
     }
 }
 
@@ -718,56 +1127,113 @@ impl NodeExtension for DraFilter<'_> {
     }
 
     fn filter(&mut self, node: NodeId, _name: &str) -> ExtVerdict {
-        let snap = self.snap;
-        let state = self.state;
-        let pf = self.prefilter;
-        let eval = &mut self.eval;
-        let res = self
-            .memo
-            .entry(node.index())
-            .or_insert_with(|| state.core.allocate_for_node(snap, node, pf, &[], eval));
-        match res {
-            Ok(_) => ExtVerdict::PASS,
-            Err(reason) => ExtVerdict::fail(*reason),
+        if let Some(r) = self.memo.get(&node.index()) {
+            return match r {
+                Ok(_) => ExtVerdict::PASS,
+                Err(reason) => ExtVerdict::fail(*reason),
+            };
         }
+        let res = self.state.core.solve_node(
+            self.snap,
+            node,
+            self.prefilter,
+            &[],
+            &self.usage,
+            &mut self.res.eval,
+            &mut self.res.scratch,
+        );
+        let entry = match self.verdict(res) {
+            Ok(rank) => Ok(self.res.scratch.solution(rank)),
+            Err(r) => Err(r),
+        };
+        let verdict = match &entry {
+            Ok(_) => ExtVerdict::PASS,
+            Err(r) => ExtVerdict::fail(*r),
+        };
+        self.memo.insert(node.index(), entry);
+        verdict
     }
 
     fn filter_without_pods(
         &mut self,
         node: NodeId,
-        _name: &str,
+        name: &str,
         removed_pod_uids: &[&str],
     ) -> ExtVerdict {
         if removed_pod_uids.is_empty() {
-            return self.filter(node, _name);
+            return self.filter(node, name);
         }
-        match self.state.core.allocate_for_node(
+        let usage = self.state.core.usage(removed_pod_uids);
+        let res = self.state.core.solve_node(
             self.snap,
             node,
             self.prefilter,
             removed_pod_uids,
-            &mut self.eval,
-        ) {
+            &usage,
+            &mut self.res.eval,
+            &mut self.res.scratch,
+        );
+        match self.verdict(res) {
             Ok(_) => ExtVerdict::PASS,
-            Err(reason) => ExtVerdict::fail(reason),
+            Err(r) => ExtVerdict::fail(r),
         }
+    }
+
+    fn prepare_score(&mut self, feasible_node_indices: &[u32]) {
+        self.max_rank = feasible_node_indices
+            .iter()
+            .filter_map(|i| match self.memo.get(i) {
+                Some(Ok(sol)) => Some(sol.first_available_rank),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+    }
+
+    /// Upstream DRA prioritized-list scoring: nodes allocating earlier
+    /// `firstAvailable` alternatives score higher, normalized to `0..=100`
+    /// across the feasible nodes.
+    fn score(&mut self, node: NodeId, _name: &str) -> i64 {
+        if self.max_rank <= 0 {
+            return 0;
+        }
+        let rank = match self.memo.get(&node.index()) {
+            Some(Ok(sol)) => sol.first_available_rank,
+            _ => 0,
+        };
+        rank.saturating_mul(100) / self.max_rank * DRA_SCORE_WEIGHT
     }
 }
 
-/// Persists `plan`'s `ResourceClaim.status.allocation` and `status.reservedFor`
-/// updates (preserving each claim's `resourceVersion` precondition) before
-/// `pods/binding`. On any failure, rolls back every claim already written in
-/// this call so devices never leak.
+/// Persists `plan` before `pods/binding`: for a new allocation the
+/// delete-protection finalizer is added first (metadata update), then
+/// `status.allocation` (+ config) and `status.reservedFor` are written with
+/// the returned `resourceVersion`; `409 Conflict` refreshes the claim and
+/// retries (never across a claim-UID change or a foreign allocation).
+///
+/// Every write is recorded in `plan.log` **before** it is issued and after
+/// it completes, so the caller can reconcile and roll back with
+/// [`rollback_dra_claims`] after an error, a timeout or cancellation of this
+/// future (this function never rolls back itself).
+///
+/// # Errors
+///
+/// The first failed write (or `options.prebind_timeout` elapsing).
 pub async fn bind_pod_dra<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &DraPreBindPlan,
     options: DraOptions,
-) -> Result<DraWrittenClaims, String> {
+) -> Result<(), String> {
     let deadline = tokio::time::Instant::now()
         .checked_add(options.prebind_timeout)
         .unwrap_or_else(tokio::time::Instant::now);
-    let work = bind_pod_dra_inner(client, ctx, plan);
+    let work = async {
+        for u in &plan.updates {
+            Box::pin(write_claim(client, ctx, plan, u)).await?;
+        }
+        Ok(())
+    };
     match tokio::time::timeout_at(deadline, work).await {
         Ok(res) => res,
         Err(_) => {
@@ -776,33 +1242,160 @@ pub async fn bind_pod_dra<C: RkClient>(
     }
 }
 
-async fn bind_pod_dra_inner<C: RkClient>(
+fn write_definitely_rejected(e: &ClientError) -> bool {
+    e.is_conflict()
+        || e.is_not_found()
+        || e.is_forbidden()
+        || e.is_unauthorized()
+        || e.is_bad_request()
+        || e.is_invalid()
+}
+
+fn has_finalizer(c: &ResourceClaim) -> bool {
+    c.metadata
+        .finalizers
+        .iter()
+        .any(|f| f == DELETE_PROTECTION_FINALIZER)
+}
+
+fn claim_target(c: &ResourceClaim) -> (String, String, String) {
+    (
+        c.metadata.namespace.clone(),
+        c.metadata.name.clone(),
+        c.metadata.uid.clone(),
+    )
+}
+
+async fn get_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ns: &str,
+    name: &str,
+) -> Result<ResourceClaim, ClientError> {
+    client
+        .get_typed::<ResourceClaimObject>(
+            ctx,
+            NamespaceScope::namespaced(ns),
+            name,
+            &GetOptions::default(),
+        )
+        .await
+        .map(|o| o.0)
+}
+
+fn record_in_flight(plan: &DraPreBindPlan, c: &ResourceClaim, w: DraInFlightWrite) {
+    let (ns, name, uid) = claim_target(c);
+    plan.lock_log().in_flight = Some(DraInFlightWrite {
+        namespace: ns,
+        name,
+        uid,
+        ..w
+    });
+}
+
+fn record_written(
+    plan: &DraPreBindPlan,
+    written: &ResourceClaim,
+    f: impl FnOnce(&mut DraLogEntry),
+) {
+    let (ns, name, uid) = claim_target(written);
+    let mut log = plan.lock_log();
+    log.in_flight = None;
+    let e = log.entry_mut(&ns, &name, &uid);
+    f(e);
+    e.last = Some(Arc::new(written.clone()));
+}
+
+#[allow(clippy::too_many_lines)]
+async fn write_claim<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &DraPreBindPlan,
-) -> Result<DraWrittenClaims, String> {
-    let mut written = DraWrittenClaims {
-        consumer_uid: plan.consumer.uid.clone(),
-        entries: Vec::with_capacity(plan.updates.len()),
-    };
+    u: &DraClaimUpdate,
+) -> Result<(), String> {
+    let ns = u.claim.metadata.namespace.as_str();
+    let name = u.claim.metadata.name.as_str();
+    let uid = u.claim.metadata.uid.as_str();
     let opts = UpdateOptions::default();
-
-    for u in &plan.updates {
-        let mut updated = (*u.claim).clone();
-        let we_set_alloc = if let Some(alloc) = &u.set_allocation {
-            updated.status.allocation = Some(Box::new(allocation_to_api(alloc, SystemTime::now())));
-            true
-        } else {
-            false
-        };
-        if !updated
+    let fail = |what: &str, e: &ClientError| {
+        format!("updating ResourceClaim {ns}/{name} {what}: {}", e.message())
+    };
+    let mut current: ResourceClaim = (*u.claim).clone();
+    for _ in 0..CLAIM_WRITE_ATTEMPTS {
+        if current.metadata.uid != uid {
+            return Err(format!(
+                "ResourceClaim {ns}/{name} was replaced (UID {} != {uid})",
+                current.metadata.uid
+            ));
+        }
+        if current.metadata.deletion_timestamp.is_some() {
+            return Err(format!("ResourceClaim {ns}/{name} is being deleted"));
+        }
+        let consumer_present = current
             .status
             .reserved_for
             .iter()
-            .any(|r| r.uid == plan.consumer.uid)
-        {
-            updated
-                .status
+            .any(|r| r.uid == plan.consumer.uid);
+        if let Some(alloc) = &u.set_allocation {
+            if let Some(existing) = current.status.allocation.as_deref() {
+                if allocation_from_api(existing).same_devices(alloc) && consumer_present {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "ResourceClaim {ns}/{name} was allocated concurrently"
+                ));
+            }
+            if !has_finalizer(&current) {
+                let mut upd = current.clone();
+                upd.metadata
+                    .finalizers
+                    .push(DELETE_PROTECTION_FINALIZER.to_owned());
+                record_in_flight(
+                    plan,
+                    &current,
+                    DraInFlightWrite {
+                        adds_finalizer: true,
+                        ..DraInFlightWrite::default()
+                    },
+                );
+                match client
+                    .update_typed(ctx, &ResourceClaimObject(upd), &opts)
+                    .await
+                {
+                    Ok(o) => {
+                        record_written(plan, &o.0, |e| e.added_finalizer = true);
+                        current = o.0;
+                    }
+                    Err(e) if e.is_conflict() => {
+                        plan.lock_log().in_flight = None;
+                        current = get_claim(client, ctx, ns, name)
+                            .await
+                            .map_err(|g| fail("(refresh)", &g))?;
+                        continue;
+                    }
+                    Err(e) => {
+                        if write_definitely_rejected(&e) {
+                            plan.lock_log().in_flight = None;
+                        }
+                        return Err(fail("finalizer", &e));
+                    }
+                }
+            }
+        } else if consumer_present {
+            return Ok(());
+        } else if current.status.allocation.is_none() {
+            return Err(format!("ResourceClaim {ns}/{name} is no longer allocated"));
+        }
+        let mut upd = current.clone();
+        if let Some(alloc) = &u.set_allocation {
+            upd.status.allocation = Some(Box::new(allocation_to_api(
+                alloc,
+                &u.config,
+                SystemTime::now(),
+            )));
+        }
+        if !consumer_present {
+            upd.status
                 .reserved_for
                 .push(ResourceClaimConsumerReference {
                     api_group: plan.consumer.api_group.clone(),
@@ -811,61 +1404,157 @@ async fn bind_pod_dra_inner<C: RkClient>(
                     uid: plan.consumer.uid.clone(),
                 });
         }
-        let obj = ResourceClaimObject(updated);
-        if let Err(e) = client.update_status(ctx, &obj, &opts).await {
-            // Roll back any claims we already mutated in this PreBind.
-            rollback_dra_claims(client, ctx, &written).await;
-            return Err(format!(
-                "updating ResourceClaim {}/{} status: {}",
-                u.claim.metadata.namespace,
-                u.claim.metadata.name,
-                e.message()
-            ));
+        record_in_flight(
+            plan,
+            &current,
+            DraInFlightWrite {
+                allocation: u.set_allocation.clone(),
+                ..DraInFlightWrite::default()
+            },
+        );
+        match client
+            .update_status(ctx, &ResourceClaimObject(upd), &opts)
+            .await
+        {
+            Ok(o) => {
+                record_written(plan, &o.0, |e| {
+                    e.consumer_added = true;
+                    if u.set_allocation.is_some() {
+                        e.our_allocation.clone_from(&u.set_allocation);
+                    }
+                });
+                return Ok(());
+            }
+            Err(e) if e.is_conflict() => {
+                plan.lock_log().in_flight = None;
+                current = get_claim(client, ctx, ns, name)
+                    .await
+                    .map_err(|g| fail("(refresh)", &g))?;
+            }
+            Err(e) => {
+                if write_definitely_rejected(&e) {
+                    plan.lock_log().in_flight = None;
+                }
+                return Err(fail("status", &e));
+            }
         }
-        written.entries.push((
-            u.claim.metadata.namespace.clone(),
-            u.claim.metadata.name.clone(),
-            we_set_alloc,
-        ));
     }
-
-    Ok(written)
+    Err(format!(
+        "updating ResourceClaim {ns}/{name}: too many conflicts"
+    ))
 }
 
-/// Best-effort API rollback after a partial DRA PreBind failure or a definite
-/// `pods/binding` failure: removes `written.consumer_uid` from each claim's
-/// `status.reservedFor` and clears `status.allocation` when this attempt set
-/// it and no consumers remain.
+/// Rolls back every claim write recorded in `plan.log` (after a PreBind
+/// error, timeout or cancellation, or a definite `pods/binding` failure):
+///
+/// 1. A write still in flight is reconciled with a fresh `GET` (did our
+///    consumer / allocation / finalizer land?).
+/// 2. For each touched claim (fresh `GET`, same UID only — a replacement
+///    claim is never modified): remove **only** this pod's `reservedFor`
+///    entry; clear `status.allocation` only when this attempt wrote exactly
+///    that allocation and no other consumer remains; remove the finalizer
+///    only when this attempt added it and the claim is no longer allocated.
+///    `409 Conflict` re-reads and retries.
+///
+/// Every resulting server state is recorded in the log (for
+/// [`DraControllerState::finish_attempt`]). Best effort, bounded by
+/// `options.prebind_timeout`.
 pub async fn rollback_dra_claims<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
-    written: &DraWrittenClaims,
+    plan: &DraPreBindPlan,
+    options: DraOptions,
 ) {
-    let get_opts = GetOptions::default();
-    let upd_opts = UpdateOptions::default();
-    for (ns, name, we_set_alloc) in &written.entries {
-        let Ok(mut current) = client
-            .get_typed::<ResourceClaimObject>(ctx, NamespaceScope::namespaced(ns), name, &get_opts)
-            .await
-        else {
-            continue;
-        };
-        let before_len = current.0.status.reserved_for.len();
-        current
-            .0
-            .status
-            .reserved_for
-            .retain(|r| r.uid != written.consumer_uid);
-        let mut changed = current.0.status.reserved_for.len() != before_len;
-        if *we_set_alloc
-            && current.0.status.reserved_for.is_empty()
-            && current.0.status.allocation.is_some()
-        {
-            current.0.status.allocation = None;
-            changed = true;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(options.prebind_timeout)
+        .unwrap_or_else(tokio::time::Instant::now);
+    drop(tokio::time::timeout_at(deadline, Box::pin(rollback_inner(client, ctx, plan))).await);
+}
+
+async fn rollback_inner<C: RkClient>(client: &C, ctx: &RequestContext, plan: &DraPreBindPlan) {
+    let consumer = plan.consumer.uid.clone();
+    let in_flight = plan.lock_log().in_flight.take();
+    if let Some(f) = in_flight {
+        if let Ok(c) = get_claim(client, ctx, &f.namespace, &f.name).await {
+            if c.metadata.uid == f.uid {
+                let snapshot_had_finalizer = plan
+                    .updates
+                    .iter()
+                    .find(|u| u.claim.metadata.uid == f.uid)
+                    .is_some_and(|u| has_finalizer(&u.claim));
+                record_written(plan, &c, |e| {
+                    if c.status.reserved_for.iter().any(|r| r.uid == consumer) {
+                        e.consumer_added = true;
+                    }
+                    if let (Some(ours), Some(cur)) =
+                        (f.allocation.as_ref(), c.status.allocation.as_deref())
+                    {
+                        if allocation_from_api(cur).same_devices(ours) {
+                            e.our_allocation = Some(ours.clone());
+                        }
+                    }
+                    if f.adds_finalizer && has_finalizer(&c) && !snapshot_had_finalizer {
+                        e.added_finalizer = true;
+                    }
+                });
+            }
         }
-        if changed {
-            drop(client.update_status(ctx, &current, &upd_opts).await);
+    }
+    let entries = plan.lock_log().entries.clone();
+    let opts = UpdateOptions::default();
+    for entry in entries {
+        for _ in 0..CLAIM_WRITE_ATTEMPTS {
+            let Ok(mut c) = get_claim(client, ctx, &entry.namespace, &entry.name).await else {
+                break;
+            };
+            if c.metadata.uid != entry.uid {
+                break;
+            }
+            let mut upd = c.clone();
+            let mut changed = false;
+            if entry.consumer_added {
+                let before = upd.status.reserved_for.len();
+                upd.status.reserved_for.retain(|r| r.uid != consumer);
+                changed |= upd.status.reserved_for.len() != before;
+            }
+            let ours = entry.our_allocation.as_ref().is_some_and(|a| {
+                upd.status
+                    .allocation
+                    .as_deref()
+                    .is_some_and(|cur| allocation_from_api(cur).same_devices(a))
+            });
+            if ours && upd.status.reserved_for.is_empty() {
+                upd.status.allocation = None;
+                changed = true;
+            }
+            if changed {
+                match client
+                    .update_status(ctx, &ResourceClaimObject(upd), &opts)
+                    .await
+                {
+                    Ok(o) => {
+                        record_written(plan, &o.0, |_| {});
+                        c = o.0;
+                    }
+                    Err(e) if e.is_conflict() => continue,
+                    Err(_) => break,
+                }
+            }
+            if entry.added_finalizer && c.status.allocation.is_none() && has_finalizer(&c) {
+                let mut upd = c.clone();
+                upd.metadata
+                    .finalizers
+                    .retain(|f| f != DELETE_PROTECTION_FINALIZER);
+                match client
+                    .update_typed(ctx, &ResourceClaimObject(upd), &opts)
+                    .await
+                {
+                    Ok(o) => record_written(plan, &o.0, |_| {}),
+                    Err(e) if e.is_conflict() => continue,
+                    Err(_) => {}
+                }
+            }
+            break;
         }
     }
 }
@@ -921,6 +1610,48 @@ pub fn resource_slice_to_input(rs: &ResourceSlice) -> ResourceSliceInput {
     }
 }
 
+/// Exact nano-units of a quantity (saturating out-of-range magnitudes).
+#[must_use]
+pub fn quantity_nanos(q: &Quantity) -> i128 {
+    match q.as_nanos_i128() {
+        Some(n) => n,
+        None if q.as_str().starts_with('-') => i128::MIN,
+        None => i128::MAX,
+    }
+}
+
+/// Canonical `Quantity` for an exact nano-unit amount (`2`, `500m`, `3u`,
+/// `7n`).
+#[must_use]
+pub fn nanos_quantity(n: i128) -> Quantity {
+    let s = if n % NANO == 0 {
+        format!("{}", n / NANO)
+    } else if n % 1_000_000 == 0 {
+        format!("{}m", n / 1_000_000)
+    } else if n % 1_000 == 0 {
+        format!("{}u", n / 1_000)
+    } else {
+        format!("{n}n")
+    };
+    Quantity::parse(&s).unwrap_or_default()
+}
+
+fn request_policy_to_input(p: &CapacityRequestPolicy) -> DraRequestPolicy {
+    let mut valid_values: Vec<i128> = p.valid_values.iter().map(quantity_nanos).collect();
+    valid_values.sort_unstable();
+    DraRequestPolicy {
+        default: p.default.as_ref().map(quantity_nanos),
+        valid_values,
+        valid_range: p.valid_range.as_deref().and_then(|r| {
+            r.min.as_ref().map(|min| DraValidRange {
+                min: quantity_nanos(min),
+                max: r.max.as_ref().map(quantity_nanos),
+                step: r.step.as_ref().map(quantity_nanos),
+            })
+        }),
+    }
+}
+
 fn device_to_input(d: &Device) -> DraDeviceInput {
     let attributes = d
         .attributes
@@ -931,14 +1662,20 @@ fn device_to_input(d: &Device) -> DraDeviceInput {
                 .collect()
         })
         .unwrap_or_default();
-    let mut capacity_milli = Vec::new();
-    let mut capacity_raw = Vec::new();
-    if let Some(m) = &d.capacity {
-        for (k, cap) in m {
-            capacity_milli.push((k.clone(), quantity_milli(&cap.value)));
-            capacity_raw.push((k.clone(), cap.value.as_str().to_owned()));
-        }
-    }
+    let capacity = d
+        .capacity
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .map(|(k, cap)| DraCapacity {
+                    name: k.clone(),
+                    value: quantity_nanos(&cap.value),
+                    raw: cap.value.as_str().to_owned(),
+                    request_policy: cap.request_policy.as_deref().map(request_policy_to_input),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let taints = d
         .taints
         .iter()
@@ -958,14 +1695,15 @@ fn device_to_input(d: &Device) -> DraDeviceInput {
     DraDeviceInput {
         name: d.name.clone(),
         attributes,
-        capacity_milli,
-        capacity_raw,
+        capacity,
         allow_multiple_allocations: d.allow_multiple_allocations == Some(true),
         taints,
         node_name: d.node_name.clone(),
         node_selector,
         all_nodes: d.all_nodes,
         binds_to_node: d.binds_to_node == Some(true),
+        binding_conditions: d.binding_conditions.clone(),
+        binding_failure_conditions: d.binding_failure_conditions.clone(),
     }
 }
 
@@ -1000,12 +1738,7 @@ fn attr_to_input(a: &DeviceAttribute) -> Option<DraAttributeValue> {
 /// Translates a `resource.k8s.io/v1` `ResourceClaim` into [`ResourceClaimInput`].
 #[must_use]
 pub fn resource_claim_to_input(rc: &ResourceClaim) -> ResourceClaimInput {
-    let owner_pod_uid = rc
-        .metadata
-        .owner_references
-        .iter()
-        .find(|r| r.kind == "Pod")
-        .map(|r| r.uid.clone());
+    let owner_pod_uid = controller_pod_uid(&rc.metadata).cloned();
     let requests = rc
         .spec
         .devices
@@ -1066,7 +1799,7 @@ fn request_to_input(r: &DeviceRequest) -> Option<DraRequestInput> {
             .and_then(|c| c.requests.as_ref())
             .map(|m| {
                 m.iter()
-                    .map(|(k, q)| (k.clone(), quantity_milli(q)))
+                    .map(|(k, q)| (k.clone(), quantity_nanos(q)))
                     .collect()
             })
             .unwrap_or_default();
@@ -1082,16 +1815,7 @@ fn request_to_input(r: &DeviceRequest) -> Option<DraRequestInput> {
                     .collect(),
                 allocation_mode: allocation_mode_from_str(&ex.allocation_mode, ex.count),
                 admin_access: ex.admin_access == Some(true),
-                tolerations: ex
-                    .tolerations
-                    .iter()
-                    .map(|t| DraDeviceToleration {
-                        key: t.key.clone(),
-                        operator: t.operator.clone(),
-                        value: t.value.clone(),
-                        effect: t.effect.clone(),
-                    })
-                    .collect(),
+                tolerations: ex.tolerations.iter().map(toleration_from_api).collect(),
                 capacity_requests,
             }),
         });
@@ -1113,7 +1837,7 @@ fn sub_request_to_input(s: &DeviceSubRequest) -> DraSubRequestInput {
         .and_then(|c| c.requests.as_ref())
         .map(|m| {
             m.iter()
-                .map(|(k, q)| (k.clone(), quantity_milli(q)))
+                .map(|(k, q)| (k.clone(), quantity_nanos(q)))
                 .collect()
         })
         .unwrap_or_default();
@@ -1127,16 +1851,7 @@ fn sub_request_to_input(s: &DeviceSubRequest) -> DraSubRequestInput {
             .collect(),
         allocation_mode: allocation_mode_from_str(&s.allocation_mode, s.count),
         admin_access: false,
-        tolerations: s
-            .tolerations
-            .iter()
-            .map(|t| DraDeviceToleration {
-                key: t.key.clone(),
-                operator: t.operator.clone(),
-                value: t.value.clone(),
-                effect: t.effect.clone(),
-            })
-            .collect(),
+        tolerations: s.tolerations.iter().map(toleration_from_api).collect(),
         capacity_requests,
     }
 }
@@ -1149,7 +1864,29 @@ fn constraint_to_input(c: &DeviceConstraint) -> DraConstraintInput {
     }
 }
 
-fn allocation_from_api(a: &AllocationResult) -> DraClaimAllocation {
+fn toleration_from_api(t: &DeviceToleration) -> DraDeviceToleration {
+    DraDeviceToleration {
+        key: t.key.clone(),
+        operator: t.operator.clone(),
+        value: t.value.clone(),
+        effect: t.effect.clone(),
+        toleration_seconds: t.toleration_seconds,
+    }
+}
+
+fn toleration_to_api(t: &DraDeviceToleration) -> DeviceToleration {
+    DeviceToleration {
+        key: t.key.clone(),
+        operator: t.operator.clone(),
+        value: t.value.clone(),
+        effect: t.effect.clone(),
+        toleration_seconds: t.toleration_seconds,
+    }
+}
+
+/// Translates a persisted `AllocationResult` into [`DraClaimAllocation`].
+#[must_use]
+pub fn allocation_from_api(a: &AllocationResult) -> DraClaimAllocation {
     let results = a
         .devices
         .results
@@ -1160,7 +1897,19 @@ fn allocation_from_api(a: &AllocationResult) -> DraClaimAllocation {
             pool: r.pool.clone(),
             device: r.device.clone(),
             admin_access: r.admin_access == Some(true),
-            share_id: r.share_id.clone(),
+            share_id: r.share_id.as_deref().map(str::to_ascii_lowercase),
+            consumed_capacity: r
+                .consumed_capacity
+                .as_ref()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, q)| (k.clone(), quantity_nanos(q)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            tolerations: r.tolerations.iter().map(toleration_from_api).collect(),
+            binding_conditions: r.binding_conditions.clone(),
+            binding_failure_conditions: r.binding_failure_conditions.clone(),
         })
         .collect();
     let node_selector = a.node_selector.as_deref().map(|ns| {
@@ -1176,7 +1925,14 @@ fn allocation_from_api(a: &AllocationResult) -> DraClaimAllocation {
     }
 }
 
-fn allocation_to_api(a: &DraClaimAllocation, now: SystemTime) -> AllocationResult {
+/// Translates a computed allocation (+ its device config) into the API
+/// `AllocationResult` persisted by PreBind.
+#[must_use]
+pub fn allocation_to_api(
+    a: &DraClaimAllocation,
+    config: &[DeviceAllocationConfiguration],
+    now: SystemTime,
+) -> AllocationResult {
     let results = a
         .results
         .iter()
@@ -1186,7 +1942,16 @@ fn allocation_to_api(a: &DraClaimAllocation, now: SystemTime) -> AllocationResul
             pool: r.pool.clone(),
             device: r.device.clone(),
             admin_access: r.admin_access.then_some(true),
-            share_id: r.share_id.clone(),
+            share_id: r.share_id.as_deref().map(str::to_ascii_lowercase),
+            consumed_capacity: (!r.consumed_capacity.is_empty()).then(|| {
+                r.consumed_capacity
+                    .iter()
+                    .map(|(k, n)| (k.clone(), nanos_quantity(*n)))
+                    .collect()
+            }),
+            tolerations: r.tolerations.iter().map(toleration_to_api).collect(),
+            binding_conditions: r.binding_conditions.clone(),
+            binding_failure_conditions: r.binding_failure_conditions.clone(),
             ..DeviceRequestAllocationResult::default()
         })
         .collect();
@@ -1198,7 +1963,7 @@ fn allocation_to_api(a: &DraClaimAllocation, now: SystemTime) -> AllocationResul
     AllocationResult {
         devices: DeviceAllocationResult {
             results,
-            config: Vec::new(),
+            config: config.to_vec(),
         },
         node_selector,
         allocation_timestamp: Some(Time::from_system_time(now)),

@@ -722,6 +722,22 @@ where
         self
     }
 
+    /// Serves `resource.k8s.io/v1` `resourceclaims` (off by default: the
+    /// built-in Phase-1 catalog is unchanged unless enabled), the
+    /// persistence target of the scheduler's `DynamicResources` PreBind
+    /// (allocation, `reservedFor` and the delete-protection finalizer).
+    #[must_use]
+    pub fn with_dynamic_resources(mut self) -> Self {
+        self.dynamic_resources = true;
+        let v = VersionInfo {
+            version: registry::RESOURCECLAIMS.version.to_owned(),
+            resources: vec![builtin_resource(&registry::RESOURCECLAIMS)],
+        };
+        let group = registry::RESOURCECLAIMS.group;
+        self.catalog.install(group, group_priority(group), &v);
+        self
+    }
+
     /// Whether the aggregation layer is enabled.
     #[must_use]
     pub fn aggregation_enabled(&self) -> bool {
