@@ -36,7 +36,7 @@ use crate::auth::{
     peek_bound_claims,
 };
 use crate::error::{ApiError, ApiResult, gr};
-use crate::pipeline::{ApiPipeline, WriteOpts};
+use crate::pipeline::{ApiPipeline, TokenReviewer, WriteOpts};
 use crate::rest::{
     RestReply, RestRequest, decode_body_for_review, message_reply_for_review, negotiate_for_review,
     with_warnings_for_review,
@@ -321,14 +321,18 @@ where
                 if review.spec.token.is_empty() {
                     return Err(empty_token_review_error());
                 }
-                let mut out = if let Some(reviewer) = self.token_reviewer() {
-                    if let Some(fut) = reviewer.review_token(&review) {
-                        fut.await?
-                    } else {
-                        self.evaluate_token_review_fallback(review).await?
+                let mut out = match self.token_reviewer() {
+                    TokenReviewer::Live(reviewer) => {
+                        if let Some(fut) = reviewer.review_token(&review) {
+                            fut.await?
+                        } else {
+                            self.evaluate_token_review_fallback(review).await?
+                        }
                     }
-                } else {
-                    self.evaluate_token_review_fallback(review).await?
+                    TokenReviewer::Unset => self.evaluate_token_review_fallback(review).await?,
+                    TokenReviewer::Dropped => {
+                        return Err(ApiError::unavailable("token reviewer is unavailable"));
+                    }
                 };
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
@@ -1838,6 +1842,7 @@ mod tests {
             fail_next_write: Arc<AtomicBool>,
             conflict_next_write: Arc<AtomicBool>,
             delete_committed: Arc<Notify>,
+            release_delete: Arc<Notify>,
         }
 
         impl rk_store_api::KvStore for AsyncCommitCancelStore {
@@ -1894,15 +1899,16 @@ mod tests {
                 }
                 if self.hang_next_delete.swap(false, Ordering::AcqRel) {
                     // Commit the deletion in storage, notify the test, then
-                    // pend forever so the caller cancels/drops the future while
-                    // awaiting `store.txn(req)`.
+                    // pause until released so the caller cancels/drops the
+                    // request future while awaiting `store.txn(req)`.
                     let outcome = self.inner.txn(req).await;
                     assert!(
                         matches!(outcome, Ok(rk_store_api::TxnOutcome::Committed { .. })),
                         "expected delete commit in backing store, got: {outcome:?}"
                     );
                     self.delete_committed.notify_one();
-                    return core::future::pending().await;
+                    self.release_delete.notified().await;
+                    return outcome;
                 }
                 self.inner.txn(req).await
             }
@@ -1939,6 +1945,7 @@ mod tests {
         let fail_next_write = Arc::new(AtomicBool::new(false));
         let conflict_next_write = Arc::new(AtomicBool::new(false));
         let delete_committed = Arc::new(Notify::new());
+        let release_delete = Arc::new(Notify::new());
         let backing = AsyncCommitCancelStore {
             inner: MvccCacher::new(),
             list_calls: Arc::clone(&list_calls),
@@ -1946,6 +1953,7 @@ mod tests {
             fail_next_write: Arc::clone(&fail_next_write),
             conflict_next_write: Arc::clone(&conflict_next_write),
             delete_committed: Arc::clone(&delete_committed),
+            release_delete: Arc::clone(&release_delete),
         };
         let snap_store = Arc::new(SnapshotStore::new(
             RbacObjectCache::with_bootstrap_policy().compile(),
@@ -2048,8 +2056,23 @@ mod tests {
             "ensure_rbac_fresh must NOT take the clean fast path after cancelled RBAC write"
         );
         assert!(
+            pipe.rbac_is_dirty(),
+            "while spawned RBAC write task is still in flight, RBAC must stay dirty"
+        );
+        release_delete.notify_one();
+        for _ in 0..100 {
+            if pipe.rbac_in_flight_writes() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pipe.rbac_in_flight_writes(), 0);
+        pipe.ensure_rbac_fresh()
+            .await
+            .expect("ensure_rbac_fresh clears dirty after in-flight task finishes");
+        assert!(
             !pipe.rbac_is_dirty(),
-            "dirty generation must clear once fresh pinned read publishes"
+            "dirty state must clear once in-flight task completes and fresh pinned read publishes"
         );
 
         let r_after = pipe
@@ -2060,6 +2083,237 @@ mod tests {
         assert_eq!(
             r_after.code, 403,
             "committed revocation from cancelled RBAC delete must be enforced"
+        );
+    }
+
+    // R4 P1-1 regression: a cancelled RBAC deletion whose commit is still
+    // queued in storage when an intervening `ensure_rbac_fresh()` runs must NOT
+    // let that pre-commit refresh clear dirty state. Once the queued deletion
+    // later commits in the detached write task, `required_rv` is updated BEFORE
+    // `in_flight_writes` drops to 0, so the very next `ensure_rbac_fresh()`
+    // reloads RBAC and enforces the revocation.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cancelled_rbac_delete_committing_after_intervening_refresh_enforces_revocation() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct PausedPreCommitStore {
+            inner: MvccCacher,
+            list_calls: Arc<AtomicUsize>,
+            pause_next_write: Arc<AtomicBool>,
+            write_queued: Arc<Notify>,
+            allow_commit: Arc<Notify>,
+            write_committed: Arc<Notify>,
+        }
+
+        impl rk_store_api::KvStore for PausedPreCommitStore {
+            type Watch = <MvccCacher as rk_store_api::KvStore>::Watch;
+
+            fn current_revision(&self) -> rk_store_api::Revision {
+                self.inner.current_revision()
+            }
+
+            fn compacted_revision(&self) -> rk_store_api::Revision {
+                self.inner.compacted_revision()
+            }
+
+            async fn read_index(&self) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+                self.inner.read_index().await
+            }
+
+            async fn get(
+                &self,
+                key: &[u8],
+                at: Option<rk_store_api::Revision>,
+            ) -> Result<
+                (Option<rk_store_api::KvEntry>, rk_store_api::Revision),
+                rk_store_api::StoreError,
+            > {
+                self.inner.get(key, at).await
+            }
+
+            async fn list_page(
+                &self,
+                prefix: &[u8],
+                start_after: Option<&[u8]>,
+                limit: usize,
+                at: Option<rk_store_api::Revision>,
+            ) -> Result<rk_store_api::ListPage, rk_store_api::StoreError> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_page(prefix, start_after, limit, at).await
+            }
+
+            async fn txn(
+                &self,
+                req: rk_store_api::TxnRequest,
+            ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
+                if self.pause_next_write.swap(false, Ordering::AcqRel) {
+                    // Pause BEFORE committing so the caller can drop its future
+                    // and a concurrent refresh can read the pre-commit revision.
+                    self.write_queued.notify_one();
+                    self.allow_commit.notified().await;
+                    let outcome = self.inner.txn(req).await;
+                    self.write_committed.notify_one();
+                    return outcome;
+                }
+                self.inner.txn(req).await
+            }
+
+            async fn batch_txn(
+                &self,
+                req: rk_store_api::BatchTxnRequest,
+            ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+                self.inner.batch_txn(req).await
+            }
+
+            async fn compact(
+                &self,
+                rev: rk_store_api::Revision,
+            ) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+                self.inner.compact(rev).await
+            }
+
+            fn subscribe(
+                &self,
+                prefix: &[u8],
+                from_rev: rk_store_api::Revision,
+            ) -> Result<Self::Watch, rk_store_api::StoreError> {
+                self.inner.subscribe(prefix, from_rev)
+            }
+
+            fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+                self.inner.watch_list(prefix)
+            }
+        }
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let pause_next_write = Arc::new(AtomicBool::new(false));
+        let write_queued = Arc::new(Notify::new());
+        let allow_commit = Arc::new(Notify::new());
+        let write_committed = Arc::new(Notify::new());
+        let backing = PausedPreCommitStore {
+            inner: MvccCacher::new(),
+            list_calls: Arc::clone(&list_calls),
+            pause_next_write: Arc::clone(&pause_next_write),
+            write_queued: Arc::clone(&write_queued),
+            allow_commit: Arc::clone(&allow_commit),
+            write_committed: Arc::clone(&write_committed),
+        };
+        let snap_store = Arc::new(SnapshotStore::new(
+            RbacObjectCache::with_bootstrap_policy().compile(),
+        ));
+        let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&snap_store)));
+        let chain =
+            AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)]).expect("chain");
+        let pipe = ApiPipeline::new(backing)
+            .with_authorizer(TestRbac(chain))
+            .with_rbac_snapshot_store(snap_store)
+            .with_auth_apis();
+
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let opts = WriteOpts::new(&admin, false);
+        pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: ObjectMeta {
+                    name: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            },
+            &opts,
+        )
+        .await
+        .expect("ns");
+        let sa_id = grant_cm_reader(&pipe, &admin).await;
+        assert!(!pipe.rbac_is_dirty(), "clean after grant");
+
+        let r_before = pipe
+            .handle(&get_json("/api/v1/namespaces/demo/configmaps", &sa_id))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_before.code, 200);
+
+        // 1. Start RBAC deletion paused BEFORE commit, then cancel/drop the
+        //    caller's request future while the store write is still queued.
+        pause_next_write.store(true, Ordering::Release);
+        {
+            let del_opts = DeleteOptions::default();
+            let del_fut = pipe.delete::<RoleBinding>("demo", "reader-cm", &del_opts, &opts);
+            tokio::pin!(del_fut);
+            tokio::select! {
+                _ = &mut del_fut => panic!("delete future should pause before commit"),
+                () = write_queued.notified() => {
+                    // Drop caller's future BEFORE the store commits.
+                }
+            }
+        }
+        assert_eq!(pipe.rbac_in_flight_writes(), 1);
+        assert!(pipe.rbac_is_dirty());
+
+        // 2. Run `ensure_rbac_fresh()` while the deletion is still queued
+        //    (pre-commit). It must refresh from storage (not fast path) AND
+        //    must NOT mark RBAC clean while the write is still in flight.
+        let lists_during = list_calls.load(Ordering::SeqCst);
+        pipe.ensure_rbac_fresh()
+            .await
+            .expect("ensure_rbac_fresh succeeds while write is queued");
+        assert!(
+            list_calls.load(Ordering::SeqCst) > lists_during,
+            "ensure_rbac_fresh must not take clean fast path while write is in flight"
+        );
+        assert!(
+            pipe.rbac_is_dirty(),
+            "pre-commit refresh must NOT clear dirty state while write is still in flight"
+        );
+
+        // 3. Unpause and let the detached write task commit the revocation and
+        //    finish (handoff from `in_flight_writes > 0` to `required_rv`).
+        allow_commit.notify_one();
+        write_committed.notified().await;
+        for _ in 0..100 {
+            if pipe.rbac_in_flight_writes() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pipe.rbac_in_flight_writes(),
+            0,
+            "detached write task should finish after commit"
+        );
+        assert!(
+            pipe.rbac_is_dirty(),
+            "committed revocation revision must keep RBAC dirty after in_flight_writes drops to 0"
+        );
+
+        // 4. The very next `ensure_rbac_fresh()` must reload RBAC and enforce
+        //    the revocation (`403`).
+        let lists_after = list_calls.load(Ordering::SeqCst);
+        pipe.ensure_rbac_fresh()
+            .await
+            .expect("ensure_rbac_fresh reloads post-commit RBAC");
+        assert!(
+            list_calls.load(Ordering::SeqCst) > lists_after,
+            "ensure_rbac_fresh must reload RBAC after delayed commit"
+        );
+        assert!(
+            !pipe.rbac_is_dirty(),
+            "clean once post-commit snapshot published"
+        );
+
+        let r_after = pipe
+            .handle(&get_json("/api/v1/namespaces/demo/configmaps", &sa_id))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(
+            r_after.code, 403,
+            "revocation committed after intervening refresh must be enforced"
         );
     }
 
@@ -2376,7 +2630,7 @@ mod tests {
             auth_chain,
             custom_source,
         ));
-        let pipe = pipe.with_chain_authenticator(Arc::clone(&chain_authn));
+        let pipe = pipe.with_chain_authenticator(&chain_authn);
 
         // HTTPS rejects the token via `ChainAuthenticator`'s BoundObjectSource.
         let bearer = format!("Bearer {token}");
@@ -2440,6 +2694,30 @@ mod tests {
         assert_eq!(
             v_ok["status"]["user"]["username"],
             "system:serviceaccount:demo:bound-sa"
+        );
+
+        // R4 P1-3 regression: `ApiPipeline` holds `ChainAuthenticator` weakly
+        // so dropping the server's `Arc<ChainAuthenticator>` breaks any
+        // `ApiPipeline <-> ChainAuthenticator` cycle and fails `TokenReview`
+        // closed with 503 instead of leaking the pipeline.
+        let weak_authn = Arc::downgrade(&chain_authn);
+        drop(chain_authn);
+        assert!(
+            weak_authn.upgrade().is_none(),
+            "ApiPipeline must not hold a strong Arc back to ChainAuthenticator"
+        );
+        let r_dropped = pipe
+            .handle(&post_json(
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                rev_body.as_bytes(),
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(
+            r_dropped.code, 503,
+            "dropped configured token reviewer must fail TokenReview closed with 503"
         );
     }
 

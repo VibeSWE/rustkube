@@ -1550,7 +1550,7 @@ where
         let (mut new, warnings) = (out.obj, out.warnings);
         let Some((entry, _)) = live else {
             check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
-            let new = self.apply_create_prepare::<K>(ns, c.name(), new, w)?;
+            let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;
             return match self.create::<K>(ns, new, w).await {
                 Ok(o) => Ok(ApplyRound::Done(o, warnings, 201)),
                 Err(e) if e.is_storage_race() => Ok(ApplyRound::Retry),
@@ -1570,7 +1570,7 @@ where
     /// The create half of an apply: the name must match the URL, a
     /// configured resourceVersion is dropped and the caller must also be
     /// allowed to `create`.
-    fn apply_create_prepare<K: ApiKind>(
+    async fn apply_create_prepare<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
@@ -1583,7 +1583,8 @@ where
                 new.meta().name
             )));
         }
-        self.authorize_create_on_update::<K>(ns, name, w.identity)?;
+        self.authorize_create_on_update::<K>(ns, name, w.identity)
+            .await?;
         new.meta_mut().resource_version.clear();
         Ok(new)
     }

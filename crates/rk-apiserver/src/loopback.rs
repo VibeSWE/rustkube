@@ -185,11 +185,8 @@ where
         let identity = match ctx.impersonate.as_ref() {
             None => &ctx.identity,
             Some(target) => {
-                if let Err(e) = self.pipeline.ensure_rbac_fresh().await {
-                    return RestReply::Response(error_response(accept, &e));
-                }
                 let req = ImpersonationRequest::from_identity(target);
-                match self.pipeline.impersonate(&ctx.identity, &req) {
+                match self.pipeline.impersonate_fresh(&ctx.identity, &req).await {
                     Ok(i) => {
                         impersonated = i;
                         &impersonated

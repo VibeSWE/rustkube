@@ -597,17 +597,7 @@ where
             if imp.is_empty() {
                 caller
             } else {
-                if let Err(e) = shared.pipeline.ensure_rbac_fresh().await {
-                    let code = e.code();
-                    let reason = e.status().message.clone();
-                    return HandleOutcome {
-                        response: full(error_response(&accept, &e)),
-                        identity: Some(caller),
-                        status_code: code,
-                        reason,
-                    };
-                }
-                match shared.pipeline.impersonate(&caller, &imp) {
+                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
                     Ok(i) => i,
                     Err(e) => {
                         let code = e.code();

@@ -7,8 +7,8 @@
 //! `escalate` / `bind` shortcuts consult the pipeline's configured
 //! [`Authorizer`](crate::auth::Authorizer) with the full caller identity.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_authz::RbacObjectCache;
@@ -37,47 +37,58 @@ use crate::pipeline::{ApiPipeline, MAX_RETRIES};
 /// * `required_rv` tracks the highest committed RBAC write revision; while
 ///   `required_rv > last_published_rv`, subsequent authorization checks retry
 ///   the refresh and fail closed (`503`) if the store cannot be read.
-/// * `dirty_gen` / `cleaned_dirty_gen` provide cancellation-safe dirty
-///   tracking: an armed [`RbacWriteGuard`] created BEFORE awaiting any
-///   non-dry-run RBAC write transaction increments `dirty_gen` on drop if the
-///   future is cancelled mid-await or hits an ambiguous storage error.
-///   `cleaned_dirty_gen` only advances after a fresh pinned read + monotonic
-///   publish that started strictly after `dirty_gen` was observed.
+/// * `in_flight_writes` counts detached/spawned RBAC write transactions that
+///   have not yet finished in storage. While `in_flight_writes > 0`,
+///   [`ApiPipeline::ensure_rbac_fresh`] never takes the clean fast path and
+///   [`ApiPipeline::refresh_rbac_snapshot`] never marks `dirty_gen` clean.
+///   Each write's [`RbacWriteGuard`] lives inside the spawned task that awaits
+///   `store.txn` / `store.batch_txn` so even if the HTTP caller drops its
+///   future before commit, the task still completes, updates `required_rv` (or
+///   bumps `dirty_gen` on error) strictly BEFORE decrementing
+///   `in_flight_writes`, preventing any intervening refresh from clearing
+///   dirty state before a queued revocation commits.
+/// * `dirty_gen` / `cleaned_dirty_gen` track ambiguous storage errors or
+///   aborted write tasks: `cleaned_dirty_gen` only advances after a fresh
+///   pinned read + monotonic publish that started strictly after `dirty_gen`
+///   was observed AND observed `in_flight_writes == 0` after reading storage.
 #[derive(Debug, Default)]
 pub(crate) struct RbacSyncState {
     refresh_lock: tokio::sync::Mutex<()>,
     publish_lock: Mutex<()>,
     last_published_rv: AtomicU64,
     required_rv: AtomicU64,
+    in_flight_writes: AtomicUsize,
     dirty_gen: AtomicU64,
     cleaned_dirty_gen: AtomicU64,
 }
 
-/// RAII guard armed BEFORE awaiting any non-dry-run `rbac.authorization.k8s.io`
-/// write transaction so dropping the future mid-await (cancellation) or hitting
-/// an ambiguous storage/transport error forces a fresh RBAC snapshot refresh on
-/// subsequent authorization checks.
-pub(crate) struct RbacWriteGuard<'a> {
-    sync: Option<&'a RbacSyncState>,
+/// RAII guard armed BEFORE spawning any non-dry-run
+/// `rbac.authorization.k8s.io` write transaction and moved into the spawned
+/// task awaiting `store.txn` / `store.batch_txn`.
+///
+/// Guarantees a gap-free handoff:
+/// * On commit: advances `required_rv` BEFORE decrementing `in_flight_writes`.
+/// * On definitive CAS conflict: decrements `in_flight_writes`.
+/// * On storage error or unwind (`Drop`): increments `dirty_gen` BEFORE
+///   decrementing `in_flight_writes`.
+pub(crate) struct RbacWriteGuard {
+    sync: Option<Arc<RbacSyncState>>,
 }
 
-impl<'a> RbacWriteGuard<'a> {
+impl RbacWriteGuard {
     #[inline]
-    pub(crate) fn armed(sync: &'a RbacSyncState) -> Self {
+    pub(crate) fn armed(sync: Arc<RbacSyncState>) -> Self {
+        sync.in_flight_writes.fetch_add(1, Ordering::AcqRel);
         Self { sync: Some(sync) }
     }
 
-    #[inline]
-    pub(crate) fn noop() -> Self {
-        Self { sync: None }
-    }
-
     /// Disarms the guard after a definitive commit at `rev`, recording
-    /// `required_rv >= rev` so the live snapshot must reach at least `rev`.
+    /// `required_rv >= rev` strictly BEFORE decrementing `in_flight_writes`.
     #[inline]
     pub(crate) fn commit(mut self, rev: Revision) {
         if let Some(sync) = self.sync.take() {
             sync.required_rv.fetch_max(rev.get(), Ordering::AcqRel);
+            sync.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -85,14 +96,17 @@ impl<'a> RbacWriteGuard<'a> {
     /// conflict) where nothing was written to storage.
     #[inline]
     pub(crate) fn disarm_conflict(mut self) {
-        self.sync = None;
+        if let Some(sync) = self.sync.take() {
+            sync.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
-impl Drop for RbacWriteGuard<'_> {
+impl Drop for RbacWriteGuard {
     fn drop(&mut self) {
         if let Some(sync) = self.sync.take() {
             sync.dirty_gen.fetch_add(1, Ordering::AcqRel);
+            sync.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -163,26 +177,34 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(decoded.map(|()| (cache, rev)))
     }
 
-    /// Arms a cancellation-safe [`RbacWriteGuard`] BEFORE awaiting any
+    /// Arms a cancellation-safe [`RbacWriteGuard`] BEFORE spawning any
     /// non-dry-run `rbac.authorization.k8s.io` write transaction.
     #[inline]
-    pub(crate) fn begin_rbac_write<K: ApiKind>(&self) -> RbacWriteGuard<'_> {
+    pub(crate) fn begin_rbac_write<K: ApiKind>(&self) -> Option<RbacWriteGuard> {
         if K::DEF.group == "rbac.authorization.k8s.io" && self.rbac_store.is_some() {
-            RbacWriteGuard::armed(&self.rbac_sync)
+            Some(RbacWriteGuard::armed(Arc::clone(&self.rbac_sync)))
         } else {
-            RbacWriteGuard::noop()
+            None
         }
     }
 
-    /// `true` while a committed or ambiguous/cancelled RBAC write has not yet
-    /// been published into the configured [`rk_authz::SnapshotStore`].
+    /// `true` while an RBAC write is in flight or a committed / ambiguous RBAC
+    /// write has not yet been published into the configured
+    /// [`rk_authz::SnapshotStore`].
     #[must_use]
     pub(crate) fn rbac_is_dirty(&self) -> bool {
         self.rbac_store.is_some()
-            && (self.rbac_sync.required_rv.load(Ordering::Acquire)
-                > self.rbac_sync.last_published_rv.load(Ordering::Acquire)
+            && (self.rbac_sync.in_flight_writes.load(Ordering::Acquire) > 0
+                || self.rbac_sync.required_rv.load(Ordering::Acquire)
+                    > self.rbac_sync.last_published_rv.load(Ordering::Acquire)
                 || self.rbac_sync.dirty_gen.load(Ordering::Acquire)
                     > self.rbac_sync.cleaned_dirty_gen.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rbac_in_flight_writes(&self) -> usize {
+        self.rbac_sync.in_flight_writes.load(Ordering::Acquire)
     }
 
     /// Monotonically publishes `snap` compiled at `source_rev` into the
@@ -214,7 +236,8 @@ impl<S: KvStore> ApiPipeline<S> {
     /// [`rk_authz::SnapshotStore`] (if any) from a single pinned storage
     /// revision. Serializes read-and-publish, gates publication monotonically
     /// by source storage revision, and advances `cleaned_dirty_gen` only for
-    /// dirty generations observed before the pinned read started.
+    /// dirty generations observed before the pinned read started AND only when
+    /// no RBAC write remains in flight after reading storage.
     pub async fn refresh_rbac_snapshot(&self) -> ApiResult<()> {
         if self.rbac_store.is_none() {
             return Ok(());
@@ -223,28 +246,35 @@ impl<S: KvStore> ApiPipeline<S> {
         let observed_dirty_gen = self.rbac_sync.dirty_gen.load(Ordering::Acquire);
         let (snap, rev) = self.rbac_snapshot_with_rev().await?;
         let _published = self.publish_rbac_snapshot(snap, rev);
-        self.rbac_sync
-            .cleaned_dirty_gen
-            .fetch_max(observed_dirty_gen, Ordering::AcqRel);
+        if self.rbac_sync.in_flight_writes.load(Ordering::Acquire) == 0 {
+            self.rbac_sync
+                .cleaned_dirty_gen
+                .fetch_max(observed_dirty_gen, Ordering::AcqRel);
+        }
         Ok(())
     }
 
-    /// Ensures the live RBAC snapshot reflects every committed or potentially
-    /// committed (cancelled / ambiguous) RBAC write.
+    /// Ensures the live RBAC snapshot reflects every committed or in-flight /
+    /// ambiguous RBAC write.
     ///
-    /// Fast path (clean): atomic loads only, zero locks, zero storage reads.
-    /// Dirty path: retries the pinned refresh and fails closed with
-    /// `503 ServiceUnavailable` if the store still cannot be read or remains
-    /// behind the committed RBAC revision / dirty generation.
+    /// Fast path (clean): atomic loads only, zero locks, zero storage reads
+    /// (never taken while any RBAC write is in flight).
+    /// Dirty path: refreshes from storage and fails closed with
+    /// `503 ServiceUnavailable` if the store cannot be read or remains behind a
+    /// committed RBAC revision / newly observed dirty generation.
     pub async fn ensure_rbac_fresh(&self) -> ApiResult<()> {
         if !self.rbac_is_dirty() {
             return Ok(());
         }
         for _ in 0..MAX_RETRIES {
+            let observed_dirty = self.rbac_sync.dirty_gen.load(Ordering::Acquire);
             if self.refresh_rbac_snapshot().await.is_err() {
                 return Err(rbac_refresh_unavailable());
             }
-            if !self.rbac_is_dirty() {
+            let req = self.rbac_sync.required_rv.load(Ordering::Acquire);
+            let pub_rv = self.rbac_sync.last_published_rv.load(Ordering::Acquire);
+            let cur_dirty = self.rbac_sync.dirty_gen.load(Ordering::Acquire);
+            if pub_rv >= req && cur_dirty <= observed_dirty {
                 return Ok(());
             }
         }

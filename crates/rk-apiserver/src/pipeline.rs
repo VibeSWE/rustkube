@@ -29,7 +29,7 @@
 //! `metadata.resourceVersion` (the store's `mod_revision` is authoritative).
 
 use core::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::SystemTime;
 
 use base64::Engine as _;
@@ -266,9 +266,19 @@ impl Readiness {
     }
 }
 
+/// Resolution of an [`ApiPipeline`]'s weakly held token reviewer.
+pub(crate) enum TokenReviewer {
+    /// No custom reviewer was configured; use the fallback chain/issuer.
+    Unset,
+    /// Configured reviewer is alive.
+    Live(Arc<dyn crate::auth::Authenticator>),
+    /// Configured reviewer was dropped (e.g. server shutting down); fail closed.
+    Dropped,
+}
+
 /// The typed REST request pipeline over a [`KvStore`].
 pub struct ApiPipeline<S: KvStore> {
-    pub(crate) store: S,
+    pub(crate) store: Arc<S>,
     pub(crate) cfg: PipelineConfig,
     pub(crate) clock: Box<dyn Clock>,
     pub(crate) authz: Box<dyn Authorizer>,
@@ -293,12 +303,18 @@ pub struct ApiPipeline<S: KvStore> {
     /// [`crate::auth::ChainAuthenticator`]) whose [`Authenticator::review_token`]
     /// invokes `ChainAuthenticator::authenticate_token_with_audiences` directly
     /// with the server's own [`crate::auth::BoundObjectSource`].
-    pub(crate) token_reviewer: RwLock<Option<Arc<dyn crate::auth::Authenticator>>>,
+    ///
+    /// Stored as a [`Weak`] reference to break the
+    /// `ApiPipeline <-> ChainAuthenticator` reference cycle (since
+    /// `ChainAuthenticator` holds a strong `Arc` to the pipeline as its
+    /// `BoundObjectSource`).
+    pub(crate) token_reviewer: RwLock<Option<Weak<dyn crate::auth::Authenticator>>>,
     /// Optional live RBAC snapshot store refreshed synchronously after every
     /// committed `rbac.authorization.k8s.io` write.
     pub(crate) rbac_store: Option<Arc<rk_authz::SnapshotStore>>,
-    /// Monotonic publication + dirty-retry state for [`Self::rbac_store`].
-    pub(crate) rbac_sync: crate::rbac::RbacSyncState,
+    /// Monotonic publication + in-flight / dirty-retry state for
+    /// [`Self::rbac_store`].
+    pub(crate) rbac_sync: Arc<crate::rbac::RbacSyncState>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -397,7 +413,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// Pipeline over `store` with allow-all authorization and no admission.
     pub fn new(store: S) -> Self {
         Self {
-            store,
+            store: Arc::new(store),
             cfg: PipelineConfig::default(),
             clock: Box::new(SystemClock),
             authz: Box::new(AlwaysAllow),
@@ -410,7 +426,7 @@ impl<S: KvStore> ApiPipeline<S> {
             token_chain: RwLock::new(None),
             token_reviewer: RwLock::new(None),
             rbac_store: None,
-            rbac_sync: crate::rbac::RbacSyncState::default(),
+            rbac_sync: Arc::new(crate::rbac::RbacSyncState::default()),
         }
     }
 
@@ -500,19 +516,25 @@ impl<S: KvStore> ApiPipeline<S> {
     /// [`crate::auth::ChainAuthenticator::authenticate_token_with_audiences`]
     /// directly with its configured [`crate::auth::BoundObjectSource`]), and
     /// enables auth APIs in discovery and OpenAPI.
+    ///
+    /// Stored as a [`Weak`] reference so `ChainAuthenticator -> ApiPipeline ->
+    /// ChainAuthenticator` never forms a reference cycle; the caller (or
+    /// [`crate::ApiServer`]) must keep `authn` alive while serving.
     #[must_use]
-    pub fn with_chain_authenticator(self, authn: Arc<crate::auth::ChainAuthenticator>) -> Self {
+    pub fn with_chain_authenticator(self, authn: &Arc<crate::auth::ChainAuthenticator>) -> Self {
         self.set_token_authenticator(authn.authenticator_chain());
-        self.set_token_reviewer(authn);
+        let weak = Arc::downgrade(authn);
+        self.set_token_reviewer(weak);
         self.catalog.set_auth_apis(true);
         self
     }
 
-    /// Installs (or replaces) the [`crate::auth::Authenticator`] consulted by
-    /// `TokenReview` on a shared pipeline (invoked automatically by
-    /// [`crate::ApiServer::with_authenticator`]) so `TokenReview` shares the
-    /// exact [`crate::auth::BoundObjectSource`] used by HTTPS authentication.
-    pub fn set_token_reviewer(&self, authn: Arc<dyn crate::auth::Authenticator>) {
+    /// Installs (or replaces) the weakly held [`crate::auth::Authenticator`]
+    /// consulted by `TokenReview` on a shared pipeline (invoked automatically
+    /// by [`crate::ApiServer::with_authenticator`]) so `TokenReview` shares the
+    /// exact [`crate::auth::BoundObjectSource`] used by HTTPS authentication
+    /// without creating an `Arc` cycle.
+    pub fn set_token_reviewer(&self, authn: Weak<dyn crate::auth::Authenticator>) {
         let mut w = self
             .token_reviewer
             .write()
@@ -520,11 +542,18 @@ impl<S: KvStore> ApiPipeline<S> {
         *w = Some(authn);
     }
 
-    pub(crate) fn token_reviewer(&self) -> Option<Arc<dyn crate::auth::Authenticator>> {
-        self.token_reviewer
+    pub(crate) fn token_reviewer(&self) -> TokenReviewer {
+        let guard = self
+            .token_reviewer
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref() {
+            None => TokenReviewer::Unset,
+            Some(weak) => match weak.upgrade() {
+                Some(authn) => TokenReviewer::Live(authn),
+                None => TokenReviewer::Dropped,
+            },
+        }
     }
 
     /// Installs (or replaces) the [`rk_authn::AuthenticatorChain`] consulted
@@ -558,7 +587,8 @@ impl<S: KvStore> ApiPipeline<S> {
     /// Upstream `WithImpersonation` against this pipeline's authorizer.
     ///
     /// Fails closed (`503`) if a prior post-commit RBAC snapshot refresh
-    /// failed and has not yet been retried via [`Self::ensure_rbac_fresh`].
+    /// failed or an RBAC write is in flight and has not yet been reconciled
+    /// via [`Self::ensure_rbac_fresh`].
     pub fn impersonate(
         &self,
         caller: &Identity,
@@ -569,6 +599,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 "RBAC authorization state is temporarily unavailable; refresh failed",
             ));
         }
+        crate::auth::impersonate(&*self.authz, caller, req)
+    }
+
+    /// Async [`Self::impersonate`] that refreshes any dirty / in-flight RBAC
+    /// state via [`Self::ensure_rbac_fresh`] before checking impersonation
+    /// permissions.
+    pub async fn impersonate_fresh(
+        &self,
+        caller: &Identity,
+        req: &crate::auth::ImpersonationRequest,
+    ) -> ApiResult<Identity> {
+        self.ensure_rbac_fresh().await?;
         crate::auth::impersonate(&*self.authz, caller, req)
     }
 
@@ -797,23 +839,34 @@ impl<S: KvStore> ApiPipeline<S> {
             op,
             return_flags: NO_RETURN,
         };
-        let rbac_guard = self.begin_rbac_write::<K>();
-        match self.store.txn(req).await {
-            Ok(TxnOutcome::Committed { rev, .. }) => {
-                rbac_guard.commit(rev);
-                if K::DEF.group == "rbac.authorization.k8s.io" && self.rbac_store.is_some() {
-                    self.refresh_rbac_snapshot().await?;
+        if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
+            let store = Arc::clone(&self.store);
+            let res = tokio::spawn(async move {
+                let res = store.txn(req).await;
+                match &res {
+                    Ok(TxnOutcome::Committed { rev, .. }) => rbac_guard.commit(*rev),
+                    Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => {
+                        rbac_guard.disarm_conflict();
+                    }
+                    Err(_) => drop(rbac_guard),
                 }
-                Ok(Some(rev))
-            }
-            Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => {
-                rbac_guard.disarm_conflict();
-                Ok(None)
-            }
-            Err(e) => {
-                drop(rbac_guard);
-                Err(ApiError::store(qr::<K>(), name, &e))
-            }
+                res
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("RBAC write task failed: {e}")))?;
+            return match res {
+                Ok(TxnOutcome::Committed { rev, .. }) => {
+                    self.refresh_rbac_snapshot().await?;
+                    Ok(Some(rev))
+                }
+                Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
+                Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+            };
+        }
+        match self.store.txn(req).await {
+            Ok(TxnOutcome::Committed { rev, .. }) => Ok(Some(rev)),
+            Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
+            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
         }
     }
 
@@ -840,23 +893,32 @@ impl<S: KvStore> ApiPipeline<S> {
         });
         ops.extend_from_slice(side);
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
-        let rbac_guard = self.begin_rbac_write::<K>();
-        match self.store.batch_txn(req).await {
-            Ok(r) => {
-                rbac_guard.commit(r.rev);
-                if K::DEF.group == "rbac.authorization.k8s.io" && self.rbac_store.is_some() {
-                    self.refresh_rbac_snapshot().await?;
+        if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
+            let store = Arc::clone(&self.store);
+            let res = tokio::spawn(async move {
+                let res = store.batch_txn(req).await;
+                match &res {
+                    Ok(r) => rbac_guard.commit(r.rev),
+                    Err(StoreError::Conflict { .. }) => rbac_guard.disarm_conflict(),
+                    Err(_) => drop(rbac_guard),
                 }
-                Ok(Some(r.rev))
-            }
-            Err(StoreError::Conflict { .. }) => {
-                rbac_guard.disarm_conflict();
-                Ok(None)
-            }
-            Err(e) => {
-                drop(rbac_guard);
-                Err(ApiError::store(qr::<K>(), name, &e))
-            }
+                res
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("RBAC batch write task failed: {e}")))?;
+            return match res {
+                Ok(r) => {
+                    self.refresh_rbac_snapshot().await?;
+                    Ok(Some(r.rev))
+                }
+                Err(StoreError::Conflict { .. }) => Ok(None),
+                Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+            };
+        }
+        match self.store.batch_txn(req).await {
+            Ok(r) => Ok(Some(r.rev)),
+            Err(StoreError::Conflict { .. }) => Ok(None),
+            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
         }
     }
 
@@ -1132,7 +1194,8 @@ impl<S: KvStore> ApiPipeline<S> {
                 if mode == UpdateMode::Main && K::DEF.create_on_update && want.is_none() {
                     // `rest.Update` create-on-update: the caller must also
                     // be authorized to `create` this object.
-                    self.authorize_create_on_update::<K>(ns, name, w.identity)?;
+                    self.authorize_create_on_update::<K>(ns, name, w.identity)
+                        .await?;
                     drop(alloc);
                     return Box::pin(self.create(ns, obj, w)).await.map(|o| (o, true));
                 }
@@ -1286,17 +1349,13 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// Create-on-update authorization (verb `create` on the target).
-    pub(crate) fn authorize_create_on_update<K: ApiKind>(
+    pub(crate) async fn authorize_create_on_update<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
         identity: &Identity,
     ) -> ApiResult<()> {
-        if self.rbac_is_dirty() {
-            return Err(ApiError::unavailable(
-                "RBAC authorization state is temporarily unavailable; refresh failed",
-            ));
-        }
+        self.ensure_rbac_fresh().await?;
         check(
             &*self.authz,
             &AuthzAttributes {

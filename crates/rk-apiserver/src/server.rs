@@ -326,7 +326,7 @@ where
         if let Some(chain) = authn.token_review_chain() {
             self.pipeline.set_token_authenticator(chain);
         }
-        self.pipeline.set_token_reviewer(Arc::clone(&authn));
+        self.pipeline.set_token_reviewer(Arc::downgrade(&authn));
         self.authn = authn;
         self
     }
@@ -829,10 +829,7 @@ where
             if imp.is_empty() {
                 caller
             } else {
-                if let Err(e) = shared.pipeline.ensure_rbac_fresh().await {
-                    return build(error_response(meta.accept, &e), meta.head);
-                }
-                match shared.pipeline.impersonate(&caller, &imp) {
+                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
                     Ok(i) => i,
                     Err(e) => return build(error_response(meta.accept, &e), meta.head),
                 }

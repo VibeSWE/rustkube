@@ -881,6 +881,18 @@ impl RbacTraitAuthorizer for NodeScopedAuthorizer {
             AuthorizerResult::bare(RbacDecision::NoOpinion)
         }
     }
+
+    fn rules_for(
+        &self,
+        _user: &rk_authz::Subject<'_>,
+        _namespace: &str,
+    ) -> rk_authz::RuleResolution {
+        // Upstream `kubeapiserver/authorizer` does not register the Node
+        // authorizer as an incomplete `RuleResolver`; it contributes no static
+        // rules to `SelfSubjectRulesReview` and does not mark RBAC resolution
+        // incomplete.
+        rk_authz::RuleResolution::default()
+    }
 }
 
 enum SnapshotLoadError {

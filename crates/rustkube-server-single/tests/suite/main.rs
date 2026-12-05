@@ -6185,7 +6185,10 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["status"]["allowed"], true);
 
-    // 3. SelfSubjectRulesReview (authorization.k8s.io/v1)
+    // 3. SelfSubjectRulesReview (authorization.k8s.io/v1) — P1-2 regression:
+    //    `AuditingAuthorizer` forwards `rules_for` & `explain_authz`, so
+    //    `SelfSubjectRulesReview` over HTTPS returns `incomplete == false` and
+    //    non-empty `resourceRules` containing the admin wildcard grant.
     let (code, body) = raw_https_post_json(
         addr,
         "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
@@ -6197,6 +6200,38 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
     assert_eq!(code, 201, "SelfSubjectRulesReview must return 201: {body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["kind"], "SelfSubjectRulesReview");
+    assert!(
+        !v["status"]["incomplete"].as_bool().unwrap_or(false),
+        "SelfSubjectRulesReview must be complete (incomplete == false): {v}"
+    );
+    assert!(
+        v["status"]["evaluationError"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "SelfSubjectRulesReview must have no evaluationError: {v}"
+    );
+    let rules = v["status"]["resourceRules"]
+        .as_array()
+        .expect("SelfSubjectRulesReview must include resourceRules");
+    assert!(
+        !rules.is_empty(),
+        "SelfSubjectRulesReview resourceRules must be non-empty: {v}"
+    );
+    assert!(
+        rules.iter().any(|r| {
+            r["verbs"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "*"))
+                && r["resources"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "*"))
+                && r["apiGroups"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "*"))
+        }),
+        "expected admin wildcard grant in SelfSubjectRulesReview resourceRules: {v}"
+    );
 
     // 4. SubjectAccessReview & LocalSubjectAccessReview (authorization.k8s.io/v1)
     let (code, body) = raw_https_post_json(
@@ -6261,5 +6296,12 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
         "system:serviceaccount:default:default"
     );
 
+    // P1-3 regression: verify no `ApiPipeline <-> ChainAuthenticator` Arc cycle
+    // leaks the external pipeline on `SingleNodeServer` shutdown.
+    let weak_pipeline = std::sync::Arc::downgrade(handle.pipeline());
     handle.shutdown().await.unwrap();
+    assert!(
+        weak_pipeline.upgrade().is_none(),
+        "external ApiPipeline must be completely dropped after SingleNodeServer shutdown"
+    );
 }
