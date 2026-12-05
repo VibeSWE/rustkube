@@ -362,6 +362,67 @@ async fn raw_https_exchange(
     Ok((status, headers, body))
 }
 
+async fn raw_https_post_json(
+    addr: SocketAddr,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    body: &str,
+) -> (u16, String) {
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .unwrap()
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY").unwrap();
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .unwrap()
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let tls = connector.connect(server_name, tcp).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", addr.port()))
+        .header("accept", "application/json")
+        .header("content-type", "application/json")
+        .body(http_body_util::Full::new(Bytes::from(body.to_owned())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
 async fn raw_https_get(
     addr: SocketAddr,
     path: &str,
@@ -6465,5 +6526,166 @@ fn spawn_runtime_server_exits_nonzero_when_its_anchor_dies() {
     assert!(
         cg_parent.join("sibling").is_dir(),
         "sibling under the shared parent untouched"
+    );
+}
+
+/// [R3 P1-3] `SingleNodeServer` enables `authentication.k8s.io/v1` and
+/// `authorization.k8s.io/v1` review APIs plus `serviceaccounts/token` so all 6
+/// review routes return `201 Created` (never `404 Not Found`) over HTTPS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "r3-auth-review-node"))
+        .await
+        .unwrap();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = handle.local_addr();
+
+    // 1. SelfSubjectReview (authentication.k8s.io/v1)
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "SelfSubjectReview must return 201: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"]["userInfo"]["username"], "kubernetes-admin");
+
+    // 2. SelfSubjectAccessReview (authorization.k8s.io/v1)
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":{"namespace":"default","verb":"list","resource":"pods"}}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "SelfSubjectAccessReview must return 201: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"]["allowed"], true);
+
+    // 3. SelfSubjectRulesReview (authorization.k8s.io/v1) — P1-2 regression:
+    //    `AuditingAuthorizer` forwards `rules_for` & `explain_authz`, so
+    //    `SelfSubjectRulesReview` over HTTPS returns `incomplete == false` and
+    //    non-empty `resourceRules` containing the admin wildcard grant.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectRulesReview","spec":{"namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "SelfSubjectRulesReview must return 201: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["kind"], "SelfSubjectRulesReview");
+    assert!(
+        !v["status"]["incomplete"].as_bool().unwrap_or(false),
+        "SelfSubjectRulesReview must be complete (incomplete == false): {v}"
+    );
+    assert!(
+        v["status"]["evaluationError"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "SelfSubjectRulesReview must have no evaluationError: {v}"
+    );
+    let rules = v["status"]["resourceRules"]
+        .as_array()
+        .expect("SelfSubjectRulesReview must include resourceRules");
+    assert!(
+        !rules.is_empty(),
+        "SelfSubjectRulesReview resourceRules must be non-empty: {v}"
+    );
+    assert!(
+        rules.iter().any(|r| {
+            r["verbs"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "*"))
+                && r["resources"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "*"))
+                && r["apiGroups"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "*"))
+        }),
+        "expected admin wildcard grant in SelfSubjectRulesReview resourceRules: {v}"
+    );
+
+    // 4. SubjectAccessReview & LocalSubjectAccessReview (authorization.k8s.io/v1)
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview","spec":{"user":"nobody","resourceAttributes":{"namespace":"default","verb":"delete","resource":"secrets"}}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "SubjectAccessReview must return 201: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"]["allowed"], false);
+
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/authorization.k8s.io/v1/namespaces/default/localsubjectaccessreviews",
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"authorization.k8s.io/v1","kind":"LocalSubjectAccessReview","metadata":{"namespace":"default"},"spec":{"user":"nobody","resourceAttributes":{"namespace":"default","verb":"delete","resource":"secrets"}}}"#,
+    )
+    .await;
+    assert_eq!(
+        code, 201,
+        "LocalSubjectAccessReview must return 201: {body}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"]["allowed"], false);
+
+    // 5. TokenRequest + TokenReview (authentication.k8s.io/v1)
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "TokenRequest must return 201: {body}");
+    let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = tr["status"]["token"].as_str().expect("issued SA JWT");
+
+    let rev_req = serde_json::json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenReview",
+        "spec": { "token": token }
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        &kc.ca_cert_pem,
+        creds,
+        &rev_req,
+    )
+    .await;
+    assert_eq!(code, 201, "TokenReview must return 201: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"]["authenticated"], true, "{v}");
+    assert_eq!(
+        v["status"]["user"]["username"],
+        "system:serviceaccount:default:default"
+    );
+
+    // P1-3 regression: verify no `ApiPipeline <-> ChainAuthenticator` Arc cycle
+    // leaks the external pipeline on `SingleNodeServer` shutdown.
+    let weak_pipeline = std::sync::Arc::downgrade(handle.pipeline());
+    handle.shutdown().await.unwrap();
+    assert!(
+        weak_pipeline.upgrade().is_none(),
+        "external ApiPipeline must be completely dropped after SingleNodeServer shutdown"
     );
 }

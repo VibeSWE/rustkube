@@ -56,6 +56,30 @@ impl AuthErrorKind {
             Self::Crypto | Self::Io => 500,
         }
     }
+
+    /// Generic public-facing error string for `TokenReview.status.error`.
+    ///
+    /// Never exposes internal verifier diagnostics, key IDs, bound-object UIDs,
+    /// or parser details to API callers.
+    #[inline]
+    #[must_use]
+    pub const fn public_token_review_message(self) -> &'static str {
+        match self {
+            Self::ExpiredToken => "token has expired",
+            Self::NotYetValid => "token is not yet valid",
+            Self::InvalidAudience => "token audience does not match required audiences",
+            Self::Unauthenticated
+            | Self::InvalidCertificate
+            | Self::InvalidToken
+            | Self::RevokedBoundObject
+            | Self::UnknownKeyId
+            | Self::InvalidAlgorithm
+            | Self::InvalidKubeconfig
+            | Self::Crypto
+            | Self::Io
+            | Self::InvalidArgument => "token authentication failed",
+        }
+    }
 }
 
 impl fmt::Display for AuthErrorKind {

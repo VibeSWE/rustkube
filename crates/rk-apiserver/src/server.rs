@@ -186,6 +186,18 @@ impl Body for ResBody {
     }
 }
 
+/// Impersonation headers observed on one handled HTTP request (allocated only
+/// when at least one `Impersonate-*` header is present).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedImpersonation {
+    /// `Impersonate-User` (`""` when absent).
+    pub user: String,
+    /// `Impersonate-Uid` (`""` when absent).
+    pub uid: String,
+    /// `Impersonate-Group` header values.
+    pub groups: Vec<String>,
+}
+
 /// HTTP metadata recorded for one handled request when a request observer is
 /// installed via [`ApiServer::with_request_observer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +227,8 @@ pub struct ObservedRequest {
     pub content_encoding: String,
     /// Response `Cache-Control` header (`""` when absent).
     pub cache_control: String,
+    /// Impersonation headers when present (`None` on ordinary requests).
+    pub impersonation: Option<Box<ObservedImpersonation>>,
 }
 
 /// Callback invoked once per handled HTTP request when configured on
@@ -311,7 +325,12 @@ where
     /// Request authenticator.
     #[must_use]
     pub fn with_authenticator(mut self, authn: impl Authenticator + 'static) -> Self {
-        self.authn = Arc::new(authn);
+        let authn: Arc<dyn Authenticator> = Arc::new(authn);
+        if let Some(chain) = authn.token_review_chain() {
+            self.pipeline.set_token_authenticator(chain);
+        }
+        self.pipeline.set_token_reviewer(Arc::downgrade(&authn));
+        self.authn = authn;
         self
     }
 
@@ -703,6 +722,32 @@ where
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
     let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
+    let impersonation = shared
+        .observer
+        .is_some()
+        .then(|| {
+            let mut user = String::new();
+            let mut uid = String::new();
+            let mut groups = Vec::new();
+            for (name, value) in req.headers() {
+                let n = name.as_str();
+                if !n.starts_with(IMPERSONATE_PREFIX) {
+                    continue;
+                }
+                let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
+                    continue;
+                };
+                match n {
+                    crate::auth::IMPERSONATE_USER => v.clone_into(&mut user),
+                    crate::auth::IMPERSONATE_UID => v.clone_into(&mut uid),
+                    crate::auth::IMPERSONATE_GROUP => groups.push(v.to_owned()),
+                    _ => {}
+                }
+            }
+            (!user.is_empty() || !uid.is_empty() || !groups.is_empty())
+                .then(|| Box::new(ObservedImpersonation { user, uid, groups }))
+        })
+        .flatten();
     let meta = RequestMeta {
         method,
         head,
@@ -728,6 +773,7 @@ where
             etag: resp_header(&resp, http::header::ETAG),
             content_encoding: resp_header(&resp, http::header::CONTENT_ENCODING),
             cache_control: resp_header(&resp, http::header::CACHE_CONTROL),
+            impersonation,
         });
     }
     resp
@@ -750,6 +796,7 @@ where
         .map(str::to_owned);
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let mut imp = ImpersonationRequest::default();
+    let mut imp_err: Option<ApiError> = None;
     for (name, value) in req.headers() {
         let name = name.as_str();
         if !name.starts_with(IMPERSONATE_PREFIX) {
@@ -771,18 +818,30 @@ where
                 false,
             );
         };
-        imp.add_header(name, v);
+        if let Err(e) = imp.add_header(name, v) {
+            if imp_err.is_none() {
+                imp_err = Some(e);
+            }
+        }
     }
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
     };
     let identity = match shared.authn.authenticate(&creds).await {
-        Ok(i) if imp.is_empty() => i,
-        Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
-            Ok(i) => i,
-            Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
-        },
+        Ok(caller) => {
+            if let Some(e) = imp_err {
+                return (build(error_response(meta.accept, &e), meta.head), false);
+            }
+            if imp.is_empty() {
+                caller
+            } else {
+                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
+                    Ok(i) => i,
+                    Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
+                }
+            }
+        }
         Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
     };
     // Long-running connect/proxy subresources bypass APF seat acquisition

@@ -513,7 +513,7 @@ impl AuthenticatorChain {
                     authenticated: false,
                     user: UserInfo::default(),
                     audiences: Vec::new(),
-                    error: err.to_string(),
+                    error: err.kind().public_token_review_message().to_owned(),
                 };
             }
         }

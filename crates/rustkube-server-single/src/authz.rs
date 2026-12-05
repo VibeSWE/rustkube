@@ -881,6 +881,18 @@ impl RbacTraitAuthorizer for NodeScopedAuthorizer {
             AuthorizerResult::bare(RbacDecision::NoOpinion)
         }
     }
+
+    fn rules_for(
+        &self,
+        _user: &rk_authz::Subject<'_>,
+        _namespace: &str,
+    ) -> rk_authz::RuleResolution {
+        // Upstream `kubeapiserver/authorizer` does not register the Node
+        // authorizer as an incomplete `RuleResolver`; it contributes no static
+        // rules to `SelfSubjectRulesReview` and does not mark RBAC resolution
+        // incomplete.
+        rk_authz::RuleResolution::default()
+    }
 }
 
 enum SnapshotLoadError {
@@ -1309,9 +1321,7 @@ pub struct ChainAuthorizerAdapter {
 }
 
 impl ChainAuthorizerAdapter {
-    /// Evaluates `attrs` directly (also usable by the HTTPS `/metrics` handler).
-    #[must_use]
-    pub fn evaluate(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+    fn full_attrs<'a>(attrs: &'a AuthzAttributes<'a>) -> Attributes<'a> {
         let user = UserInfo::new(&attrs.identity.username, &attrs.identity.groups);
         let target = if attrs.resource_request {
             Target::Resource(ResourceAttrs {
@@ -1332,6 +1342,13 @@ impl ChainAuthorizerAdapter {
         let mut full = Attributes::new(req);
         full.uid = &attrs.identity.uid;
         full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+        full
+    }
+
+    /// Evaluates `attrs` directly (also usable by the HTTPS `/metrics` handler).
+    #[must_use]
+    pub fn evaluate(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        let full = Self::full_attrs(attrs);
         match self.chain.decide(&full) {
             RbacDecision::Allow => ApiDecision::Allow,
             RbacDecision::Deny | RbacDecision::NoOpinion => {
@@ -1345,5 +1362,104 @@ impl ChainAuthorizerAdapter {
 impl ApiserverAuthorizer for ChainAuthorizerAdapter {
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
         self.evaluate(attrs)
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        self.chain.explain(&Self::full_attrs(attrs))
+    }
+
+    fn rules_for(&self, identity: &Identity, namespace: &str) -> rk_authz::RuleResolution {
+        self.chain
+            .rules_for(&rk_authz::Subject::from_identity(identity), namespace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_authorizer_adapter_forwards_explain_authz_and_rules_for() {
+        let mut cache = RbacObjectCache::with_bootstrap_policy();
+        cache.upsert_role(Role {
+            metadata: ObjectMeta {
+                name: "cm-reader".to_owned(),
+                namespace: "demo".to_owned(),
+                ..ObjectMeta::default()
+            },
+            rules: Some(vec![PolicyRule {
+                verbs: Some(vec!["get".to_owned(), "list".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["configmaps".to_owned()],
+                ..PolicyRule::default()
+            }]),
+            ..Role::default()
+        });
+        cache.upsert_role_binding(RoleBinding {
+            metadata: ObjectMeta {
+                name: "reader-cm".to_owned(),
+                namespace: "demo".to_owned(),
+                ..ObjectMeta::default()
+            },
+            subjects: vec![Subject {
+                kind: "ServiceAccount".to_owned(),
+                name: "reader".to_owned(),
+                namespace: "demo".to_owned(),
+                api_group: String::new(),
+            }],
+            role_ref: RoleRef {
+                api_group: "rbac.authorization.k8s.io".to_owned(),
+                kind: "Role".to_owned(),
+                name: "cm-reader".to_owned(),
+            },
+            ..RoleBinding::default()
+        });
+        let store = Arc::new(SnapshotStore::new(cache.compile()));
+        let rbac = Arc::new(RbacAuthorizer::new(store));
+        let chain =
+            AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)]).expect("chain");
+        let adapter = ChainAuthorizerAdapter { chain };
+
+        let sa = Identity::new("system:serviceaccount:demo:reader")
+            .with_group("system:serviceaccounts")
+            .with_group("system:serviceaccounts:demo")
+            .with_group("system:authenticated");
+        let allow_attrs = AuthzAttributes {
+            identity: &sa,
+            verb: "list",
+            resource_request: true,
+            api_group: "",
+            resource: "configmaps",
+            subresource: "",
+            namespace: "demo",
+            name: "",
+            path: "/api/v1/namespaces/demo/configmaps",
+        };
+        assert_eq!(
+            adapter.explain_authz(&allow_attrs).decision,
+            RbacDecision::Allow
+        );
+
+        let deny_attrs = AuthzAttributes {
+            verb: "delete",
+            ..allow_attrs
+        };
+        assert_ne!(
+            adapter.explain_authz(&deny_attrs).decision,
+            RbacDecision::Allow
+        );
+
+        let rules = adapter.rules_for(&sa, "demo");
+        assert!(
+            !rules.incomplete,
+            "expected complete rule resolution: {rules:?}"
+        );
+        assert!(
+            rules
+                .resource_rules
+                .iter()
+                .any(|r| r.resources.iter().any(|res| res == "configmaps")),
+            "expected configmaps rule in rules_for output: {rules:?}"
+        );
     }
 }

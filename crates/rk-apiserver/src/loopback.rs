@@ -186,7 +186,7 @@ where
             None => &ctx.identity,
             Some(target) => {
                 let req = ImpersonationRequest::from_identity(target);
-                match self.pipeline.impersonate(&ctx.identity, &req) {
+                match self.pipeline.impersonate_fresh(&ctx.identity, &req).await {
                     Ok(i) => {
                         impersonated = i;
                         &impersonated

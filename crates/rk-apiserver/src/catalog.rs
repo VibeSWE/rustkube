@@ -291,6 +291,78 @@ pub fn is_connect_subresource(group: &str, version: &str, resource: &str, sub: &
             .any(|(r, s, _, _)| *r == resource && *s == sub)
 }
 
+/// Creates a create-only virtual review [`ResourceInfo`] (no storage version
+/// hash or list kind).
+fn review_resource(resource: &str, singular: &str, kind: &str, namespaced: bool) -> ResourceInfo {
+    ResourceInfo {
+        resource: resource.to_owned(),
+        singular: singular.to_owned(),
+        kind: kind.to_owned(),
+        list_kind: String::new(),
+        namespaced,
+        verbs: vec!["create".to_owned()],
+        short_names: Vec::new(),
+        categories: Vec::new(),
+        storage_version_hash: String::new(),
+        subresources: Vec::new(),
+        delete_returns_object: false,
+        schema: None,
+    }
+}
+
+/// `authentication.k8s.io/v1` discovery resources (`SelfSubjectReview`,
+/// `TokenReview`).
+#[must_use]
+pub fn authentication_v1() -> VersionInfo {
+    VersionInfo {
+        version: "v1".to_owned(),
+        resources: vec![
+            review_resource(
+                "selfsubjectreviews",
+                "selfsubjectreview",
+                "SelfSubjectReview",
+                false,
+            ),
+            review_resource("tokenreviews", "tokenreview", "TokenReview", false),
+        ],
+    }
+}
+
+/// `authorization.k8s.io/v1` discovery resources (`LocalSubjectAccessReview`,
+/// `SelfSubjectAccessReview`, `SelfSubjectRulesReview`, `SubjectAccessReview`).
+#[must_use]
+pub fn authorization_v1() -> VersionInfo {
+    VersionInfo {
+        version: "v1".to_owned(),
+        resources: vec![
+            review_resource(
+                "localsubjectaccessreviews",
+                "localsubjectaccessreview",
+                "LocalSubjectAccessReview",
+                true,
+            ),
+            review_resource(
+                "selfsubjectaccessreviews",
+                "selfsubjectaccessreview",
+                "SelfSubjectAccessReview",
+                false,
+            ),
+            review_resource(
+                "selfsubjectrulesreviews",
+                "selfsubjectrulesreview",
+                "SelfSubjectRulesReview",
+                false,
+            ),
+            review_resource(
+                "subjectaccessreviews",
+                "subjectaccessreview",
+                "SubjectAccessReview",
+                false,
+            ),
+        ],
+    }
+}
+
 /// The built-in groups ([`registry::ALL`]), sorted.
 #[must_use]
 pub fn builtin_groups() -> Vec<GroupInfo> {
@@ -561,6 +633,65 @@ impl ApiCatalog {
                 }
             }
             changed
+        })
+    }
+
+    /// Serves (`true`) or withdraws (`false`) `authentication.k8s.io/v1` and
+    /// `authorization.k8s.io/v1` in legacy and aggregated discovery and OpenAPI.
+    pub fn set_auth_apis(&self, served: bool) -> bool {
+        if served {
+            self.install(
+                "authentication.k8s.io",
+                group_priority("authentication.k8s.io"),
+                &authentication_v1(),
+            );
+            self.install(
+                "authorization.k8s.io",
+                group_priority("authorization.k8s.io"),
+                &authorization_v1(),
+            );
+            true
+        } else {
+            let a = self.uninstall("authentication.k8s.io", "v1");
+            let b = self.uninstall("authorization.k8s.io", "v1");
+            a || b
+        }
+    }
+
+    /// Serves (`true`) or withdraws (`false`) the core `v1`
+    /// `serviceaccounts/token` (`authentication.k8s.io/v1.TokenRequest`)
+    /// subresource in legacy and aggregated discovery and OpenAPI.
+    pub fn set_service_account_token(&self, served: bool) -> bool {
+        self.update(|st| {
+            let Some(sa) = st
+                .groups
+                .iter_mut()
+                .find(|g| g.name.is_empty())
+                .and_then(|g| g.versions.iter_mut().find(|v| v.version == "v1"))
+                .and_then(|v| {
+                    v.resources
+                        .iter_mut()
+                        .find(|r| r.resource == "serviceaccounts")
+                })
+            else {
+                return false;
+            };
+            let has = sa.subresources.iter().any(|s| s.name == "token");
+            if served && !has {
+                sa.subresources.push(sub(
+                    "token",
+                    "authentication.k8s.io",
+                    "v1",
+                    "TokenRequest",
+                    &["create"],
+                ));
+                true
+            } else if !served && has {
+                sa.subresources.retain(|s| s.name != "token");
+                true
+            } else {
+                false
+            }
         })
     }
 

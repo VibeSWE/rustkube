@@ -215,6 +215,10 @@ pub fn scratch_capacity() -> usize {
     SCRATCH.with(|c| c.try_borrow().map_or(0, |b| b.capacity()))
 }
 
+pub(crate) fn negotiate_for_review(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+    negotiate(accept, endpoint)
+}
+
 fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
     rk_wire::negotiate_output(
         accept,
@@ -255,6 +259,15 @@ fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
     })
 }
 
+pub(crate) fn message_reply_for_review<M: Message>(
+    n: Negotiated,
+    pretty: bool,
+    code: u16,
+    m: &M,
+) -> ApiResult<RestReply> {
+    message_reply(n, pretty, code, m)
+}
+
 fn message_reply<M: Message>(
     n: Negotiated,
     pretty: bool,
@@ -285,6 +298,13 @@ fn created_status() -> Status {
         code: 201,
         ..Status::default()
     }
+}
+
+pub(crate) fn decode_body_for_review<M: Message>(
+    req: &RestRequest<'_>,
+    q: &QueryOptions<'_>,
+) -> ApiResult<(M, Vec<String>)> {
+    decode_body(req, q)
 }
 
 fn decode_body<M: Message>(
@@ -659,7 +679,7 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
 }
 
 /// Subresource and scope routing (`404` otherwise).
-fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>) -> bool {
+fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -> bool {
     let sub_ok = match info.subresource {
         "" => true,
         "status" => def.has(registry::SUB_STATUS),
@@ -667,6 +687,7 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>) -> bool {
         "binding" => def.has(registry::SUB_BINDING),
         "eviction" => def.has(registry::SUB_EVICTION),
         "finalize" => def.has(registry::SUB_FINALIZE),
+        "token" => def.id == ResourceId::ServiceAccounts && has_token_issuer,
         _ => false,
     };
     let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
@@ -953,6 +974,7 @@ where
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
+        self.ensure_rbac_fresh().await?;
         match info.kind {
             RequestKind::NonResource => self.non_resource(info, req),
             RequestKind::Discovery => self.discovery(info, req),
@@ -1061,9 +1083,16 @@ where
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
-        let def = registry::lookup(info.api_group, info.api_version, info.resource)
-            .ok_or_else(ApiError::route_not_found)?;
-        if !route_ok(def, info) {
+        if let Some(reply) = Box::pin(self.try_auth_review(info, req)).await? {
+            return Ok(reply);
+        }
+        let Some(def) = registry::lookup(info.api_group, info.api_version, info.resource) else {
+            if let Some(reply) = self.try_empty_crd_list(info, req)? {
+                return Ok(reply);
+            }
+            return Err(ApiError::route_not_found());
+        };
+        if !route_ok(def, info, self.token_issuer.is_some()) {
             return Err(ApiError::route_not_found());
         }
         // A named `GET ?watch=true` is a watch on that name. The router
@@ -1129,6 +1158,9 @@ where
             (Verb::Watch, "") => self.watch_reply::<K>(c, ns),
             (Verb::Create, "") => self.create_reply::<K>(c, ns).await,
             (Verb::Create, "binding" | "eviction") => self.pod_subresource(c, ns).await,
+            (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
+                Box::pin(self.sa_token_reply(c, ns)).await
+            }
             (Verb::Update, "" | "status" | "finalize") => self.update_reply::<K>(c, ns).await,
             (Verb::Update, "scale") => self.put_scale_reply::<K>(c, ns).await,
             (Verb::Patch, "" | "status") => self.patch_reply::<K>(c, ns).await,
@@ -1407,6 +1439,17 @@ where
         )
     }
 
+    async fn sa_token_reply(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("CreateOptions", c.q().field_manager)?;
+        let (tr, mut warnings) = decode_body::<rk_api_authentication::TokenRequest>(c.req, c.q())?;
+        let (out, clamp_warnings) = self
+            .create_sa_token_request(ns, c.name(), tr, &c.write_opts())
+            .await?;
+        warnings.extend(clamp_warnings);
+        with_warnings(message_reply(n, c.pretty(n), 201, &out), warnings)
+    }
+
     async fn update_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
@@ -1542,7 +1585,7 @@ where
         let (mut new, warnings) = (out.obj, out.warnings);
         let Some((entry, _)) = live else {
             check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
-            let new = self.apply_create_prepare::<K>(ns, c.name(), new, w)?;
+            let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;
             return match self.create::<K>(ns, new, w).await {
                 Ok(o) => Ok(ApplyRound::Done(o, warnings, 201)),
                 Err(e) if e.is_storage_race() => Ok(ApplyRound::Retry),
@@ -1562,7 +1605,7 @@ where
     /// The create half of an apply: the name must match the URL, a
     /// configured resourceVersion is dropped and the caller must also be
     /// allowed to `create`.
-    fn apply_create_prepare<K: ApiKind>(
+    async fn apply_create_prepare<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
@@ -1575,7 +1618,8 @@ where
                 new.meta().name
             )));
         }
-        self.authorize_create_on_update::<K>(ns, name, w.identity)?;
+        self.authorize_create_on_update::<K>(ns, name, w.identity)
+            .await?;
         new.meta_mut().resource_version.clear();
         Ok(new)
     }
@@ -1709,6 +1753,13 @@ enum ApplyRound<K> {
     Done(K, Vec<String>, u16),
     /// Lost a race: re-apply onto the fresh state.
     Retry,
+}
+
+pub(crate) fn with_warnings_for_review(
+    r: ApiResult<RestReply>,
+    warnings: Vec<String>,
+) -> ApiResult<RestReply> {
+    with_warnings(r, warnings)
 }
 
 /// Attaches decode / patch `Warning`s to a complete response.

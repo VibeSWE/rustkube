@@ -339,6 +339,7 @@ impl NodeProxy {
         stop: watch::Receiver<Option<Instant>>,
     ) -> ApiResult<Response<ResBody>> {
         let method = req.method().clone();
+        p.ensure_rbac_fresh().await?;
         authorize(p, identity, &route, &method, req.uri().path())?;
         if !route.kind.allows(&method) {
             return Err(ApiError::method_not_supported(

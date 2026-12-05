@@ -324,7 +324,18 @@ impl SingleNodeServer {
         // EXTERNAL pipeline: HTTPS listeners (requests + impersonation checks)
         // and every long-running in-process component. Its authorizer chain
         // NEVER contains the startup-only bootstrap authorizer.
-        let pipeline = Arc::new(new_pipeline(&store, audited_authz));
+        let sa_issuer = match pki.service_account_token_authenticator() {
+            Ok(i) => i,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
+        let pipeline = Arc::new(
+            new_pipeline(&store, audited_authz)
+                .with_auth_apis()
+                .with_token_issuer(Arc::clone(&sa_issuer)),
+        );
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
         pipeline.mark_not_ready();
@@ -459,7 +470,7 @@ impl SingleNodeServer {
             return Err(e);
         }
 
-        let authn_chain = match pki.authenticator_chain() {
+        let authn_chain = match pki.authenticator_chain_with_sa(sa_issuer) {
             Ok(c) => c,
             Err(e) => {
                 shutdown_store(store).await;
@@ -468,8 +479,10 @@ impl SingleNodeServer {
         };
         let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
             Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
-        let authn: Arc<dyn rk_apiserver::Authenticator> =
-            Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
+        let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
+        pipeline.set_token_authenticator(chain_authn.authenticator_chain());
+        let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
+        pipeline.set_token_reviewer(Arc::downgrade(&authn));
 
         let api_https = match serve_https(
             api_listener,

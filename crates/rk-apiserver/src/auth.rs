@@ -48,11 +48,35 @@ pub struct Credentials<'a> {
 /// Boxed authentication future.
 pub type AuthFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<Identity>> + Send + 'a>>;
 
+/// Boxed `TokenReview` evaluation future.
+pub type TokenReviewFuture<'a> =
+    Pin<Box<dyn Future<Output = ApiResult<rk_api_authentication::TokenReview>> + Send + 'a>>;
+
 /// Request authenticator.
 pub trait Authenticator: Send + Sync {
     /// Resolves the caller, or fails with `401 Unauthorized` (or the
     /// storage error that prevented bound-object validation).
     fn authenticate<'a>(&'a self, creds: &'a Credentials<'a>) -> AuthFuture<'a>;
+
+    /// Evaluates a `authentication.k8s.io/v1` `TokenReview` directly through
+    /// this authenticator's verification chain and [`BoundObjectSource`] so
+    /// `TokenReview` and HTTPS bearer authentication always agree on
+    /// bound-object revocation. Returns `None` when this authenticator does
+    /// not evaluate bearer tokens.
+    fn review_token<'a>(
+        &'a self,
+        review: &'a rk_api_authentication::TokenReview,
+    ) -> Option<TokenReviewFuture<'a>> {
+        let _ = review;
+        None
+    }
+
+    /// Underlying [`AuthenticatorChain`] used for audience-aware
+    /// `authentication.k8s.io/v1` `TokenReview` so `TokenReview` and HTTPS
+    /// bearer authentication evaluate the exact same authenticators.
+    fn token_review_chain(&self) -> Option<Arc<AuthenticatorChain>> {
+        None
+    }
 }
 
 /// Every request is `system:anonymous`.
@@ -128,7 +152,7 @@ pub fn peek_bound_claims(authorization: Option<&str>) -> Option<KubernetesClaims
 /// [`rk_authn::AuthenticatorChain`] adapter (x509 → SA JWT → bootstrap token
 /// → optional anonymous) over a live [`BoundObjectSource`].
 pub struct ChainAuthenticator {
-    chain: AuthenticatorChain,
+    chain: Arc<AuthenticatorChain>,
     source: Arc<dyn BoundObjectSource>,
 }
 
@@ -145,7 +169,32 @@ impl ChainAuthenticator {
     /// `source` (typically the serving [`ApiPipeline`](crate::ApiPipeline)).
     #[must_use]
     pub fn new(chain: AuthenticatorChain, source: Arc<dyn BoundObjectSource>) -> Self {
-        Self { chain, source }
+        Self {
+            chain: Arc::new(chain),
+            source,
+        }
+    }
+
+    /// Returns the shared [`AuthenticatorChain`] backing this authenticator.
+    #[must_use]
+    pub fn authenticator_chain(&self) -> Arc<AuthenticatorChain> {
+        Arc::clone(&self.chain)
+    }
+
+    /// Evaluates a Kubernetes `authentication.k8s.io/v1`
+    /// [`TokenReview`](rk_api_authentication::TokenReview) through the full
+    /// audience-aware [`AuthenticatorChain`] (ServiceAccount JWTs and
+    /// bootstrap/static bearer tokens) with live bound-object lookup.
+    pub async fn authenticate_token_with_audiences(
+        &self,
+        review: &rk_api_authentication::TokenReview,
+    ) -> ApiResult<rk_api_authentication::TokenReview> {
+        let bearer = format!("Bearer {}", review.spec.token);
+        let bound = match peek_bound_claims(Some(&bearer)) {
+            Some(claims) => self.source.prefetch(&claims).await?,
+            None => BoundObjects::default(),
+        };
+        Ok(self.chain.handle_token_review(review, &bound, &SystemClock))
     }
 }
 
@@ -175,15 +224,28 @@ impl Authenticator for ChainAuthenticator {
                 Some(claims) => self.source.prefetch(&claims).await?,
                 None => BoundObjects::default(),
             };
+            // Upstream `DefaultUnauthorized` never leaks internal JWT/cert failure
+            // details to unauthenticated callers.
             self.chain
                 .authenticate(&req(creds.authorization), &bound, &SystemClock)
                 .map(|o| o.identity)
-                .map_err(|e| ApiError::unauthorized(e.message()))
+                .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
         })
+    }
+
+    fn review_token<'a>(
+        &'a self,
+        review: &'a rk_api_authentication::TokenReview,
+    ) -> Option<TokenReviewFuture<'a>> {
+        Some(Box::pin(self.authenticate_token_with_audiences(review)))
+    }
+
+    fn token_review_chain(&self) -> Option<Arc<AuthenticatorChain>> {
+        Some(Arc::clone(&self.chain))
     }
 }
 
-fn record(m: &rk_api_meta::ObjectMeta) -> BoundObjectRecord {
+pub(crate) fn bound_record(m: &rk_api_meta::ObjectMeta) -> BoundObjectRecord {
     let mut r = BoundObjectRecord::new(m.uid.clone());
     r.deletion_timestamp = m.deletion_timestamp.map(|t| t.unix_seconds());
     r
@@ -200,17 +262,22 @@ impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
                     BoundObjectKind::ServiceAccount,
                     ns,
                     sa_name,
-                    record(&sa.metadata),
+                    bound_record(&sa.metadata),
                 );
             }
             if let Some(s) = &c.secret {
                 if let Some(o) = self.lookup::<Secret>(ns, &s.name).await? {
-                    out.insert(BoundObjectKind::Secret, ns, &s.name, record(&o.metadata));
+                    out.insert(
+                        BoundObjectKind::Secret,
+                        ns,
+                        &s.name,
+                        bound_record(&o.metadata),
+                    );
                 }
             }
             if let Some(p) = &c.pod {
                 if let Some(pod) = self.lookup::<Pod>(ns, &p.name).await? {
-                    let mut r = record(&pod.metadata)
+                    let mut r = bound_record(&pod.metadata)
                         .with_service_account_name(pod.spec.service_account_name.clone());
                     if !pod.spec.node_name.is_empty() {
                         let node_uid = self
@@ -224,7 +291,12 @@ impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
             }
             if let Some(n) = &c.node {
                 if let Some(node) = self.lookup::<Node>("", &n.name).await? {
-                    out.insert(BoundObjectKind::Node, "", &n.name, record(&node.metadata));
+                    out.insert(
+                        BoundObjectKind::Node,
+                        "",
+                        &n.name,
+                        bound_record(&node.metadata),
+                    );
                 }
             }
             Ok(out)
@@ -285,16 +357,39 @@ impl ImpersonationRequest {
         }
     }
 
-    /// Adds one header (`name` lower-cased). Returns `false` for headers
-    /// that are not impersonation headers.
-    pub fn add_header(&mut self, name: &str, value: &str) -> bool {
+    /// Adds one header (`name` lower-cased). Returns `Ok(false)` for headers
+    /// that are not impersonation headers, and `Err(400 Bad Request)` when a
+    /// singleton impersonation header (`Impersonate-User` or
+    /// `Impersonate-Uid`) is repeated or `Impersonate-User` is empty so
+    /// malformed headers can never silently discard impersonation and fall
+    /// back to the un-impersonated caller.
+    pub fn add_header(&mut self, name: &str, value: &str) -> ApiResult<bool> {
         match name {
-            IMPERSONATE_USER => value.clone_into(&mut self.user),
-            IMPERSONATE_UID => self.uid = Some(value.to_owned()),
+            IMPERSONATE_USER => {
+                if !self.user.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "multiple Impersonate-User headers are not allowed",
+                    ));
+                }
+                if value.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "Impersonate-User header must not be empty",
+                    ));
+                }
+                value.clone_into(&mut self.user);
+            }
+            IMPERSONATE_UID => {
+                if self.uid.is_some() {
+                    return Err(ApiError::bad_request(
+                        "multiple Impersonate-Uid headers are not allowed",
+                    ));
+                }
+                self.uid = Some(value.to_owned());
+            }
             IMPERSONATE_GROUP => self.groups.push(value.to_owned()),
             _ => {
                 let Some(key) = name.strip_prefix(IMPERSONATE_EXTRA_PREFIX) else {
-                    return false;
+                    return Ok(false);
                 };
                 self.extra
                     .entry(percent_decode(key).to_lowercase())
@@ -302,7 +397,7 @@ impl ImpersonationRequest {
                     .push(value.to_owned());
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -442,6 +537,30 @@ pub enum Decision {
 pub trait Authorizer: Send + Sync {
     /// Decides one request.
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision;
+
+    /// Cold-path authorization explanation used by access-review APIs
+    /// (`SubjectAccessReview` / `SelfSubjectAccessReview` /
+    /// `LocalSubjectAccessReview`). Defaults to delegating to [`Self::authorize`].
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> rk_authz::AuthorizerResult {
+        match self.authorize(attrs) {
+            Decision::Allow => rk_authz::AuthorizerResult::bare(rk_authz::Decision::Allow),
+            Decision::Deny(reason) => rk_authz::AuthorizerResult {
+                decision: rk_authz::Decision::Deny,
+                reason,
+                error: String::new(),
+            },
+        }
+    }
+
+    /// Enumerates rules granted to `identity` in `namespace` for
+    /// `SelfSubjectRulesReview`. Defaults to an incomplete listing.
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution {
+            incomplete: true,
+            error: String::from("authorizer does not support user rule resolution"),
+            ..rk_authz::RuleResolution::default()
+        }
+    }
 }
 
 /// Allows everything.
@@ -451,6 +570,14 @@ pub struct AlwaysAllow;
 impl Authorizer for AlwaysAllow {
     fn authorize(&self, _attrs: &AuthzAttributes<'_>) -> Decision {
         Decision::Allow
+    }
+
+    fn rules_for(&self, identity: &Identity, namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::Authorizer::rules_for(
+            &rk_authz::AlwaysAllow,
+            &rk_authz::Subject::from_identity(identity),
+            namespace,
+        )
     }
 }
 
@@ -463,50 +590,99 @@ pub fn check(authz: &dyn Authorizer, a: &AuthzAttributes<'_>) -> Result<(), ApiE
 }
 
 /// Adapts the server [`Authorizer`] to [`rk_authz::Authorizer`] (the RBAC
-/// `escalate` / `bind` storage checks consult the configured chain).
+/// `escalate` / `bind` storage checks and `authorization.k8s.io/v1` review
+/// endpoints consult the configured chain).
 pub(crate) struct AuthzBridge<'a>(pub(crate) &'a dyn Authorizer);
+
+fn identity_from_attrs(attrs: &rk_authz::Attributes<'_>) -> Identity {
+    let r = &attrs.request;
+    let mut extra = BTreeMap::new();
+    match attrs.extra {
+        rk_authz::sar::Extra::None => {}
+        rk_authz::sar::Extra::Identity(m) => extra.clone_from(m),
+        rk_authz::sar::Extra::Review(m) => {
+            for (k, v) in m {
+                extra.insert(k.clone(), v.clone().unwrap_or_default());
+            }
+        }
+    }
+    Identity {
+        username: r.user.name.to_owned(),
+        uid: attrs.uid.to_owned(),
+        groups: r.user.groups.to_vec(),
+        extra,
+    }
+}
+
+fn identity_from_subject(subject: &rk_authz::Subject<'_>) -> Identity {
+    let mut extra = BTreeMap::new();
+    match subject.extra {
+        rk_authz::sar::Extra::None => {}
+        rk_authz::sar::Extra::Identity(m) => extra.clone_from(m),
+        rk_authz::sar::Extra::Review(m) => {
+            for (k, v) in m {
+                extra.insert(k.clone(), v.clone().unwrap_or_default());
+            }
+        }
+    }
+    Identity {
+        username: subject.info.name.to_owned(),
+        uid: subject.uid.to_owned(),
+        groups: subject.info.groups.to_vec(),
+        extra,
+    }
+}
+
+fn to_authz_attrs<'a>(
+    attrs: &'a rk_authz::Attributes<'a>,
+    identity: &'a Identity,
+) -> AuthzAttributes<'a> {
+    let r = &attrs.request;
+    match r.target {
+        rk_authz::Target::Resource(res) => AuthzAttributes {
+            identity,
+            verb: r.verb,
+            resource_request: true,
+            api_group: res.group,
+            resource: res.resource,
+            subresource: res.subresource,
+            namespace: r.namespace,
+            name: res.name,
+            path: "",
+        },
+        rk_authz::Target::NonResource { path } => AuthzAttributes {
+            identity,
+            verb: r.verb,
+            resource_request: false,
+            api_group: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path,
+        },
+    }
+}
 
 impl rk_authz::Authorizer for AuthzBridge<'_> {
     fn decide(&self, attrs: &rk_authz::Attributes<'_>) -> rk_authz::Decision {
-        let r = &attrs.request;
-        let mut extra = BTreeMap::new();
-        if let rk_authz::sar::Extra::Identity(m) = attrs.extra {
-            extra.clone_from(m);
-        }
-        let identity = Identity {
-            username: r.user.name.to_owned(),
-            uid: attrs.uid.to_owned(),
-            groups: r.user.groups.to_vec(),
-            extra,
-        };
-        let a = match r.target {
-            rk_authz::Target::Resource(res) => AuthzAttributes {
-                identity: &identity,
-                verb: r.verb,
-                resource_request: true,
-                api_group: res.group,
-                resource: res.resource,
-                subresource: res.subresource,
-                namespace: r.namespace,
-                name: res.name,
-                path: "",
-            },
-            rk_authz::Target::NonResource { path } => AuthzAttributes {
-                identity: &identity,
-                verb: r.verb,
-                resource_request: false,
-                api_group: "",
-                resource: "",
-                subresource: "",
-                namespace: "",
-                name: "",
-                path,
-            },
-        };
+        let identity = identity_from_attrs(attrs);
+        let a = to_authz_attrs(attrs, &identity);
         match self.0.authorize(&a) {
             Decision::Allow => rk_authz::Decision::Allow,
             Decision::Deny(_) => rk_authz::Decision::Deny,
         }
+    }
+
+    fn explain(&self, attrs: &rk_authz::Attributes<'_>) -> rk_authz::AuthorizerResult {
+        let identity = identity_from_attrs(attrs);
+        let a = to_authz_attrs(attrs, &identity);
+        self.0.explain_authz(&a)
+    }
+
+    fn rules_for(&self, user: &rk_authz::Subject<'_>, namespace: &str) -> rk_authz::RuleResolution {
+        let identity = identity_from_subject(user);
+        self.0.rules_for(&identity, namespace)
     }
 }
 
@@ -602,10 +778,13 @@ mod tests {
     #[test]
     fn impersonation_headers_and_identity() {
         let mut r = ImpersonationRequest::default();
-        assert!(r.add_header("impersonate-user", "system:serviceaccount:ns:sa"));
-        assert!(r.add_header("impersonate-extra-Scopes%2Fx", "a"));
-        assert!(r.add_header("impersonate-uid", "u-1"));
-        assert!(!r.add_header("accept", "x"));
+        assert!(
+            r.add_header("impersonate-user", "system:serviceaccount:ns:sa")
+                .unwrap()
+        );
+        assert!(r.add_header("impersonate-extra-Scopes%2Fx", "a").unwrap());
+        assert!(r.add_header("impersonate-uid", "u-1").unwrap());
+        assert!(!r.add_header("accept", "x").unwrap());
         assert_eq!(r.extra.get("scopes/x"), Some(&vec!["a".to_owned()]));
         let caller = Identity::new("root");
         let id = impersonate(&AlwaysAllow, &caller, &r).unwrap();
@@ -625,6 +804,79 @@ mod tests {
             e.message()
                 .contains("cannot impersonate resource \"serviceaccounts\"")
         );
+    }
+
+    #[test]
+    fn impersonation_rejects_empty_and_repeated_singleton_headers() {
+        // Present-but-empty Impersonate-User is a 400 Bad Request.
+        let mut empty_user = ImpersonationRequest::default();
+        assert_eq!(
+            empty_user
+                .add_header("impersonate-user", "")
+                .unwrap_err()
+                .code(),
+            400
+        );
+
+        // Repeated Impersonate-User (including ["alice", ""] and ["alice", "bob"]) -> 400.
+        let mut rep_empty = ImpersonationRequest::default();
+        assert!(rep_empty.add_header("impersonate-user", "alice").unwrap());
+        assert_eq!(
+            rep_empty
+                .add_header("impersonate-user", "")
+                .unwrap_err()
+                .code(),
+            400
+        );
+        assert_eq!(rep_empty.user, "alice");
+
+        let mut rep_bob = ImpersonationRequest::default();
+        assert!(rep_bob.add_header("impersonate-user", "alice").unwrap());
+        assert_eq!(
+            rep_bob
+                .add_header("impersonate-user", "bob")
+                .unwrap_err()
+                .code(),
+            400
+        );
+
+        // Repeated Impersonate-Uid -> 400.
+        let mut rep_uid = ImpersonationRequest::default();
+        assert!(rep_uid.add_header("impersonate-uid", "u-1").unwrap());
+        assert_eq!(
+            rep_uid
+                .add_header("impersonate-uid", "u-2")
+                .unwrap_err()
+                .code(),
+            400
+        );
+    }
+
+    #[test]
+    fn default_explain_authz_maps_deny_to_denied() {
+        struct ReasonDeny;
+        impl Authorizer for ReasonDeny {
+            fn authorize(&self, _attrs: &AuthzAttributes<'_>) -> Decision {
+                Decision::Deny("explicit policy deny".to_owned())
+            }
+        }
+
+        let id = Identity::new("alice");
+        let a = AuthzAttributes {
+            identity: &id,
+            verb: "get",
+            resource_request: true,
+            api_group: "",
+            resource: "pods",
+            subresource: "",
+            namespace: "ns",
+            name: "p",
+            path: "/api/v1/namespaces/ns/pods/p",
+        };
+        assert_eq!(DenyAll.explain_authz(&a).decision, rk_authz::Decision::Deny);
+        let res = ReasonDeny.explain_authz(&a);
+        assert_eq!(res.decision, rk_authz::Decision::Deny);
+        assert_eq!(res.reason, "explicit policy deny");
     }
 
     #[test]

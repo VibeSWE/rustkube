@@ -519,6 +519,14 @@ impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
         }
         decision
     }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> rk_authz::AuthorizerResult {
+        self.inner.explain_authz(attrs)
+    }
+
+    fn rules_for(&self, identity: &Identity, namespace: &str) -> rk_authz::RuleResolution {
+        self.inner.rules_for(identity, namespace)
+    }
 }
 
 /// Audited in-process `Loopback` [`RkClient`] wrapping `LoopbackClient<RaftStore>`.
@@ -673,7 +681,7 @@ impl AuditingLoopback {
             None => &ctx.identity,
             Some(target_id) => {
                 let req = ImpersonationRequest::from_identity(target_id);
-                match pipeline.impersonate(&ctx.identity, &req) {
+                match pipeline.impersonate_fresh(&ctx.identity, &req).await {
                     Ok(i) => {
                         impersonated = i;
                         &impersonated
