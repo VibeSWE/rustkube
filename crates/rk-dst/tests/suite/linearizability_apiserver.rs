@@ -21,7 +21,8 @@
     clippy::indexing_slicing,
     clippy::too_many_lines,
     clippy::cognitive_complexity,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::print_stderr
 )]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -147,6 +148,12 @@ fn rk_apiserver_http_json_and_protobuf_linearizability_and_watch() {
 struct FaultInjectingStore<S> {
     inner: S,
     state: Mutex<(DstRng, FaultPlan, Trace)>,
+    /// Set once the drain sentinel is written so worker traffic is strictly
+    /// distinguished from post-run cleanup (P2-2).
+    drain_seen: AtomicBool,
+    /// Counts ONLY actual `TxnOutcome::Committed` outcomes converted to
+    /// `StoreError::UncertainWrite` during worker traffic (P2-2).
+    worker_committed_then_error: AtomicUsize,
 }
 
 impl<S> FaultInjectingStore<S> {
@@ -154,6 +161,8 @@ impl<S> FaultInjectingStore<S> {
         Self {
             inner,
             state: Mutex::new((rng, plan, trace)),
+            drain_seen: AtomicBool::new(false),
+            worker_committed_then_error: AtomicUsize::new(0),
         }
     }
 
@@ -161,12 +170,21 @@ impl<S> FaultInjectingStore<S> {
         let mut g = self.state.lock().unwrap();
         let (rng, plan, trace) = &mut *g;
         let f = plan.take(point, key, rng)?;
-        trace.count(f.name());
+        // Do NOT count `CommittedThenError` pre-commit; it is counted only
+        // when a worker txn actually returns `TxnOutcome::Committed` and is
+        // converted to `StoreError::UncertainWrite` (P2-2).
+        if !matches!(f, Fault::CommittedThenError) {
+            trace.count(f.name());
+        }
         Some(f)
     }
 
     fn trace_count(&self, name: &str) -> u64 {
         self.state.lock().unwrap().2.get(name)
+    }
+
+    fn worker_committed_then_error_count(&self) -> usize {
+        self.worker_committed_then_error.load(Ordering::SeqCst)
     }
 }
 
@@ -244,8 +262,13 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
 
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
         let is_configmap = req.key.starts_with(b"/registry/configmaps/");
-        let is_sentinel = req.key.ends_with(b"seed") || req.key.ends_with(b"drain");
-        let fault = if is_configmap && !is_sentinel {
+        let is_drain = req.key.ends_with(b"drain");
+        if is_drain {
+            self.drain_seen.store(true, Ordering::SeqCst);
+        }
+        let is_sentinel = req.key.ends_with(b"seed") || is_drain;
+        let in_worker_traffic = !self.drain_seen.load(Ordering::SeqCst);
+        let fault = if is_configmap && !is_sentinel && in_worker_traffic {
             self.take_fault(FaultPoint::Write, Some(&req.key))
         } else {
             None
@@ -258,6 +281,11 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
                 Some(Fault::CommittedThenError) => {
                     let out = self.inner.txn(req).await?;
                     if matches!(out, TxnOutcome::Committed { .. }) {
+                        // Count ONLY actual Committed outcomes converted to
+                        // UncertainWrite during worker traffic (P2-2).
+                        self.worker_committed_then_error
+                            .fetch_add(1, Ordering::SeqCst);
+                        self.state.lock().unwrap().2.count("committed_then_error");
                         Err(StoreError::UncertainWrite)
                     } else {
                         Ok(out)
@@ -379,18 +407,31 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
             cfg.wire_mode = WireMode::Mixed;
 
             let res = run_http_linearizability(&cfg).await;
-            let committed_then_err = faulty.trace_count("committed_then_error");
+            let committed_then_err = faulty.worker_committed_then_error_count() as u64;
             let total_faults = faulty.trace_count("transient_read")
                 + faulty.trace_count("write_not_committed")
                 + committed_then_err;
             server.shutdown().await;
 
             match res {
-                Ok(r) if committed_then_err > 0 => {
-                    accepted = Some((r, committed_then_err, total_faults));
-                    break;
-                }
-                Ok(_) => {
+                Ok(r) => {
+                    // EVERY completed attempt is a checker verdict on a
+                    // fault-injected but correct server, so it must pass even
+                    // when the attempt is not the one accepted below.
+                    assert!(
+                        r.porcupine.is_linearizable(),
+                        "attempt {attempt}: fault-injected history must remain linearizable: {:?}",
+                        r.porcupine
+                    );
+                    assert!(
+                        r.watch_validation.is_ok(),
+                        "attempt {attempt}: watch validation failed under DST faults: {:?}",
+                        r.watch_validation
+                    );
+                    if committed_then_err > 0 {
+                        accepted = Some((r, committed_then_err, total_faults));
+                        break;
+                    }
                     last_err = Some(format!(
                         "attempt {attempt} succeeded without firing committed_then_error"
                     ));
@@ -399,6 +440,10 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                     last_err = Some(format!("attempt {attempt}: {e}"));
                 }
             }
+            // A skipped attempt is a driver-level outcome (an injected fault hit
+            // the seed/baseline/final step), never a checker verdict; log it so
+            // a stress run shows how often and why attempts are retried.
+            eprintln!("fault-injection retry: {last_err:?}");
         }
         let (report, committed_then_err, total_faults) = accepted
             .unwrap_or_else(|| panic!("fault-injected run failed after retries: {last_err:?}"));
@@ -1780,6 +1825,13 @@ fn p1_3_early_eof_watch_fails_with_incomplete_coverage() {
                 .any(|v| v.kind == WatchViolationKind::IncompleteCoverage),
             "expected IncompleteCoverage, got {errs:?}"
         );
+        // P2-5: sentinel_rv MUST be stamped onto every joined WatchStreamRecord
+        // even when the stream exited early before drain announcement!
+        assert_eq!(
+            report.watches[0].required_fence_rv,
+            Some(report.sentinel_rv),
+            "early-EOF watch must still carry required_fence_rv = Some(sentinel_rv)"
+        );
         assert!(!report.passed());
 
         server.shutdown().await;
@@ -1961,5 +2013,479 @@ fn p2_4_duplicate_list_items_rejected_instead_of_overwriting() {
         );
 
         server.shutdown().await;
+    });
+}
+
+// ============================================================================
+// 7. R3 Regression & Counterexample Reproducer Tests (P1-1, P1-7)
+// ============================================================================
+
+fn decode_stored_cm(bytes: &[u8]) -> (rk_api_core::ConfigMap, rk_client_api::ContentFormat) {
+    let format = if bytes.starts_with(b"k8s\x00") {
+        rk_client_api::ContentFormat::Protobuf
+    } else {
+        rk_client_api::ContentFormat::Json
+    };
+    let body = rk_client_api::EncodedBody {
+        format,
+        bytes: bytes.to_vec().into(),
+    };
+    let cm: rk_api_core::ConfigMap = decode_kube_message(&body).expect("decode stored ConfigMap");
+    (cm, format)
+}
+
+fn encode_stored_cm(
+    cm: &rk_api_core::ConfigMap,
+    format: rk_client_api::ContentFormat,
+) -> rk_store_api::Bytes {
+    encode_kube_message(cm, format)
+        .expect("encode stored ConfigMap")
+        .bytes
+}
+
+/// Simulates a concurrent winner creating the exact same-nonce seed ConfigMap
+/// AFTER the loser passes pre-flight collision check and right BEFORE the
+/// loser's seed CREATE executes, so the loser hits definite `AlreadyExists`.
+struct RaceSeedCollisionStore {
+    inner: MvccCacher,
+    winner_injected: AtomicBool,
+    winner_uid: Mutex<Option<String>>,
+    /// When set, the loser's own seed CREATE fails with an ambiguous
+    /// `UncertainWrite` (without committing) instead of a definite
+    /// `AlreadyExists`, so cleanup DOES run and must rely on the per-attempt
+    /// marker to leave the winner's seed alone.
+    loser_create_is_ambiguous: bool,
+}
+
+impl KvStore for RaceSeedCollisionStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        async move { self.inner.get(&k, at).await }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move { self.inner.list_page(&p, a.as_deref(), limit, at).await }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        let inject = req.key.starts_with(b"/registry/configmaps/")
+            && req.key.ends_with(b"seed")
+            && matches!(req.expect, ExpectRev::Absent)
+            && !self.winner_injected.swap(true, Ordering::SeqCst);
+        async move {
+            if inject {
+                // Inject the winner's seed with the same run label/name but a
+                // distinct UID and distinct per-attempt marker BEFORE the loser's
+                // CREATE runs, so the loser hits definite `AlreadyExists`!
+                let raw_bytes: &[u8] = match &req.op {
+                    WriteOp::Put { value, .. } => value.as_ref(),
+                    WriteOp::Delete | WriteOp::Check => b"{}",
+                };
+                let (mut cm, fmt) = decode_stored_cm(raw_bytes);
+                cm.metadata.uid = "winner-uid-9999".to_owned();
+                let anns = cm.metadata.annotations.get_or_insert_with(BTreeMap::new);
+                anns.insert(
+                    "rk-lincheck-attempt".to_owned(),
+                    "winner-attempt-token".to_owned(),
+                );
+                if let Some(d) = cm.data.as_mut() {
+                    d.insert("v".to_owned(), "winner-seed-value".to_owned());
+                }
+                *self.winner_uid.lock().unwrap() = Some(cm.metadata.uid.clone());
+                let winner_bytes = encode_stored_cm(&cm, fmt);
+                let winner_req = TxnRequest::create(req.key.clone(), winner_bytes);
+                let winner_out = self.inner.txn(winner_req).await?;
+                assert!(
+                    matches!(winner_out, TxnOutcome::Committed { .. }),
+                    "winner seed inject must commit: {winner_out:?}"
+                );
+                if self.loser_create_is_ambiguous {
+                    return Err(StoreError::UncertainWrite);
+                }
+            }
+            self.inner.txn(req).await
+        }
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.inner.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+#[test]
+fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
+    rt().block_on(async {
+        // Case 0: the loser's seed CREATE gets a definite `AlreadyExists`
+        //         (cleanup is skipped outright).
+        // Case 1: the loser's seed CREATE fails ambiguously, so cleanup runs and
+        //         lists the winner's same-name, same-label seed; only the
+        //         per-attempt marker stops it from adopting the winner's UID.
+        for (case, ambiguous) in [false, true].into_iter().enumerate() {
+            let store = Arc::new(RaceSeedCollisionStore {
+                inner: MvccCacher::new(),
+                winner_injected: AtomicBool::new(false),
+                winner_uid: Mutex::new(None),
+                loser_create_is_ambiguous: ambiguous,
+            });
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let url = format!("http://{}", server.local_addr());
+
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+            cfg.run_nonce_override = Some(format!("deadbeef000{case}"));
+            cfg.workers = 1;
+            cfg.ops_per_worker = 2;
+            cfg.watches = 0;
+            cfg.cleanup = true;
+
+            let err = run_http_linearizability(&cfg)
+                .await
+                .expect_err("loser of a same-nonce seed collision MUST fail");
+            assert!(
+                err.contains("did not commit cleanly"),
+                "case {case}: expected seed commit failure, got: {err}"
+            );
+            assert_eq!(
+                err.contains("AlreadyExists"),
+                !ambiguous,
+                "case {case}: unexpected seed outcome: {err}"
+            );
+            assert!(
+                !err.contains("cleanup failed"),
+                "case {case}: cleanup must not fail: {err}"
+            );
+
+            // Winner's seed MUST still exist untouched in the store!
+            let remaining = store
+                .inner
+                .list_page(b"/registry/configmaps/default/", None, 100, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                remaining.entries.len(),
+                1,
+                "case {case}: loser MUST NOT delete the winner's seed"
+            );
+            let (winner_cm, _) = decode_stored_cm(&remaining.entries[0].value);
+            assert_eq!(winner_cm.metadata.uid, "winner-uid-9999");
+            assert_eq!(
+                store.winner_uid.lock().unwrap().as_deref(),
+                Some("winner-uid-9999")
+            );
+
+            server.shutdown().await;
+        }
+    });
+}
+
+#[derive(Copy, Clone)]
+enum BaselineCorruption {
+    StaleListRv,
+    WrongSeedValue,
+}
+
+struct CorruptBaselineListStore {
+    inner: MvccCacher,
+    mode: BaselineCorruption,
+    list_calls: AtomicUsize,
+}
+
+impl KvStore for CorruptBaselineListStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        async move { self.inner.get(&k, at).await }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let n = self.list_calls.fetch_add(1, Ordering::SeqCst);
+        let mode = self.mode;
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move {
+            let mut page = self.inner.list_page(&p, a.as_deref(), limit, at).await?;
+            // Call 0: pre-flight list; Call 1: baseline quorum List!
+            if n == 1 && p.starts_with(b"/registry/configmaps/") {
+                match mode {
+                    BaselineCorruption::StaleListRv => {
+                        page.rev = Revision(page.rev.get().saturating_sub(1));
+                    }
+                    BaselineCorruption::WrongSeedValue => {
+                        if let Some(entry) = page.entries.first_mut() {
+                            let (mut cm, fmt) = decode_stored_cm(&entry.value);
+                            if let Some(d) = cm.data.as_mut() {
+                                d.insert("v".to_owned(), "CORRUPTED-SEED-VAL".to_owned());
+                            }
+                            entry.value = encode_stored_cm(&cm, fmt);
+                        }
+                    }
+                }
+            }
+            Ok(page)
+        }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        self.inner.txn(req)
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.inner.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+#[test]
+fn r3_p1_7_baseline_list_verifies_rv_floor_and_exact_seed_map() {
+    rt().block_on(async {
+        for mode in [
+            BaselineCorruption::StaleListRv,
+            BaselineCorruption::WrongSeedValue,
+        ] {
+            let store = Arc::new(CorruptBaselineListStore {
+                inner: MvccCacher::new(),
+                mode,
+                list_calls: AtomicUsize::new(0),
+            });
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let url = format!("http://{}", server.local_addr());
+
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+            cfg.workers = 0;
+            cfg.ops_per_worker = 0;
+            cfg.watches = 0;
+            cfg.cleanup = true;
+
+            let err = run_http_linearizability(&cfg)
+                .await
+                .expect_err("corrupted baseline List MUST be rejected immediately");
+            let want = match mode {
+                BaselineCorruption::StaleListRv => "initial baseline list returned stale",
+                BaselineCorruption::WrongSeedValue => "initial baseline list map mismatch",
+            };
+            assert!(
+                err.contains(want),
+                "expected {want:?} rejection, got: {err}"
+            );
+            // The driver's own seed was cleaned up again after the rejection.
+            let remaining = store
+                .inner
+                .list_page(b"/registry/configmaps/default/", None, 100, None)
+                .await
+                .unwrap();
+            assert!(remaining.entries.is_empty(), "seed must be cleaned up");
+
+            server.shutdown().await;
+        }
+    });
+}
+
+/// P2-1 regression store: fails cleanup deletes either transiently (recovering on
+/// retry with the same UID guard) or persistently (propagating cleanup error).
+struct CleanupFaultStore {
+    inner: MvccCacher,
+    drain_seen: AtomicBool,
+    fail_deletes_remaining: AtomicUsize,
+}
+
+impl KvStore for CleanupFaultStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        async move { self.inner.get(&k, at).await }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move { self.inner.list_page(&p, a.as_deref(), limit, at).await }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        if req.key.ends_with(b"drain") {
+            self.drain_seen.store(true, Ordering::SeqCst);
+        }
+        let is_cleanup_del =
+            self.drain_seen.load(Ordering::SeqCst) && matches!(req.op, WriteOp::Delete);
+        let should_fail = is_cleanup_del && {
+            let mut dec = false;
+            loop {
+                let cur = self.fail_deletes_remaining.load(Ordering::SeqCst);
+                if cur == 0 {
+                    break;
+                }
+                if self
+                    .fail_deletes_remaining
+                    .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    dec = true;
+                    break;
+                }
+            }
+            dec
+        };
+        async move {
+            if should_fail {
+                return Err(StoreError::Transient("injected transient cleanup delete"));
+            }
+            self.inner.txn(req).await
+        }
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.inner.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+#[test]
+fn r3_p2_1_cleanup_retries_transient_errors_and_propagates_persistent_failures() {
+    rt().block_on(async {
+        // Case A: 2 transient cleanup delete errors recover via UID-guarded retries.
+        let transient_store = Arc::new(CleanupFaultStore {
+            inner: MvccCacher::new(),
+            drain_seen: AtomicBool::new(false),
+            fail_deletes_remaining: AtomicUsize::new(2),
+        });
+        let srv1 = bind_apiserver(SharedStore(Arc::clone(&transient_store))).await;
+        let mut cfg1 = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            srv1.local_addr()
+        )));
+        cfg1.workers = 0;
+        cfg1.ops_per_worker = 0;
+        cfg1.watches = 0;
+        cfg1.cleanup = true;
+
+        let rep = run_http_linearizability(&cfg1)
+            .await
+            .expect("transient cleanup delete failures MUST recover on retry");
+        assert!(rep.passed());
+        let rem = transient_store
+            .inner
+            .list_page(b"/registry/configmaps/default/", None, 100, None)
+            .await
+            .unwrap();
+        assert!(rem.entries.is_empty(), "all owned objects must be deleted");
+        srv1.shutdown().await;
+
+        // Case B: persistent cleanup delete failures propagate as Err.
+        let persistent_store = Arc::new(CleanupFaultStore {
+            inner: MvccCacher::new(),
+            drain_seen: AtomicBool::new(false),
+            fail_deletes_remaining: AtomicUsize::new(100),
+        });
+        let srv2 = bind_apiserver(SharedStore(Arc::clone(&persistent_store))).await;
+        let mut cfg2 = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            srv2.local_addr()
+        )));
+        cfg2.workers = 0;
+        cfg2.ops_per_worker = 0;
+        cfg2.watches = 0;
+        cfg2.cleanup = true;
+
+        let err = run_http_linearizability(&cfg2)
+            .await
+            .expect_err("persistent cleanup failure MUST be propagated");
+        assert!(
+            err.contains("cleanup failed"),
+            "expected cleanup failure propagation, got: {err}"
+        );
+        srv2.shutdown().await;
     });
 }

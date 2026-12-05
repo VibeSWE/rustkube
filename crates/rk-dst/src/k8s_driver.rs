@@ -24,8 +24,8 @@
 //!   watch-causality [`crate::kv_model::KvModel`] and [`crate::watch_validator::WatchValidator`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +53,7 @@ use crate::watch_validator::{
 
 const DATA_FIELD: &str = "v";
 const RUN_LABEL_KEY: &str = "rk-lincheck-run";
+const ATTEMPT_ANNOTATION_KEY: &str = "rk-lincheck-attempt";
 
 static RUN_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -125,20 +126,7 @@ impl TargetConfig {
                 }
                 c
             }
-            Self::KubeconfigFile(path) => {
-                let raw = std::fs::read_to_string(path).map_err(|e| {
-                    ClientError::invalid_argument(format!(
-                        "failed to read kubeconfig {}: {e}",
-                        path.display()
-                    ))
-                })?;
-                if raw.trim_start().starts_with('{') {
-                    let yaml = json_kubeconfig_to_yaml(&raw)?;
-                    RemoteClientConfig::from_kubeconfig_yaml(&yaml)?
-                } else {
-                    RemoteClientConfig::from_kubeconfig_file(path)?
-                }
-            }
+            Self::KubeconfigFile(path) => load_kubeconfig_file(path)?,
             Self::KubeconfigYaml(yaml) => {
                 if yaml.trim_start().starts_with('{') {
                     let converted = json_kubeconfig_to_yaml(yaml)?;
@@ -150,6 +138,24 @@ impl TargetConfig {
         };
         cfg = cfg.with_wire_format(wire);
         RemoteClient::from_config(cfg)
+    }
+}
+
+/// Loads a kubeconfig file in either block YAML or JSON form.
+///
+/// A JSON kubeconfig is converted to block YAML first; relative
+/// `certificate-authority` / `client-certificate` / `client-key` paths in it
+/// still resolve against the kubeconfig's own directory, exactly as they do
+/// for a YAML kubeconfig.
+fn load_kubeconfig_file(path: &Path) -> Result<RemoteClientConfig, ClientError> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        ClientError::invalid_argument(format!("failed to read kubeconfig {}: {e}", path.display()))
+    })?;
+    if raw.trim_start().starts_with('{') {
+        let yaml = json_kubeconfig_to_yaml(&raw)?;
+        RemoteClientConfig::from_kubeconfig_yaml_with_options(&yaml, path.parent(), None)
+    } else {
+        RemoteClientConfig::from_kubeconfig_file(path)
     }
 }
 
@@ -327,6 +333,13 @@ impl LinearizabilityRunReport {
 
 struct SharedState {
     epoch: Instant,
+    /// Non-overridable per-attempt marker stamped on every ConfigMap created or
+    /// updated by THIS run, so uncertain-create UID adoption during cleanup can
+    /// NEVER adopt another run's object even on a same-nonce race (P1-1).
+    attempt_token: String,
+    /// Set when seed CREATE hits definite `AlreadyExists` so cleanup is skipped
+    /// completely and never touches another run's seed (P1-1).
+    skip_cleanup: AtomicBool,
     min_epoch_rv: AtomicU64,
     next_op_id: AtomicUsize,
     ops: Mutex<Vec<Operation<KvInput, KvOutput>>>,
@@ -343,6 +356,15 @@ impl SharedState {
     fn now_ns(&self) -> u64 {
         let nanos = self.epoch.elapsed().as_nanos();
         u64::try_from(nanos).unwrap_or(u64::MAX)
+    }
+
+    fn matches_attempt(&self, cm: &ConfigMap) -> bool {
+        cm.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(ATTEMPT_ANNOTATION_KEY))
+            .map(String::as_str)
+            == Some(self.attempt_token.as_str())
     }
 
     fn record_format(&self, fmt: ContentFormat) {
@@ -465,8 +487,11 @@ pub async fn run_http_linearizability(
         .build_client(config.wire_mode.preference_for(0))
         .map_err(|e| format!("failed to build primary client: {e}"))?;
 
+    let attempt_token = format!("a-{}", allocate_run_nonce());
     let shared = Arc::new(SharedState {
         epoch: Instant::now(),
+        attempt_token,
+        skip_cleanup: AtomicBool::new(false),
         min_epoch_rv: AtomicU64::new(0),
         next_op_id: AtomicUsize::new(0),
         ops: Mutex::new(Vec::new()),
@@ -501,10 +526,14 @@ pub async fn run_http_linearizability(
     ))
     .await;
 
-    // Cleanup ALWAYS runs (even when final List or workers fail!) and guards
-    // every delete by the recorded object UID (`preconditions.uid`) (P1-1 + P1-2).
-    if config.cleanup {
-        cleanup_owned_objects(
+    // Cleanup runs whenever enabled unless the seed CREATE hit definite
+    // `AlreadyExists` (never adopt or delete another run's seed!), guards every
+    // delete by THIS run's recorded UID (`preconditions.uid`), retries
+    // transient cleanup errors with the same UID guard, and propagates any
+    // persistent cleanup failure while preserving an original run error
+    // (P1-1 + P2-1).
+    if config.cleanup && !shared.skip_cleanup.load(Ordering::SeqCst) {
+        if let Err(cleanup_err) = Box::pin(cleanup_owned_objects(
             &admin_client,
             &collection,
             &config.namespace,
@@ -512,8 +541,14 @@ pub async fn run_http_linearizability(
             &label_selector,
             &run_label,
             &shared,
-        )
-        .await;
+        ))
+        .await
+        {
+            return match res {
+                Ok(_) => Err(format!("cleanup failed: {cleanup_err}")),
+                Err(run_err) => Err(format!("{run_err}; cleanup failed: {cleanup_err}")),
+            };
+        }
     }
 
     res
@@ -570,6 +605,14 @@ async fn run_http_linearizability_inner(
     .map_err(|e| format!("seed ConfigMap creation failed: {e}"))?;
     let seed_rv = match seed_out {
         KvOutput::Created { rv } if rv > 0 => rv,
+        KvOutput::AlreadyExists => {
+            // Definite seed collision with another run: skip cleanup completely
+            // so we NEVER list, adopt, or delete the winner's seed (P1-1).
+            shared.skip_cleanup.store(true, Ordering::SeqCst);
+            return Err(format!(
+                "seed ConfigMap {seed_key:?} did not commit cleanly: AlreadyExists"
+            ));
+        }
         other => {
             return Err(format!(
                 "seed ConfigMap {seed_key:?} did not commit cleanly: {other:?}"
@@ -591,9 +634,24 @@ async fn run_http_linearizability_inner(
     for (k, uid) in &initial_uids {
         shared.record_uid(k, uid);
     }
-    if initial_live.get(&seed_key).map(|e| e.rv) != Some(seed_rv) {
+    // Verify BOTH `initial_rv >= seed_rv` AND exact scoped baseline map
+    // `{ seed_key: (seed_rv, seed_val) }` (P1-7).
+    if initial_rv < seed_rv {
         return Err(format!(
-            "initial baseline list missing newly created seed {seed_key:?}@rv={seed_rv}: {initial_live:?}"
+            "initial baseline list returned stale resourceVersion={initial_rv} < seed_rv={seed_rv}"
+        ));
+    }
+    let mut expected_baseline = BTreeMap::new();
+    expected_baseline.insert(
+        seed_key.clone(),
+        LiveEntry {
+            value: seed_val.clone(),
+            rv: seed_rv,
+        },
+    );
+    if initial_live != expected_baseline {
+        return Err(format!(
+            "initial baseline list map mismatch for seed {seed_key:?}@rv={seed_rv}: expected {expected_baseline:?}, got {initial_live:?}"
         ));
     }
 
@@ -806,6 +864,63 @@ async fn run_http_linearizability_inner(
         final_ret,
     );
 
+    // If cluster RV advanced past `sentinel_rv` (e.g. a late-committing timed-out
+    // write or external cluster activity), also fetch an `Exact(sentinel_rv)`
+    // snapshot so WatchValidator compares every watch prefix at `sentinel_rv`
+    // against the exact `sentinel_rv` snapshot while keeping the final quorum
+    // List as a separate WGL observation (P1-4).
+    if final_rv > sentinel_rv {
+        let exact_call = shared.now_ns();
+        let exact_out = match list_scoped(
+            admin_client,
+            collection,
+            scoped_prefix,
+            label_selector,
+            ListRvMode::Exact(sentinel_rv),
+            shared,
+        )
+        .await
+        {
+            Ok((snap_rv, snap_items, snap_uids)) => {
+                for (k, uid) in &snap_uids {
+                    shared.record_uid(k, uid);
+                }
+                KvOutput::ListOk {
+                    list_rv: snap_rv,
+                    items: snap_items,
+                }
+            }
+            Err(ListScopedError::DuplicateItem { name, list_rv }) => KvOutput::ProtocolError {
+                detail: format!(
+                    "duplicate ConfigMap {name:?} in Exact({sentinel_rv}) List response at rv={list_rv}"
+                ),
+            },
+            Err(ListScopedError::Client(e)) if e.is_gone() => KvOutput::Expired,
+            Err(ListScopedError::Client(e)) if is_too_large_error(&e) => KvOutput::TooLarge,
+            Err(ListScopedError::Client(e)) if is_hard_client_error(&e) => {
+                for h in &watch_handles {
+                    h.abort();
+                }
+                return Err(format!(
+                    "hard read rejection on Exact({sentinel_rv}) list: {e}"
+                ));
+            }
+            Err(ListScopedError::Client(e)) => KvOutput::ReadError {
+                detail: e.to_string(),
+            },
+        };
+        let exact_ret = shared.now_ns();
+        shared.push_op(
+            config.workers,
+            KvInput::List {
+                mode: ListRvMode::Exact(sentinel_rv),
+            },
+            exact_call,
+            exact_out,
+            exact_ret,
+        );
+    }
+
     // Scoped drain fence is `sentinel_rv` (which is guaranteed to match the
     // watch label selector even on busy external clusters where unrelated
     // controllers advance `final_rv > sentinel_rv`).
@@ -813,9 +928,13 @@ async fn run_http_linearizability_inner(
 
     let mut watches = Vec::with_capacity(watch_handles.len());
     for h in watch_handles {
-        let rec = h
+        let mut rec = h
             .await
             .map_err(|e| format!("watch task panicked or cancelled: {e}"))?;
+        // Always stamp the known `sentinel_rv` onto EVERY joined watch stream
+        // even if it exited early before drain announcement, so the independent
+        // coverage check always runs (P2-5).
+        rec.required_fence_rv = Some(sentinel_rv);
         watches.push(rec);
     }
 
@@ -900,6 +1019,8 @@ async fn check_no_preflight_collisions(
     Ok(())
 }
 
+const CLEANUP_MAX_ATTEMPTS: usize = 5;
+
 async fn cleanup_owned_objects(
     admin_client: &RemoteClient,
     collection: &CollectionRef,
@@ -908,22 +1029,44 @@ async fn cleanup_owned_objects(
     label_selector: &str,
     run_label: &str,
     shared: &SharedState,
-) {
-    // Best-effort scoped list to discover any committed Unknown creates and
-    // refresh their exact current UIDs.
-    if let Ok((_, _, listed_uids)) = list_scoped(
-        admin_client,
-        collection,
-        scoped_prefix,
-        label_selector,
-        ListRvMode::Quorum,
-        shared,
-    )
-    .await
-    {
-        for (k, uid) in listed_uids {
-            shared.record_uid(&k, &uid);
+) -> Result<(), String> {
+    let mut errors: Vec<String> = Vec::new();
+
+    // Scoped list with bounded transient retries to discover any committed
+    // Unknown creates belonging strictly to THIS attempt (`attempt_token`).
+    let mut list_err: Option<String> = None;
+    for attempt in 0..CLEANUP_MAX_ATTEMPTS {
+        match list_scoped(
+            admin_client,
+            collection,
+            scoped_prefix,
+            label_selector,
+            ListRvMode::Quorum,
+            shared,
+        )
+        .await
+        {
+            Ok((_, _, listed_uids)) => {
+                for (k, uid) in listed_uids {
+                    shared.record_uid(&k, &uid);
+                }
+                list_err = None;
+                break;
+            }
+            Err(ListScopedError::Client(e))
+                if !is_hard_client_error(&e) && attempt + 1 < CLEANUP_MAX_ATTEMPTS =>
+            {
+                list_err = Some(format!("cleanup list failed: {e}"));
+                tokio::time::sleep(Duration::from_millis(20 * (attempt as u64 + 1))).await;
+            }
+            Err(e) => {
+                list_err = Some(format!("cleanup list failed: {e}"));
+                break;
+            }
         }
+    }
+    if let Some(err) = list_err {
+        errors.push(err);
     }
 
     let targets: Vec<(String, String)> = shared
@@ -944,18 +1087,50 @@ async fn cleanup_owned_objects(
             namespace.to_owned(),
             key.clone(),
         );
-        // Guard EVERY cleanup delete by recorded object UID (`preconditions.uid`)
-        // so cleanup can NEVER delete an object created by another run or user.
+        // Guard EVERY cleanup delete (and every transient retry!) by THIS run's
+        // exact recorded object UID (`preconditions.uid`) so cleanup can NEVER
+        // delete an object created by another run or user (P1-1 + P2-1).
         let opts = DeleteOptions {
             preconditions: Some(Box::new(Preconditions {
-                uid: Some(uid),
+                uid: Some(uid.clone()),
                 ..Preconditions::default()
             })),
             ..DeleteOptions::default()
         };
-        drop(admin_client.delete(&ctx, &target, &opts).await);
+        let mut del_err: Option<String> = None;
+        for attempt in 0..CLEANUP_MAX_ATTEMPTS {
+            match admin_client.delete(&ctx, &target, &opts).await {
+                Ok(_) => {
+                    del_err = None;
+                    break;
+                }
+                Err(e) if e.is_not_found() || e.is_conflict() => {
+                    // 404 NotFound or 409 Conflict (UID precondition mismatch)
+                    // proves our specific UID is already gone.
+                    del_err = None;
+                    break;
+                }
+                Err(e) if !is_hard_client_error(&e) && attempt + 1 < CLEANUP_MAX_ATTEMPTS => {
+                    del_err = Some(format!("delete {key:?} (uid={uid}) failed: {e}"));
+                    tokio::time::sleep(Duration::from_millis(20 * (attempt as u64 + 1))).await;
+                }
+                Err(e) => {
+                    del_err = Some(format!("delete {key:?} (uid={uid}) failed: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = del_err {
+            errors.push(err);
+        }
     }
     let _ = run_label;
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 struct WatchTaskParams {
@@ -1184,24 +1359,23 @@ fn decode_data_watch_event(
 ) -> Option<RecordedWatchEvent> {
     shared.record_format(raw.body.format);
     let cm: ConfigMap = decode_kube_message(&raw.body).ok()?;
+    let is_own_attempt = shared.matches_attempt(&cm);
     let name = cm.metadata.name;
     if !name.starts_with(key_prefix) {
         return None;
     }
-    if matches!(kind, WatchEventKind::Added | WatchEventKind::Modified) {
+    if matches!(kind, WatchEventKind::Added | WatchEventKind::Modified) && is_own_attempt {
         shared.record_uid(&name, &cm.metadata.uid);
     }
     let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
-    let value = cm
-        .data
-        .as_ref()
-        .and_then(|d| d.get(DATA_FIELD))
-        .cloned()
-        .unwrap_or_default();
+    // Preserve `Option<String>` explicitly (missing `data.v` -> `None`,
+    // empty `""` -> `Some("")`) so WatchValidator never treats missing/empty
+    // DELETED payloads as wildcards (P1-6).
+    let value = cm.data.as_ref().and_then(|d| d.get(DATA_FIELD)).cloned();
     Some(RecordedWatchEvent {
         kind,
         key: Some(name),
-        value: Some(value),
+        value,
         rv,
         initial_events_end: false,
         recv_ns,
@@ -1338,7 +1512,9 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                         p.shared.record_format(raw.body.format);
                         match decode_kube_message::<ConfigMap>(&raw.body) {
                             Ok(cm) => {
-                                p.shared.record_uid(&key, &cm.metadata.uid);
+                                if p.shared.matches_attempt(&cm) {
+                                    p.shared.record_uid(&key, &cm.metadata.uid);
+                                }
                                 let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
                                 let value = cm
                                     .data
@@ -1477,10 +1653,13 @@ fn build_configmap(
     name: &str,
     value: &str,
     run_label: &str,
+    attempt_token: &str,
     rv: Option<u64>,
 ) -> ConfigMap {
     let mut labels = BTreeMap::new();
     labels.insert(RUN_LABEL_KEY.to_owned(), run_label.to_owned());
+    let mut annotations = BTreeMap::new();
+    annotations.insert(ATTEMPT_ANNOTATION_KEY.to_owned(), attempt_token.to_owned());
     let mut data = BTreeMap::new();
     data.insert(DATA_FIELD.to_owned(), value.to_owned());
     ConfigMap {
@@ -1490,6 +1669,7 @@ fn build_configmap(
             namespace: namespace.to_owned(),
             resource_version: rv.map_or_else(String::new, |r| r.to_string()),
             labels: Some(labels),
+            annotations: Some(annotations),
             ..ObjectMeta::default()
         },
         data: Some(data),
@@ -1506,7 +1686,14 @@ async fn create_configmap(
     run_label: &str,
     shared: &SharedState,
 ) -> Result<KvOutput, String> {
-    let cm = build_configmap(namespace, key, value, run_label, None);
+    let cm = build_configmap(
+        namespace,
+        key,
+        value,
+        run_label,
+        &shared.attempt_token,
+        None,
+    );
     let body = encode_kube_message(&cm, client.wire_preference().preferred_content_format())
         .map_err(|e| format!("local encode error on CREATE {key:?}: {e}"))?;
     let ctx = RequestContext::default();
@@ -1550,7 +1737,14 @@ async fn update_configmap(
     run_label: &str,
     shared: &SharedState,
 ) -> Result<KvOutput, String> {
-    let cm = build_configmap(namespace, key, value, run_label, Some(expected_rv));
+    let cm = build_configmap(
+        namespace,
+        key,
+        value,
+        run_label,
+        &shared.attempt_token,
+        Some(expected_rv),
+    );
     let body = encode_kube_message(&cm, client.wire_preference().preferred_content_format())
         .map_err(|e| format!("local encode error on UPDATE {key:?}: {e}"))?;
     let target = ObjectRef::namespaced(
@@ -1686,6 +1880,7 @@ async fn list_scoped(
         if !cm.metadata.name.starts_with(key_prefix) {
             continue;
         }
+        let is_own_attempt = shared.matches_attempt(&cm);
         let name = cm.metadata.name;
         let uid = cm.metadata.uid;
         let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
@@ -1701,7 +1896,7 @@ async fn list_scoped(
         {
             return Err(ListScopedError::DuplicateItem { name, list_rv });
         }
-        if !uid.is_empty() {
+        if is_own_attempt && !uid.is_empty() {
             uids.insert(name, uid);
         }
     }
@@ -1865,5 +2060,102 @@ mod tests {
         let cfg = RemoteClientConfig::from_kubeconfig_yaml(&yaml)
             .expect("RemoteClientConfig must parse converted YAML");
         assert_eq!(cfg.server_url, "http://127.0.0.1:6443");
+    }
+
+    // R3 P2-7: a JSON kubeconfig loaded from a file resolves a relative
+    // `certificate-authority` path against the kubeconfig's directory (the old
+    // loader resolved it against the process working directory).
+    #[test]
+    fn r3_p2_7_json_kubeconfig_resolves_relative_ca_path_against_parent_dir() {
+        let dir = std::env::temp_dir().join(format!("rk-dst-json-kc-rel-{}", allocate_run_nonce()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ca_file = dir.join("ca.crt");
+        std::fs::write(
+            &ca_file,
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca.crt");
+        let kc_file = dir.join("kubeconfig.json");
+        let json = r#"{
+          "apiVersion": "v1",
+          "kind": "Config",
+          "current-context": "ctrl",
+          "clusters": [{"name": "ctrl", "cluster": {"server": "https://127.0.0.1:6443", "certificate-authority": "ca.crt"}}],
+          "users": [{"name": "admin", "user": {}}],
+          "contexts": [{"name": "ctrl", "context": {"cluster": "ctrl", "user": "admin"}}]
+        }"#;
+        std::fs::write(&kc_file, json).expect("write kubeconfig.json");
+
+        let cfg = load_kubeconfig_file(&kc_file);
+        drop(std::fs::remove_dir_all(&dir));
+        let cfg = cfg.expect("JSON kubeconfig with a relative CA path must load");
+        assert_eq!(cfg.server_url, "https://127.0.0.1:6443");
+        assert!(
+            matches!(&cfg.ca_trust, rk_client_remote::CaTrust::File(p) if p == &ca_file),
+            "relative certificate-authority must resolve to {}, got {:?}",
+            ca_file.display(),
+            cfg.ca_trust
+        );
+    }
+
+    fn test_shared_state() -> SharedState {
+        SharedState {
+            epoch: Instant::now(),
+            attempt_token: "a-test".to_owned(),
+            skip_cleanup: AtomicBool::new(false),
+            min_epoch_rv: AtomicU64::new(0),
+            next_op_id: AtomicUsize::new(0),
+            ops: Mutex::new(Vec::new()),
+            known_rvs: Mutex::new(Vec::new()),
+            last_key_rv: Mutex::new(BTreeMap::new()),
+            owned_uids: Mutex::new(BTreeMap::new()),
+            wire_json: AtomicUsize::new(0),
+            wire_proto: AtomicUsize::new(0),
+            secondary_quorum_reads_succeeded: AtomicUsize::new(0),
+        }
+    }
+
+    // R3 P1-6 (decode half): a watch object without `data.v` decodes to
+    // `value: None`, distinct from an explicitly empty `data.v` (`Some("")`).
+    // The old decoder collapsed both to `Some("")`, which the validator then
+    // treated as a wildcard `DELETED` payload.
+    #[test]
+    fn r3_p1_6_watch_decode_keeps_missing_payload_distinct_from_empty() {
+        let shared = test_shared_state();
+        let mut missing = build_configmap("default", "p-k0", "unused", "r-x", "a-test", Some(7));
+        missing.data = None;
+        let empty = build_configmap("default", "p-k0", "", "r-x", "a-test", Some(7));
+        let present = build_configmap("default", "p-k0", "a", "r-x", "a-test", Some(7));
+
+        for fmt in [ContentFormat::Json, ContentFormat::Protobuf] {
+            for (cm, want) in [
+                (&missing, None),
+                (&empty, Some(String::new())),
+                (&present, Some("a".to_owned())),
+            ] {
+                let body = encode_kube_message(cm, fmt).expect("encode ConfigMap");
+                let raw = rk_client_api::RawObject::new(body.format, body.bytes);
+                let ev = decode_data_watch_event(WatchEventKind::Deleted, &raw, "p-", 9, &shared)
+                    .expect("scoped event must decode");
+                assert_eq!(ev.value, want, "format {fmt:?}");
+                assert_eq!(ev.rv, 7);
+                assert_eq!(ev.key.as_deref(), Some("p-k0"));
+            }
+        }
+    }
+
+    // R3 P1-1 (marker half): only objects stamped with THIS attempt's marker
+    // are recognised as owned, so a same-named object from another run is never
+    // adopted for cleanup.
+    #[test]
+    fn r3_p1_1_attempt_marker_distinguishes_own_objects_from_foreign_ones() {
+        let shared = test_shared_state();
+        let own = build_configmap("default", "p-seed", "v", "r-x", "a-test", None);
+        let foreign = build_configmap("default", "p-seed", "v", "r-x", "a-other", None);
+        let mut unmarked = own.clone();
+        unmarked.metadata.annotations = None;
+        assert!(shared.matches_attempt(&own));
+        assert!(!shared.matches_attempt(&foreign));
+        assert!(!shared.matches_attempt(&unmarked));
     }
 }

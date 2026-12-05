@@ -477,6 +477,8 @@ pub fn check_operations<M: Model>(
         }
     }
 
+    let combined_linearization = merge_partition_witnesses(ops, &part_witnesses);
+
     if let Some(dl) = deadline {
         if Instant::now() >= dl {
             return CheckResult::Unknown {
@@ -486,8 +488,6 @@ pub fn check_operations<M: Model>(
             };
         }
     }
-
-    let combined_linearization = merge_partition_witnesses(ops, &part_witnesses);
 
     CheckResult::Linearizable {
         linearization: combined_linearization,
