@@ -15,7 +15,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -1668,92 +1668,102 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
     rig.handle.shutdown().await;
 }
 
-/// R3 P1-2: a final CRI rotation that lands between the follower's caught-up EOF poll and
-/// the liveness probe reporting the *same* attempt `Terminated` must not lose the lines in
-/// the replacement `0.log`: `/containerLogs?follow=true` drains the old inode's tail, then
-/// the rotated replacement, and only then ends cleanly with EOF.
-///
-/// The race is reproduced deterministically: the backend's `log_status` (called by the
-/// stream driver only after `poll_batch` returned `wait_for_more` on the old inode)
-/// performs the rotation + final writes itself before answering `Terminated`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination() {
-    struct RotateAtProbeBackend {
-        log_root: PathBuf,
-        armed: AtomicBool,
-        rotated: AtomicBool,
-    }
-    impl StreamingBackend for RotateAtProbeBackend {
-        fn exec<'a>(
-            &'a self,
-            _target: &'a ContainerRef,
-            _req: &'a StreamRequest,
-        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-            Box::pin(async { Err(BackendError::not_found("unused")) })
-        }
-        fn attach<'a>(
-            &'a self,
-            _target: &'a ContainerRef,
-            _req: &'a StreamRequest,
-        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-            Box::pin(async { Err(BackendError::not_found("unused")) })
-        }
-        fn dial<'a>(
-            &'a self,
-            _pod: &'a PodRef,
-            _port: u16,
-        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
-            Box::pin(async { Err(BackendError::not_found("unused")) })
-        }
-        fn log_target(
-            &self,
-            target: &ContainerRef,
-            previous: bool,
-        ) -> Result<ConfinedLogTarget, BackendError> {
-            locate_cri_log_confined(&self.log_root, target, previous, None)
-        }
-        fn log_status(&self, target: &ContainerRef) -> Result<ContainerLogStatus, BackendError> {
-            let current = self.log_target(target, false)?;
-            if !self.armed.load(Ordering::SeqCst) {
-                return Ok(ContainerLogStatus::Active(current));
-            }
-            if !self.rotated.swap(true, Ordering::SeqCst) {
-                // The follower is caught up at EOF on the old inode right now. Rotate
-                // `0.log` away, flush one trailing line to the old inode, and write the
-                // container's last line to the replacement `0.log`.
-                let log_path = current.full_path();
-                let rotated = log_path.with_file_name("0.log.20260101-000002");
-                std::fs::rename(&log_path, &rotated)?;
-                let mut old = OpenOptions::new().append(true).open(&rotated)?;
-                old.write_all(b"2026-01-01T00:00:02Z stdout F tail-on-old-inode\n")?;
-                old.flush()?;
-                std::fs::write(
-                    &log_path,
-                    "2026-01-01T00:00:03Z stdout F final-line-after-rotate\n",
-                )?;
-            }
-            Ok(ContainerLogStatus::Active(
-                current.with_attempt_state(AttemptState::Terminated),
-            ))
-        }
-    }
+/// What a [`ProbeActionBackend`] probe reports after it mutated the log directory.
+#[derive(Clone, Copy)]
+enum ProbeReport {
+    /// The same attempt (`0.log`) is reported `Terminated`.
+    SameAttemptTerminated,
+    /// Plain filesystem discovery (picks the highest `<attempt>.log`, e.g. a new `1.log`).
+    Discovered,
+}
 
+type ProbeAction = Box<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
+/// Filesystem-discovery backend whose first *armed* `log_status` probe runs `action` on the
+/// followed `0.log` path before answering.
+///
+/// The stream driver only probes after `poll_batch` returned `wait_for_more` (caught up at
+/// EOF on the open inode), so the action lands deterministically in the window between the
+/// follower's last EOF check and the report that its container instance ended.
+struct ProbeActionBackend {
+    log_root: PathBuf,
+    armed: AtomicBool,
+    fired: AtomicBool,
+    action: ProbeAction,
+    report: ProbeReport,
+}
+
+impl StreamingBackend for ProbeActionBackend {
+    fn exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn attach<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn dial<'a>(
+        &'a self,
+        _pod: &'a PodRef,
+        _port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn log_target(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        locate_cri_log_confined(&self.log_root, target, previous, None)
+    }
+    fn log_status(&self, target: &ContainerRef) -> Result<ContainerLogStatus, BackendError> {
+        let current = self.log_target(target, false)?;
+        if !self.armed.load(Ordering::SeqCst) {
+            return Ok(ContainerLogStatus::Active(current));
+        }
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            // The follower is caught up at EOF on the old inode right now.
+            (self.action)(&current.full_path())?;
+        }
+        Ok(ContainerLogStatus::Active(match self.report {
+            ProbeReport::SameAttemptTerminated => {
+                current.with_attempt_state(AttemptState::Terminated)
+            }
+            ProbeReport::Discovered => self.log_target(target, false)?,
+        }))
+    }
+}
+
+/// Follow `default/<pod>/worker` (`0.log` seeded with `initial`) over real mTLS HTTP, wait
+/// for `first_line`, arm the probe and return the complete body once the stream ends.
+async fn follow_through_probe(
+    pod: &str,
+    initial: &str,
+    first_line: &str,
+    report: ProbeReport,
+    action: ProbeAction,
+) -> String {
     let dir = tempfile::tempdir().unwrap();
     let log_root = dir.path().join("pods");
-    let ctr_dir = log_root.join("default_rot-job_0002-beef").join("worker");
+    let ctr_dir = log_root
+        .join(format!("default_{pod}_0002-beef"))
+        .join("worker");
     std::fs::create_dir_all(&ctr_dir).unwrap();
-    let log_path = ctr_dir.join("0.log");
-    std::fs::write(
-        &log_path,
-        "2026-01-01T00:00:01Z stdout F before-final-rot\n",
-    )
-    .unwrap();
+    std::fs::write(ctr_dir.join("0.log"), initial).unwrap();
 
     let pki = TestPki::new();
-    let backend = Arc::new(RotateAtProbeBackend {
+    let backend = Arc::new(ProbeActionBackend {
         log_root: log_root.clone(),
         armed: AtomicBool::new(false),
-        rotated: AtomicBool::new(false),
+        fired: AtomicBool::new(false),
+        action,
+        report,
     });
     let server = KubeletServer::new(
         NODE_NAME,
@@ -1786,7 +1796,7 @@ async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination
         .send_request(
             Request::builder()
                 .method(Method::GET)
-                .uri("/containerLogs/default/rot-job/worker?follow=true")
+                .uri(format!("/containerLogs/default/{pod}/worker?follow=true"))
                 .body(Empty::<Bytes>::new())
                 .unwrap(),
         )
@@ -1797,7 +1807,7 @@ async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination
 
     let mut collected = String::new();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !collected.contains("before-final-rot\n") {
+        while !collected.contains(first_line) {
             let frame = body.frame().await.expect("stream ended early").unwrap();
             if let Ok(data) = frame.into_data() {
                 collected.push_str(std::str::from_utf8(&data).unwrap());
@@ -1805,10 +1815,10 @@ async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination
         }
     })
     .await
-    .expect("timed out waiting for initial line before final rotation");
+    .expect("timed out waiting for the initial log line");
 
-    // Arm the probe: the next liveness check rotates, writes the final lines and reports
-    // the same attempt `Terminated`.
+    // Arm the probe: the next liveness check mutates the log directory and reports that
+    // the followed instance ended.
     backend.armed.store(true, Ordering::SeqCst);
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1819,17 +1829,122 @@ async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination
         }
     })
     .await
-    .expect("follow stream hung after final rotation + termination");
+    .expect("follow stream hung after the followed instance ended");
     assert!(
-        backend.rotated.load(Ordering::SeqCst),
-        "liveness probe never performed the final rotation"
+        backend.fired.load(Ordering::SeqCst),
+        "liveness probe never ran its action"
     );
+
+    handle.shutdown().await;
+    collected
+}
+
+/// Rotate `0.log` away, flush one trailing line to the old inode and write the container's
+/// last line to a replacement `0.log`.
+fn rotate_with_final_line(log_path: &Path, last_line: &str) -> std::io::Result<()> {
+    let rotated = log_path.with_file_name("0.log.20260101-000002");
+    std::fs::rename(log_path, &rotated)?;
+    let mut old = OpenOptions::new().append(true).open(&rotated)?;
+    old.write_all(b"2026-01-01T00:00:02Z stdout F tail-on-old-inode\n")?;
+    old.flush()?;
+    std::fs::write(
+        log_path,
+        format!("2026-01-01T00:00:03Z stdout F {last_line}\n"),
+    )
+}
+
+/// R3 P1-2: a final CRI rotation that lands between the follower's caught-up EOF poll and
+/// the liveness probe reporting the *same* attempt `Terminated` must not lose the lines in
+/// the replacement `0.log`: `/containerLogs?follow=true` drains the old inode's tail, then
+/// the rotated replacement, and only then ends cleanly with EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination() {
+    let collected = Box::pin(follow_through_probe(
+        "rot-job",
+        "2026-01-01T00:00:01Z stdout F before-final-rot\n",
+        "before-final-rot\n",
+        ProbeReport::SameAttemptTerminated,
+        Box::new(|log_path| rotate_with_final_line(log_path, "final-line-after-rotate")),
+    ))
+    .await;
     assert_eq!(
         collected, "before-final-rot\ntail-on-old-inode\nfinal-line-after-rotate\n",
         "old-inode tail and rotated replacement 0.log must both be delivered before EOF"
     );
+}
 
-    handle.shutdown().await;
+/// R4 P0-1: the same final rotation, but the container then *restarts*: the probe finds a
+/// newer attempt (`1.log`) instead of a `Terminated` attempt 0. The superseded follower
+/// must still run the final confined drain of its own `0.log` (old inode tail, then the
+/// replacement's last line, exactly once) and must never read the new attempt's `1.log`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_drains_final_rotation_when_superseded_by_restart() {
+    let collected = Box::pin(follow_through_probe(
+        "rot-restart",
+        "2026-01-01T00:00:01Z stdout F before-final-rot\n",
+        "before-final-rot\n",
+        ProbeReport::Discovered,
+        Box::new(|log_path| {
+            rotate_with_final_line(log_path, "old-attempt-last-line")?;
+            std::fs::write(
+                log_path.with_file_name("1.log"),
+                "2026-01-01T00:00:04Z stdout F new-attempt-line-0\n\
+                 2026-01-01T00:00:05Z stdout F new-attempt-line-1\n",
+            )
+        }),
+    ))
+    .await;
+    assert_eq!(
+        collected, "before-final-rot\ntail-on-old-inode\nold-attempt-last-line\n",
+        "the superseded attempt's rotated last line must be delivered exactly once, with no \
+         line of the newer attempt's 1.log"
+    );
+}
+
+/// R4 P0-2: copytruncate at termination. The follower consumed `A`; in the probe window the
+/// same inode is truncated and rewritten with `B` (same byte length as `A`) followed by
+/// `C`, then the same attempt is reported `Terminated`. The stream must be `A, B, C` exactly
+/// once and in order (not `A, C, B, C`: the final drain keeps the pre-read divergence
+/// check, so it rewinds before reading from the stale offset).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_final_drain_survives_copytruncate_at_termination() {
+    const A: &str = "2026-01-01T00:00:01Z stdout F AAAA-1111\n";
+    const B: &str = "2026-01-01T00:00:02Z stdout F BBBB-2222\n";
+    const C: &str = "2026-01-01T00:00:03Z stdout F CCCC-3333\n";
+    assert_eq!(A.len(), B.len());
+    for report in [ProbeReport::SameAttemptTerminated, ProbeReport::Discovered] {
+        let superseded = matches!(report, ProbeReport::Discovered);
+        let collected = Box::pin(follow_through_probe(
+            "ct-job",
+            A,
+            "AAAA-1111\n",
+            report,
+            Box::new(move |log_path| {
+                use std::os::unix::fs::MetadataExt;
+                let ino = std::fs::metadata(log_path)?.ino();
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(log_path)?;
+                f.write_all(B.as_bytes())?;
+                f.write_all(C.as_bytes())?;
+                f.flush()?;
+                assert_eq!(std::fs::metadata(log_path)?.ino(), ino, "must be in place");
+                if superseded {
+                    std::fs::write(
+                        log_path.with_file_name("1.log"),
+                        "2026-01-01T00:00:04Z stdout F new-attempt-line\n",
+                    )?;
+                }
+                Ok(())
+            }),
+        ))
+        .await;
+        assert_eq!(
+            collected, "AAAA-1111\nBBBB-2222\nCCCC-3333\n",
+            "superseded={superseded}: A, then the rewritten B and C exactly once, in order"
+        );
+    }
 }
 
 /// P1-2: Under filesystem-only discovery (`locate_cri_log_confined(..., None)`), a slow

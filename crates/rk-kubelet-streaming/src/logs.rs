@@ -63,6 +63,13 @@ pub const CONTAINER_STATE_CHECK_PERIOD: Duration = Duration::from_secs(1);
 /// state removed). A single miss can be a CRI rotation window (`0.log` renamed before the
 /// runtime reopens it), so it is never treated as termination on its own.
 const CONTAINER_GONE_AFTER_MISSES: u8 = 2;
+/// Upper bound on consecutive final-drain polls (see [`LogFollower::stop_following`])
+/// that switch to a replacement inode or rewind without reading a single byte.
+///
+/// A real final rotation needs at most two such polls (switch to an empty replacement,
+/// then the stable-EOF check), so this only trips when something keeps replacing an
+/// ended attempt's log file; the stream then finishes instead of spinning.
+pub const FINAL_DRAIN_MAX_IDLE_POLLS: u8 = 4;
 
 type FileTimestamps = (i64, i64, i64, i64);
 
@@ -892,11 +899,19 @@ pub struct LogFollower {
     cutoff: Option<Timestamp>,
     remaining_bytes: Option<usize>,
     pending_rotation: bool,
-    /// Set by [`Self::stop_following_same_attempt`]: once the open descriptor reaches EOF,
-    /// perform one confined check of `self.file_name` for a final rotated replacement
-    /// inode (or in-place truncation) and drain it to EOF before marking `done`.
-    drain_final_rotation: bool,
+    /// Set by [`Self::stop_following`]: the followed container instance has ended, so the
+    /// stream is in its *final drain*. Every follow-mode safeguard stays active (the
+    /// pre-read copytruncate check, the bounded old-descriptor drain and the confined
+    /// re-check of this attempt's own `<attempt>.log` for a rotated replacement inode);
+    /// the only difference is that a verified-stable EOF finishes the stream instead of
+    /// waiting for more bytes.
+    finishing: bool,
+    /// Consecutive final-drain polls that read no log bytes (see
+    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`]).
+    final_idle_polls: u8,
     done: bool,
+    /// Bytes consumed sequentially from the log (excludes fingerprint/digest `pread`s).
+    stream_bytes_read: u64,
     total_bytes_read: u64,
 }
 
@@ -970,8 +985,10 @@ impl LogFollower {
             cutoff,
             remaining_bytes,
             pending_rotation: false,
-            drain_final_rotation: false,
+            finishing: false,
+            final_idle_polls: 0,
             done: false,
+            stream_bytes_read: 0,
             total_bytes_read: 0,
         };
 
@@ -1034,22 +1051,28 @@ impl LogFollower {
         self.superseded_by(current) || self.same_attempt_terminated(current)
     }
 
-    /// Stop following: subsequent [`Self::poll_batch`] calls drain whatever is still
-    /// readable from the already-open file, flush any partial `P` line exactly like a
-    /// non-follow EOF, and then report `done` (used when superseded by a newer attempt,
-    /// `previous=true`, or when the container log directory is gone).
+    /// Stop following because the followed container instance ended (the same attempt
+    /// reported [`crate::AttemptState::Terminated`], a newer attempt or recreated pod
+    /// superseded it, or the container is gone): subsequent [`Self::poll_batch`] calls
+    /// perform the *final drain* and then report `done`.
+    ///
+    /// The final drain keeps reading exactly like `follow=true` does, so nothing the
+    /// ended attempt wrote is lost, duplicated or reordered:
+    /// * the pre-read copytruncate check still runs before every read, so an in-place
+    ///   rewrite of the open inode rewinds *before* any byte after the stale offset is
+    ///   emitted;
+    /// * at EOF the attempt's own confined `<attempt>.log` name is re-checked, so a final
+    ///   CRI rotation (old inode renamed away, last records in a replacement inode) is
+    ///   drained from the old descriptor first and then from the replacement;
+    /// * only this attempt's own path inside its own pod log directory is ever reopened,
+    ///   never a newer attempt's file.
+    ///
+    /// It differs from following in one way only: where a follower would wait at a
+    /// verified-stable EOF, the final drain flushes any partial `P` record and finishes.
+    /// Reads stay bounded by [`BATCH_BYTES`] per poll and the drain ends after at most
+    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`] consecutive polls that read no bytes.
     pub fn stop_following(&mut self) {
-        self.opts.follow = false;
-        self.drain_final_rotation = false;
-    }
-
-    /// Stop following after the *same* container attempt transitioned to
-    /// [`crate::AttemptState::Terminated`]: drain the open descriptor AND check its
-    /// confined filename (`<attempt>.log`) for a final rotated replacement inode before
-    /// flushing partials and reporting `done`.
-    pub fn stop_following_same_attempt(&mut self) {
-        self.opts.follow = false;
-        self.drain_final_rotation = true;
+        self.finishing = true;
     }
 
     #[cfg(test)]
@@ -1059,9 +1082,9 @@ impl LogFollower {
 
     fn read_file(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(dst)?;
-        self.total_bytes_read = self
-            .total_bytes_read
-            .saturating_add(u64::try_from(n).unwrap_or(0));
+        let n64 = u64::try_from(n).unwrap_or(0);
+        self.stream_bytes_read = self.stream_bytes_read.saturating_add(n64);
+        self.total_bytes_read = self.total_bytes_read.saturating_add(n64);
         Ok(n)
     }
 
@@ -1327,10 +1350,16 @@ impl LogFollower {
 
         let mut chunks = Vec::new();
         let mut emitted = 0usize;
+        let read_mark = self.stream_bytes_read;
 
         // Capture `pre_meta` BEFORE running the prefix check and draining appended bytes so
         // `drain_file` NEVER advances `last_timestamps` to a post-check timestamp that could
         // mask a concurrent middle-of-file rewrite + append racing during `drain_file`.
+        //
+        // `opts.follow` stays set during the final drain (`finishing`), so this check also
+        // guards every read made after the followed instance ended: a copytruncate that
+        // landed between the last caught-up poll and the termination report rewinds here,
+        // before a single byte past the stale offset is emitted.
         let pre_meta = if self.opts.follow && !self.pending_rotation {
             Some(self.file.metadata()?)
         } else {
@@ -1385,11 +1414,23 @@ impl LogFollower {
         }
 
         if !self.opts.follow {
-            return self.finish_non_follow_eof(chunks, emitted, drained_bytes);
+            // Opened non-follow (`follow=false`, `previous=true`, or an attempt already
+            // terminated at open): a snapshot of the opened file ends at its EOF.
+            return Ok(self.finish_at_eof(chunks, emitted));
         }
 
-        // At EOF in follow mode: inspect the confined path for inode rotation or truncation.
-        let action = self.check_rotation_or_truncation(&mut chunks, &mut emitted, drained_bytes)?;
+        // At EOF in follow mode (or its final drain): inspect the confined path for inode
+        // rotation or truncation.
+        let action =
+            match self.check_rotation_or_truncation(&mut chunks, &mut emitted, drained_bytes) {
+                Ok(action) => action,
+                // Final drain only: the confined re-check of the ended attempt's own path
+                // failed (e.g. its pod log directory was replaced by a symlink during
+                // teardown). Never follow it; end the stream on what the open descriptor
+                // delivered instead of dropping its buffered tail.
+                Err(_) if self.finishing => return Ok(self.finish_at_eof(chunks, emitted)),
+                Err(e) => return Err(e),
+            };
         if self.done {
             return Ok(LogBatch {
                 chunks,
@@ -1414,11 +1455,19 @@ impl LogFollower {
                     });
                 }
                 let (new_eof, _) = self.drain_file(&mut chunks, &mut emitted, budget, None)?;
+                if self.finishing && !self.done {
+                    return Ok(self.final_drain_after_switch(chunks, emitted, read_mark));
+                }
                 Ok(LogBatch {
                     chunks,
                     wait_for_more: new_eof && !self.done,
                     done: self.done,
                 })
+            }
+            RotationAction::WaitAtEof if self.finishing => {
+                // Verified-stable EOF on the ended attempt's own file: nothing more can
+                // arrive, so finish instead of waiting.
+                Ok(self.finish_at_eof(chunks, emitted))
             }
             RotationAction::WaitAtEof => Ok(LogBatch {
                 chunks,
@@ -1428,66 +1477,45 @@ impl LogFollower {
         }
     }
 
-    fn finish_non_follow_eof(
+    /// Final drain, after a poll switched to a replacement inode or rewound: never wait.
+    ///
+    /// The next poll re-runs the divergence and path checks on the (possibly new) inode
+    /// and finishes once they hold at EOF. A poll that switched or rewound without reading
+    /// a single byte (`stream_bytes_read` still at `read_mark`) can only repeat while
+    /// something keeps replacing the file, so it is capped at
+    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`].
+    fn final_drain_after_switch(
         &mut self,
-        mut chunks: Vec<Bytes>,
-        mut emitted: usize,
-        drained_bytes: usize,
-    ) -> io::Result<LogBatch> {
-        if self.drain_final_rotation {
-            let action =
-                self.check_rotation_or_truncation(&mut chunks, &mut emitted, drained_bytes)?;
-            if self.done {
-                self.drain_final_rotation = false;
-                return Ok(LogBatch {
-                    chunks,
-                    wait_for_more: false,
-                    done: true,
-                });
-            }
-            match action {
-                RotationAction::MoreOldFd => {
-                    return Ok(LogBatch {
-                        chunks,
-                        wait_for_more: false,
-                        done: false,
-                    });
-                }
-                RotationAction::SwitchedOrRewound => {
-                    // Replacement inode (or rewound truncated file) opened for this same
-                    // terminated attempt: drain it to EOF without looping indefinitely.
-                    self.drain_final_rotation = false;
-                    let budget = BATCH_BYTES.saturating_sub(emitted);
-                    if budget == 0 {
-                        return Ok(LogBatch {
-                            chunks,
-                            wait_for_more: false,
-                            done: false,
-                        });
-                    }
-                    let (new_eof, _) = self.drain_file(&mut chunks, &mut emitted, budget, None)?;
-                    if self.done || !new_eof {
-                        return Ok(LogBatch {
-                            chunks,
-                            wait_for_more: false,
-                            done: self.done,
-                        });
-                    }
-                }
-                RotationAction::WaitAtEof => {
-                    self.drain_final_rotation = false;
-                }
-            }
+        chunks: Vec<Bytes>,
+        emitted: usize,
+        read_mark: u64,
+    ) -> LogBatch {
+        if self.stream_bytes_read == read_mark {
+            self.final_idle_polls = self.final_idle_polls.saturating_add(1);
+        } else {
+            self.final_idle_polls = 0;
         }
+        if self.final_idle_polls >= FINAL_DRAIN_MAX_IDLE_POLLS {
+            return self.finish_at_eof(chunks, emitted);
+        }
+        LogBatch {
+            chunks,
+            wait_for_more: false,
+            done: false,
+        }
+    }
+
+    /// Flush any buffered partial record and end the stream (`done`).
+    fn finish_at_eof(&mut self, mut chunks: Vec<Bytes>, mut emitted: usize) -> LogBatch {
         let mut parsed = Vec::new();
         self.flush_remaining(&mut parsed);
         self.emit_lines(&parsed, &mut chunks, &mut emitted);
         self.done = true;
-        Ok(LogBatch {
+        LogBatch {
             chunks,
             wait_for_more: false,
             done: true,
-        })
+        }
     }
 
     /// Drain bytes from `self.file` up to `max_bytes`. Returns `(hit_eof, bytes_read)`.
@@ -1975,22 +2003,16 @@ pub(crate) async fn prepare_log_stream(
                 break;
             }
             if batch.wait_for_more {
-                match liveness
+                if liveness
                     .container_exited(&backend, &target, &follower)
                     .await
                 {
-                    FollowExit::StillRunning => {}
-                    FollowExit::SameAttemptTerminated => {
-                        // Drain the exited attempt's open fd AND check its confined
-                        // filename for a final rotated replacement inode before EOF.
-                        follower.stop_following_same_attempt();
-                        continue;
-                    }
-                    FollowExit::SupersededOrGone => {
-                        // Drain the superseded/gone instance's open fd, then end with EOF.
-                        follower.stop_following();
-                        continue;
-                    }
+                    // The followed instance ended (same attempt terminated, superseded by
+                    // a newer attempt / recreated pod, or gone). Whatever the reason, run
+                    // the same final drain: the open fd first, then a rotated replacement
+                    // of this attempt's own log file, with the copytruncate check active.
+                    follower.stop_following();
+                    continue;
                 }
                 tokio::select! {
                     () = tx.closed() => break,
@@ -2001,16 +2023,6 @@ pub(crate) async fn prepare_log_stream(
         }
     });
     Ok((rx, driver))
-}
-
-/// Outcome of a follow liveness probe once the stream is caught up at EOF.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FollowExit {
-    StillRunning,
-    /// The *same* container attempt transitioned to [`crate::AttemptState::Terminated`].
-    SameAttemptTerminated,
-    /// Superseded by a newer restart / recreated pod, `previous=true`, or container gone.
-    SupersededOrGone,
 }
 
 /// Tracks whether a caught-up `follow=true` stream still follows the container's live
@@ -2030,20 +2042,20 @@ impl FollowLiveness {
         }
     }
 
-    /// Classify whether the followed instance has exited: `SupersededOrGone` for
-    /// `previous=true`, newer attempts / different pod directories, or repeated `Gone`;
-    /// `SameAttemptTerminated` when the exact same attempt reports `Terminated`.
+    /// Whether the followed instance has ended: `previous=true`, the exact same attempt
+    /// reporting `Terminated`, a newer attempt / different pod directory, or repeated
+    /// `Gone`. Rate-limited to one backend probe per [`CONTAINER_STATE_CHECK_PERIOD`].
     async fn container_exited(
         &mut self,
         backend: &Arc<dyn StreamingBackend>,
         target: &ContainerRef,
         follower: &LogFollower,
-    ) -> FollowExit {
+    ) -> bool {
         if self.previous {
-            return FollowExit::SupersededOrGone;
+            return true;
         }
         if self.last_check.elapsed() < CONTAINER_STATE_CHECK_PERIOD {
-            return FollowExit::StillRunning;
+            return false;
         }
         self.last_check = tokio::time::Instant::now();
         let backend = Arc::clone(backend);
@@ -2052,30 +2064,20 @@ impl FollowLiveness {
         match resolved {
             Ok(Ok(ContainerLogStatus::Active(current))) => {
                 self.misses = 0;
-                if follower.superseded_by(&current) {
-                    FollowExit::SupersededOrGone
-                } else if follower.same_attempt_terminated(&current) {
-                    FollowExit::SameAttemptTerminated
-                } else {
-                    FollowExit::StillRunning
-                }
+                follower.attempt_ended(&current)
             }
             Ok(Ok(ContainerLogStatus::Rotating)) => {
                 // Container directory still exists; only the numeric log file is absent
                 // during a slow rotation gap. Never treat this as container exit.
                 self.misses = 0;
-                FollowExit::StillRunning
+                false
             }
             Ok(Ok(ContainerLogStatus::Gone)) => {
                 self.misses = self.misses.saturating_add(1);
-                if self.misses >= CONTAINER_GONE_AFTER_MISSES {
-                    FollowExit::SupersededOrGone
-                } else {
-                    FollowExit::StillRunning
-                }
+                self.misses >= CONTAINER_GONE_AFTER_MISSES
             }
             // Transient resolution failures never end a healthy stream.
-            Ok(Err(_)) | Err(_) => FollowExit::StillRunning,
+            Ok(Err(_)) | Err(_) => false,
         }
     }
 }
@@ -2149,6 +2151,7 @@ pub fn read_log_snapshot(
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -2690,8 +2693,10 @@ mod tests {
             cutoff: None,
             remaining_bytes: Some(1),
             pending_rotation: false,
-            drain_final_rotation: false,
+            finishing: false,
+            final_idle_polls: 0,
             done: false,
+            stream_bytes_read: 0,
             total_bytes_read: 0,
         };
 
@@ -2939,8 +2944,10 @@ mod tests {
                 cutoff: None,
                 remaining_bytes: None,
                 pending_rotation: false,
-                drain_final_rotation: false,
+                finishing: false,
+                final_idle_polls: 0,
                 done: false,
+                stream_bytes_read: 0,
                 total_bytes_read: 0,
             }
         };
@@ -3258,29 +3265,24 @@ mod tests {
         assert!(!s1.contains("MID1-"), "stale MID1 re-emitted after rewind");
     }
 
-    /// P1-2: when the *same* container attempt terminates right after a final CRI rotation
-    /// (EOF on old `0.log` -> rename `0.log` -> write final line to replacement `0.log` ->
-    /// same attempt reported `Terminated`), `stop_following_same_attempt` drains any
-    /// remaining bytes on the old fd, switches to the replacement inode, and delivers the
-    /// final line before returning `done=true`. By contrast, `stop_following` (superseded
-    /// by a newer attempt) drains only the already-open fd and does not reopen `0.log`.
-    #[test]
-    fn same_attempt_termination_drains_rotated_replacement_file() {
+    fn final_drain_fixture(pod_dir: &str, initial: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("pods");
-        let cdir = root.join("default_rotterm_1313").join("app");
+        let cdir = root.join(pod_dir).join("app");
         std::fs::create_dir_all(&cdir).unwrap();
-        let log_path = cdir.join("0.log");
-        std::fs::write(&log_path, b"2026-01-01T00:00:01Z stdout F before-rot\n").unwrap();
+        std::fs::write(cdir.join("0.log"), initial).unwrap();
+        (dir, root, cdir)
+    }
 
+    fn follow_attempt0(root: &Path, pod_dir: &str) -> (LogFollower, ConfinedLogTarget) {
         let target = ConfinedLogTarget::cri(
-            root.clone(),
-            "default_rotterm_1313".into(),
+            root.to_path_buf(),
+            pod_dir.into(),
             "app".into(),
             "0.log".into(),
         )
         .unwrap();
-        let (mut follower, _) = LogFollower::open_confined(
+        let (follower, initial) = LogFollower::open_confined(
             target.clone(),
             LogOptions {
                 follow: true,
@@ -3289,88 +3291,367 @@ mod tests {
             Timestamp::now(),
         )
         .unwrap();
+        assert!(initial.is_empty());
+        (follower, target)
+    }
 
-        // 1. Reach EOF on the initial `0.log` inode.
-        let b1 = follower.poll_batch().unwrap();
-        assert_eq!(b1.chunks.concat(), b"before-rot\n");
-        assert!(b1.wait_for_more && !b1.done);
-
-        // 2. Rotate `0.log` -> `0.log.1`, flush one trailing line to the old inode,
-        //    create replacement `0.log` with a final line + trailing partial, and report
-        //    the same attempt `Terminated`.
-        let rotated = cdir.join("0.log.1");
-        std::fs::rename(&log_path, &rotated).unwrap();
-        {
-            let mut old = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&rotated)
-                .unwrap();
-            writeln!(old, "2026-01-01T00:00:02Z stdout F tail-on-old-inode").unwrap();
-            old.flush().unwrap();
-        }
-        std::fs::write(
-            &log_path,
-            b"2026-01-01T00:00:03Z stdout F final-after-rotate\n2026-01-01T00:00:04Z stdout P final-partial",
-        )
-        .unwrap();
-
-        let term_target = target.with_attempt_state(crate::AttemptState::Terminated);
-        assert!(follower.same_attempt_terminated(&term_target));
-        assert!(!follower.superseded_by(&term_target));
-        follower.stop_following_same_attempt();
-
-        let mut drained = Vec::new();
-        let mut saw_done = false;
-        for _ in 0..8 {
+    /// Poll a follower in its final drain to `done`, returning everything it emitted and
+    /// the number of polls it took. Panics if it waits or never finishes.
+    fn drain_to_done(follower: &mut LogFollower) -> (String, usize) {
+        let mut out = Vec::new();
+        for polls in 1..=64 {
             let b = follower.poll_batch().unwrap();
-            drained.extend(b.chunks.concat());
+            assert!(!b.wait_for_more, "a final drain must never wait for more");
+            assert!(
+                b.chunks.iter().map(Bytes::len).sum::<usize>() <= 2 * BATCH_BYTES,
+                "one poll emitted more than a bounded batch"
+            );
+            out.extend(b.chunks.concat());
             if b.done {
-                saw_done = true;
-                break;
+                return (String::from_utf8(out).unwrap(), polls);
             }
         }
-        assert!(
-            saw_done,
-            "follower never returned done=true after final rotation drain"
-        );
-        assert_eq!(
-            String::from_utf8(drained).unwrap(),
-            "tail-on-old-inode\nfinal-after-rotate\nfinal-partial\n"
-        );
+        panic!("final drain never reported done");
+    }
 
-        // 3. Verify `stop_following()` (superseded by newer attempt) does NOT switch to a
-        //    replacement inode at `0.log`.
-        let cdir2 = root.join("default_superseded_1414").join("app");
-        std::fs::create_dir_all(&cdir2).unwrap();
-        let log_path2 = cdir2.join("0.log");
-        std::fs::write(&log_path2, b"2026-01-01T00:00:01Z stdout F old-attempt\n").unwrap();
-        let target2 = ConfinedLogTarget::cri(
-            root,
-            "default_superseded_1414".into(),
-            "app".into(),
-            "0.log".into(),
-        )
-        .unwrap();
-        let (mut f2, _) = LogFollower::open_confined(
-            target2,
-            LogOptions {
-                follow: true,
-                ..LogOptions::default()
-            },
-            Timestamp::now(),
-        )
-        .unwrap();
-        let b2 = f2.poll_batch().unwrap();
-        assert_eq!(b2.chunks.concat(), b"old-attempt\n");
-        assert!(b2.wait_for_more && !b2.done);
-        std::fs::rename(&log_path2, cdir2.join("0.log.1")).unwrap();
-        std::fs::write(&log_path2, b"2026-01-01T00:00:02Z stdout F must-not-read\n").unwrap();
-        f2.stop_following();
-        let b3 = f2.poll_batch().unwrap();
-        assert!(b3.done && !b3.wait_for_more);
+    /// When the followed attempt ends right after a final CRI rotation (EOF on the old
+    /// `0.log` -> rename -> last records written to a replacement `0.log`), the final
+    /// drain delivers the old inode's tail, then the replacement (including a trailing
+    /// partial), exactly once. This holds whichever way the attempt ended: the same
+    /// attempt reported `Terminated` (R3 P1-2), or (R4 P0-1) a newer attempt superseded
+    /// it, in which case not one byte of the newer attempt's `1.log` is read.
+    #[test]
+    fn final_drain_reads_rotated_replacement_for_terminated_and_superseded_attempts() {
+        for superseded in [true, false] {
+            let (_dir, root, cdir) = final_drain_fixture(
+                "default_rotterm_1313",
+                b"2026-01-01T00:00:01Z stdout F before-rot\n",
+            );
+            let log_path = cdir.join("0.log");
+            let (mut follower, target) = follow_attempt0(&root, "default_rotterm_1313");
+
+            // 1. Reach EOF on the initial `0.log` inode.
+            let b1 = follower.poll_batch().unwrap();
+            assert_eq!(b1.chunks.concat(), b"before-rot\n");
+            assert!(b1.wait_for_more && !b1.done);
+
+            // 2. Rotate `0.log` -> `0.log.1`, flush one trailing line to the old inode and
+            //    create the replacement `0.log` with a final line + trailing partial.
+            let rotated = cdir.join("0.log.1");
+            std::fs::rename(&log_path, &rotated).unwrap();
+            {
+                let mut old = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&rotated)
+                    .unwrap();
+                writeln!(old, "2026-01-01T00:00:02Z stdout F tail-on-old-inode").unwrap();
+                old.flush().unwrap();
+            }
+            std::fs::write(
+                &log_path,
+                b"2026-01-01T00:00:03Z stdout F final-after-rotate\n2026-01-01T00:00:04Z stdout P final-partial",
+            )
+            .unwrap();
+
+            // 3. The attempt ends: same attempt `Terminated`, or a newer attempt appears.
+            if superseded {
+                std::fs::write(
+                    cdir.join("1.log"),
+                    b"2026-01-01T00:00:05Z stdout F new-attempt-line\n",
+                )
+                .unwrap();
+                let newer = ConfinedLogTarget::cri(
+                    root.clone(),
+                    "default_rotterm_1313".into(),
+                    "app".into(),
+                    "1.log".into(),
+                )
+                .unwrap();
+                assert!(follower.superseded_by(&newer) && follower.attempt_ended(&newer));
+                assert!(!follower.same_attempt_terminated(&newer));
+            } else {
+                let term = target.with_attempt_state(crate::AttemptState::Terminated);
+                assert!(follower.same_attempt_terminated(&term) && follower.attempt_ended(&term));
+                assert!(!follower.superseded_by(&term));
+            }
+            follower.stop_following();
+
+            let (drained, _) = drain_to_done(&mut follower);
+            assert_eq!(
+                drained, "tail-on-old-inode\nfinal-after-rotate\nfinal-partial\n",
+                "superseded={superseded}: old-inode tail, then the replacement, exactly once"
+            );
+            let again = follower.poll_batch().unwrap();
+            assert!(again.done && again.chunks.is_empty());
+        }
+    }
+
+    /// R4 P0-2: the follower consumed record `A`; before the attempt is reported ended the
+    /// same inode is truncated and rewritten in place (copytruncate). The final drain keeps
+    /// the pre-read divergence check active, so it rewinds *before* reading and the stream
+    /// is `A`, then the rewritten file exactly once and in order. (With the check disabled
+    /// the drain emitted `C` from the stale offset, then rewound and emitted `B, C`.)
+    #[test]
+    fn final_drain_detects_copytruncate_before_reading_past_stale_offset() {
+        let a = "2026-01-01T00:00:01Z stdout F AAAA-1111\n";
+        let b = "2026-01-01T00:00:02Z stdout F BBBB-2222\n";
+        let c = "2026-01-01T00:00:03Z stdout F CCCC-3333\n";
+        assert_eq!(a.len(), b.len());
+        let rewrites: [(&str, String, &str); 5] = [
+            // The reviewer's ordering: same-length `B` followed by `C`.
+            (
+                "same-length B then C",
+                format!("{b}{c}"),
+                "BBBB-2222\nCCCC-3333\n",
+            ),
+            // Same-length rewrite only (`len == pos`: caught by the fingerprint/digest).
+            ("same-length B only", b.to_owned(), "BBBB-2222\n"),
+            // Shorter than the consumed offset (`len < pos`).
+            (
+                "shorter",
+                "2026-01-01T00:00:02Z stdout F S\n".to_owned(),
+                "S\n",
+            ),
+            // Truncated to nothing and never rewritten.
+            ("emptied", String::new(), ""),
+            // Rewritten with a trailing CRI partial that must be flushed at the end.
+            (
+                "B then partial",
+                format!("{b}2026-01-01T00:00:03Z stdout P tail-partial"),
+                "BBBB-2222\ntail-partial\n",
+            ),
+        ];
+        for (label, rewritten, want) in rewrites {
+            let (_dir, root, cdir) = final_drain_fixture("default_ct_final_1515", a.as_bytes());
+            let log_path = cdir.join("0.log");
+            let (mut follower, _) = follow_attempt0(&root, "default_ct_final_1515");
+            let b1 = follower.poll_batch().unwrap();
+            assert_eq!(b1.chunks.concat(), b"AAAA-1111\n", "{label}");
+            assert!(b1.wait_for_more && !b1.done, "{label}");
+
+            // In-place truncate + rewrite of the SAME inode, then the attempt ends.
+            let ino_before = std::fs::metadata(&log_path).unwrap().ino();
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path)
+                    .unwrap();
+                f.write_all(rewritten.as_bytes()).unwrap();
+                f.flush().unwrap();
+            }
+            assert_eq!(std::fs::metadata(&log_path).unwrap().ino(), ino_before);
+            follower.stop_following();
+
+            let (drained, polls) = drain_to_done(&mut follower);
+            assert_eq!(
+                drained, want,
+                "{label}: rewritten file exactly once, in order"
+            );
+            assert!(polls <= 3, "{label}: final drain took {polls} polls");
+        }
+    }
+
+    /// A copytruncate that lands *during* a multi-batch final drain (after `stop_following`,
+    /// between two polls) is still caught by the pre-read check of the next poll: the
+    /// consumed prefix is not continued from a stale offset.
+    #[test]
+    fn final_drain_detects_copytruncate_between_final_drain_polls() {
+        let line = |i: usize| format!("2026-01-01T00:00:01Z stdout F old-{i:06}\n");
+        let mut old = String::new();
+        let mut n = 0usize;
+        while old.len() < 3 * BATCH_BYTES {
+            old.push_str(&line(n));
+            n += 1;
+        }
+        let (_dir, root, cdir) = final_drain_fixture("default_ct_mid_1616", b"");
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_ct_mid_1616");
+        let b0 = follower.poll_batch().unwrap();
+        assert!(b0.wait_for_more && b0.chunks.is_empty());
+
+        std::fs::write(&log_path, &old).unwrap(); // same inode (was empty)
+        follower.stop_following();
+        let first = follower.poll_batch().unwrap();
+        assert!(!first.done && !first.wait_for_more);
+        let first_out = String::from_utf8(first.chunks.concat()).unwrap();
+        assert!(first_out.starts_with("old-000000\n") && first_out.len() <= BATCH_BYTES);
+
+        // Rewrite in place while the final drain is mid-file.
+        let rewritten =
+            "2026-01-01T00:00:09Z stdout F new-0\n2026-01-01T00:00:09Z stdout F new-1\n";
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(rewritten.as_bytes()).unwrap();
+        }
+        let (rest, _) = drain_to_done(&mut follower);
         assert!(
-            b3.chunks.is_empty(),
-            "superseded stop_following must not reopen replacement inode"
+            rest.ends_with("new-0\nnew-1\n"),
+            "rewritten content not delivered after mid-drain copytruncate: {rest:?}"
         );
+        assert_eq!(rest.matches("new-0\n").count(), 1);
+        assert_eq!(rest.matches("new-1\n").count(), 1);
+        // Nothing of the old content is emitted after the rewrite except the one physical
+        // line that was already buffered when the truncation was detected.
+        assert!(
+            rest.matches("old-").count() <= 1,
+            "stale old-offset bytes emitted after copytruncate: {rest:?}"
+        );
+    }
+
+    /// Bounded reads: when both the old inode's unread tail and the rotated replacement
+    /// are larger than a batch, the final drain walks them in [`BATCH_BYTES`]-bounded
+    /// polls and still delivers every line exactly once, in order.
+    #[test]
+    fn final_drain_large_old_tail_and_replacement_stay_bounded_and_exact() {
+        let (_dir, root, cdir) =
+            final_drain_fixture("default_big_1717", b"2026-01-01T00:00:00Z stdout F first\n");
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_big_1717");
+        let b1 = follower.poll_batch().unwrap();
+        assert_eq!(b1.chunks.concat(), b"first\n");
+        assert!(b1.wait_for_more);
+
+        let mut want = String::new();
+        let mut fill = |tag: &str, bytes: usize| {
+            let mut raw = String::new();
+            let mut i = 0usize;
+            while raw.len() < bytes {
+                let line = format!("{tag}-{i:07}\n");
+                raw.push_str("2026-01-01T00:00:01Z stdout F ");
+                raw.push_str(&line);
+                want.push_str(&line);
+                i += 1;
+            }
+            raw
+        };
+        let old_tail = fill("old", 2 * BATCH_BYTES + 777);
+        let replacement = fill("new", 3 * BATCH_BYTES + 333);
+        let rotated = cdir.join("0.log.1");
+        std::fs::rename(&log_path, &rotated).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rotated)
+            .unwrap()
+            .write_all(old_tail.as_bytes())
+            .unwrap();
+        std::fs::write(&log_path, &replacement).unwrap();
+        std::fs::write(cdir.join("1.log"), b"2026-01-01T00:00:05Z stdout F newer\n").unwrap();
+
+        follower.stop_following();
+        let read_before = follower.total_bytes_read();
+        let (drained, polls) = drain_to_done(&mut follower);
+        // Not `assert_eq!`: a mismatch would dump ~400 KiB of log lines.
+        assert!(
+            drained == want,
+            "every old-tail and replacement line exactly once, in order: got {} bytes / {} lines, \
+             want {} bytes / {} lines",
+            drained.len(),
+            drained.lines().count(),
+            want.len(),
+            want.lines().count()
+        );
+        assert!(polls >= 5, "expected several bounded polls, got {polls}");
+        let payload = u64::try_from(old_tail.len() + replacement.len()).unwrap();
+        assert!(
+            follower.total_bytes_read() - read_before <= payload + 64 * 1024,
+            "final drain re-read data: {} bytes for a {payload}-byte payload",
+            follower.total_bytes_read() - read_before
+        );
+    }
+
+    /// Orderings where the ended attempt's path is absent or unusable at the final check:
+    /// a rotation gap (renamed away, never reopened), a removed container directory, and a
+    /// directory swapped for a symlink. The open descriptor's tail (including a trailing
+    /// partial) is still delivered and the stream finishes; the symlink is never followed.
+    #[test]
+    fn final_drain_finishes_on_open_fd_when_path_is_missing_or_unsafe() {
+        for case in ["rotation-gap", "dir-removed", "dir-symlinked"] {
+            let (dir, root, cdir) =
+                final_drain_fixture("default_gone_1818", b"2026-01-01T00:00:01Z stdout F head\n");
+            let log_path = cdir.join("0.log");
+            let (mut follower, _) = follow_attempt0(&root, "default_gone_1818");
+            let b1 = follower.poll_batch().unwrap();
+            assert_eq!(b1.chunks.concat(), b"head\n", "{case}");
+
+            {
+                let mut w = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .unwrap();
+                w.write_all(
+                    b"2026-01-01T00:00:02Z stdout F last-full\n2026-01-01T00:00:03Z stdout P last-partial",
+                )
+                .unwrap();
+            }
+            match case {
+                "rotation-gap" => {
+                    std::fs::rename(&log_path, cdir.join("0.log.1")).unwrap();
+                }
+                "dir-removed" => std::fs::remove_dir_all(&cdir).unwrap(),
+                _ => {
+                    let decoy = dir.path().join("decoy");
+                    std::fs::create_dir_all(&decoy).unwrap();
+                    std::fs::write(
+                        decoy.join("0.log"),
+                        b"2026-01-01T00:00:09Z stdout F must-not-read\n",
+                    )
+                    .unwrap();
+                    std::fs::remove_dir_all(&cdir).unwrap();
+                    std::os::unix::fs::symlink(&decoy, &cdir).unwrap();
+                }
+            }
+            follower.stop_following();
+            let (drained, polls) = drain_to_done(&mut follower);
+            assert_eq!(drained, "last-full\nlast-partial\n", "{case}");
+            assert!(polls <= 2, "{case}: {polls} polls");
+        }
+    }
+
+    /// Termination bound: if something keeps replacing an ended attempt's log file with a
+    /// fresh empty inode before every poll, the final drain stops after
+    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`] byte-less polls instead of chasing it forever, while
+    /// an ordinary switch to an *empty* replacement finishes on the very next poll.
+    #[test]
+    fn final_drain_is_bounded_when_the_log_file_keeps_being_replaced() {
+        let (_dir, root, cdir) =
+            final_drain_fixture("default_spin_1919", b"2026-01-01T00:00:01Z stdout F only\n");
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_spin_1919");
+        assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"only\n");
+        follower.stop_following();
+        let mut polls = 0usize;
+        loop {
+            std::fs::rename(&log_path, cdir.join(format!("0.log.{polls}"))).unwrap();
+            std::fs::write(&log_path, b"").unwrap();
+            polls += 1;
+            let b = follower.poll_batch().unwrap();
+            assert!(b.chunks.is_empty() && !b.wait_for_more);
+            if b.done {
+                break;
+            }
+            assert!(
+                polls < 32,
+                "final drain never gave up on a perpetually replaced file"
+            );
+        }
+        assert_eq!(polls, usize::from(FINAL_DRAIN_MAX_IDLE_POLLS));
+
+        // One real rotation to an empty replacement: switch, then stable EOF, then done.
+        let (_dir2, root2, cdir2) = final_drain_fixture(
+            "default_empty_2020",
+            b"2026-01-01T00:00:01Z stdout F only\n",
+        );
+        let (mut f2, _) = follow_attempt0(&root2, "default_empty_2020");
+        assert_eq!(f2.poll_batch().unwrap().chunks.concat(), b"only\n");
+        std::fs::rename(cdir2.join("0.log"), cdir2.join("0.log.1")).unwrap();
+        std::fs::write(cdir2.join("0.log"), b"").unwrap();
+        f2.stop_following();
+        let (drained, polls) = drain_to_done(&mut f2);
+        assert_eq!((drained.as_str(), polls), ("", 2));
     }
 }

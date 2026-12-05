@@ -49,11 +49,11 @@ use rk_api_meta::{DeleteOptions, ObjectMeta, Preconditions, Quantity, Time};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
-    ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, ClientIdentity,
-    Decision, KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, ListParams, LoopbackClient,
-    NodeProxy, NodeProxyConfig, ObservedImpersonation, ObservedRequest, ObservedUpgrade,
-    PipelineConfig, ResourceInfo, TlsConfig, UpdateMode, VersionInfo, WatchItem, WatchParams,
-    WebhookOptions, WriteOpts,
+    ApiPipeline, ApiResult, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator,
+    ClientIdentity, Decision, KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, ListParams,
+    LoopbackClient, NodeProxy, NodeProxyConfig, ObservedImpersonation, ObservedRequest,
+    ObservedUpgrade, PipelineConfig, ResourceInfo, TlsConfig, UpdateMode, VersionInfo, WatchItem,
+    WatchParams, WebhookOptions, WriteOpts,
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AuthenticatorChain, BootstrapToken,
@@ -2780,17 +2780,71 @@ impl HarnessStreamingBackend {
     }
 }
 
-fn container_is_terminated(pod: &Pod, container: &str) -> bool {
+/// Whether the live Pod status proves that restart attempt `attempt` of `container` (the
+/// one whose CRI log is `<attempt>.log`) has ended.
+///
+/// A container status describes exactly one attempt: its `restartCount`, which is also the
+/// number kubelet puts in the log file name. Upstream kubelet makes the same association
+/// through the container ID it resolves from the status before reading a log
+/// (`validateContainerLogStatus`), so a status is only ever applied to the attempt it
+/// belongs to:
+/// * a terminal Pod phase ends every attempt;
+/// * a status for a *newer* attempt proves this one is over (attempts are sequential);
+/// * a status for *this* attempt ends it only through its own `state.terminated`;
+/// * a status for an *older* attempt says nothing about this one. That is the window in
+///   which a restarted container has already created `<attempt>.log` but its status is
+///   not published yet: the stale `state.terminated` of the previous attempt must not
+///   end a follow of the running one.
+fn attempt_is_terminated(pod: &Pod, container: &str, attempt: u64) -> bool {
     if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
         return true;
     }
-    pod.status
+    let Some(cs) = pod
+        .status
         .container_statuses
         .iter()
         .chain(pod.status.init_container_statuses.iter())
         .chain(pod.status.ephemeral_container_statuses.iter())
         .find(|cs| cs.name == container)
-        .is_some_and(|cs| cs.state.terminated.is_some())
+    else {
+        return false;
+    };
+    let status_attempt = u64::try_from(cs.restart_count).unwrap_or(0);
+    match status_attempt.cmp(&attempt) {
+        core::cmp::Ordering::Greater => true,
+        core::cmp::Ordering::Equal => cs.state.terminated.is_some(),
+        core::cmp::Ordering::Less => false,
+    }
+}
+
+/// Restart attempt index encoded in a CRI log file name (`<attempt>.log`).
+fn log_attempt_index(file_name: &str) -> Option<u64> {
+    file_name.strip_suffix(".log")?.parse().ok()
+}
+
+/// Classify the live Pod lookup behind a log resolution.
+///
+/// A Pod that is not in the API store is gone: answer `NotFound` (HTTP 404 on open,
+/// [`rk_kubelet_streaming::ContainerLogStatus::Gone`] for a follow liveness probe) rather
+/// than rediscovering its leftover log directory as a running container, exactly as
+/// upstream kubelet stops at "pod cannot be found". Any other store failure is transient
+/// and is propagated as `Internal`, which a follow probe retries instead of treating as
+/// container exit.
+fn live_pod_for_logs(
+    lookup: ApiResult<Pod>,
+    namespace: &str,
+    name: &str,
+) -> Result<Pod, BackendError> {
+    match lookup {
+        Ok(pod) => Ok(pod),
+        Err(e) if e.code() == 404 => Err(BackendError::not_found(format!(
+            "pod {namespace}/{name} not found"
+        ))),
+        Err(e) => Err(BackendError::internal(format!(
+            "pod {namespace}/{name} lookup failed: {}",
+            e.message()
+        ))),
+    }
 }
 
 impl StreamingBackend for HarnessStreamingBackend {
@@ -2859,14 +2913,14 @@ impl StreamingBackend for HarnessStreamingBackend {
         target: &ContainerRef,
         previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
-        let live_pod = self
-            .runtime
-            .block_on(
-                self.pipeline
-                    .get::<Pod>(&target.pod.namespace, &target.pod.name, ""),
-            )
-            .ok();
-        let matching_pod = live_pod.as_ref().filter(|pod| {
+        let (namespace, name) = (&target.pod.namespace, &target.pod.name);
+        let live_pod = live_pod_for_logs(
+            self.runtime
+                .block_on(self.pipeline.get::<Pod>(namespace, name, "")),
+            namespace,
+            name,
+        )?;
+        let matching_pod = Some(&live_pod).filter(|pod| {
             target
                 .pod
                 .uid
@@ -2882,8 +2936,15 @@ impl StreamingBackend for HarnessStreamingBackend {
             }
         }
         let mut confined = locate_cri_log_confined(&self.log_root, &resolved_ref, previous, None)?;
+        // Apply the live status only to the attempt it describes (see
+        // `attempt_is_terminated`): the selected `<attempt>.log` is matched against the
+        // container status' `restartCount` before `Terminated` is reported.
+        let selected_attempt = log_attempt_index(&confined.file_name);
         if !previous
-            && matching_pod.is_some_and(|pod| container_is_terminated(pod, &target.container))
+            && matching_pod.is_some_and(|pod| {
+                selected_attempt
+                    .is_some_and(|attempt| attempt_is_terminated(pod, &target.container, attempt))
+            })
         {
             confined = confined.with_attempt_state(AttemptState::Terminated);
         }
@@ -4171,6 +4232,7 @@ fn main() -> Result<(), String> {
 mod tests {
     use super::*;
     use rk_api_rbac::{PolicyRule, RoleRef, Subject as RbacSubject};
+    use rk_kubelet_streaming::ContainerLogStatus;
 
     #[tokio::test]
     async fn rbac_sync_endpoint_routes_through_pipeline_monotonic_gate() {
@@ -5157,34 +5219,372 @@ mod tests {
         }
     }
 
-    /// R3 P1-1: a container counts as terminated when the Pod phase is terminal or its own
-    /// (regular / init / ephemeral) status carries `state.terminated`; another container's
-    /// exit, a `Running` phase or a missing status never does.
+    /// `restartCount = attempt` variant of [`log_test_container_status`].
+    fn log_test_attempt_status(name: &str, attempt: i32, terminated: bool) -> ContainerStatus {
+        ContainerStatus {
+            restart_count: attempt,
+            ..log_test_container_status(name, terminated)
+        }
+    }
+
+    /// Resolve a log target with the calling convention of `rk-kubelet-streaming` (a
+    /// blocking thread: the backend reads the live Pod through `Handle::block_on`).
+    async fn resolve_log(
+        backend: &Arc<HarnessStreamingBackend>,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        let (backend, target) = (Arc::clone(backend), target.clone());
+        tokio::task::spawn_blocking(move || backend.log_target(&target, previous))
+            .await
+            .expect("log_target task")
+    }
+
+    /// The follow liveness probe (`StreamingBackend::log_status`) on a blocking thread.
+    async fn probe_log_status(
+        backend: &Arc<HarnessStreamingBackend>,
+        target: &ContainerRef,
+    ) -> Result<ContainerLogStatus, BackendError> {
+        let (backend, target) = (Arc::clone(backend), target.clone());
+        tokio::task::spawn_blocking(move || backend.log_status(&target))
+            .await
+            .expect("log_status task")
+    }
+
+    async fn set_pod_status(
+        pipeline: &ApiPipeline<MvccCacher>,
+        name: &str,
+        f: impl FnOnce(&mut Pod),
+    ) {
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let mut pod = pipeline.get::<Pod>("default", name, "").await.expect("pod");
+        f(&mut pod);
+        Box::pin(pipeline.update::<Pod>("default", name, pod, UpdateMode::Status, &opts))
+            .await
+            .expect("status update");
+    }
+
+    /// R3 P1-1 / R4 P1-3: an attempt counts as terminated when the Pod phase is terminal,
+    /// when its own (regular / init / ephemeral) status carries `state.terminated`, or when
+    /// the status already describes a newer attempt. Another container's exit, a `Running`
+    /// phase, a missing status, or the stale `state.terminated` of an *older* attempt never
+    /// does.
     #[test]
-    fn container_is_terminated_reads_phase_and_own_container_state() {
+    fn attempt_is_terminated_applies_a_status_only_to_its_own_attempt() {
         let mut pod = Pod::default();
-        assert!(!container_is_terminated(&pod, "main"));
+        assert!(!attempt_is_terminated(&pod, "main", 0));
         pod.status.phase = "Running".to_owned();
         pod.status.container_statuses = vec![
             log_test_container_status("main", false),
             log_test_container_status("sidecar", true),
         ];
-        assert!(!container_is_terminated(&pod, "main"));
-        assert!(container_is_terminated(&pod, "sidecar"));
-        assert!(!container_is_terminated(&pod, "missing"));
+        assert!(!attempt_is_terminated(&pod, "main", 0));
+        assert!(attempt_is_terminated(&pod, "sidecar", 0));
+        assert!(!attempt_is_terminated(&pod, "missing", 0));
 
         pod.status.init_container_statuses = vec![log_test_container_status("init", true)];
         pod.status.ephemeral_container_statuses = vec![log_test_container_status("debug", true)];
-        assert!(container_is_terminated(&pod, "init"));
-        assert!(container_is_terminated(&pod, "debug"));
+        assert!(attempt_is_terminated(&pod, "init", 0));
+        assert!(attempt_is_terminated(&pod, "debug", 0));
 
+        // Attempt 0 exited and the status still describes attempt 0: it ends attempt 0
+        // only. A restarted attempt whose `1.log` already exists is NOT terminated by it.
+        pod.status.container_statuses = vec![log_test_attempt_status("main", 0, true)];
+        assert!(attempt_is_terminated(&pod, "main", 0));
+        assert!(!attempt_is_terminated(&pod, "main", 1));
+        assert!(!attempt_is_terminated(&pod, "main", 7));
+
+        // Attempt 1 published as running: attempt 0 is over, attempt 1 is live.
+        pod.status.container_statuses = vec![log_test_attempt_status("main", 1, false)];
+        assert!(attempt_is_terminated(&pod, "main", 0));
+        assert!(!attempt_is_terminated(&pod, "main", 1));
+        assert!(!attempt_is_terminated(&pod, "main", 2));
+
+        // Attempt 1 exits.
+        pod.status.container_statuses = vec![log_test_attempt_status("main", 1, true)];
+        assert!(attempt_is_terminated(&pod, "main", 0));
+        assert!(attempt_is_terminated(&pod, "main", 1));
+        assert!(!attempt_is_terminated(&pod, "main", 2));
+
+        // A nonsensical negative restart count is read as attempt 0.
+        pod.status.container_statuses = vec![log_test_attempt_status("main", -3, true)];
+        assert!(attempt_is_terminated(&pod, "main", 0));
+        assert!(!attempt_is_terminated(&pod, "main", 1));
+
+        pod.status.container_statuses = vec![log_test_attempt_status("main", 0, false)];
         for phase in ["Succeeded", "Failed"] {
             pod.status.phase = phase.to_owned();
-            assert!(container_is_terminated(&pod, "main"), "phase {phase}");
+            assert!(attempt_is_terminated(&pod, "main", 0), "phase {phase}");
+            assert!(attempt_is_terminated(&pod, "main", 4), "phase {phase}");
         }
         for phase in ["Pending", "Unknown", ""] {
             pod.status.phase = phase.to_owned();
-            assert!(!container_is_terminated(&pod, "main"), "phase {phase}");
+            assert!(!attempt_is_terminated(&pod, "main", 0), "phase {phase}");
+        }
+
+        assert_eq!(log_attempt_index("0.log"), Some(0));
+        assert_eq!(log_attempt_index("12.log"), Some(12));
+        assert_eq!(log_attempt_index("0.log.20260101-000000"), None);
+        assert_eq!(log_attempt_index("x.log"), None);
+    }
+
+    /// R4 P1-3: a restarted container creates `1.log` before its new status is published,
+    /// so for a while the Pod status still reports attempt 0 as terminated. The resolver
+    /// selects `1.log` and must report it *running* in that interval (the stale status
+    /// belongs to attempt 0), so a new `logs -f` keeps following instead of returning at
+    /// its first EOF; `Terminated` is reported only once the status of attempt 1 says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn log_target_matches_terminated_status_to_the_selected_attempt_across_a_restart() {
+        use rk_kubelet_streaming::logs::{LogFollower, LogOptions, Timestamp};
+
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(&pipeline, "restarter", vec!["true".to_owned()]).await;
+        let uid = pipeline
+            .get::<Pod>("default", "restarter", "")
+            .await
+            .expect("pod")
+            .metadata
+            .uid;
+        let log_dir = td
+            .path()
+            .join(format!("default_restarter_{uid}"))
+            .join("main");
+        std::fs::create_dir_all(&log_dir).expect("log dir");
+        std::fs::write(
+            log_dir.join("0.log"),
+            "2026-01-01T00:00:01Z stdout F attempt0\n",
+        )
+        .expect("0.log");
+        let backend = Arc::new(HarnessStreamingBackend::new(
+            td.path().to_path_buf(),
+            None,
+            &BTreeMap::new(),
+            &pipeline,
+        ));
+
+        // Attempt 0 exits (restartPolicy Always keeps the phase Running).
+        set_pod_status(&pipeline, "restarter", |pod| {
+            pod.status.phase = "Running".to_owned();
+            pod.status.container_statuses = vec![log_test_attempt_status("main", 0, true)];
+        })
+        .await;
+        let exited = resolve_log(&backend, &target, false).await.expect("exited");
+        assert_eq!(exited.file_name, "0.log");
+        assert!(exited.is_terminated(), "attempt 0's own status ends it");
+
+        // The restarted attempt creates `1.log`; its status is NOT published yet.
+        std::fs::write(
+            log_dir.join("1.log"),
+            "2026-01-01T00:00:02Z stdout F attempt1-line-0\n",
+        )
+        .expect("1.log");
+        let window = resolve_log(&backend, &target, false).await.expect("window");
+        assert_eq!(window.file_name, "1.log");
+        assert!(
+            !window.is_terminated(),
+            "attempt 0's stale terminated status must not be applied to the running attempt 1"
+        );
+        match probe_log_status(&backend, &target).await.expect("probe") {
+            ContainerLogStatus::Active(current) => {
+                assert_eq!(current.file_name, "1.log");
+                assert!(!current.is_terminated());
+            }
+            other => panic!("expected Active(1.log), got {other:?}"),
+        }
+        // A `follow=true` stream opened in that interval follows `1.log`: it waits at EOF
+        // instead of finishing, and delivers what the running attempt writes next.
+        let (mut follower, initial) = LogFollower::open_confined(
+            window.clone(),
+            LogOptions {
+                follow: true,
+                ..LogOptions::default()
+            },
+            Timestamp::now(),
+        )
+        .expect("open 1.log");
+        assert!(initial.is_empty());
+        let first = follower.poll_batch().expect("poll");
+        assert_eq!(first.chunks.concat(), b"attempt1-line-0\n");
+        assert!(
+            first.wait_for_more && !first.done,
+            "a follow opened before attempt 1's status is published must keep following"
+        );
+        assert!(!follower.attempt_ended(&window));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(log_dir.join("1.log"))
+            .and_then(|mut f| {
+                std::io::Write::write_all(
+                    &mut f,
+                    b"2026-01-01T00:00:03Z stdout F attempt1-line-1\n",
+                )
+            })
+            .expect("append 1.log");
+        let second = follower.poll_batch().expect("poll");
+        assert_eq!(second.chunks.concat(), b"attempt1-line-1\n");
+        assert!(second.wait_for_more && !second.done);
+
+        // Status of attempt 1 published as running (attempt 0 in `lastState`).
+        set_pod_status(&pipeline, "restarter", |pod| {
+            let mut cs = log_test_attempt_status("main", 1, false);
+            cs.last_state = log_test_container_status("main", true).state;
+            pod.status.container_statuses = vec![cs];
+        })
+        .await;
+        let running = resolve_log(&backend, &target, false)
+            .await
+            .expect("running");
+        assert_eq!(running.file_name, "1.log");
+        assert!(!running.is_terminated());
+        assert!(!follower.attempt_ended(&running));
+        let previous = resolve_log(&backend, &target, true)
+            .await
+            .expect("previous");
+        assert_eq!(previous.file_name, "0.log");
+        assert!(previous.is_terminated());
+
+        // Attempt 1 exits: now, and only now, the selected attempt is terminated.
+        set_pod_status(&pipeline, "restarter", |pod| {
+            pod.status.container_statuses = vec![log_test_attempt_status("main", 1, true)];
+        })
+        .await;
+        let ended = resolve_log(&backend, &target, false).await.expect("ended");
+        assert_eq!(ended.file_name, "1.log");
+        assert!(ended.is_terminated());
+        assert!(follower.attempt_ended(&ended));
+
+        // The opposite race: the status of attempt 2 is published before `2.log` exists.
+        // The newest log on disk (attempt 1) is then known to be over.
+        set_pod_status(&pipeline, "restarter", |pod| {
+            pod.status.container_statuses = vec![log_test_attempt_status("main", 2, false)];
+        })
+        .await;
+        let superseded = resolve_log(&backend, &target, false)
+            .await
+            .expect("superseded");
+        assert_eq!(superseded.file_name, "1.log");
+        assert!(superseded.is_terminated());
+    }
+
+    /// R4 P1-4: once the Pod is deleted from the API store the resolver answers `NotFound`
+    /// (`Gone` for a follow liveness probe) even though the Pod's log directory and `0.log`
+    /// are still on disk during cleanup; filesystem discovery must not resurrect it as a
+    /// running container. Transient store failures are propagated as `Internal` (retried by
+    /// the probe), never mistaken for "gone".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn log_resolution_reports_a_deleted_pod_gone_while_its_log_dir_is_retained() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(&pipeline, "doomed", vec!["true".to_owned()]).await;
+        let old_uid = pipeline
+            .get::<Pod>("default", "doomed", "")
+            .await
+            .expect("pod")
+            .metadata
+            .uid;
+        let old_dir = format!("default_doomed_{old_uid}");
+        let old_log = td.path().join(&old_dir).join("main").join("0.log");
+        std::fs::create_dir_all(old_log.parent().expect("parent")).expect("log dir");
+        std::fs::write(&old_log, "2026-01-01T00:00:01Z stdout F last-words\n").expect("0.log");
+        let backend = Arc::new(HarnessStreamingBackend::new(
+            td.path().to_path_buf(),
+            None,
+            &BTreeMap::new(),
+            &pipeline,
+        ));
+
+        let live = resolve_log(&backend, &target, false).await.expect("live");
+        assert_eq!(live.dirs, vec![old_dir.clone(), "main".to_owned()]);
+        assert!(!live.is_terminated());
+        assert!(matches!(
+            probe_log_status(&backend, &target)
+                .await
+                .expect("live probe"),
+            ContainerLogStatus::Active(_)
+        ));
+
+        // Delete the Pod; its log directory stays behind (cleanup not finished).
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let del_opts = DeleteOptions {
+            grace_period_seconds: Some(0),
+            ..DeleteOptions::default()
+        };
+        drop(
+            Box::pin(pipeline.delete::<Pod>("default", "doomed", &del_opts, &opts))
+                .await
+                .expect("delete pod"),
+        );
+        assert_eq!(
+            pipeline
+                .get::<Pod>("default", "doomed", "")
+                .await
+                .expect_err("pod must be gone")
+                .code(),
+            404
+        );
+        assert!(old_log.is_file(), "the log directory is retained");
+
+        let gone = resolve_log(&backend, &target, false)
+            .await
+            .expect_err("a deleted pod must not resolve");
+        assert_eq!(gone.kind(), rk_kubelet_streaming::ErrorKind::NotFound);
+        assert!(gone.message().contains("pod default/doomed not found"));
+        // Every probe keeps answering `Gone` (the follower ends after two of them).
+        for _ in 0..3 {
+            assert_eq!(
+                probe_log_status(&backend, &target)
+                    .await
+                    .expect("gone probe"),
+                ContainerLogStatus::Gone,
+                "a deleted pod's retained 0.log must not be rediscovered as running"
+            );
+        }
+        let previous = resolve_log(&backend, &target, true)
+            .await
+            .expect_err("previous of a deleted pod");
+        assert_eq!(previous.kind(), rk_kubelet_streaming::ErrorKind::NotFound);
+
+        // A same-named replacement Pod resolves its OWN directory, never the old one.
+        let _ = seed_attach_pod(&pipeline, "doomed", vec!["true".to_owned()]).await;
+        let new_uid = pipeline
+            .get::<Pod>("default", "doomed", "")
+            .await
+            .expect("new pod")
+            .metadata
+            .uid;
+        assert_ne!(new_uid, old_uid);
+        assert_eq!(
+            probe_log_status(&backend, &target)
+                .await
+                .expect("no dir yet"),
+            ContainerLogStatus::Gone
+        );
+        let new_dir = format!("default_doomed_{new_uid}");
+        let new_log = td.path().join(&new_dir).join("main").join("0.log");
+        std::fs::create_dir_all(new_log.parent().expect("parent")).expect("new log dir");
+        std::fs::write(&new_log, "2026-01-01T00:00:02Z stdout F reborn\n").expect("new 0.log");
+        let reborn = resolve_log(&backend, &target, false).await.expect("reborn");
+        assert_eq!(reborn.dirs, vec![new_dir, "main".to_owned()]);
+
+        // Lookup classification: only a 404 means the Pod is gone.
+        let pods = rk_apiserver::error::gr("", "pods");
+        let missing =
+            live_pod_for_logs(Err(rk_apiserver::ApiError::not_found(pods, "x")), "ns", "x")
+                .expect_err("missing");
+        assert_eq!(missing.kind(), rk_kubelet_streaming::ErrorKind::NotFound);
+        for transient in [
+            rk_apiserver::ApiError::unavailable("store is unavailable"),
+            rk_apiserver::ApiError::internal("store read failed"),
+        ] {
+            let err = live_pod_for_logs(Err(transient), "ns", "x").expect_err("transient");
+            assert_eq!(
+                err.kind(),
+                rk_kubelet_streaming::ErrorKind::Internal,
+                "a transient store error must be propagated, not reported as a missing pod"
+            );
         }
     }
 
@@ -5199,23 +5599,10 @@ mod tests {
             target: &ContainerRef,
             previous: bool,
         ) -> Result<ConfinedLogTarget, BackendError> {
-            let (backend, target) = (Arc::clone(backend), target.clone());
-            // Same calling convention as `rk-kubelet-streaming`: a blocking thread.
-            tokio::task::spawn_blocking(move || backend.log_target(&target, previous))
-                .await
-                .expect("log_target task")
+            resolve_log(backend, target, previous).await
         }
         async fn set_status(pipeline: &ApiPipeline<MvccCacher>, f: impl FnOnce(&mut Pod)) {
-            let admin = Identity::new("admin").with_group("system:masters");
-            let opts = WriteOpts::new(&admin, false);
-            let mut pod = pipeline
-                .get::<Pod>("default", "done-job", "")
-                .await
-                .expect("pod");
-            f(&mut pod);
-            Box::pin(pipeline.update::<Pod>("default", "done-job", pod, UpdateMode::Status, &opts))
-                .await
-                .expect("status update");
+            set_pod_status(pipeline, "done-job", f).await;
         }
 
         let td = tempfile::tempdir().expect("tempdir");

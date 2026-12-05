@@ -35,13 +35,16 @@ Exit criteria exercised (all through `kubectl <plugin>` dispatch):
      generation/last-applied, keep only live data, and the result server-side
      dry-run applies cleanly.
   6. `kubectl who-can`: RAW unfiltered byte-exact stdout, stderr, and complete `-o json`
-     verified against authoritative golden outputs captured from real pinned upstream
-     `kube-apiserver v1.37.3` + `etcd` (`golden_who_can.json`, zero filtered rows, plus
-     optional live diffing against disposable `--live-reference` or read-only
-     `--reference-kubeconfig`) for resource, resourceName, subresource, non-resource URL
-     and `-A` queries, plus the SelfSubjectAccessReview warning path (`--as`) and error
-     paths; every listed subject is confirmed allowed (and every decoy denied) by a live
-     SubjectAccessReview.
+     (captured as bytes, never through a newline-translating text pipe) verified against
+     authoritative golden outputs captured from real pinned upstream `kube-apiserver
+     v1.37.3` + `etcd` (`golden_who_can.json`, zero filtered rows, plus optional live
+     diffing against a disposable `--live-reference`) for resource, resourceName,
+     subresource, non-resource URL and `-A` queries, plus the SelfSubjectAccessReview
+     warning path (`--as`) and error paths; every listed subject is confirmed allowed (and
+     every decoy denied) by a live SubjectAccessReview. An external
+     `--reference-kubeconfig` only ever receives GET/LIST fixture checks: who-can is never
+     run against it (its permission check POSTs a SelfSubjectAccessReview), which the gate
+     proves from the HTTP methods the server actually received.
   7. `kubectl view-secret`: single key, `--all`, sole-key auto-select, stringData,
      multi-line values, missing secret/key errors, all equal to live decoded data.
   8. `kubectl stern deployment/<name>`: watch + follow across two pods, a container
@@ -110,20 +113,77 @@ def expect(cond: object, msg: object = "assertion failed") -> None:
         raise AssertionError(str(msg))
 
 
-def expect_ok(res: subprocess.CompletedProcess[str], context: str) -> None:
+def expect_ok(res: subprocess.CompletedProcess, context: str) -> None:
     expect(
         res.returncode == 0,
         f"{context}: rc={res.returncode} stdout={res.stdout[-2000:]!r} stderr={res.stderr[-2000:]!r}",
     )
 
 
-def expect_fail(res: subprocess.CompletedProcess[str], context: str) -> None:
+def expect_fail(res: subprocess.CompletedProcess, context: str) -> None:
     """Clean non-zero exit (`0 < rc < 124`): not success, timeout or signal death."""
     expect(
         0 < res.returncode < 124,
         f"{context}: expected clean failure (0 < rc < 124), got rc={res.returncode} "
         f"stdout={res.stdout!r} stderr={res.stderr!r}",
     )
+
+
+def run_in_group_bytes(
+    cmd: list[str], input: bytes | None, timeout: float | None, env: dict, cwd
+) -> tuple[int | None, bytes, bytes]:
+    """Byte-exact twin of `skewharness.util.run_in_group` for checks that compare raw output.
+
+    `run_in_group` opens the child's pipes with `text=True`, i.e. universal-newline
+    decoding: `\r\n` and a lone `\r` both reach the caller as `\n`, so a "byte-exact"
+    comparison of its result cannot tell CRLF output from an LF golden. This runner has the
+    same process semantics (own session, registered for signal-safe cleanup, the *whole
+    process group* killed on timeout or interrupt) but hands back stdout and stderr as the
+    exact bytes the child wrote. Returns (rc or None on timeout, stdout, stderr)."""
+    p: subprocess.Popen[bytes] | None = None
+    try:
+        with defer_signals():
+            p = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if input is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                cwd=cwd,
+                start_new_session=True,
+            )
+            register_child(p, pgid=p.pid)
+        try:
+            out, err = p.communicate(input, timeout=timeout)
+            return p.returncode, out, err
+        except subprocess.TimeoutExpired:
+            kill_process_group(p, signal.SIGKILL)
+            try:
+                out, err = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:  # a grandchild escaped the group and holds the pipes
+                p.kill()
+                out, err = b"", b""
+            return None, out or b"", err or b""
+    except BaseException:
+        if p is not None:
+            kill_process_group(p, signal.SIGKILL)
+            p.wait()
+        raise
+    finally:
+        if p is not None:
+            kill_process_group(p, signal.SIGKILL)  # workers of an exited leader
+            for pipe in (p.stdin, p.stdout, p.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            unregister_child(p)
+
+
+def golden_bytes(text: str) -> bytes:
+    """A golden string as the exact UTF-8 bytes the upstream command wrote."""
+    return text.encode("utf-8")
 
 
 # ---------------------------------------------------------------------------------
@@ -256,8 +316,10 @@ def self_test() -> int:
     _self_test_krew_verify_immune_to_decoy_path()
     # R3 P1-3: who-can comparison is raw (one dropped system:* row/entry MUST fail).
     _self_test_who_can_raw_unfiltered()
-    # R3 P1-5: --reference-kubeconfig MUST be strictly read-only (zero write/apply/create/delete calls),
-    # and --live-reference honours the throwaway-sandbox guard.
+    # R4 P0-5: ... and byte-exact through the real command runner (CRLF vs LF MUST fail).
+    _self_test_who_can_byte_exact_through_command_runner()
+    # R3 P1-5 / R4 P1-6: --reference-kubeconfig MUST be strictly read-only (only HTTP GETs reach it,
+    # the who-can plugin is never run against it), and --live-reference honours the sandbox guard.
     _self_test_reference_kubeconfig_readonly()
     _self_test_live_reference_requires_sandbox()
     # P2-2: HarnessServer.__exit__ MUST run _kill() even if Interrupted fires during graceful shutdown.
@@ -363,8 +425,9 @@ def _self_test_krew_cache_verification() -> None:
 
 
 def _self_test_krew_verify_immune_to_decoy_path() -> None:
-    """R3 P1-4 regression: placing a decoy `kubectl-krew-list` on PATH MUST NOT preempt
-    the verified `kubectl-krew` binary during `KrewInstall._verify`."""
+    """R3 P1-4 regression: decoy `kubectl-krew-list` / `kubectl-krew-install` executables on
+    PATH MUST NOT preempt the verified `kubectl-krew` binary, neither during
+    `KrewInstall._verify` (`list`) nor at the fresh-install call site (`install`)."""
     pins = json.loads(PINS_FILE.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="rk-krew-decoy-") as td:
         tdp = Path(td)
@@ -374,11 +437,11 @@ def _self_test_krew_verify_immune_to_decoy_path() -> None:
         fake_kubectl_dir = tdp / "kubectl-bin"
         fake_kubectl_dir.mkdir()
         fake_kubectl = fake_kubectl_dir / "kubectl"
-        # Emulates kubectl's longest-match plugin dispatch: `kubectl krew list` prefers a
-        # `kubectl-krew-list` found on PATH over `kubectl-krew list`.
+        # Emulates kubectl's longest-match plugin dispatch: `kubectl krew <sub>` prefers a
+        # `kubectl-krew-<sub>` found on PATH over `kubectl-krew <sub>`.
         fake_kubectl.write_text(
             f"#!/bin/sh\necho kubectl >> {kubectl_sentinel}\n"
-            'if [ "$1" = krew ] && [ "$2" = list ] && command -v kubectl-krew-list >/dev/null; then exec kubectl-krew-list; fi\n'
+            'if [ "$1" = krew ] && command -v "kubectl-krew-$2" >/dev/null; then sub="$2"; shift 2; exec "kubectl-krew-$sub" "$@"; fi\n'
             'shift; exec kubectl-krew "$@"\n',
             encoding="utf-8",
         )
@@ -421,7 +484,7 @@ def _self_test_krew_verify_immune_to_decoy_path() -> None:
             pbin = pdir / spec["bin"]
             if name == "krew":
                 pbin.write_text(
-                    f"#!/bin/sh\necho verified-krew >> {verified_log}\nprintf '%s\\n' '{plugin_lines}'\n",
+                    f"#!/bin/sh\necho \"verified-krew $*\" >> {verified_log}\nprintf '%s\\n' '{plugin_lines}'\n",
                     encoding="utf-8",
                 )
                 krew_store_bin = pbin
@@ -436,16 +499,129 @@ def _self_test_krew_verify_immune_to_decoy_path() -> None:
         ki.pins["plugins"]["krew"]["artifacts"][ki.platform]["bootstrap_sha256"] = krew_sha
         (ki.root / KrewInstall.MARKER).write_text(json.dumps(digests, sort_keys=True), encoding="utf-8")
 
-        # Place decoy `kubectl-krew-list` executables on BOTH earliest PATH directories.
+        # Place decoy `kubectl-krew-list` / `kubectl-krew-install` executables on BOTH
+        # earliest PATH directories.
         for d in (ki.bin_dir, fake_kubectl_dir):
-            decoy = d / "kubectl-krew-list"
-            decoy.write_text(f"#!/bin/sh\necho decoy >> {decoy_sentinel}\nprintf '%s\\n' '{plugin_lines}'\n", encoding="utf-8")
-            decoy.chmod(0o755)
+            for sub in ("list", "install"):
+                decoy = d / f"kubectl-krew-{sub}"
+                decoy.write_text(
+                    f"#!/bin/sh\necho decoy-{sub} >> {decoy_sentinel}\nprintf '%s\\n' '{plugin_lines}'\n", encoding="utf-8"
+                )
+                decoy.chmod(0o755)
 
         expect(ki._verify(record=False) is True, "_verify failed with decoy kubectl-krew-list on PATH")
-        expect(verified_log.is_file() and verified_log.read_text(encoding="utf-8").strip() == "verified-krew", "verified kubectl-krew did not run")
+        expect(
+            verified_log.is_file() and verified_log.read_text(encoding="utf-8").splitlines() == ["verified-krew list"],
+            "verified kubectl-krew did not run `list`",
+        )
         expect(not decoy_sentinel.exists(), "decoy kubectl-krew-list on PATH preempted verified kubectl-krew!")
         expect(not kubectl_sentinel.exists(), "kubectl was invoked instead of direct verified kubectl-krew!")
+
+        # The fresh-install call site: same guarantee for `install`.
+        with contextlib.redirect_stdout(io.StringIO()):
+            ki._install_plugins()
+        expect(
+            verified_log.read_text(encoding="utf-8").splitlines()
+            == ["verified-krew list", "verified-krew install --no-update-index " + " ".join(PLUGIN_ORDER)],
+            f"verified kubectl-krew did not run the plugin install: {verified_log.read_text(encoding='utf-8')!r}",
+        )
+        expect(not decoy_sentinel.exists(), "decoy kubectl-krew-install on PATH preempted verified kubectl-krew!")
+        expect(not kubectl_sentinel.exists(), "kubectl was invoked for the plugin install instead of verified kubectl-krew!")
+
+
+class _RecordingReference:
+    """Loopback HTTP server standing in for an external reference API server in
+    `--self-test`. It records the method and path of EVERY request it receives, answers the
+    `system:controller:*` RBAC lists from the golden, answers 404 for one configurable
+    resource, and accepts every write (2xx) so a mutation can never hide behind a failure."""
+
+    RBAC_LIST = "/apis/rbac.authorization.k8s.io/v1/"
+
+    def __init__(self, controller_rbac: list[dict], *, missing_resource: str | None = None) -> None:
+        import http.server
+        import threading
+
+        self.requests: list[tuple[str, str]] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _serve(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                outer.requests.append((self.command, self.path))
+                status, body = 200, b"{}"
+                parts = self.path.strip("/").split("/")
+                if self.command != "GET":
+                    status = 201
+                elif self.path.startswith(outer.RBAC_LIST) and parts[-1] in ("clusterroles", "clusterrolebindings"):
+                    kind = "ClusterRole" if parts[-1] == "clusterroles" else "ClusterRoleBinding"
+                    body = json.dumps({"items": [o for o in controller_rbac if o["kind"] == kind]}).encode()
+                elif missing_resource is not None and len(parts) >= 2 and parts[-2] == missing_resource:
+                    status, body = 404, b'{"reason":"NotFound"}'
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve
+
+            def log_message(self, *_args) -> None:  # keep --self-test output clean
+                pass
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_RecordingReference":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+    def send(self, method: str, path: str, body: bytes = b"") -> tuple[int, bytes]:
+        """One real HTTP request to the recording server (the emulated client side)."""
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(method, path, body=body or None)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def methods(self) -> list[str]:
+        return sorted({m for m, _ in self.requests})
+
+
+def _emulated_reference_kubectl(ref: _RecordingReference, args: tuple[str, ...]) -> tuple[int, str, str] | None:
+    """What a kubectl invocation against the reference puts on the wire, as real HTTP
+    requests to the recording server: `get` is a GET; `who-can` first POSTs the
+    SelfSubjectAccessReview of its permission check (proven against the real plugin by the
+    live `external-reference-read-only` check); every other command is a write (POST).
+    Returns `(rc, stdout, stderr)`, or None when the caller supplies the output."""
+    if args[0] == "get" and args[1] in ("clusterroles", "clusterrolebindings"):
+        _, body = ref.send("GET", ref.RBAC_LIST + args[1])
+        return 0, body.decode("utf-8"), ""
+    if args[0] == "get":
+        ns = args[args.index("-n") + 1] if "-n" in args else "_cluster"
+        status, _ = ref.send("GET", f"/emulated/{ns}/{args[1]}/{args[2]}")
+        if status == 404:
+            return 1, "", f'Error from server (NotFound): {args[1]} "{args[2]}" not found\n'
+        return 0, f"{args[1]}/{args[2]}\n", ""
+    if args[0] == "who-can":
+        ref.send("POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", b"{}")
+        ref.send("GET", ref.RBAC_LIST + "clusterrolebindings")
+        return None
+    ref.send("POST", f"/emulated/write/{args[0]}", b"{}")
+    return 0, "{}\n", ""
 
 
 def _mock_who_can_gate(
@@ -454,19 +630,21 @@ def _mock_who_can_gate(
     name: str,
     *,
     reference: Path | None = None,
-    ref_missing_resource: str | None = None,
+    reference_owned: bool = False,
+    ref_server: _RecordingReference | None = None,
     tamper=None,
 ) -> tuple["Gate", list[tuple[tuple[str, ...], Path | None]]]:
-    """A `Gate` whose `kubectl` is replaced by a recorder that answers from the upstream
-    golden (RustKube side and, when `reference` is set, the external reference side).
+    """A `Gate` whose `kubectl` / `kubectl_bytes` are replaced by a recorder that answers
+    from the upstream golden (RustKube side and, when `reference` is set, the reference
+    side). Reference-side calls are additionally turned into real HTTP requests against
+    `ref_server` (see `_emulated_reference_kubectl`), so a test can assert on the methods
+    that reached the reference rather than on command names.
 
-    `tamper(query_args, want_json, stdout)` rewrites RustKube-side `who-can` stdout;
-    `ref_missing_resource` makes `get <resource> <name>` on the reference answer NotFound.
-    Every call is recorded as `(args, kubeconfig)`; writes on the reference are answered
-    like a server that accepted them so a mutation can never hide behind a failure."""
+    `tamper(query_args, want_json, stdout)` rewrites RustKube-side `who-can` stdout. Every
+    call is recorded as `(args, kubeconfig)`."""
     srv = HarnessServer(tdp / "bin", tdp, SignalGuard())
     krew = KrewInstall(json.loads(PINS_FILE.read_text(encoding="utf-8")), tdp / "c", tdp / "kubectl", tdp)
-    gate = Gate(srv, tdp / "kubectl", "v1.37.3", krew, tdp / name, reference_kubeconfig=reference, reference_owned=False)
+    gate = Gate(srv, tdp / "kubectl", "v1.37.3", krew, tdp / name, reference_kubeconfig=reference, reference_owned=reference_owned)
     recorded: list[tuple[tuple[str, ...], Path | None]] = []
     controller_rbac = golden["upstream_controller_rbac"]
 
@@ -492,14 +670,16 @@ def _mock_who_can_gate(
 
     def fake_kubectl(*args: str, stdin=None, kubeconfig=None, env=None, timeout=60):
         recorded.append((args, kubeconfig))
+        if kubeconfig is not None and ref_server is not None:
+            answered = _emulated_reference_kubectl(ref_server, args)
+            if answered is not None:
+                return done(args, *answered)
         if args[0] == "who-can":
             return who_can(args, own=kubeconfig is None)
         if kubeconfig is not None:
             if args[0] == "get" and args[1] in ("clusterroles", "clusterrolebindings"):
                 kind = "ClusterRole" if args[1] == "clusterroles" else "ClusterRoleBinding"
                 return done(args, 0, json.dumps({"items": [o for o in controller_rbac if o["kind"] == kind]}))
-            if args[0] == "get" and args[1] == ref_missing_resource:
-                return done(args, 1, "", f'Error from server (NotFound): {args[1]} "{args[2]}" not found\n')
             return done(args, 0, "{}\n")
         if args[0] == "create" and isinstance(stdin, dict):
             spec = stdin.get("spec", {})
@@ -512,7 +692,12 @@ def _mock_who_can_gate(
                 return done(args, 0, json.dumps({"status": {"allowed": allowed}}))
         return done(args, 0, "{}\n")
 
+    def fake_kubectl_bytes(*args: str, kubeconfig=None, timeout=60) -> subprocess.CompletedProcess[bytes]:
+        res = fake_kubectl(*args, kubeconfig=kubeconfig, timeout=timeout)
+        return subprocess.CompletedProcess(res.args, res.returncode, res.stdout.encode("utf-8"), res.stderr.encode("utf-8"))
+
     gate.kubectl = fake_kubectl  # type: ignore[method-assign]
+    gate.kubectl_bytes = fake_kubectl_bytes  # type: ignore[method-assign]
     return gate, recorded
 
 
@@ -562,11 +747,117 @@ def _self_test_who_can_raw_unfiltered() -> None:
             )
 
 
-def _self_test_reference_kubeconfig_readonly() -> None:
-    """R3 P1-5 regression: an external `--reference-kubeconfig` is strictly read-only. The
-    gate issues ZERO create/apply/patch/replace/delete calls against it, both when the
-    fixtures are pre-seeded and when one is missing (clean failure, still zero writes)."""
+def _self_test_who_can_byte_exact_through_command_runner() -> None:
+    """R4 P0-5 regression: the who-can comparison is byte-exact THROUGH THE REAL COMMAND
+    RUNNER. A fake `kubectl` executable on disk replays the upstream golden; when the only
+    difference is CRLF instead of LF line endings (stdout, `-o json` stdout, or an error's
+    stderr) the gate MUST report a mismatch. A `text=True` pipe translates `\r\n` to `\n`
+    before the comparison and accepted all three."""
+    import shlex
+
     golden = json.loads(GOLDEN_WHO_CAN_FILE.read_text(encoding="utf-8"))
+    case = golden["cases"]["get-nonresource"]
+    err_case = golden["errors"]["unknown-namespace"]
+    up_ver = golden["upstream"]["server_version"]["gitVersion"]
+    expect("\n" in case["raw_stdout"] and "\n" in case["raw_json_stdout"] and "\n" in err_case["raw_stderr"], "golden has no newlines")
+
+    with tempfile.TemporaryDirectory(prefix="rk-who-can-bytes-") as td:
+        tdp = Path(td)
+        env = {"PATH": "/usr/bin:/bin"}
+        # The runner itself: exact bytes on both streams, and the timeout contract.
+        rc, out, err = run_in_group_bytes(["/bin/sh", "-c", r"printf 'a\r\nb\rc\n'; printf 'e\r\n' >&2; exit 3"], b"", 10, env, tdp)
+        expect((rc, out, err) == (3, b"a\r\nb\rc\n", b"e\r\n"), f"run_in_group_bytes altered the output: {(rc, out, err)!r}")
+        rc, out, err = run_in_group_bytes(["/bin/sh", "-c", "cat; exec sleep 30"], b"in\r\n", 0.5, env, tdp)
+        expect((rc, out) == (None, b"in\r\n"), f"run_in_group_bytes timeout contract: {(rc, out, err)!r}")
+
+        def crlf(text: str) -> bytes:
+            return golden_bytes(text).replace(b"\n", b"\r\n")
+
+        def run_gate(label: str, *, text_out: bytes, json_out: bytes, err_err: bytes) -> str:
+            """Drive `_who_can_case` + `_who_can_error_case` with the REAL `Gate.kubectl` /
+            `Gate.kubectl_bytes` runners against an on-disk fake kubectl; return the
+            failure message ("" when the gate accepted the output)."""
+            work = tdp / label
+            replies = work / "replies"
+            replies.mkdir(parents=True)
+            files = {
+                "text.out": text_out,
+                "text.err": golden_bytes(case["raw_stderr"]),
+                "json.out": json_out,
+                "json.err": golden_bytes(case["raw_json_stderr"]),
+                "err.out": golden_bytes(err_case["raw_stdout"]),
+                "err.err": err_err,
+            }
+            for fname, data in files.items():
+                (replies / fname).write_bytes(data)
+            q = shlex.quote
+            text_q, json_q, err_q = (" ".join(a) for a in (case["args"], [*case["args"], "-o", "json"], err_case["args"]))
+            fake = work / "kubectl"
+            fake.write_text(
+                "#!/bin/sh\n"
+                f"d={q(str(replies))}\n"
+                'if [ "$1" = who-can ]; then\n'
+                "  shift\n"
+                '  case "$*" in\n'
+                f'    {q(text_q)}) cat "$d/text.out"; cat "$d/text.err" >&2; exit {case["returncode"]};;\n'
+                f'    {q(json_q)}) cat "$d/json.out"; cat "$d/json.err" >&2; exit {case["returncode"]};;\n'
+                f'    {q(err_q)}) cat "$d/err.out"; cat "$d/err.err" >&2; exit {err_case["returncode"]};;\n'
+                "  esac\n"
+                'elif [ "$1" = create ]; then\n'
+                # SubjectAccessReview: the decoy user is denied, the listed group allowed.
+                """  if grep -q '"alice"'; then echo '{"status": {"allowed": false}}'; else echo '{"status": {"allowed": true}}'; fi\n"""
+                "  exit 0\n"
+                "fi\n"
+                'echo "unexpected fake kubectl call: $*" >&2\n'
+                "exit 97\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            srv = HarnessServer(work / "bin", work, SignalGuard())
+            krew = KrewInstall(json.loads(PINS_FILE.read_text(encoding="utf-8")), work / "c", fake, work)
+            gate = Gate(srv, fake, "v1.37.3", krew, work)
+            try:
+                checked = gate._who_can_case(
+                    "get-nonresource",
+                    case,
+                    ns="",
+                    attrs={"verb": "get", "non_resource_url": "/krew-probe"},
+                    decoys=[{"kind": "User", "name": "alice"}],
+                    sar_cache={},
+                )
+                expect(checked == 1, f"{label}: expected 1 listed subject, got {checked}")
+                gate._who_can_error_case("unknown-namespace", err_case, up_ver)
+            except AssertionError as exc:
+                return str(exc)
+            return ""
+
+        lf = {
+            "text_out": golden_bytes(case["raw_stdout"]),
+            "json_out": golden_bytes(case["raw_json_stdout"]),
+            "err_err": golden_bytes(err_case["raw_stderr"]),
+        }
+        expect(run_gate("lf", **lf) == "", "byte-identical golden replay through the real runner did not pass")
+        for label, override, needle in (
+            ("crlf-stdout", {"text_out": crlf(case["raw_stdout"])}, "raw stdout mismatch vs upstream golden"),
+            ("crlf-json", {"json_out": crlf(case["raw_json_stdout"])}, "-o json raw stdout mismatch vs upstream golden"),
+            ("crlf-stderr", {"err_err": crlf(err_case["raw_stderr"])}, "who-can unknown-namespace error mismatch"),
+        ):
+            msg = run_gate(label, **{**lf, **override})
+            expect(
+                needle in msg,
+                f"who-can output differing from the golden only by CRLF line endings ({label}) was not rejected: {msg[:200]!r}",
+            )
+
+
+def _self_test_reference_kubeconfig_readonly() -> None:
+    """R3 P1-5 / R4 P1-6 regression: an external `--reference-kubeconfig` is strictly
+    read-only AT THE HTTP LEVEL. A recording server stands in for it and every reference
+    call is put on the wire as real kubectl / the real who-can plugin would send it (who-can
+    POSTs a SelfSubjectAccessReview). The server must see GET requests only, both when the
+    fixtures are pre-seeded and when one is missing; the who-can comparison is reserved for
+    the disposable `--live-reference`, where the same recorder does see the POSTs."""
+    golden = json.loads(GOLDEN_WHO_CAN_FILE.read_text(encoding="utf-8"))
+    controller_rbac = golden["upstream_controller_rbac"]
     with tempfile.TemporaryDirectory(prefix="rk-ref-ro-") as td:
         tdp = Path(td)
         fake_ref = tdp / "ext-ref.kubeconfig"
@@ -575,32 +866,69 @@ def _self_test_reference_kubeconfig_readonly() -> None:
         def ref_verbs(recorded: list[tuple[tuple[str, ...], Path | None]]) -> list[str]:
             return [a[0] for a, kc in recorded if kc is not None]
 
-        # 1. Pre-seeded external cluster: full raw diff, only `get` / `who-can` reach it.
-        gate, recorded = _mock_who_can_gate(tdp, golden, "ok", reference=fake_ref)
-        detail = gate.test_who_can()
-        verbs = ref_verbs(recorded)
-        expect(verbs.count("who-can") == 18, f"expected 8 text + 8 json + 2 error reference diffs, got {verbs.count('who-can')}")
-        expect(set(verbs) == {"get", "who-can"}, f"non-read-only command on --reference-kubeconfig: {sorted(set(verbs))!r}")
-        expect("read-only --reference-kubeconfig" in detail, f"reference diff not reported: {detail!r}")
+        # 1. Pre-seeded external cluster: only GET requests reach it, no plugin runs on it.
+        with _RecordingReference(controller_rbac) as ref:
+            gate, recorded = _mock_who_can_gate(tdp, golden, "ok", reference=fake_ref, ref_server=ref)
+            detail = gate.test_who_can()
+            expect(len(ref.requests) > 20, f"external reference fixtures were not checked: {len(ref.requests)} requests")
+            expect(
+                ref.methods() == ["GET"],
+                "non-GET HTTP request sent to an external --reference-kubeconfig: "
+                f"{sorted({(m, p) for m, p in ref.requests if m != 'GET'})[:5]!r}",
+            )
+            expect(set(ref_verbs(recorded)) == {"get"}, f"non-`get` command on --reference-kubeconfig: {sorted(set(ref_verbs(recorded)))!r}")
+            expect("read-only --reference-kubeconfig fixtures (GET/LIST only" in detail, f"reference check not reported: {detail!r}")
 
-        # 2. A fixture object is missing: clean failure, still zero writes.
-        gate, recorded = _mock_who_can_gate(tdp, golden, "missing", reference=fake_ref, ref_missing_resource="clusterrolebinding")
-        msg = ""
-        try:
-            gate.test_who_can()
-        except AssertionError as exc:
-            msg = str(exc)
-        expect("read-only and missing pre-seeded ClusterRoleBinding" in msg, f"missing reference fixture not reported: {msg[:200]!r}")
-        expect(set(ref_verbs(recorded)) == {"get"}, f"write issued for a missing reference fixture: {ref_verbs(recorded)!r}")
+        # 2. A fixture object is missing: clean failure, still GET only.
+        with _RecordingReference(controller_rbac, missing_resource="clusterrolebinding") as ref:
+            gate, recorded = _mock_who_can_gate(tdp, golden, "missing", reference=fake_ref, ref_server=ref)
+            msg = ""
+            try:
+                gate.test_who_can()
+            except AssertionError as exc:
+                msg = str(exc)
+            expect("read-only and missing pre-seeded ClusterRoleBinding" in msg, f"missing reference fixture not reported: {msg[:200]!r}")
+            expect(ref.requests and ref.methods() == ["GET"], f"write issued for a missing reference fixture: {ref.methods()!r}")
+            expect(set(ref_verbs(recorded)) == {"get"}, f"write issued for a missing reference fixture: {ref_verbs(recorded)!r}")
 
-        # 3. The seeding helper itself refuses an external reference before any call.
-        gate, recorded = _mock_who_can_gate(tdp, golden, "guard", reference=fake_ref)
-        refused = False
+        # 3. The seeding helper itself refuses an external reference before any request.
+        with _RecordingReference(controller_rbac) as ref:
+            gate, recorded = _mock_who_can_gate(tdp, golden, "guard", reference=fake_ref, ref_server=ref)
+            refused = False
+            try:
+                gate._seed_rbac("krew-rbac", "krew-rbac-other", kubeconfig=fake_ref)
+            except AssertionError:
+                refused = True
+            expect(refused and not recorded and not ref.requests, f"_seed_rbac wrote to an external reference: {recorded!r} {ref.requests!r}")
+
+        # 4. The disposable --live-reference (owned) is where fixtures are seeded and the
+        #    plugin is diffed: the same recorder sees those writes, so (1) is not blind.
+        with _RecordingReference(controller_rbac) as ref:
+            gate, recorded = _mock_who_can_gate(tdp, golden, "owned", reference=fake_ref, reference_owned=True, ref_server=ref)
+            detail = gate.test_who_can()
+            verbs = ref_verbs(recorded)
+            expect(verbs.count("who-can") == 18, f"expected 8 text + 8 json + 2 error live-reference diffs, got {verbs.count('who-can')}")
+            expect(verbs.count("create") == 1, f"live reference fixtures not seeded exactly once: {verbs!r}")
+            posts = [p for m, p in ref.requests if m == "POST"]
+            expect(
+                sum("/selfsubjectaccessreviews" in p for p in posts) == 18 and "/emulated/write/create" in posts,
+                f"recorder missed the live-reference writes: {sorted(set(posts))!r}",
+            )
+            expect("disposable --live-reference" in detail, f"live reference diff not reported: {detail!r}")
+
+    # 5. The live check's assertion helper rejects a write, a non-`get` command and silence.
+    for bad in (
+        [("GET", "/api/v1/namespaces/x", "get"), ("POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", "get")],
+        [("GET", "/api/v1/namespaces/x", "who-can")],
+        [],
+    ):
+        rejected = False
         try:
-            gate._seed_rbac("krew-rbac", "krew-rbac-other", kubeconfig=fake_ref)
+            Gate.assert_read_only_requests(bad)
         except AssertionError:
-            refused = True
-        expect(refused and not recorded, f"_seed_rbac wrote to an external reference: {recorded!r}")
+            rejected = True
+        expect(rejected, f"assert_read_only_requests accepted {bad!r}")
+    Gate.assert_read_only_requests([("GET", "/api/v1/namespaces/x?timeout=32s", "get")])
 
 
 def _self_test_live_reference_requires_sandbox() -> None:
@@ -971,6 +1299,13 @@ class KrewInstall:
         )
         print("  krew install --no-update-index krew (pinned bootstrap)", flush=True)
         self._run([str(boot), "install", "--no-update-index", "krew"], "krew bootstrap install")
+        self._install_plugins()
+
+    def _install_plugins(self) -> None:
+        """Install every pinned plugin with the SHA-256-verified `kubectl-krew` binary, run
+        directly by its absolute store path. Never `kubectl krew install`: kubectl's
+        longest-match plugin dispatch would hand that to a `kubectl-krew-install` decoy
+        found earlier on PATH."""
         krew_bin, _ = self._verify_krew_bin()
         print(f"  kubectl-krew install --no-update-index {' '.join(PLUGIN_ORDER)}", flush=True)
         self._run(
@@ -1104,6 +1439,32 @@ class HarnessServer:
         if rc != 0:
             return f"harness exited {rc} after /shutdown stderr={self._stderr_tail()!r}"
         return None
+
+    def admin_request(self, method: str, path: str) -> dict | list:
+        import http.client
+        from urllib.parse import urlsplit
+
+        u = urlsplit(self.admin_url)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=15)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            expect(resp.status == 200, f"admin {method} {path} returned {resp.status}: {raw}")
+            return json.loads(raw)
+        finally:
+            conn.close()
+
+    def clear_requests(self) -> None:
+        """Empty the server-side log of API requests (`DELETE /requests`)."""
+        self.admin_request("DELETE", "/requests")
+
+    def get_requests(self) -> list[dict]:
+        """Every API request the server received since the last clear, as the server saw
+        it (`method`, `target`, ...), whichever client or plugin sent it."""
+        data = self.admin_request("GET", "/requests")
+        expect(isinstance(data, list), f"expected request log list, got {type(data).__name__}")
+        return data
 
     def __exit__(self, exc_type, exc, tb) -> None:
         proc = self.proc
@@ -1326,6 +1687,20 @@ class Gate:
         rc, out, err = run_in_group(cmd, text, timeout, env or self.env(kubeconfig), self.workdir)
         if rc is None:
             return subprocess.CompletedProcess(cmd, 124, out, err + f"\n<timed out after {timeout}s>")
+        return subprocess.CompletedProcess(cmd, rc, out, err)
+
+    def kubectl_bytes(
+        self,
+        *args: str,
+        kubeconfig: Path | None = None,
+        timeout: float = 60,
+    ) -> subprocess.CompletedProcess[bytes]:
+        """`kubectl` with stdout and stderr captured as raw bytes (no decoding, no newline
+        translation) for byte-exact comparisons; see `run_in_group_bytes`."""
+        cmd = [str(self.kubectl_bin), *args]
+        rc, out, err = run_in_group_bytes(cmd, b"", timeout, self.env(kubeconfig), self.workdir)
+        if rc is None:
+            return subprocess.CompletedProcess(cmd, 124, out, err + f"\n<timed out after {timeout}s>".encode())
         return subprocess.CompletedProcess(cmd, rc, out, err)
 
     def ok(self, *args: str, **kw) -> str:
@@ -1994,6 +2369,21 @@ class Gate:
         )
         return bool(json.loads(out).get("status", {}).get("allowed"))
 
+    def _plugin_reference(self) -> Path | None:
+        """The reference the who-can plugin itself may be run against: only the disposable
+        `--live-reference` this gate owns. who-can's permission check POSTs a
+        SelfSubjectAccessReview (needs the `create` verb), so it is never run against an
+        external `--reference-kubeconfig`, which only receives GET/LIST fixture checks
+        (`_check_external_reference`)."""
+        return self.reference_kubeconfig if self.reference_owned else None
+
+    def _check_external_reference(self, ns: str, other: str, golden: dict, *, kubeconfig: Path) -> None:
+        """EVERYTHING this gate sends to an external `--reference-kubeconfig`: `kubectl get`
+        (HTTP GET/LIST) of the bootstrapped `system:controller:*` RBAC and of each
+        pre-seeded fixture object. No plugin, no create/apply/patch/replace/delete."""
+        self._verify_reference_controller_rbac(golden["upstream_controller_rbac"], kubeconfig=kubeconfig)
+        self._verify_reference_rbac_readonly(ns, other, kubeconfig=kubeconfig)
+
     def _who_can_case(
         self,
         case_id: str,
@@ -2005,22 +2395,23 @@ class Gate:
         sar_cache: dict[tuple, bool],
     ) -> int:
         """Compare RustKube's live `kubectl who-can` output RAW byte-for-byte (ZERO
-        filtering: raw stdout, raw stderr, AND complete `-o json`) against the
-        authoritative upstream `kube-apiserver v1.37.3` golden fixture, plus optional
-        live diffing against `--live-reference` / read-only `--reference-kubeconfig` and
-        live SubjectAccessReview checks for every listed subject and decoy."""
+        filtering: the exact stdout and stderr bytes, AND the complete `-o json`) against
+        the authoritative upstream `kube-apiserver v1.37.3` golden fixture, plus optional
+        live diffing against the disposable `--live-reference` and live
+        SubjectAccessReview checks for every listed subject and decoy."""
         args = list(golden_case["args"])
-        res = self.kubectl("who-can", *args)
+        plugin_ref = self._plugin_reference()
+        res = self.kubectl_bytes("who-can", *args)
         expect_ok(res, f"kubectl who-can {' '.join(args)}")
-        expect(res.stderr == golden_case["raw_stderr"], f"who-can {case_id} stderr: {res.stderr!r}")
+        expect(res.stderr == golden_bytes(golden_case["raw_stderr"]), f"who-can {case_id} stderr: {res.stderr!r}")
         expect(
-            res.stdout == golden_case["raw_stdout"],
+            res.stdout == golden_bytes(golden_case["raw_stdout"]),
             f"who-can {case_id} ({' '.join(args)}) raw stdout mismatch vs upstream golden:\n"
-            f"{res.stdout}\n--- upstream golden ---\n{golden_case['raw_stdout']}",
+            f"{res.stdout!r}\n--- upstream golden ---\n{golden_bytes(golden_case['raw_stdout'])!r}",
         )
 
-        if self.reference_kubeconfig is not None:
-            ref = self.kubectl("who-can", *args, kubeconfig=self.reference_kubeconfig)
+        if plugin_ref is not None:
+            ref = self.kubectl_bytes("who-can", *args, kubeconfig=plugin_ref)
             expect_ok(ref, f"reference kubectl who-can {' '.join(args)}")
             expect(
                 res.stderr == ref.stderr,
@@ -2029,30 +2420,30 @@ class Gate:
             expect(
                 res.stdout == ref.stdout,
                 f"who-can {case_id} raw stdout mismatch vs live reference:\n"
-                f"{res.stdout}\n--- reference ---\n{ref.stdout}",
+                f"{res.stdout!r}\n--- reference ---\n{ref.stdout!r}",
             )
 
-        res_json = self.kubectl("who-can", *args, "-o", "json")
+        res_json = self.kubectl_bytes("who-can", *args, "-o", "json")
         expect_ok(res_json, f"who-can {' '.join(args)} -o json")
         expect(
-            res_json.stderr == golden_case.get("raw_json_stderr", ""),
+            res_json.stderr == golden_bytes(golden_case.get("raw_json_stderr", "")),
             f"who-can {case_id} -o json stderr: {res_json.stderr!r}",
         )
         if "raw_json_stdout" in golden_case:
             expect(
-                res_json.stdout == golden_case["raw_json_stdout"],
+                res_json.stdout == golden_bytes(golden_case["raw_json_stdout"]),
                 f"who-can {case_id} -o json raw stdout mismatch vs upstream golden:\n"
-                f"{res_json.stdout}\n--- upstream golden ---\n{golden_case['raw_json_stdout']}",
+                f"{res_json.stdout!r}\n--- upstream golden ---\n{golden_bytes(golden_case['raw_json_stdout'])!r}",
             )
-        json_start = res_json.stdout.index("{")
+        json_start = res_json.stdout.index(b"{")
         got_json = json.loads(res_json.stdout[json_start:])
         want_json = golden_case["raw_json"]
         expect(
             got_json == want_json,
             f"who-can {case_id} -o json mismatch vs upstream golden:\n{got_json!r}\n!=\n{want_json!r}",
         )
-        if self.reference_kubeconfig is not None:
-            ref_j = self.kubectl("who-can", *args, "-o", "json", kubeconfig=self.reference_kubeconfig)
+        if plugin_ref is not None:
+            ref_j = self.kubectl_bytes("who-can", *args, "-o", "json", kubeconfig=plugin_ref)
             expect_ok(ref_j, f"reference who-can {' '.join(args)} -o json")
             expect(
                 res_json.stderr == ref_j.stderr,
@@ -2062,7 +2453,7 @@ class Gate:
                 res_json.stdout == ref_j.stdout,
                 f"who-can {case_id} -o json raw stdout mismatch vs live reference",
             )
-            ref_json = json.loads(ref_j.stdout[ref_j.stdout.index("{") :])
+            ref_json = json.loads(ref_j.stdout[ref_j.stdout.index(b"{") :])
             expect(
                 got_json == ref_json,
                 f"who-can {case_id} -o json mismatch vs live reference",
@@ -2085,20 +2476,118 @@ class Gate:
             expect(d["name"] not in listed_names, f"decoy {d['name']} listed by who-can for {case_id}")
         return checked
 
+    def _who_can_error_case(self, eid: str, err_golden: dict, up_ver: str) -> None:
+        """A failing `who-can` invocation: exit code and the exact stdout/stderr bytes equal
+        the upstream golden (and the disposable `--live-reference`, when one is used)."""
+        bad = self.kubectl_bytes("who-can", *err_golden["args"])
+        expect_fail(bad, f"who-can {eid}")
+        want_out, want_err = golden_bytes(err_golden["raw_stdout"]), golden_bytes(err_golden["raw_stderr"])
+        expect(
+            bad.returncode == err_golden["returncode"] and bad.stdout == want_out and bad.stderr == want_err,
+            f"who-can {eid} error mismatch vs upstream {up_ver}: "
+            f"rc={bad.returncode} stdout={bad.stdout!r} stderr={bad.stderr!r} != want "
+            f"rc={err_golden['returncode']} stdout={want_out!r} stderr={want_err!r}",
+        )
+        plugin_ref = self._plugin_reference()
+        if plugin_ref is not None:
+            ref_bad = self.kubectl_bytes("who-can", *err_golden["args"], kubeconfig=plugin_ref)
+            expect(
+                bad.returncode == ref_bad.returncode and bad.stdout == ref_bad.stdout and bad.stderr == ref_bad.stderr,
+                f"who-can {eid} error mismatch vs live reference: {bad.stderr!r} != {ref_bad.stderr!r}",
+            )
+
+    def test_external_reference_readonly(self) -> str:
+        """HTTP-level proof that an external `--reference-kubeconfig` run is read-only.
+
+        RustKube's own live server stands in for the external reference: the complete
+        who-can comparison is run again exactly as it runs with `--reference-kubeconfig`
+        (a separate kubeconfig, `reference_owned=False`), and the server's request log is
+        read after every command addressed to that kubeconfig. The assertion is therefore
+        on the HTTP methods the server really received, including any request a plugin
+        issues on its own, not on the names of the commands the gate ran.
+
+        A control then runs the real who-can plugin through the same recorder and requires
+        its `POST selfsubjectaccessreviews` to show up: the recorder does see
+        plugin-internal writes, and that POST is the reason who-can is only ever compared
+        against the disposable `--live-reference`."""
+        golden = json.loads(GOLDEN_WHO_CAN_FILE.read_text(encoding="utf-8"))
+        ns, other = "krew-rbac", "krew-rbac-other"
+        ext_kc = self.workdir / "external-reference.kubeconfig"
+        shutil.copyfile(self.server.kubeconfig, ext_kc)
+
+        seen: list[tuple[str, str, str]] = []  # (method, target, kubectl subcommand)
+
+        def recording(inner):
+            def run(*args: str, **kw):
+                if kw.get("kubeconfig") != ext_kc:
+                    return inner(*args, **kw)
+                self.server.clear_requests()
+                res = inner(*args, **kw)
+                seen.extend((str(r["method"]), str(r["target"]), args[0]) for r in self.server.get_requests())
+                return res
+
+            return run
+
+        saved = (self.reference_kubeconfig, self.reference_owned)
+        self.kubectl = recording(self.kubectl)  # type: ignore[method-assign]
+        self.kubectl_bytes = recording(self.kubectl_bytes)  # type: ignore[method-assign]
+        self.reference_kubeconfig, self.reference_owned = ext_kc, False
+        try:
+            detail = self._who_can_compare(golden, ns, other)
+            self.assert_read_only_requests(seen)
+            fixtures = self._rbac_fixture_objects(ns, other)
+            for obj in fixtures:
+                expect(
+                    any(t.split("?")[0].endswith("/" + obj["metadata"]["name"]) for _, t, _ in seen),
+                    f"no GET recorded for fixture {obj['kind']} {obj['metadata']['name']}",
+                )
+            expect("read-only --reference-kubeconfig fixtures" in detail, f"external reference mode not taken: {detail!r}")
+
+            # Control: the same recorder sees a write issued inside a plugin.
+            checked = len(seen)
+            expect_ok(self.kubectl_bytes("who-can", "get", "pods", "-n", ns, kubeconfig=ext_kc), "control who-can")
+            control = seen[checked:]
+            expect(
+                any(m == "POST" and "/selfsubjectaccessreviews" in t for m, t, _ in control),
+                f"request log did not record who-can's SelfSubjectAccessReview POST: {sorted({(m, t) for m, t, _ in control})[:20]!r}",
+            )
+        finally:
+            del self.kubectl, self.kubectl_bytes  # back to the class methods
+            self.reference_kubeconfig, self.reference_owned = saved
+        return (
+            f"external-reference run sent {checked} requests ({len(fixtures)} fixtures + system:controller:* RBAC), "
+            "all HTTP GET per the server-side request log; control: who-can itself POSTs a SelfSubjectAccessReview"
+        )
+
+    @staticmethod
+    def assert_read_only_requests(seen: list[tuple[str, str, str]]) -> None:
+        """Every recorded `(method, target, subcommand)` is a `kubectl get` sent as HTTP GET."""
+        expect(seen, "no request reached the external reference at all")
+        writes = sorted({(m, t.split("?")[0], sub) for m, t, sub in seen if m != "GET"})
+        expect(not writes, f"non-GET requests sent to an external --reference-kubeconfig: {writes[:10]!r}")
+        subs = sorted({sub for _, _, sub in seen})
+        expect(subs == ["get"], f"commands other than `kubectl get` reached an external --reference-kubeconfig: {subs!r}")
+
     def test_who_can(self) -> str:
         golden = json.loads(GOLDEN_WHO_CAN_FILE.read_text(encoding="utf-8"))
-        up_ver = golden["upstream"]["server_version"]["gitVersion"]
         ns, other = "krew-rbac", "krew-rbac-other"
         self._seed_rbac(ns, other, controller_rbac=golden["upstream_controller_rbac"])
+        return self._who_can_compare(golden, ns, other)
+
+    def _who_can_compare(self, golden: dict, ns: str, other: str) -> str:
+        """The who-can comparison proper (RustKube's fixtures already seeded): reference
+        preparation, the 8 queries, the SelfSubjectAccessReview path and the 2 errors."""
+        up_ver = golden["upstream"]["server_version"]["gitVersion"]
         if self.reference_kubeconfig is not None:
-            self._verify_reference_controller_rbac(golden["upstream_controller_rbac"], kubeconfig=self.reference_kubeconfig)
             if self.reference_owned:
                 # Disposable local kube-apiserver v1.37.3 already bootstraps system:controller:*;
                 # seed only the test fixtures (torn down on exit).
+                self._verify_reference_controller_rbac(golden["upstream_controller_rbac"], kubeconfig=self.reference_kubeconfig)
                 self._seed_rbac(ns, other, kubeconfig=self.reference_kubeconfig)
             else:
-                # External --reference-kubeconfig is STRICTLY read-only: never mutate it.
-                self._verify_reference_rbac_readonly(ns, other, kubeconfig=self.reference_kubeconfig)
+                # External --reference-kubeconfig is STRICTLY read-only: GET/LIST fixture
+                # checks only. Neither a write nor the who-can plugin ever reaches it.
+                self._check_external_reference(ns, other, golden, kubeconfig=self.reference_kubeconfig)
 
         user = lambda n: {"kind": "User", "name": n}  # noqa: E731
         cases = golden["cases"]
@@ -2192,29 +2681,14 @@ class Gate:
         )
 
         for eid, err_golden in golden["errors"].items():
-            bad = self.kubectl("who-can", *err_golden["args"])
-            expect_fail(bad, f"who-can {eid}")
-            expect(
-                bad.returncode == err_golden["returncode"]
-                and bad.stdout == err_golden["raw_stdout"]
-                and bad.stderr == err_golden["raw_stderr"],
-                f"who-can {eid} error mismatch vs upstream {up_ver}: "
-                f"rc={bad.returncode} stdout={bad.stdout!r} stderr={bad.stderr!r} != want "
-                f"rc={err_golden['returncode']} stdout={err_golden['raw_stdout']!r} stderr={err_golden['raw_stderr']!r}",
-            )
-            if self.reference_kubeconfig is not None:
-                ref_bad = self.kubectl("who-can", *err_golden["args"], kubeconfig=self.reference_kubeconfig)
-                expect(
-                    bad.returncode == ref_bad.returncode
-                    and bad.stdout == ref_bad.stdout
-                    and bad.stderr == ref_bad.stderr,
-                    f"who-can {eid} error mismatch vs live reference: {bad.stderr!r} != {ref_bad.stderr!r}",
-                )
+            self._who_can_error_case(eid, err_golden, up_ver)
 
-        if self.reference_kubeconfig is not None:
-            ref_note = " + disposable --live-reference" if self.reference_owned else " + read-only --reference-kubeconfig"
-        else:
+        if self.reference_kubeconfig is None:
             ref_note = ""
+        elif self.reference_owned:
+            ref_note = " + disposable --live-reference"
+        else:
+            ref_note = " + read-only --reference-kubeconfig fixtures (GET/LIST only; who-can is never run against it)"
         return (
             f"8 queries + 2 errors RAW byte-exact (+complete json, 0 filtered rows) vs upstream kube-apiserver {up_ver} golden{ref_note}, "
             f"SSAR warning path, {total} listed subjects SAR-allowed, decoys denied"
@@ -2366,6 +2840,7 @@ class Gate:
             ("neat", self.test_neat),
             ("view-secret", self.test_view_secret),
             ("who-can", self.test_who_can),
+            ("external-reference-read-only", self.test_external_reference_readonly),
             ("stern", self.test_stern),
         ):
             self.check(name, fn)
@@ -2381,8 +2856,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--reference-kubeconfig",
-        help="Optional live upstream kubeconfig to also diff kubectl who-can outputs against "
-        "(strictly read-only: never writes/applies RBAC; requires pre-seeded fixture objects)",
+        help="Optional external upstream kubeconfig whose bootstrapped system:controller:* RBAC and "
+        "pre-seeded fixture objects are verified with GET/LIST only (strictly read-only: nothing is "
+        "written and the who-can plugin, which POSTs a SelfSubjectAccessReview, is never run against "
+        "it; use --live-reference to diff plugin output against upstream)",
     )
     ap.add_argument(
         "--live-reference",
