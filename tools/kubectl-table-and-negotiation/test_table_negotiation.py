@@ -166,6 +166,7 @@ PHASE1_EXPECTED_STEPS: frozenset[str] = frozenset(
 )
 
 GOLDEN_COLUMNS_PATH = Path(__file__).resolve().parent / "golden-table-columns-v1.37.3.json"
+GOLDEN_UPSTREAM_ROWS_PATH = Path(__file__).resolve().parent / "golden-k8s-v1.37.3-table-rows.json"
 GOLDEN_APISERVER_DIR = SKEW_DIR / "golden" / "kube-apiserver-v1.37.3" / "control-plane" / "table-and-negotiation"
 GOLDEN_K3S_DIR = SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster" / "table-and-negotiation"
 
@@ -226,35 +227,102 @@ def _verify_checked_in_goldens() -> None:
             f"extra={sorted((passed - PHASE2_CRD_STEPS) - PHASE1_EXPECTED_STEPS)}",
         )
 
-    # 2. Verify checked-in kube-apiserver and K3s v1.37.3 Table columnDefinitions
-    #    and rendered headers agree with GOLDEN_COLUMNS.
-    k3s_path = GOLDEN_K3S_DIR / "kubectl-1.37.json"
-    expect(k3s_path.is_file(), f"missing checked-in K3s golden transcript: {k3s_path}")
-    k3s_steps = {s["id"]: s for s in json.loads(k3s_path.read_text(encoding="utf-8")).get("steps", [])}
-    apiserver_steps = {
-        s["id"]: s
-        for s in json.loads((GOLDEN_APISERVER_DIR / "kubectl-1.37.json").read_text(encoding="utf-8")).get("steps", [])
+    # 2. Verify checked-in kube-apiserver and K3s v1.37.3 Table columnDefinitions,
+    #    row cell counts, and rendered headers agree with GOLDEN_COLUMNS /
+    #    GOLDEN_CELL_COUNTS across all checked-in slots.
+    transcript_table_steps: dict[str, str] = {
+        "as-table-list": "configmaps",
+        "as-table-include-none": "configmaps",
+        "as-table-include-object": "configmaps",
+        "as-table-deployment-wide": "deployments.apps",
+        "as-table-pods": "pods",
+        "as-table-nodes": "nodes",
     }
-
-    for src_name, steps_map, step_id, res_key in (
-        ("kube-apiserver-v1.37.3", apiserver_steps, "as-table-list", "configmaps"),
-        ("kube-apiserver-v1.37.3", apiserver_steps, "as-table-deployment-wide", "deployments.apps"),
-        ("k3s-v1.37.3", k3s_steps, "as-table-list", "configmaps"),
-        ("k3s-v1.37.3", k3s_steps, "as-table-deployment-wide", "deployments.apps"),
-        ("k3s-v1.37.3", k3s_steps, "as-table-pods", "pods"),
-        ("k3s-v1.37.3", k3s_steps, "as-table-nodes", "nodes"),
+    apiserver_steps: dict[str, dict] = {}
+    k3s_steps: dict[str, dict] = {}
+    for src_name, gdir, required_steps in (
+        (
+            "kube-apiserver-v1.37.3",
+            GOLDEN_APISERVER_DIR,
+            ("as-table-list", "as-table-include-none", "as-table-include-object", "as-table-deployment-wide"),
+        ),
+        (
+            "k3s-v1.37.3",
+            GOLDEN_K3S_DIR,
+            (
+                "as-table-list",
+                "as-table-include-none",
+                "as-table-include-object",
+                "as-table-deployment-wide",
+                "as-table-pods",
+                "as-table-nodes",
+            ),
+        ),
     ):
-        st = steps_map.get(step_id)
-        expect(st is not None and st.get("status") == "pass", f"{src_name} missing passing {step_id}")
-        out = st.get("stdout") or {}
-        if "columns" in out:
-            got = [(str(c[0]), str(c[1]), str(c[2]), int(c[3])) for c in out["columns"]]
-        else:
-            got = _extract_col_specs(out.get("body") or {})
-        expect(
-            got == GOLDEN_COLUMNS[res_key],
-            f"{src_name} {step_id} columns != GOLDEN_COLUMNS[{res_key!r}]: got={got} want={GOLDEN_COLUMNS[res_key]}",
-        )
+        for slot in ("1.36", "1.37", "1.38"):
+            tpath = gdir / f"kubectl-{slot}.json"
+            expect(tpath.is_file(), f"missing checked-in {src_name} golden transcript: {tpath}")
+            steps_map = {s["id"]: s for s in json.loads(tpath.read_text(encoding="utf-8")).get("steps", [])}
+            if slot == "1.37":
+                if src_name == "kube-apiserver-v1.37.3":
+                    apiserver_steps = steps_map
+                else:
+                    k3s_steps = steps_map
+
+            for step_id in required_steps:
+                res_key = transcript_table_steps[step_id]
+                st = steps_map.get(step_id)
+                expect(
+                    st is not None and st.get("status") == "pass",
+                    f"{src_name} kubectl-{slot} missing passing {step_id}",
+                )
+                out = st.get("stdout") or {}
+                if "columns" in out:
+                    got = [(str(c[0]), str(c[1]), str(c[2]), int(c[3])) for c in out["columns"]]
+                else:
+                    got = _extract_col_specs(out.get("body") or {})
+                expect(
+                    got == GOLDEN_COLUMNS[res_key],
+                    f"{src_name} kubectl-{slot} {step_id} columns != GOLDEN_COLUMNS[{res_key!r}]: "
+                    f"got={got} want={GOLDEN_COLUMNS[res_key]}",
+                )
+
+            # Assert len(row["cells"]) == GOLDEN_CELL_COUNTS[res_key] on EVERY
+            # Table row present in the transcript.
+            checked_rows = 0
+            for step_id, st in steps_map.items():
+                if st.get("status") != "pass":
+                    continue
+                out = st.get("stdout")
+                if not isinstance(out, dict):
+                    continue
+                body = out.get("body")
+                if not isinstance(body, dict) or body.get("kind") != "Table":
+                    continue
+                rows = body.get("rows")
+                if not isinstance(rows, list):
+                    continue
+                res_key = transcript_table_steps.get(step_id)
+                if res_key is None:
+                    # Non-Phase-1 Table steps (e.g. Phase-2 CRD `as-table-crd`):
+                    # still assert each row matches its own columnDefinitions length.
+                    want_len = len(body.get("columnDefinitions") or [])
+                else:
+                    want_len = GOLDEN_CELL_COUNTS[res_key]
+                expect(len(rows) > 0, f"{src_name} kubectl-{slot} {step_id}: empty Table rows")
+                for r_idx, row in enumerate(rows):
+                    cells = row.get("cells")
+                    expect(
+                        isinstance(cells, list) and len(cells) == want_len,
+                        f"{src_name} kubectl-{slot} {step_id} row[{r_idx}] cellCount "
+                        f"{len(cells) if isinstance(cells, list) else cells!r} != {want_len}",
+                    )
+                    if res_key is not None:
+                        checked_rows += 1
+            expect(
+                checked_rows >= 2,
+                f"{src_name} kubectl-{slot}: expected >= 2 verified built-in Table rows, got {checked_rows}",
+            )
 
     header_checks = [
         (apiserver_steps, "table-cm", "configmaps", False),
@@ -273,6 +341,43 @@ def _verify_checked_in_goldens() -> None:
         expect(st is not None and st.get("status") == "pass", f"golden missing passing {step_id}")
         first_line = str(st.get("stdout") or "").splitlines()[0]
         _header_matches_cols(first_line, GOLDEN_COLUMNS[res_key], wide=wide)
+
+    # 3. Cross-check ALL 35 Phase-1 kinds (both `columns` and `cellCount`)
+    #    against the pinned upstream Kubernetes v1.37.3 TableGenerator row
+    #    capture (`golden-k8s-v1.37.3-table-rows.json`), including asymmetric
+    #    upstream printers like `ipaddresses.networking.k8s.io` (2 cols / 3 cells).
+    expect(
+        GOLDEN_UPSTREAM_ROWS_PATH.is_file(),
+        f"missing pinned upstream v1.37.3 Table rows capture: {GOLDEN_UPSTREAM_ROWS_PATH}",
+    )
+    up_doc = json.loads(GOLDEN_UPSTREAM_ROWS_PATH.read_text(encoding="utf-8"))
+    expect(up_doc.get("version") == "v1.37.3", f"unexpected upstream capture version: {up_doc.get('version')!r}")
+    up_res = up_doc.get("resources")
+    expect(
+        isinstance(up_res, dict) and set(up_res.keys()) == set(GOLDEN_COLUMNS.keys()),
+        f"{GOLDEN_UPSTREAM_ROWS_PATH}: resource keys mismatch GOLDEN_COLUMNS",
+    )
+    for res_key in sorted(GOLDEN_COLUMNS):
+        entry = up_res[res_key]
+        up_cols = [(str(c[0]), str(c[1]), str(c[2]), int(c[3])) for c in entry.get("columnDefinitions") or []]
+        expect(
+            up_cols == GOLDEN_COLUMNS[res_key],
+            f"upstream v1.37.3 capture {res_key} columns != GOLDEN_COLUMNS: got={up_cols} want={GOLDEN_COLUMNS[res_key]}",
+        )
+        rows = entry.get("rows")
+        expect(isinstance(rows, list) and len(rows) >= 1, f"upstream v1.37.3 capture {res_key}: missing rows")
+        want_cc = GOLDEN_CELL_COUNTS[res_key]
+        for r_idx, row in enumerate(rows):
+            cells = row.get("cells")
+            expect(
+                isinstance(cells, list) and len(cells) == want_cc,
+                f"upstream v1.37.3 capture {res_key} row[{r_idx}] len(cells)="
+                f"{len(cells) if isinstance(cells, list) else cells!r} != GOLDEN_CELL_COUNTS[{res_key!r}]={want_cc}",
+            )
+        expect(
+            entry.get("cellCount") == want_cc,
+            f"upstream v1.37.3 capture {res_key} cellCount={entry.get('cellCount')!r} != {want_cc}",
+        )
 
 
 class HarnessServer:

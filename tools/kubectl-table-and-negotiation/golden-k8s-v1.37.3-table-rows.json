@@ -1,0 +1,550 @@
+{
+  "version": "v1.37.3",
+  "source": "k8s.io/kubernetes@v1.37.3 (pkg/printers/internalversion.AddHandlers + k8s.io/apiserver/pkg/registry/rest.NewDefaultTableConvertor)",
+  "resources": {
+    "clusterrolebindings.rbac.authorization.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 6,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Role", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Users", "string", "", 1],
+        ["Groups", "string", "", 1],
+        ["ServiceAccounts", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["crb-a", "ClusterRole/cr-a", "338d", "alice", "ops", ""]}
+      ]
+    },
+    "clusterroles.rbac.authorization.k8s.io": {
+      "generator": "k8s.io/apiserver/pkg/registry/rest.NewDefaultTableConvertor",
+      "rowCount": 1,
+      "cellCount": 2,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Created At", "date", "", 0]
+      ],
+      "rows": [
+        {"cells": ["cr-a", "2026-01-01T00:00:00Z"]}
+      ]
+    },
+    "configmaps": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 3,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Data", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["cm-a", 2, "338d"]}
+      ]
+    },
+    "controllerrevisions.apps": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 4,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Controller", "string", "", 0],
+        ["Revision", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["crev-a", "<none>", 7, "338d"]}
+      ]
+    },
+    "daemonsets.apps": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 11,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Desired", "integer", "", 0],
+        ["Current", "integer", "", 0],
+        ["Ready", "integer", "", 0],
+        ["Up-to-date", "integer", "", 0],
+        ["Available", "integer", "", 0],
+        ["Node Selector", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["ds-a", 0, 0, 0, 0, 0, "<none>", "338d", "c", "registry.k8s.io/pause:3.10.1", "app=ds-a"]}
+      ]
+    },
+    "deployments.apps": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 8,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Ready", "string", "", 0],
+        ["Up-to-date", "string", "", 0],
+        ["Available", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["dep-a", "0/2", 0, 0, "338d", "web", "registry.k8s.io/pause:3.10.1", "app=dep-a"]}
+      ]
+    },
+    "endpoints": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 3,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Endpoints", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["ep-a", "10.244.0.9:8080", "338d"]}
+      ]
+    },
+    "endpointslices.discovery.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 5,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["AddressType", "string", "", 0],
+        ["Ports", "string", "", 0],
+        ["Endpoints", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["eps-a", "IPv4", "8080", "10.244.0.9", "338d"]}
+      ]
+    },
+    "events": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 10,
+      "columnDefinitions": [
+        ["Last Seen", "string", "", 0],
+        ["Type", "string", "", 0],
+        ["Reason", "string", "", 0],
+        ["Object", "string", "", 0],
+        ["Subobject", "string", "", 1],
+        ["Source", "string", "", 1],
+        ["Message", "string", "", 0],
+        ["First Seen", "string", "", 1],
+        ["Count", "string", "", 1],
+        ["Name", "string", "name", 1]
+      ],
+      "rows": [
+        {"cells": ["<unknown>", "Normal", "Created", "configmap/cm-a", "", "test-ctrl", "core event message", "<unknown>", 1, "ev-a"]}
+      ]
+    },
+    "events.events.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 10,
+      "columnDefinitions": [
+        ["Last Seen", "string", "", 0],
+        ["Type", "string", "", 0],
+        ["Reason", "string", "", 0],
+        ["Object", "string", "", 0],
+        ["Subobject", "string", "", 1],
+        ["Source", "string", "", 1],
+        ["Message", "string", "", 0],
+        ["First Seen", "string", "", 1],
+        ["Count", "string", "", 1],
+        ["Name", "string", "name", 1]
+      ],
+      "rows": [
+        {"cells": ["<unknown>", "Normal", "Synced", "configmap/cm-a", "", "test.rustkube.dev/ctrl", "events.k8s.io/v1 note", "<unknown>", 1, "ev1-a"]}
+      ]
+    },
+    "horizontalpodautoscalers.autoscaling": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 7,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Reference", "string", "", 0],
+        ["Targets", "string", "", 0],
+        ["MinPods", "string", "", 0],
+        ["MaxPods", "string", "", 0],
+        ["Replicas", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["hpa-a", "Deployment/dep-a", "<none>", "1", 5, 0, "338d"]}
+      ]
+    },
+    "ingressclasses.networking.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 4,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Controller", "string", "", 0],
+        ["Parameters", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["ic-a", "example.com/ingress", "<none>", "338d"]}
+      ]
+    },
+    "ingresses.networking.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 6,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Class", "string", "", 0],
+        ["Hosts", "string", "", 0],
+        ["Address", "string", "", 0],
+        ["Ports", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["ing-a", "ic-a", "app.example.com", "", "80, 443", "338d"]}
+      ]
+    },
+    "ipaddresses.networking.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 3,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["ParentRef", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["10.96.42.10", "services/default/svc-cip", "338d"]}
+      ]
+    },
+    "leases.coordination.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 3,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Holder", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["lease-a", "leader-1", "338d"]}
+      ]
+    },
+    "limitranges": {
+      "generator": "k8s.io/apiserver/pkg/registry/rest.NewDefaultTableConvertor",
+      "rowCount": 1,
+      "cellCount": 2,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Created At", "date", "", 0]
+      ],
+      "rows": [
+        {"cells": ["lr-a", "2026-01-01T00:00:00Z"]}
+      ]
+    },
+    "namespaces": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 3,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Status", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["default", "Active", "338d"]}
+      ]
+    },
+    "networkpolicies.networking.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 3,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Pod-Selector", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["np-a", "app=web", "338d"]}
+      ]
+    },
+    "nodes": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 10,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Status", "string", "", 0],
+        ["Roles", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Version", "string", "", 0],
+        ["Internal-IP", "string", "", 1],
+        ["External-IP", "string", "", 1],
+        ["OS-Image", "string", "", 1],
+        ["Kernel-Version", "string", "", 1],
+        ["Container-Runtime", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["node-a", "Ready", "worker", "338d", "v1.37.3", "10.0.0.10", "<none>", "Ubuntu 24.04", "6.8.0", "containerd://2.0.0"]}
+      ]
+    },
+    "persistentvolumeclaims": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 9,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Status", "string", "", 0],
+        ["Volume", "string", "", 0],
+        ["Capacity", "string", "", 0],
+        ["Access Modes", "string", "", 0],
+        ["StorageClass", "string", "", 0],
+        ["VolumeAttributesClass", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["VolumeMode", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["pvc-a", "Pending", "", "", "", "standard", "<unset>", "338d", "<unset>"]}
+      ]
+    },
+    "persistentvolumes": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 11,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Capacity", "string", "", 0],
+        ["Access Modes", "string", "", 0],
+        ["Reclaim Policy", "string", "", 0],
+        ["Status", "string", "", 0],
+        ["Claim", "string", "", 0],
+        ["StorageClass", "string", "", 0],
+        ["VolumeAttributesClass", "string", "", 0],
+        ["Reason", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["VolumeMode", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["pv-a", "0", "RWO", "Retain", "Available", "", "standard", "<unset>", "", "338d", "<unset>"]}
+      ]
+    },
+    "poddisruptionbudgets.policy": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 5,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Min Available", "string", "", 0],
+        ["Max Unavailable", "string", "", 0],
+        ["Allowed Disruptions", "integer", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["pdb-a", "N/A", "N/A", 0, "338d"]}
+      ]
+    },
+    "pods": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 9,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Ready", "string", "", 0],
+        ["Status", "string", "", 0],
+        ["Restarts", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["IP", "string", "", 1],
+        ["Node", "string", "", 1],
+        ["Nominated Node", "string", "", 1],
+        ["Readiness Gates", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["pod-a", "0/1", "Running", "0", "338d", "<none>", "node-a", "<none>", "<none>"]}
+      ]
+    },
+    "podtemplates": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 4,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Containers", "string", "", 0],
+        ["Images", "string", "", 0],
+        ["Pod Labels", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["pt-a", "c", "registry.k8s.io/pause:3.10.1", "app=pt-a"]}
+      ]
+    },
+    "priorityclasses.scheduling.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 5,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Value", "integer", "", 0],
+        ["Global-Default", "boolean", "", 0],
+        ["Age", "string", "", 0],
+        ["PreemptionPolicy", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["pc-a", 1000, false, "338d", "PreemptLowerPriority"]}
+      ]
+    },
+    "replicasets.apps": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 8,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Desired", "integer", "", 0],
+        ["Current", "integer", "", 0],
+        ["Ready", "integer", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["rs-a", 1, 0, 0, "338d", "c", "registry.k8s.io/pause:3.10.1", "app=rs-a"]}
+      ]
+    },
+    "replicationcontrollers": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 8,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Desired", "integer", "", 0],
+        ["Current", "integer", "", 0],
+        ["Ready", "integer", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1],
+        ["Selector", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["rc-a", 1, 0, 0, "338d", "c", "registry.k8s.io/pause:3.10.1", "app=rc-a"]}
+      ]
+    },
+    "resourcequotas": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 4,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Request", "string", "", 0],
+        ["Limit", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["rq-a", "", "", "338d"]}
+      ]
+    },
+    "rolebindings.rbac.authorization.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 6,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Role", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Users", "string", "", 1],
+        ["Groups", "string", "", 1],
+        ["ServiceAccounts", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["rb-a", "Role/role-a", "338d", "jane", "", "default/sa-a"]}
+      ]
+    },
+    "roles.rbac.authorization.k8s.io": {
+      "generator": "k8s.io/apiserver/pkg/registry/rest.NewDefaultTableConvertor",
+      "rowCount": 1,
+      "cellCount": 2,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Created At", "date", "", 0]
+      ],
+      "rows": [
+        {"cells": ["role-a", "2026-01-01T00:00:00Z"]}
+      ]
+    },
+    "secrets": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 4,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Type", "string", "", 0],
+        ["Data", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["sec-a", "Opaque", 1, "338d"]}
+      ]
+    },
+    "serviceaccounts": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 2,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["sa-a", "338d"]}
+      ]
+    },
+    "servicecidrs.networking.k8s.io": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 3,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["CIDRs", "string", "", 0],
+        ["Age", "string", "", 0]
+      ],
+      "rows": [
+        {"cells": ["cidr-a", "10.97.0.0/24", "338d"]}
+      ]
+    },
+    "services": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 7,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Type", "string", "", 0],
+        ["Cluster-IP", "string", "", 0],
+        ["External-IP", "string", "", 0],
+        ["Port(s)", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Selector", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["svc-a", "ClusterIP", "<none>", "<none>", "80/TCP", "338d", "<none>"]}
+      ]
+    },
+    "statefulsets.apps": {
+      "generator": "pkg/printers/internalversion",
+      "rowCount": 1,
+      "cellCount": 5,
+      "columnDefinitions": [
+        ["Name", "string", "name", 0],
+        ["Ready", "string", "", 0],
+        ["Age", "string", "", 0],
+        ["Containers", "string", "", 1],
+        ["Images", "string", "", 1]
+      ],
+      "rows": [
+        {"cells": ["sts-a", "0/3", "338d", "db", "registry.k8s.io/pause:3.10.1"]}
+      ]
+    }
+  }
+}

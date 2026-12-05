@@ -1112,6 +1112,15 @@ where
                 path: info.path,
             },
         )?;
+        // Reject unsatisfiable `Accept-Encoding` (neither `identity` nor
+        // `gzip` acceptable) before running any resource handler so mutating
+        // requests (POST/PUT/PATCH/DELETE/DELETE-collection) never commit
+        // writes only to fail content-coding negotiation afterwards.
+        if !req.raw_items && verb != Verb::Watch && req.method != Method::Options {
+            if let Some(resp) = unacceptable_encoding_response(req.accept_encoding, req.accept) {
+                return Ok(RestReply::Response(resp));
+            }
+        }
         let call = Call {
             info,
             req,
@@ -1667,6 +1676,14 @@ pub const PATCH_MEDIA_TYPES: [&str; 4] = [
     "application/apply-patch+yaml",
 ];
 
+fn vary_has_accept_encoding(resp: &RestResponse) -> bool {
+    resp.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Vary")
+            && v.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("Accept-Encoding"))
+    })
+}
+
 fn ensure_vary_accept_encoding(resp: &mut RestResponse) {
     if let Some((_, vary)) = resp
         .headers
@@ -1685,6 +1702,26 @@ fn ensure_vary_accept_encoding(resp: &mut RestResponse) {
     } else {
         resp.headers.push(("Vary", "Accept-Encoding".to_owned()));
     }
+}
+
+#[cold]
+#[inline(never)]
+fn not_acceptable_encoding(accept: &str) -> RestResponse {
+    let mut r = error_response(
+        accept,
+        &ApiError::from_status(Status::failure(
+            406,
+            "NotAcceptable",
+            "none of the requested content-codings are supported",
+        )),
+    );
+    ensure_vary_accept_encoding(&mut r);
+    r
+}
+
+fn unacceptable_encoding_response(accept_encoding: &str, accept: &str) -> Option<RestResponse> {
+    let (can_gzip, can_identity) = crate::httpcache::encoding_acceptability(accept_encoding);
+    (!can_identity && !can_gzip).then(|| not_acceptable_encoding(accept))
 }
 
 /// Applies RFC 9110 §12.5.3 `Accept-Encoding` negotiation to non-cached
@@ -1712,16 +1749,10 @@ fn maybe_gzip_response(resp: &mut RestResponse, accept_encoding: &str, accept: &
     }
     let (can_gzip, can_identity) = crate::httpcache::encoding_acceptability(accept_encoding);
     if !can_identity && !can_gzip {
-        let mut r = error_response(
-            accept,
-            &ApiError::from_status(Status::failure(
-                406,
-                "NotAcceptable",
-                "none of the requested content-codings are supported",
-            )),
-        );
-        ensure_vary_accept_encoding(&mut r);
-        *resp = r;
+        if resp.code == 406 && resp.is_status && vary_has_accept_encoding(resp) {
+            return;
+        }
+        *resp = not_acceptable_encoding(accept);
         return;
     }
     let large = resp.body.len() >= crate::httpcache::GZIP_MIN_BYTES;

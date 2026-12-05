@@ -2200,3 +2200,176 @@ fn accept_encoding_negotiation_vary_and_scale_cache_control() {
         srv.shutdown().await;
     });
 }
+
+#[test]
+fn unsatisfiable_accept_encoding_rejects_before_mutating() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // Seed two ConfigMaps that must survive every 406 mutation attempt untouched.
+        let cm_a = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "keep-a"},
+            "data": {"k": "orig-a"},
+        });
+        let cm_b = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "keep-b"},
+            "data": {"k": "orig-b"},
+        });
+        assert_eq!(c.json("POST", CMS, &cm_a).await.0, 201);
+        assert_eq!(c.json("POST", CMS, &cm_b).await.0, 201);
+
+        for ae in ["identity;q=0", "*;q=0"] {
+            // 1. Collection DELETE must fail with 406 + Vary: Accept-Encoding and delete nothing.
+            let (code, hdrs, body) = c
+                .req(
+                    "DELETE",
+                    CMS,
+                    &[("accept", "application/json"), ("accept-encoding", ae)],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 406, "collection DELETE ({ae})");
+            let st: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                st["reason"], "NotAcceptable",
+                "collection DELETE ({ae}): {st}"
+            );
+            assert!(
+                hdrs.get("vary")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")),
+                "collection DELETE ({ae}): {hdrs:?}"
+            );
+
+            // 2. Single-object DELETE must fail with 406 + Vary: Accept-Encoding and delete nothing.
+            let (code, hdrs, body) = c
+                .req(
+                    "DELETE",
+                    &format!("{CMS}/keep-a"),
+                    &[("accept", "application/json"), ("accept-encoding", ae)],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 406, "single DELETE ({ae})");
+            let st: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(st["reason"], "NotAcceptable", "single DELETE ({ae}): {st}");
+            assert!(
+                hdrs.get("vary")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")),
+                "single DELETE ({ae}): {hdrs:?}"
+            );
+
+            // 3. POST must fail with 406 + Vary: Accept-Encoding and create nothing.
+            let cm_new = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "must-not-exist"},
+                "data": {"k": "bad"},
+            });
+            let (code, hdrs, body) = c
+                .req(
+                    "POST",
+                    CMS,
+                    &[
+                        ("accept", "application/json"),
+                        ("content-type", "application/json"),
+                        ("accept-encoding", ae),
+                    ],
+                    serde_json::to_vec(&cm_new).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 406, "POST ({ae})");
+            let st: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(st["reason"], "NotAcceptable", "POST ({ae}): {st}");
+            assert!(
+                hdrs.get("vary")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")),
+                "POST ({ae}): {hdrs:?}"
+            );
+
+            // 4. PUT must fail with 406 + Vary: Accept-Encoding and leave keep-a unmodified.
+            let cm_mut = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "keep-a"},
+                "data": {"k": "mutated"},
+            });
+            let (code, hdrs, body) = c
+                .req(
+                    "PUT",
+                    &format!("{CMS}/keep-a"),
+                    &[
+                        ("accept", "application/json"),
+                        ("content-type", "application/json"),
+                        ("accept-encoding", ae),
+                    ],
+                    serde_json::to_vec(&cm_mut).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 406, "PUT ({ae})");
+            let st: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(st["reason"], "NotAcceptable", "PUT ({ae}): {st}");
+            assert!(
+                hdrs.get("vary")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")),
+                "PUT ({ae}): {hdrs:?}"
+            );
+
+            // 5. PATCH must also fail with 406 + Vary: Accept-Encoding and leave keep-b unmodified.
+            let (code, hdrs, body) = c
+                .req(
+                    "PATCH",
+                    &format!("{CMS}/keep-b"),
+                    &[
+                        ("accept", "application/json"),
+                        ("content-type", "application/merge-patch+json"),
+                        ("accept-encoding", ae),
+                    ],
+                    br#"{"data":{"k":"patched"}}"#.to_vec(),
+                )
+                .await;
+            assert_eq!(code, 406, "PATCH ({ae})");
+            let st: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(st["reason"], "NotAcceptable", "PATCH ({ae}): {st}");
+            assert!(
+                hdrs.get("vary")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")),
+                "PATCH ({ae}): {hdrs:?}"
+            );
+        }
+
+        // Verify storage is completely intact: only keep-a and keep-b exist with original data.
+        let (code, _, body) = c
+            .req("GET", CMS, &[("accept", "application/json")], Vec::new())
+            .await;
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "unexpected items after 406 writes: {list}");
+        let mut by_name: Vec<(&str, &str)> = items
+            .iter()
+            .map(|it| {
+                (
+                    it["metadata"]["name"].as_str().unwrap(),
+                    it["data"]["k"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        by_name.sort_unstable();
+        assert_eq!(by_name, [("keep-a", "orig-a"), ("keep-b", "orig-b")]);
+
+        srv.shutdown().await;
+    });
+}
