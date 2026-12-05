@@ -58,4 +58,6 @@ pub use backend::{
     StreamingBackend,
 };
 pub use error::{BackendError, ErrorKind};
-pub use server::{KubeletServer, ServerHandle, ServerLimits, TlsMaterial};
+pub use server::{
+    KubeletServer, ObservedKubeletUpgrade, ServerHandle, ServerLimits, TlsMaterial, UpgradeObserver,
+};

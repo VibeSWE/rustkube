@@ -20,12 +20,22 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, Write as _};
+use std::fs::File;
+use std::future::Future;
+use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
 
 use rk_admission::AdmissionChain;
 use rk_api_core::{
@@ -61,24 +71,32 @@ use rk_controller_manager::{
 use rk_kubelet_streaming::auth::{AuthzAdapter, ChainAuthenticator as KubeletAuthn};
 use rk_kubelet_streaming::backend::{BoxFuture, locate_cri_log_confined};
 use rk_kubelet_streaming::{
-    BackendError, ConfinedLogTarget, ContainerRef, KubeletServer, PodRef, ProcessIo, ServerLimits,
-    StreamRequest, StreamingBackend, TlsMaterial,
+    BackendError, ConfinedLogTarget, ContainerRef, KubeletServer, ObservedKubeletUpgrade, PodRef,
+    ProcessIo, ProcessStdio, ServerLimits, StreamRequest, StreamingBackend, TlsMaterial,
 };
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
 use rk_store_api::KvStore as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use std::os::fd::OwnedFd;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 const BOOTSTRAP_ID: &str = "rktest";
 const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
 const SA_TOKEN_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
-const MAX_OBSERVED_REQUESTS: usize = 512;
 const MAX_OBSERVED_BYTES: usize = 384 * 1024;
+const MAX_OBSERVED_REQUESTS: usize =
+    (MAX_OBSERVED_BYTES / 2) / core::mem::size_of::<ObservedRequest>();
 const MAX_RING_SLOT_BYTES: usize = MAX_OBSERVED_REQUESTS * core::mem::size_of::<ObservedRequest>();
+const _: () = assert!(MAX_OBSERVED_REQUESTS > 0);
 const _: () = assert!(MAX_RING_SLOT_BYTES <= MAX_OBSERVED_BYTES / 2);
+const MAX_KUBELET_OBSERVED_REQUESTS: usize =
+    (MAX_OBSERVED_BYTES / 2) / core::mem::size_of::<ObservedKubeletUpgrade>();
+const _: () = assert!(MAX_KUBELET_OBSERVED_REQUESTS > 0);
+const _: () = assert!(
+    MAX_KUBELET_OBSERVED_REQUESTS * core::mem::size_of::<ObservedKubeletUpgrade>()
+        <= MAX_OBSERVED_BYTES / 2
+);
 const DEMO_GROUP: &str = "discovery-demo.rustkube.dev";
 
 struct RequestRing {
@@ -184,6 +202,72 @@ impl RequestRing {
 
 type RequestLog = Arc<Mutex<RequestRing>>;
 
+struct KubeletRequestRing {
+    entries: VecDeque<ObservedKubeletUpgrade>,
+    retained_payload_bytes: usize,
+}
+
+impl KubeletRequestRing {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(MAX_KUBELET_OBSERVED_REQUESTS),
+            retained_payload_bytes: 0,
+        }
+    }
+
+    fn slot_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(core::mem::size_of::<ObservedKubeletUpgrade>())
+    }
+
+    fn payload_bytes(rec: &ObservedKubeletUpgrade) -> usize {
+        rec.node.capacity()
+            + rec.method.capacity()
+            + rec.path.capacity()
+            + rec.request_upgrade.capacity()
+            + rec.response_upgrade.capacity()
+            + rec.protocol.capacity()
+    }
+
+    fn push(&mut self, rec: ObservedKubeletUpgrade) {
+        let payload = Self::payload_bytes(&rec);
+        let payload_budget = MAX_OBSERVED_BYTES.saturating_sub(self.slot_bytes());
+        if payload > payload_budget {
+            self.clear();
+            return;
+        }
+        while self.entries.len() >= MAX_KUBELET_OBSERVED_REQUESTS
+            || self.retained_payload_bytes.saturating_add(payload) > payload_budget
+        {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.retained_payload_bytes = self
+                .retained_payload_bytes
+                .saturating_sub(Self::payload_bytes(&old));
+        }
+        self.retained_payload_bytes = self.retained_payload_bytes.saturating_add(payload);
+        self.entries.push_back(rec);
+    }
+
+    fn snapshot(&self) -> Vec<ObservedKubeletUpgrade> {
+        self.entries.iter().cloned().collect()
+    }
+
+    fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        if self.entries.capacity() > MAX_KUBELET_OBSERVED_REQUESTS {
+            self.entries = VecDeque::with_capacity(MAX_KUBELET_OBSERVED_REQUESTS);
+        }
+        self.retained_payload_bytes = 0;
+        n
+    }
+}
+
+type KubeletRequestLog = Arc<Mutex<KubeletRequestRing>>;
+
 fn demo_version_info() -> VersionInfo {
     VersionInfo {
         version: "v1".to_owned(),
@@ -235,14 +319,34 @@ struct Args {
     enable_controllers: bool,
     simulate_pod_lifecycle: bool,
     enable_node_proxy: bool,
+    enable_exec_attach: bool,
     kubelet_log_dir: Option<PathBuf>,
+    kubelet_exec_root: Option<PathBuf>,
     kubelet_node_name: String,
+    kubelet_spdy_node_name: Option<String>,
     kubelet_log_poll_ms: u64,
     pod_backend_ports: BTreeMap<u16, u16>,
     bookmark_interval_ms: u64,
     watch_queue_capacity: usize,
     ring_max_events: usize,
     ring_max_bytes: usize,
+}
+
+fn parse_port_mapping(spec: &str) -> Result<(u16, u16), String> {
+    let (pod_s, host_s) = spec.split_once('=').ok_or_else(|| {
+        format!("invalid --pod-backend-port {spec:?}: expected <pod_port>=<host_port>")
+    })?;
+    let pod_port: u16 = pod_s
+        .parse()
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| format!("invalid pod port in --pod-backend-port {spec:?}"))?;
+    let host_port: u16 = host_s
+        .parse()
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| format!("invalid host port in --pod-backend-port {spec:?}"))?;
+    Ok((pod_port, host_port))
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -253,8 +357,11 @@ fn parse_args() -> Result<Args, String> {
     let mut enable_controllers = false;
     let mut simulate_pod_lifecycle = false;
     let mut enable_node_proxy = false;
+    let mut enable_exec_attach = false;
     let mut kubelet_log_dir: Option<PathBuf> = None;
+    let mut kubelet_exec_root: Option<PathBuf> = None;
     let mut kubelet_node_name = "worker-1".to_owned();
+    let mut kubelet_spdy_node_name: Option<String> = None;
     let mut kubelet_log_poll_ms: u64 = 20;
     let mut pod_backend_ports: BTreeMap<u16, u16> = BTreeMap::new();
     let mut bookmark_interval_ms: u64 = 500;
@@ -280,12 +387,25 @@ fn parse_args() -> Result<Args, String> {
             "--enable-controllers" => enable_controllers = true,
             "--simulate-pod-lifecycle" => simulate_pod_lifecycle = true,
             "--enable-node-proxy" => enable_node_proxy = true,
+            "--enable-exec-attach" => {
+                enable_node_proxy = true;
+                enable_exec_attach = true;
+            }
             "--kubelet-log-dir" => {
                 enable_node_proxy = true;
                 kubelet_log_dir = Some(PathBuf::from(next_val("--kubelet-log-dir", &mut it)?));
             }
+            "--kubelet-exec-root" => {
+                enable_node_proxy = true;
+                enable_exec_attach = true;
+                kubelet_exec_root = Some(PathBuf::from(next_val("--kubelet-exec-root", &mut it)?));
+            }
             "--kubelet-node-name" => {
                 kubelet_node_name = next_val("--kubelet-node-name", &mut it)?;
+            }
+            "--kubelet-spdy-node-name" => {
+                enable_node_proxy = true;
+                kubelet_spdy_node_name = Some(next_val("--kubelet-spdy-node-name", &mut it)?);
             }
             "--kubelet-log-poll-ms" => {
                 kubelet_log_poll_ms = next_val("--kubelet-log-poll-ms", &mut it)?
@@ -294,18 +414,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--pod-backend-port" => {
                 enable_node_proxy = true;
-                let spec = next_val("--pod-backend-port", &mut it)?;
-                let (pod_s, host_s) = spec.split_once('=').ok_or_else(|| {
-                    format!("invalid --pod-backend-port {spec:?}: expected <pod_port>=<host_port>")
-                })?;
-                let pod_port: u16 =
-                    pod_s.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
-                        format!("invalid pod port in --pod-backend-port {spec:?}")
-                    })?;
-                let host_port: u16 =
-                    host_s.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
-                        format!("invalid host port in --pod-backend-port {spec:?}")
-                    })?;
+                let (pod_port, host_port) =
+                    parse_port_mapping(&next_val("--pod-backend-port", &mut it)?)?;
                 pod_backend_ports.insert(pod_port, host_port);
             }
             "--bookmark-interval-ms" => {
@@ -343,8 +453,11 @@ fn parse_args() -> Result<Args, String> {
         enable_controllers,
         simulate_pod_lifecycle,
         enable_node_proxy,
+        enable_exec_attach,
         kubelet_log_dir,
+        kubelet_exec_root,
         kubelet_node_name,
+        kubelet_spdy_node_name,
         kubelet_log_poll_ms,
         pod_backend_ports,
         bookmark_interval_ms,
@@ -769,36 +882,1781 @@ async fn start_controllers(
     Ok(handle)
 }
 
-/// Kubelet [`StreamingBackend`] serving confined CRI log files under `log_root`
-/// (`<log_root>/<ns>_<pod>_<uid>/<container>/<attempt>.log`) and port-forwarding
-/// configured pod ports to local loopback TCP listeners.
-struct CriLogBackend {
+fn exit_status_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128_i32.saturating_add(sig)
+    } else {
+        1
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+/// Normalize a relative path beneath `root`, rejecting any `..` traversal or
+/// symlink escape outside `root`.
+fn normalize_under_root(root: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg.to_os_string()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = root.to_path_buf();
+    for seg in parts {
+        out.push(seg);
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        let mut check = out.as_path();
+        while !check.exists() {
+            let Some(parent) = check.parent() else {
+                break;
+            };
+            check = parent;
+        }
+        if let Ok(canon_check) = std::fs::canonicalize(check) {
+            if !canon_check.starts_with(&canon_root) {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Map a virtual container `/tmp` or `/tmp/...` path into `cdir/tmp/...`.
+fn confine_virtual_tmp_path(raw: &str, cdir: &Path) -> Result<Option<PathBuf>, BackendError> {
+    if raw == "/tmp" {
+        return Ok(Some(cdir.join("tmp")));
+    }
+    if let Some(rest) = raw.strip_prefix("/tmp/") {
+        let rel = Path::new("tmp").join(rest);
+        let mapped = normalize_under_root(cdir, &rel).ok_or_else(|| {
+            BackendError::bad_request(format!("path {raw:?} escapes container root"))
+        })?;
+        return Ok(Some(mapped));
+    }
+    Ok(None)
+}
+
+fn is_allowed_host_readonly_path(raw: &str, cdir: &Path) -> bool {
+    if raw.starts_with("/dev/")
+        || raw == "/dev"
+        || raw.starts_with("/usr/")
+        || raw == "/usr"
+        || raw.starts_with("/bin/")
+        || raw == "/bin"
+        || raw.starts_with("/sbin/")
+        || raw == "/sbin"
+        || raw.starts_with("/lib/")
+        || raw.starts_with("/lib64/")
+        || raw.starts_with("/proc/self/")
+    {
+        return true;
+    }
+    Path::new(raw).starts_with(cdir)
+}
+
+/// Resolve an executable path against `cdir` (for relative paths with `/`),
+/// `cdir/tmp` + system binary dirs (for absolute paths), or `PATH` (for bare names).
+fn resolve_executable(prog: &str, cdir: &Path) -> Option<PathBuf> {
+    if prog.is_empty() {
+        return None;
+    }
+    if prog.contains('/') {
+        let p = Path::new(prog);
+        if p.is_absolute() {
+            if let Ok(Some(mapped)) = confine_virtual_tmp_path(prog, cdir) {
+                if is_executable_file(&mapped) {
+                    return Some(mapped);
+                }
+            }
+            if !is_allowed_host_readonly_path(prog, cdir) {
+                return None;
+            }
+            return is_executable_file(p).then(|| p.to_path_buf());
+        }
+        let resolved = normalize_under_root(cdir, p)?;
+        return is_executable_file(&resolved).then_some(resolved);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(prog))
+        .find(|cand| is_executable_file(cand))
+}
+
+/// Kernel container jail init: runs as PID 1 of a fresh PID namespace (forked
+/// by [`JAIL_OUTER_SCRIPT`] inside `unshare --user --map-current-user --keep-caps
+/// --mount --pid`).
+///
+/// Positional args: `$1` = harness-owned staging mountpoint (outside every
+/// container dir), `$2` = canonical container dir `cdir`, `$3..` = payload argv.
+///
+/// * A private tmpfs is mounted on the staging dir inside the new (private)
+///   mount namespace, so concurrent jails never observe each other and nothing
+///   persists on the host.
+/// * System dirs (`/bin`, `/lib*`, `/usr`, `/etc`, selected `/dev` nodes) are
+///   bind-mounted read-only; the old host root is lazily detached after
+///   `pivot_root` and `/` is remounted read-only.
+/// * A FRESH procfs owned by the new PID namespace is mounted on `/proc` (host
+///   `/proc` is never bind-mounted), so host PIDs, `/proc/<pid>/root` and
+///   `/proc/<pid>/cwd` are unreachable.
+/// * The payload NEVER runs as uid/gid 0: `rk_refuse_root` reads
+///   `/proc/self/status` and exits 125 if any real/effective/saved/fs uid or
+///   gid is 0 (or unparsable), once before any setup and again after
+///   `pivot_root` right before the payload starts. `--map-current-user` would
+///   otherwise preserve uid 0 for a root-launched harness (or one inside a
+///   root-mapped user namespace), and `setpriv` drops capabilities without
+///   changing the uid. [`build_jail_command`] refuses the same case in Rust
+///   before spawning ([`refuse_root_harness`]).
+/// * `/tmp` is bound from `cdir/tmp` THROUGH AN OPEN FD: the directory is
+///   opened once, the fd's kernel path is verified to be exactly
+///   `cdir/tmp` (a container-planted symlink resolves elsewhere and is refused
+///   with exit 125), and the mount source is `/proc/self/fd/3`
+///   (`--no-canonicalize`), so no later path swap can redirect it.
+/// * The same fd is also bound over `/work/tmp`, which pins it as a
+///   mountpoint in every jail: container processes can never
+///   rename/unlink/replace it (`EBUSY`), and nested user namespaces inherit it
+///   as a locked mount. The DESTINATION is pinned too (never resolved by
+///   pathname, since the backing `cdir` is container-writable): a tiny
+///   `python3 -I -S` step opens the bound `$jail/work` as a directory fd, opens
+///   `tmp` relative to it with `O_PATH | O_DIRECTORY | O_NOFOLLOW`, requires
+///   its `(st_dev, st_ino)` to equal fd 3's, bind-mounts `/proc/self/fd/3`
+///   onto `/proc/self/fd/<dest>` with a raw `mount(2)` via `ctypes` (util-linux
+///   2.39+ `mount(8)` uses `move_mount(2)` without `MOVE_MOUNT_T_SYMLINKS`,
+///   which rejects a magic-link target with `EINVAL`), and re-`lstat`s `tmp`
+///   through the directory fd to prove the mount landed there. After `pivot_root`, `rk_pinned_work_tmp`
+///   re-verifies that `/work/tmp` is a non-symlink directory with exactly
+///   `/tmp`'s `(st_dev, st_ino)` and is a mountpoint in
+///   `/proc/self/mountinfo`. Any mismatch (e.g. `tmp` swapped for a symlink
+///   or another directory mid-setup) fails closed with exit 125.
+/// * The payload runs as a CHILD of this PID-1 shell (never `exec`ed as PID 1,
+///   so TTY `^C` still reaches it) after `setpriv` clears the inheritable,
+///   ambient and bounding capability sets and sets `no_new_privs`. The
+///   namespace identity-maps the harness's own non-root uid/gid (setup runs
+///   on `--keep-caps` ambient capabilities), so the payload's `execve` yields
+///   `CapPrm == CapEff == CapBnd == CapAmb == 0`, and files keep the
+///   harness's ownership (e.g. `tar` defaults to `--no-same-owner`).
+///   `env --default-signal` restores default dispositions (a non-job-control
+///   background child starts with SIGINT/SIGQUIT ignored).
+/// * Setup stdout goes to `/dev/null` (host-specific `mount` hints never leak
+///   into the container stream); setup errors still reach stderr.
+/// * The payload receives the container stdio explicitly, then PID 1 drops its
+///   own stdin/stdout/stderr to `/dev/null` before `wait`ing, so a payload
+///   that closes stdout/stderr produces EOF immediately.
+/// * When the payload exits, PID 1 exits and the kernel SIGKILLs every
+///   remaining process in the namespace — including descendants that escaped
+///   the process group via `setsid()`/`setpgid()` — so no orphan can keep the
+///   container's stdout/stderr pipes open.
+const KERNEL_JAIL_SCRIPT: &str = r#"set -eu
+orig_path="$PATH"
+PATH="/usr/sbin:/sbin:/usr/bin:/bin"
+jail="$1"
+work="$2"
+shift 2
+rk_refuse_root() {
+  uid_seen=""
+  gid_seen=""
+  while read -r k a b c d; do
+    case "$k" in
+      Uid:|Gid:)
+        case "$k" in Uid:) uid_seen=1 ;; *) gid_seen=1 ;; esac
+        for v in "$a" "$b" "$c" "$d"; do
+          case "$v" in
+            ''|*[!0-9]*|0)
+              echo "rk-jail: refusing to run container payload as uid/gid 0 ($1)" >&2
+              exit 125 ;;
+          esac
+        done ;;
+    esac
+  done < /proc/self/status
+  if [ -z "$uid_seen" ] || [ -z "$gid_seen" ]; then
+    echo "rk-jail: refusing to run container payload: unknown uid/gid ($1)" >&2
+    exit 125
+  fi
+}
+rk_refuse_root setup
+exec 5>&1 1>/dev/null
+mount --make-rprivate /
+mount -t tmpfs -o size=16m,mode=0755 tmpfs "$jail"
+mkdir -p "$jail/work" "$jail/tmp" "$jail/.old" "$jail/dev" "$jail/etc" "$jail/usr" "$jail/proc"
+for d in bin sbin lib lib64; do
+  if [ -L "/$d" ]; then
+    ln -s "$(readlink "/$d")" "$jail/$d"
+  elif [ -d "/$d" ]; then
+    mkdir -p "$jail/$d"
+    mount --bind "/$d" "$jail/$d"
+    mount -o remount,ro,bind "$jail/$d"
+  fi
+done
+mount --bind /usr "$jail/usr"
+mount -o remount,ro,bind "$jail/usr"
+mount --bind /etc "$jail/etc"
+mount -o remount,ro,bind "$jail/etc"
+for dev in null zero full urandom random tty ptmx; do
+  if [ -e "/dev/$dev" ]; then
+    : > "$jail/dev/$dev"
+    mount --bind "/dev/$dev" "$jail/dev/$dev"
+    mount -o remount,ro,bind "$jail/dev/$dev" 2>/dev/null || true
+  fi
+done
+mount -t proc -o nosuid,nodev,noexec proc "$jail/proc"
+ln -s /proc/self/fd "$jail/dev/fd"
+ln -s /proc/self/fd/0 "$jail/dev/stdin"
+ln -s /proc/self/fd/1 "$jail/dev/stdout"
+ln -s /proc/self/fd/2 "$jail/dev/stderr"
+exec 3<"$work/tmp"
+if [ "$(readlink "$jail/proc/self/fd/3")" != "$work/tmp" ] || [ ! -d "$jail/proc/self/fd/3" ]; then
+  echo "rk-jail: refusing symlinked or non-directory container /tmp source" >&2
+  exit 125
+fi
+mount --bind "$work" "$jail/work"
+mount --no-canonicalize --bind "$jail/proc/self/fd/3" "$jail/tmp"
+/usr/bin/python3 -I -S -c '
+import ctypes, os, stat, sys
+jail = sys.argv[1]
+def refuse(msg):
+    sys.stderr.write("rk-jail: refusing /work/tmp pin: " + msg + "\n")
+    sys.exit(125)
+def ident(st):
+    return (st.st_dev, st.st_ino)
+src = os.fstat(3)
+if not stat.S_ISDIR(src.st_mode):
+    refuse("/tmp source is not a directory")
+wfd = os.open(jail + "/work", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    dfd = os.open("tmp", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=wfd)
+except OSError as e:
+    refuse("destination is not a real directory (%s)" % e.strerror)
+if ident(os.fstat(dfd)) != ident(src):
+    refuse("destination is not the /tmp source directory")
+# rk-test-seam: work-tmp-race
+libc = ctypes.CDLL(None, use_errno=True)
+proc_fd = jail + "/proc/self/fd/%d"
+MS_BIND = 4096
+if libc.mount((proc_fd % 3).encode(), (proc_fd % dfd).encode(), None, MS_BIND, None) != 0:
+    refuse("bind mount failed (%s)" % os.strerror(ctypes.get_errno()))
+try:
+    post = os.stat("tmp", dir_fd=wfd, follow_symlinks=False)
+except OSError as e:
+    refuse("destination vanished after mount (%s)" % e.strerror)
+if not stat.S_ISDIR(post.st_mode) or ident(post) != ident(src):
+    refuse("mount did not land on the pinned destination")
+' "$jail" || exit 125
+# rk-test-seam: pre-pivot
+cd "$jail"
+pivot_root . .old
+cd /work
+umount -n -l /.old
+rmdir /.old
+mount -o remount,ro tmpfs /
+rk_pinned_work_tmp() {
+  [ -d /work/tmp ] && [ ! -L /work/tmp ] || return 1
+  [ "$(stat -c %d:%i /work/tmp)" = "$(stat -c %d:%i /tmp)" ] || return 1
+  pinned=""
+  while read -r _ _ _ _ mp _; do
+    case "$mp" in /work/tmp) pinned=1 ;; esac
+  done < /proc/self/mountinfo
+  [ -n "$pinned" ]
+}
+if ! rk_pinned_work_tmp; then
+  echo "rk-jail: refusing exec: /work/tmp is not the pinned container /tmp mountpoint" >&2
+  exit 125
+fi
+rk_refuse_root pre-exec
+set +e
+exec 4<&0
+PATH="$orig_path" /usr/bin/setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/bin/env --default-signal -- "$@" <&4 >&5 3<&- 4<&- 5>&- &
+payload=$!
+exec 0</dev/null 1>/dev/null 2>/dev/null 3<&- 4<&- 5>&-
+wait "$payload"
+exit "$?""#;
+
+/// Leader script `exec`ed by `unshare --user --map-current-user --keep-caps --mount --pid`
+/// (WITHOUT `--fork`, so no extra `unshare` parent ever holds the container
+/// stdio). Its FIRST and only fork becomes PID 1 of the new PID namespace and
+/// runs [`KERNEL_JAIL_SCRIPT`] (`$1`) with the container stdio; the leader
+/// then drops its own stdio to `/dev/null` and relays PID 1's exit status.
+/// PID 1 stays in the leader's process group, so the supervisor's
+/// `killpg(SIGKILL)` of the leader's group always tears down the namespace.
+/// The leader ignores SIGHUP (set after forking PID 1, before releasing the
+/// TTY slave): as TTY session leader it would otherwise be killed by the PTY
+/// hangup that follows the payload's EOF and report 129 instead of the
+/// payload's real exit status.
+const JAIL_OUTER_SCRIPT: &str = r#"set -eu
+inner="$1"
+shift
+exec 4<&0
+/bin/sh -c "$inner" rk-jail-init "$@" <&4 4<&- &
+init=$!
+trap '' HUP
+exec 0</dev/null 1>/dev/null 2>/dev/null 4<&-
+set +e
+wait "$init"
+exit "$?""#;
+
+const UNSHARE_BIN: &str = "/usr/bin/unshare";
+const SETSID_BIN: &str = "/usr/bin/setsid";
+const SETPRIV_BIN: &str = "/usr/bin/setpriv";
+/// Runs the `/work/tmp` destination-pinning step of [`KERNEL_JAIL_SCRIPT`]
+/// (`openat` with `O_PATH | O_NOFOLLOW` and `mount(2)` onto that fd are not
+/// expressible in `sh`).
+const PYTHON3_BIN: &str = "/usr/bin/python3";
+const ENV_BIN: &str = "/usr/bin/env";
+
+/// `unshare` flags for the jail: user namespace identity-mapping the current
+/// uid/gid (namespace capabilities kept as ambient caps for the jail setup
+/// only) + mount + PID namespaces. No `--fork`: `unshare` `exec`s
+/// [`JAIL_OUTER_SCRIPT`], whose first child is the namespace's PID 1.
+const JAIL_UNSHARE_ARGS: [&str; 6] = [
+    "--user",
+    "--map-current-user",
+    "--keep-caps",
+    "--mount",
+    "--pid",
+    "--",
+];
+
+/// Append `unshare <ns flags> -- sh -c OUTER _ INNER <stage> <cdir>` to `cmd`;
+/// the caller appends the payload argv.
+fn push_jail_argv(cmd: &mut Command, stage: &Path, cdir: &Path) {
+    push_jail_argv_with(cmd, stage, cdir, KERNEL_JAIL_SCRIPT);
+}
+
+/// [`push_jail_argv`] with an explicit jail init script (tests inject races
+/// at the `# rk-test-seam:` comment lines of [`KERNEL_JAIL_SCRIPT`]).
+fn push_jail_argv_with(cmd: &mut Command, stage: &Path, cdir: &Path, inner: &str) {
+    cmd.arg(UNSHARE_BIN)
+        .args(JAIL_UNSHARE_ARGS)
+        .args(["/bin/sh", "-c", JAIL_OUTER_SCRIPT, "_", inner])
+        .arg(stage)
+        .arg(cdir);
+}
+
+/// Exit code [`KERNEL_JAIL_SCRIPT`] uses (`exit 125`) when it refuses an unsafe
+/// `/tmp` source.
+#[cfg(test)]
+const JAIL_REFUSED_EXIT: i32 = 125;
+
+/// Payload run by [`kernel_jail_available`]: proves writes are confined,
+/// escapes fail, capabilities are fully dropped with `no_new_privs`, and only
+/// the jail's own PIDs are visible in `/proc`.
+const JAIL_PROBE_PAYLOAD: &str = r#"set -e
+echo ok > ./ok
+echo ok > /tmp/ok
+if (echo x > ../escape) 2>/dev/null; then exit 1; fi
+if (echo x > /etc/rk-jail-escape) 2>/dev/null; then exit 1; fi
+for k in CapPrm CapEff CapBnd CapAmb; do
+  grep -Eq "^$k:[[:space:]]+0+$" /proc/self/status
+done
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+if grep -Eq '^(Uid|Gid):.*[[:space:]]0([[:space:]]|$)' /proc/self/status; then exit 1; fi
+n=0
+for p in /proc/[0-9]*; do n=$((n + 1)); done
+[ "$n" -le 8 ]"#;
+
+/// Whether the kernel-enforced container jail ([`KERNEL_JAIL_SCRIPT`]) works
+/// on this host. Exec/attach FAIL CLOSED when it does not: there is no host
+/// execution fallback.
+fn kernel_jail_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if ![UNSHARE_BIN, SETSID_BIN, SETPRIV_BIN, ENV_BIN, PYTHON3_BIN]
+            .iter()
+            .all(|b| is_executable_file(Path::new(b)))
+        {
+            return false;
+        }
+        let Ok(td) = tempfile::tempdir() else {
+            return false;
+        };
+        let Ok(root) = std::fs::canonicalize(td.path()) else {
+            return false;
+        };
+        let cdir = root.join("ctr");
+        let stage = root.join("stage");
+        if std::fs::create_dir_all(cdir.join("tmp")).is_err()
+            || std::fs::create_dir_all(&stage).is_err()
+        {
+            return false;
+        }
+        let mut probe = Command::new(ENV_BIN);
+        push_jail_argv(&mut probe, &stage, &cdir);
+        let ok = probe
+            .args(["/bin/sh", "-c", JAIL_PROBE_PAYLOAD])
+            .current_dir(&cdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        ok && cdir.join("ok").is_file()
+            && cdir.join("tmp").join("ok").is_file()
+            && !root.join("escape").exists()
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn jail_unavailable_error(prog: &str) -> BackendError {
+    BackendError::internal(format!(
+        "exec {prog:?}: refusing to run unconfined: the kernel container jail \
+         (unprivileged user + mount-namespace + pid namespaces via `unshare`, \
+         private /proc, `setpriv` capability drop) is unavailable on this host"
+    ))
+}
+
+/// Whether `/proc/self/status` text proves a NON-root identity: both `Uid:`
+/// and `Gid:` lines present, each with exactly four numeric
+/// (real/effective/saved/fs) ids, none of them 0. Anything else (root in any
+/// slot, missing or malformed lines) is treated as root (fail closed).
+fn status_proves_nonroot(status: &str) -> bool {
+    let ids_nonroot = |key: &str| {
+        status.lines().any(|l| {
+            l.strip_prefix(key)
+                .and_then(|r| r.strip_prefix(':'))
+                .is_some_and(|ids| {
+                    let ids: Vec<&str> = ids.split_whitespace().collect();
+                    ids.len() == 4 && ids.iter().all(|v| v.parse::<u32>().is_ok_and(|n| n != 0))
+                })
+        })
+    };
+    ids_nonroot("Uid") && ids_nonroot("Gid")
+}
+
+/// Refuse to start any container payload when the harness itself runs with
+/// uid or gid 0 (read from `/proc/self/status`, so no `unsafe` libc calls):
+/// `unshare --map-current-user` would carry that root identity into the jail
+/// and `setpriv` only drops capabilities, never the uid. The jail script
+/// independently refuses uid/gid 0 before setup and before `exec` (exit 125).
+fn refuse_root_harness(prog: &str) -> Result<(), BackendError> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    if status_proves_nonroot(&status) {
+        Ok(())
+    } else {
+        Err(root_harness_error(prog))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn root_harness_error(prog: &str) -> BackendError {
+    BackendError::internal(format!(
+        "exec {prog:?}: refusing to run a container payload as uid/gid 0: the \
+         harness runs as root (or in a root-mapped user namespace); launch it \
+         as an unprivileged user"
+    ))
+}
+
+/// Ensure `cdir/tmp` is a REAL directory owned by the harness. A symlink or
+/// non-directory entry (e.g. planted while no jail pinned the mountpoint) is
+/// unlinked itself — never followed — and replaced by a fresh directory. The
+/// jail script independently re-verifies the source through an open fd, so
+/// this is defense-in-depth rather than the security boundary.
+fn ensure_real_tmp_dir(cdir: &Path) -> Result<(), BackendError> {
+    let tmp = cdir.join("tmp");
+    match std::fs::symlink_metadata(&tmp) {
+        Ok(m) if m.file_type().is_dir() => return Ok(()),
+        Ok(_) => std::fs::remove_file(&tmp)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    match std::fs::create_dir(&tmp) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_dir()) {
+                Ok(())
+            } else {
+                Err(BackendError::internal(format!(
+                    "container tmp {} is not a real directory",
+                    tmp.display()
+                )))
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
+    let flags = rustix::pty::OpenptFlags::RDWR
+        | rustix::pty::OpenptFlags::NOCTTY
+        | rustix::pty::OpenptFlags::CLOEXEC;
+    let master = rustix::pty::openpt(flags)?;
+    rustix::pty::grantpt(&master)?;
+    rustix::pty::unlockpt(&master)?;
+    let slave_name = rustix::pty::ptsname(&master, Vec::new())?;
+    let slave = rustix::fs::open(
+        slave_name.as_c_str(),
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    Ok((master, slave))
+}
+
+/// Build the ONLY way a container process is ever started: `setsid [-c]` (own
+/// session + process group) -> `unshare` (user/mount/pid namespaces) ->
+/// [`JAIL_OUTER_SCRIPT`] -> [`KERNEL_JAIL_SCRIPT`] as PID 1 -> `setpriv` ->
+/// payload. `prog` is resolved
+/// INSIDE the jail (`/work` cwd, jail `PATH`). Fails closed when the kernel
+/// jail is unavailable; there is no host-execution fallback.
+fn build_jail_command(
+    prog: &str,
+    args: &[String],
+    cdir: &Path,
+    stage: &Path,
+    target: &ContainerRef,
+    tty: bool,
+) -> Result<Command, BackendError> {
+    refuse_root_harness(prog)?;
+    if !kernel_jail_available() {
+        return Err(jail_unavailable_error(prog));
+    }
+    let abs_cdir = std::fs::canonicalize(cdir)?;
+    let abs_stage = std::fs::canonicalize(stage)?;
+    if abs_stage.starts_with(&abs_cdir) {
+        return Err(BackendError::internal(
+            "jail staging dir must live outside the container dir",
+        ));
+    }
+    ensure_real_tmp_dir(&abs_cdir)?;
+    let mut cmd = Command::new(SETSID_BIN);
+    if tty {
+        cmd.arg("-c");
+    }
+    cmd.arg("--");
+    push_jail_argv(&mut cmd, &abs_stage, &abs_cdir);
+    cmd.arg(prog)
+        .args(args)
+        .current_dir(&abs_cdir)
+        .env("RK_NAMESPACE", &target.pod.namespace)
+        .env("RK_POD", &target.pod.name)
+        .env("RK_CONTAINER", &target.container)
+        .env("RK_CONTAINER_ROOT", "/work")
+        .env("HOME", "/tmp")
+        .env("TMPDIR", "/tmp");
+    if tty {
+        cmd.env("TERM", "xterm");
+    }
+    Ok(cmd)
+}
+
+fn child_exited_unreaped(pid: i32) -> io::Result<bool> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let p = Pid::from_raw(pid).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    loop {
+        match waitid(WaitId::Pid(p), opts) {
+            Ok(st) => return Ok(st.is_some()),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn other_group_members_exist(pgid: i32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<i32>() else {
+            continue;
+        };
+        if pid == pgid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, tail)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = tail.split_whitespace();
+        let _state = fields.next();
+        let _ppid = fields.next();
+        if let Some(pgrp_str) = fields.next() {
+            if pgrp_str.parse::<i32>().ok() == Some(pgid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct SupervisedState {
+    child: Option<Child>,
+    terminated: bool,
+    exit_code: Option<i32>,
+}
+
+/// Single authoritative owner of a child process group.
+///
+/// Enforces PID-reuse safety by construction: `killpg(pgid, SIGKILL)` is ONLY
+/// ever issued while `state.child` is `Some` (unreaped — alive or zombie — so
+/// the kernel pins `pgid`). The leader is reaped at most once after the group
+/// is terminated, and `child` is immediately set to `None` so no subsequent
+/// drop or shutdown can ever signal a recycled PID.
+struct ProcessGroupSupervisor {
+    pgid: i32,
+    is_own_group: bool,
+    state: Mutex<SupervisedState>,
+    wake: Condvar,
+}
+
+impl ProcessGroupSupervisor {
+    fn new(child: Child, is_own_group: bool) -> Arc<Self> {
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        Arc::new(Self {
+            pgid,
+            is_own_group: is_own_group && pgid > 1,
+            state: Mutex::new(SupervisedState {
+                child: Some(child),
+                terminated: false,
+                exit_code: None,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn kill_group_and_reap_locked(st: &mut SupervisedState, pgid: i32, is_own_group: bool) -> i32 {
+        let Some(mut child) = st.child.take() else {
+            return st.exit_code.unwrap_or(0);
+        };
+        // Leader is still UNREAPED right now; kernel pins `pgid` until `child.wait()`.
+        if let Some(pid) = rustix::process::Pid::from_raw(pgid) {
+            if is_own_group {
+                let _pg = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+            let _p = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            if is_own_group && other_group_members_exist(pgid) {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while other_group_members_exist(pgid) && Instant::now() < deadline {
+                    let _pg =
+                        rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _pg = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+        }
+        let code = match child.wait() {
+            Ok(status) => exit_status_code(status),
+            Err(_) => 1,
+        };
+        st.terminated = true;
+        st.exit_code = Some(code);
+        code
+    }
+
+    /// Block until the child leader exits naturally or is terminated, then kill
+    /// any surviving group descendants while the leader is still unreaped and
+    /// reap the leader once.
+    fn wait_until_exit(&self) -> i32 {
+        let mut poll_ms = 1_u64;
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if g.child.is_none() {
+                return g.exit_code.unwrap_or(0);
+            }
+            if g.terminated {
+                return Self::kill_group_and_reap_locked(&mut g, self.pgid, self.is_own_group);
+            }
+            match child_exited_unreaped(self.pgid) {
+                Ok(true) | Err(_) => {
+                    return Self::kill_group_and_reap_locked(&mut g, self.pgid, self.is_own_group);
+                }
+                Ok(false) => {}
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(g, Duration::from_millis(poll_ms))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g = guard;
+            poll_ms = (poll_ms * 2).min(10);
+        }
+    }
+
+    /// Immediately terminate the owned process group (if not already reaped) and
+    /// reap the leader once. Safe and idempotent to call multiple times: once
+    /// reaped, NEVER signals `pgid` again.
+    fn terminate_and_reap(&self) -> i32 {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.child.is_none() {
+            return g.exit_code.unwrap_or(0);
+        }
+        g.terminated = true;
+        let code = Self::kill_group_and_reap_locked(&mut g, self.pgid, self.is_own_group);
+        self.wake.notify_all();
+        code
+    }
+}
+
+/// Future resolving to an exec child's exit code; terminates and reaps the child
+/// process group via its single [`ProcessGroupSupervisor`] if dropped early.
+struct ChildExitFuture {
+    rx: oneshot::Receiver<i32>,
+    supervisor: Option<Arc<ProcessGroupSupervisor>>,
+}
+
+impl Future for ChildExitFuture {
+    type Output = Result<i32, BackendError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.rx).poll(cx) {
+            Poll::Ready(Ok(code)) => {
+                self.supervisor = None;
+                Poll::Ready(Ok(code))
+            }
+            Poll::Ready(Err(_)) => {
+                self.supervisor = None;
+                Poll::Ready(Err(BackendError::internal(
+                    "exec child process disappeared",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for ChildExitFuture {
+    fn drop(&mut self) {
+        if let Some(sup) = self.supervisor.take() {
+            let _code = sup.terminate_and_reap();
+        }
+    }
+}
+
+const ATTACH_STDIN_QUEUE: usize = 64;
+const ATTACH_SUB_OUT_QUEUE: usize = 128;
+
+enum StdinMsg {
+    Data(Vec<u8>),
+    Close,
+}
+
+const ATTACH_OVERFLOW_MSG: &str = "attach subscriber output buffer overflow (stream truncated)";
+
+struct AttachSubscriber {
+    id: u64,
+    out_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    err_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    overflowed: Arc<AtomicBool>,
+    overflow_tx: Option<oneshot::Sender<&'static str>>,
+}
+
+struct LivePipeState {
+    next_sub_id: u64,
+    subs: Vec<AttachSubscriber>,
+    stdin_tx: Option<mpsc::SyncSender<StdinMsg>>,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    #[cfg(test)]
+    active_writers: Arc<AtomicUsize>,
+}
+
+/// RAII detach guard tied to an attach session's [`ExitFuture`]. Dropping the
+/// session removes `sub_id` from `LivePipeState::subs` and drops its senders,
+/// immediately waking and terminating the subscriber's writer threads even on
+/// completely quiet containers.
+struct SubscriberGuard {
+    state: Arc<Mutex<LivePipeState>>,
+    sub_id: u64,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.subs.retain(|s| s.id != self.sub_id);
+    }
+}
+
+enum LiveContainerKind {
+    Pipes {
+        state: Arc<Mutex<LivePipeState>>,
+        stdin_once: bool,
+    },
+    Pty {
+        keepalive_master: OwnedFd,
+    },
+}
+
+struct LiveContainer {
+    supervisor: Arc<ProcessGroupSupervisor>,
+    kind: LiveContainerKind,
+    exit_rx: watch::Receiver<Option<i32>>,
+}
+
+type ContainerKey = (String, String, String, String);
+
+enum ContainerSlot {
+    Starting(watch::Receiver<bool>),
+    Running(Arc<LiveContainer>),
+}
+
+/// RAII rollback guard for an atomic `ContainerSlot::Starting` reservation.
+struct ReservationGuard {
+    containers: Arc<Mutex<BTreeMap<ContainerKey, ContainerSlot>>>,
+    key: ContainerKey,
+    ready_tx: watch::Sender<bool>,
+    armed: bool,
+}
+
+impl ReservationGuard {
+    fn complete(mut self, live: Arc<LiveContainer>) {
+        {
+            let mut g = self
+                .containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.insert(self.key.clone(), ContainerSlot::Running(live));
+        }
+        self.armed = false;
+        let _sent = self.ready_tx.send(true);
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self
+                .containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(g.get(&self.key), Some(ContainerSlot::Starting(_))) {
+                g.remove(&self.key);
+            }
+            drop(g);
+            let _sent = self.ready_tx.send(true);
+        }
+    }
+}
+
+struct ExecAttachManager {
+    exec_root: PathBuf,
+    pipeline: Arc<ApiPipeline<MvccCacher>>,
+    active_supervisors: Arc<Mutex<Vec<Arc<ProcessGroupSupervisor>>>>,
+    containers: Arc<Mutex<BTreeMap<ContainerKey, ContainerSlot>>>,
+    #[cfg(test)]
+    spawn_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    reserve_race_barrier: Option<Arc<(tokio::sync::Barrier, AtomicBool, AtomicBool)>>,
+    #[cfg(test)]
+    pump_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl ExecAttachManager {
+    fn new(exec_root: PathBuf, pipeline: Arc<ApiPipeline<MvccCacher>>) -> Self {
+        Self {
+            exec_root,
+            pipeline,
+            active_supervisors: Arc::new(Mutex::new(Vec::new())),
+            containers: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(test)]
+            spawn_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            reserve_race_barrier: None,
+            #[cfg(test)]
+            pump_gate: None,
+        }
+    }
+
+    fn container_dir(&self, target: &ContainerRef) -> Result<PathBuf, BackendError> {
+        let dir = self
+            .exec_root
+            .join(&target.pod.namespace)
+            .join(&target.pod.name)
+            .join(&target.container);
+        std::fs::create_dir_all(&dir)?;
+        ensure_real_tmp_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// Harness-owned jail staging mountpoint `exec_root/.rk-jail-stage`.
+    ///
+    /// It lives outside every container dir (namespace names can never start
+    /// with `.`), so no container can ever reach or replace it, and each jail
+    /// mounts its own private tmpfs on it inside its own private mount
+    /// namespace — concurrent execs never collide and nothing persists here.
+    fn jail_stage(&self) -> Result<PathBuf, BackendError> {
+        let stage = self.exec_root.join(".rk-jail-stage");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700))?;
+        Ok(stage)
+    }
+
+    fn track_supervisor(&self, sup: &Arc<ProcessGroupSupervisor>) {
+        let mut g = self
+            .active_supervisors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.push(Arc::clone(sup));
+    }
+
+    fn untrack_supervisor(
+        list: &Arc<Mutex<Vec<Arc<ProcessGroupSupervisor>>>>,
+        sup: &Arc<ProcessGroupSupervisor>,
+    ) {
+        let mut g = list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = g.iter().position(|s| Arc::ptr_eq(s, sup)) {
+            g.swap_remove(pos);
+        }
+    }
+
+    /// Clean "executable file not found" exec result (no process spawned).
+    fn not_found_io(prog: &str, tty: bool) -> Result<ProcessIo, BackendError> {
+        let msg = format!("exec {prog:?}: executable file not found");
+        let stdio = if tty {
+            let (master, slave) = open_pty()?;
+            drop(slave);
+            ProcessStdio::Pty { master }
+        } else {
+            ProcessStdio::Pipes {
+                stdin: None,
+                stdout: None,
+                stderr: None,
+            }
+        };
+        Ok(ProcessIo {
+            stdio,
+            exit: Box::pin(async move { Err(BackendError::internal(msg)) }),
+        })
+    }
+
+    fn spawn_exec(
+        &self,
+        target: &ContainerRef,
+        req: &StreamRequest,
+    ) -> Result<ProcessIo, BackendError> {
+        let Some(prog) = req.command.first().map(String::as_str) else {
+            return Err(BackendError::bad_request("missing exec command"));
+        };
+        let rest = req.command.get(1..).unwrap_or_default();
+        let cdir = self.container_dir(target)?;
+
+        if resolve_executable(prog, &cdir).is_none() {
+            return Self::not_found_io(prog, req.tty);
+        }
+        let stage = self.jail_stage()?;
+        let mut cmd = build_jail_command(prog, rest, &cdir, &stage, target, req.tty)?;
+        let (stdio, child) = if req.tty {
+            let (master, slave) = open_pty()?;
+            let slave_out = slave.try_clone()?;
+            let slave_err = slave.try_clone()?;
+            cmd.stdin(Stdio::from(slave))
+                .stdout(Stdio::from(slave_out))
+                .stderr(Stdio::from(slave_err));
+            let child = cmd
+                .spawn()
+                .map_err(|e| BackendError::internal(format!("spawn tty exec {prog:?}: {e}")))?;
+            (ProcessStdio::Pty { master }, child)
+        } else {
+            let stdin_parent = if req.stdin {
+                let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+                cmd.stdin(Stdio::from(r));
+                Some(w)
+            } else {
+                cmd.stdin(Stdio::null());
+                None
+            };
+            let stdout_parent = if req.stdout {
+                let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+                cmd.stdout(Stdio::from(w));
+                Some(r)
+            } else {
+                cmd.stdout(Stdio::null());
+                None
+            };
+            let stderr_parent = if req.stderr {
+                let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+                cmd.stderr(Stdio::from(w));
+                Some(r)
+            } else {
+                cmd.stderr(Stdio::null());
+                None
+            };
+            let child = cmd
+                .spawn()
+                .map_err(|e| BackendError::internal(format!("spawn exec {prog:?}: {e}")))?;
+            (
+                ProcessStdio::Pipes {
+                    stdin: stdin_parent,
+                    stdout: stdout_parent,
+                    stderr: stderr_parent,
+                },
+                child,
+            )
+        };
+
+        let supervisor = ProcessGroupSupervisor::new(child, true);
+        self.track_supervisor(&supervisor);
+        let active = Arc::clone(&self.active_supervisors);
+        let sup_wait = Arc::clone(&supervisor);
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let code = sup_wait.wait_until_exit();
+            Self::untrack_supervisor(&active, &sup_wait);
+            let _sent = tx.send(code);
+        });
+
+        Ok(ProcessIo {
+            stdio,
+            exit: Box::pin(ChildExitFuture {
+                rx,
+                supervisor: Some(supervisor),
+            }),
+        })
+    }
+
+    async fn attach(
+        &self,
+        target: &ContainerRef,
+        req: &StreamRequest,
+    ) -> Result<ProcessIo, BackendError> {
+        let pod = self
+            .pipeline
+            .lookup::<Pod>(&target.pod.namespace, &target.pod.name)
+            .await
+            .map_err(|e| BackendError::internal(format!("lookup pod: {e}")))?
+            .ok_or_else(|| {
+                BackendError::not_found(format!(
+                    "pod {}/{} not found",
+                    target.pod.namespace, target.pod.name
+                ))
+            })?;
+        let spec_ctr = pod
+            .spec
+            .containers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|c| c.name == target.container)
+            .ok_or_else(|| {
+                BackendError::not_found(format!(
+                    "container {:?} in pod {}/{} not found",
+                    target.container, target.pod.namespace, target.pod.name
+                ))
+            })?;
+
+        let mut argv: Vec<String> = Vec::new();
+        argv.extend(spec_ctr.command.iter().cloned());
+        argv.extend(spec_ctr.args.iter().cloned());
+        if argv.is_empty() {
+            argv = vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "echo attached-ready; while IFS= read -r l; do echo \"got:$l\"; done".to_owned(),
+            ];
+        }
+        let is_tty = spec_ctr.tty || req.tty;
+        let stdin_once = spec_ctr.stdin_once;
+        let key: ContainerKey = (
+            target.pod.namespace.clone(),
+            target.pod.name.clone(),
+            pod.metadata.uid.clone(),
+            target.container.clone(),
+        );
+
+        loop {
+            let action = {
+                let mut g = self
+                    .containers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match g.get(&key) {
+                    Some(ContainerSlot::Running(c)) if c.exit_rx.borrow().is_none() => {
+                        AttachSlotAction::Attach(Arc::clone(c))
+                    }
+                    Some(ContainerSlot::Starting(rx)) => AttachSlotAction::Wait(rx.clone()),
+                    Some(ContainerSlot::Running(_)) | None => {
+                        let (ready_tx, ready_rx) = watch::channel(false);
+                        g.insert(key.clone(), ContainerSlot::Starting(ready_rx));
+                        AttachSlotAction::Spawn(ReservationGuard {
+                            containers: Arc::clone(&self.containers),
+                            key: key.clone(),
+                            ready_tx,
+                            armed: true,
+                        })
+                    }
+                }
+            };
+
+            match action {
+                AttachSlotAction::Attach(live) => return self.attach_to_live(&live, req),
+                AttachSlotAction::Wait(mut ready_rx) => {
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.reserve_race_barrier {
+                        if hook.2.swap(false, Ordering::AcqRel) {
+                            let _leader = hook.0.wait().await;
+                        }
+                    }
+                    if !*ready_rx.borrow_and_update() {
+                        let _changed = ready_rx.changed().await;
+                    }
+                }
+                AttachSlotAction::Spawn(guard) => {
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.reserve_race_barrier {
+                        if hook.1.swap(false, Ordering::AcqRel) {
+                            let _leader = hook.0.wait().await;
+                        }
+                    }
+                    let cdir = self.container_dir(target)?;
+                    let prog = argv.first().map_or("sh", String::as_str);
+                    let rest = argv.get(1..).unwrap_or_default();
+                    if resolve_executable(prog, &cdir).is_none() {
+                        return Err(BackendError::internal(format!(
+                            "container command {prog:?}: executable file not found"
+                        )));
+                    }
+                    let stage = self.jail_stage()?;
+                    let cmd = build_jail_command(prog, rest, &cdir, &stage, target, is_tty)?;
+                    #[cfg(test)]
+                    self.spawn_count.fetch_add(1, Ordering::SeqCst);
+                    return if is_tty {
+                        self.spawn_attach_tty(guard, prog, cmd, req)
+                    } else {
+                        self.spawn_attach_pipes(guard, prog, cmd, stdin_once, req)
+                    };
+                }
+            }
+        }
+    }
+
+    fn spawn_attach_tty(
+        &self,
+        guard: ReservationGuard,
+        prog: &str,
+        mut cmd: Command,
+        req: &StreamRequest,
+    ) -> Result<ProcessIo, BackendError> {
+        let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
+        let (master, slave) = open_pty()?;
+        let slave_out = slave.try_clone()?;
+        let slave_err = slave.try_clone()?;
+        cmd.stdin(Stdio::from(slave))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        let child = cmd.spawn().map_err(|e| {
+            BackendError::internal(format!("spawn attach tty container {prog:?}: {e}"))
+        })?;
+        let supervisor = ProcessGroupSupervisor::new(child, true);
+        self.track_supervisor(&supervisor);
+
+        let live = Arc::new(LiveContainer {
+            supervisor: Arc::clone(&supervisor),
+            kind: LiveContainerKind::Pty {
+                keepalive_master: master,
+            },
+            exit_rx,
+        });
+        let key = guard.key.clone();
+        guard.complete(Arc::clone(&live));
+
+        let active = Arc::clone(&self.active_supervisors);
+        let containers = Arc::clone(&self.containers);
+        let live_ref = Arc::clone(&live);
+        std::thread::spawn(move || {
+            let code = supervisor.wait_until_exit();
+            Self::untrack_supervisor(&active, &supervisor);
+            {
+                let mut g = containers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(g.get(&key), Some(ContainerSlot::Running(c)) if Arc::ptr_eq(c, &live_ref))
+                {
+                    g.remove(&key);
+                }
+            }
+            let _sent = exit_tx.send(Some(code));
+        });
+
+        self.attach_to_live(&live, req)
+    }
+
+    fn spawn_sub_writer(
+        fd: OwnedFd,
+        rx: mpsc::Receiver<Vec<u8>>,
+        state: Arc<Mutex<LivePipeState>>,
+        sub_id: u64,
+        is_stderr: bool,
+        #[cfg(test)] active_writers: Arc<AtomicUsize>,
+    ) {
+        #[cfg(test)]
+        active_writers.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            struct WriterCounterGuard(Arc<AtomicUsize>);
+            #[cfg(test)]
+            impl Drop for WriterCounterGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _counter_guard = WriterCounterGuard(active_writers);
+
+            let mut w = File::from(fd);
+            let mut broken = false;
+            while let Ok(chunk) = rx.recv() {
+                if w.write_all(&chunk).is_err() {
+                    broken = true;
+                    break;
+                }
+            }
+            drop(w);
+            drop(rx);
+            if broken {
+                let mut g = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(sub) = g.subs.iter_mut().find(|s| s.id == sub_id) {
+                    if is_stderr {
+                        sub.err_tx = None;
+                    } else {
+                        sub.out_tx = None;
+                    }
+                }
+                g.subs.retain(|s| s.out_tx.is_some() || s.err_tx.is_some());
+            }
+        });
+    }
+
+    fn spawn_pipe_pump(
+        reader_fd: OwnedFd,
+        state: Arc<Mutex<LivePipeState>>,
+        is_stderr: bool,
+        #[cfg(test)] pump_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(gate) = pump_gate {
+                let (lock, cv) = &*gate;
+                let mut open = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*open {
+                    open = cv
+                        .wait(open)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            let mut r = File::from(reader_fd);
+            let mut buf = [0_u8; 8192];
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = buf.get(..n).unwrap_or_default().to_vec();
+                        let mut g = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // Non-blocking try_send only; never perform blocking pipe I/O under the mutex.
+                        // If a slow subscriber overflows its bounded queue, mark it overflowed and
+                        // trigger an explicit failure on its ExitFuture rather than silent EOF + exit 0.
+                        for sub in &mut g.subs {
+                            let send_res = {
+                                let target = if is_stderr { &sub.err_tx } else { &sub.out_tx };
+                                target.as_ref().map(|tx| tx.try_send(chunk.clone()))
+                            };
+                            match send_res {
+                                Some(Err(mpsc::TrySendError::Full(_))) => {
+                                    sub.overflowed.store(true, Ordering::Release);
+                                    if let Some(tx) = sub.overflow_tx.take() {
+                                        let _sent = tx.send(ATTACH_OVERFLOW_MSG);
+                                    }
+                                    sub.out_tx = None;
+                                    sub.err_tx = None;
+                                }
+                                Some(Err(mpsc::TrySendError::Disconnected(_))) => {
+                                    if is_stderr {
+                                        sub.err_tx = None;
+                                    } else {
+                                        sub.out_tx = None;
+                                    }
+                                }
+                                Some(Ok(())) | None => {}
+                            }
+                        }
+                        g.subs.retain(|s| s.out_tx.is_some() || s.err_tx.is_some());
+                    }
+                }
+            }
+            let mut g = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_stderr {
+                g.stderr_eof = true;
+            } else {
+                g.stdout_eof = true;
+            }
+            for sub in &mut g.subs {
+                if is_stderr {
+                    sub.err_tx = None;
+                } else {
+                    sub.out_tx = None;
+                }
+            }
+            g.subs.retain(|s| s.out_tx.is_some() || s.err_tx.is_some());
+        })
+    }
+
+    fn spawn_attach_pipes(
+        &self,
+        guard: ReservationGuard,
+        prog: &str,
+        mut cmd: Command,
+        stdin_once: bool,
+        req: &StreamRequest,
+    ) -> Result<ProcessIo, BackendError> {
+        let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
+        let (proc_in_r, proc_in_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+        let (proc_out_r, proc_out_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+        let (proc_err_r, proc_err_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+        cmd.stdin(Stdio::from(proc_in_r))
+            .stdout(Stdio::from(proc_out_w))
+            .stderr(Stdio::from(proc_err_w));
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<StdinMsg>(ATTACH_STDIN_QUEUE);
+        let pipe_state = Arc::new(Mutex::new(LivePipeState {
+            next_sub_id: 0,
+            subs: Vec::new(),
+            stdin_tx: Some(stdin_tx),
+            stdout_eof: false,
+            stderr_eof: false,
+            #[cfg(test)]
+            active_writers: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (proc_io, ()) = Self::prepare_pipe_attach(&pipe_state, stdin_once, &exit_rx, req)?;
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| BackendError::internal(format!("spawn attach container {prog:?}: {e}")))?;
+        let supervisor = ProcessGroupSupervisor::new(child, true);
+        self.track_supervisor(&supervisor);
+
+        // Dedicated child-stdin writer thread: all blocking writes happen completely
+        // outside `LivePipeState`'s mutex.
+        std::thread::spawn(move || {
+            let mut w = File::from(proc_in_w);
+            while let Ok(msg) = stdin_rx.recv() {
+                match msg {
+                    StdinMsg::Data(chunk) => {
+                        if w.write_all(&chunk).is_err() {
+                            break;
+                        }
+                    }
+                    StdinMsg::Close => break,
+                }
+            }
+        });
+
+        let out_pump = Self::spawn_pipe_pump(
+            proc_out_r,
+            Arc::clone(&pipe_state),
+            false,
+            #[cfg(test)]
+            self.pump_gate.clone(),
+        );
+        let err_pump = Self::spawn_pipe_pump(
+            proc_err_r,
+            Arc::clone(&pipe_state),
+            true,
+            #[cfg(test)]
+            self.pump_gate.clone(),
+        );
+
+        let live = Arc::new(LiveContainer {
+            supervisor: Arc::clone(&supervisor),
+            kind: LiveContainerKind::Pipes {
+                state: Arc::clone(&pipe_state),
+                stdin_once,
+            },
+            exit_rx,
+        });
+        let key = guard.key.clone();
+        guard.complete(Arc::clone(&live));
+
+        let active = Arc::clone(&self.active_supervisors);
+        let containers = Arc::clone(&self.containers);
+        let wait_state = Arc::clone(&pipe_state);
+        let live_ref = Arc::clone(&live);
+        std::thread::spawn(move || {
+            // The leader (`setsid` -> `unshare` -> jail outer shell) only exits
+            // after the jail's PID-namespace init (PID 1) exits; the kernel then
+            // SIGKILLs EVERY remaining process in that namespace, including
+            // descendants that escaped the process group via `setsid()`/`setpgid()`
+            // while inheriting stdout/stderr. `wait_until_exit` additionally
+            // SIGKILLs the leader's whole process group (incl. PID 1) while the
+            // leader is still unreaped, as defense-in-depth.
+            let code = supervisor.wait_until_exit();
+            {
+                let mut g = containers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(g.get(&key), Some(ContainerSlot::Running(c)) if Arc::ptr_eq(c, &live_ref))
+                {
+                    g.remove(&key);
+                }
+            }
+            let old_tx = {
+                let mut g = wait_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.stdin_tx.take()
+            };
+            if let Some(tx) = old_tx {
+                let _closed = tx.try_send(StdinMsg::Close);
+            }
+            // Wait for BOTH stdout and stderr output pumps to reach EOF, forward
+            // all final bytes, and drop their senders BEFORE publishing the exit
+            // status to subscribers (otherwise ExitFuture could resolve early and
+            // drop SubscriberGuard before final OS-pipe bytes are delivered).
+            let _out_done = out_pump.join();
+            let _err_done = err_pump.join();
+            // Untrack ONLY after both pumps finished: until then the workload stays
+            // visible to `shutdown()`.
+            Self::untrack_supervisor(&active, &supervisor);
+            let _sent = exit_tx.send(Some(code));
+        });
+
+        Ok(proc_io)
+    }
+
+    fn prepare_pipe_attach(
+        pipe_state: &Arc<Mutex<LivePipeState>>,
+        stdin_once: bool,
+        exit_rx: &watch::Receiver<Option<i32>>,
+        req: &StreamRequest,
+    ) -> Result<(ProcessIo, ()), BackendError> {
+        Self::prepare_pipe_attach_with_stdin_pipe(pipe_state, stdin_once, exit_rx, req, || {
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(io::Error::from)
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_pipe_attach_with_stdin_pipe<F>(
+        pipe_state: &Arc<Mutex<LivePipeState>>,
+        stdin_once: bool,
+        exit_rx: &watch::Receiver<Option<i32>>,
+        req: &StreamRequest,
+        make_stdin_pipe: F,
+    ) -> Result<(ProcessIo, ()), BackendError>
+    where
+        F: FnOnce() -> io::Result<(OwnedFd, OwnedFd)>,
+    {
+        let (sub_id, sub_out_r, sub_err_r, overflowed, overflow_rx, writers, active_writers) = {
+            let mut g = pipe_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.next_sub_id = g.next_sub_id.wrapping_add(1);
+            let sub_id = g.next_sub_id;
+
+            let mut writers: Vec<(OwnedFd, mpsc::Receiver<Vec<u8>>, bool)> = Vec::new();
+            let (sub_out_r, sub_out_tx) = if req.stdout {
+                let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+                if g.stdout_eof {
+                    // Stream already closed: hand back an already-EOF read pipe without
+                    // spawning a writer thread or registering a sender no pump will close.
+                    drop(w);
+                    (Some(r), None)
+                } else {
+                    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(ATTACH_SUB_OUT_QUEUE);
+                    writers.push((w, rx, false));
+                    (Some(r), Some(tx))
+                }
+            } else {
+                (None, None)
+            };
+
+            let (sub_err_r, sub_err_tx) = if req.stderr {
+                let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+                if g.stderr_eof {
+                    drop(w);
+                    (Some(r), None)
+                } else {
+                    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(ATTACH_SUB_OUT_QUEUE);
+                    writers.push((w, rx, true));
+                    (Some(r), Some(tx))
+                }
+            } else {
+                (None, None)
+            };
+
+            let overflowed = Arc::new(AtomicBool::new(false));
+            let (overflow_tx, overflow_rx) = oneshot::channel();
+            if sub_out_tx.is_some() || sub_err_tx.is_some() {
+                g.subs.push(AttachSubscriber {
+                    id: sub_id,
+                    out_tx: sub_out_tx,
+                    err_tx: sub_err_tx,
+                    overflowed: Arc::clone(&overflowed),
+                    overflow_tx: Some(overflow_tx),
+                });
+            }
+            #[cfg(test)]
+            let active_writers = Arc::clone(&g.active_writers);
+            #[cfg(not(test))]
+            let active_writers = ();
+            (
+                sub_id,
+                sub_out_r,
+                sub_err_r,
+                overflowed,
+                overflow_rx,
+                writers,
+                active_writers,
+            )
+        };
+        #[cfg(not(test))]
+        let () = active_writers;
+
+        // Construct `SubscriberGuard` IMMEDIATELY after subscriber registration,
+        // BEFORE spawning writer threads or running any subsequent fallible `?`
+        // step (such as stdin pipe creation), so early error returns never leak
+        // a subscriber entry or writer threads on quiet containers.
+        let guard = SubscriberGuard {
+            state: Arc::clone(pipe_state),
+            sub_id,
+        };
+
+        for (w, rx, is_stderr) in writers {
+            Self::spawn_sub_writer(
+                w,
+                rx,
+                Arc::clone(pipe_state),
+                sub_id,
+                is_stderr,
+                #[cfg(test)]
+                Arc::clone(&active_writers),
+            );
+        }
+
+        let sub_in_w = if req.stdin {
+            let (r, w) = make_stdin_pipe()?;
+            let in_state = Arc::clone(pipe_state);
+            std::thread::spawn(move || {
+                let mut reader = File::from(r);
+                let mut buf = [0_u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = buf.get(..n).unwrap_or_default().to_vec();
+                            let tx = {
+                                let g = in_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                g.stdin_tx.clone()
+                            };
+                            let Some(tx) = tx else {
+                                break;
+                            };
+                            if tx.send(StdinMsg::Data(chunk)).is_err() {
+                                let mut g = in_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                g.stdin_tx = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if stdin_once {
+                    let old_tx = {
+                        let mut g = in_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.stdin_tx.take()
+                    };
+                    if let Some(tx) = old_tx {
+                        let _closed = tx.try_send(StdinMsg::Close);
+                    }
+                }
+            });
+            Some(w)
+        } else {
+            None
+        };
+
+        let mut rx = exit_rx.clone();
+        let mut overflow_rx = overflow_rx;
+        let exit = Box::pin(async move {
+            let _guard = guard;
+            let mut overflow_open = true;
+            loop {
+                if overflowed.load(Ordering::Acquire) {
+                    return Err(BackendError::internal(ATTACH_OVERFLOW_MSG));
+                }
+                if let Some(code) = *rx.borrow_and_update() {
+                    if overflowed.load(Ordering::Acquire) {
+                        return Err(BackendError::internal(ATTACH_OVERFLOW_MSG));
+                    }
+                    return Ok(code);
+                }
+                tokio::select! {
+                    biased;
+                    res = &mut overflow_rx, if overflow_open => {
+                        match res {
+                            Ok(msg) => return Err(BackendError::internal(msg)),
+                            Err(_) => {
+                                overflow_open = false;
+                                if overflowed.load(Ordering::Acquire) {
+                                    return Err(BackendError::internal(ATTACH_OVERFLOW_MSG));
+                                }
+                            }
+                        }
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            if overflowed.load(Ordering::Acquire) {
+                                return Err(BackendError::internal(ATTACH_OVERFLOW_MSG));
+                            }
+                            return Ok(0);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((
+            ProcessIo {
+                stdio: ProcessStdio::Pipes {
+                    stdin: sub_in_w,
+                    stdout: sub_out_r,
+                    stderr: sub_err_r,
+                },
+                exit,
+            },
+            (),
+        ))
+    }
+
+    fn attach_to_live(
+        &self,
+        live: &LiveContainer,
+        req: &StreamRequest,
+    ) -> Result<ProcessIo, BackendError> {
+        match &live.kind {
+            LiveContainerKind::Pipes { state, stdin_once } => {
+                let (io, ()) = Self::prepare_pipe_attach(state, *stdin_once, &live.exit_rx, req)?;
+                Ok(io)
+            }
+            LiveContainerKind::Pty { keepalive_master } => {
+                let master = keepalive_master.try_clone()?;
+                let mut rx = live.exit_rx.clone();
+                let exit = Box::pin(async move {
+                    loop {
+                        if let Some(code) = *rx.borrow_and_update() {
+                            return Ok(code);
+                        }
+                        if rx.changed().await.is_err() {
+                            return Ok(0);
+                        }
+                    }
+                });
+                Ok(ProcessIo {
+                    stdio: ProcessStdio::Pty { master },
+                    exit,
+                })
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let live_containers: Vec<Arc<LiveContainer>> = {
+            let mut g = self
+                .containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let vals: Vec<_> = g
+                .values()
+                .filter_map(|slot| match slot {
+                    ContainerSlot::Running(c) => Some(Arc::clone(c)),
+                    ContainerSlot::Starting(_) => None,
+                })
+                .collect();
+            g.clear();
+            vals
+        };
+        for c in &live_containers {
+            let _code = c.supervisor.terminate_and_reap();
+        }
+        let sups: Vec<Arc<ProcessGroupSupervisor>> = {
+            let mut g = self
+                .active_supervisors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            core::mem::take(&mut *g)
+        };
+        for sup in sups {
+            let _code = sup.terminate_and_reap();
+        }
+    }
+}
+
+enum AttachSlotAction {
+    Attach(Arc<LiveContainer>),
+    Wait(watch::Receiver<bool>),
+    Spawn(ReservationGuard),
+}
+
+/// CRI log-serving (and optionally real confined exec/attach and port-forward)
+/// [`StreamingBackend`].
+struct HarnessStreamingBackend {
     log_root: PathBuf,
+    exec_attach: Option<Arc<ExecAttachManager>>,
     port_map: Arc<BTreeMap<u16, u16>>,
 }
 
-impl StreamingBackend for CriLogBackend {
+impl StreamingBackend for HarnessStreamingBackend {
     fn exec<'a>(
         &'a self,
-        _target: &'a ContainerRef,
-        _req: &'a StreamRequest,
+        target: &'a ContainerRef,
+        req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-        Box::pin(async {
-            Err(BackendError::bad_request(
-                "exec not configured in log harness",
-            ))
+        Box::pin(async move {
+            let Some(mgr) = &self.exec_attach else {
+                return Err(BackendError::bad_request(
+                    "exec not configured in log harness",
+                ));
+            };
+            mgr.spawn_exec(target, req)
         })
     }
 
     fn attach<'a>(
         &'a self,
-        _target: &'a ContainerRef,
-        _req: &'a StreamRequest,
+        target: &'a ContainerRef,
+        req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-        Box::pin(async {
-            Err(BackendError::bad_request(
-                "attach not configured in log harness",
-            ))
+        Box::pin(async move {
+            let Some(mgr) = &self.exec_attach else {
+                return Err(BackendError::bad_request(
+                    "attach not configured in log harness",
+                ));
+            };
+            mgr.attach(target, req).await
         })
     }
 
@@ -898,6 +2756,7 @@ struct PreparedMaterial {
     tls: TlsConfig,
     ca_der: Vec<u8>,
     kubelet_serving: Option<SignedCertificate>,
+    kubelet_spdy_serving: Option<SignedCertificate>,
     kubelet_client: Option<SignedCertificate>,
     bootstrap_token: BootstrapToken,
     server_url: String,
@@ -910,6 +2769,7 @@ fn prepare_tls_and_kubeconfig(
     kubeconfig_path: &std::path::Path,
     readonly_kubeconfig_path: Option<&std::path::Path>,
     kubelet_node_name: Option<&str>,
+    kubelet_spdy_node_name: Option<&str>,
 ) -> Result<PreparedMaterial, String> {
     let clock = SystemClock;
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock)
@@ -949,30 +2809,46 @@ fn prepare_tls_and_kubeconfig(
             .map_err(|e| format!("write readonly kubeconfig: {e}"))?;
     }
 
-    let (kubelet_serving, kubelet_client) = if let Some(node_name) = kubelet_node_name {
-        let serving = ca
-            .sign_leaf(
-                &LeafCertSpec::server(
-                    node_name,
-                    vec![node_name.to_owned(), "localhost".to_owned()],
-                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                ),
-                &clock,
-            )
-            .map_err(|e| format!("sign kubelet server cert: {e}"))?;
-        let client = ca
-            .sign_leaf(
-                &LeafCertSpec::client(
-                    "system:apiserver-kubelet-client",
-                    vec!["system:masters".to_owned()],
-                ),
-                &clock,
-            )
-            .map_err(|e| format!("sign kubelet client cert: {e}"))?;
-        (Some(serving), Some(client))
-    } else {
-        (None, None)
-    };
+    let (kubelet_serving, kubelet_spdy_serving, kubelet_client) =
+        if let Some(node_name) = kubelet_node_name {
+            let serving = ca
+                .sign_leaf(
+                    &LeafCertSpec::server(
+                        node_name,
+                        vec![node_name.to_owned(), "localhost".to_owned()],
+                        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    ),
+                    &clock,
+                )
+                .map_err(|e| format!("sign kubelet server cert: {e}"))?;
+            let spdy_serving = if let Some(spdy_name) = kubelet_spdy_node_name {
+                Some(
+                    ca.sign_leaf(
+                        &LeafCertSpec::server(
+                            spdy_name,
+                            vec![spdy_name.to_owned(), "localhost".to_owned()],
+                            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                        ),
+                        &clock,
+                    )
+                    .map_err(|e| format!("sign spdy kubelet server cert: {e}"))?,
+                )
+            } else {
+                None
+            };
+            let client = ca
+                .sign_leaf(
+                    &LeafCertSpec::client(
+                        "system:apiserver-kubelet-client",
+                        vec!["system:masters".to_owned()],
+                    ),
+                    &clock,
+                )
+                .map_err(|e| format!("sign kubelet client cert: {e}"))?;
+            (Some(serving), spdy_serving, Some(client))
+        } else {
+            (None, None, None)
+        };
 
     let ca_der = ca.cert_der().to_vec();
     let tls = TlsConfig {
@@ -987,6 +2863,7 @@ fn prepare_tls_and_kubeconfig(
         tls,
         ca_der,
         kubelet_serving,
+        kubelet_spdy_serving,
         kubelet_client,
         bootstrap_token,
         server_url,
@@ -998,6 +2875,7 @@ async fn seed_kubelet_node(
     pipeline: &ApiPipeline<MvccCacher>,
     node_name: &str,
     kubelet_port: u16,
+    declare_websockets: bool,
 ) -> Result<(), String> {
     let admin = Identity::new("system:apiserver").with_group("system:masters");
     let opts = WriteOpts::new(&admin, false);
@@ -1026,7 +2904,11 @@ async fn seed_kubelet_node(
             port: i32::from(kubelet_port),
         },
     };
-    created.status.declared_features = vec![KUBELET_WEBSOCKETS_FEATURE.to_owned()];
+    created.status.declared_features = if declare_websockets {
+        vec![KUBELET_WEBSOCKETS_FEATURE.to_owned()]
+    } else {
+        Vec::new()
+    };
     created.status.conditions = vec![NodeCondition {
         type_: "Ready".to_owned(),
         status: "True".to_owned(),
@@ -1164,24 +3046,39 @@ fn requests_snapshot_json(requests: &RequestLog) -> String {
     serde_json::Value::Array(entries).to_string()
 }
 
-async fn handle_admin_conn(
-    mut stream: TcpStream,
+fn kubelet_requests_snapshot_json(requests: &KubeletRequestLog) -> String {
+    let snapshot = {
+        let guard = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.snapshot()
+    };
+    let entries: Vec<serde_json::Value> = snapshot
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "node": r.node,
+                "method": r.method,
+                "path": r.path,
+                "request_upgrade": r.request_upgrade,
+                "response_upgrade": r.response_upgrade,
+                "upgrade_protocol": r.protocol,
+                "status": r.status,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(entries).to_string()
+}
+
+async fn dispatch_admin_route(
+    method: &str,
+    path: &str,
     pipeline: &ApiPipeline<MvccCacher>,
     requests: &RequestLog,
+    kubelet_requests: Option<&KubeletRequestLog>,
     rbac_store: Option<&SnapshotStore>,
-) -> bool {
-    let mut buf = vec![0_u8; 4096];
-    let n = match stream.read(&mut buf).await {
-        Ok(0) | Err(_) => return false,
-        Ok(n) => n,
-    };
-    let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
-    let first_line = head.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    let (status, body, should_shutdown) = match (method, path) {
+) -> (&'static str, String, bool) {
+    match (method, path) {
         ("POST", "/compact") => {
             let head_rev = pipeline.store().current_revision();
             let compacted = pipeline.store().compact_sync(head_rev);
@@ -1209,12 +3106,26 @@ async fn handle_admin_conn(
         }
         ("GET", "/requests") => ("200 OK", requests_snapshot_json(requests), false),
         ("DELETE", "/requests") => {
-            let cleared = {
-                let mut guard = requests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.clear()
-            };
+            let cleared = requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            (
+                "200 OK",
+                serde_json::json!({ "cleared": cleared }).to_string(),
+                false,
+            )
+        }
+        ("GET", "/kubelet-requests") => match kubelet_requests {
+            Some(klog) => ("200 OK", kubelet_requests_snapshot_json(klog), false),
+            None => ("200 OK", "[]".to_owned(), false),
+        },
+        ("DELETE", "/kubelet-requests") => {
+            let cleared = kubelet_requests.map_or(0, |klog| {
+                klog.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear()
+            });
             (
                 "200 OK",
                 serde_json::json!({ "cleared": cleared }).to_string(),
@@ -1272,32 +3183,109 @@ async fn handle_admin_conn(
             r#"{"error":"not found"}"#.to_owned(),
             false,
         ),
+    }
+}
+
+const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn handle_admin_conn(
+    mut stream: TcpStream,
+    pipeline: &ApiPipeline<MvccCacher>,
+    requests: &RequestLog,
+    kubelet_requests: Option<&KubeletRequestLog>,
+    rbac_store: Option<&SnapshotStore>,
+) -> bool {
+    let mut buf = vec![0_u8; 4096];
+    let n = match tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        Ok(Ok(_) | Err(_)) | Err(_) => return false,
     };
+    let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let (status, body, should_shutdown) = dispatch_admin_route(
+        method,
+        path,
+        pipeline,
+        requests,
+        kubelet_requests,
+        rbac_store,
+    )
+    .await;
 
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    drop(stream.write_all(resp.as_bytes()).await);
-    drop(stream.shutdown().await);
+    drop(tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.write_all(resp.as_bytes())).await);
+    drop(tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.shutdown()).await);
     should_shutdown
 }
 
 struct KubeletRig {
     _temp_log_dir: Option<tempfile::TempDir>,
+    _temp_exec_dir: Option<tempfile::TempDir>,
     handle: rk_kubelet_streaming::ServerHandle,
+    spdy_handle: Option<rk_kubelet_streaming::ServerHandle>,
     node_proxy: Arc<NodeProxy>,
+    exec_attach: Option<Arc<ExecAttachManager>>,
+    kubelet_requests: KubeletRequestLog,
     kubelet_url: String,
+    kubelet_port: u16,
+    spdy_kubelet_url: Option<String>,
+    spdy_kubelet_port: Option<u16>,
+    spdy_kubelet_node: Option<String>,
     log_root: PathBuf,
+    exec_root: Option<PathBuf>,
 }
 
-async fn start_kubelet_node_proxy(
-    args: &Args,
-    pipeline: &ApiPipeline<MvccCacher>,
+#[allow(clippy::too_many_arguments)]
+async fn bind_kubelet_listener(
+    node_name: &str,
+    serving: SignedCertificate,
     ca_der: &[u8],
-    kubelet_serving: Option<SignedCertificate>,
-    kubelet_client: Option<SignedCertificate>,
-) -> Result<KubeletRig, String> {
+    kauthn: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator>,
+    kauthz: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer>,
+    backend: Arc<dyn StreamingBackend>,
+    limits: ServerLimits,
+    websockets_enabled: bool,
+    upgrade_observer: rk_kubelet_streaming::UpgradeObserver,
+) -> Result<rk_kubelet_streaming::ServerHandle, String> {
+    KubeletServer::new(
+        node_name.to_owned(),
+        TlsMaterial {
+            cert_chain: vec![CertificateDer::from(serving.cert_der)],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(serving.key_pkcs8_der.to_vec())),
+            client_ca: vec![CertificateDer::from(ca_der.to_vec())],
+        },
+        kauthn,
+        kauthz,
+        backend,
+    )
+    .map_err(|e| format!("build KubeletServer {node_name}: {e}"))?
+    .with_limits(limits)
+    .with_websockets_enabled(websockets_enabled)
+    .with_upgrade_observer(upgrade_observer)
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .map_err(|e| format!("bind KubeletServer {node_name}: {e}"))
+}
+
+struct KubeletDirs {
+    temp_log_dir: Option<tempfile::TempDir>,
+    log_root: PathBuf,
+    temp_exec_dir: Option<tempfile::TempDir>,
+    exec_root: Option<PathBuf>,
+    exec_attach: Option<Arc<ExecAttachManager>>,
+}
+
+fn prepare_kubelet_dirs(
+    args: &Args,
+    pipeline: &Arc<ApiPipeline<MvccCacher>>,
+) -> Result<KubeletDirs, String> {
     let (temp_log_dir, log_root) = match &args.kubelet_log_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)
@@ -1311,6 +3299,49 @@ async fn start_kubelet_node_proxy(
             (Some(td), path)
         }
     };
+    let (temp_exec_dir, exec_root, exec_attach) = if args.enable_exec_attach {
+        let (td, root) = match &args.kubelet_exec_root {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("create kubelet exec dir {}: {e}", dir.display()))?;
+                (None, dir.clone())
+            }
+            None => {
+                let td = tempfile::tempdir()
+                    .map_err(|e| format!("create temp kubelet exec dir: {e}"))?;
+                let path = td.path().to_path_buf();
+                (Some(td), path)
+            }
+        };
+        let mgr = Arc::new(ExecAttachManager::new(root.clone(), Arc::clone(pipeline)));
+        (td, Some(root), Some(mgr))
+    } else {
+        (None, None, None)
+    };
+    Ok(KubeletDirs {
+        temp_log_dir,
+        log_root,
+        temp_exec_dir,
+        exec_root,
+        exec_attach,
+    })
+}
+
+async fn start_kubelet_node_proxy(
+    args: &Args,
+    pipeline: &Arc<ApiPipeline<MvccCacher>>,
+    ca_der: &[u8],
+    kubelet_serving: Option<SignedCertificate>,
+    kubelet_spdy_serving: Option<SignedCertificate>,
+    kubelet_client: Option<SignedCertificate>,
+) -> Result<KubeletRig, String> {
+    let KubeletDirs {
+        temp_log_dir,
+        log_root,
+        temp_exec_dir,
+        exec_root,
+        exec_attach,
+    } = prepare_kubelet_dirs(args, pipeline)?;
     let kubelet_serving =
         kubelet_serving.ok_or_else(|| "missing kubelet serving cert".to_owned())?;
     let kubelet_client = kubelet_client.ok_or_else(|| "missing kubelet client cert".to_owned())?;
@@ -1320,42 +3351,78 @@ async fn start_kubelet_node_proxy(
         AuthenticatorChain::new().with_x509(Arc::new(X509Authenticator::new(kubelet_ca_bundle)));
     let kubelet_lookup: Arc<dyn rk_authn::BoundObjectLookup> =
         Arc::new(InMemoryBoundObjectStore::new());
-    let kauthn = Arc::new(KubeletAuthn::new(Arc::new(kubelet_chain), kubelet_lookup));
-    let kauthz = Arc::new(AuthzAdapter::new(Arc::new(PrivilegedGroups::new(vec![
-        "system:masters".to_owned(),
-    ]))));
-    let backend = Arc::new(CriLogBackend {
+    let kauthn: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator> =
+        Arc::new(KubeletAuthn::new(Arc::new(kubelet_chain), kubelet_lookup));
+    let kauthz: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer> =
+        Arc::new(AuthzAdapter::new(Arc::new(PrivilegedGroups::new(vec![
+            "system:masters".to_owned(),
+        ]))));
+    let backend: Arc<dyn StreamingBackend> = Arc::new(HarnessStreamingBackend {
         log_root: log_root.clone(),
+        exec_attach: exec_attach.clone(),
         port_map: Arc::new(args.pod_backend_ports.clone()),
     });
-    let handle = KubeletServer::new(
-        args.kubelet_node_name.clone(),
-        TlsMaterial {
-            cert_chain: vec![CertificateDer::from(kubelet_serving.cert_der)],
-            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                kubelet_serving.key_pkcs8_der.to_vec(),
-            )),
-            client_ca: vec![CertificateDer::from(ca_der.to_vec())],
-        },
-        kauthn,
-        kauthz,
-        backend,
-    )
-    .map_err(|e| format!("build KubeletServer: {e}"))?
-    .with_limits(ServerLimits {
+    let kubelet_requests: KubeletRequestLog = Arc::new(Mutex::new(KubeletRequestRing::new()));
+    let kobs_log = Arc::clone(&kubelet_requests);
+    let upgrade_observer: rk_kubelet_streaming::UpgradeObserver = Arc::new(move |rec| {
+        kobs_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(rec.clone());
+    });
+    let limits = ServerLimits {
         log_poll_interval: Duration::from_millis(args.kubelet_log_poll_ms.max(1)),
         ..ServerLimits::default()
-    })
-    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-    .await
-    .map_err(|e| format!("bind KubeletServer: {e}"))?;
+    };
+    let handle = bind_kubelet_listener(
+        &args.kubelet_node_name,
+        kubelet_serving,
+        ca_der,
+        Arc::clone(&kauthn),
+        Arc::clone(&kauthz),
+        Arc::clone(&backend),
+        limits,
+        true,
+        Arc::clone(&upgrade_observer),
+    )
+    .await?;
     let kubelet_port = handle.local_addr().port();
     Box::pin(seed_kubelet_node(
         pipeline,
         &args.kubelet_node_name,
         kubelet_port,
+        true,
     ))
     .await?;
+
+    let (spdy_handle, spdy_kubelet_url, spdy_kubelet_port, spdy_kubelet_node) =
+        if let Some(spdy_node) = &args.kubelet_spdy_node_name {
+            let spdy_serving = kubelet_spdy_serving
+                .ok_or_else(|| "missing spdy kubelet serving cert".to_owned())?;
+            let sh = bind_kubelet_listener(
+                spdy_node,
+                spdy_serving,
+                ca_der,
+                kauthn,
+                kauthz,
+                backend,
+                limits,
+                false,
+                upgrade_observer,
+            )
+            .await?;
+            let spdy_port = sh.local_addr().port();
+            Box::pin(seed_kubelet_node(pipeline, spdy_node, spdy_port, false)).await?;
+            (
+                Some(sh),
+                Some(format!("https://127.0.0.1:{spdy_port}")),
+                Some(spdy_port),
+                Some(spdy_node.clone()),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
     let node_proxy = Arc::new(
         NodeProxy::new(NodeProxyConfig {
             kubelet: KubeletClientConfig {
@@ -1374,11 +3441,77 @@ async fn start_kubelet_node_proxy(
     );
     Ok(KubeletRig {
         _temp_log_dir: temp_log_dir,
+        _temp_exec_dir: temp_exec_dir,
         handle,
+        spdy_handle,
         node_proxy,
+        exec_attach,
+        kubelet_requests,
         kubelet_url: format!("https://127.0.0.1:{kubelet_port}"),
+        kubelet_port,
+        spdy_kubelet_url,
+        spdy_kubelet_port,
+        spdy_kubelet_node,
         log_root,
+        exec_root,
     })
+}
+
+async fn run_admin_loop_until<F>(
+    admin_listener: TcpListener,
+    pipeline: &ApiPipeline<MvccCacher>,
+    requests: &RequestLog,
+    kubelet_requests: Option<&KubeletRequestLog>,
+    rbac_store: Option<&SnapshotStore>,
+    shutdown: F,
+) where
+    F: Future<Output = ()>,
+{
+    let serve_admin = async {
+        while let Ok((stream, _)) = admin_listener.accept().await {
+            if handle_admin_conn(stream, pipeline, requests, kubelet_requests, rbac_store).await {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = shutdown => {}
+        () = serve_admin => {}
+    }
+}
+
+async fn run_admin_loop(
+    admin_listener: TcpListener,
+    pipeline: &ApiPipeline<MvccCacher>,
+    requests: &RequestLog,
+    kubelet_requests: Option<&KubeletRequestLog>,
+    rbac_store: Option<&SnapshotStore>,
+) -> Result<(), String> {
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| format!("install SIGINT handler: {e}"))?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("install SIGTERM handler: {e}"))?;
+
+    let signal_fut = async {
+        tokio::select! {
+            biased;
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+    };
+
+    run_admin_loop_until(
+        admin_listener,
+        pipeline,
+        requests,
+        kubelet_requests,
+        rbac_store,
+        signal_fut,
+    )
+    .await;
+    Ok(())
 }
 
 fn maybe_enable_crds(pipeline: ApiPipeline<MvccCacher>) -> ApiPipeline<MvccCacher> {
@@ -1388,6 +3521,42 @@ fn maybe_enable_crds(pipeline: ApiPipeline<MvccCacher>) -> ApiPipeline<MvccCache
         pipeline.with_crds()
     } else {
         pipeline
+    }
+}
+
+fn attach_kubelet_ready_fields(ready_obj: &mut serde_json::Value, args: &Args, rig: &KubeletRig) {
+    ready_obj["kubelet_url"] = serde_json::json!(rig.kubelet_url);
+    ready_obj["kubelet_port"] = serde_json::json!(rig.kubelet_port);
+    ready_obj["kubelet_node"] = serde_json::json!(args.kubelet_node_name);
+    ready_obj["kubelet_log_dir"] = serde_json::json!(rig.log_root.display().to_string());
+    if !args.pod_backend_ports.is_empty() {
+        ready_obj["pod_backend_ports"] = serde_json::json!(args.pod_backend_ports);
+    }
+    if let Some(exec_root) = &rig.exec_root {
+        ready_obj["kubelet_exec_root"] = serde_json::json!(exec_root.display().to_string());
+        ready_obj["exec_mount_namespace"] = serde_json::json!(kernel_jail_available());
+    }
+    if let (Some(url), Some(port), Some(node)) = (
+        &rig.spdy_kubelet_url,
+        rig.spdy_kubelet_port,
+        &rig.spdy_kubelet_node,
+    ) {
+        ready_obj["spdy_kubelet_url"] = serde_json::json!(url);
+        ready_obj["spdy_kubelet_port"] = serde_json::json!(port);
+        ready_obj["spdy_kubelet_node"] = serde_json::json!(node);
+    }
+}
+
+async fn shutdown_kubelet_rig(kubelet_rig: Option<KubeletRig>) {
+    let Some(rig) = kubelet_rig else {
+        return;
+    };
+    rig.handle.shutdown().await;
+    if let Some(spdy_handle) = rig.spdy_handle {
+        spdy_handle.shutdown().await;
+    }
+    if let Some(mgr) = rig.exec_attach {
+        mgr.shutdown();
     }
 }
 
@@ -1478,6 +3647,7 @@ async fn run_harness(
                 &pipeline,
                 &material.ca_der,
                 material.kubelet_serving,
+                material.kubelet_spdy_serving,
                 material.kubelet_client,
             ))
             .await?,
@@ -1516,30 +3686,34 @@ async fn run_harness(
         ready_obj["readonly_kubeconfig"] = serde_json::json!(ro_path.display().to_string());
     }
     if let Some(rig) = &kubelet_rig {
-        ready_obj["kubelet_url"] = serde_json::json!(rig.kubelet_url);
-        ready_obj["kubelet_node"] = serde_json::json!(args.kubelet_node_name);
-        ready_obj["kubelet_log_dir"] = serde_json::json!(rig.log_root.display().to_string());
-        if !args.pod_backend_ports.is_empty() {
-            ready_obj["pod_backend_ports"] = serde_json::json!(args.pod_backend_ports);
-        }
+        attach_kubelet_ready_fields(&mut ready_obj, &args, rig);
     }
     let mut out = io::stdout().lock();
     writeln!(out, "READY {ready_obj}").map_err(|e| format!("write stdout: {e}"))?;
     out.flush().map_err(|e| format!("flush stdout: {e}"))?;
     drop(out);
 
-    while let Ok((stream, _)) = admin_listener.accept().await {
-        if handle_admin_conn(stream, &pipeline, &requests, rbac_store.as_deref()).await {
-            break;
+    let kubelet_requests = kubelet_rig
+        .as_ref()
+        .map(|rig| Arc::clone(&rig.kubelet_requests));
+    run_admin_loop(
+        admin_listener,
+        &pipeline,
+        &requests,
+        kubelet_requests.as_ref(),
+        rbac_store.as_deref(),
+    )
+    .await?;
+
+    if let Some(rig) = &kubelet_rig {
+        if let Some(mgr) = &rig.exec_attach {
+            mgr.shutdown();
         }
     }
-
     let shutdown_errors =
         shutdown_sim_and_controllers(sim_shutdown_tx, sim_task, controller_handle).await;
     server.shutdown().await;
-    if let Some(rig) = kubelet_rig {
-        rig.handle.shutdown().await;
-    }
+    shutdown_kubelet_rig(kubelet_rig).await;
     if !shutdown_errors.is_empty() {
         return Err(shutdown_errors.join("; "));
     }
@@ -1561,11 +3735,12 @@ fn main() -> Result<(), String> {
         args.readonly_kubeconfig.as_deref(),
         args.enable_node_proxy
             .then_some(args.kubelet_node_name.as_str()),
+        args.kubelet_spdy_node_name.as_deref(),
     )?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
-        .max_blocking_threads(8)
+        .max_blocking_threads(32)
         .enable_all()
         .build()
         .map_err(|e| format!("build tokio runtime: {e}"))?;
@@ -1667,7 +3842,7 @@ mod tests {
         let reqs_srv = Arc::clone(&requests);
         let srv = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            handle_admin_conn(stream, &pipe_srv, &reqs_srv, Some(store_srv.as_ref())).await
+            handle_admin_conn(stream, &pipe_srv, &reqs_srv, None, Some(store_srv.as_ref())).await
         });
 
         let mut client = TcpStream::connect(addr).await.expect("connect");
@@ -1687,5 +3862,1428 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(body).expect("json");
         assert!(v["generation"].as_u64().unwrap_or(0) >= 1, "{v}");
         assert!(v["revision"].as_u64().unwrap_or(0) >= 1, "{v}");
+    }
+
+    #[test]
+    fn resolve_executable_stays_within_container_root() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let cdir = td.path().join("ctr");
+        std::fs::create_dir_all(cdir.join("tmp")).expect("mkdir");
+        let tool = cdir.join("my-tool");
+        std::fs::write(&tool, "#!/bin/sh\necho ok\n").expect("write");
+        let mut perms = std::fs::metadata(&tool).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tool, perms).expect("chmod");
+
+        // Relative executable resolves against `cdir`, not harness CWD.
+        assert_eq!(resolve_executable("./my-tool", &cdir), Some(tool.clone()));
+        assert_eq!(resolve_executable("./missing-tool", &cdir), None);
+        assert_eq!(resolve_executable("../escape", &cdir), None);
+        assert_eq!(resolve_executable("/no/such/binary", &cdir), None);
+    }
+
+    fn jail_test_target() -> ContainerRef {
+        ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "p".to_owned(),
+                uid: None,
+            },
+            container: "main".to_owned(),
+        }
+    }
+
+    /// Canonical temp layout for kernel-jail tests: `root/ctr` (container dir,
+    /// `/work`), `root/stage` (staging mountpoint), and host-only siblings.
+    struct JailFixture {
+        _td: tempfile::TempDir,
+        root: PathBuf,
+        cdir: PathBuf,
+        stage: PathBuf,
+    }
+
+    impl JailFixture {
+        fn new() -> Self {
+            let td = tempfile::tempdir().expect("tempdir");
+            let root = std::fs::canonicalize(td.path()).expect("canonicalize");
+            let cdir = root.join("ctr");
+            let stage = root.join("stage");
+            std::fs::create_dir_all(cdir.join("tmp")).expect("mkdir cdir/tmp");
+            std::fs::create_dir_all(&stage).expect("mkdir stage");
+            Self {
+                _td: td,
+                root,
+                cdir,
+                stage,
+            }
+        }
+
+        fn cmd(&self, prog: &str, args: &[&str], tty: bool) -> Command {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            build_jail_command(
+                prog,
+                &args,
+                &self.cdir,
+                &self.stage,
+                &jail_test_target(),
+                tty,
+            )
+            .expect("jail command")
+        }
+
+        fn sh(&self, script: &str) -> std::process::Output {
+            self.cmd("sh", &["-c", script], false)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run jail")
+        }
+    }
+
+    /// Returns `true` when the real kernel jail is available. Otherwise proves
+    /// exec FAILS CLOSED (no host fallback) and returns `false`, unless
+    /// `RK_REQUIRE_KERNEL_JAIL` is set, which makes unavailability a failure.
+    fn kernel_jail_or_fail_closed() -> bool {
+        if kernel_jail_available() {
+            return true;
+        }
+        assert!(
+            std::env::var_os("RK_REQUIRE_KERNEL_JAIL").is_none(),
+            "RK_REQUIRE_KERNEL_JAIL is set but the kernel jail is unavailable"
+        );
+        let fx = JailFixture::new();
+        let err = build_jail_command(
+            "sh",
+            &["-c".to_owned(), "true".to_owned()],
+            &fx.cdir,
+            &fx.stage,
+            &jail_test_target(),
+            false,
+        )
+        .expect_err("exec must fail closed without the kernel jail");
+        assert!(
+            (err.message().contains("unconfined") && err.message().contains("unshare"))
+                || err.message().contains("uid/gid 0"),
+            "unexpected fail-closed error: {}",
+            err.message()
+        );
+        eprintln!("SKIP: kernel jail unavailable on this host; verified fail-closed");
+        false
+    }
+
+    fn status_field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':').map(str::trim))
+    }
+
+    #[test]
+    fn kernel_jail_denies_host_escapes_while_sh_tar_cat_work() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let fx = JailFixture::new();
+        let secret = fx.root.join("host-secret.txt");
+        std::fs::write(&secret, "TOPSECRET\n").expect("write secret");
+
+        // `../escape.txt` (relative) and `/var/tmp/...` / `/etc/...` (absolute) are denied.
+        let rel = fx.sh("echo x > ../escape.txt");
+        assert!(
+            !rel.status.success(),
+            "../escape.txt unexpectedly succeeded"
+        );
+        assert!(!fx.root.join("escape.txt").exists(), "../escape.txt leaked");
+        let var_probe = format!("rk-jail-var-tmp-escape-{}", std::process::id());
+        let abs = fx.sh(&format!("echo x > /var/tmp/{var_probe}"));
+        assert!(
+            !abs.status.success(),
+            "/var/tmp escape unexpectedly succeeded"
+        );
+        assert!(
+            !Path::new("/var/tmp").join(&var_probe).exists(),
+            "/var/tmp escape leaked onto the host"
+        );
+        let etc = fx.sh("echo x > /etc/rk-jail-escape");
+        assert!(!etc.status.success(), "/etc write unexpectedly succeeded");
+
+        // Host files outside `/work` and `/tmp` are unreachable for `cat` and `tar`.
+        let secret_s = secret.to_string_lossy().into_owned();
+        let cat_secret = fx.sh(&format!("cat {secret_s}"));
+        assert!(!cat_secret.status.success(), "cat of host file succeeded");
+        assert!(!String::from_utf8_lossy(&cat_secret.stdout).contains("TOPSECRET"));
+        let tar_secret = fx.sh(&format!("tar -cf - {secret_s} | tar -xOf -"));
+        assert!(
+            !String::from_utf8_lossy(&tar_secret.stdout).contains("TOPSECRET"),
+            "tar exfiltrated a host file"
+        );
+
+        // `sh -c`, `tar` and `cat` work inside `/work` and `/tmp`.
+        let ok = fx.sh("echo ok-cwd > ./ok.txt && echo ok-tmp > /tmp/ok.txt && \
+             printf tar-data > /tmp/in.txt && tar -cf - -C /tmp in.txt | tar -xf - -C /work && \
+             cat /work/in.txt");
+        assert!(
+            ok.status.success(),
+            "in-jail sh/tar/cat failed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&ok.stdout), "tar-data");
+        let read = |p: PathBuf| std::fs::read_to_string(p).expect("read").trim().to_owned();
+        assert_eq!(read(fx.cdir.join("ok.txt")), "ok-cwd");
+        assert_eq!(read(fx.cdir.join("tmp").join("ok.txt")), "ok-tmp");
+        assert_eq!(read(fx.cdir.join("in.txt")), "tar-data");
+
+        // A container-local `./rel-tool` runs with cwd `/work` and its `/tmp`
+        // write lands in `cdir/tmp`, never the host `/tmp`.
+        let probe = format!("rk-jail-rel-probe-{}", std::process::id());
+        let tool = fx.cdir.join("rel-tool");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\necho \"ok:$TMPDIR\"\necho hi > /tmp/{probe}\n"),
+        )
+        .expect("write rel-tool");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let rel_out = fx
+            .cmd("./rel-tool", &[], false)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rel-tool");
+        assert!(
+            rel_out.status.success() && rel_out.stderr.is_empty(),
+            "rel-tool failed: status={} stderr={}",
+            rel_out.status,
+            String::from_utf8_lossy(&rel_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&rel_out.stdout).trim(), "ok:/tmp");
+        assert!(fx.cdir.join("tmp").join(&probe).is_file());
+        assert!(
+            !Path::new("/tmp").join(&probe).exists(),
+            "rel-tool wrote host /tmp"
+        );
+
+        // Concurrent jails share the staging mountpoint without colliding.
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let mut c = fx.cmd(
+                    "sh",
+                    &["-c", &format!("echo c{i} > /tmp/conc-{i}.txt")],
+                    false,
+                );
+                c.stdin(Stdio::null())
+                    .spawn()
+                    .expect("spawn concurrent jail")
+            })
+            .collect();
+        for (i, mut h) in handles.into_iter().enumerate() {
+            assert!(
+                h.wait().expect("wait").success(),
+                "concurrent jail {i} failed"
+            );
+            assert_eq!(
+                read(fx.cdir.join("tmp").join(format!("conc-{i}.txt"))),
+                format!("c{i}")
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_jail_has_private_proc_and_drops_all_capabilities() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let fx = JailFixture::new();
+        let out = fx.sh(
+            "cat /proc/self/status; echo '--- pids'; ls /proc; echo '--- init'; \
+             tr '\\0' ' ' < /proc/1/cmdline; echo; echo '--- mount'; \
+             if mount -t tmpfs rk /tmp 2>/dev/null; then echo MOUNTED; else echo mount-denied; fi; \
+             if unshare -r -m umount -l /work/tmp 2>/dev/null; \
+             then echo NESTED-UNMOUNTED; else echo nested-denied; fi",
+        );
+        assert!(
+            out.status.success(),
+            "jail status probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (status, rest) = text.split_once("--- pids").expect("pids marker");
+        let (pids, rest) = rest.split_once("--- init").expect("init marker");
+        let (init, mount) = rest.split_once("--- mount").expect("mount marker");
+
+        for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+            let v = status_field(status, key).unwrap_or_else(|| panic!("{key} missing"));
+            assert!(
+                !v.is_empty() && v.bytes().all(|b| b == b'0'),
+                "{key} must be all-zero inside the jail, got {v:?}"
+            );
+        }
+        assert_eq!(status_field(status, "NoNewPrivs"), Some("1"));
+        let host_uid = rustix::process::getuid().as_raw().to_string();
+        assert_eq!(
+            status_field(status, "Uid").and_then(|v| v.split_whitespace().next()),
+            Some(host_uid.as_str()),
+            "payload must run as the identity-mapped harness uid"
+        );
+        for key in ["Uid", "Gid"] {
+            let ids: Vec<&str> = status_field(status, key)
+                .unwrap_or_else(|| panic!("{key} missing"))
+                .split_whitespace()
+                .collect();
+            assert!(
+                ids.len() == 4 && ids.iter().all(|v| *v != "0"),
+                "payload must never run with {key} 0 (real/eff/saved/fs), got {ids:?}"
+            );
+        }
+        assert_eq!(
+            status_field(status, "SigIgn"),
+            Some("0000000000000000"),
+            "payload must start with default signal dispositions"
+        );
+
+        let visible: Vec<u32> = pids
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        assert!(
+            !visible.is_empty() && visible.len() <= 8,
+            "private /proc must expose only the jail's own PIDs, got {visible:?}"
+        );
+        let host_pid = std::process::id();
+        assert!(
+            host_pid <= 8 || !visible.contains(&host_pid),
+            "host PID {host_pid} visible inside the jail: {visible:?}"
+        );
+        assert!(
+            init.contains("pivot_root"),
+            "PID 1 inside the jail must be the jail init, got {init:?}"
+        );
+        assert!(
+            mount.contains("mount-denied"),
+            "capability-less payload must not mount: {mount:?}"
+        );
+        assert!(
+            mount.contains("nested-denied"),
+            "nested user namespace must not unmount the locked /work/tmp pin: {mount:?}"
+        );
+    }
+
+    #[test]
+    fn kernel_jail_tmp_symlink_swap_cannot_redirect_tmp() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let fx = JailFixture::new();
+        let outside = fx.root.join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        // In-jail attack: `/work/tmp` is a pinned mountpoint and cannot be moved,
+        // removed, or replaced by a symlink.
+        let attack = fx.sh(&format!(
+            "mv /work/tmp /work/tmp.old 2>/dev/null && echo SWAPPED; \
+             rmdir /work/tmp 2>/dev/null && echo REMOVED; \
+             ln -sfn {} /work/tmp 2>/dev/null; echo done",
+            outside.display()
+        ));
+        let attack_out = String::from_utf8_lossy(&attack.stdout).into_owned();
+        assert!(
+            attack_out.contains("done")
+                && !attack_out.contains("SWAPPED")
+                && !attack_out.contains("REMOVED"),
+            "container replaced /work/tmp: {attack_out:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(fx.cdir.join("tmp")).is_ok_and(|m| m.file_type().is_dir()),
+            "cdir/tmp must remain a real directory"
+        );
+
+        // Strongest case: `cdir/tmp` IS a symlink to a host dir outside the
+        // container when the next exec starts (as if swapped while no jail ran).
+        std::fs::remove_dir_all(fx.cdir.join("tmp")).expect("rm tmp");
+        std::os::unix::fs::symlink(&outside, fx.cdir.join("tmp")).expect("symlink tmp");
+
+        // (a) The jail script itself refuses the symlinked source (fd-verified).
+        let mut raw_cmd = Command::new(ENV_BIN);
+        push_jail_argv(&mut raw_cmd, &fx.stage, &fx.cdir);
+        let raw = raw_cmd
+            .args(["sh", "-c", "echo pwned > /tmp/redirect-probe"])
+            .current_dir(&fx.cdir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run raw jail");
+        assert_eq!(
+            raw.status.code(),
+            Some(JAIL_REFUSED_EXIT),
+            "jail must refuse a symlinked /tmp source: stderr={}",
+            String::from_utf8_lossy(&raw.stderr)
+        );
+        assert!(!outside.join("redirect-probe").exists(), "/tmp redirected");
+
+        // (b) The harness path unlinks the symlink (never following it), recreates
+        // a real dir, and the exec's `/tmp` stays isolated from the symlink target.
+        let ok = fx.sh("echo isolated > /tmp/redirect-probe");
+        assert!(
+            ok.status.success(),
+            "exec after self-heal failed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert!(!outside.join("redirect-probe").exists(), "/tmp redirected");
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "symlink target was touched"
+        );
+        assert!(
+            std::fs::symlink_metadata(fx.cdir.join("tmp")).is_ok_and(|m| m.file_type().is_dir())
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.cdir.join("tmp").join("redirect-probe"))
+                .expect("read probe")
+                .trim(),
+            "isolated"
+        );
+    }
+
+    #[test]
+    fn status_proves_nonroot_fails_closed_on_any_root_id() {
+        let ok = "Name:\tx\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+        assert!(status_proves_nonroot(ok));
+        for bad in [
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+            "Uid:\t1000\t0\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n",
+            "Uid:\t1000\t1000\t1000\t0\nGid:\t1000\t1000\t1000\t1000\n",
+            "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t0\t1000\n",
+            "Uid:\t1000\t1000\t1000\t1000\n",
+            "Gid:\t1000\t1000\t1000\t1000\n",
+            "Uid:\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n",
+            "Uid:\tx\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n",
+            "",
+        ] {
+            assert!(!status_proves_nonroot(bad), "must fail closed on {bad:?}");
+        }
+        // This test process itself is never root on CI or dev hosts.
+        if !rustix::process::geteuid().is_root() {
+            assert!(refuse_root_harness("sh").is_ok());
+        }
+    }
+
+    /// Child half of [`kernel_jail_refuses_root_launched_harness`]: a no-op
+    /// unless re-executed by it as uid 0 inside `unshare --user --map-root-user`.
+    #[test]
+    fn root_launched_harness_child_probe() {
+        if std::env::var_os("RK_ROOT_LAUNCH_CHILD_PROBE").is_none() {
+            return;
+        }
+        assert!(
+            rustix::process::geteuid().is_root(),
+            "child probe must run as uid 0"
+        );
+        let fx = JailFixture::new();
+        let err = build_jail_command(
+            "sh",
+            &["-c".to_owned(), "echo ran > /work/ran".to_owned()],
+            &fx.cdir,
+            &fx.stage,
+            &jail_test_target(),
+            false,
+        )
+        .expect_err("a root-launched harness must refuse to build a jail command");
+        assert!(
+            err.message().contains("uid/gid 0"),
+            "unexpected root refusal: {}",
+            err.message()
+        );
+        assert!(!fx.cdir.join("ran").exists());
+        println!("RK-ROOT-LAUNCH-REFUSED");
+    }
+
+    #[test]
+    fn kernel_jail_refuses_root_launched_harness() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        // (a) Jail script: launched with effective uid 0 (root-mapped user
+        // namespace), `--map-current-user` would hand uid 0 to the payload.
+        let fx = JailFixture::new();
+        let mut raw = Command::new(UNSHARE_BIN);
+        raw.args(["--user", "--map-root-user", "--"]);
+        push_jail_argv(&mut raw, &fx.stage, &fx.cdir);
+        let out = raw
+            .args(["/bin/sh", "-c", "echo \"uid=$(id -u)\" > /work/root-probe"])
+            .current_dir(&fx.cdir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run jail as root-mapped launcher");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(JAIL_REFUSED_EXIT),
+            "jail must refuse a uid-0 launcher: stderr={stderr} probe={:?}",
+            std::fs::read_to_string(fx.cdir.join("root-probe")).ok()
+        );
+        assert!(stderr.contains("uid/gid 0"), "stderr={stderr}");
+        assert!(
+            !fx.cdir.join("root-probe").exists(),
+            "payload ran under a root launcher"
+        );
+
+        // (b) Harness: re-exec this test binary as uid 0 and prove
+        // `build_jail_command` refuses before spawning anything.
+        let exe = std::env::current_exe().expect("current_exe");
+        let child = Command::new(UNSHARE_BIN)
+            .args(["--user", "--map-root-user", "--"])
+            .arg(&exe)
+            .args([
+                "--exact",
+                "tests::root_launched_harness_child_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RK_ROOT_LAUNCH_CHILD_PROBE", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("re-exec test binary as uid 0");
+        let child_out = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && child_out.contains("RK-ROOT-LAUNCH-REFUSED"),
+            "root-launched harness did not refuse: status={} stdout={child_out} stderr={}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[test]
+    fn kernel_jail_pins_work_tmp_by_fd_identity_and_mountpoint() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let fx = JailFixture::new();
+        let out = fx.sh(
+            "stat -c %d:%i /work/tmp /tmp; if [ -L /work/tmp ]; then echo SYMLINK; fi; \
+             echo '--- mounts'; while read -r _ _ _ _ mp _; do echo \"$mp\"; done \
+             < /proc/self/mountinfo; echo '--- data'; \
+             echo via-work > /work/tmp/pin.txt && cat /tmp/pin.txt",
+        );
+        assert!(
+            out.status.success(),
+            "pin probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (ids, rest) = text.split_once("--- mounts").expect("mounts marker");
+        let (mounts, data) = rest.split_once("--- data").expect("data marker");
+        let ids: Vec<&str> = ids.lines().collect();
+        assert!(
+            ids.len() == 2 && ids.first() == ids.get(1),
+            "/work/tmp and /tmp must share (st_dev, st_ino): {ids:?}"
+        );
+        let mounts: Vec<&str> = mounts.lines().collect();
+        assert!(
+            mounts.contains(&"/work/tmp") && mounts.contains(&"/tmp"),
+            "/work/tmp and /tmp must both be mountpoints: {mounts:?}"
+        );
+        assert_eq!(data.trim(), "via-work");
+        assert_eq!(
+            std::fs::read_to_string(fx.cdir.join("tmp").join("pin.txt"))
+                .expect("read pin")
+                .trim(),
+            "via-work"
+        );
+    }
+
+    const WORK_TMP_RACE_SEAM: &str = "# rk-test-seam: work-tmp-race\n";
+    const PRE_PIVOT_SEAM: &str = "# rk-test-seam: pre-pivot\n";
+
+    #[test]
+    fn kernel_jail_work_tmp_swap_races_fail_closed() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        assert!(
+            KERNEL_JAIL_SCRIPT.contains(WORK_TMP_RACE_SEAM)
+                && KERNEL_JAIL_SCRIPT.contains(PRE_PIVOT_SEAM),
+            "jail script lost its /work/tmp pinning seams"
+        );
+        // (seam, injected race, expected refusal) — each simulates a concurrent
+        // writer to the container-writable backing dir swapping `tmp`.
+        let cases: [(&str, &str, &str); 5] = [
+            // After the O_PATH destination fd is verified, before the mount.
+            (
+                WORK_TMP_RACE_SEAM,
+                "os.rename(\"tmp\", \"tmp.real\", src_dir_fd=wfd, dst_dir_fd=wfd)\n\
+                 os.symlink(\"@OUTSIDE@\", \"tmp\", dir_fd=wfd)\n",
+                "/work/tmp pin",
+            ),
+            (
+                WORK_TMP_RACE_SEAM,
+                "os.rename(\"tmp\", \"tmp.real\", src_dir_fd=wfd, dst_dir_fd=wfd)\n\
+                 os.mkdir(\"tmp\", dir_fd=wfd)\n",
+                "/work/tmp pin",
+            ),
+            // After the pin, before `pivot_root`: only the post-pivot check sees it.
+            (
+                PRE_PIVOT_SEAM,
+                "umount \"$jail/work/tmp\"\nmv \"$jail/work/tmp\" \"$jail/work/tmp.real\"\n\
+                 ln -s \"@OUTSIDE@\" \"$jail/work/tmp\"\n",
+                "not the pinned",
+            ),
+            (
+                PRE_PIVOT_SEAM,
+                "umount \"$jail/work/tmp\"\nmv \"$jail/work/tmp\" \"$jail/work/tmp.real\"\n\
+                 mkdir \"$jail/work/tmp\"\n",
+                "not the pinned",
+            ),
+            // Same directory, but no longer a mountpoint (unpinned).
+            (
+                PRE_PIVOT_SEAM,
+                "umount \"$jail/work/tmp\"\n",
+                "not the pinned",
+            ),
+        ];
+        for (i, (seam, race, want)) in cases.iter().enumerate() {
+            let fx = JailFixture::new();
+            let outside = fx.root.join("outside");
+            std::fs::create_dir_all(&outside).expect("mkdir outside");
+            let race = race.replace("@OUTSIDE@", &outside.to_string_lossy());
+            let script = KERNEL_JAIL_SCRIPT.replace(seam, &race);
+            let mut cmd = Command::new(ENV_BIN);
+            push_jail_argv_with(&mut cmd, &fx.stage, &fx.cdir, &script);
+            let out = cmd
+                .args([
+                    "/bin/sh",
+                    "-c",
+                    "echo ran > /work/ran-probe; echo ran > /work/tmp/ran-probe",
+                ])
+                .current_dir(&fx.cdir)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run raced jail");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(JAIL_REFUSED_EXIT),
+                "case {i}: raced /work/tmp must fail closed: stderr={stderr}"
+            );
+            assert!(stderr.contains(want), "case {i}: stderr={stderr}");
+            assert!(
+                !fx.cdir.join("ran-probe").exists(),
+                "case {i}: payload ran with an unpinned /work/tmp"
+            );
+            assert!(
+                std::fs::read_dir(&outside)
+                    .expect("read outside")
+                    .next()
+                    .is_none(),
+                "case {i}: symlink target was touched"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_jail_stty_works_on_pty() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let fx = JailFixture::new();
+        let (master, slave) = open_pty().expect("pty");
+        let mut cmd = fx.cmd(
+            "sh",
+            &["-c", "stty -g >/dev/null && stty size && echo stty-ok"],
+            true,
+        );
+        cmd.stdin(Stdio::from(slave.try_clone().expect("dup")))
+            .stdout(Stdio::from(slave.try_clone().expect("dup")))
+            .stderr(Stdio::from(slave));
+        let mut child = cmd.spawn().expect("spawn tty jail");
+        drop(cmd);
+        let reader = std::thread::spawn(move || {
+            let mut f = File::from(master);
+            let mut out = Vec::new();
+            let mut buf = [0_u8; 1024];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => out.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let status = child.wait().expect("wait tty jail");
+        let out = reader.join().expect("reader");
+        assert!(
+            status.success(),
+            "tty stty failed: status={status} out={out:?}"
+        );
+        assert!(out.contains("stty-ok"), "unexpected tty output: {out:?}");
+    }
+
+    /// Live (non-zombie) host processes whose argv is exactly `argv`.
+    fn host_live_procs_with_argv(argv: &[&str]) -> Vec<i32> {
+        let want: Vec<u8> = argv.iter().flat_map(|a| a.bytes().chain([0])).collect();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+                let cmdline = std::fs::read(e.path().join("cmdline")).ok()?;
+                let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+                let state = stat
+                    .rsplit_once(')')?
+                    .1
+                    .split_whitespace()
+                    .next()?
+                    .to_owned();
+                (cmdline == want && state != "Z").then_some(pid)
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_exit_never_hangs_on_setsid_descendant_holding_stdio() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let sleep_arg = format!("{}", 6000 + std::process::id() % 1000);
+        let target = seed_attach_pod(
+            &pipeline,
+            "setsid-desc-att",
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!(
+                    "echo pre-exit-out; echo pre-exit-err >&2; \
+                     setsid sh -c 'exec sleep {sleep_arg}' & sleep 0.3; exit 0"
+                ),
+            ],
+        )
+        .await;
+        let mgr = Arc::new(ExecAttachManager::new(
+            td.path().to_path_buf(),
+            Arc::clone(&pipeline),
+        ));
+        let req = StreamRequest {
+            command: Vec::new(),
+            stdin: false,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+        let io = mgr.attach(&target, &req).await.expect("attach");
+        let ProcessStdio::Pipes {
+            stdout: Some(out_fd),
+            stderr: Some(err_fd),
+            ..
+        } = io.stdio
+        else {
+            panic!("expected stdout+stderr pipes");
+        };
+        let out_read = tokio::task::spawn_blocking(move || {
+            let mut s = String::new();
+            let _n = File::from(out_fd).read_to_string(&mut s);
+            s
+        });
+        let err_read = tokio::task::spawn_blocking(move || {
+            let mut s = String::new();
+            let _n = File::from(err_fd).read_to_string(&mut s);
+            s
+        });
+
+        let started = Instant::now();
+        let code = tokio::time::timeout(Duration::from_secs(2), io.exit)
+            .await
+            .expect("attach exit hung on a setsid() descendant holding stdout/stderr")
+            .expect("exit ok");
+        assert_eq!(code, 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let out_s = tokio::time::timeout(Duration::from_secs(2), out_read)
+            .await
+            .expect("stdout EOF hung")
+            .expect("join");
+        let err_s = tokio::time::timeout(Duration::from_secs(2), err_read)
+            .await
+            .expect("stderr EOF hung")
+            .expect("join");
+        assert_eq!(out_s, "pre-exit-out\n");
+        assert_eq!(err_s, "pre-exit-err\n");
+
+        assert!(
+            mgr.active_supervisors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "attach supervisor still tracked after exit resolved"
+        );
+        assert!(
+            mgr.containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "attach container slot leaked"
+        );
+        let leaked = host_live_procs_with_argv(&["sleep", &sleep_arg]);
+        assert!(leaked.is_empty(), "leaked setsid descendants: {leaked:?}");
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn process_group_supervisor_kills_descendants_before_reap_and_is_idempotent() {
+        let mut cmd = Command::new("/usr/bin/setsid");
+        cmd.args([
+            "--",
+            "sh",
+            "-c",
+            "sleep 30 >/dev/null 2>&1 & echo $!; exit 0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn");
+        let mut out = child.stdout.take().expect("stdout");
+        let sup = ProcessGroupSupervisor::new(child, true);
+        let mut buf = String::new();
+        out.read_to_string(&mut buf).expect("read");
+        let desc_pid: i32 = buf.trim().parse().expect("descendant pid");
+        let code = sup.wait_until_exit();
+        assert_eq!(code, 0);
+        // Descendant must be dead after supervisor reaps leader.
+        let alive = rustix::process::Pid::from_raw(desc_pid)
+            .is_some_and(|p| rustix::process::test_kill_process(p).is_ok());
+        assert!(!alive, "descendant {desc_pid} survived supervisor exit");
+        // Subsequent terminate_and_reap must be a safe no-op returning cached code.
+        assert_eq!(sup.terminate_and_reap(), 0);
+    }
+
+    async fn seed_attach_pod(
+        pipeline: &ApiPipeline<MvccCacher>,
+        name: &str,
+        command: Vec<String>,
+    ) -> ContainerRef {
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let _ns = pipeline
+            .create::<Namespace>(
+                "",
+                Namespace {
+                    metadata: ObjectMeta {
+                        name: "default".to_owned(),
+                        ..ObjectMeta::default()
+                    },
+                    ..Namespace::default()
+                },
+                &opts,
+            )
+            .await;
+        let mut pod = Pod::default();
+        pod.metadata.name = name.to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.restart_policy = "Always".to_owned();
+        pod.spec.dns_policy = "ClusterFirst".to_owned();
+        pod.spec.termination_grace_period_seconds = Some(30);
+        let mut ctr = rk_api_core::Container::default();
+        ctr.name = "main".to_owned();
+        ctr.image = "busybox".to_owned();
+        ctr.image_pull_policy = "IfNotPresent".to_owned();
+        ctr.termination_message_policy = "File".to_owned();
+        ctr.command = command;
+        ctr.stdin = true;
+        pod.spec.containers = Some(vec![ctr]);
+        pipeline
+            .create::<Pod>("default", pod, &opts)
+            .await
+            .expect("pod");
+        ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: name.to_owned(),
+                uid: None,
+            },
+            container: "main".to_owned(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_pipe_overflow_returns_explicit_error_never_silent_exit_zero() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(
+            &pipeline,
+            "overflow-att",
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "dd if=/dev/zero bs=65536 count=128 2>/dev/null; exit 0".to_owned(),
+            ],
+        )
+        .await;
+        let mgr = Arc::new(ExecAttachManager::new(
+            td.path().to_path_buf(),
+            Arc::clone(&pipeline),
+        ));
+        let req = StreamRequest {
+            command: Vec::new(),
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let io = mgr.attach(&target, &req).await.expect("attach");
+        let ProcessStdio::Pipes {
+            stdout: Some(out_fd),
+            ..
+        } = io.stdio
+        else {
+            panic!("expected stdout pipe");
+        };
+
+        // Intentionally do NOT read `out_fd` while the 8 MiB burst runs and overflows
+        // the bounded subscriber queue; wait until the container exits or overflow fires.
+        let exit_res = tokio::time::timeout(Duration::from_secs(10), io.exit)
+            .await
+            .expect("exit future must resolve promptly on overflow");
+        let err = exit_res.expect_err("overflowed slow subscriber must NEVER observe clean exit 0");
+        assert!(
+            err.message().contains("overflow"),
+            "expected overflow error, got: {}",
+            err.message()
+        );
+        // Draining after overflow must terminate promptly without hanging.
+        let drain = tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            let _ = File::from(out_fd).read_to_end(&mut buf);
+            buf.len()
+        });
+        let read_bytes = tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain timeout")
+            .expect("drain join");
+        assert!(
+            read_bytes < 8 * 1024 * 1024,
+            "expected truncated read before overflow, got {read_bytes} B"
+        );
+        mgr.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_pipe_detach_exits_writer_threads_immediately_on_quiet_container() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(
+            &pipeline,
+            "quiet-att",
+            vec!["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()],
+        )
+        .await;
+        let mgr = Arc::new(ExecAttachManager::new(
+            td.path().to_path_buf(),
+            Arc::clone(&pipeline),
+        ));
+        let req = StreamRequest {
+            command: Vec::new(),
+            stdin: false,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+
+        let first = mgr.attach(&target, &req).await.expect("first attach");
+        let pipe_state = {
+            let g = mgr
+                .containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match g.values().next() {
+                Some(ContainerSlot::Running(live)) => match &live.kind {
+                    LiveContainerKind::Pipes { state, .. } => Arc::clone(state),
+                    LiveContainerKind::Pty { .. } => panic!("expected pipe container"),
+                },
+                _ => panic!("expected running container"),
+            }
+        };
+        let active_writers = {
+            let g = pipe_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&g.active_writers)
+        };
+        assert_eq!(active_writers.load(Ordering::SeqCst), 2);
+        drop(first);
+
+        for iter in 0..5 {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while active_writers.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                active_writers.load(Ordering::SeqCst),
+                0,
+                "writer threads leaked after detach iteration {iter}"
+            );
+            {
+                let g = pipe_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert!(g.subs.is_empty(), "subs non-empty after detach {iter}");
+            }
+            if iter < 4 {
+                let io = mgr.attach(&target, &req).await.expect("reattach");
+                assert_eq!(active_writers.load(Ordering::SeqCst), 2);
+                drop(io);
+            }
+        }
+        mgr.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_pipe_early_stderr_eof_allows_late_reattach_clean_exit() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(
+            &pipeline,
+            "stderr-eof-att",
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "exec 2>&-; echo ready; while IFS= read -r l; do echo \"got:$l\"; [ \"$l\" = quit ] && exit 0; done"
+                    .to_owned(),
+            ],
+        )
+        .await;
+        let mgr = Arc::new(ExecAttachManager::new(
+            td.path().to_path_buf(),
+            Arc::clone(&pipeline),
+        ));
+        let req = StreamRequest {
+            command: Vec::new(),
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+
+        // Attach #1: observe stderr EOF while container stays alive, then detach.
+        let io1 = mgr.attach(&target, &req).await.expect("attach 1");
+        let ProcessStdio::Pipes {
+            stderr: Some(err1), ..
+        } = io1.stdio
+        else {
+            panic!("expected stderr pipe 1");
+        };
+        let err1_read = tokio::task::spawn_blocking(move || {
+            let mut s = Vec::new();
+            File::from(err1).read_to_end(&mut s).expect("read err1");
+            s
+        });
+        let err1_bytes = tokio::time::timeout(Duration::from_secs(5), err1_read)
+            .await
+            .expect("err1 EOF timeout")
+            .expect("err1 join");
+        assert!(err1_bytes.is_empty(), "expected empty stderr EOF");
+        drop(io1.exit);
+
+        // Wait briefly for `stderr_eof` to be recorded by the exiting stderr pump.
+        let pipe_state = {
+            let g = mgr
+                .containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match g.values().next() {
+                Some(ContainerSlot::Running(live)) => match &live.kind {
+                    LiveContainerKind::Pipes { state, .. } => Arc::clone(state),
+                    LiveContainerKind::Pty { .. } => panic!("expected pipe container"),
+                },
+                _ => panic!("expected running container"),
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pipe_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stderr_eof
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            pipe_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stderr_eof
+        );
+
+        // Attach #2 AFTER stderr pump exited: must receive an already-closed stderr pipe
+        // and complete cleanly with exit 0 once `quit` is sent.
+        let io2 = mgr.attach(&target, &req).await.expect("attach 2");
+        let ProcessStdio::Pipes {
+            stdin: Some(in2),
+            stdout: Some(out2),
+            stderr: Some(err2),
+        } = io2.stdio
+        else {
+            panic!("expected pipes 2");
+        };
+        let err2_read = tokio::task::spawn_blocking(move || {
+            let mut s = Vec::new();
+            File::from(err2).read_to_end(&mut s).expect("read err2");
+            s
+        });
+        let err2_bytes = tokio::time::timeout(Duration::from_secs(2), err2_read)
+            .await
+            .expect("late reattach stderr must immediately hit EOF, never hang")
+            .expect("err2 join");
+        assert!(err2_bytes.is_empty());
+
+        let mut w2 = File::from(in2);
+        w2.write_all(b"quit\n").expect("write quit");
+        w2.flush().expect("flush");
+        drop(w2);
+
+        let out2_read = tokio::task::spawn_blocking(move || {
+            let mut s = String::new();
+            File::from(out2).read_to_string(&mut s).expect("read out2");
+            s
+        });
+        let out2_str = tokio::time::timeout(Duration::from_secs(5), out2_read)
+            .await
+            .expect("out2 timeout")
+            .expect("out2 join");
+        assert!(out2_str.contains("got:quit"), "out2={out2_str:?}");
+
+        let code = tokio::time::timeout(Duration::from_secs(5), io2.exit)
+            .await
+            .expect("exit2 timeout")
+            .expect("exit2 ok");
+        assert_eq!(code, 0);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn admin_loop_interrupts_idle_connection_promptly_on_shutdown() {
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let requests: RequestLog = Arc::new(Mutex::new(RequestRing::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let p = Arc::clone(&pipeline);
+        let r = Arc::clone(&requests);
+        let loop_task = tokio::spawn(async move {
+            run_admin_loop_until(listener, &p, &r, None, None, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        // Open an idle TCP connection to the admin port and never send any bytes.
+        let _idle_conn = TcpStream::connect(addr).await.expect("connect");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let t0 = Instant::now();
+        shutdown_tx.send(()).expect("trigger shutdown");
+        tokio::time::timeout(Duration::from_secs(1), loop_task)
+            .await
+            .expect("admin loop hung on idle TCP connection")
+            .expect("join");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "shutdown took too long with idle admin conn: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_attach_atomically_shares_single_container_process() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(
+            &pipeline,
+            "concurrent-att",
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "while IFS= read -r l; do echo \"pid=$$:$l\"; [ \"$l\" = quit ] && exit 0; done"
+                    .to_owned(),
+            ],
+        )
+        .await;
+
+        let mut mgr_raw = ExecAttachManager::new(td.path().to_path_buf(), Arc::clone(&pipeline));
+        mgr_raw.reserve_race_barrier = Some(Arc::new((
+            tokio::sync::Barrier::new(2),
+            AtomicBool::new(true),
+            AtomicBool::new(true),
+        )));
+        let mgr = Arc::new(mgr_raw);
+        let req = StreamRequest {
+            command: Vec::new(),
+            stdin: true,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+
+        let m1 = Arc::clone(&mgr);
+        let t1 = target.clone();
+        let r1_req = req.clone();
+        let h1 = tokio::spawn(async move { m1.attach(&t1, &r1_req).await });
+
+        let m2 = Arc::clone(&mgr);
+        let t2 = target.clone();
+        let r2_req = req.clone();
+        let h2 = tokio::spawn(async move { m2.attach(&t2, &r2_req).await });
+
+        let (r1, r2) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(h1, h2) })
+                .await
+                .expect("synchronized concurrent attach timed out");
+        let io1 = r1.expect("join 1").expect("attach 1");
+        let io2 = r2.expect("join 2").expect("attach 2");
+        assert_eq!(
+            mgr.spawn_count.load(Ordering::SeqCst),
+            1,
+            "synchronized concurrent attachers must spawn exactly once"
+        );
+        let take_pipes = |stdio: ProcessStdio| match stdio {
+            ProcessStdio::Pipes {
+                stdin: Some(i),
+                stdout: Some(o),
+                ..
+            } => Some((i, o)),
+            _ => None,
+        };
+        let (in1, out1) = take_pipes(io1.stdio).expect("expected pipe stdio for attach 1");
+        let (_in2, out2) = take_pipes(io2.stdio).expect("expected pipe stdio for attach 2");
+        let mut w1 = File::from(in1);
+        w1.write_all(b"ping\nquit\n").expect("write");
+        w1.flush().expect("flush");
+        let mut s1 = String::new();
+        let mut s2 = String::new();
+        File::from(out1).read_to_string(&mut s1).expect("read 1");
+        File::from(out2).read_to_string(&mut s2).expect("read 2");
+        assert!(s1.contains("pid=") && s1.contains(":ping"), "s1={s1:?}");
+        assert_eq!(s1, s2, "concurrent attachers saw different processes");
+        assert_eq!(io1.exit.await.expect("exit 1"), 0);
+        assert_eq!(io2.exit.await.expect("exit 2"), 0);
+        mgr.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_pipe_delivers_all_final_bytes_before_exit_resolves() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(
+            &pipeline,
+            "final-bytes-att",
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "printf 'OUT-START-%04096d-OUT-END\\n' 7; printf 'ERR-START-%04096d-ERR-END\\n' 9 >&2; exit 0"
+                    .to_owned(),
+            ],
+        )
+        .await;
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut mgr_raw = ExecAttachManager::new(td.path().to_path_buf(), Arc::clone(&pipeline));
+        mgr_raw.pump_gate = Some(Arc::clone(&gate));
+        let mgr = Arc::new(mgr_raw);
+        let req = StreamRequest {
+            command: Vec::new(),
+            stdin: false,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+
+        let io = mgr.attach(&target, &req).await.expect("attach");
+        let ProcessStdio::Pipes {
+            stdout: Some(out_fd),
+            stderr: Some(err_fd),
+            ..
+        } = io.stdio
+        else {
+            panic!("expected stdout+stderr pipes");
+        };
+
+        // Wait until the child has ALREADY exited and been removed from `containers`,
+        // while BOTH output pumps are still blocked on `gate` with unread bytes in the OS pipe.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mgr
+            .containers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            mgr.containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "child should have exited while pumps were gated"
+        );
+
+        // ExitFuture MUST NOT resolve yet while output pumps have not reached EOF!
+        let mut exit_fut = io.exit;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut exit_fut)
+                .await
+                .is_err(),
+            "ExitFuture resolved BEFORE stdout/stderr pumps reached EOF!"
+        );
+
+        let out_read = tokio::task::spawn_blocking(move || {
+            let mut s = String::new();
+            File::from(out_fd).read_to_string(&mut s).expect("read out");
+            s
+        });
+        let err_read = tokio::task::spawn_blocking(move || {
+            let mut s = String::new();
+            File::from(err_fd).read_to_string(&mut s).expect("read err");
+            s
+        });
+
+        // Release both pumps: they must forward 100% of stdout + stderr BEFORE exit resolves.
+        {
+            let mut open = gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *open = true;
+            gate.1.notify_all();
+        }
+
+        let code = tokio::time::timeout(Duration::from_secs(5), exit_fut)
+            .await
+            .expect("exit timeout")
+            .expect("exit ok");
+        assert_eq!(code, 0);
+
+        let out_str = tokio::time::timeout(Duration::from_secs(5), out_read)
+            .await
+            .expect("out timeout")
+            .expect("out join");
+        let err_str = tokio::time::timeout(Duration::from_secs(5), err_read)
+            .await
+            .expect("err timeout")
+            .expect("err join");
+        assert!(
+            out_str.starts_with("OUT-START-") && out_str.trim_end().ends_with("-OUT-END"),
+            "lost stdout final bytes: len={} out={out_str:?}",
+            out_str.len()
+        );
+        assert!(
+            err_str.starts_with("ERR-START-") && err_str.trim_end().ends_with("-ERR-END"),
+            "lost stderr final bytes: len={} err={err_str:?}",
+            err_str.len()
+        );
+        mgr.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_pipe_stdin_setup_failure_cleans_up_subscriber_and_writers() {
+        if !kernel_jail_or_fail_closed() {
+            return;
+        }
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(
+            &pipeline,
+            "stdin-fail-att",
+            vec!["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()],
+        )
+        .await;
+        let mgr = Arc::new(ExecAttachManager::new(
+            td.path().to_path_buf(),
+            Arc::clone(&pipeline),
+        ));
+        let seed_req = StreamRequest {
+            command: Vec::new(),
+            stdin: false,
+            stdout: false,
+            stderr: false,
+            tty: false,
+        };
+        let _keep_alive = mgr.attach(&target, &seed_req).await.expect("seed attach");
+
+        let (pipe_state, exit_rx) = {
+            let g = mgr
+                .containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match g.values().next() {
+                Some(ContainerSlot::Running(live)) => match &live.kind {
+                    LiveContainerKind::Pipes { state, .. } => {
+                        (Arc::clone(state), live.exit_rx.clone())
+                    }
+                    LiveContainerKind::Pty { .. } => panic!("expected pipe container"),
+                },
+                _ => panic!("expected running container"),
+            }
+        };
+        let active_writers = {
+            let g = pipe_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&g.active_writers)
+        };
+        assert_eq!(active_writers.load(Ordering::SeqCst), 0);
+
+        let fail_req = StreamRequest {
+            command: Vec::new(),
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+        let res = ExecAttachManager::prepare_pipe_attach_with_stdin_pipe(
+            &pipe_state,
+            false,
+            &exit_rx,
+            &fail_req,
+            || Err(io::Error::other("injected stdin pipe failure")),
+        );
+        assert!(res.is_err(), "expected injected stdin pipe failure");
+
+        // Subscriber MUST already be removed by SubscriberGuard on early `?` return.
+        {
+            let g = pipe_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                g.subs.is_empty(),
+                "subscriber leaked after stdin pipe setup failure"
+            );
+        }
+        // Both spawned writer threads MUST exit promptly without leaking.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while active_writers.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            active_writers.load(Ordering::SeqCst),
+            0,
+            "writer threads leaked after stdin pipe setup failure"
+        );
+        mgr.shutdown();
     }
 }

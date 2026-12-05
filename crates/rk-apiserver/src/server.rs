@@ -198,15 +198,16 @@ pub struct ObservedImpersonation {
     pub groups: Vec<String>,
 }
 
-/// Upgrade handshake metadata captured by [`ObservedRequest`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// HTTP upgrade headers observed on one handled request/response (allocated
+/// only when an `Upgrade` header is present on the request or response).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObservedUpgrade {
     /// Request `Upgrade` header (`""` when absent).
     pub request_upgrade: String,
     /// Response `Upgrade` header (`""` when absent).
     pub response_upgrade: String,
-    /// Negotiated response `Sec-WebSocket-Protocol` or
-    /// `X-Stream-Protocol-Version` header (`""` when absent).
+    /// Negotiated response subprotocol (`Sec-WebSocket-Protocol` or
+    /// `X-Stream-Protocol-Version`, `""` when absent).
     pub protocol: String,
 }
 
@@ -241,7 +242,7 @@ pub struct ObservedRequest {
     pub cache_control: String,
     /// Impersonation headers when present (`None` on ordinary requests).
     pub impersonation: Option<Box<ObservedImpersonation>>,
-    /// Upgrade handshake metadata when `Upgrade` is present (`None` on ordinary requests).
+    /// Upgrade headers when present (`None` on ordinary non-upgrade requests).
     pub upgrade: Option<Box<ObservedUpgrade>>,
 }
 
@@ -762,7 +763,7 @@ where
                 .then(|| Box::new(ObservedImpersonation { user, uid, groups }))
         })
         .flatten();
-    let req_upgrade = if shared.observer.is_some() {
+    let request_upgrade = if shared.observer.is_some() {
         header(&req, http::header::UPGRADE).to_owned()
     } else {
         String::new()
@@ -779,21 +780,30 @@ where
     };
     let (resp, dry_run) = handle_request(&shared, &certs, req, &meta).await;
     if let (Some(obs), Some(method_str)) = (&shared.observer, observed_method) {
-        let resp_upgrade = resp_header(&resp, http::header::UPGRADE);
-        let upgrade = (!req_upgrade.is_empty() || !resp_upgrade.is_empty()).then(|| {
-            let protocol = resp
-                .headers()
-                .get("sec-websocket-protocol")
-                .or_else(|| resp.headers().get("x-stream-protocol-version"))
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_owned();
-            Box::new(ObservedUpgrade {
-                request_upgrade: req_upgrade,
-                response_upgrade: resp_upgrade,
-                protocol,
-            })
-        });
+        let response_upgrade = resp_header(&resp, http::header::UPGRADE);
+        let protocol = {
+            let ws = resp_header(
+                &resp,
+                http::header::HeaderName::from_static("sec-websocket-protocol"),
+            );
+            if ws.is_empty() {
+                resp_header(
+                    &resp,
+                    http::header::HeaderName::from_static("x-stream-protocol-version"),
+                )
+            } else {
+                ws
+            }
+        };
+        let upgrade =
+            (!request_upgrade.is_empty() || !response_upgrade.is_empty() || !protocol.is_empty())
+                .then(|| {
+                    Box::new(ObservedUpgrade {
+                        request_upgrade,
+                        response_upgrade,
+                        protocol,
+                    })
+                });
         obs(&ObservedRequest {
             method: method_str,
             target,

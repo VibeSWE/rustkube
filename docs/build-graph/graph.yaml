@@ -1594,7 +1594,7 @@
   title: kubectl exec -it, attach, cp
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-logs
   soft_after: []
