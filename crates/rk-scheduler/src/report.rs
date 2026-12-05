@@ -281,18 +281,33 @@ pub fn bind_error_is_ambiguous(e: &ClientError) -> bool {
 pub enum BindVerdict {
     /// The pod (same UID) is bound to the chosen node: the bind landed.
     Bound,
-    /// Definitely not bound to the chosen node (unassigned, gone,
-    /// recreated, or bound elsewhere): forget the assumption.
+    /// Definitely not bound to the chosen node and never will be by this
+    /// request (gone, recreated, terminating / terminal, or bound
+    /// elsewhere): forget the assumption.
     NotBound,
-    /// Could not observe the pod: keep the assumption until the TTL.
+    /// Could not observe the pod, or the same UID is still pending (the
+    /// request may yet commit): keep the assumption until the TTL.
     Unknown,
 }
 
 /// Decides an ambiguous bind from a fresh `GET` of the pod (`None` = `404`).
+///
+/// If the same pod UID is still observed pending (`spec.nodeName` empty, not
+/// deleting, not terminal), the in-flight `pods/binding` request may still
+/// commit on the apiserver: classify as [`BindVerdict::Unknown`] so the bind
+/// ticket keeps reconciling rather than prematurely rolling back DRA claims.
 #[must_use]
 pub fn bind_verdict(observed: Option<&Pod>, uid: &str, node: &str) -> BindVerdict {
     match observed {
         Some(p) if p.metadata.uid == uid && p.spec.node_name == node => BindVerdict::Bound,
+        Some(p)
+            if p.metadata.uid == uid
+                && p.spec.node_name.is_empty()
+                && p.metadata.deletion_timestamp.is_none()
+                && !matches!(p.status.phase.as_str(), "Succeeded" | "Failed") =>
+        {
+            BindVerdict::Unknown
+        }
         _ => BindVerdict::NotBound,
     }
 }

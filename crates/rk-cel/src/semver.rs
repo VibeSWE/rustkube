@@ -83,7 +83,7 @@ impl SemVer {
             *slot = part.parse().ok()?;
             count += 1;
         }
-        if count == 0 {
+        if count == 0 || (!suffix.is_empty() && count != 3) {
             return None;
         }
         let [major, minor, patch] = nums;
@@ -269,6 +269,19 @@ mod tests {
         assert_eq!(
             SemVer::parse_normalized("v01.2").map(|v| v.to_string()),
             Some("1.2.0".to_owned())
+        );
+        // Normalized parsing requires all three numeric components when a
+        // prerelease (`-...`) or build (`+...`) suffix is present (upstream
+        // `blang/semver` / Kubernetes CEL `isSemver`).
+        assert!(!SemVer::is_valid("1.2-rc", true));
+        assert!(!SemVer::is_valid("1.2+build", true));
+        assert!(!SemVer::is_valid("v1-rc", true));
+        assert!(!SemVer::is_valid("v1+build", true));
+        assert!(SemVer::is_valid("1.2.3-rc", true));
+        assert!(SemVer::is_valid("1.2.3+build", true));
+        assert_eq!(
+            SemVer::parse_normalized("v01.02.03-rc.1+build").map(|v| v.to_string()),
+            Some("1.2.3-rc.1+build".to_owned())
         );
     }
 }

@@ -47,7 +47,7 @@ pub mod types {
     pub use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
     pub use rk_api_policy::PodDisruptionBudget;
     pub use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
-    pub use rk_api_resource::ResourceClaim;
+    pub use rk_api_resource::{DeviceClass, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
     pub use rk_api_scheduling::PriorityClass;
 }
 
@@ -1890,7 +1890,178 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
 // resource.k8s.io/v1 (opt-in)
 // ---------------------------------------------------------------------------
 
+const RESOURCE_CLAIM_MAX_RESERVED_FOR: usize = 256;
+const RESOURCE_CLAIM_MAX_ALLOCATION_RESULTS: usize = 32;
+
+fn is_lowercase_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+}
+
+/// Validates `resource.k8s.io/v1` `ResourceClaim` on create.
+pub fn validate_resource_claim(claim: &ResourceClaim) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &claim.metadata,
+        true,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    let reqs_path = FieldPath::new("spec").child("devices").child("requests");
+    if let Some(reqs) = claim.spec.devices.requests.as_deref() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, r) in reqs.iter().enumerate() {
+            let p = reqs_path.index(i);
+            if r.name.is_empty() {
+                errs.push(FieldError::required(&p.child("name"), "name is required"));
+            } else if !seen.insert(r.name.as_str()) {
+                errs.push(FieldError::duplicate(&p.child("name"), r.name.as_str()));
+            }
+            let has_exact = r.exactly.is_some();
+            let has_fa = !r.first_available.is_empty();
+            if has_exact && has_fa {
+                errs.push(FieldError::invalid(
+                    &p,
+                    "",
+                    "exactly and firstAvailable are mutually exclusive",
+                ));
+            } else if !has_exact && !has_fa {
+                errs.push(FieldError::required(
+                    &p,
+                    "exactly or firstAvailable is required",
+                ));
+            }
+            if let Some(ex) = r.exactly.as_deref() {
+                if ex.device_class_name.is_empty() {
+                    errs.push(FieldError::required(
+                        &p.child("exactly").child("deviceClassName"),
+                        "deviceClassName is required",
+                    ));
+                }
+            }
+            for (si, sub) in r.first_available.iter().enumerate() {
+                let sp = p.child("firstAvailable").index(si);
+                if sub.name.is_empty() {
+                    errs.push(FieldError::required(&sp.child("name"), "name is required"));
+                }
+                if sub.device_class_name.is_empty() {
+                    errs.push(FieldError::required(
+                        &sp.child("deviceClassName"),
+                        "deviceClassName is required",
+                    ));
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Validates `resource.k8s.io/v1` `ResourceClaim` on main UPDATE: `spec` is
+/// immutable (upstream `pkg/apis/resource/validation/validation.go`).
+pub fn validate_resource_claim_update(new: &ResourceClaim, old: &ResourceClaim) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if new.spec != old.spec {
+        errs.push(FieldError::immutable(&FieldPath::new("spec"), ""));
+    }
+    errs
+}
+
+/// Validates `resource.k8s.io/v1` `ResourceClaim` `/status` transitions:
+/// - `status.allocation` cannot be replaced/mutated in place while populated
+///   (must be deallocated first, and cannot be cleared while `reservedFor` is
+///   non-empty);
+/// - `status.reservedFor` requires an allocation, holds at most 256 consumers,
+///   and has no duplicate or empty UIDs;
+/// - `status.allocation.devices.results` holds at most 32 results and every
+///   populated `shareID` is a canonical lowercase UUID.
+pub fn validate_resource_claim_status_update(
+    new: &ResourceClaim,
+    old: &ResourceClaim,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let status_path = FieldPath::new("status");
+    let alloc_path = status_path.child("allocation");
+    let reserved_path = status_path.child("reservedFor");
+
+    match (
+        old.status.allocation.as_deref(),
+        new.status.allocation.as_deref(),
+    ) {
+        (Some(old_a), Some(new_a)) if old_a != new_a => {
+            errs.push(FieldError::invalid(
+                &alloc_path,
+                "",
+                "field is immutable once allocated; deallocate first",
+            ));
+        }
+        (Some(_), None) if !new.status.reserved_for.is_empty() => {
+            errs.push(FieldError::forbidden(
+                &alloc_path,
+                "cannot deallocate while reservedFor is non-empty",
+            ));
+        }
+        (None, None) if !new.status.reserved_for.is_empty() => {
+            errs.push(FieldError::forbidden(
+                &reserved_path,
+                "cannot reserve an unallocated ResourceClaim",
+            ));
+        }
+        _ => {}
+    }
+
+    if let Some(alloc) = new.status.allocation.as_deref() {
+        let results_path = alloc_path.child("devices").child("results");
+        if alloc.devices.results.len() > RESOURCE_CLAIM_MAX_ALLOCATION_RESULTS {
+            errs.push(FieldError::too_many(
+                &results_path,
+                i64::try_from(alloc.devices.results.len()).unwrap_or(i64::MAX),
+                i64::try_from(RESOURCE_CLAIM_MAX_ALLOCATION_RESULTS).unwrap_or(32),
+            ));
+        }
+        for (i, r) in alloc.devices.results.iter().enumerate() {
+            if let Some(sid) = r.share_id.as_deref() {
+                if !is_lowercase_uuid(sid) {
+                    errs.push(FieldError::invalid(
+                        &results_path.index(i).child("shareID"),
+                        sid,
+                        "must be a canonical lowercase UUID",
+                    ));
+                }
+            }
+        }
+    }
+
+    if new.status.reserved_for.len() > RESOURCE_CLAIM_MAX_RESERVED_FOR {
+        errs.push(FieldError::too_many(
+            &reserved_path,
+            i64::try_from(new.status.reserved_for.len()).unwrap_or(i64::MAX),
+            i64::try_from(RESOURCE_CLAIM_MAX_RESERVED_FOR).unwrap_or(256),
+        ));
+    }
+    let mut seen_uids = std::collections::BTreeSet::new();
+    for (i, c) in new.status.reserved_for.iter().enumerate() {
+        let uid_path = reserved_path.index(i).child("uid");
+        if c.uid.is_empty() {
+            errs.push(FieldError::required(&uid_path, "uid is required"));
+        } else if !seen_uids.insert(c.uid.as_str()) {
+            errs.push(FieldError::duplicate(&uid_path, c.uid.as_str()));
+        }
+    }
+
+    errs
+}
+
+api_kind!(DeviceClass, rk_api_resource::DeviceClassList, DEVICECLASSES {
+    default_table!();
+    spec_eq!();
+});
+
 api_kind!(ResourceClaim, rk_api_resource::ResourceClaimList, RESOURCECLAIMS {
+    validators!(validate_resource_claim, validate_resource_claim_update);
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -1911,6 +2082,23 @@ api_kind!(ResourceClaim, rk_api_resource::ResourceClaimList, RESOURCECLAIMS {
         &["metadata", "finalizers"],
         &["metadata", "ownerReferences"],
     ]);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_resource_claim_status_update(self, old)
+    }
+});
+
+api_kind!(
+    ResourceClaimTemplate,
+    rk_api_resource::ResourceClaimTemplateList,
+    RESOURCECLAIMTEMPLATES {
+    default_table!();
+    spec_eq!();
+});
+
+api_kind!(ResourceSlice, rk_api_resource::ResourceSliceList, RESOURCESLICES {
+    default_table!();
+    spec_eq!();
 });
 
 /// Labels of `meta` as a lookup closure for selector matching.

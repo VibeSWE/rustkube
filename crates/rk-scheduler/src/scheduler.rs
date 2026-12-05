@@ -53,6 +53,7 @@ use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1::Pod;
 use rk_api_meta::{Preconditions, Status};
+use rk_api_resource::ResourceClaim;
 use rk_client_api::{
     ClientError, CreateOptions, DeleteOptions, GetOptions, NamespaceScope, ObjectRef, PatchBody,
     PatchOptions, RequestContext, ResourceObject, RkClient, Subresource,
@@ -74,7 +75,7 @@ use tokio::task::JoinSet;
 use crate::defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 use crate::dra::{
     DraControllerState, DraCycleResources, DraEvent, DraFilter, DraKind, DraOptions,
-    DraPreBindPlan, bind_pod_dra, rollback_dra_claims,
+    DraPreBindPlan, DraUnresolvedWrite, bind_pod_dra, reread_unresolved_claim, rollback_dra_claims,
 };
 use crate::objects::{
     CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject, NamespaceObject,
@@ -314,6 +315,10 @@ pub struct PreemptRequest {
     pub key: Arc<str>,
     /// UID of the preemptor pod.
     pub uid: Arc<str>,
+    /// Unique monotonic preemption attempt id (distinguishes retries on the
+    /// same `(uid, node)` so a late `Cancelled` completion from an older
+    /// attempt never tears down a newer attempt's token or nomination).
+    pub attempt_id: u64,
     /// Preemptor pod as last observed.
     pub pod: Arc<PodObject>,
     /// Chosen nominated node name.
@@ -583,13 +588,16 @@ pub struct SchedulerCore<K: Clock> {
     /// updates until the informer observes the acknowledged patch.
     active_nominations: HashMap<Arc<str>, ActiveNomination>,
     /// Cancellation tokens of running preemptions (dropping one cancels).
-    preempt_tokens: HashMap<Arc<str>, (Arc<str>, watch::Sender<()>)>,
+    preempt_tokens: HashMap<Arc<str>, (Arc<str>, u64, watch::Sender<()>)>,
+    /// Monotonic preemption attempt id generator.
+    next_preempt_attempt: u64,
 }
 
 /// A nomination this scheduler made, pending informer confirmation.
 #[derive(Clone, Debug)]
 struct ActiveNomination {
     uid: Arc<str>,
+    attempt_id: u64,
     node: String,
     /// resourceVersion of the acknowledged nomination patch (`None` while
     /// the preemption runs).
@@ -631,6 +639,7 @@ impl<K: Clock> SchedulerCore<K> {
             dra_attempts: std::collections::BTreeMap::new(),
             active_nominations: HashMap::new(),
             preempt_tokens: HashMap::new(),
+            next_preempt_attempt: 0,
         }
     }
 
@@ -640,7 +649,7 @@ impl<K: Clock> SchedulerCore<K> {
         if self
             .preempt_tokens
             .get(key)
-            .is_some_and(|(u, _)| uid.is_none_or(|x| &**u == x))
+            .is_some_and(|(u, _, _)| uid.is_none_or(|x| &**u == x))
         {
             self.preempt_tokens.remove(key);
         }
@@ -673,19 +682,20 @@ impl<K: Clock> SchedulerCore<K> {
         &mut self,
         key: &str,
         uid: &str,
+        attempt_id: u64,
         node: &str,
         result: &PreemptionResult,
     ) {
         let ours = self
             .preempt_tokens
             .get(key)
-            .is_some_and(|(u, _)| &**u == uid);
+            .is_some_and(|(u, id, _)| &**u == uid && *id == attempt_id);
         let current = self
             .active_nominations
             .get(key)
-            .is_some_and(|a| &*a.uid == uid && a.node == node);
-        if ours && current {
-            // This run (not a superseded one) finished.
+            .is_some_and(|a| &*a.uid == uid && a.attempt_id == attempt_id && a.node == node);
+        if ours {
+            // Only remove this attempt's token, never a newer attempt's.
             self.preempt_tokens.remove(key);
         }
         if !current {
@@ -695,18 +705,22 @@ impl<K: Clock> SchedulerCore<K> {
             PreemptionResult::Nominated { ack_rv } => {
                 let observed = self
                     .pending
-                    .get(key)
-                    .filter(|p| p.0.metadata.uid == uid)
-                    .map(|p| {
+                    .get_key_value(key)
+                    .filter(|(_, p)| p.0.metadata.uid == uid)
+                    .map(|(k, p)| {
                         (
+                            Arc::clone(k),
+                            Arc::clone(p),
                             p.0.metadata.resource_version.parse::<u64>().unwrap_or(0),
-                            p.0.status.nominated_node_name == node,
                         )
                     });
                 let caught_up =
-                    matches!((observed, ack_rv), (Some((rv, true)), Some(ack)) if rv >= *ack);
+                    matches!((&observed, ack_rv), (Some((_, _, rv)), Some(ack)) if *rv >= *ack);
                 if caught_up || ack_rv.is_none() {
                     self.active_nominations.remove(key);
+                    if let Some((k, obj, _)) = observed {
+                        self.update_nomination(&k, &obj);
+                    }
                 } else if let Some(a) = self.active_nominations.get_mut(key) {
                     a.ack_rv = *ack_rv;
                 }
@@ -755,6 +769,36 @@ impl<K: Clock> SchedulerCore<K> {
     /// Number of DRA reservations whose bind has not completed yet.
     pub fn dra_attempts_in_flight(&self) -> usize {
         self.dra_attempts.len()
+    }
+
+    /// Drains the `ResourceClaim` `/status` writes a finished bind left
+    /// unresolved (no response, failed reconciliation `GET`): their
+    /// reservations stay charged until the driver re-reads each claim
+    /// ([`reread_unresolved_claim`]) and reports it to
+    /// [`Self::on_dra_reconciled`], or a newer claim watch event arrives.
+    pub fn take_dra_unresolved_writes(&mut self) -> Vec<DraUnresolvedWrite> {
+        self.dra
+            .as_mut()
+            .map(DraControllerState::take_unresolved_writes)
+            .unwrap_or_default()
+    }
+
+    /// Applies the re-read of `write`'s claim (`None` = `404`), establishing
+    /// the outcome of the unresolved write and waking pods waiting on
+    /// `Plugin::DynamicResources`. Returns `true` when the DRA state changed.
+    pub fn on_dra_reconciled(
+        &mut self,
+        write: &DraUnresolvedWrite,
+        observed: Option<&ResourceClaim>,
+    ) -> bool {
+        let changed = self
+            .dra
+            .as_mut()
+            .is_some_and(|d| d.reconcile_claim(write, observed));
+        if changed {
+            self.queue.on_event(ClusterEvent::RESOURCE_CLAIM_CHANGE);
+        }
+        changed
     }
 
     /// `VolumeBinding` state (`None` when the plugin is disabled).
@@ -1234,6 +1278,17 @@ impl<K: Clock> SchedulerCore<K> {
         self.update_nomination(&key, obj);
         let prev = self.pending.insert(Arc::clone(&key), Arc::clone(obj));
         let unchanged = prev.is_some_and(|p| scheduling_equal(&p.0, pod));
+        if !unchanged
+            && self
+                .preempt_tokens
+                .get(&key)
+                .is_some_and(|(u, _, _)| &**u == uid)
+        {
+            // A scheduling-relevant field changed (spec, labels,
+            // resourceClaimStatuses, ...): cancel the running preemption
+            // computed from the stale pod (dropping the token retires it).
+            self.preempt_tokens.remove(&key);
+        }
         if unchanged && self.queue.location(&key).is_some() {
             // Status-only update (e.g. the scheduler's own PodScheduled
             // patch): nothing a plugin reads changed — don't requeue.
@@ -1252,7 +1307,7 @@ impl<K: Clock> SchedulerCore<K> {
         let stale_preemption = self
             .preempt_tokens
             .get(key)
-            .map(|(u, _)| &**u != uid)
+            .map(|(u, _, _)| &**u != uid)
             .or_else(|| self.active_nominations.get(key).map(|a| &*a.uid != uid))
             .unwrap_or(false);
         if stale_preemption {
@@ -1785,16 +1840,19 @@ impl<K: Clock> SchedulerCore<K> {
         match outcome {
             PreemptionOutcome::Preempt(cand) => {
                 let uid: Arc<str> = Arc::from(&*info.uid);
+                self.next_preempt_attempt += 1;
+                let attempt_id = self.next_preempt_attempt;
                 // Supersede any running preemption of this pod; the new run
-                // gets a fresh cancellation token.
+                // gets a fresh cancellation token and unique attempt id.
                 self.preempt_tokens.remove(&key);
                 let (tx, rx) = watch::channel(());
                 self.preempt_tokens
-                    .insert(Arc::clone(&key), (Arc::clone(&uid), tx));
+                    .insert(Arc::clone(&key), (Arc::clone(&uid), attempt_id, tx));
                 self.active_nominations.insert(
                     Arc::clone(&key),
                     ActiveNomination {
                         uid: Arc::clone(&uid),
+                        attempt_id,
                         node: cand.node_name.clone(),
                         ack_rv: None,
                     },
@@ -1819,6 +1877,7 @@ impl<K: Clock> SchedulerCore<K> {
                 CycleOutcome::Preempt(PreemptRequest {
                     key,
                     uid,
+                    attempt_id,
                     pod: obj,
                     nominated_node: cand.node_name,
                     victims: cand.victims,
@@ -2493,23 +2552,55 @@ struct ReportDone {
     preempted_victims: Vec<String>,
     /// Victims actually evicted (deleted or already gone).
     victims_evicted: u64,
-    /// `(preemptor uid, outcome)` of a preemption report.
-    preemption: Option<(Arc<str>, PreemptionResult)>,
+    /// `(preemptor uid, attempt_id, outcome)` of a preemption report.
+    preemption: Option<(Arc<str>, u64, PreemptionResult)>,
 }
 
 /// Outcome of evicting one preemption victim.
 enum VictimEvict {
     /// Deleted by this call.
     Deleted,
-    /// Already gone (`404` or UID mismatch).
+    /// Already gone (`404`, replaced UID, or already terminating).
     AlreadyGone,
     /// Preemptor became stale/cancelled before the DELETE was issued.
     Cancelled,
 }
 
+const VICTIM_EVICT_ATTEMPTS: usize = 3;
+
+/// Verifies after a `409 Conflict` whether victim `v` is confirmed absent,
+/// replaced (different UID), or already terminating (`deletionTimestamp` set).
+/// Returns `Ok(true)` if already gone/terminating, `Ok(false)` if the original
+/// UID is still active, or `Err(msg)` if the verification `GET` failed.
+async fn victim_already_gone<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    v: &VictimPod,
+) -> Result<bool, String> {
+    match client
+        .get_typed::<PodObject>(
+            ctx,
+            NamespaceScope::namespaced(&v.namespace),
+            &v.name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(cur) => {
+            let gone = (!v.uid.is_empty() && cur.0.metadata.uid != *v.uid)
+                || cur.0.metadata.deletion_timestamp.is_some();
+            Ok(gone)
+        }
+        Err(e) if e.is_not_found() => Ok(true),
+        Err(e) => Err(format!("verifying victim after conflict: {}", e.message())),
+    }
+}
+
 /// Evicts one preemption victim: `DisruptionTarget=True` status condition,
 /// revalidates the preemptor, then a graceful delete, both with a UID
-/// precondition.
+/// precondition. A `409 Conflict` is verified via `GET` and retried when the
+/// original victim UID is still active (never counted as evicted without
+/// issuing `DELETE`).
 async fn evict_victim<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -2518,23 +2609,39 @@ async fn evict_victim<C: RkClient>(
     preemptor_live: &impl Fn() -> bool,
 ) -> Result<VictimEvict, String> {
     let target = ObjectRef::namespaced(PodObject::gvr(), &v.namespace, &v.name);
-    let body = disruption_target_patch(&v.uid, component, SystemTime::now());
-    match client
-        .patch_subresource(
-            ctx,
-            &target,
-            &Subresource::Status,
-            PatchBody::strategic_merge_patch(body),
-            &PatchOptions::default(),
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(e) if e.is_not_found() || e.is_conflict() => return Ok(VictimEvict::AlreadyGone),
-        Err(e) => return Err(format!("setting DisruptionTarget: {}", e.message())),
+    let mut patched = false;
+    let mut last_patch_err = String::new();
+    for _ in 0..VICTIM_EVICT_ATTEMPTS {
+        if !preemptor_live() {
+            return Ok(VictimEvict::Cancelled);
+        }
+        let body = disruption_target_patch(&v.uid, component, SystemTime::now());
+        match client
+            .patch_subresource(
+                ctx,
+                &target,
+                &Subresource::Status,
+                PatchBody::strategic_merge_patch(body),
+                &PatchOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => {
+                patched = true;
+                break;
+            }
+            Err(e) if e.is_not_found() => return Ok(VictimEvict::AlreadyGone),
+            Err(e) if e.is_conflict() => {
+                if victim_already_gone(client, ctx, v).await? {
+                    return Ok(VictimEvict::AlreadyGone);
+                }
+                last_patch_err = format!("setting DisruptionTarget: {}", e.message());
+            }
+            Err(e) => return Err(format!("setting DisruptionTarget: {}", e.message())),
+        }
     }
-    if !preemptor_live() {
-        return Ok(VictimEvict::Cancelled);
+    if !patched {
+        return Err(last_patch_err);
     }
     let mut opts = DeleteOptions::default();
     if !v.uid.is_empty() {
@@ -2543,11 +2650,24 @@ async fn evict_victim<C: RkClient>(
             resource_version: None,
         }));
     }
-    match client.delete(ctx, &target, &opts).await {
-        Ok(_) => Ok(VictimEvict::Deleted),
-        Err(e) if e.is_not_found() || e.is_conflict() => Ok(VictimEvict::AlreadyGone),
-        Err(e) => Err(format!("deleting: {}", e.message())),
+    let mut last_del_err = String::new();
+    for _ in 0..VICTIM_EVICT_ATTEMPTS {
+        if !preemptor_live() {
+            return Ok(VictimEvict::Cancelled);
+        }
+        match client.delete(ctx, &target, &opts).await {
+            Ok(_) => return Ok(VictimEvict::Deleted),
+            Err(e) if e.is_not_found() => return Ok(VictimEvict::AlreadyGone),
+            Err(e) if e.is_conflict() => {
+                if victim_already_gone(client, ctx, v).await? {
+                    return Ok(VictimEvict::AlreadyGone);
+                }
+                last_del_err = format!("deleting: {}", e.message());
+            }
+            Err(e) => return Err(format!("deleting: {}", e.message())),
+        }
     }
+    Err(last_del_err)
 }
 
 /// Selector-source subscriptions (system-default spread).
@@ -3146,6 +3266,8 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     let mut stats = RunStats::default();
     let (max_binds, max_reports) = limits;
     let mut binds: JoinSet<BindDone> = JoinSet::new();
+    // Re-reads of claims whose `/status` write was left unresolved.
+    let mut dra_rereads: JoinSet<(DraUnresolvedWrite, Option<ResourceClaim>)> = JoinSet::new();
     let mut reports = Reports::new(max_reports);
     loop {
         let wake = next_wake(core);
@@ -3192,6 +3314,14 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
                 if let Ok(done) = done {
                     let deadline = done.assume_deadline.map(|d| clock.reading_at(d));
                     on_bind_done(core, io, &mut reports, &mut stats, done, deadline);
+                    for write in core.take_dra_unresolved_writes() {
+                        dra_rereads.spawn(io.reread_claim(write));
+                    }
+                }
+            }
+            Some(done) = dra_rereads.join_next(), if !dra_rereads.is_empty() => {
+                if let Ok((write, observed)) = done {
+                    core.on_dra_reconciled(&write, observed.as_ref());
                 }
             }
             Some(done) = reports.tasks.join_next(), if !reports.tasks.is_empty() => {
@@ -3213,6 +3343,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     // Clean shutdown: cancel and join every in-flight task before the
     // informers stop.
     binds.shutdown().await;
+    dra_rereads.shutdown().await;
     reports.waiting.clear();
     reports.tasks.shutdown().await;
     stats
@@ -3527,8 +3658,8 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     }
     stats.victims_evicted += done.victims_evicted;
     let pod = done.key.to_string();
-    if let Some((uid, result)) = &done.preemption {
-        core.on_preemption_done(&done.key, uid, &done.nominated_node, result);
+    if let Some((uid, attempt_id, result)) = &done.preemption {
+        core.on_preemption_done(&done.key, uid, *attempt_id, &done.nominated_node, result);
         match result {
             PreemptionResult::Nominated { .. } => {}
             PreemptionResult::Failed(message) => {
@@ -3614,6 +3745,20 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         if let Some(tx) = &self.observer {
             // Best effort: a slow observer must never stall scheduling.
             drop(tx.try_send(event));
+        }
+    }
+
+    /// Re-reads the claim of unresolved `/status` write `write` until its
+    /// outcome is known ([`reread_unresolved_claim`]).
+    fn reread_claim(
+        &self,
+        write: DraUnresolvedWrite,
+    ) -> impl Future<Output = (DraUnresolvedWrite, Option<ResourceClaim>)> + Send + 'static {
+        let client = self.client.clone();
+        let ctx = self.ctx.clone();
+        async move {
+            let observed = reread_unresolved_claim(&client, &ctx, &write).await;
+            (write, observed)
         }
     }
 
@@ -3762,15 +3907,20 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
 
     /// Executes `DefaultPreemption` (upstream `prepareCandidate`):
     ///
-    /// 1. Before every victim write and before the nomination patch, the
-    ///    preemptor is revalidated (cancellation token still live; the lister
-    ///    still has the same UID, unassigned, not terminating) — a stale
-    ///    preemptor never evicts more pods nor publishes a nomination.
+    /// 1. Before every victim write (status patch and `DELETE` alike) and
+    ///    before the nomination patch, the preemptor is revalidated
+    ///    (cancellation token still live; the lister still has the same UID,
+    ///    unassigned, not terminating and [`scheduling_equal`] to the pod the
+    ///    victims were computed for) — a stale preemptor never evicts more
+    ///    pods nor publishes a nomination.
     /// 2. Each victim gets `DisruptionTarget=True` (reason
     ///    `PreemptionByScheduler`), then a graceful delete with a UID
-    ///    precondition; `404` / UID mismatch count as already gone. Any other
-    ///    failure stops the preemption: no nomination is published and the
-    ///    preemptor is requeued.
+    ///    precondition; `404` counts as already gone. A `409` proves nothing
+    ///    by itself: the victim is re-read and only a replaced / terminating
+    ///    one counts as gone, otherwise the write is retried
+    ///    ([`VICTIM_EVICT_ATTEMPTS`]). Any other failure stops the
+    ///    preemption: no nomination is published and the preemptor is
+    ///    requeued.
     /// 3. Lower-priority nominees on the node lose their
     ///    `status.nominatedNodeName` (UID + RV preconditions).
     /// 4. The preemptor's `/status` gets `nominatedNodeName` +
@@ -3796,6 +3946,9 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                             cur.0.metadata.uid == *req.uid
                                 && cur.0.spec.node_name.is_empty()
                                 && cur.0.metadata.deletion_timestamp.is_none()
+                                && !is_terminal(&cur.0)
+                                && !is_gated(&cur.0)
+                                && scheduling_equal(&cur.0, p)
                         })
             };
             let mut victim_keys = Vec::with_capacity(req.victims.len());
@@ -3936,7 +4089,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 nominated_node: req.nominated_node,
                 preempted_victims: victim_keys,
                 victims_evicted: evicted,
-                preemption: Some((req.uid, result)),
+                preemption: Some((req.uid, req.attempt_id, result)),
             }
         }
     }

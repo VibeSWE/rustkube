@@ -179,3 +179,238 @@ fn lost_cluster_ip_reports_the_field_the_client_supplied() {
         assert_consistent(&a);
     }
 }
+
+// ---------------------------------------------------------------------------
+// DRA R3: ResourceClaim validation (P1-6) & full resource.k8s.io/v1 (P1-7)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dra_r3_resource_claim_validators_and_all_four_kinds() {
+    let a = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new()).with_dynamic_resources();
+
+    // P1-7: Discovery exposes all 4 DRA kinds under resource.k8s.io/v1.
+    let (c, disc) = req(&a, Method::Get, "/apis/resource.k8s.io/v1", json!(null));
+    assert_eq!(c, 200, "{disc}");
+    let names: Vec<&str> = disc["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    for expected in [
+        "deviceclasses",
+        "resourceclaims",
+        "resourceclaims/status",
+        "resourceclaimtemplates",
+        "resourceslices",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+
+    // Create DeviceClass, ResourceSlice, and ResourceClaimTemplate cleanly (no 404).
+    let (c, ns) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces",
+        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "dra-ns"}}),
+    );
+    assert_eq!(c, 201, "{ns}");
+
+    let (c, dc) = req(
+        &a,
+        Method::Post,
+        "/apis/resource.k8s.io/v1/deviceclasses",
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "DeviceClass",
+            "metadata": {"name": "gpu"}
+        }),
+    );
+    assert_eq!(c, 201, "{dc}");
+
+    let (c, rs) = req(
+        &a,
+        Method::Post,
+        "/apis/resource.k8s.io/v1/resourceslices",
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceSlice",
+            "metadata": {"name": "slice-n1"},
+            "spec": {
+                "driver": "gpu.example.com",
+                "pool": {"name": "n1", "generation": 1, "resourceSliceCount": 1},
+                "nodeName": "n1",
+                "devices": [{"name": "g0"}]
+            }
+        }),
+    );
+    assert_eq!(c, 201, "{rs}");
+
+    let (c, rct) = req(
+        &a,
+        Method::Post,
+        "/apis/resource.k8s.io/v1/namespaces/dra-ns/resourceclaimtemplates",
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "gpu-tpl", "namespace": "dra-ns"},
+            "spec": {
+                "spec": {
+                    "devices": {
+                        "requests": [{"name": "r1", "exactly": {"deviceClassName": "gpu"}}]
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(c, 201, "{rct}");
+
+    // P1-6: Create ResourceClaim.
+    let claims_url = "/apis/resource.k8s.io/v1/namespaces/dra-ns/resourceclaims";
+    let claim_url = format!("{claims_url}/c1");
+    let status_url = format!("{claim_url}/status");
+    let (c, mut rc) = req(
+        &a,
+        Method::Post,
+        claims_url,
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaim",
+            "metadata": {"name": "c1", "namespace": "dra-ns"},
+            "spec": {
+                "devices": {
+                    "requests": [{"name": "r1", "exactly": {"deviceClassName": "gpu"}}]
+                }
+            }
+        }),
+    );
+    assert_eq!(c, 201, "{rc}");
+
+    // 1. Main UPDATE mutating spec MUST be rejected (spec immutability).
+    let mut bad_spec = rc.clone();
+    bad_spec["spec"]["devices"]["requests"][0]["exactly"]["deviceClassName"] = json!("tpu");
+    let (c, err) = req(&a, Method::Put, &claim_url, bad_spec);
+    assert_eq!(c, 422, "mutating ResourceClaim spec must fail: {err}");
+
+    // 2. Main UPDATE only adding finalizer (spec unchanged) succeeds.
+    let mut with_fin = rc.clone();
+    with_fin["metadata"]["finalizers"] = json!(["resource.kubernetes.io/delete-protection"]);
+    let (c, updated) = req(&a, Method::Put, &claim_url, with_fin);
+    assert_eq!(c, 200, "{updated}");
+    rc = updated;
+
+    // 3. Status update reserving an unallocated claim MUST be rejected.
+    let mut reserve_unalloc = rc.clone();
+    reserve_unalloc["status"]["reservedFor"] = json!([
+        {"apiGroup": "", "resource": "pods", "name": "p1", "uid": "u1"}
+    ]);
+    let (c, err) = req(&a, Method::Put, &status_url, reserve_unalloc);
+    assert_eq!(c, 422, "reserving unallocated claim must fail: {err}");
+
+    // 4. Status update with invalid (uppercase/non-UUID) shareID MUST be rejected.
+    let mut bad_share = rc.clone();
+    bad_share["status"]["allocation"] = json!({
+        "devices": {
+            "results": [{
+                "request": "r1",
+                "driver": "gpu.example.com",
+                "pool": "n1",
+                "device": "g0",
+                "shareID": "NOT-A-VALID-UUID"
+            }]
+        }
+    });
+    let (c, err) = req(&a, Method::Put, &status_url, bad_share);
+    assert_eq!(c, 422, "invalid shareID must fail: {err}");
+
+    let mut upper_share = rc.clone();
+    upper_share["status"]["allocation"] = json!({
+        "devices": {
+            "results": [{
+                "request": "r1",
+                "driver": "gpu.example.com",
+                "pool": "n1",
+                "device": "g0",
+                "shareID": "00000000-0000-5000-8000-0000000000AA"
+            }]
+        }
+    });
+    let (c, err) = req(&a, Method::Put, &status_url, upper_share);
+    assert_eq!(c, 422, "uppercase shareID must fail: {err}");
+
+    // 5. Status update with > 32 allocation results MUST be rejected.
+    let mut too_many_res = rc.clone();
+    let results_33: Vec<Value> = (0..33)
+        .map(|i| {
+            json!({
+                "request": "r1",
+                "driver": "gpu.example.com",
+                "pool": "n1",
+                "device": format!("g{i}")
+            })
+        })
+        .collect();
+    too_many_res["status"]["allocation"] = json!({"devices": {"results": results_33}});
+    let (c, err) = req(&a, Method::Put, &status_url, too_many_res);
+    assert_eq!(c, 422, ">32 allocation results must fail: {err}");
+
+    // 6. Valid status allocation + consumer succeeds.
+    let mut valid_alloc = rc.clone();
+    valid_alloc["status"]["allocation"] = json!({
+        "devices": {
+            "results": [{
+                "request": "r1",
+                "driver": "gpu.example.com",
+                "pool": "n1",
+                "device": "g0",
+                "shareID": "00000000-0000-5000-8000-0000000000aa"
+            }]
+        }
+    });
+    valid_alloc["status"]["reservedFor"] = json!([
+        {"apiGroup": "", "resource": "pods", "name": "p1", "uid": "uid-p1"}
+    ]);
+    let (c, allocated) = req(&a, Method::Put, &status_url, valid_alloc);
+    assert_eq!(c, 200, "{allocated}");
+
+    // 7. Replacing populated status.allocation in place without deallocation MUST fail.
+    let mut in_place = allocated.clone();
+    in_place["status"]["allocation"]["devices"]["results"][0]["device"] = json!("g1");
+    let (c, err) = req(&a, Method::Put, &status_url, in_place);
+    assert_eq!(c, 422, "in-place allocation replacement must fail: {err}");
+
+    // 8. Clearing status.allocation while reservedFor is non-empty MUST fail.
+    let mut clear_while_reserved = allocated.clone();
+    clear_while_reserved["status"]["allocation"] = json!(null);
+    let (c, err) = req(&a, Method::Put, &status_url, clear_while_reserved);
+    assert_eq!(
+        c, 422,
+        "deallocating while reservedFor non-empty must fail: {err}"
+    );
+
+    // 9. Duplicate UID in reservedFor MUST fail.
+    let mut dup_uid = allocated.clone();
+    dup_uid["status"]["reservedFor"] = json!([
+        {"apiGroup": "", "resource": "pods", "name": "p1", "uid": "uid-p1"},
+        {"apiGroup": "", "resource": "pods", "name": "p1-dup", "uid": "uid-p1"}
+    ]);
+    let (c, err) = req(&a, Method::Put, &status_url, dup_uid);
+    assert_eq!(c, 422, "duplicate reservedFor UID must fail: {err}");
+
+    // 10. > 256 consumers in reservedFor MUST fail.
+    let mut too_many_resv = allocated.clone();
+    let consumers_257: Vec<Value> = (0..257)
+        .map(|i| json!({"apiGroup": "", "resource": "pods", "name": format!("p{i}"), "uid": format!("u{i}")}))
+        .collect();
+    too_many_resv["status"]["reservedFor"] = json!(consumers_257);
+    let (c, err) = req(&a, Method::Put, &status_url, too_many_resv);
+    assert_eq!(c, 422, ">256 reservedFor consumers must fail: {err}");
+
+    // 11. Clearing reservedFor AND allocation together (atomic rollback) succeeds.
+    let mut dealloc = allocated.clone();
+    dealloc["status"]["reservedFor"] = json!([]);
+    dealloc["status"]["allocation"] = json!(null);
+    let (c, deallocated) = req(&a, Method::Put, &status_url, dealloc);
+    assert_eq!(c, 200, "atomic deallocation must succeed: {deallocated}");
+    assert!(deallocated["status"]["allocation"].is_null());
+}
