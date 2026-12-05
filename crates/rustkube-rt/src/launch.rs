@@ -63,9 +63,9 @@
 //!   back `SCM_RIGHTS[pidfd, stdin_w, stdout_r, stderr_r]` (or `[pidfd, pty_master]`)
 //!   with [`EXEC_NONDUMPABLE_VERIFIED`] in `aux`, and wait for the same commit ACK (EOF
 //!   ⇒ `SIGKILL` + reap the session).
-//! * `sandbox` — `unshare(NET|IPC|UTS)`, `sethostname`, and bind-mounts
-//!   `/proc/self/ns/{net,ipc,uts}` onto `<dir>/{net,ipc,uts}` (`nsfs` pins: zero pause
-//!   processes), then exits.
+//! * `sandbox` — `unshare(NET|IPC|UTS)`, brings loopback `lo` UP via `NETLINK_ROUTE`,
+//!   `sethostname`, and bind-mounts `/proc/self/ns/{net,ipc,uts}` onto
+//!   `<dir>/{net,ipc,uts}` (`nsfs` pins: zero pause processes), then exits.
 //!
 //! Rollback: any failure after the payload exists (`init` error, `pidfd_open`, the
 //! `Launched` send) `SIGKILL`s and reaps it, moves the launcher back to its original
@@ -1551,6 +1551,8 @@ fn prepare_bind_mounts(
         let is_dir =
             FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
         let tree = rk_mount::clone_tree(&fd, false).map_err(rk_err("bind mount (open_tree)"))?;
+        tree.set_propagation(rk_mount::Propagation::RPrivate)
+            .map_err(rk_err("bind mount (MS_PRIVATE)"))?;
         staged.push(Some(StagedMount { tree, is_dir }));
     }
     Ok(staged)
@@ -2884,7 +2886,115 @@ pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
 // sandbox mode
 // ---------------------------------------------------------------------------
 
-/// `sandbox` mode: pins fresh `net`/`ipc`/`uts` namespaces under `dir`.
+const NLMSG_HDRLEN: usize = 16;
+const NLMSG_ERROR: u16 = 2;
+const NLM_F_REQUEST: u16 = 0x0001;
+const NLM_F_ACK: u16 = 0x0004;
+const RTM_NEWLINK: u16 = 16;
+const IFF_UP: u32 = 1;
+const IFLA_IFNAME: u16 = 3;
+
+/// Encodes a 40-byte `NETLINK_ROUTE` `RTM_NEWLINK` (`NLM_F_REQUEST | NLM_F_ACK`)
+/// request that sets `IFF_UP` on the interface named `"lo"` (`IFLA_IFNAME`).
+const fn encode_set_loopback_up_msg(seq: u32) -> [u8; 40] {
+    let [l0, l1, l2, l3] = 40_u32.to_ne_bytes();
+    let [t0, t1] = RTM_NEWLINK.to_ne_bytes();
+    let [f0, f1] = (NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes();
+    let [s0, s1, s2, s3] = seq.to_ne_bytes();
+    let [u0, u1, u2, u3] = IFF_UP.to_ne_bytes();
+    let [al0, al1] = 7_u16.to_ne_bytes(); // 4-byte nlattr header + "lo\0"
+    let [at0, at1] = IFLA_IFNAME.to_ne_bytes();
+    [
+        // struct nlmsghdr (16 B): len, type, flags, seq, pid=0
+        l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, 0, 0, 0, 0,
+        // struct ifinfomsg (16 B): family=AF_UNSPEC, pad=0, type=0, index=0, flags=IFF_UP, change=IFF_UP
+        0, 0, 0, 0, 0, 0, 0, 0, u0, u1, u2, u3, u0, u1, u2, u3,
+        // struct nlattr (8 B aligned): len=7, type=IFLA_IFNAME, "lo\0", 1 B pad
+        al0, al1, at0, at1, b'l', b'o', 0, 0,
+    ]
+}
+
+/// Scans one `NETLINK_ROUTE` datagram for the `NLMSG_ERROR` acknowledging `seq`.
+fn parse_netlink_ack(mut buf: &[u8], seq: u32) -> io::Result<bool> {
+    while let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, _, _, _, _]) =
+        buf.first_chunk::<NLMSG_HDRLEN>()
+    {
+        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        if nl_len < NLMSG_HDRLEN || nl_len > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed netlink message length",
+            ));
+        }
+        let msg_type = u16::from_ne_bytes([t0, t1]);
+        let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
+        if msg_type == NLMSG_ERROR && msg_seq == seq {
+            let Some(errno_bytes) = buf
+                .get(NLMSG_HDRLEN..nl_len)
+                .and_then(|p| p.first_chunk::<4>())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated NLMSG_ERROR",
+                ));
+            };
+            let errno = i32::from_ne_bytes(*errno_bytes);
+            if errno == 0 {
+                return Ok(true);
+            }
+            return Err(io::Error::from_raw_os_error(errno.saturating_neg()));
+        }
+        let advance = (nl_len + 3) & !3;
+        buf = buf.get(advance..).unwrap_or(&[]);
+    }
+    Ok(false)
+}
+
+/// Brings the loopback interface `lo` `IFF_UP` in the caller's current network
+/// namespace via a single `NETLINK_ROUTE` `RTM_NEWLINK` request.
+fn set_loopback_up() -> io::Result<()> {
+    use rustix::net::netlink::SocketAddrNetlink;
+    use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
+
+    let sock = rustix::net::socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::net::bind(&sock, &SocketAddrNetlink::new(0, 0))?;
+
+    const SEQ: u32 = 1;
+    let msg = encode_set_loopback_up_msg(SEQ);
+    loop {
+        match rustix::net::send(&sock, &msg, SendFlags::empty()) {
+            Ok(_) => break,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let mut recv_buf = [0_u8; 512];
+    loop {
+        let n = match rustix::net::recv(&sock, recv_buf.as_mut_slice(), RecvFlags::empty()) {
+            Ok((n, _)) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF on netlink socket",
+            ));
+        }
+        let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
+        if parse_netlink_ack(slice, SEQ)? {
+            return Ok(());
+        }
+    }
+}
+
+/// `sandbox` mode: pins fresh `net`/`ipc`/`uts` namespaces under `dir` (with `lo` UP).
 ///
 /// # Errors
 /// Any failure (partial pins are undone).
@@ -2893,6 +3003,7 @@ pub fn run_sandbox(dir: &Path, hostname: &str, iso: Isolation) -> io::Result<()>
         return Ok(());
     }
     sys::unshare_namespaces(UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS)?;
+    step("bring loopback lo UP", set_loopback_up())?;
     rustix::system::sethostname(hostname.as_bytes())?;
     for (name, _) in SANDBOX_NAMESPACES {
         let target = dir.join(name);
@@ -3799,6 +3910,57 @@ mod tests {
             applied::describe(applied::PID | crate::cgroup::applied::LEAF),
             "pid,cgroup-leaf"
         );
+    }
+
+    #[test]
+    fn loopback_up_netlink_msg_and_ack_codec() {
+        let msg = encode_set_loopback_up_msg(42);
+        assert_eq!(msg.len(), 40);
+        // nlmsghdr: len=40, type=RTM_NEWLINK(16), flags=REQUEST|ACK(5), seq=42, pid=0
+        assert_eq!(u32::from_ne_bytes(msg[0..4].try_into().unwrap()), 40);
+        assert_eq!(
+            u16::from_ne_bytes(msg[4..6].try_into().unwrap()),
+            RTM_NEWLINK
+        );
+        assert_eq!(
+            u16::from_ne_bytes(msg[6..8].try_into().unwrap()),
+            NLM_F_REQUEST | NLM_F_ACK
+        );
+        assert_eq!(u32::from_ne_bytes(msg[8..12].try_into().unwrap()), 42);
+        assert_eq!(u32::from_ne_bytes(msg[12..16].try_into().unwrap()), 0);
+        // ifinfomsg: family/pad/type/index all 0, ifi_flags=IFF_UP, ifi_change=IFF_UP
+        assert_eq!(&msg[16..24], &[0; 8]);
+        assert_eq!(u32::from_ne_bytes(msg[24..28].try_into().unwrap()), IFF_UP);
+        assert_eq!(u32::from_ne_bytes(msg[28..32].try_into().unwrap()), IFF_UP);
+        // nlattr: len=7, type=IFLA_IFNAME(3), "lo\0" + 1 pad byte
+        assert_eq!(u16::from_ne_bytes(msg[32..34].try_into().unwrap()), 7);
+        assert_eq!(
+            u16::from_ne_bytes(msg[34..36].try_into().unwrap()),
+            IFLA_IFNAME
+        );
+        assert_eq!(&msg[36..40], b"lo\0\0");
+
+        let make_ack = |seq: u32, errno: i32| {
+            let mut b = [0_u8; 20];
+            b[0..4].copy_from_slice(&20_u32.to_ne_bytes());
+            b[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+            b[8..12].copy_from_slice(&seq.to_ne_bytes());
+            b[16..20].copy_from_slice(&errno.to_ne_bytes());
+            b
+        };
+        assert!(parse_netlink_ack(&make_ack(42, 0), 42).unwrap());
+        assert!(!parse_netlink_ack(&make_ack(99, 0), 42).unwrap());
+        let err = parse_netlink_ack(&make_ack(42, -19), 42).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(19));
+        // Truncated NLMSG_ERROR (no 4-byte errno) and bogus length fail closed.
+        let mut trunc = [0_u8; 16];
+        trunc[0..4].copy_from_slice(&16_u32.to_ne_bytes());
+        trunc[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        trunc[8..12].copy_from_slice(&42_u32.to_ne_bytes());
+        assert!(parse_netlink_ack(&trunc, 42).is_err());
+        let mut bad_len = [0_u8; 16];
+        bad_len[0..4].copy_from_slice(&8_u32.to_ne_bytes());
+        assert!(parse_netlink_ack(&bad_len, 42).is_err());
     }
 
     proptest! {

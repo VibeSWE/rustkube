@@ -283,9 +283,30 @@ impl DetachedTree {
         self.recursive
     }
 
-    /// Attaches the clone on top of the mount point pinned by `target` with
+    /// Sets recursive propagation on the detached tree before it is attached.
+    ///
+    /// Applying [`Propagation::RPrivate`] (or [`Propagation::RSlave`]) while the
+    /// clone is still detached severs (or downgrades) any inherited shared peer
+    /// group from the source mount before [`Self::attach`] ever makes it visible
+    /// in the target mount namespace.
+    ///
+    /// # Errors
+    /// [`Error::Sys`].
+    pub fn set_propagation(&self, propagation: Propagation) -> Result<()> {
+        mount::mount_change(proc_fd_path(self.fd.as_fd()), propagation.flags())
+            .map_err(Error::sys("mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)"))
+    }
+
+    /// Applies `attrs.propagation` to the detached clone, attaches it on top of
+    /// the mount point pinned by `target` with
     /// `move_mount(tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH |
     /// MOVE_MOUNT_T_EMPTY_PATH)`, then applies `attrs` to the pinned mount.
+    ///
+    /// Setting propagation *before* `move_mount` guarantees a clone of a shared
+    /// host mount leaves its peer group before entering the target mount
+    /// namespace (and fails closed without attaching if `mount_change` fails).
+    /// Propagation is applied again after `move_mount` in case `target` itself
+    /// sits on a shared mount.
     ///
     /// Flags already in effect on the source mount (`ro`, `noexec`, ...) are
     /// preserved; see [`AttachedMount::remount_bind`].
@@ -301,6 +322,7 @@ impl DetachedTree {
                 errno: Errno::OPNOTSUPP,
             });
         }
+        self.set_propagation(attrs.propagation)?;
         mount::move_mount(
             &self.fd,
             "",

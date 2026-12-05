@@ -407,3 +407,95 @@ fn bind_preserves_source_atime_policy() {
     m.unmount().unwrap();
     src.mount.unmount().unwrap();
 }
+
+/// R10 P1: cloning a shared host mount retains its peer group until
+/// `MS_PRIVATE | MS_REC` is applied. Applying propagation on the detached tree
+/// *before* `move_mount` severs the peer group so a submount created beneath
+/// the shared source cannot propagate into the detached clone or attached mount.
+#[test]
+fn detached_clone_of_shared_source_severs_propagation_before_move_mount() {
+    if !privileged("detached_clone_of_shared_source_severs_propagation_before_move_mount") {
+        return;
+    }
+    let t = vol_fixture("bind-shared-private");
+    std::fs::create_dir(t.join("shared_src")).unwrap();
+    std::fs::create_dir(t.join("target2")).unwrap();
+    std::fs::create_dir(t.join("target3")).unwrap();
+
+    let opts = TmpfsOptions {
+        size_bytes: Some(64 << 10),
+        noswap: NoSwap::Disabled,
+        attrs: MountAttrs::hardened().with_propagation(Propagation::RShared),
+        ..TmpfsOptions::default()
+    };
+    let shared_src = mount_tmpfs(t.open("shared_src"), &opts).unwrap();
+    let src_line = mountinfo_line(&t.join("shared_src")).unwrap();
+    assert!(
+        src_line.contains(" shared:"),
+        "source mount must be shared: {src_line}"
+    );
+    std::fs::create_dir(t.join("shared_src/sub")).unwrap();
+    std::fs::create_dir(t.join("shared_src/sub2")).unwrap();
+
+    // 1. Detached `set_propagation(RPrivate)` BEFORE a host submount is mounted
+    //    beneath the shared source blocks propagation into the detached tree.
+    let tree = clone_tree(shared_src.mount.root(), false).unwrap();
+    tree.set_propagation(Propagation::RPrivate).unwrap();
+    let sub_opts = TmpfsOptions {
+        size_bytes: Some(64 << 10),
+        noswap: NoSwap::Disabled,
+        ..TmpfsOptions::default()
+    };
+    let host_sub = mount_tmpfs(t.open("shared_src/sub"), &sub_opts).unwrap();
+    std::fs::write(t.join("shared_src/sub/host_only"), b"secret").unwrap();
+
+    let attached = tree
+        .attach(t.open("target"), &MountAttrs::hardened())
+        .unwrap();
+    assert!(
+        !t.join("target/sub/host_only").exists(),
+        "host submount propagated into detached private clone"
+    );
+    let line = mountinfo_line(&t.join("target")).unwrap();
+    assert!(
+        !line.contains("shared:") && !line.contains("master:"),
+        "attached RPrivate mount kept peer group: {line}"
+    );
+
+    // 2. `DetachedTree::attach` directly on a clone of a shared mount also
+    //    applies RPrivate before `move_mount`.
+    let attached2 = clone_tree(shared_src.mount.root(), false)
+        .unwrap()
+        .attach(t.open("target2"), &MountAttrs::hardened())
+        .unwrap();
+    let host_sub2 = mount_tmpfs(t.open("shared_src/sub2"), &sub_opts).unwrap();
+    std::fs::write(t.join("shared_src/sub2/host_only"), b"secret").unwrap();
+    assert!(!t.join("target2/sub2/host_only").exists());
+    let line2 = mountinfo_line(&t.join("target2")).unwrap();
+    assert!(
+        !line2.contains("shared:") && !line2.contains("master:"),
+        "attached2 kept peer group: {line2}"
+    );
+
+    // 3. `Propagation::RSlave` downgrades the shared clone to slave (keeps
+    //    `master:` while dropping `shared:`).
+    let attached3 = clone_tree(shared_src.mount.root(), false)
+        .unwrap()
+        .attach(
+            t.open("target3"),
+            &MountAttrs::hardened().with_propagation(Propagation::RSlave),
+        )
+        .unwrap();
+    let line3 = mountinfo_line(&t.join("target3")).unwrap();
+    assert!(
+        line3.contains(" master:") && !line3.contains(" shared:"),
+        "RSlave clone should be master-only: {line3}"
+    );
+
+    attached3.unmount().unwrap();
+    attached2.unmount().unwrap();
+    attached.unmount().unwrap();
+    host_sub2.mount.unmount().unwrap();
+    host_sub.mount.unmount().unwrap();
+    shared_src.mount.unmount().unwrap();
+}

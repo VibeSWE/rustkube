@@ -276,7 +276,7 @@ fn ec2_rootfs_identity_exec() {
         &mut c,
         &pod,
         "ro",
-        "echo pid=$$ uid=$(id -u) host=$(cat /proc/sys/kernel/hostname); test -e /proc/1/status && echo proc-ok; touch /x 2>/dev/null && echo rw || echo ro; \
+        "echo pid=$$ uid=$(id -u) host=$(cat /proc/sys/kernel/hostname) lo_up=$(( $(cat /sys/class/net/lo/flags) & 1 )); test -e /proc/1/status && echo proc-ok; touch /x 2>/dev/null && echo rw || echo ro; \
          grep CapEff /proc/self/status; grep NoNewPrivs /proc/self/status; exit 0",
         |sp| {
             sp.rootfs = root.to_string_lossy().into_owned();
@@ -297,7 +297,7 @@ fn ec2_rootfs_identity_exec() {
     println!("RK e2e rootfs exit={} log:\n{text}", e.code);
     assert_eq!(e.code, 0);
     for want in [
-        "pid=1 uid=65534 host=rootfs-host",
+        "pid=1 uid=65534 host=rootfs-host lo_up=1",
         "proc-ok",
         " ro\n",
         "CapEff:\t0000000000000000",
