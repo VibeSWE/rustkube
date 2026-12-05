@@ -527,3 +527,54 @@ async fn r13_p1_2_vanished_crd_a_is_evicted_before_any_pruning_of_b() {
         "A's dead CR instance mapping evicted BEFORE any pruning of B"
     );
 }
+
+/// R14 (Astra R13 P1): the eviction on the missing-pin path must stay scoped
+/// to A's own identity and uid mappings. Another LIVE CRD may meanwhile serve
+/// the same `(group, kind)` under a different plural (`gadgets`): removing
+/// A's kind by `(group, kind)` alone would unregister it, and the next repair
+/// of an object owned by one of its instances would drop a valid owner.
+#[tokio::test]
+async fn r14_p1_missing_pin_eviction_keeps_another_plural_serving_the_same_kind() {
+    let source = Cluster::start().await;
+    let target = Cluster::start().await;
+    create_default_ns(&source).await;
+    create_default_ns(&target).await;
+    let crd_r = crd_res();
+    let (ctx, _root) = test_ctx(&source, &target);
+    let seeded = seed_vanished_a_and_unannotated_target_b(&source, &target, &ctx, &crd_r).await;
+
+    // After A vanished, discovery registered the same kind under another
+    // plural of the same group.
+    let widgets = widget_res();
+    let mut gadgets = widgets.clone();
+    gadgets.gvr.resource = "gadgets".to_owned();
+    ctx.owners.add_kind(&gadgets);
+
+    let tgt_b = get(&target.admin, crd_gvr(), None, CRD_NAME)
+        .await
+        .expect("observed target CRD B");
+    delete(&target.admin, crd_gvr(), CRD_NAME).await;
+    wait_crd_gone(&target.admin, CRD_NAME).await;
+
+    let torn = teardown_target_crd(&ctx, &crd_r, CRD_NAME, CrdPin::observed(&tgt_b))
+        .await
+        .expect("a missing pinned incarnation is a clean no-delete teardown");
+    assert_eq!(torn, TornDown::NotDeleted);
+
+    assert!(
+        ctx.crd_idents.get(CRD_NAME).is_none(),
+        "A's retained identity cleared"
+    );
+    assert_eq!(
+        ctx.owners.target_uid_of(&seeded.src_crd_a_uid),
+        None,
+        "A's dead CRD mapping evicted"
+    );
+    assert_eq!(
+        ctx.owners
+            .lookup_kind(&widgets.gvr.group, &widgets.kind)
+            .map(|r| r.gvr.resource),
+        Some("gadgets".to_owned()),
+        "the live `gadgets` collection serving the same (group, kind) stays registered"
+    );
+}

@@ -1911,7 +1911,8 @@ enum TornDown {
 /// R12 P1-2: when the pinned incarnation is NOT the retained
 /// [`CrdIdentity`] of `name`, that retained incarnation is evicted
 /// ([`evict_vanished_retained_crd`]) before step 2, on every caller's path;
-/// R13 P1-1 does the same when the pinned incarnation is already MISSING.
+/// R13 P1-1 evicts its identity and uid mappings when the pinned incarnation
+/// is already MISSING ([`forget_missing_crd`]).
 ///
 /// Any error leaves the CRD in place so teardown is retried.
 async fn teardown_target_crd(
@@ -2082,8 +2083,9 @@ async fn evict_replaced_crd(
 /// that follows; only without one are its deferred repairs dropped.
 ///
 /// R13 P1-1: a retained [`CrdIdentity`] of `name` that is NOT the pinned
-/// incarnation is equally proven gone by the target `404` and is evicted
-/// too ([`evict_vanished_retained_crd`]) before the source `GET` below.
+/// incarnation is equally proven gone by the target `404`: its identity and
+/// uid mappings are evicted too, before the source `GET` below (R14 P1: its
+/// kind is only removed by the plural-scoped source-absent cleanup).
 ///
 /// Returns `Some(crd)` when that fresh source `GET` observed a live
 /// same-name source CRD (a replacement), which callers reconcile instead of
@@ -2121,8 +2123,17 @@ async fn forget_missing_crd(
     // A is still retained): evict it as well, so no dependent keeps — and no
     // later repair rewrites — its dead target uid. Its watcher was already
     // stopped + joined above.
+    //
+    // R14 P1: only its identity and uid mappings are evicted here. Its KIND
+    // is not removed by `(group, kind)` (`OwnerTracker::remove_kind`): another
+    // live CRD may serve the same kind under a different plural by now. Kind,
+    // deferred-repair and terminating-flag cleanup stay with the source-absent
+    // branch below, which is scoped to this collection's plural.
     if let Some(retained) = ctx.crd_idents.get(name) {
-        evict_vanished_retained_crd(ctx, crd_res, name, &retained).await;
+        ctx.crd_idents.forget(name, &retained.target_uid);
+        ctx.owners.forget_mapping(&retained.source_uid);
+        ctx.owners
+            .forget_target_uid(&retained.target_uid, Some(retained.source_uid.as_str()));
     }
     if let Some(gr) = gr.as_ref() {
         ctx.owners.forget_collection(gr);
