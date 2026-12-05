@@ -461,6 +461,11 @@ impl<'a> CelValue<'a> {
                 match ty {
                     CelType::Timestamp => parse_openapi_timestamp(s).map(Self::Timestamp),
                     CelType::Duration => parse_openapi_duration(s).map(Self::Duration),
+                    CelType::Quantity => rk_api_meta::Quantity::parse(s)
+                        .map(Self::Quantity)
+                        .map_err(|_err| {
+                            err_cold(CelErrorKind::InvalidArgument, "invalid quantity")
+                        }),
                     CelType::Bytes { .. } => {
                         let start = scratch_bytes.len();
                         if let Err(e) = decode_base64_into(s, scratch_bytes) {

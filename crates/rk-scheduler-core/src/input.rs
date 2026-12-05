@@ -293,6 +293,73 @@ impl NodeInput {
     }
 }
 
+/// `v1.PreemptionPolicy` (`PreemptLowerPriority` default, or `Never`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PreemptionPolicy {
+    /// Preempt lower-priority pods when unschedulable (Kubernetes default).
+    #[default]
+    PreemptLowerPriority = 0,
+    /// Never preempt other pods.
+    Never = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<PreemptionPolicy>() == 1);
+
+impl PreemptionPolicy {
+    /// Parses `v1.PreemptionPolicy` (`"Never"` -> [`Self::Never`], anything
+    /// else / unset -> [`Self::PreemptLowerPriority`]).
+    #[must_use]
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("Never") => Self::Never,
+            _ => Self::PreemptLowerPriority,
+        }
+    }
+}
+
+/// Owned mirror of the scheduling-relevant `policy/v1` `PodDisruptionBudget`
+/// fields used by `DefaultPreemption`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PdbInput {
+    /// `metadata.namespace`.
+    pub namespace: String,
+    /// `metadata.name`.
+    pub name: String,
+    /// `metadata.uid`.
+    pub uid: String,
+    /// `spec.selector` (`None` selects nothing).
+    pub selector: Option<LabelSelectorInput>,
+    /// `status.disruptionsAllowed`.
+    pub disruptions_allowed: i32,
+}
+
+impl PdbInput {
+    /// Builds a PDB selecting `selector` in `namespace/name` with
+    /// `disruptions_allowed`.
+    #[must_use]
+    pub fn new(
+        namespace: &str,
+        name: &str,
+        selector: LabelSelectorInput,
+        disruptions_allowed: i32,
+    ) -> Self {
+        Self {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            uid: format!("pdb-{namespace}-{name}"),
+            selector: Some(selector),
+            disruptions_allowed,
+        }
+    }
+
+    /// `namespace/name` cache key.
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.namespace, self.name)
+    }
+}
+
 /// Owned mirror of the scheduling-relevant `v1.Pod` fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PodInput {
@@ -311,6 +378,11 @@ pub struct PodInput {
     pub node_name: String,
     /// `spec.priority` (`0` when unset).
     pub priority: i32,
+    /// `spec.preemptionPolicy` (`PreemptLowerPriority` when unset).
+    pub preemption_policy: PreemptionPolicy,
+    /// `status.startTime` as Unix epoch seconds (`None` when unset / not yet
+    /// started — treated as the latest start time during preemption tie-breaks).
+    pub start_time_secs: Option<i64>,
     /// `status.nominatedNodeName` (preemption nomination; `""` when unset).
     pub nominated_node_name: String,
     /// `spec.containers`.
@@ -381,6 +453,27 @@ impl PodInput {
     #[must_use]
     pub fn priority(mut self, p: i32) -> Self {
         self.priority = p;
+        self
+    }
+
+    /// Sets `spec.preemptionPolicy`.
+    #[must_use]
+    pub fn preemption_policy(mut self, policy: PreemptionPolicy) -> Self {
+        self.preemption_policy = policy;
+        self
+    }
+
+    /// Sets `status.startTime` (Unix epoch seconds).
+    #[must_use]
+    pub fn start_time(mut self, secs: i64) -> Self {
+        self.start_time_secs = Some(secs);
+        self
+    }
+
+    /// Sets `status.nominatedNodeName`.
+    #[must_use]
+    pub fn nominated_on(mut self, node: &str) -> Self {
+        node.clone_into(&mut self.nominated_node_name);
         self
     }
 

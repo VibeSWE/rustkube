@@ -1809,3 +1809,1010 @@ mod extension {
         assert!(!v.is_pass() && ExtVerdict::PASS.is_pass());
     }
 }
+
+// ============================================================================
+// PDB-Aware DefaultPreemption
+// ============================================================================
+
+mod preemption_tests {
+    use super::*;
+    use rk_scheduler_core::{
+        PdbInput, PreemptionOutcome, PreemptionPolicy, select_preemption_candidate,
+    };
+
+    #[test]
+    fn preemption_policy_never_never_preempts_and_clears_stale_nomination() {
+        let mut s = snap_with(&[NodeInput::new("n1", 2000, 4 * GI, 110)]);
+        bind(
+            &mut s,
+            PodInput::new("ns", "low").request(1500, GI).priority(10),
+            "n1",
+        );
+
+        let never_pod = s
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(1500, GI)
+                    .priority(100)
+                    .preemption_policy(PreemptionPolicy::Never)
+                    .nominated_on("n1"),
+            )
+            .unwrap();
+        assert_eq!(
+            select_preemption_candidate(&s, &never_pod),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: true
+            }
+        );
+
+        let never_unnom = s
+            .compile_pod(
+                &PodInput::new("ns", "hi2")
+                    .request(1500, GI)
+                    .priority(100)
+                    .preemption_policy(PreemptionPolicy::Never),
+            )
+            .unwrap();
+        assert_eq!(
+            select_preemption_candidate(&s, &never_unnom),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: false
+            }
+        );
+    }
+
+    #[test]
+    fn preemption_only_evicts_strictly_lower_priority_pods() {
+        let mut s = snap_with(&[NodeInput::new("n1", 2000, 4 * GI, 110)]);
+        bind(
+            &mut s,
+            PodInput::new("ns", "eq").request(1500, GI).priority(100),
+            "n1",
+        );
+
+        let p = s
+            .compile_pod(&PodInput::new("ns", "hi").request(1500, GI).priority(100))
+            .unwrap();
+        assert_eq!(
+            select_preemption_candidate(&s, &p),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: false
+            }
+        );
+    }
+
+    #[test]
+    fn preemption_prefers_zero_pdb_violations_over_lower_priority_victims() {
+        let mut s = snap_with(&[
+            NodeInput::new("n-pdb", 2000, 4 * GI, 110),
+            NodeInput::new("n-free", 2000, 4 * GI, 110),
+        ]);
+        // n-pdb has a very low priority pod (prio 1), protected by a strict PDB (0 allowed).
+        bind(
+            &mut s,
+            PodInput::new("ns", "protected")
+                .label("app", "db")
+                .request(1500, GI)
+                .priority(1),
+            "n-pdb",
+        );
+        // n-free has a higher priority pod (prio 50) with no PDB.
+        bind(
+            &mut s,
+            PodInput::new("ns", "unprotected")
+                .label("app", "web")
+                .request(1500, GI)
+                .priority(50),
+            "n-free",
+        );
+        s.upsert_pdb(&PdbInput::new(
+            "ns",
+            "db-pdb",
+            LabelSelectorInput::labels(&[("app", "db")]),
+            0,
+        ));
+
+        let hi = s
+            .compile_pod(&PodInput::new("ns", "hi").request(1500, GI).priority(100))
+            .unwrap();
+        let PreemptionOutcome::Preempt(cand) = select_preemption_candidate(&s, &hi) else {
+            panic!("expected preemption candidate");
+        };
+        assert_eq!(cand.node_name, "n-free");
+        assert_eq!(cand.num_pdb_violations, 0);
+        assert_eq!(cand.victims.len(), 1);
+        assert_eq!(cand.victims[0].name, "unprotected");
+    }
+
+    #[test]
+    fn preemption_decrements_all_matching_pdbs_simultaneously() {
+        // Node n1 has 2 pods (v1, v2): v1 matches BOTH pdb-a (allowed=1) and pdb-b (allowed=1).
+        // v2 matches pdb-b (allowed=1). Preemptor needs BOTH v1 and v2 evicted ->
+        // evicting v1 decrements BOTH pdb-a (1->0) and pdb-b (1->0), so evicting v2
+        // MUST record 1 PDB violation on pdb-b!
+        // Node n2 has 1 pod (v3) with higher priority (prio 40) and 0 PDBs -> 0 violations -> wins!
+        let mut s = snap_with(&[
+            NodeInput::new("n1", 2000, 4 * GI, 110),
+            NodeInput::new("n2", 2000, 4 * GI, 110),
+        ]);
+        bind(
+            &mut s,
+            PodInput::new("ns", "v1")
+                .label("a", "1")
+                .label("b", "1")
+                .request(1000, GI)
+                .priority(10),
+            "n1",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "v2")
+                .label("b", "1")
+                .request(1000, GI)
+                .priority(5),
+            "n1",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "v3").request(2000, GI).priority(40),
+            "n2",
+        );
+        s.upsert_pdb(&PdbInput::new(
+            "ns",
+            "pdb-a",
+            LabelSelectorInput::labels(&[("a", "1")]),
+            1,
+        ));
+        s.upsert_pdb(&PdbInput::new(
+            "ns",
+            "pdb-b",
+            LabelSelectorInput::labels(&[("b", "1")]),
+            1,
+        ));
+
+        let hi = s
+            .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+            .unwrap();
+        let PreemptionOutcome::Preempt(cand) = select_preemption_candidate(&s, &hi) else {
+            panic!("expected preemption candidate");
+        };
+        assert_eq!(cand.node_name, "n2");
+        assert_eq!(cand.num_pdb_violations, 0);
+
+        // Remove n2 so n1 must be picked, and verify n1 reports exactly 1 PDB violation.
+        s.remove_node("n2");
+        let PreemptionOutcome::Preempt(cand_n1) = select_preemption_candidate(&s, &hi) else {
+            panic!("expected n1 candidate");
+        };
+        assert_eq!(cand_n1.node_name, "n1");
+        assert_eq!(cand_n1.victims.len(), 2);
+        assert_eq!(cand_n1.num_pdb_violations, 1);
+    }
+
+    #[test]
+    fn preemption_shared_pdb_pass_b_avoids_pdb_violation() {
+        // Single node (3000m CPU) with 3 pods of 1000m each; preemptor needs 2000m (2 pods).
+        // v_high (prio 50, no PDB), v_mid (prio 30, pdb-a allowed=1), v_low (prio 10, pdb-a allowed=1).
+        // Evicting v_mid + v_low would cause 1 PDB violation; evicting v_high + v_low causes 0!
+        let mut s = snap_with(&[NodeInput::new("n1", 3000, 8 * GI, 110)]);
+        bind(
+            &mut s,
+            PodInput::new("ns", "v-high").request(1000, GI).priority(50),
+            "n1",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "v-mid")
+                .label("g", "a")
+                .request(1000, GI)
+                .priority(30),
+            "n1",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "v-low")
+                .label("g", "a")
+                .request(1000, GI)
+                .priority(10),
+            "n1",
+        );
+        s.upsert_pdb(&PdbInput::new(
+            "ns",
+            "pdb-a",
+            LabelSelectorInput::labels(&[("g", "a")]),
+            1,
+        ));
+
+        let hi = s
+            .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+            .unwrap();
+        let PreemptionOutcome::Preempt(cand) = select_preemption_candidate(&s, &hi) else {
+            panic!("expected preemption candidate");
+        };
+        assert_eq!(cand.num_pdb_violations, 0);
+        let names: Vec<&str> = cand.victims.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["v-low", "v-high"]);
+    }
+
+    #[test]
+    fn preemption_pick_one_node_exact_tiebreak_hierarchy() {
+        // 1. Lowest max victim priority wins.
+        {
+            let mut s = snap_with(&[
+                NodeInput::new("n1", 2000, 4 * GI, 110),
+                NodeInput::new("n2", 2000, 4 * GI, 110),
+            ]);
+            bind(
+                &mut s,
+                PodInput::new("ns", "p1").request(2000, GI).priority(30),
+                "n1",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "p2").request(1000, GI).priority(20),
+                "n2",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "p3").request(1000, GI).priority(20),
+                "n2",
+            );
+            let hi = s
+                .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+                .unwrap();
+            let PreemptionOutcome::Preempt(c) = select_preemption_candidate(&s, &hi) else {
+                panic!("expected candidate");
+            };
+            assert_eq!(
+                c.node_name, "n2",
+                "max priority 20 beats 30 even with 2 victims"
+            );
+        }
+        // 2. Equal max priority -> lowest sum of priorities wins.
+        {
+            let mut s = snap_with(&[
+                NodeInput::new("n1", 2000, 4 * GI, 110),
+                NodeInput::new("n2", 2000, 4 * GI, 110),
+            ]);
+            bind(
+                &mut s,
+                PodInput::new("ns", "a1").request(1000, GI).priority(20),
+                "n1",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "a2").request(1000, GI).priority(15),
+                "n1",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "b1").request(1000, GI).priority(20),
+                "n2",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "b2").request(1000, GI).priority(5),
+                "n2",
+            );
+            let hi = s
+                .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+                .unwrap();
+            let PreemptionOutcome::Preempt(c) = select_preemption_candidate(&s, &hi) else {
+                panic!("expected candidate");
+            };
+            assert_eq!(c.node_name, "n2", "sum 25 beats sum 35");
+        }
+        // 3. Equal max & sum -> fewest victims wins.
+        {
+            let mut s = snap_with(&[
+                NodeInput::new("n1", 2000, 4 * GI, 110),
+                NodeInput::new("n2", 2000, 4 * GI, 110),
+            ]);
+            bind(
+                &mut s,
+                PodInput::new("ns", "a1").request(1000, GI).priority(20),
+                "n1",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "a2").request(1000, GI).priority(0),
+                "n1",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "b1").request(2000, GI).priority(20),
+                "n2",
+            );
+            let hi = s
+                .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+                .unwrap();
+            let PreemptionOutcome::Preempt(c) = select_preemption_candidate(&s, &hi) else {
+                panic!("expected candidate");
+            };
+            assert_eq!(c.node_name, "n2", "1 victim beats 2 victims");
+        }
+        // 4. Equal max, sum, count -> latest startTime (younger pod) wins.
+        {
+            let mut s = snap_with(&[
+                NodeInput::new("n1", 2000, 4 * GI, 110),
+                NodeInput::new("n2", 2000, 4 * GI, 110),
+            ]);
+            bind(
+                &mut s,
+                PodInput::new("ns", "older")
+                    .request(2000, GI)
+                    .priority(10)
+                    .start_time(1_700_000_000),
+                "n1",
+            );
+            bind(
+                &mut s,
+                PodInput::new("ns", "younger")
+                    .request(2000, GI)
+                    .priority(10)
+                    .start_time(1_700_005_000),
+                "n2",
+            );
+            let hi = s
+                .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+                .unwrap();
+            let PreemptionOutcome::Preempt(c) = select_preemption_candidate(&s, &hi) else {
+                panic!("expected candidate");
+            };
+            assert_eq!(c.node_name, "n2", "younger victim preferred");
+        }
+    }
+
+    #[test]
+    fn preemption_handles_terminating_pods_and_existing_nomination() {
+        let mut s = snap_with(&[
+            NodeInput::new("n1", 2000, 4 * GI, 110),
+            NodeInput::new("n2", 2000, 4 * GI, 110),
+        ]);
+        let mut term = PodInput::new("ns", "dying").request(2000, GI).priority(10);
+        term.terminating = true;
+        bind(&mut s, term, "n1");
+        bind(
+            &mut s,
+            PodInput::new("ns", "live").request(2000, GI).priority(10),
+            "n2",
+        );
+
+        // Fresh preemptor: picks n1 with ZERO new victims (waiting on dying pod).
+        let hi = s
+            .compile_pod(&PodInput::new("ns", "hi").request(2000, GI).priority(100))
+            .unwrap();
+        let PreemptionOutcome::Preempt(c) = select_preemption_candidate(&s, &hi) else {
+            panic!("expected 0-victim nomination on n1");
+        };
+        assert_eq!(c.node_name, "n1");
+        assert!(c.victims.is_empty());
+
+        // Already nominated on n1 while dying pod is still terminating -> KeepNomination.
+        let hi_nom = s
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(2000, GI)
+                    .priority(100)
+                    .nominated_on("n1"),
+            )
+            .unwrap();
+        assert_eq!(
+            select_preemption_candidate(&s, &hi_nom),
+            PreemptionOutcome::KeepNomination {
+                node_name: "n1".to_owned()
+            }
+        );
+
+        // Once n1 becomes unschedulable and n2 has no lower-priority pods, stale nomination clears.
+        s.upsert_node(&NodeInput::new("n1", 2000, 4 * GI, 110).unschedulable(true))
+            .unwrap();
+        s.remove_pod("ns", "live");
+        bind(
+            &mut s,
+            PodInput::new("ns", "equal").request(2000, GI).priority(100),
+            "n2",
+        );
+        assert_eq!(
+            select_preemption_candidate(&s, &hi_nom),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: true
+            }
+        );
+    }
+
+    #[test]
+    fn preemption_full_filter_host_port_anti_affinity_and_nominated_reservation() {
+        // HostPort preemption + higher-priority nominee blocking lower-priority preemption.
+        let mut s = snap_with(&[NodeInput::new("n1", 4000, 8 * GI, 110)]);
+        bind(
+            &mut s,
+            PodInput::new("ns", "port-holder")
+                .request(500, GI)
+                .host_port("", "TCP", 80)
+                .priority(10),
+            "n1",
+        );
+        let p = s
+            .compile_pod(
+                &PodInput::new("ns", "web")
+                    .request(500, GI)
+                    .host_port("", "TCP", 80)
+                    .priority(50),
+            )
+            .unwrap();
+        let PreemptionOutcome::Preempt(c) = select_preemption_candidate(&s, &p) else {
+            panic!("expected hostPort preemption");
+        };
+        assert_eq!(c.victims.len(), 1);
+        assert_eq!(c.victims[0].name, "port-holder");
+
+        // Nominate a higher-priority pod (prio 200) consuming 3800m CPU on n1:
+        // a medium-priority pod (prio 50) requesting 500m CANNOT preempt port-holder to fit on n1!
+        let big_nom = s
+            .compile_pod(
+                &PodInput::new("ns", "big-nom")
+                    .request(3800, GI)
+                    .priority(200)
+                    .nominated_on("n1"),
+            )
+            .unwrap();
+        s.upsert_nominated(big_nom);
+        assert_eq!(
+            select_preemption_candidate(&s, &p),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: false
+            }
+        );
+
+        // InterPodAntiAffinity preemption.
+        let mut s2 = snap_with(&[NodeInput::new("n1", 4000, 8 * GI, 110)]);
+        bind(
+            &mut s2,
+            PodInput::new("ns", "blocker")
+                .label("app", "cache")
+                .request(500, GI)
+                .priority(10),
+            "n1",
+        );
+        let mut p_anti = PodInput::new("ns", "hi-cache")
+            .label("app", "cache")
+            .request(500, GI)
+            .priority(100);
+        p_anti
+            .pod_anti_affinity
+            .required
+            .push(PodAffinityTermInput::new(
+                "kubernetes.io/hostname",
+                LabelSelectorInput::labels(&[("app", "cache")]),
+            ));
+        let p_anti_info = s2.compile_pod(&p_anti).unwrap();
+        let PreemptionOutcome::Preempt(c2) = select_preemption_candidate(&s2, &p_anti_info) else {
+            panic!("expected anti-affinity preemption");
+        };
+        assert_eq!(c2.victims.len(), 1);
+        assert_eq!(c2.victims[0].name, "blocker");
+    }
+}
+
+// ============================================================================
+// DRA Structured Parameters Core Allocator
+// ============================================================================
+
+mod dra_tests {
+    use super::*;
+    use rk_scheduler_core::{
+        AcceptAllSelectors, DeviceClassInput, DraAllocationMode, DraAttributeValue,
+        DraConstraintInput, DraConsumerRef, DraDeviceInput, DraDeviceTaint, DraDeviceToleration,
+        DraNodeSelection, DraRequestInput, DraRequestMode, DraState, DraSubRequestInput,
+        ExtVerdict, NodeExtension, NodeId, PodDraClaimRef, PreemptionOutcome,
+        RESOURCE_CLAIM_MAX_RESERVED_FOR, ResourceClaimInput, ResourceSliceInput,
+        select_preemption_candidate_with,
+    };
+
+    fn gpu_dev(name: &str, model: &str, mem_gi: i64, nvlink_domain: &str) -> DraDeviceInput {
+        DraDeviceInput {
+            name: name.to_owned(),
+            attributes: vec![
+                (
+                    "model".to_owned(),
+                    DraAttributeValue::String(model.to_owned()),
+                ),
+                (
+                    "nvlink".to_owned(),
+                    DraAttributeValue::String(nvlink_domain.to_owned()),
+                ),
+            ],
+            capacity_milli: vec![("memory".to_owned(), units(mem_gi * GI))],
+            capacity_raw: vec![("memory".to_owned(), format!("{mem_gi}Gi"))],
+            ..DraDeviceInput::default()
+        }
+    }
+
+    fn exact_req(name: &str, class: &str, mode: DraAllocationMode) -> DraRequestInput {
+        DraRequestInput {
+            name: name.to_owned(),
+            mode: DraRequestMode::Exactly(DraSubRequestInput {
+                device_class_name: class.to_owned(),
+                allocation_mode: mode,
+                ..DraSubRequestInput::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn dra_pool_generation_ignores_stale_generations() {
+        let snap = snap_with(&[node("n1")]);
+        let n1 = snap.node_id("n1").unwrap();
+        let mut dra = DraState::new();
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "slice-old".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![gpu_dev("old-gpu", "V100", 16, "d0")],
+        });
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "slice-new".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 2,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![gpu_dev("new-gpu", "H100", 80, "d1")],
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c1".to_owned(),
+            uid: "uid-c1".to_owned(),
+            requests: vec![exact_req("r1", "gpu", DraAllocationMode::ExactCount(1))],
+            ..ResourceClaimInput::default()
+        });
+
+        let pf = dra
+            .prefilter_pod(
+                "pod-1",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c1".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan = dra
+            .allocate_for_node(&snap, n1, &pf, &[], &mut AcceptAllSelectors)
+            .unwrap();
+        assert_eq!(plan.new_allocations.len(), 1);
+        assert_eq!(plan.new_allocations[0].1.results.len(), 1);
+        assert_eq!(plan.new_allocations[0].1.results[0].device, "new-gpu");
+    }
+
+    #[test]
+    fn dra_node_visibility_and_match_distinct_constraints_and_all_mode() {
+        let snap = snap_with(&[
+            node("n1").label("rack", "r1"),
+            node("n2").label("rack", "r2"),
+        ]);
+        let n1 = snap.node_id("n1").unwrap();
+        let n2 = snap.node_id("n2").unwrap();
+        let mut dra = DraState::new();
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+        // Rack-r1 selector pool with 3 GPUs: g0 (nvlink=d0), g1 (nvlink=d1), g2 (nvlink=d1).
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "rack-r1-slice".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "rack-r1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeSelector(vec![NodeSelectorTermInput::expr(
+                "rack",
+                "In",
+                &["r1"],
+            )]),
+            devices: vec![
+                gpu_dev("g0", "A100", 40, "d0"),
+                gpu_dev("g1", "A100", 40, "d1"),
+                gpu_dev("g2", "H100", 80, "d1"),
+            ],
+        });
+
+        // Claim requesting 2 GPUs with matchAttribute gpu.example.com/nvlink AND
+        // distinctAttribute gpu.example.com/model -> ONLY (g1, g2) satisfies both!
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "pair".to_owned(),
+            uid: "uid-pair".to_owned(),
+            requests: vec![exact_req("r", "gpu", DraAllocationMode::ExactCount(2))],
+            constraints: vec![
+                DraConstraintInput {
+                    requests: vec!["r".to_owned()],
+                    match_attribute: Some("gpu.example.com/nvlink".to_owned()),
+                    distinct_attribute: None,
+                },
+                DraConstraintInput {
+                    requests: vec!["r".to_owned()],
+                    match_attribute: None,
+                    distinct_attribute: Some("gpu.example.com/model".to_owned()),
+                },
+            ],
+            ..ResourceClaimInput::default()
+        });
+
+        let pf = dra
+            .prefilter_pod(
+                "pod-1",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/pair".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        // Not visible on n2 (rack=r2).
+        assert_eq!(
+            dra.allocate_for_node(&snap, n2, &pf, &[], &mut AcceptAllSelectors),
+            Err(FailReason::DraCannotAllocate)
+        );
+        let plan = dra
+            .allocate_for_node(&snap, n1, &pf, &[], &mut AcceptAllSelectors)
+            .unwrap();
+        let devs: Vec<&str> = plan.new_allocations[0]
+            .1
+            .results
+            .iter()
+            .map(|r| r.device.as_str())
+            .collect();
+        assert_eq!(devs, vec!["g1", "g2"]);
+        // Pool had NodeSelector(rack In [r1]): preserved on allocation nodeSelector.
+        assert_eq!(
+            plan.new_allocations[0].1.node_selector,
+            Some(vec![NodeSelectorTermInput::expr("rack", "In", &["r1"])])
+        );
+
+        // AllocationMode::All grabs all 3 GPUs on n1.
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "all-gpus".to_owned(),
+            uid: "uid-all".to_owned(),
+            requests: vec![exact_req("all", "gpu", DraAllocationMode::All)],
+            ..ResourceClaimInput::default()
+        });
+        let pf_all = dra
+            .prefilter_pod(
+                "pod-2",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/all-gpus".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan_all = dra
+            .allocate_for_node(&snap, n1, &pf_all, &[], &mut AcceptAllSelectors)
+            .unwrap();
+        assert_eq!(plan_all.new_allocations[0].1.results.len(), 3);
+    }
+
+    #[test]
+    fn dra_exclusive_reserve_unreserve_admin_access_multi_alloc_and_first_available() {
+        let snap = snap_with(&[node("n1")]);
+        let n1 = snap.node_id("n1").unwrap();
+        let mut dra = DraState::new();
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+        let mut shared = gpu_dev("g-shared", "T4", 16, "d0");
+        shared.allow_multiple_allocations = true;
+        let mut tainted = gpu_dev("g-tainted", "A100", 80, "d1");
+        tainted.taints.push(DraDeviceTaint {
+            key: "maintenance".to_owned(),
+            value: "true".to_owned(),
+            effect: "NoSchedule".to_owned(),
+        });
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "s1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![gpu_dev("g-excl", "A100", 40, "d0"), shared, tainted],
+        });
+
+        // Claim 1: requests 40Gi (only g-excl fits; g-tainted has untolerated taint, g-shared has 16Gi).
+        let mk_40g_claim = |name: &str, admin: bool| ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: name.to_owned(),
+            uid: format!("uid-{name}"),
+            requests: vec![DraRequestInput {
+                name: "r".to_owned(),
+                mode: DraRequestMode::Exactly(DraSubRequestInput {
+                    device_class_name: "gpu".to_owned(),
+                    allocation_mode: DraAllocationMode::ExactCount(1),
+                    admin_access: admin,
+                    capacity_requests: vec![("memory".to_owned(), units(40 * GI))],
+                    ..DraSubRequestInput::default()
+                }),
+            }],
+            ..ResourceClaimInput::default()
+        };
+        dra.upsert_resource_claim(mk_40g_claim("c1", false));
+        dra.upsert_resource_claim(mk_40g_claim("c2", false));
+        dra.upsert_resource_claim(mk_40g_claim("c-admin", true));
+
+        let pf1 = dra
+            .prefilter_pod(
+                "pod-1",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c1".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan1 = dra
+            .allocate_for_node(&snap, n1, &pf1, &[], &mut AcceptAllSelectors)
+            .unwrap();
+        assert_eq!(plan1.new_allocations[0].1.results[0].device, "g-excl");
+
+        // Reserve c1 in memory: c2 must now be blocked (no double-booking!).
+        let consumer1 = DraConsumerRef {
+            api_group: String::new(),
+            resource: "pods".to_owned(),
+            name: "p1".to_owned(),
+            uid: "pod-1".to_owned(),
+        };
+        dra.reserve("pod-1", 1, &consumer1, &plan1).unwrap();
+
+        let pf2 = dra
+            .prefilter_pod(
+                "pod-2",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c2".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            dra.allocate_for_node(&snap, n1, &pf2, &[], &mut AcceptAllSelectors),
+            Err(FailReason::DraCannotAllocate)
+        );
+
+        // adminAccess claim CAN still allocate g-excl even while exclusively reserved!
+        let pf_admin = dra
+            .prefilter_pod(
+                "pod-admin",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c-admin".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan_admin = dra
+            .allocate_for_node(&snap, n1, &pf_admin, &[], &mut AcceptAllSelectors)
+            .unwrap();
+        assert_eq!(plan_admin.new_allocations[0].1.results[0].device, "g-excl");
+        assert!(plan_admin.new_allocations[0].1.results[0].admin_access);
+
+        // FirstAvailable: sub1 asks for 80Gi without taint toleration (fails), sub2 tolerates taint -> wins!
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-fa".to_owned(),
+            uid: "uid-fa".to_owned(),
+            requests: vec![DraRequestInput {
+                name: "pick".to_owned(),
+                mode: DraRequestMode::FirstAvailable(vec![
+                    DraSubRequestInput {
+                        name: "clean-80g".to_owned(),
+                        device_class_name: "gpu".to_owned(),
+                        allocation_mode: DraAllocationMode::ExactCount(1),
+                        capacity_requests: vec![("memory".to_owned(), units(80 * GI))],
+                        ..DraSubRequestInput::default()
+                    },
+                    DraSubRequestInput {
+                        name: "tainted-80g".to_owned(),
+                        device_class_name: "gpu".to_owned(),
+                        allocation_mode: DraAllocationMode::ExactCount(1),
+                        capacity_requests: vec![("memory".to_owned(), units(80 * GI))],
+                        tolerations: vec![DraDeviceToleration {
+                            key: "maintenance".to_owned(),
+                            operator: "Exists".to_owned(),
+                            value: String::new(),
+                            effect: "NoSchedule".to_owned(),
+                        }],
+                        ..DraSubRequestInput::default()
+                    },
+                ]),
+            }],
+            ..ResourceClaimInput::default()
+        });
+        let pf_fa = dra
+            .prefilter_pod(
+                "pod-fa",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/c-fa".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        let plan_fa = dra
+            .allocate_for_node(&snap, n1, &pf_fa, &[], &mut AcceptAllSelectors)
+            .unwrap();
+        assert_eq!(
+            plan_fa.new_allocations[0].1.results[0].request,
+            "pick/tainted-80g"
+        );
+        assert_eq!(plan_fa.new_allocations[0].1.results[0].device, "g-tainted");
+
+        // Unreserve pod-1 -> c2 can now allocate g-excl!
+        assert!(dra.unreserve("pod-1", 1));
+        let plan2 = dra
+            .allocate_for_node(&snap, n1, &pf2, &[], &mut AcceptAllSelectors)
+            .unwrap();
+        assert_eq!(plan2.new_allocations[0].1.results[0].device, "g-excl");
+    }
+
+    #[test]
+    fn dra_reserved_for_limit_and_preemption_device_reclamation() {
+        let mut snap = snap_with(&[node("n1")]);
+        let n1 = snap.node_id("n1").unwrap();
+        let mut dra = DraState::new();
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "s1".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![gpu_dev("g0", "A100", 40, "d0")],
+        });
+
+        // Claim with 256 consumers rejects a 257th consumer.
+        let full_consumers: Vec<DraConsumerRef> = (0..RESOURCE_CLAIM_MAX_RESERVED_FOR)
+            .map(|i| DraConsumerRef {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: format!("p-{i}"),
+                uid: format!("u-{i}"),
+            })
+            .collect();
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "full".to_owned(),
+            uid: "uid-full".to_owned(),
+            allocation: Some(rk_scheduler_core::DraClaimAllocation {
+                results: Vec::new(),
+                node_selector: None,
+            }),
+            reserved_for: full_consumers,
+            ..ResourceClaimInput::default()
+        });
+        assert_eq!(
+            dra.prefilter_pod(
+                "u-new",
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/full".to_owned(),
+                    from_template: false,
+                }],
+            ),
+            Err(FailReason::DraReservedForFull)
+        );
+
+        // Low-priority pod holds exclusive GPU g0 via claim `low-claim`.
+        let low = PodInput::new("ns", "low").request(500, GI).priority(10);
+        let low_uid = low.uid.clone();
+        bind(&mut snap, low, "n1");
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "low-claim".to_owned(),
+            uid: "uid-low".to_owned(),
+            allocation: Some(rk_scheduler_core::DraClaimAllocation {
+                results: vec![rk_scheduler_core::DraAllocatedDevice {
+                    request: "r".to_owned(),
+                    driver: "gpu.example.com".to_owned(),
+                    pool: "n1".to_owned(),
+                    device: "g0".to_owned(),
+                    admin_access: false,
+                    share_id: None,
+                }],
+                node_selector: None,
+            }),
+            reserved_for: vec![DraConsumerRef {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: "low".to_owned(),
+                uid: low_uid,
+            }],
+            ..ResourceClaimInput::default()
+        });
+        dra.upsert_resource_claim(ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "hi-claim".to_owned(),
+            uid: "uid-hi".to_owned(),
+            requests: vec![exact_req("r", "gpu", DraAllocationMode::ExactCount(1))],
+            ..ResourceClaimInput::default()
+        });
+
+        let hi = snap
+            .compile_pod(&PodInput::new("ns", "hi").request(500, GI).priority(100))
+            .unwrap();
+        let pf = dra
+            .prefilter_pod(
+                &hi.uid,
+                &[PodDraClaimRef {
+                    pod_claim_name: "g".to_owned(),
+                    claim_key: "ns/hi-claim".to_owned(),
+                    from_template: false,
+                }],
+            )
+            .unwrap();
+        // Currently g0 is held by low -> cannot allocate on n1.
+        assert_eq!(
+            dra.allocate_for_node(&snap, n1, &pf, &[], &mut AcceptAllSelectors),
+            Err(FailReason::DraCannotAllocate)
+        );
+
+        // Preemption simulation with DRA extension frees g0 when `low` is removed!
+        struct TestDraExt<'a> {
+            snap: &'a ClusterSnapshot,
+            dra: &'a DraState,
+            pf: &'a rk_scheduler_core::DraPodPreFilter,
+        }
+        impl NodeExtension for TestDraExt<'_> {
+            fn active(&self) -> bool {
+                true
+            }
+            fn filter(&mut self, node: NodeId, name: &str) -> ExtVerdict {
+                self.filter_without_pods(node, name, &[])
+            }
+            fn filter_without_pods(
+                &mut self,
+                node: NodeId,
+                _name: &str,
+                removed: &[&str],
+            ) -> ExtVerdict {
+                match self.dra.allocate_for_node(
+                    self.snap,
+                    node,
+                    self.pf,
+                    removed,
+                    &mut AcceptAllSelectors,
+                ) {
+                    Ok(_) => ExtVerdict::PASS,
+                    Err(r) => ExtVerdict::fail(r),
+                }
+            }
+        }
+        let mut ext = TestDraExt {
+            snap: &snap,
+            dra: &dra,
+            pf: &pf,
+        };
+        let PreemptionOutcome::Preempt(cand) =
+            select_preemption_candidate_with(&snap, &hi, &mut ext)
+        else {
+            panic!("expected preemption of low-priority GPU holder");
+        };
+        assert_eq!(cand.node_name, "n1");
+        assert_eq!(cand.victims.len(), 1);
+        assert_eq!(cand.victims[0].name, "low");
+    }
+}

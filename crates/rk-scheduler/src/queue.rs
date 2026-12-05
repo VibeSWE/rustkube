@@ -141,8 +141,18 @@ impl ClusterEvent {
     pub const CSI_CAPACITY_CHANGE: Self = Self(1 << 15);
     /// `VolumeAttachment/Delete`: a CSI attach slot on the node was freed.
     pub const VOLUME_ATTACHMENT_DELETE: Self = Self(1 << 16);
+    /// `ResourceSlice/Add|Update|Delete`: DRA device pools changed.
+    pub const RESOURCE_SLICE_CHANGE: Self = Self(1 << 17);
+    /// `DeviceClass/Add|Update`: DRA device class selectors changed.
+    pub const DEVICE_CLASS_CHANGE: Self = Self(1 << 18);
+    /// `ResourceClaim/Add|Update|Delete`: DRA claim allocation or reservation changed.
+    pub const RESOURCE_CLAIM_CHANGE: Self = Self(1 << 19);
+    /// `ResourceClaimTemplate/Add|Update`: DRA claim template changed.
+    pub const RESOURCE_CLAIM_TEMPLATE_CHANGE: Self = Self(1 << 20);
+    /// `PodDisruptionBudget/Add|Update|Delete`: PDB disruption budget changed.
+    pub const PDB_CHANGE: Self = Self(1 << 21);
     /// Every event (`UnschedulableTimeout` / explicit flush).
-    pub const ALL: Self = Self((1 << 17) - 1);
+    pub const ALL: Self = Self((1 << 22) - 1);
 
     /// Union.
     #[must_use]
@@ -237,6 +247,17 @@ pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
                 | ClusterEvent::PV_CHANGE.0
                 | ClusterEvent::CSI_NODE_CHANGE.0
                 | ClusterEvent::VOLUME_ATTACHMENT_DELETE.0
+        }
+        // `dynamicresources.EventsToRegister`.
+        Plugin::DynamicResources => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::NODE_LABEL.0
+                | ClusterEvent::POD_DELETE.0
+                | ClusterEvent::NOMINATED_POD_REMOVED.0
+                | ClusterEvent::RESOURCE_SLICE_CHANGE.0
+                | ClusterEvent::DEVICE_CLASS_CHANGE.0
+                | ClusterEvent::RESOURCE_CLAIM_CHANGE.0
+                | ClusterEvent::RESOURCE_CLAIM_TEMPLATE_CHANGE.0
         }
     };
     ClusterEvent(e)

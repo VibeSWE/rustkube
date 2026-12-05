@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind, err_cold};
 use crate::input::{
-    ContainerInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PodAffinityTermInput,
-    PodInput, ResourceList, TopologySpreadInput,
+    ContainerInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
+    PodAffinityTermInput, PodInput, PreemptionPolicy, ResourceList, TopologySpreadInput,
 };
 use crate::intern::{Interner, Sym};
 use crate::selector::{AffinityTerm, LabelSelector, Labels, NodeTerm, SelOp, WeightedAffinityTerm};
@@ -535,6 +535,43 @@ pub struct SpreadConstraint {
     pub honor_node_taints: bool,
 }
 
+/// Compiled `policy/v1` `PodDisruptionBudget` used by `DefaultPreemption`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdbInfo {
+    /// `namespace/name` cache key.
+    pub key: Arc<str>,
+    /// `metadata.uid`.
+    pub uid: Box<str>,
+    /// Namespace.
+    pub namespace: Sym,
+    /// Compiled `spec.selector`.
+    pub selector: LabelSelector,
+    /// `status.disruptionsAllowed`.
+    pub disruptions_allowed: i32,
+}
+
+impl PdbInfo {
+    /// Compiles a [`PdbInput`] against `interner`.
+    #[must_use]
+    pub fn compile(interner: &mut Interner, pdb: &PdbInput) -> Self {
+        Self {
+            key: Arc::from(pdb.key()),
+            uid: pdb.uid.as_str().into(),
+            namespace: interner.intern(&pdb.namespace),
+            selector: LabelSelector::compile(interner, pdb.selector.as_ref()),
+            disruptions_allowed: pdb.disruptions_allowed,
+        }
+    }
+
+    /// `true` when this PDB selects `pod` (same namespace and label selector
+    /// matches).
+    #[inline]
+    #[must_use]
+    pub fn matches_pod(&self, pod: &PodInfo, interner: &Interner) -> bool {
+        self.namespace == pod.namespace && self.selector.matches(&pod.labels, interner)
+    }
+}
+
 /// Compiled, immutable `v1.Pod` scheduling state (shared as `Arc<PodInfo>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PodInfo {
@@ -552,6 +589,10 @@ pub struct PodInfo {
     pub node_name: Sym,
     /// `spec.priority`.
     pub priority: i32,
+    /// `spec.preemptionPolicy`.
+    pub preemption_policy: PreemptionPolicy,
+    /// `status.startTime` as Unix epoch seconds (`None` = not yet started).
+    pub start_time_secs: Option<i64>,
     /// `status.nominatedNodeName` ([`Sym::EMPTY`] when unset).
     pub nominated_node: Sym,
     /// Exact requests (`PodRequests` incl. overhead and resize status).
@@ -693,6 +734,8 @@ impl PodInfo {
             terminating: pod.terminating,
             node_name: interner.intern(&pod.node_name),
             priority: pod.priority,
+            preemption_policy: pod.preemption_policy,
+            start_time_secs: pod.start_time_secs,
             nominated_node: interner.intern(&pod.nominated_node_name),
             requests,
             non_zero_cpu,

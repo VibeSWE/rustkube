@@ -232,7 +232,10 @@ fn cycle(c: &mut Core) -> Option<String> {
             assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound));
             Some(req.node)
         }
-        CycleOutcome::Unschedulable(_) | CycleOutcome::Error(_) | CycleOutcome::Skipped(_) => None,
+        CycleOutcome::Preempt(_)
+        | CycleOutcome::Unschedulable(_)
+        | CycleOutcome::Error(_)
+        | CycleOutcome::Skipped(_) => None,
     }
 }
 
@@ -956,6 +959,8 @@ struct Router {
     rcs: MockClient,
     rss: MockClient,
     sss: MockClient,
+    pdbs: MockClient,
+    pcs: MockClient,
     rest: MockClient,
     /// Blocks Event creation until permits are added.
     event_gate: Option<Arc<Semaphore>>,
@@ -982,6 +987,8 @@ impl Router {
             "replicationcontrollers" => &self.rcs,
             "replicasets" => &self.rss,
             "statefulsets" => &self.sss,
+            "poddisruptionbudgets" => &self.pdbs,
+            "priorityclasses" => &self.pcs,
             _ => &self.rest,
         }
     }
@@ -4432,6 +4439,7 @@ mod volume_binding {
                 evaluated_nodes: 1,
                 feasible_nodes: 1,
                 volumes: Some(Arc::new(plan)),
+                dra: None,
                 retired: Some(retired),
             };
             drop(retire);
@@ -4645,5 +4653,755 @@ mod volume_binding {
         add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["c1"]));
         let msg = unschedulable_message(&mut c);
         assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
+    }
+}
+
+// ============================================================================
+// PDB-Aware DefaultPreemption & DRA Structured Parameters integration tests
+// ============================================================================
+
+mod preemption_dra_integration {
+    use super::*;
+    use rk_api_core::core_v1::{PodResourceClaim, PodResourceClaimStatus};
+    use rk_api_meta::ObjectMeta;
+    use rk_api_policy::{PodDisruptionBudget, PodDisruptionBudgetSpec, PodDisruptionBudgetStatus};
+    use rk_api_resource::{
+        AllocationResult, CELDeviceSelector, Device, DeviceAllocationResult, DeviceAttribute,
+        DeviceCapacity, DeviceClaim, DeviceClass, DeviceClassSpec, DeviceRequest,
+        DeviceRequestAllocationResult, DeviceSelector, ExactDeviceRequest, ResourceClaim,
+        ResourceClaimConsumerReference, ResourceClaimSpec, ResourceClaimStatus, ResourcePool,
+        ResourceSlice, ResourceSliceSpec,
+    };
+    use rk_api_scheduling::PriorityClass;
+    use rk_scheduler::{
+        DeviceClassObject, DraEvent, DraOptions, PdbObject, PreemptionOptions, PriorityClassObject,
+        REASON_PREEMPTED, ResourceClaimObject, ResourceSliceObject, bind_pod_dra,
+        prebind_and_bind_with_dra, rollback_dra_claims,
+    };
+
+    fn added<T>(o: T) -> InformerEvent<T> {
+        InformerEvent::Added(Arc::new(o))
+    }
+
+    fn mk_pdb(ns: &str, name: &str, labels: &[(&str, &str)], allowed: i32) -> PodDisruptionBudget {
+        PodDisruptionBudget {
+            metadata: ObjectMeta {
+                namespace: ns.to_owned(),
+                name: name.to_owned(),
+                uid: format!("uid-pdb-{ns}-{name}"),
+                resource_version: next_rv(),
+                ..ObjectMeta::default()
+            },
+            spec: PodDisruptionBudgetSpec {
+                selector: Some(Box::new(LabelSelector {
+                    match_labels: Some(smap(labels)),
+                    ..LabelSelector::default()
+                })),
+                ..PodDisruptionBudgetSpec::default()
+            },
+            status: PodDisruptionBudgetStatus {
+                disruptions_allowed: allowed,
+                ..PodDisruptionBudgetStatus::default()
+            },
+            ..PodDisruptionBudget::default()
+        }
+    }
+
+    fn mk_priority_class(name: &str, value: i32, policy: Option<&str>) -> PriorityClass {
+        PriorityClass {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-pc-{name}"),
+                resource_version: next_rv(),
+                ..ObjectMeta::default()
+            },
+            value,
+            preemption_policy: policy.map(str::to_owned),
+            ..PriorityClass::default()
+        }
+    }
+
+    fn mk_device_class(name: &str, cel_exprs: &[&str]) -> DeviceClass {
+        DeviceClass {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-dc-{name}"),
+                resource_version: next_rv(),
+                ..ObjectMeta::default()
+            },
+            spec: DeviceClassSpec {
+                selectors: cel_exprs
+                    .iter()
+                    .map(|e| DeviceSelector {
+                        cel: Some(Box::new(CELDeviceSelector {
+                            expression: (*e).to_owned(),
+                        })),
+                    })
+                    .collect(),
+                ..DeviceClassSpec::default()
+            },
+            ..DeviceClass::default()
+        }
+    }
+
+    fn mk_gpu_device(name: &str, model: &str, mem: &str, nvlink: bool) -> Device {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "model".to_owned(),
+            DeviceAttribute {
+                string: Some(model.to_owned()),
+                ..DeviceAttribute::default()
+            },
+        );
+        attrs.insert(
+            "nvlink".to_owned(),
+            DeviceAttribute {
+                bool: Some(nvlink),
+                ..DeviceAttribute::default()
+            },
+        );
+        let mut caps = BTreeMap::new();
+        caps.insert(
+            "memory".to_owned(),
+            DeviceCapacity {
+                value: q(mem),
+                request_policy: None,
+            },
+        );
+        Device {
+            name: name.to_owned(),
+            attributes: Some(attrs),
+            capacity: Some(caps),
+            ..Device::default()
+        }
+    }
+
+    fn mk_slice(
+        name: &str,
+        driver: &str,
+        pool: &str,
+        generation: i64,
+        node_name: Option<&str>,
+        all_nodes: Option<bool>,
+        devices: Vec<Device>,
+    ) -> ResourceSlice {
+        ResourceSlice {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-rs-{name}"),
+                resource_version: next_rv(),
+                ..ObjectMeta::default()
+            },
+            spec: ResourceSliceSpec {
+                driver: driver.to_owned(),
+                pool: ResourcePool {
+                    name: pool.to_owned(),
+                    generation,
+                    resource_slice_count: 1,
+                },
+                node_name: node_name.map(str::to_owned),
+                all_nodes,
+                devices,
+                ..ResourceSliceSpec::default()
+            },
+            ..ResourceSlice::default()
+        }
+    }
+
+    fn mk_claim(
+        ns: &str,
+        name: &str,
+        class: &str,
+        cel_exprs: &[&str],
+        count: i64,
+        mode: &str,
+    ) -> ResourceClaim {
+        ResourceClaim {
+            metadata: ObjectMeta {
+                namespace: ns.to_owned(),
+                name: name.to_owned(),
+                uid: format!("uid-rc-{ns}-{name}"),
+                resource_version: next_rv(),
+                ..ObjectMeta::default()
+            },
+            spec: ResourceClaimSpec {
+                devices: DeviceClaim {
+                    requests: Some(vec![DeviceRequest {
+                        name: "gpu".to_owned(),
+                        exactly: Some(Box::new(ExactDeviceRequest {
+                            device_class_name: class.to_owned(),
+                            selectors: cel_exprs
+                                .iter()
+                                .map(|e| DeviceSelector {
+                                    cel: Some(Box::new(CELDeviceSelector {
+                                        expression: (*e).to_owned(),
+                                    })),
+                                })
+                                .collect(),
+                            allocation_mode: mode.to_owned(),
+                            count,
+                            ..ExactDeviceRequest::default()
+                        })),
+                        first_available: Vec::new(),
+                    }]),
+                    constraints: Vec::new(),
+                    config: Vec::new(),
+                },
+            },
+            status: ResourceClaimStatus::default(),
+            ..ResourceClaim::default()
+        }
+    }
+
+    fn with_dra_claim(mut p: Pod, name: &str, claim_name: &str) -> Pod {
+        p.spec.resource_claims.push(PodResourceClaim {
+            name: name.to_owned(),
+            resource_claim_name: Some(claim_name.to_owned()),
+            resource_claim_template_name: None,
+        });
+        p
+    }
+
+    fn with_dra_template(mut p: Pod, name: &str, tpl_name: &str, generated_claim: &str) -> Pod {
+        p.spec.resource_claims.push(PodResourceClaim {
+            name: name.to_owned(),
+            resource_claim_name: None,
+            resource_claim_template_name: Some(tpl_name.to_owned()),
+        });
+        p.status
+            .resource_claim_statuses
+            .push(PodResourceClaimStatus {
+                name: name.to_owned(),
+                resource_claim_name: Some(generated_claim.to_owned()),
+            });
+        p
+    }
+
+    fn opts_preempt_dra() -> SchedulerOptions {
+        SchedulerOptions {
+            default_spread: false,
+            preemption: Some(PreemptionOptions::default()),
+            dra: Some(DraOptions::default()),
+            ..SchedulerOptions::default()
+        }
+    }
+
+    #[test]
+    fn preemption_priority_class_and_pdb_and_nomination_protection_in_core() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "2", "4Gi"))));
+        core.on_node_event(&added(NodeObject(node("n2", "2", "4Gi"))));
+        core.on_priority_class_event(&added(PriorityClassObject(mk_priority_class(
+            "high",
+            1000,
+            Some("PreemptLowerPriority"),
+        ))));
+        core.on_priority_class_event(&added(PriorityClassObject(mk_priority_class(
+            "high-never",
+            1000,
+            Some("Never"),
+        ))));
+        core.on_pdb_event(&added(PdbObject(mk_pdb(
+            "ns",
+            "db-pdb",
+            &[("app", "db")],
+            0,
+        ))));
+
+        let mut p_db = on_node(pod("ns", "db", "1500m", "1Gi"), "n1");
+        p_db.metadata.labels = Some(smap(&[("app", "db")]));
+        p_db.spec.priority = Some(10);
+        core.on_pod_event(&added(PodObject(p_db)));
+
+        let mut p_web = on_node(pod("ns", "web", "1500m", "1Gi"), "n2");
+        p_web.spec.priority = Some(50);
+        core.on_pod_event(&added(PodObject(p_web)));
+
+        // Pod using PriorityClass `high-never` must NOT preempt.
+        let mut never_pod = pod("ns", "never-hi", "1500m", "1Gi");
+        never_pod.spec.priority_class_name = "high-never".to_owned();
+        never_pod.status.nominated_node_name = "n2".to_owned();
+        core.on_pod_event(&added(PodObject(never_pod)));
+        let CycleOutcome::Unschedulable(rep) = core.schedule_one().unwrap() else {
+            panic!("preemptionPolicy=Never must not preempt");
+        };
+        assert!(
+            rep.clear_nominated_node,
+            "stale nominatedNodeName must be cleared"
+        );
+
+        // Pod using PriorityClass `high` preempts `web` on n2 (0 PDB violations) instead of `db` on n1.
+        let mut hi_pod = pod("ns", "hi", "1500m", "1Gi");
+        hi_pod.spec.priority_class_name = "high".to_owned();
+        core.on_pod_event(&added(PodObject(hi_pod)));
+        let CycleOutcome::Preempt(preempt) = core.schedule_one().unwrap() else {
+            panic!("expected preemption");
+        };
+        assert_eq!(preempt.nominated_node, "n2");
+        assert_eq!(preempt.num_pdb_violations, 0);
+        assert_eq!(preempt.victims.len(), 1);
+        assert_eq!(preempt.victims[0].name, "web");
+        // In-memory nomination is recorded immediately so a lower-priority pod
+        // cannot steal the remaining 500m CPU on n2!
+        assert_eq!(core.snapshot().nominated_node("uid-ns-hi"), Some("n2"));
+
+        let mut thief = pod("ns", "thief", "500m", "512Mi");
+        thief.spec.priority = Some(5);
+        core.on_pod_event(&added(PodObject(thief)));
+        let thief_out = core.schedule_one().unwrap();
+        match thief_out {
+            // Thief can only land on n1 (which has 500m free and no high-priority nominee),
+            // NEVER on n2 (reserved for nominated pod `hi`)!
+            CycleOutcome::Bind(b) => assert_eq!(b.node, "n1"),
+            other => panic!("expected thief on n1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dra_cel_selectors_and_template_claim_and_exclusive_double_book_guard() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        core.on_node_event(&added(NodeObject(node("n2", "4", "8Gi"))));
+
+        // DeviceClass with CEL selector checking driver.
+        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+            mk_device_class("nvidia-gpu", &["device.driver == \"gpu.example.com\""]),
+        ))));
+
+        // n1 has a small 8Gi V100 (no nvlink); n2 has a 40Gi A100 (with nvlink).
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            mk_slice(
+                "slice-n1",
+                "gpu.example.com",
+                "n1",
+                1,
+                Some("n1"),
+                None,
+                vec![mk_gpu_device("gpu-0", "V100", "8Gi", false)],
+            ),
+        ))));
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            mk_slice(
+                "slice-n2",
+                "gpu.example.com",
+                "n2",
+                1,
+                Some("n2"),
+                None,
+                vec![mk_gpu_device("gpu-a100", "A100", "40Gi", true)],
+            ),
+        ))));
+
+        // ResourceClaim with real Kubernetes DRA CEL selectors using attributes + quantity()!
+        let claim = mk_claim(
+            "ns",
+            "p1-gpu-abc",
+            "nvidia-gpu",
+            &[
+                "device.attributes[\"gpu.example.com\"].model == \"A100\"",
+                "device.attributes[\"gpu.example.com\"].nvlink == true",
+                "device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"16Gi\")) >= 0",
+            ],
+            1,
+            "ExactCount",
+        );
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim))));
+
+        // Pod references it via ResourceClaimTemplate + status.resourceClaimStatuses.
+        let p1 = with_dra_template(
+            pod("ns", "p1", "500m", "512Mi"),
+            "gpu",
+            "gpu-tpl",
+            "p1-gpu-abc",
+        );
+        core.on_pod_event(&added(PodObject(p1)));
+
+        let CycleOutcome::Bind(req1) = core.schedule_one().unwrap() else {
+            panic!("p1 must bind to n2 via DRA CEL match");
+        };
+        assert_eq!(req1.node, "n2");
+        let dra_plan = req1.dra.as_ref().expect("DRA PreBind plan attached");
+        assert_eq!(dra_plan.updates.len(), 1);
+        let alloc = dra_plan.updates[0]
+            .set_allocation
+            .as_ref()
+            .expect("new allocation computed");
+        assert_eq!(alloc.results.len(), 1);
+        assert_eq!(alloc.results[0].driver, "gpu.example.com");
+        assert_eq!(alloc.results[0].pool, "n2");
+        assert_eq!(alloc.results[0].device, "gpu-a100");
+        assert!(
+            alloc.node_selector.is_some(),
+            "node-specific slice pins allocation.nodeSelector"
+        );
+
+        // Concurrent second pod with another claim requesting A100 on n2 MUST NOT double-book!
+        let claim2 = mk_claim(
+            "ns",
+            "c2",
+            "nvidia-gpu",
+            &["device.attributes[\"gpu.example.com\"].model == \"A100\""],
+            1,
+            "ExactCount",
+        );
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim2))));
+        let p2 = with_dra_claim(pod("ns", "p2", "500m", "512Mi"), "gpu", "c2");
+        core.on_pod_event(&added(PodObject(p2)));
+        let CycleOutcome::Unschedulable(rep2) = core.schedule_one().unwrap() else {
+            panic!("p2 must NOT double-book gpu-a100 while p1 is assumed");
+        };
+        assert!(rep2.plugins.contains(Plugin::DynamicResources));
+
+        // Advance clock past p2's 1s backoff while p2 is still parked in unschedulableQ,
+        // then simulate bind failure for p1 -> Unreserve fires RESOURCE_CLAIM_CHANGE,
+        // waking p2 directly into activeQ while p1 enters backoffQ!
+        clock.advance(Duration::from_secs(2));
+        core.on_bind_result(&req1.key, &req1.uid, req1.attempt, BindOutcome::Failed);
+        let CycleOutcome::Bind(req2) = core.schedule_one().unwrap() else {
+            panic!("p2 must schedule onto n2 once p1's DRA reservation rolled back");
+        };
+        assert_eq!(req2.key.as_ref(), "ns/p2");
+        assert_eq!(req2.node, "n2");
+    }
+
+    #[test]
+    fn dra_already_allocated_claim_filters_by_node_selector_and_updates_reserved_for() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        core.on_node_event(&added(NodeObject(node("n2", "4", "8Gi"))));
+
+        // Already-allocated claim pinned to n2 via allocation.nodeSelector.
+        let mut claim = mk_claim("ns", "shared", "nvidia-gpu", &[], 1, "ExactCount");
+        claim.status.allocation = Some(Box::new(AllocationResult {
+            devices: DeviceAllocationResult {
+                results: vec![DeviceRequestAllocationResult {
+                    request: "gpu".to_owned(),
+                    driver: "gpu.example.com".to_owned(),
+                    pool: "n2".to_owned(),
+                    device: "gpu-0".to_owned(),
+                    ..DeviceRequestAllocationResult::default()
+                }],
+                config: Vec::new(),
+            },
+            node_selector: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: Vec::new(),
+                    match_fields: vec![NodeSelectorRequirement {
+                        key: "metadata.name".to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec!["n2".to_owned()],
+                    }],
+                }]),
+            })),
+            allocation_timestamp: None,
+        }));
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim))));
+
+        let p = with_dra_claim(pod("ns", "p", "500m", "512Mi"), "gpu", "shared");
+        core.on_pod_event(&added(PodObject(p)));
+        let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+            panic!("pod must bind to n2 matching pre-allocated claim nodeSelector");
+        };
+        assert_eq!(req.node, "n2");
+        let plan = req
+            .dra
+            .as_ref()
+            .expect("PreBind must add pod to reservedFor");
+        assert_eq!(plan.updates.len(), 1);
+        assert!(
+            plan.updates[0].set_allocation.is_none(),
+            "already-allocated claim only updates reservedFor"
+        );
+    }
+
+    #[test]
+    fn dra_preemption_evicts_low_priority_gpu_holder_in_scheduler_core() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+            mk_device_class("gpu", &["device.driver == \"gpu.example.com\""]),
+        ))));
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            mk_slice(
+                "s1",
+                "gpu.example.com",
+                "n1",
+                1,
+                Some("n1"),
+                None,
+                vec![mk_gpu_device("g0", "H100", "80Gi", true)],
+            ),
+        ))));
+
+        let mut low = on_node(pod("ns", "low", "500m", "512Mi"), "n1");
+        low.spec.priority = Some(10);
+        let low_uid = low.metadata.uid.clone();
+        core.on_pod_event(&added(PodObject(low)));
+
+        let mut low_claim = mk_claim("ns", "low-c", "gpu", &[], 1, "ExactCount");
+        low_claim.status.allocation = Some(Box::new(AllocationResult {
+            devices: DeviceAllocationResult {
+                results: vec![DeviceRequestAllocationResult {
+                    request: "gpu".to_owned(),
+                    driver: "gpu.example.com".to_owned(),
+                    pool: "n1".to_owned(),
+                    device: "g0".to_owned(),
+                    ..DeviceRequestAllocationResult::default()
+                }],
+                config: Vec::new(),
+            },
+            node_selector: None,
+            allocation_timestamp: None,
+        }));
+        low_claim
+            .status
+            .reserved_for
+            .push(ResourceClaimConsumerReference {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: "low".to_owned(),
+                uid: low_uid,
+            });
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            low_claim,
+        ))));
+
+        let hi_claim = mk_claim(
+            "ns",
+            "hi-c",
+            "gpu",
+            &["device.attributes[\"gpu.example.com\"].model == \"H100\""],
+            1,
+            "ExactCount",
+        );
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            hi_claim,
+        ))));
+        let mut hi = with_dra_claim(pod("ns", "hi", "500m", "512Mi"), "gpu", "hi-c");
+        hi.spec.priority = Some(100);
+        core.on_pod_event(&added(PodObject(hi)));
+
+        let CycleOutcome::Preempt(preempt) = core.schedule_one().unwrap() else {
+            panic!("high-priority DRA pod must preempt low-priority GPU holder");
+        };
+        assert_eq!(preempt.nominated_node, "n1");
+        assert_eq!(preempt.victims.len(), 1);
+        assert_eq!(preempt.victims[0].name, "low");
+    }
+
+    #[tokio::test]
+    async fn dra_prebind_persists_claim_status_and_rolls_back_on_bind_failure() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+            mk_device_class("gpu", &["device.driver == \"gpu.example.com\""]),
+        ))));
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            mk_slice(
+                "s1",
+                "gpu.example.com",
+                "n1",
+                1,
+                Some("n1"),
+                None,
+                vec![mk_gpu_device("g0", "A100", "40Gi", true)],
+            ),
+        ))));
+        let claim = mk_claim("ns", "c1", "gpu", &[], 1, "ExactCount");
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            claim.clone(),
+        ))));
+        let p = with_dra_claim(pod("ns", "p1", "500m", "512Mi"), "gpu", "c1");
+        core.on_pod_event(&added(PodObject(p)));
+        let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+            panic!("expected bind");
+        };
+
+        // Seed live ResourceClaim in MockClient.
+        let ctx = RequestContext::new(Identity::kube_scheduler());
+        let claim_ref = ObjectRef::namespaced(ResourceClaimObject::gvr(), "ns", "c1");
+        let client = MockClient::new();
+        client
+            .seed_object(&claim_ref, raw(&ResourceClaimObject(claim.clone())))
+            .unwrap();
+
+        // 1. PreBind succeeds: verify `update_status` writes allocation + reservedFor.
+        let plan = req.dra.as_ref().unwrap();
+        let written = bind_pod_dra(&client, &ctx, plan, DraOptions::default())
+            .await
+            .expect("PreBind status update should succeed");
+        assert_eq!(written.entries.len(), 1);
+        assert!(written.entries[0].2, "we_set_allocation == true");
+
+        let status_raw = client
+            .get_subresource(
+                &ctx,
+                &claim_ref,
+                &Subresource::Status,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        let updated_rc = ResourceClaimObject::decode(&status_raw.body).unwrap();
+        let alloc = updated_rc
+            .0
+            .status
+            .allocation
+            .as_ref()
+            .expect("status.allocation must be populated");
+        assert_eq!(alloc.devices.results[0].device, "g0");
+        assert_eq!(updated_rc.0.status.reserved_for.len(), 1);
+        assert_eq!(updated_rc.0.status.reserved_for[0].uid, req.uid.as_ref());
+
+        // 2. Rollback after bind failure: clears reservedFor & allocation on API server!
+        // Mirror the persisted status onto the main object so rollback's GET sees it.
+        client.seed_object(&claim_ref, raw(&updated_rc)).unwrap();
+        rollback_dra_claims(&client, &ctx, &written).await;
+        let rolled_raw = client
+            .get_subresource(
+                &ctx,
+                &claim_ref,
+                &Subresource::Status,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        let rolled_back = ResourceClaimObject::decode(&rolled_raw.body).unwrap();
+        assert!(
+            rolled_back.0.status.reserved_for.is_empty(),
+            "rollback must remove consumer from reservedFor"
+        );
+        assert!(
+            rolled_back.0.status.allocation.is_none(),
+            "rollback must clear allocation when no consumers remain"
+        );
+
+        // 3. `prebind_and_bind_with_dra` orders ResourceClaim status update BEFORE pods/binding.
+        let client2 = MockClient::new();
+        client2
+            .seed_object(&claim_ref, raw(&ResourceClaimObject(claim)))
+            .unwrap();
+        let (bind_res, dra_written) =
+            prebind_and_bind_with_dra(&client2, &ctx, &req, None, Some(DraOptions::default()))
+                .await
+                .expect("prebind_and_bind_with_dra must succeed");
+        assert!(bind_res.is_ok());
+        assert!(dra_written.is_some());
+        let verbs: Vec<MockVerb> = client2
+            .recorded_calls()
+            .into_iter()
+            .map(|c| c.verb)
+            .collect();
+        assert_eq!(
+            verbs,
+            vec![MockVerb::UpdateSubresource, MockVerb::CreateSubresource],
+            "ResourceClaim status update MUST happen BEFORE pods/binding"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_preemption_deletes_victim_emits_preempted_event_and_patches_nominated_node() {
+        let n1 = node("n1", "2", "4Gi");
+        let mut low = on_node(pod("ns", "victim", "1500m", "1Gi"), "n1");
+        low.spec.priority = Some(10);
+        let mut hi = pod("ns", "preemptor", "1500m", "1Gi");
+        hi.spec.priority = Some(100);
+
+        let cluster = Cluster::new(&[n1], &[low.clone(), hi.clone()]);
+        let (_pdb_h, pdb_s) = MockWatchStream::pair();
+        let (_pc_h, pc_s) = MockWatchStream::pair();
+        cluster.router.pdbs.enqueue_watch(pdb_s);
+        cluster.router.pcs.enqueue_watch(pc_s);
+
+        let opts = SchedulerOptions {
+            default_spread: false,
+            preemption: Some(PreemptionOptions::default()),
+            ..SchedulerOptions::default()
+        };
+        let (task, ctrl, mut obs_rx) = cluster.start_with(opts, None);
+
+        // 1. Wait for Preempted observer event.
+        let ev = tokio::time::timeout(Duration::from_secs(5), obs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            SchedulerEvent::Preempted {
+                pod: "ns/preemptor".to_owned(),
+                nominated_node: "n1".to_owned(),
+                victims: vec!["ns/victim".to_owned()],
+            }
+        );
+
+        // Verify victim DELETE and preemptor nominatedNodeName status patch were issued.
+        let pod_calls = cluster.router.pods.recorded_calls();
+        assert!(
+            pod_calls
+                .iter()
+                .any(|c| c.verb == MockVerb::Delete && c.path.ends_with("/pods/victim")),
+            "victim must be deleted: {pod_calls:?}"
+        );
+        assert!(
+            pod_calls.iter().any(|c| {
+                c.verb == MockVerb::PatchSubresource
+                    && c.subresource == Some(Subresource::Status)
+                    && c.path.ends_with("/pods/preemptor/status")
+            }),
+            "preemptor status patch with nominatedNodeName must be sent: {pod_calls:?}"
+        );
+
+        // Verify `Preempted` Event was recorded on the victim.
+        let ctx = RequestContext::new(Identity::kube_scheduler());
+        let ev_list = cluster
+            .router
+            .rest
+            .list_typed::<EventObject>(
+                &ctx,
+                NamespaceScope::namespaced("ns"),
+                &ListOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ev_list
+                .items
+                .iter()
+                .any(|e| e.0.reason == REASON_PREEMPTED && e.0.involved_object.name == "victim"),
+            "expected Preempted Event on victim: {:?}",
+            ev_list.items
+        );
+
+        // 2. Deliver victim Deleted watch event -> preemptor wakes and binds to n1!
+        let mut del_victim = low;
+        del_victim.metadata.resource_version = next_rv();
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Deleted(raw(&PodObject(del_victim))))
+        );
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(5), obs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev2,
+            SchedulerEvent::Bound {
+                pod: "ns/preemptor".to_owned(),
+                node: "n1".to_owned(),
+            }
+        );
+
+        ctrl.shutdown();
+        let stats = task.await.unwrap();
+        assert_eq!(stats.preemptions, 1);
+        assert_eq!(stats.victims_evicted, 1);
+        assert_eq!(stats.bound, 1);
     }
 }

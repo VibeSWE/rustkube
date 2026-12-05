@@ -46,12 +46,14 @@
 
 pub mod cycle;
 pub mod diagnosis;
+pub mod dra;
 pub mod error;
 pub mod extension;
 pub mod info;
 pub mod input;
 pub mod intern;
 pub mod plugins;
+pub mod preemption;
 pub mod selector;
 pub mod snapshot;
 
@@ -64,14 +66,27 @@ pub use diagnosis::{
     Diagnosis, ERR_NO_NODES_AVAILABLE, ERR_REASON_NODE_AFFINITY_CONFLICT, FailReason, Plugin,
     PluginSet,
 };
+pub use dra::{
+    AcceptAllSelectors, DeviceClassInput, DeviceKey, DeviceSelectorEval, DraAllocatedDevice,
+    DraAllocationMode, DraAttributeValue, DraClaimAllocation, DraConstraintInput, DraConsumerRef,
+    DraDeviceInput, DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraNodeSelection,
+    DraPodAllocationPlan, DraPodPreFilter, DraRequestInput, DraRequestMode, DraState,
+    DraSubRequestInput, PodDraClaimRef, PoolKey, RESOURCE_CLAIM_MAX_RESERVED_FOR,
+    ResourceClaimInput, ResourceSliceInput, lookup_device_attribute,
+};
 pub use error::{Error, ErrorKind};
 pub use extension::{ExtVerdict, NoExtension, NodeExtension};
-pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PodInfo, ResourceVec};
+pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PdbInfo, PodInfo, ResourceVec};
 pub use input::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, RequirementInput, ResourceList, TaintInput,
-    TolerationInput, TopologySpreadInput, units,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
+    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
+    ResourceList, TaintInput, TolerationInput, TopologySpreadInput, units,
 };
 pub use intern::{Interner, Sym};
 pub use plugins::{MAX_NODE_SCORE, ScorePlugin};
+pub use preemption::{
+    PreemptionCandidate, PreemptionOutcome, VictimPod, cmp_candidate, select_preemption_candidate,
+    select_preemption_candidate_with,
+};
+pub use selector::matches_node_selector_terms;
 pub use snapshot::{ClusterSnapshot, IndexDigest, NodeDigest, NodeId};

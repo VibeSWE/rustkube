@@ -32,6 +32,14 @@ struct ErrorInner {
 const _: () = assert!(core::mem::size_of::<Error>() <= 24);
 
 impl Error {
+    /// Creates a typed kernel error (cold path).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+        err_cold(kind, detail)
+    }
+
     /// Error class.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {

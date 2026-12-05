@@ -410,9 +410,10 @@ fn filter_rest<E: NodeExtension>(
     true
 }
 
-/// `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity`, `NodePorts`.
+/// `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity` — the
+/// node-only filters that removing pods on the node can never change.
 #[inline]
-fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<FailReason> {
+pub(crate) fn filter_static_node(cy: &Cycle<'_>, node: &NodeInfo) -> Option<FailReason> {
     let pod = cy.pod;
     if !pod.node_name.is_empty() && pod.node_name != node.name {
         return Some(FailReason::NodeNameMismatch);
@@ -426,7 +427,17 @@ fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<Fai
     if !pod.matches_required_node_affinity(node, cy.interner) {
         return Some(FailReason::NodeAffinityMismatch);
     }
-    if pod
+    None
+}
+
+/// `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity`, `NodePorts`.
+#[inline]
+fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<FailReason> {
+    if let Some(r) = filter_static_node(cy, node) {
+        return Some(r);
+    }
+    if cy
+        .pod
         .host_ports
         .iter()
         .any(|hp| ports_conflict(&slot.ports, hp.ip, hp.protocol, hp.port))
@@ -434,6 +445,370 @@ fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<Fai
         return Some(FailReason::NodePortsConflict);
     }
     None
+}
+
+/// Runs the full pod-dependent Filter pipeline on `(slot_idx, slot, node)`
+/// with `removed` pods (and their UIDs in `removed_uids`) hypothetically
+/// removed from that node, including two-pass higher-or-equal-priority
+/// nominated pods (`RunFilterPluginsWithNominatedPods`).
+///
+/// Caller must have already checked [`filter_static_node`] for this node.
+pub(crate) fn filter_simulated_node<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    (slot_idx, slot): (u32, &NodeSlot),
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    removed_uids: &[&str],
+    ext: &mut E,
+) -> bool {
+    if !sim_ports_ok(cy.pod, slot, removed, None) {
+        return false;
+    }
+    if let Some(nom) = cy.nominees_on(node) {
+        if !filter_simulated_pass(
+            cy,
+            pre,
+            (slot_idx, slot),
+            node,
+            removed,
+            removed_uids,
+            Some(nom),
+            ext,
+        ) {
+            return false;
+        }
+    }
+    filter_simulated_pass(
+        cy,
+        pre,
+        (slot_idx, slot),
+        node,
+        removed,
+        removed_uids,
+        None,
+        ext,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_simulated_pass<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    (slot_idx, slot): (u32, &NodeSlot),
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    removed_uids: &[&str],
+    nom: Option<Nominees<'_>>,
+    ext: &mut E,
+) -> bool {
+    if nom.is_some() && !sim_ports_ok(cy.pod, slot, removed, nom) {
+        return false;
+    }
+    if !sim_fit_ok(cy.pod, slot, node, removed, nom) {
+        return false;
+    }
+    if ext.active() {
+        let id = NodeId(slot_idx);
+        let verdict =
+            ext.filter_without_pods(id, cy.snap.node_name(id).unwrap_or(""), removed_uids);
+        if !verdict.is_pass() {
+            return false;
+        }
+    }
+    if !sim_spread_ok(cy, pre, node, removed, nom) {
+        return false;
+    }
+    sim_interpod_ok(cy, pre, node, removed, nom)
+}
+
+fn sim_ports_ok(
+    pod: &PodInfo,
+    slot: &NodeSlot,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+) -> bool {
+    if pod.host_ports.is_empty() {
+        return true;
+    }
+    if let Some(nom) = nom {
+        let conflict = nom.iter().any(|n| {
+            n.host_ports
+                .iter()
+                .any(|&u| pod.host_ports.iter().any(|hp| port_conflicts(u, *hp)))
+        });
+        if conflict {
+            return false;
+        }
+    } else {
+        for &want in &pod.host_ports {
+            for &(used, count) in &slot.ports {
+                if count == 0 || !port_conflicts(used, want) {
+                    continue;
+                }
+                let rem = removed
+                    .iter()
+                    .flat_map(|p| p.host_ports.iter())
+                    .filter(|&&hp| hp == used)
+                    .count();
+                let rem_u32 = u32::try_from(rem).unwrap_or(u32::MAX);
+                if count > rem_u32 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sim_fit_ok(
+    pod: &PodInfo,
+    slot: &NodeSlot,
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+) -> bool {
+    let extra_pods = nom.map_or(0, |n| n.iter().count());
+    let live_pods = slot
+        .pods
+        .len()
+        .saturating_sub(removed.len())
+        .saturating_add(extra_pods);
+    let pods_after = i128::try_from(live_pods)
+        .unwrap_or(i128::MAX)
+        .saturating_add(1);
+    if pods_after > node.allowed_pods {
+        return false;
+    }
+    let req = &pod.requests;
+    if req.is_zero() {
+        return true;
+    }
+    let alloc = &node.allocatable;
+    let used = &slot.requested;
+    let rem_sum = |f: fn(&PodInfo) -> i128| removed.iter().map(|p| f(p)).sum::<i128>();
+    let nom_sum = |f: fn(&PodInfo) -> i128| nom.map_or(0, |n| n.iter().map(f).sum::<i128>());
+    let free = |a: i128, u: i128, r: i128, e: i128| {
+        a.saturating_sub(u.saturating_sub(r)).saturating_sub(e)
+    };
+    if req.milli_cpu > 0
+        && req.milli_cpu
+            > free(
+                alloc.milli_cpu,
+                used.milli_cpu,
+                rem_sum(|p| p.requests.milli_cpu),
+                nom_sum(|p| p.requests.milli_cpu),
+            )
+    {
+        return false;
+    }
+    if req.memory > 0
+        && req.memory
+            > free(
+                alloc.memory,
+                used.memory,
+                rem_sum(|p| p.requests.memory),
+                nom_sum(|p| p.requests.memory),
+            )
+    {
+        return false;
+    }
+    if req.ephemeral_storage > 0
+        && req.ephemeral_storage
+            > free(
+                alloc.ephemeral_storage,
+                used.ephemeral_storage,
+                rem_sum(|p| p.requests.ephemeral_storage),
+                nom_sum(|p| p.requests.ephemeral_storage),
+            )
+    {
+        return false;
+    }
+    for &(name, q) in &req.scalars {
+        if q == 0 {
+            continue;
+        }
+        let r: i128 = removed.iter().map(|p| p.requests.scalar(name)).sum();
+        let e: i128 = nom.map_or(0, |n| n.iter().map(|p| p.requests.scalar(name)).sum());
+        if q > free(alloc.scalar(name), used.scalar(name), r, e) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sim_spread_ok(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+) -> bool {
+    let pod = cy.pod;
+    let all_keys = || has_all_keys(node, pod.spread.iter().filter(|c| c.hard));
+    for h in &pre.hard {
+        let Some(c) = pod.spread.get(h.idx as usize) else {
+            continue;
+        };
+        let Some(value) = node.labels.get(c.topology_key) else {
+            return false;
+        };
+        let node_included = all_keys() && cy.included(c, node);
+        let removed_match = if node_included {
+            let k = removed
+                .iter()
+                .filter(|p| {
+                    !p.terminating
+                        && p.namespace == pod.namespace
+                        && c.selector.matches(&p.labels, cy.interner)
+                })
+                .count();
+            i64::try_from(k).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        let added = match nom {
+            Some(n) if node_included => {
+                let k = n
+                    .iter()
+                    .filter(|p| {
+                        p.namespace == pod.namespace && c.selector.matches(&p.labels, cy.interner)
+                    })
+                    .count();
+                i64::try_from(k).unwrap_or(i64::MAX)
+            }
+            _ => 0,
+        };
+        let match_num = lookup(&pre.hard_domains, (h.idx, value))
+            .unwrap_or(0)
+            .saturating_sub(removed_match)
+            .saturating_add(added);
+        let critical_min = if value == h.min_domain {
+            match_num.min(h.min2)
+        } else {
+            h.min_match.min(match_num)
+        };
+        let min_match = if h.num_domains < i64::from(c.min_domains) {
+            0
+        } else {
+            critical_min
+        };
+        let self_match = i64::from(c.selector.matches(&pod.labels, cy.interner));
+        if match_num + self_match - min_match > i64::from(c.max_skew) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sim_interpod_ok(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+) -> bool {
+    if !pre.ipa_active {
+        return true;
+    }
+    let pod = cy.pod;
+    if !pod.required_affinity.is_empty() {
+        let removed_all_match = i64::try_from(
+            removed
+                .iter()
+                .filter(|p| {
+                    pod.required_affinity
+                        .iter()
+                        .all(|t| cy.incoming_term_matches(t, p))
+                })
+                .count(),
+        )
+        .unwrap_or(i64::MAX);
+        let mut pods_exist = true;
+        for t in &pod.required_affinity {
+            let Some(v) = node.labels.get(t.topology_key) else {
+                return false;
+            };
+            let rem = lookup(&pre.aff_counts, (t.topology_key, v))
+                .unwrap_or(0)
+                .saturating_sub(removed_all_match);
+            if rem <= 0 {
+                pods_exist = false;
+            }
+        }
+        if !pods_exist {
+            let total_remaining: i64 = pre
+                .aff_counts
+                .iter()
+                .map(|&((tk, v), c)| {
+                    if node.labels.get(tk) == Some(v) {
+                        c.saturating_sub(removed_all_match)
+                    } else {
+                        c
+                    }
+                })
+                .sum();
+            if !(total_remaining <= 0 && pre.self_affinity) {
+                return false;
+            }
+        }
+    }
+    if !pre.anti_counts.is_empty() {
+        for t in &pod.required_anti_affinity {
+            if let Some(v) = node.labels.get(t.topology_key) {
+                let base = lookup(&pre.anti_counts, (t.topology_key, v)).unwrap_or(0);
+                if base > 0 {
+                    let rem = i64::try_from(
+                        removed
+                            .iter()
+                            .filter(|p| cy.incoming_term_matches(t, p))
+                            .count(),
+                    )
+                    .unwrap_or(i64::MAX);
+                    if base.saturating_sub(rem) > 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(n) = nom {
+        let blocked = pod.required_anti_affinity.iter().any(|t| {
+            node.labels.has(t.topology_key) && n.iter().any(|p| cy.incoming_term_matches(t, p))
+        });
+        if blocked {
+            return false;
+        }
+    }
+    if !pre.existing_anti.is_empty() {
+        for &(k, v) in node.labels.pairs() {
+            let base = lookup(&pre.existing_anti, (k, v)).unwrap_or(0);
+            if base > 0 {
+                let rem = i64::try_from(
+                    removed
+                        .iter()
+                        .flat_map(|p| p.required_anti_affinity.iter())
+                        .filter(|t| t.topology_key == k && cy.existing_term_matches(t))
+                        .count(),
+                )
+                .unwrap_or(i64::MAX);
+                if base.saturating_sub(rem) > 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(n) = nom {
+        let blocked = n.iter().any(|p| {
+            p.required_anti_affinity
+                .iter()
+                .any(|t| node.labels.has(t.topology_key) && cy.existing_term_matches(t))
+        });
+        if blocked {
+            return false;
+        }
+    }
+    true
 }
 
 /// `HostPortInfo.CheckConflict` for one used port: `0.0.0.0` conflicts with

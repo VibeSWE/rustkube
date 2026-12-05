@@ -64,6 +64,22 @@ pub trait NodeExtension {
     /// Filter verdict for `node` (`name` is its node name).
     fn filter(&mut self, node: NodeId, name: &str) -> ExtVerdict;
 
+    /// Filter verdict for `node` during preemption simulation when the pods
+    /// with UIDs in `removed_pod_uids` are hypothetically removed from `node`.
+    ///
+    /// Default implementation delegates to [`Self::filter`]; plugins whose
+    /// feasibility depends on pods occupying resources on the node (e.g. DRA
+    /// exclusive devices or CSI volume limits) override this to account for
+    /// resources freed by `removed_pod_uids`.
+    fn filter_without_pods(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        _removed_pod_uids: &[&str],
+    ) -> ExtVerdict {
+        self.filter(node, name)
+    }
+
     /// Weighted score contribution for a feasible `node`.
     fn score(&mut self, _node: NodeId, _name: &str) -> i64 {
         0

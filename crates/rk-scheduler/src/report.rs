@@ -21,6 +21,8 @@ pub const REASON_UNSCHEDULABLE: &str = "Unschedulable";
 pub const REASON_FAILED_SCHEDULING: &str = "FailedScheduling";
 /// `Scheduled` event reason.
 pub const REASON_SCHEDULED: &str = "Scheduled";
+/// `Preempted` event reason (recorded on each evicted victim pod).
+pub const REASON_PREEMPTED: &str = "Preempted";
 /// `SchedulerError` condition reason (bind / internal failure).
 pub const REASON_SCHEDULER_ERROR: &str = "SchedulerError";
 
@@ -126,6 +128,58 @@ pub fn has_pod_scheduled_false(pod: &Pod, reason: &str, message: &str) -> bool {
 }
 
 /// Strategic-merge patch body for `pods/status` (conditions merge on
+/// `type`): `PodScheduled=False`, `reason`, `message`, with optional
+/// `status.nominatedNodeName` update (`Some(name)` to set, `Some("")` to clear,
+/// `None` to leave untouched) and `metadata.uid` + `metadata.resourceVersion`
+/// preconditions.
+#[must_use]
+pub fn pod_status_patch_with_nomination(
+    uid: &str,
+    resource_version: &str,
+    reason: &str,
+    message: &str,
+    nominated_node: Option<&str>,
+    now: SystemTime,
+) -> Vec<u8> {
+    let extra = nominated_node.map_or(0, |n| 32 + n.len());
+    let mut out =
+        Vec::with_capacity(224 + message.len() + uid.len() + resource_version.len() + extra);
+    out.extend_from_slice(br#"{"metadata":{"uid":"#);
+    write_json_string(uid, &mut out);
+    out.extend_from_slice(br#","resourceVersion":"#);
+    write_json_string(resource_version, &mut out);
+    out.extend_from_slice(br#"},"status":{"#);
+    if let Some(node) = nominated_node {
+        out.extend_from_slice(br#""nominatedNodeName":"#);
+        write_json_string(node, &mut out);
+        out.push(b',');
+    }
+    out.extend_from_slice(br#""conditions":[{"type":"PodScheduled","status":"False","reason":"#);
+    write_json_string(reason, &mut out);
+    out.extend_from_slice(br#","message":"#);
+    write_json_string(message, &mut out);
+    out.extend_from_slice(br#","lastProbeTime":null,"lastTransitionTime":""#);
+    Time::from_system_time(now).write_rfc3339(&mut out);
+    out.extend_from_slice(br#""}]}}"#);
+    out
+}
+
+/// Strategic-merge patch body for `pods/status` clearing a stale
+/// `status.nominatedNodeName` (e.g. once the pod has been bound).
+#[must_use]
+pub fn clear_nominated_node_patch(uid: &str, resource_version: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96 + uid.len() + resource_version.len());
+    out.extend_from_slice(br#"{"metadata":{"uid":"#);
+    write_json_string(uid, &mut out);
+    if !resource_version.is_empty() {
+        out.extend_from_slice(br#","resourceVersion":"#);
+        write_json_string(resource_version, &mut out);
+    }
+    out.extend_from_slice(br#"},"status":{"nominatedNodeName":""}}"#);
+    out
+}
+
+/// Strategic-merge patch body for `pods/status` (conditions merge on
 /// `type`): `PodScheduled=False`, `reason`, `message`, with
 /// `metadata.uid` + `metadata.resourceVersion` preconditions so the
 /// apiserver rejects (`409 Conflict`) a patch computed from a stale or
@@ -138,21 +192,7 @@ pub fn pod_scheduled_false_patch(
     message: &str,
     now: SystemTime,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(224 + message.len() + uid.len() + resource_version.len());
-    out.extend_from_slice(br#"{"metadata":{"uid":"#);
-    write_json_string(uid, &mut out);
-    out.extend_from_slice(br#","resourceVersion":"#);
-    write_json_string(resource_version, &mut out);
-    out.extend_from_slice(
-        br#"},"status":{"conditions":[{"type":"PodScheduled","status":"False","reason":"#,
-    );
-    write_json_string(reason, &mut out);
-    out.extend_from_slice(br#","message":"#);
-    write_json_string(message, &mut out);
-    out.extend_from_slice(br#","lastProbeTime":null,"lastTransitionTime":""#);
-    Time::from_system_time(now).write_rfc3339(&mut out);
-    out.extend_from_slice(br#""}]}}"#);
-    out
+    pod_status_patch_with_nomination(uid, resource_version, reason, message, None, now)
 }
 
 /// [`pod_scheduled_false_patch`] with reason `Unschedulable`.
