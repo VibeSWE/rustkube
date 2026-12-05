@@ -9,7 +9,9 @@ use std::path::Path;
 
 use crate::common::{self, TempDir, privileged};
 use rk_mount::rustix::fs::{self, FileType, Mode};
-use rk_mount::{Error, FsGroupChangePolicy, FsGroupOptions, apply_fs_group, remove_tree_at};
+use rk_mount::{
+    Error, FsGroupChangePolicy, FsGroupOptions, apply_fs_group, remove_dir_contents, remove_tree_at,
+};
 
 const GID: u32 = 4242;
 
@@ -231,6 +233,29 @@ fn remove_tree_never_follows_symlinks() {
     // Missing is success; multi-component names are refused.
     remove_tree_at(&parent, "vol").unwrap();
     assert!(remove_tree_at(&parent, "outside/dir").is_err());
+}
+
+/// `remove_dir_contents` empties exactly the pinned inode: after the
+/// directory's name is swapped for another directory, the pinned (moved)
+/// inode is emptied, the swapped-in directory and everything symlinks point
+/// at stay untouched, and the pinned directory itself is kept.
+#[test]
+fn remove_dir_contents_is_anchored_to_the_pinned_inode() {
+    let t = fixture();
+    let pinned = t.open("vol");
+    let vol_ino = lmeta(&t.join("vol")).ino();
+    // Swap: the pinned directory moves away, a victim takes its name.
+    std::fs::rename(t.join("vol"), t.join("moved")).unwrap();
+    std::fs::create_dir(t.join("vol")).unwrap();
+    std::fs::write(t.join("vol/victim"), b"keep").unwrap();
+    remove_dir_contents(&pinned).unwrap();
+    assert_eq!(lmeta(&t.join("moved")).ino(), vol_ino);
+    assert_eq!(std::fs::read_dir(t.join("moved")).unwrap().count(), 0);
+    assert_eq!(std::fs::read(t.join("vol/victim")).unwrap(), b"keep");
+    assert!(t.join("outside/secret").exists());
+    assert!(t.join("outside/dir/deep").exists());
+    // Idempotent on an empty directory.
+    remove_dir_contents(&pinned).unwrap();
 }
 
 /// HIGH: the root is changed only after every descendant succeeded, so a

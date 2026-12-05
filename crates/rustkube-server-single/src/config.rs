@@ -274,6 +274,11 @@ pub struct ServerConfig {
     /// owned subtree's identity-verified root fd): offline teardown opens
     /// `pod-<uid>` relative to it, never through the pathname.
     pub rt_pod_cgroup_root: Option<rustkube_kubelet_rt::PinnedDir>,
+    /// Serve the built-in `local.csi.rustkube.io` CSI driver in-process for
+    /// PVC-bound CSI volumes ([`RuntimeMode::Rt`] only; default on). Driver
+    /// state lives under `<data-dir>/csi-local`, CSI targets under
+    /// `<data-dir>/kubelet/csi`.
+    pub local_csi: bool,
 }
 
 impl ServerConfig {
@@ -310,6 +315,7 @@ impl ServerConfig {
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
             rt_pod_cgroup_root: None,
+            local_csi: true,
         }
     }
 

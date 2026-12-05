@@ -33,6 +33,7 @@ pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod controllers;
+pub mod csi;
 pub mod error;
 mod https;
 #[cfg(unix)]

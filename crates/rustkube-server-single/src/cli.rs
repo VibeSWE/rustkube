@@ -49,6 +49,7 @@ Options:
   --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
@@ -207,6 +208,7 @@ where
                 };
             }
             "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
+            "--no-local-csi" => state.cfg.local_csi = !switch()?,
             _ => {
                 let value = match inline_val {
                     Some(v) => v.to_owned(),

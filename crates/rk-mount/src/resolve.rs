@@ -167,6 +167,30 @@ pub fn open_beneath(root: impl AsFd, rel: &str, oflags: OFlags) -> Result<OwnedF
     .map_err(map_resolve_err(rel, "openat2(RESOLVE_BENEATH)"))
 }
 
+/// [`open_beneath`] that additionally refuses to cross any mount point
+/// (`RESOLVE_NO_XDEV`): every component, including bind mounts of the same
+/// filesystem, must stay on `root`'s mount. Used to pin the parent of a
+/// path that is about to receive a publication, so the path can never lie
+/// inside another (already mounted) volume.
+///
+/// # Errors
+/// [`Error::Escape`] (`EXDEV`) for an escape *or* a mount crossing;
+/// otherwise as [`open_beneath`].
+pub fn open_beneath_no_xdev(root: impl AsFd, rel: &str, oflags: OFlags) -> Result<OwnedFd> {
+    let rel = non_empty(rel);
+    openat2_retry(
+        root.as_fd(),
+        rel,
+        oflags,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map_err(map_resolve_err(
+        rel,
+        "openat2(RESOLVE_BENEATH|RESOLVE_NO_XDEV)",
+    ))
+}
+
 /// Kernel-only primitive: `openat2(root, rel, oflags, RESOLVE_IN_ROOT |
 /// RESOLVE_NO_MAGICLINKS)`. Absolute paths, `..` and absolute symlink
 /// targets are interpreted relative to `root` (clamped), never escaping it.

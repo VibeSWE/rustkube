@@ -44,10 +44,11 @@ pub use mount::{
     mount_id, mount_tmpfs,
 };
 pub use resolve::{
-    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, open_beneath, open_in_root,
-    resolve_internal_in_root, resolve_subpath_beneath, validate_relative_path,
+    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, open_beneath,
+    open_beneath_no_xdev, open_in_root, resolve_internal_in_root, resolve_subpath_beneath,
+    validate_relative_path,
 };
-pub use tree::remove_tree_at;
+pub use tree::{remove_dir_contents, remove_tree_at};
 
 /// Re-export of the `rustix` crate so callers name the exact fd/flag types
 /// used in this API.

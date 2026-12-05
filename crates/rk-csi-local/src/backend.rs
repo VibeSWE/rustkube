@@ -1,0 +1,180 @@
+//! In-process adapter to the kubelet volume manager: [`LocalDriver`]
+//! implements `rk_volume_manager::VolumeBackend` directly (no socket, no
+//! gRPC encode/decode), and [`HybridBackend`] routes the built-in driver's
+//! names in-process while every other CSI driver keeps going through
+//! `rk-csi-node`'s plugin registry (`CsiRegistryBackend`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+
+use rk_csi_node::csi::{
+    NodePublishVolumeRequest, NodeStageVolumeRequest, NodeUnpublishVolumeRequest,
+    NodeUnstageVolumeRequest,
+};
+use rk_csi_node::{Code, NodeCapabilities, Status};
+use rk_volume_manager::VolumeBackend;
+
+use crate::driver::LocalDriver;
+use crate::error;
+
+impl LocalDriver {
+    fn check_name(&self, driver: &str) -> Result<(), Status> {
+        if driver == self.name() {
+            Ok(())
+        } else {
+            Err(error::status(
+                Code::Unavailable,
+                format!(
+                    "driver {driver} is not served by the built-in {}",
+                    self.name()
+                ),
+            ))
+        }
+    }
+}
+
+impl VolumeBackend for LocalDriver {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        self.check_name(driver)?;
+        Ok(NodeCapabilities::from_response(
+            &self.node_get_capabilities(),
+        ))
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.check_name(driver)?;
+        self.run_blocking(move |d| d.node_stage_volume(&req).map(drop))
+            .await
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.check_name(driver)?;
+        self.run_blocking(move |d| d.node_unstage_volume(&req).map(drop))
+            .await
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.check_name(driver)?;
+        self.run_blocking(move |d| d.node_publish_volume(&req).map(drop))
+            .await
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.check_name(driver)?;
+        self.run_blocking(move |d| d.node_unpublish_volume(&req).map(drop))
+            .await
+    }
+}
+
+/// Routes the built-in driver in-process and everything else to
+/// `fallback` (normally `rk_volume_manager::CsiRegistryBackend`).
+#[derive(Clone, Debug)]
+pub struct HybridBackend<B> {
+    local: LocalDriver,
+    names: BTreeSet<String>,
+    fallback: B,
+}
+
+impl<B: VolumeBackend> HybridBackend<B> {
+    /// `local` answers for its own name; `fallback` for the rest.
+    #[must_use]
+    pub fn new(local: LocalDriver, fallback: B) -> Self {
+        let names = BTreeSet::from([local.name().to_owned()]);
+        Self {
+            local,
+            names,
+            fallback,
+        }
+    }
+
+    /// The built-in driver.
+    #[must_use]
+    pub fn local(&self) -> &LocalDriver {
+        &self.local
+    }
+
+    /// The fallback backend.
+    #[must_use]
+    pub fn fallback(&self) -> &B {
+        &self.fallback
+    }
+
+    fn is_local(&self, driver: &str) -> bool {
+        self.names.contains(driver)
+    }
+}
+
+impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        if self.is_local(driver) {
+            self.local.node_capabilities(driver).await
+        } else {
+            self.fallback.node_capabilities(driver).await
+        }
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        if self.is_local(driver) {
+            VolumeBackend::node_stage_volume(&self.local, driver, req).await
+        } else {
+            self.fallback.node_stage_volume(driver, req).await
+        }
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        if self.is_local(driver) {
+            VolumeBackend::node_unstage_volume(&self.local, driver, req).await
+        } else {
+            self.fallback.node_unstage_volume(driver, req).await
+        }
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        if self.is_local(driver) {
+            VolumeBackend::node_publish_volume(&self.local, driver, req).await
+        } else {
+            self.fallback.node_publish_volume(driver, req).await
+        }
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        if self.is_local(driver) {
+            VolumeBackend::node_unpublish_volume(&self.local, driver, req).await
+        } else {
+            self.fallback.node_unpublish_volume(driver, req).await
+        }
+    }
+}

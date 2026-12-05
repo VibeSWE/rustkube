@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::common::{self, TempDir, fd_ino, ino};
 use rk_mount::rustix::fs::{self, Mode, OFlags, RenameFlags};
 use rk_mount::{
-    Errno, Error, ensure_dir_beneath, open_beneath, resolve_internal_in_root,
+    Errno, Error, ensure_dir_beneath, open_beneath, open_beneath_no_xdev, resolve_internal_in_root,
     resolve_subpath_beneath, validate_relative_path,
 };
 
@@ -400,4 +400,33 @@ fn dotdot_rename_race_never_escapes() {
     }
     stop.store(true, Ordering::Relaxed);
     racer.join().unwrap();
+}
+
+/// `RESOLVE_NO_XDEV`: a walk that crosses into another mount (here the
+/// procfs / sysfs mounts below `/`, present on every Linux host) fails
+/// closed with `EXDEV`, while plain `open_beneath` crosses it; staying on
+/// the root's own mount still resolves.
+#[test]
+fn no_xdev_refuses_mount_crossings() {
+    let root = fs::open("/", OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).unwrap();
+    for crossing in ["proc/sys", "proc/self", "sys/kernel"] {
+        assert!(
+            open_beneath(&root, crossing, OFlags::PATH).is_ok(),
+            "{crossing} resolves without NO_XDEV"
+        );
+        match open_beneath_no_xdev(&root, crossing, OFlags::PATH) {
+            Err(Error::Escape { .. }) => {}
+            other => panic!("{crossing}: expected a mount-crossing refusal, got {other:?}"),
+        }
+    }
+    let t = fixture();
+    let vol = t.open("vol");
+    assert_eq!(
+        fd_ino(&open_beneath_no_xdev(&vol, "data/inside", OFlags::PATH).unwrap()),
+        ino(&t.join("vol/data/inside"))
+    );
+    assert!(matches!(
+        open_beneath_no_xdev(&vol, "abs/secret", OFlags::PATH),
+        Err(Error::Escape { .. })
+    ));
 }

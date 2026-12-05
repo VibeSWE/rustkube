@@ -40,6 +40,8 @@
 #                           CSI v1 Identity/Node gRPC over UDS (hand-rolled proto3, no tonic/prost)
 #     crates/rk-volume-manager per-volume actor DSW/ASW reconciler: stage/publish ordering,
 #                           vol_data.json journal + mountinfo crash reconstruction
+#     crates/rk-csi-local   built-in local.csi.rustkube.io CSI v1 driver: btrfs subvolumes + qgroups
+#                           (portable fallback), btrfs/FICLONE snapshots, in-place local-path adoption
 #   Tier 1 (patch engines, zero async runtime / zero I/O):
 #     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
 #     crates/rk-crd         dynamic CRD TypeRegistry: CRD validation, compiled per-version schema / CEL / SMD / printer IR
@@ -158,6 +160,7 @@ members = [
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
+    "crates/rk-csi-local",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -242,6 +245,7 @@ default-members = [
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
+    "crates/rk-csi-local",
 ]
 
 [workspace.package]
@@ -325,6 +329,7 @@ rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
 rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
+rk-csi-local = { path = "crates/rk-csi-local" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

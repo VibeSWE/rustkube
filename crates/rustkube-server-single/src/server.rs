@@ -165,11 +165,18 @@ impl KubeletInstance {
 
 /// Builds the production [`HostVolumeManager`] for [`RuntimeMode::Rt`] with
 /// memory-backed (`tmpfs`) Secret / token / `emptyDir.medium: Memory` volumes
-/// enabled (`memory_backed = true`).
+/// enabled (`memory_backed = true`) and, with [`ServerConfig::local_csi`]
+/// (inside a Tokio runtime), PVC-bound CSI volumes published through the
+/// built-in `local.csi.rustkube.io` driver ([`crate::csi`]).
 #[must_use]
 pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
     let kcfg = build_kubelet_config(config);
-    HostVolumeManager::new(&kcfg.root_dir, true)
+    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
+    if !config.local_csi {
+        return volumes;
+    }
+    let (host, _) = crate::csi::node_csi_host(&config.data_dir, &kcfg.root_dir, &config.node_name);
+    volumes.with_csi(host)
 }
 
 /// Single-node RustKube server entry point.

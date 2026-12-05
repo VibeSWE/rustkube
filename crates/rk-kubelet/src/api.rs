@@ -68,6 +68,22 @@ kube_kind!(v1::Node, "", "v1", "nodes", "Node", false);
 kube_kind!(v1::Event, "", "v1", "events", "Event", true);
 kube_kind!(v1::ConfigMap, "", "v1", "configmaps", "ConfigMap", true);
 kube_kind!(v1::Secret, "", "v1", "secrets", "Secret", true);
+kube_kind!(
+    v1::PersistentVolumeClaim,
+    "",
+    "v1",
+    "persistentvolumeclaims",
+    "PersistentVolumeClaim",
+    true
+);
+kube_kind!(
+    v1::PersistentVolume,
+    "",
+    "v1",
+    "persistentvolumes",
+    "PersistentVolume",
+    false
+);
 kube_kind!(Lease, "coordination.k8s.io", "v1", "leases", "Lease", true);
 kube_kind!(
     TokenRequest,
@@ -94,6 +110,10 @@ pub type EventObj = Typed<v1::Event>;
 pub type ConfigMapObj = Typed<v1::ConfigMap>;
 /// `Typed<v1::Secret>`.
 pub type SecretObj = Typed<v1::Secret>;
+/// `Typed<v1::PersistentVolumeClaim>`.
+pub type PvcObj = Typed<v1::PersistentVolumeClaim>;
+/// `Typed<v1::PersistentVolume>`.
+pub type PvObj = Typed<v1::PersistentVolume>;
 /// `Typed<TokenRequest>`.
 pub type TokenRequestObj = Typed<TokenRequest>;
 

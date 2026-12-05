@@ -1865,6 +1865,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-csi-local"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "libc",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-csi-node",
+ "rk-mount",
+ "rk-volume-manager",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rk-csi-node"
 version = "0.0.1"
 dependencies = [
@@ -2430,12 +2447,15 @@ dependencies = [
  "rk-client-api",
  "rk-client-remote",
  "rk-cni",
+ "rk-csi-local",
+ "rk-csi-node",
  "rk-informer",
  "rk-kubelet",
  "rk-metrics",
  "rk-raft-store",
  "rk-scheduler",
  "rk-store-api",
+ "rk-volume-manager",
  "rk-wal",
  "rk-wire",
  "rustix 1.1.6",

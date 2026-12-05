@@ -492,3 +492,134 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     mgr.teardown("pod-subpath-1").expect("teardown");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A recording [`CsiVolumeHost`] publishing every volume as a directory
+/// under `root/<uid>/<name>`.
+struct RecordingCsi {
+    root: PathBuf,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl rk_kubelet::volumes::CsiVolumeHost for RecordingCsi {
+    fn publish(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &rk_kubelet::volumes::CsiVolume)],
+    ) -> rk_kubelet::Result<BTreeMap<String, PathBuf>> {
+        let mut out = BTreeMap::new();
+        for (name, v) in volumes {
+            let p = self.root.join(pod_uid).join(name);
+            std::fs::create_dir_all(&p).expect("publish dir");
+            self.calls.lock().expect("calls").push(format!(
+                "publish {pod_uid} {name} {}^{} ro={}",
+                v.driver, v.volume_handle, v.read_only
+            ));
+            out.insert((*name).to_owned(), p);
+        }
+        Ok(out)
+    }
+
+    fn unpublish(&self, pod_uid: &str) -> rk_kubelet::Result<()> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(format!("unpublish {pod_uid}"));
+        drop(std::fs::remove_dir_all(self.root.join(pod_uid)));
+        Ok(())
+    }
+}
+
+#[test]
+fn pvc_bound_csi_volumes_are_planned_and_published_through_the_csi_host() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::volumes::{ClaimSource, VolumeKind, VolumeSources, claim_source};
+
+    let mut p = pod("csi-pod", vec![container("c")]);
+    p.metadata.uid = "uid-csi".to_owned();
+    let claim = |name: &str, ro: bool| v1::VolumeSource {
+        persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+            claim_name: name.to_owned(),
+            read_only: ro,
+        })),
+        ..v1::VolumeSource::default()
+    };
+    p.spec.volumes = vec![
+        vol("data", claim("data-pvc", true)),
+        vol(
+            "cache",
+            v1::VolumeSource {
+                empty_dir: Some(Box::default()),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+    let mut pv = v1::PersistentVolume::default();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: "local.csi.rustkube.io".to_owned(),
+        volume_handle: "pvc-1".to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    let mut sources = VolumeSources::default();
+    sources
+        .claims
+        .insert("data-pvc".to_owned(), claim_source("pvc-1", &pv));
+    let facts = PodRuntimeFacts::default();
+    let plans = plan_volumes(&p, &sources, &facts).expect("plans");
+    let csi = match &plans[0].kind {
+        VolumeKind::Csi(c) => Some(c.as_ref().clone()),
+        _ => None,
+    }
+    .expect("a CSI plan");
+    assert_eq!(
+        (
+            csi.driver.as_str(),
+            csi.volume_handle.as_str(),
+            csi.read_only
+        ),
+        ("local.csi.rustkube.io", "pvc-1", true),
+        "the claim's readOnly is honoured"
+    );
+    // Unbound / non-CSI claims are reported, never silently skipped.
+    sources.claims.insert(
+        "data-pvc".to_owned(),
+        ClaimSource::Pending("not bound yet".to_owned()),
+    );
+    let e = plan_volumes(&p, &sources, &facts).expect_err("pending");
+    assert_eq!(e.kind(), ErrorKind::Volume);
+    pv.spec.persistent_volume_source.csi = None;
+    sources
+        .claims
+        .insert("data-pvc".to_owned(), claim_source("pvc-1", &pv));
+    let e = plan_volumes(&p, &sources, &facts).expect_err("not csi");
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+
+    // Without a CSI host the volume fails setup explicitly.
+    let root = scratch("csi");
+    let bare = HostVolumeManager::new(&root.join("kubelet"), false);
+    assert!(!bare.has_csi());
+    assert_eq!(
+        bare.setup("uid-csi", &plans).map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Unsupported)
+    );
+    // With one: local kinds are materialised, CSI ones published and
+    // pinned; teardown unpublishes before the pod directory goes.
+    let host = Arc::new(RecordingCsi {
+        root: root.join("csi"),
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false).with_csi(host.clone());
+    let vols = mgr.setup("uid-csi", &plans).expect("setup");
+    assert_eq!(vols.paths["data"], root.join("csi/uid-csi/data"));
+    assert!(vols.handles.contains_key("data") && vols.handles.contains_key("cache"));
+    mgr.teardown("uid-csi").expect("teardown");
+    assert_eq!(
+        *host.calls.lock().expect("calls"),
+        [
+            "publish uid-csi data local.csi.rustkube.io^pvc-1 ro=true",
+            "unpublish uid-csi"
+        ]
+    );
+    assert!(!root.join("kubelet/pods/uid-csi").exists());
+    std::fs::remove_dir_all(&root).ok();
+}

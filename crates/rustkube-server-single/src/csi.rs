@@ -1,0 +1,661 @@
+//! Node CSI wiring: the built-in `local.csi.rustkube.io` driver
+//! ([`rk_csi_local`]) served in-process through [`HybridBackend`] (every
+//! other CSI driver keeps going through `rk-csi-node`'s plugin registry)
+//! behind `rk-volume-manager` (global stage, per-pod publish, last-consumer
+//! unstage, crash-safe journals), exposed to the kubelet as its
+//! [`CsiVolumeHost`] for `persistentVolumeClaim` volumes bound to CSI PVs.
+//!
+//! Layout: driver state / provisioned volumes under
+//! `<data-dir>/csi-local`; CSI stage and publish targets under
+//! `<kubelet-root>/csi` (the driver's only allowed target root), separate
+//! from the kubelet's own `pods/` tree.
+//!
+//! External CSI drivers installed on the node (a `node-driver-registrar`
+//! dropping its registration socket into `<kubelet-root>/plugins_registry`)
+//! are discovered by an `rk-csi-node` [`PluginWatcher`] feeding the same
+//! [`CsiPluginRegistry`] that [`HybridBackend`] routes every non-built-in
+//! driver through; the watcher lives and stops with [`NodeCsi`].
+//!
+//! Unprivileged start-up keeps working: the driver falls back to the
+//! portable backend (no btrfs) and symlink publications (no
+//! `CAP_SYS_ADMIN`); if it cannot start at all, CSI volumes fail their
+//! setup with the start-up reason while every other volume type works.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rk_csi_local::{HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind, PublishMode};
+use rk_csi_node::csi::{AccessModeKind, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
+use rk_csi_node::{CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle};
+use rk_kubelet::error::{Error, ErrorKind};
+use rk_kubelet::volumes::{CsiVolume, CsiVolumeHost};
+use rk_volume_manager::{
+    CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, PodUid, PodVolumes,
+    ProcSelfMountInfo, VolumeManager, VolumeManagerConfig, VolumeSpec,
+};
+
+/// How long one publish / unpublish waits before the kubelet retries.
+pub const CSI_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The CSI root beneath the kubelet root (`<kubelet-root>/csi`).
+#[must_use]
+pub fn csi_root(kubelet_root: &Path) -> PathBuf {
+    kubelet_root.join("csi")
+}
+
+/// The kubelet plugin registration directory
+/// (`<kubelet-root>/plugins_registry`) watched for external CSI drivers.
+#[must_use]
+pub fn plugins_registry_dir(kubelet_root: &Path) -> PathBuf {
+    kubelet_root.join("plugins_registry")
+}
+
+/// Driver configuration of the node: storage under `<data-dir>/csi-local`,
+/// targets confined to `csi_root`, existing local-path roots adopted.
+#[must_use]
+pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) -> LocalDriverConfig {
+    let mut c = LocalDriverConfig::new(node_name, data_dir.join("csi-local"));
+    c.allowed_target_roots = vec![csi_root.to_path_buf()];
+    // Only roots that exist on this host (`/opt/local-path-provisioner`).
+    c.local_path_roots.retain(|p| p.is_dir());
+    c
+}
+
+type Backend = HybridBackend<CsiRegistryBackend>;
+
+/// Mount table of the volume manager: the kernel's (external drivers'
+/// real mounts and the built-in driver's binds), plus the built-in
+/// driver's symlink publications (which are not kernel mounts).
+struct NodeMounts(LocalDriver);
+
+impl MountInfoSource for NodeMounts {
+    fn snapshot(&self) -> io::Result<MountTable> {
+        let kernel = ProcSelfMountInfo.snapshot()?;
+        if self.0.publish_mode() == PublishMode::Symlink {
+            Ok(kernel.with_mount_points(self.0.publications()))
+        } else {
+            Ok(kernel)
+        }
+    }
+}
+
+/// The node's CSI stack (see the module docs).
+pub struct NodeCsi {
+    driver: LocalDriver,
+    manager: VolumeManager<Backend>,
+    /// External drivers' registrations (fed by `watcher`).
+    registry: CsiPluginRegistry,
+    /// The running plugin watcher (taken by [`Self::shutdown`]).
+    watcher: Mutex<Option<PluginWatcherHandle>>,
+    plugins_dir: PathBuf,
+    runtime: tokio::runtime::Handle,
+    root: PathBuf,
+    /// Pods published through `manager` by this process.
+    known: Mutex<BTreeSet<String>>,
+    timeout: Duration,
+}
+
+impl core::fmt::Debug for NodeCsi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodeCsi")
+            .field("driver", &self.driver.name())
+            .field("root", &self.root)
+            .field("plugins_dir", &self.plugins_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn vol_err(what: &str, e: impl core::fmt::Display) -> Error {
+    Error::new(ErrorKind::Volume, format!("{what}: {e}"))
+}
+
+fn access_mode(modes: &[String], read_only: bool) -> AccessModeKind {
+    match modes.first().map(String::as_str) {
+        Some("ReadWriteOncePod") => AccessModeKind::SingleNodeSingleWriter,
+        Some("ReadOnlyMany") => AccessModeKind::MultiNodeReaderOnly,
+        Some("ReadWriteMany") => AccessModeKind::MultiNodeMultiWriter,
+        _ if read_only => AccessModeKind::SingleNodeReaderOnly,
+        _ => AccessModeKind::SingleNodeWriter,
+    }
+}
+
+/// The `rk-volume-manager` spec of a kubelet [`CsiVolume`].
+#[must_use]
+pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
+    VolumeSpec::Csi(CsiVolumeSpec {
+        driver: v.driver.clone(),
+        volume_handle: v.volume_handle.clone(),
+        pv_name: Some(v.pv_name.clone()),
+        read_only: v.read_only,
+        fs_type: v.fs_type.clone(),
+        mount_flags: v.mount_options.clone(),
+        access_mode: Some(access_mode(&v.access_modes, v.read_only)),
+        volume_attributes: v.volume_attributes.clone(),
+        ..CsiVolumeSpec::default()
+    })
+}
+
+impl NodeCsi {
+    /// Opens the driver (crash recovery included), starts the volume
+    /// manager over `csi_root` and the plugin watcher over `plugins_dir`
+    /// (created if missing). Must run inside a Tokio runtime.
+    ///
+    /// # Errors
+    /// Driver initialization, registration-directory or volume-manager
+    /// start-up failures.
+    pub fn start(
+        config: LocalDriverConfig,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
+        for dir in [csi_root, plugins_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
+        let driver = LocalDriver::open(config)
+            .map_err(|e| format!("open {}: {e}", rk_csi_local::DRIVER_NAME))?;
+        let registry = CsiPluginRegistry::new();
+        let backend = HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone()));
+        let manager = VolumeManager::new(
+            VolumeManagerConfig::new(csi_root, node_name),
+            backend,
+            Arc::new(NodeMounts(driver.clone())),
+        )
+        .map_err(|e| format!("start the CSI volume manager: {e}"))?;
+        let watcher = {
+            let _entered = runtime.enter();
+            PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone()).spawn()
+        };
+        Ok(Self {
+            root: manager.paths().root().to_path_buf(),
+            driver,
+            manager,
+            registry,
+            watcher: Mutex::new(Some(watcher)),
+            plugins_dir: plugins_dir.to_path_buf(),
+            runtime,
+            known: Mutex::new(BTreeSet::new()),
+            timeout: CSI_OPERATION_TIMEOUT,
+        })
+    }
+
+    /// The built-in driver.
+    #[must_use]
+    pub fn driver(&self) -> &LocalDriver {
+        &self.driver
+    }
+
+    /// The registry of external CSI drivers discovered by the watcher (the
+    /// one [`HybridBackend`] routes non-built-in drivers through).
+    #[must_use]
+    pub fn plugin_registry(&self) -> &CsiPluginRegistry {
+        &self.registry
+    }
+
+    /// The watched kubelet plugin registration directory.
+    #[must_use]
+    pub fn plugins_dir(&self) -> &Path {
+        &self.plugins_dir
+    }
+
+    /// The (canonical) CSI root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Overrides the per-operation timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Stops the plugin watcher (no further registrations) and the volume
+    /// manager's actors. Idempotent.
+    pub fn shutdown(&self) {
+        let watcher = self
+            .watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(w) = watcher {
+            // Graceful stop on the runtime; dropping the handle (if the
+            // runtime is gone) aborts the task instead.
+            drop(self.runtime.spawn(w.shutdown()));
+        }
+        self.manager.shutdown();
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Unpublishes what the built-in driver still has published for the
+    /// pod (e.g. publications made before a restart the volume manager
+    /// does not know about), unstages volumes no other pod uses, then
+    /// removes the pod's now-empty CSI directories. Never recursive: a
+    /// directory that is not empty (still mounted) is left alone.
+    fn sweep(&self, pod_uid: &str) -> Result<(), Error> {
+        let pod_dir = self.root.join("pods").join(pod_uid);
+        let records = self.driver.publication_records();
+        let mut touched = BTreeSet::new();
+        for p in records
+            .iter()
+            .filter(|p| p.kind == PublicationKind::Publish && p.target.starts_with(&pod_dir))
+        {
+            self.driver
+                .node_unpublish_volume(&NodeUnpublishVolumeRequest {
+                    volume_id: p.volume_id.clone(),
+                    target_path: p.target.to_string_lossy().into_owned(),
+                })
+                .map_err(|e| vol_err("NodeUnpublishVolume", e))?;
+            touched.insert(p.volume_id.clone());
+        }
+        let remaining = self.driver.publication_records();
+        for id in &touched {
+            let still_published = remaining
+                .iter()
+                .any(|p| &p.volume_id == id && p.kind == PublicationKind::Publish);
+            if still_published {
+                continue;
+            }
+            for stage in remaining
+                .iter()
+                .filter(|p| &p.volume_id == id && p.kind == PublicationKind::Stage)
+            {
+                self.driver
+                    .node_unstage_volume(&NodeUnstageVolumeRequest {
+                        volume_id: id.clone(),
+                        staging_target_path: stage.target.to_string_lossy().into_owned(),
+                    })
+                    .map_err(|e| vol_err("NodeUnstageVolume", e))?;
+            }
+        }
+        remove_empty_pod_dirs(&pod_dir);
+        Ok(())
+    }
+}
+
+/// Removes `<pod>/volumes/<plugin>/<name>/{mount,vol_data.json}` and the
+/// emptied parents, never recursively (a still-mounted target keeps its
+/// directory and every parent).
+fn remove_empty_pod_dirs(pod_dir: &Path) {
+    let volumes = pod_dir.join("volumes");
+    if let Ok(plugins) = std::fs::read_dir(&volumes) {
+        for plugin in plugins.flatten() {
+            if let Ok(vols) = std::fs::read_dir(plugin.path()) {
+                for v in vols.flatten() {
+                    let v = v.path();
+                    for file in [
+                        rk_volume_manager::VOL_DATA_FILE,
+                        rk_volume_manager::VOL_DATA_TMP_FILE,
+                    ] {
+                        std::fs::remove_file(v.join(file)).ok();
+                    }
+                    std::fs::remove_dir(v.join(rk_volume_manager::CSI_MOUNT_DIR)).ok();
+                    std::fs::remove_dir(&v).ok();
+                }
+            }
+            std::fs::remove_dir(plugin.path()).ok();
+        }
+    }
+    std::fs::remove_dir(&volumes).ok();
+    std::fs::remove_dir(pod_dir).ok();
+}
+
+impl CsiVolumeHost for NodeCsi {
+    fn publish(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, PathBuf>, Error> {
+        let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        let pod = volumes
+            .iter()
+            .fold(PodVolumes::new(uid.clone(), "", pod_uid), |p, (name, v)| {
+                p.with_volume(name, volume_spec(v))
+            });
+        self.manager
+            .add_pod(&pod)
+            .map_err(|e| vol_err("CSI volumes", e))?;
+        self.known().insert(pod_uid.to_owned());
+        self.runtime
+            .block_on(
+                self.manager
+                    .wait_for_pod_volumes_mounted(&uid, self.timeout),
+            )
+            .map_err(|e| vol_err("mount CSI volumes", e))?;
+        volumes
+            .iter()
+            .map(|(name, _)| {
+                self.manager
+                    .pod_volume_path(&uid, name)
+                    .map(|p| ((*name).to_owned(), p))
+                    .ok_or_else(|| vol_err("CSI volume", format!("{name:?} has no published path")))
+            })
+            .collect()
+    }
+
+    fn unpublish(&self, pod_uid: &str) -> Result<(), Error> {
+        let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        if self.known().contains(pod_uid) {
+            self.manager.remove_pod(&uid);
+            let torn = self.runtime.block_on(
+                self.manager
+                    .wait_for_pod_volumes_torn_down(&uid, self.timeout),
+            );
+            if !torn {
+                return Err(vol_err(
+                    "CSI teardown",
+                    format!("volumes of pod {pod_uid} are not torn down yet"),
+                ));
+            }
+            self.known().remove(pod_uid);
+        }
+        self.sweep(pod_uid)
+    }
+}
+
+/// Stand-in host when the driver could not start: CSI volumes fail with
+/// the start-up reason (retried by the pod worker); teardown has nothing
+/// to do.
+#[derive(Debug)]
+pub struct UnavailableCsi(pub String);
+
+impl CsiVolumeHost for UnavailableCsi {
+    fn publish(
+        &self,
+        _pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, PathBuf>, Error> {
+        let drivers: Vec<&str> = volumes.iter().map(|(_, v)| v.driver.as_str()).collect();
+        Err(Error::new(
+            ErrorKind::Volume,
+            format!(
+                "CSI volumes ({drivers:?}) are unavailable: the node CSI stack failed to start: {}",
+                self.0
+            ),
+        ))
+    }
+
+    fn unpublish(&self, _pod_uid: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// The kubelet's CSI host for `data_dir` / `kubelet_root`: [`NodeCsi`], or
+/// [`UnavailableCsi`] carrying why it could not start.
+#[must_use]
+pub fn node_csi_host(
+    data_dir: &Path,
+    kubelet_root: &Path,
+    node_name: &str,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let root = csi_root(kubelet_root);
+    let config = local_driver_config(data_dir, node_name, &root);
+    match NodeCsi::start(
+        config,
+        &root,
+        &plugins_registry_dir(kubelet_root),
+        node_name,
+    ) {
+        Ok(csi) => {
+            let csi = Arc::new(csi);
+            (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
+        }
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use rk_csi_local::DRIVER_NAME;
+    use rk_csi_local::proto::CreateVolumeRequest;
+    use rk_csi_node::csi::{CapacityRange, VolumeCapability};
+    use rk_kubelet::volumes::{HostVolumeManager, VolumeKind, VolumeManager, VolumePlan};
+
+    use super::*;
+
+    fn ino(p: &Path) -> (u64, u64) {
+        let md = std::fs::metadata(p).expect("stat");
+        (md.dev(), md.ino())
+    }
+
+    fn csi_plan(handle: &str) -> Vec<VolumePlan> {
+        vec![VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::Csi(Box::new(CsiVolume {
+                pv_name: handle.to_owned(),
+                driver: DRIVER_NAME.to_owned(),
+                volume_handle: handle.to_owned(),
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                ..CsiVolume::default()
+            })),
+        }]
+    }
+
+    async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        tokio::task::spawn_blocking(f).await.expect("blocking task")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_csi_driver_is_recognized_and_wired_into_the_kubelet() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        // `build_rt_volume_manager` wires the CSI host by default (and not
+        // with `--no-local-csi`).
+        let mut cfg = crate::ServerConfig::new(&data);
+        assert!(crate::build_rt_volume_manager(&cfg).has_csi());
+        cfg.local_csi = false;
+        assert!(!crate::build_rt_volume_manager(&cfg).has_csi());
+
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts unprivileged");
+        assert_eq!(csi.driver().name(), DRIVER_NAME);
+        assert_eq!(
+            csi.driver().config().allowed_target_roots,
+            [csi_root(&kubelet)]
+        );
+        let vol = csi
+            .driver()
+            .create_volume(&CreateVolumeRequest {
+                name: "pvc-smoke".to_owned(),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: 1 << 20,
+                    limit_bytes: 0,
+                }),
+                volume_capabilities: vec![VolumeCapability::mount(
+                    "",
+                    Vec::new(),
+                    AccessModeKind::SingleNodeWriter,
+                )],
+                ..CreateVolumeRequest::default()
+            })
+            .expect("CreateVolume");
+        assert_eq!(vol.volume.expect("volume").volume_id, "pvc-smoke");
+        let vol_dir = csi.driver().volume("pvc-smoke").expect("record").path;
+
+        // The kubelet's volume manager publishes the PVC-bound CSI volume
+        // through the built-in driver: same inode, no copy.
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let m = Arc::clone(&mgr);
+        let vols = blocking(move || m.setup("uid-1", &csi_plan("pvc-smoke")))
+            .await
+            .expect("setup");
+        let path = vols.paths.get("data").cloned().expect("path");
+        assert!(path.starts_with(csi.root()), "{}", path.display());
+        assert_eq!(ino(&path), ino(&vol_dir));
+        std::fs::write(path.join("hello"), b"from the pod").expect("write");
+        assert!(!csi.driver().publications().is_empty());
+        // DeleteVolume is refused while the pod uses it.
+        let del = rk_csi_local::proto::DeleteVolumeRequest {
+            volume_id: "pvc-smoke".to_owned(),
+            ..Default::default()
+        };
+        assert!(csi.driver().delete_volume(&del).is_err());
+
+        let m = Arc::clone(&mgr);
+        blocking(move || m.teardown("uid-1"))
+            .await
+            .expect("teardown");
+        assert!(csi.driver().publications().is_empty());
+        assert_eq!(
+            std::fs::read(vol_dir.join("hello")).expect("data kept"),
+            b"from the pod"
+        );
+        assert!(!kubelet.join("pods/uid-1").exists());
+        assert!(!csi.root().join("pods/uid-1").exists());
+
+        // A publication left by an earlier process (unknown to this volume
+        // manager) is still torn down for its pod.
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-2", &csi_plan("pvc-smoke")))
+            .await
+            .expect("setup 2");
+        csi.shutdown();
+        drop(mgr);
+        let (host2, csi2) = node_csi_host(&data, &kubelet, "node-a");
+        let csi2 = csi2.expect("restart");
+        assert!(!csi2.driver().publications().is_empty());
+        let mgr2 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host2));
+        let m = Arc::clone(&mgr2);
+        blocking(move || m.teardown("uid-2"))
+            .await
+            .expect("teardown after restart");
+        assert!(csi2.driver().publications().is_empty());
+        assert!(!csi2.root().join("pods/uid-2").exists());
+        csi2.driver()
+            .delete_volume(&del)
+            .expect("DeleteVolume once unpublished");
+        assert!(!vol_dir.exists());
+        csi2.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn external_csi_plugins_are_discovered_and_routed_through_node_csi() {
+        use rk_csi_node::mock::{MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        const EXT: &str = "ext.csi.example.com";
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts");
+        let reg_dir = plugins_registry_dir(&kubelet);
+        assert_eq!(csi.plugins_dir(), reg_dir);
+        assert!(reg_dir.is_dir(), "the registration directory is created");
+        assert!(csi.plugin_registry().get(EXT).is_none());
+
+        // A third-party driver installs itself on the node: its CSI socket
+        // plus a `node-driver-registrar` socket in plugins_registry.
+        let ext_dir = tmp.path().join("plugins").join(EXT);
+        std::fs::create_dir_all(&ext_dir).expect("plugin dir");
+        let endpoint = ext_dir.join("csi.sock");
+        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        // Like a real driver, `NodePublishVolume` materializes the target
+        // (here a plain directory standing in for the driver's mount).
+        driver.set_mount_hook(|ev| match ev {
+            MountEvent::Published { path, .. } => {
+                std::fs::create_dir_all(path).expect("create target");
+            }
+            MountEvent::Unpublished { path, .. } => {
+                drop(std::fs::remove_dir(path));
+            }
+            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
+        });
+        let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
+        let registrar = MockRegistrar::csi(EXT, &endpoint);
+        let _reg_srv = registrar
+            .serve(&reg_dir.join(format!("{EXT}-reg.sock")))
+            .expect("serve registration");
+        assert!(
+            csi.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(20))
+                .await
+                .is_some(),
+            "the watcher registers the external driver"
+        );
+        let status = registrar
+            .wait_for_status(Duration::from_secs(10))
+            .await
+            .expect("NotifyRegistrationStatus");
+        assert!(status.plugin_registered, "{status:?}");
+
+        // A pod volume of the external driver is routed by `HybridBackend`
+        // to it (not to the built-in driver).
+        let plan = vec![VolumePlan {
+            name: "ext".to_owned(),
+            kind: VolumeKind::Csi(Box::new(CsiVolume {
+                pv_name: "pv-ext".to_owned(),
+                driver: EXT.to_owned(),
+                volume_handle: "ext-vol-1".to_owned(),
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                ..CsiVolume::default()
+            })),
+        }];
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let m = Arc::clone(&mgr);
+        let vols = blocking(move || m.setup("uid-ext", &plan))
+            .await
+            .expect("setup through the external driver");
+        let path = vols.paths.get("ext").cloned().expect("path");
+        assert!(path.starts_with(csi.root()), "{}", path.display());
+        assert_eq!(
+            driver
+                .published()
+                .get(path.to_string_lossy().as_ref())
+                .map(String::as_str),
+            Some("ext-vol-1"),
+            "NodePublishVolume reached the external driver"
+        );
+        assert!(
+            csi.driver().publications().is_empty(),
+            "the built-in driver was not involved"
+        );
+        let m = Arc::clone(&mgr);
+        blocking(move || m.teardown("uid-ext"))
+            .await
+            .expect("teardown");
+        assert!(driver.published().is_empty());
+
+        // Shutdown stops the watcher with the stack: a driver installed
+        // afterwards is no longer registered.
+        csi.shutdown();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let late = MockRegistrar::csi("late.csi.example.com", &endpoint);
+        let _late_srv = late
+            .serve(&reg_dir.join("late.csi.example.com-reg.sock"))
+            .expect("serve late registration");
+        assert!(
+            csi.plugin_registry()
+                .wait_for_driver("late.csi.example.com", Duration::from_millis(1500))
+                .await
+                .is_none(),
+            "a stopped watcher registers nothing"
+        );
+    }
+
+    #[test]
+    fn unavailable_host_fails_publish_with_the_reason_and_tears_down_cleanly() {
+        let host = UnavailableCsi("storage root unusable".to_owned());
+        let v = CsiVolume {
+            driver: DRIVER_NAME.to_owned(),
+            ..CsiVolume::default()
+        };
+        let e = host
+            .publish("uid", &[("data", &v)])
+            .expect_err("unavailable");
+        assert!(e.detail().contains("storage root unusable"), "{e}");
+        host.unpublish("uid").expect("nothing to tear down");
+    }
+}

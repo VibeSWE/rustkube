@@ -2285,7 +2285,7 @@
   title: Built-in local.csi.rustkube.io with local-path compat shim
   phase: 2
   track: 09
-  status: todo
+  status: done
   depends_on:
   - rk-volume-manager
   - rk-controllers-storage

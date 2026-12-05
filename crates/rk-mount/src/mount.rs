@@ -193,12 +193,19 @@ pub fn mount_id(fd: impl AsFd) -> Result<u64> {
 /// active mountpoint, including a same-filesystem bind mount.
 ///
 /// Uses `STATX_ATTR_MOUNT_ROOT` when the kernel reports it, else compares
-/// `STATX_MNT_ID`s, else `st_dev`.
+/// `STATX_MNT_ID`s. Without either (pre-5.8 kernels) a differing `st_dev`
+/// still proves a distinct mount, but an *equal* `st_dev` cannot rule out a
+/// same-filesystem bind mount: the `mnt_id:` lines of
+/// `/proc/self/fdinfo/<fd>` for **both pinned fds** (no path re-lookup of
+/// either inode) are compared instead, and if they cannot be read this
+/// fails closed with [`Error::Unsupported`] — it never answers "not a
+/// mountpoint" on unverified mount identity.
 ///
 /// # Errors
-/// [`Error::Sys`] if `statx`/`fstat` fails.
+/// [`Error::Sys`] if `statx`/`fstat` fails; [`Error::Unsupported`] if
+/// `st_dev` is equal and `/proc/self/fdinfo` cannot provide both mount IDs.
 pub fn is_mount_root(parent: impl AsFd, child: impl AsFd) -> Result<bool> {
-    let child = child.as_fd();
+    let (parent, child) = (parent.as_fd(), child.as_fd());
     let stx = fs::statx(child, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
         .map_err(Error::sys("statx"))?;
     if stx
@@ -212,7 +219,46 @@ pub fn is_mount_root(parent: impl AsFd, child: impl AsFd) -> Result<bool> {
     }
     let a = fs::fstat(parent).map_err(Error::sys("fstat"))?;
     let b = fs::fstat(child).map_err(Error::sys("fstat"))?;
-    Ok(a.st_dev != b.st_dev)
+    mount_root_fallback(a.st_dev == b.st_dev, || {
+        (fdinfo_mount_id(parent), fdinfo_mount_id(child))
+    })
+}
+
+/// The no-`statx`-mount-identity decision of [`is_mount_root`]: different
+/// devices are always distinct mounts; on the same device the two
+/// `fdinfo` mount IDs (`(parent, child)`, read lazily) decide, and a missing
+/// one fails closed.
+fn mount_root_fallback(
+    same_dev: bool,
+    fdinfo_ids: impl FnOnce() -> (Option<u64>, Option<u64>),
+) -> Result<bool> {
+    if !same_dev {
+        return Ok(true);
+    }
+    match fdinfo_ids() {
+        (Some(parent), Some(child)) => Ok(parent != child),
+        _ => Err(Error::Unsupported {
+            what: "mount identity of an equal-st_dev fd pair (no STATX_ATTR_MOUNT_ROOT, \
+                   STATX_MNT_ID or /proc/self/fdinfo mnt_id)",
+            errno: Errno::NOSYS,
+        }),
+    }
+}
+
+/// `mnt_id:` of the pinned `fd` from `/proc/self/fdinfo/<fd>` (Linux >=
+/// 3.15); `None` if unreadable or absent. The kernel resolves the fd number
+/// to the open file itself, so the pinned inode is never re-looked-up.
+fn fdinfo_mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    let info = std::fs::read(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    parse_fdinfo_mnt_id(&info)
+}
+
+/// Parses the `mnt_id:\t<n>` line of a `/proc/<pid>/fdinfo/<fd>` file.
+fn parse_fdinfo_mnt_id(info: &[u8]) -> Option<u64> {
+    info.split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"mnt_id:"))
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|v| v.trim().parse().ok())
 }
 
 /// Detaches `mount` after `cause`; a failed detach is surfaced as
@@ -650,6 +696,59 @@ mod tests {
             b"5 1 0:9 / /noswap rw,noswap - tmpfs noswap rw\n",
             5
         ));
+    }
+
+    #[test]
+    fn fdinfo_mnt_id_is_parsed() {
+        let info = b"pos:\t0\nflags:\t02100000\nmnt_id:\t123\nino:\t256\n";
+        assert_eq!(parse_fdinfo_mnt_id(info), Some(123));
+        assert_eq!(parse_fdinfo_mnt_id(b"mnt_id: 456"), Some(456));
+        assert_eq!(parse_fdinfo_mnt_id(b"pos:\t0\nflags:\t0\n"), None);
+        assert_eq!(parse_fdinfo_mnt_id(b"mnt_id:\tx\n"), None);
+        assert_eq!(parse_fdinfo_mnt_id(b""), None);
+    }
+
+    #[test]
+    fn equal_dev_fallback_decides_by_fdinfo_mount_ids_or_fails_closed() {
+        // Distinct mount IDs on one device: a same-filesystem bind mount.
+        assert!(mount_root_fallback(true, || (Some(123), Some(456))).unwrap());
+        assert!(!mount_root_fallback(true, || (Some(123), Some(123))).unwrap());
+        // Unverifiable mount identity on equal `st_dev` is never `Ok(false)`.
+        for ids in [(None, Some(1)), (Some(1), None), (None, None)] {
+            let err = mount_root_fallback(true, || ids).unwrap_err();
+            assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+        }
+        // A different device is a distinct mount without consulting fdinfo.
+        assert!(mount_root_fallback(false, || (None, None)).unwrap());
+    }
+
+    #[test]
+    fn real_fdinfo_reports_the_mount_id_of_a_pinned_fd() {
+        let dir = fs::open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let from_fdinfo = fdinfo_mount_id(dir.as_fd()).expect("/proc/self/fdinfo mnt_id");
+        if let Ok(from_statx) = mount_id(&dir) {
+            assert_eq!(from_fdinfo, from_statx);
+        }
+        let same = fs::open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(fdinfo_mount_id(same.as_fd()), Some(from_fdinfo));
+        // The fallback agrees: same mount, same device -> not a mount root.
+        assert!(
+            !mount_root_fallback(true, || (
+                fdinfo_mount_id(dir.as_fd()),
+                fdinfo_mount_id(same.as_fd())
+            ))
+            .unwrap()
+        );
     }
 
     #[test]
