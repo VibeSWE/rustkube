@@ -1839,7 +1839,9 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
     let shutdown = ShutdownController::new();
     let factory_bg = Arc::clone(&factory);
     let stop_sig = shutdown.signal();
-    let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+    // R3 P1-6: `run_retaining` hands the applier back even though the
+    // final flush fails.
+    let task = tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
 
     assert!(
         tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
@@ -1879,14 +1881,24 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
     drop(svc_watch_tx);
     drop(eps_watch_tx);
 
-    let run_res = tokio::time::timeout(Duration::from_secs(5), task)
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .expect("shutdown timeout")
         .expect("join");
-    let err = run_res
-        .err()
-        .expect("final shutdown flush error MUST propagate as Err");
+    let err = outcome
+        .result
+        .expect_err("final shutdown flush error MUST propagate as Err");
     assert_eq!(err.kind(), ProxyErrorKind::Dataplane);
+    let mut applier = outcome
+        .applier
+        .expect("R3 P1-6: failed final flush must still return the applier");
+    assert!(applier.owns_programmed_table());
+    let own = rk_proxy_nft::TableOwnership::acquire(applier.table_name()).expect("ownership");
+    applier
+        .teardown_owned(&own)
+        .expect("teardown")
+        .expect("owned table deleted");
+    assert!(backend.state_snapshot().tables.is_empty());
 }
 
 #[tokio::test]
@@ -2104,18 +2116,22 @@ async fn r4_p1_3_permanent_startup_error_eperm_aborts_immediately_while_transien
         let shutdown = ShutdownController::new();
         let factory_bg = Arc::clone(&factory);
         let stop_sig = shutdown.signal();
-        let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+        let task =
+            tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
 
         let synced = tokio::time::timeout(Duration::from_secs(2), handle.wait_synced())
             .await
             .expect("wait_synced must NOT hang on permanent startup error");
         assert!(!synced, "wait_synced must return false when startup aborts");
 
-        let run_res = tokio::time::timeout(Duration::from_secs(2), task)
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("run() must abort immediately on EPERM")
             .expect("join");
-        let err = run_res.err().expect("EPERM must return Err");
+        // R3 P1-6: the permanent-error exit hands the applier back too.
+        let applier = outcome.applier.expect("applier retained on EPERM");
+        assert!(!applier.owns_programmed_table(), "nothing committed");
+        let err = outcome.result.expect_err("EPERM must return Err");
         assert_eq!(err.kind(), ProxyErrorKind::Dataplane);
         assert_eq!(handle.stats().sync_errors, 1);
 

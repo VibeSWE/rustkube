@@ -666,6 +666,72 @@ fn connect_err(socket: &Path, e: &io::Error) -> io::Error {
     )
 }
 
+/// P0-2: per-mount flags of the writable container rootfs overlay. A
+/// non-privileged container keeps containerd's default `CAP_MKNOD`
+/// ([`rk_kubelet::lifecycle::DEFAULT_CAPS`]), so the image root must be
+/// `nodev`: a node created on it can never be opened. (`nosuid` is not
+/// forced: image set-id binaries are part of the OCI contract.) The
+/// launcher independently re-applies and verifies `MS_NODEV` on the
+/// container's own copy of this mount at every launch.
+pub const ROOTFS_OVERLAY_FLAGS: rustkube_oci::MountFlags = rustkube_oci::MountFlags::NODEV;
+
+/// `MS_REMOUNT | MS_BIND` flags that add `MS_NODEV` to a mount whose
+/// current `fstatvfs` flags are `have`, never clearing an existing
+/// restriction (`ro`, `nosuid`, `noexec`, the atime policy).
+#[must_use]
+pub fn nodev_remount_flags(have: rustix::fs::StatVfsMountFlags) -> rustkube_oci::MountFlags {
+    use rustix::fs::StatVfsMountFlags as S;
+    use rustkube_oci::MountFlags as M;
+    let mut flags = M::BIND | M::NODEV;
+    for (st, ms) in [
+        (S::RDONLY, M::RDONLY),
+        (S::NOSUID, M::NOSUID),
+        (S::NOEXEC, M::NOEXEC),
+        (S::NOATIME, M::NOATIME),
+        (S::NODIRATIME, M::NODIRATIME),
+        (S::RELATIME, M::RELATIME),
+        (S::SYNCHRONOUS, M::SYNCHRONOUS),
+    ] {
+        flags.set(ms, have.contains(st));
+    }
+    if !have.intersects(S::NOATIME | S::RELATIME) {
+        flags |= M::STRICTATIME;
+    }
+    flags
+}
+
+/// Makes the mounted rootfs at `merged` `nodev` (remounting it through a
+/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV`.
+fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+    let io_err = |what: &str, e: rustix::io::Errno| rt_err(what, &io::Error::from(e));
+    let fd = rustix::fs::open(
+        merged,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io_err("open rootfs", e))?;
+    let have = rustix::fs::fstatvfs(&fd)
+        .map_err(|e| io_err("fstatvfs rootfs", e))?
+        .f_flag;
+    if !have.contains(StatVfsMountFlags::NODEV) {
+        let target = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
+        rustix::mount::mount_remount(target.as_str(), nodev_remount_flags(have), "")
+            .map_err(|e| io_err("remount rootfs nodev", e))?;
+    }
+    let now = rustix::fs::fstatvfs(&fd)
+        .map_err(|e| io_err("fstatvfs rootfs", e))?
+        .f_flag;
+    if !now.contains(StatVfsMountFlags::NODEV) {
+        return Err(err(
+            ErrorKind::Runtime,
+            "prepare rootfs",
+            "container rootfs overlay is not ST_NODEV",
+        ));
+    }
+    Ok(())
+}
+
 fn is_mount_point(p: &Path) -> bool {
     match (std::fs::metadata(p), p.parent().map(std::fs::metadata)) {
         (Ok(m), Some(Ok(parent))) => m.dev() != parent.dev(),
@@ -947,11 +1013,22 @@ impl Inner {
         for d in [&upper, &work, &merged] {
             std::fs::create_dir_all(d).map_err(|e| rt_err("create rootfs dir", &e))?;
         }
-        if !is_mount_point(&merged) {
-            let mounted = rustkube_oci::mount_overlayfs(layers, &upper, &work, &merged)
-                .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
+        if is_mount_point(&merged) {
+            // P0-2: a reused overlay (e.g. mounted by an older kubelet with
+            // empty flags) is tightened in place before every create.
+            ensure_rootfs_nodev(&merged)?;
+        } else {
+            let mounted = rustkube_oci::mount_overlayfs_with_options(
+                layers,
+                &upper,
+                &work,
+                &merged,
+                rustkube_oci::OverlayMountOptions::with_flags(ROOTFS_OVERLAY_FLAGS),
+            )
+            .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
             // Ownership passes to the container lifetime (released on remove).
             let _merged = mounted.disarm();
+            ensure_rootfs_nodev(&merged)?;
         }
         merged.into_os_string().into_string().map_err(|p| {
             err(
@@ -1549,6 +1626,25 @@ mod tests {
     use rustkube_rt::api::{ExitReason, ExitVia};
 
     use super::*;
+
+    /// P0-2: the writable rootfs overlay is mounted `nodev`, and a reused
+    /// overlay is remounted adding `MS_NODEV` while every existing
+    /// restriction (and the atime policy) is kept.
+    #[test]
+    fn rootfs_overlay_is_nodev_and_remount_never_widens() {
+        use rustix::fs::StatVfsMountFlags as S;
+        use rustkube_oci::MountFlags as M;
+        assert!(ROOTFS_OVERLAY_FLAGS.contains(M::NODEV));
+        let f = nodev_remount_flags(S::empty());
+        assert_eq!(f, M::BIND | M::NODEV | M::STRICTATIME);
+        let f = nodev_remount_flags(S::RDONLY | S::NOSUID | S::NOEXEC | S::RELATIME);
+        assert_eq!(
+            f,
+            M::BIND | M::NODEV | M::RDONLY | M::NOSUID | M::NOEXEC | M::RELATIME
+        );
+        assert!(nodev_remount_flags(S::NOATIME).contains(M::NOATIME | M::NODEV));
+        assert!(!nodev_remount_flags(S::NOATIME).contains(M::STRICTATIME));
+    }
 
     fn container_cfg() -> ContainerConfig {
         let uid = "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11";

@@ -1203,6 +1203,12 @@ pub struct ProxyNftApplier<B> {
     exposed_udp_routes: RetainedExposedUdpRouteMap,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
+    /// P1-6: a full-sync batch (each one idempotently creates `inet
+    /// <table>` first) committed — or may have, after an ambiguous
+    /// receive — so this applier owns the table from that **first** batch
+    /// on, not only once cutover sets `bootstrapped`. Cleared by
+    /// [`Self::teardown`].
+    table_programmed: bool,
 }
 
 impl ProxyNftApplier<NetlinkNftBackend> {
@@ -1260,6 +1266,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             exposed_udp_routes: BTreeMap::new(),
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
+            table_programmed: false,
         })
     }
 
@@ -1435,6 +1442,25 @@ impl<B> ProxyNftApplier<B> {
     #[must_use]
     pub fn is_bootstrapped(&self) -> bool {
         self.tracker.bootstrapped
+    }
+
+    /// P1-6: `true` once any full-sync batch of this applier committed (or
+    /// may have committed) — from the very first one, which creates the
+    /// table — until [`Self::teardown`]. [`Self::teardown_owned`] deletes
+    /// the table whenever this is set, even if cutover never happened.
+    #[inline]
+    #[must_use]
+    pub fn owns_programmed_table(&self) -> bool {
+        self.table_programmed || self.tracker.bootstrapped
+    }
+
+    fn note_table_batch(&mut self, res: &Result<CommitStats, NftError>) {
+        if res
+            .as_ref()
+            .map_or_else(NftError::is_ambiguous_commit, |_| true)
+        {
+            self.table_programmed = true;
+        }
     }
 
     /// Returns `true` when a prior ambiguous post-`send` failure marked local
@@ -2075,7 +2101,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         next_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
-            match self.backend.apply_transaction(single) {
+            let res = self.backend.apply_transaction(single);
+            self.note_table_batch(&res);
+            match res {
                 Ok(stats) => return Ok((stats, true)),
                 Err(err) => {
                     if err.is_desync() {
@@ -2101,7 +2129,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // Stage 1: Prepare batches (old generation remains 100% live and serving!).
         for (idx, txn) in compiled.prepare.iter().enumerate() {
-            match self.backend.apply_transaction(txn) {
+            let res = self.backend.apply_transaction(txn);
+            self.note_table_batch(&res);
+            match res {
                 Ok(stats) => accumulate_commit_stats(&mut total, stats),
                 Err(err) => {
                     // Old generation is STILL live & uninterrupted! Fold any chains/sets
@@ -2131,7 +2161,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // Stage 2: Atomic 1-datagram cutover swapping base hook jump rules.
         for (idx, txn) in compiled.cutover.iter().enumerate() {
-            match self.backend.apply_transaction(txn) {
+            let res = self.backend.apply_transaction(txn);
+            self.note_table_batch(&res);
+            match res {
                 Ok(stats) => accumulate_commit_stats(&mut total, stats),
                 Err(err) => {
                     enqueue_orphaned_prepare_objects(&compiled.prepare, &mut self.pending_cleanup);
@@ -3482,9 +3514,11 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
     /// Ownership-gated [`Self::teardown`]: issues `DeleteTable` **only** when
     /// `ownership` is the held lock for exactly this applier's table **and**
-    /// this applier itself programmed the table (it is bootstrapped and not
-    /// yet torn down). Returns `Ok(None)` — and touches nothing — for a table
-    /// this instance never established.
+    /// this applier itself programmed the table — from its first committed
+    /// full-sync batch on, even if a later batch or the cutover failed
+    /// ([`Self::owns_programmed_table`]), and not yet torn down. Returns
+    /// `Ok(None)` — and touches nothing — for a table this instance never
+    /// wrote.
     ///
     /// # Errors
     /// [`NftErrorKind::InvalidInput`] for an ownership token of another
@@ -3504,7 +3538,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 ),
             ));
         }
-        if !self.tracker.bootstrapped {
+        if !self.owns_programmed_table() {
             return Ok(None);
         }
         self.teardown().map(Some)
@@ -3528,6 +3562,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             }
         };
         self.tracker.bootstrapped = false;
+        self.table_programmed = false;
         self.tracker.needs_full_resync = false;
         self.tracker.next_sync_gen = 0;
         self.tracker.active_gen = None;

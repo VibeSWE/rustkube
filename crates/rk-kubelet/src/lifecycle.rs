@@ -417,6 +417,13 @@ pub fn container_argv(
 }
 
 /// Default capability set of a non-privileged container (containerd defaults).
+///
+/// `MKNOD` stays (containerd parity), so device access is closed by the
+/// mounts instead (P0-2): the writable rootfs overlay is mounted `nodev` by
+/// the kubelet runtime and `rustkube-launch` re-applies `MS_NODEV` to the
+/// container's root and every submount on each launch, verifying `ST_NODEV`
+/// on `/` before `execve`; pod volumes and `/dev` are `nodev` too. A node
+/// the container creates anywhere writable can therefore never be opened.
 pub const DEFAULT_CAPS: &[&str] = &[
     "CHOWN",
     "DAC_OVERRIDE",

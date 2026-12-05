@@ -18,7 +18,12 @@
 //!   ⇒ `SIGKILL` + reap the payload, `cgroup.kill` + `rmdir` its leaf. After the ACK the
 //!   launcher **exits**; the container reparents to the anchor.
 //! * `init` (internal) — `unshare(CLONE_NEWNS [| CLONE_NEWCGROUP])`, `/` → `MS_PRIVATE`;
-//!   with a rootfs: recursive self-bind, fresh `proc`, `tmpfs` `/dev`
+//!   with a rootfs: recursive self-bind, pinned by an `O_PATH` fd that every later
+//!   rootfs step is relative to; `MS_NODEV` added to the self-bind and every copied
+//!   submount on **every** launch (verified via `mountinfo` and `ST_NODEV`);
+//!   `proc`/`dev`/`sys` created and opened beneath that fd with
+//!   `RESOLVE_NO_SYMLINKS` (an image symlink is refused) and mounted on the pinned
+//!   fds; fresh `proc` (`PROC_SUPER_MAGIC` + mount id re-checked after pivot), `tmpfs` `/dev`
 //!   (`nosuid,nodev,noexec`) with bind-mounted `null zero full random urandom tty`
 //!   (separate bind mounts of the host nodes, so they keep working under the tmpfs's
 //!   `MS_NODEV`, while any node `mknod`ed onto `/dev` is unusable), `/dev/shm`,
@@ -968,26 +973,6 @@ fn kill_child(child: &mut Child, err: io::Error) -> io::Error {
 // init (pid 1 inside the container, then execve)
 // ---------------------------------------------------------------------------
 
-fn ensure_dir(p: &Path) -> io::Result<()> {
-    match std::fs::create_dir(p) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
-        _ => Ok(()),
-    }
-}
-
-fn ensure_file(p: &Path) -> io::Result<()> {
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(p)
-    {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 fn step<T, E: Into<io::Error>>(what: &'static str, r: Result<T, E>) -> io::Result<T> {
     r.map_err(|e| {
         let e: io::Error = e.into();
@@ -995,40 +980,149 @@ fn step<T, E: Into<io::Error>>(what: &'static str, r: Result<T, E>) -> io::Resul
     })
 }
 
-fn setup_dev(root: &Path) -> io::Result<()> {
-    let dev = root.join("dev");
-    step("mkdir /dev", ensure_dir(&dev))?;
+/// `statfs(2)` `f_type` of sysfs.
+pub const SYSFS_MAGIC: i64 = 0x6265_6572;
+
+const PIN_DIR: rustix::fs::OFlags = rustix::fs::OFlags::PATH
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
+/// P1-1: creates (if missing) and pins the directory `name` **directly
+/// beneath the pinned rootfs fd**, refusing symlinks: `mkdirat` never
+/// follows an existing entry, and the pin is an `openat2(RESOLVE_BENEATH |
+/// RESOLVE_NO_SYMLINKS)` `O_PATH | O_DIRECTORY` fd, so an image whose
+/// `/proc`, `/dev` or `/sys` is a symlink (absolute, relative or chained)
+/// fails with `ELOOP` instead of steering the mount out of the rootfs. The
+/// kernel interfaces are then mounted **on that fd** (`/proc/self/fd/N` of
+/// the trusted, pre-pivot host procfs), never on a re-walked path string.
+///
+/// # Errors
+/// `name` is not one plain component, is a symlink or not a directory,
+/// resolves to the rootfs root itself, or creation fails.
+pub fn pin_rootfs_dir(rootfs: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
+    pin_rootfs_dir_opt(rootfs, name)?
+        .ok_or_else(|| bad(&format!("rootfs /{name}: cannot be created")))
+}
+
+/// [`pin_rootfs_dir`] for an optional mountpoint: `Ok(None)` when `name` is
+/// absent **and** cannot be created (e.g. a read-only image root); an
+/// existing entry is pinned exactly as by [`pin_rootfs_dir`] (a symlink
+/// is always refused).
+///
+/// # Errors
+/// As [`pin_rootfs_dir`], except for a failed `mkdirat` of a missing entry.
+pub fn pin_rootfs_dir_opt(rootfs: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(bad("rootfs mountpoint must be one plain component"));
+    }
+    match rustix::fs::mkdirat(rootfs, name, rustix::fs::Mode::from_raw_mode(0o755)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => {
+            // Nothing there and nothing creatable: only an optional
+            // mountpoint may be skipped (a dangling symlink is EEXIST).
+            return match rustix::fs::statat(rootfs, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                _ => Err(io::Error::new(
+                    io::Error::from(e).kind(),
+                    format!("rootfs /{name}: mkdirat: {e}"),
+                )),
+            };
+        }
+    }
+    let fd = rk_mount::open_beneath_no_symlinks(rootfs, name, PIN_DIR).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rootfs /{name} must be a real directory, never a symlink \
+                 (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS): {e}"
+            ),
+        )
+    })?;
+    let st = rustix::fs::fstat(&fd)?;
+    let root_st = rustix::fs::fstat(rootfs)?;
+    if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino) {
+        return Err(bad(&format!("rootfs /{name} resolves to the rootfs root")));
+    }
+    Ok(Some(fd))
+}
+
+/// Re-opens the freshly mounted `name` beneath `parent` (no symlinks) and
+/// checks it is a mount of the expected filesystem `magic`; returns the fd
+/// and its mount id.
+fn reopen_mounted(parent: BorrowedFd<'_>, name: &str, magic: i64) -> io::Result<(OwnedFd, u64)> {
+    let fd = rk_mount::open_beneath_no_symlinks(parent, name, PIN_DIR)
+        .map_err(rk_err("re-open mounted kernel interface"))?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(&fd)?.f_type as i64;
+    if f_type != magic {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("/{name}: mounted filesystem has f_type {f_type:#x}, want {magic:#x}"),
+        ));
+    }
+    let id = rk_mount::mount_id(&fd).map_err(rk_err("mount id"))?;
+    Ok((fd, id))
+}
+
+/// `mount(2)` onto the exact directory pinned by `target`.
+fn mount_on(
+    target: &OwnedFd,
+    source: &str,
+    fstype: &str,
+    flags: MountFlags,
+    data: Option<&std::ffi::CStr>,
+) -> rustix::io::Result<()> {
+    rustix::mount::mount(source, proc_fd_path(target.as_fd()), fstype, flags, data)
+}
+
+/// The container's `/dev`, built entirely through fds (P1-1): the tmpfs
+/// lands on the pinned `dev` directory and every node, `shm` and symlink is
+/// created relative to the fd of **that fresh tmpfs** (verified by
+/// `f_type`), so no image-controlled path is ever walked.
+fn setup_dev(rootfs: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let target = step("pin /dev", pin_rootfs_dir(rootfs, "dev"))?;
     // `nodev`: a node `mknod`ed onto this tmpfs cannot be opened. The six standard
     // nodes below are *separate bind mounts* of the host's devtmpfs nodes, whose own
     // vfsmounts (not this tmpfs's flags) govern opening them, so they keep working.
     step(
         "mount /dev tmpfs",
-        rustix::mount::mount(
+        mount_on(
+            &target,
             "tmpfs",
-            &dev,
             "tmpfs",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::STRICTATIME,
-            c"mode=755,size=65536k",
+            Some(c"mode=755,size=65536k"),
         ),
     )?;
+    let (dev, _) = step(
+        "verify /dev tmpfs",
+        reopen_mounted(rootfs, "dev", rk_mount::TMPFS_MAGIC),
+    )?;
     for n in ["null", "zero", "full", "random", "urandom", "tty"] {
-        let target = dev.join(n);
-        step("create dev node", ensure_file(&target))?;
+        let created = rustix::fs::openat(
+            &dev,
+            n,
+            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        );
+        step("create dev node", created)?;
+        let node = rk_mount::open_beneath_no_symlinks(&dev, n, OFlags::PATH | OFlags::CLOEXEC)
+            .map_err(rk_err("pin dev node"))?;
         step(
             "bind dev node",
-            rustix::mount::mount_bind(Path::new("/dev").join(n), &target),
+            rustix::mount::mount_bind(Path::new("/dev").join(n), proc_fd_path(node.as_fd())),
         )?;
     }
-    let shm = dev.join("shm");
-    step("mkdir /dev/shm", ensure_dir(&shm))?;
+    let shm = step("pin /dev/shm", pin_rootfs_dir(dev.as_fd(), "shm"))?;
     step(
         "mount /dev/shm",
-        rustix::mount::mount(
-            "shm",
+        mount_on(
             &shm,
+            "shm",
             "tmpfs",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-            c"mode=1777,size=65536k",
+            Some(c"mode=1777,size=65536k"),
         ),
     )?;
     for (name, target) in [
@@ -1037,7 +1131,7 @@ fn setup_dev(root: &Path) -> io::Result<()> {
         ("stdout", "/proc/self/fd/1"),
         ("stderr", "/proc/self/fd/2"),
     ] {
-        let _ = std::os::unix::fs::symlink(target, dev.join(name));
+        let _ = rustix::fs::symlinkat(target, &dev, name);
     }
     Ok(())
 }
@@ -1438,23 +1532,15 @@ fn verify_volume_flags(fd: &OwnedFd, read_only: bool) -> io::Result<()> {
 /// exactly its own attached mount (mount-id equality): nothing shadowed,
 /// nothing redirected.
 fn apply_bind_mounts(
-    root: &Path,
+    rootfs: BorrowedFd<'_>,
     vroot: Option<&PinnedVolumeRoot>,
     mounts: &[LaunchMount],
 ) -> io::Result<Vec<AppliedMount>> {
-    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::fs::{FileType, OFlags};
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
     let vroot = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
-    let rootfs = step(
-        "open rootfs",
-        rustix::fs::open(
-            root,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ),
-    )?;
     let mut sources = Vec::with_capacity(mounts.len());
     for m in mounts {
         let fd = step("open mount source", open_mount_source(vroot, m))?;
@@ -1468,10 +1554,7 @@ fn apply_bind_mounts(
         let mut keys = Vec::with_capacity(pending.len());
         for &i in &pending {
             let m = mounts.get(i).ok_or_else(|| bad("mount index"))?;
-            keys.push(step(
-                "order mounts",
-                dest_key(rootfs.as_fd(), &m.container_path),
-            )?);
+            keys.push(step("order mounts", dest_key(rootfs, &m.container_path))?);
         }
         let i = pending.remove(next_mount(&keys).min(pending.len() - 1));
         let (Some(m), Some((src, is_dir))) = (mounts.get(i), sources.get(i)) else {
@@ -1479,7 +1562,7 @@ fn apply_bind_mounts(
         };
         let target = step(
             "open mount target",
-            open_mount_target(rootfs.as_fd(), &m.container_path, *is_dir),
+            open_mount_target(rootfs, &m.container_path, *is_dir),
         )?;
         let attached = rk_mount::clone_tree(src, false)
             .and_then(|t| t.attach(&target, &pod_volume_attrs(m.read_only)))
@@ -1497,7 +1580,7 @@ fn apply_bind_mounts(
     for a in &applied {
         let m = mounts.get(a.index).ok_or_else(|| bad("mount index"))?;
         let rel = dest_components(&m.container_path)?.join("/");
-        let fd = rk_mount::open_in_root(rootfs.as_fd(), &rel, OFlags::PATH)
+        let fd = rk_mount::open_in_root(rootfs, &rel, OFlags::PATH)
             .map_err(rk_err("re-resolve final mount destination"))?;
         if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? != a.mount_id {
             return Err(io::Error::new(
@@ -1556,12 +1639,14 @@ fn proc_fd_path(fd: BorrowedFd<'_>) -> String {
 /// be exactly that mount (mount id) and `MS_REMOUNT | MS_BIND | MS_RDONLY`ed
 /// through its fd; a second trusted read then requires every one of them to
 /// be `ro`.
-fn make_rootfs_readonly(root: &Path, mi: &OwnedFd, applied: &[AppliedMount]) -> io::Result<()> {
+fn make_rootfs_readonly(
+    rootfd: BorrowedFd<'_>,
+    mi: &OwnedFd,
+    applied: &[AppliedMount],
+) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
-    let dir = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let rootfd = step("open rootfs", rustix::fs::open(root, dir, Mode::empty()))?;
-    let canon = fd_link(rootfd.as_fd())?;
-    let slash = rustix::fs::open("/", dir, Mode::empty())?;
+    let canon = fd_link(rootfd)?;
+    let slash = rustix::fs::open("/", PIN_DIR, Mode::empty())?;
     let user: Vec<u64> = applied.iter().map(|a| a.mount_id).collect();
     let mut covered = Vec::new();
     let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
@@ -1612,54 +1697,157 @@ pub fn check_root_readonly(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
     }
 }
 
+/// `ST_NODEV` check of the container's actual root mount (P0-2).
+///
+/// # Errors
+/// `/` permits device nodes.
+pub fn check_root_nodev(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
+    if f.contains(rustix::fs::StatVfsMountFlags::NODEV) {
+        Ok(())
+    } else {
+        Err(bad(
+            "container root mount / is not ST_NODEV (a writable image root would \
+             let CAP_MKNOD reach host devices)",
+        ))
+    }
+}
+
+/// `statfs(2)` + mount-id check of the container's `/proc` (P1-1).
+///
+/// # Errors
+/// `f_type` is not procfs, or the mount is not the one the launcher mounted.
+pub fn check_container_proc(f_type: i64, mount_id: u64, want_id: Option<u64>) -> io::Result<()> {
+    if f_type != PROC_SUPER_MAGIC {
+        return Err(bad("container /proc is not PROC_SUPER_MAGIC"));
+    }
+    if want_id.is_some_and(|w| w != mount_id) {
+        return Err(bad(
+            "container /proc is not the procfs the launcher mounted",
+        ));
+    }
+    Ok(())
+}
+
+/// P0-2: every mount of the container rootfs (the recursive self-bind and
+/// each submount it copied) is `MS_REMOUNT | MS_BIND`ed with `MS_NODEV`
+/// added to its **inherited** flags (never widened), on **every** launch —
+/// including a reused overlay that was mounted without `nodev`. A
+/// non-privileged container keeps containerd's default `CAP_MKNOD`; on a
+/// `nodev` root a node it creates can never be opened. Submounts are
+/// reached from `/` with `RESOLVE_NO_SYMLINKS` and must be exactly the
+/// listed mount (mount id); a second trusted `mountinfo` read then requires
+/// `nodev` on every visible one and `fstatvfs` `ST_NODEV` on the pinned
+/// rootfs fd.
+fn harden_rootfs_nodev(rootfd: &OwnedFd, mi: &OwnedFd) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let canon = fd_link(rootfd.as_fd())?;
+    let slash = rustix::fs::open("/", PIN_DIR, Mode::empty())?;
+    let root_id = rk_mount::mount_id(rootfd).map_err(rk_err("mount id"))?;
+    let mut covered = Vec::new();
+    let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    for t in mounts_under(&info, &canon) {
+        let fd = if t.id == root_id {
+            rootfd.try_clone()?
+        } else {
+            let rel = path_str(&t.abs, "rootfs mount point")?.trim_start_matches('/');
+            let fd = rk_mount::open_beneath_no_symlinks(&slash, rel, OFlags::PATH)
+                .map_err(rk_err("open rootfs mount (RESOLVE_NO_SYMLINKS)"))?;
+            if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? != t.id {
+                // Stacked under another mount at the same point: invisible
+                // to the container.
+                covered.push(t.id);
+                continue;
+            }
+            fd
+        };
+        let flags = rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?
+            | MountFlags::BIND
+            | MountFlags::NODEV;
+        step(
+            "remount rootfs nodev",
+            rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
+        )?;
+    }
+    let info = step("re-read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    for t in mounts_under(&info, &canon) {
+        if !t.flags.contains(MountFlags::NODEV) && !covered.contains(&t.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("container rootfs mount {} is not nodev", t.inner.display()),
+            ));
+        }
+    }
+    check_root_nodev(rustix::fs::fstatvfs(rootfd)?.f_flag)
+}
+
+/// What the pre-pivot rootfs setup leaves for the post-pivot checks.
+struct RootfsSetup {
+    applied: Vec<AppliedMount>,
+    proc_mount_id: u64,
+}
+
 fn setup_rootfs(
     spec: &LaunchSpec,
     root: &Path,
     vroot: Option<&PinnedVolumeRoot>,
-    mountinfo: Option<&OwnedFd>,
-) -> io::Result<Vec<AppliedMount>> {
+    mountinfo: &OwnedFd,
+) -> io::Result<RootfsSetup> {
+    use rustix::fs::Mode;
     step(
         "bind rootfs",
         rustix::mount::mount_bind_recursive(root, root),
     )?;
-    let proc_dir = root.join("proc");
-    step("mkdir /proc", ensure_dir(&proc_dir))?;
+    // P1-1: every later rootfs operation is relative to this pinned fd of
+    // the self-bind (the host-chosen `root` path is walked exactly once).
+    let rootfd = step(
+        "open rootfs",
+        rustix::fs::open(root, PIN_DIR, Mode::empty()),
+    )?;
+    harden_rootfs_nodev(&rootfd, mountinfo)?;
+    let proc_target = step("pin /proc", pin_rootfs_dir(rootfd.as_fd(), "proc"))?;
     step(
         "mount /proc",
-        rustix::mount::mount(
+        mount_on(
+            &proc_target,
             "proc",
-            &proc_dir,
             "proc",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
             None,
         ),
     )?;
-    setup_dev(root)?;
-    let sys_dir = root.join("sys");
-    if ensure_dir(&sys_dir).is_ok() {
-        let _ = rustix::mount::mount(
+    let (_, proc_mount_id) = step(
+        "verify /proc",
+        reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
+    )?;
+    setup_dev(rootfd.as_fd())?;
+    if let Some(sys) = step("pin /sys", pin_rootfs_dir_opt(rootfd.as_fd(), "sys"))? {
+        let _ = mount_on(
+            &sys,
             "sysfs",
-            &sys_dir,
             "sysfs",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RDONLY,
             None,
         );
     }
-    let applied = apply_bind_mounts(root, vroot, &spec.mounts)?;
-    if let Some(mi) = mountinfo {
-        make_rootfs_readonly(root, mi, &applied)?;
+    let applied = apply_bind_mounts(rootfd.as_fd(), vroot, &spec.mounts)?;
+    if spec.readonly_rootfs {
+        make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
     }
-    step("chdir rootfs", rustix::process::chdir(root))?;
+    step("chdir rootfs", rustix::process::fchdir(&rootfd))?;
     step("pivot_root", rustix::process::pivot_root(".", "."))?;
     step(
         "umount old root",
         rustix::mount::unmount(".", UnmountFlags::DETACH),
     )?;
     step("chdir /", rustix::process::chdir("/"))?;
-    Ok(applied)
+    Ok(RootfsSetup {
+        applied,
+        proc_mount_id,
+    })
 }
 
 fn build_mounts(spec: &LaunchSpec, vroot: Option<&PinnedVolumeRoot>) -> io::Result<()> {
+    use rustix::fs::Mode;
     let mut uf = UnshareFlags::NEWNS;
     if spec.cgroup.is_some() {
         uf |= UnshareFlags::NEWCGROUP;
@@ -1675,15 +1863,13 @@ fn build_mounts(spec: &LaunchSpec, vroot: Option<&PinnedVolumeRoot>) -> io::Resu
     if spec.readonly_rootfs && spec.rootfs.is_none() {
         return Err(bad("readonly_rootfs requires a rootfs"));
     }
-    // P1-2: captured before any container mount exists (see
-    // `open_trusted_mountinfo`); never the container's own `/proc`.
-    let mountinfo = if spec.readonly_rootfs {
-        Some(open_trusted_mountinfo()?)
-    } else {
-        None
-    };
-    let applied = match &spec.rootfs {
-        Some(root) => setup_rootfs(spec, root, vroot, mountinfo.as_ref())?,
+    let setup = match &spec.rootfs {
+        Some(root) => {
+            // P1-2 / P0-2: captured before any container mount exists (see
+            // `open_trusted_mountinfo`); never the container's own `/proc`.
+            let mountinfo = open_trusted_mountinfo()?;
+            Some(setup_rootfs(spec, root, vroot, &mountinfo)?)
+        }
         None => {
             if !spec.mounts.is_empty() {
                 return Err(bad("mounts require a rootfs"));
@@ -1698,25 +1884,28 @@ fn build_mounts(spec: &LaunchSpec, vroot: Option<&PinnedVolumeRoot>) -> io::Resu
                     None,
                 ),
             )?;
-            Vec::new()
+            None
         }
     };
+    // Post-pivot, right before identity + `execve`: the actual root mount
+    // and `/proc`, on their own fds.
+    let slash = step("open /", rustix::fs::open("/", PIN_DIR, Mode::empty()))?;
+    let proc = rk_mount::open_beneath_no_symlinks(&slash, "proc", PIN_DIR)
+        .map_err(rk_err("open container /proc"))?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let proc_type = rustix::fs::fstatfs(&proc)?.f_type as i64;
+    let proc_id = rk_mount::mount_id(&proc).map_err(rk_err("mount id"))?;
+    check_container_proc(proc_type, proc_id, setup.as_ref().map(|s| s.proc_mount_id))?;
+    let Some(setup) = setup else {
+        return Ok(());
+    };
+    let root_flags = rustix::fs::fstatvfs(&slash)?.f_flag;
+    check_root_nodev(root_flags)?;
     if spec.readonly_rootfs {
-        // The actual root mount, on its own fd (no procfs involved).
-        let slash = step(
-            "open /",
-            rustix::fs::open(
-                "/",
-                rustix::fs::OFlags::PATH
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            ),
-        )?;
-        check_root_readonly(rustix::fs::fstatvfs(&slash)?.f_flag)?;
+        check_root_readonly(root_flags)?;
     }
     // Re-verify every bind's effective flags on its pinned fd after pivot.
-    for a in &applied {
+    for a in &setup.applied {
         verify_volume_flags(&a.fd, a.read_only)?;
     }
     Ok(())
@@ -1822,6 +2011,17 @@ pub struct RoTarget {
 /// and `/dev` trees, in `mountinfo` order (parents first).
 #[must_use]
 pub fn readonly_targets_under(mountinfo: &str, root: &Path) -> Vec<RoTarget> {
+    let mut v = mounts_under(mountinfo, root);
+    v.retain(|t| !READONLY_SKIP.iter().any(|skip| t.inner.starts_with(skip)));
+    v
+}
+
+/// Every mount at or below `root` (component-wise) in a **host-path**
+/// `mountinfo`, in `mountinfo` order (parents first); `flags` carries the
+/// mount's current `nosuid`/`nodev`/`noexec`/atime flags (P0-2 checks
+/// `MountFlags::NODEV` on each).
+#[must_use]
+pub fn mounts_under(mountinfo: &str, root: &Path) -> Vec<RoTarget> {
     let mut v = Vec::new();
     for line in mountinfo.lines() {
         let Some((id, abs, flags, ro)) = parse_mountinfo_line(line) else {
@@ -1831,9 +2031,6 @@ pub fn readonly_targets_under(mountinfo: &str, root: &Path) -> Vec<RoTarget> {
             continue;
         };
         let inner = Path::new("/").join(rest);
-        if READONLY_SKIP.iter().any(|skip| inner.starts_with(skip)) {
-            continue;
-        }
         v.push(RoTarget {
             id,
             abs,
@@ -3116,6 +3313,94 @@ mod tests {
         assert!(is_proc_destination(Path::new("/proc")));
         assert!(is_proc_destination(Path::new("/proc/self/mountinfo")));
         assert!(!is_proc_destination(Path::new("/procfs")));
+    }
+
+    /// P0-2: the nodev pass sees the rootfs and **every** submount (the
+    /// `/proc`/`/dev` skip of the read-only pass does not apply), reads each
+    /// mount's current `nodev`, and `/` must report `ST_NODEV` before exec.
+    #[test]
+    fn rootfs_nodev_covers_every_submount() {
+        let mi = "\
+1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+40 1 0:20 / /run/rk/rootfs/c1 rw,relatime - overlay o rw
+48 40 0:20 / /run/rk/rootfs/c1 rw,nodev,relatime - overlay o rw
+41 48 259:1 /usr /run/rk/rootfs/c1/usr rw,nosuid,relatime - ext4 /dev/x rw
+44 48 0:22 / /run/rk/rootfs/c1/dev rw,nosuid,nodev - tmpfs tmpfs rw
+46 1 0:32 / /run/rk/rootfs/c10 rw - overlay o rw
+";
+        let t = mounts_under(mi, Path::new("/run/rk/rootfs/c1"));
+        let ids: Vec<u64> = t.iter().map(|x| x.id).collect();
+        assert_eq!(ids, [40, 48, 41, 44]);
+        let nodev: Vec<bool> = t
+            .iter()
+            .map(|x| x.flags.contains(MountFlags::NODEV))
+            .collect();
+        assert_eq!(nodev, [false, true, false, true]);
+        // The read-only pass still skips `/dev`.
+        let ro: Vec<u64> = readonly_targets_under(mi, Path::new("/run/rk/rootfs/c1"))
+            .iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(ro, [40, 48, 41]);
+        use rustix::fs::StatVfsMountFlags as F;
+        check_root_nodev(F::NODEV | F::NOSUID).unwrap();
+        let e = check_root_nodev(F::NOSUID | F::RDONLY).unwrap_err();
+        assert!(e.to_string().contains("ST_NODEV"), "{e}");
+    }
+
+    /// P1-1: `proc`, `dev` and `sys` are created/pinned strictly beneath the
+    /// pinned rootfs fd; an image symlink (absolute, relative, dangling or
+    /// to a directory inside the rootfs) or a non-directory is refused, and
+    /// the container's `/proc` must be procfs and the launcher's own mount.
+    #[test]
+    fn rootfs_kernel_mountpoints_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("pinproc");
+        let root = base.join("rootfs");
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        let rootfd = rustix::fs::open(&root, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        // Missing: created, then pinned (a real directory inside the rootfs).
+        let p = pin_rootfs_dir(rootfd.as_fd(), "proc").unwrap();
+        assert_eq!(fd_link(p.as_fd()).unwrap(), root.join("proc"));
+        // Existing real directory: pinned.
+        let d = pin_rootfs_dir(rootfd.as_fd(), "dev").unwrap();
+        assert_eq!(fd_link(d.as_fd()).unwrap(), root.join("dev"));
+        std::fs::remove_dir(root.join("proc")).unwrap();
+        for (name, target) in [
+            ("proc", base.join("outside")),
+            ("proc", PathBuf::from("/x")),
+            ("proc", PathBuf::from("x")),
+            ("proc", PathBuf::from("/nonexistent-dangling")),
+            ("sys", PathBuf::from("/proc")),
+        ] {
+            let _ = std::fs::remove_file(root.join(name));
+            symlink(&target, root.join(name)).unwrap();
+            let e = pin_rootfs_dir(rootfd.as_fd(), name).unwrap_err();
+            assert!(
+                e.to_string().contains(&format!("rootfs /{name}"))
+                    && e.to_string().contains("RESOLVE_NO_SYMLINKS"),
+                "{name} -> {target:?}: {e}"
+            );
+            // An optional mountpoint is refused just the same.
+            assert!(pin_rootfs_dir_opt(rootfd.as_fd(), name).is_err());
+            // Nothing was created through the link.
+            assert!(!base.join("outside").join(name).exists());
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("sys"), b"file").unwrap();
+        assert!(pin_rootfs_dir(rootfd.as_fd(), "sys").is_err());
+        for bad_name in ["", ".", "..", "a/b"] {
+            assert!(pin_rootfs_dir(rootfd.as_fd(), bad_name).is_err());
+        }
+        // `/proc` must be procfs and exactly the launcher's mount.
+        check_container_proc(PROC_SUPER_MAGIC, 7, Some(7)).unwrap();
+        check_container_proc(PROC_SUPER_MAGIC, 7, None).unwrap();
+        assert!(check_container_proc(PROC_SUPER_MAGIC, 8, Some(7)).is_err());
+        let e = check_container_proc(0xEF53, 7, Some(7)).unwrap_err();
+        assert!(e.to_string().contains("PROC_SUPER_MAGIC"), "{e}");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// P1-3: `/a/b` (initially a symlink to `/x`) and `/a`, requested in

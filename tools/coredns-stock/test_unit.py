@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import socket
@@ -385,37 +386,104 @@ def _open_fds() -> set[str]:
     return set(os.listdir("/proc/self/fd"))
 
 
-class TestR2NftAbsenceClassification(unittest.TestCase):
-    """P1-6: only a confirmed ENOENT means "table absent"."""
+def _nft_json(*tables: tuple[str, str]) -> str:
+    items: list[dict] = [{"metainfo": {"version": "1.0.9", "json_schema_version": 1}}]
+    items += [{"table": {"family": f, "name": n, "handle": i + 1}} for i, (f, n) in enumerate(tables)]
+    return json.dumps({"nftables": items})
 
-    def test_classifier(self) -> None:
-        self.assertTrue(mod.classify_nft_list_table(0, ""))
-        for absent in (
-            "Error: No such file or directory\nlist table inet rustkube_proxy\n                  ^^^^^^^^^^^^^^\n",
-            "Error: Could not process rule: No such file or directory\n",
+
+class TestR3NftTableListing(unittest.TestCase):
+    """R3 P1-8: presence/absence only from a successful, well-formed
+    `nft -j list tables`, matching exact family AND name."""
+
+    def test_nonzero_exit_fails_even_with_enoent_text(self) -> None:
+        for stderr in (
+            "Error: No such file or directory\nlist table inet rustkube_proxy\n",
             "netlink: ENOENT\n",
-        ):
-            self.assertFalse(mod.classify_nft_list_table(1, absent), absent)
-        for broken in (
             "Error: Could not process rule: Operation not permitted\n",
-            "Error: syntax error, unexpected newline\n",
             "",
-            "nft: error while loading shared libraries\n",
         ):
-            with self.assertRaises(mod.VerificationError, msg=broken):
-                mod.classify_nft_list_table(1, broken)
+            with self.assertRaises(mod.VerificationError, msg=stderr):
+                mod.classify_nft_tables_json(1, _nft_json(), stderr)
 
-    def test_nft_table_exists_fails_on_inspection_errors(self) -> None:
-        eperm = subprocess.CompletedProcess([], 1, "", "Error: Could not process rule: Operation not permitted\n")
-        with mock.patch.object(mod.subprocess, "run", return_value=eperm):
+    def test_present_matching_table(self) -> None:
+        self.assertTrue(mod.classify_nft_tables_json(0, _nft_json(("ip", "nat"), ("inet", "rustkube_proxy")), ""))
+
+    def test_absent_table(self) -> None:
+        self.assertFalse(mod.classify_nft_tables_json(0, _nft_json(), ""))
+        self.assertFalse(mod.classify_nft_tables_json(0, _nft_json(("inet", "filter")), ""))
+
+    def test_different_family_or_name_is_not_a_match(self) -> None:
+        for other in (("ip", "rustkube_proxy"), ("ip6", "rustkube_proxy"), ("inet", "rustkube_proxy2")):
+            self.assertFalse(mod.classify_nft_tables_json(0, _nft_json(other), ""), other)
+
+    def test_malformed_json_fails(self) -> None:
+        for bad in (
+            "",
+            "not json",
+            "{",
+            "[]",
+            json.dumps({"nftables": {}}),
+            json.dumps({"tables": []}),
+            json.dumps({"nftables": ["x"]}),
+            json.dumps({"nftables": [{"table": {"family": "inet"}}]}),
+            json.dumps({"nftables": [{"table": "inet rustkube_proxy"}]}),
+        ):
+            with self.assertRaises(mod.VerificationError, msg=bad):
+                mod.classify_nft_tables_json(0, bad, "")
+
+    def test_nft_table_exists_runs_json_listing(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, _nft_json(("inet", "rustkube_proxy")), "")
+        with mock.patch.object(mod.subprocess, "run", return_value=ok) as run:
+            self.assertTrue(mod.nft_table_exists())
+        self.assertEqual(run.call_args.args[0], ["nft", "-j", "list", "tables"])
+        enoent = subprocess.CompletedProcess([], 1, "", "Error: No such file or directory\n")
+        with mock.patch.object(mod.subprocess, "run", return_value=enoent):
             with self.assertRaises(mod.VerificationError):
                 mod.nft_table_exists()
-        absent = subprocess.CompletedProcess([], 1, "", "Error: No such file or directory\n")
-        with mock.patch.object(mod.subprocess, "run", return_value=absent):
-            self.assertFalse(mod.nft_table_exists())
         with mock.patch.object(mod.subprocess, "run", side_effect=FileNotFoundError("nft")):
             with self.assertRaises(mod.VerificationError):
                 mod.nft_table_exists()
+
+
+class TestR3NoHarnessNftDelete(unittest.TestCase):
+    """R3 P1-7: the harness never deletes the proxy table; a remaining
+    table is reported only as a teardown failure."""
+
+    def test_leftover_table_is_reported_never_deleted(self) -> None:
+        left = subprocess.CompletedProcess([], 0, _nft_json(("inet", "rustkube_proxy")), "")
+        teardown: dict = {"server_exit": "sigterm", "server_rc": 0}
+        with mock.patch.object(mod.subprocess, "run", return_value=left) as run:
+            mod.record_nft_teardown(teardown)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0], ["nft", "-j", "list", "tables"], call)
+        self.assertIs(teardown["nft_table_removed_by_server"], False)
+        self.assertNotIn("nft_table_fallback_deleted", teardown)
+        with self.assertRaises(mod.VerificationError):
+            mod.finalize_report({"informer_sync": {}}, teardown)
+
+    def test_inspection_error_is_reported_never_deleted(self) -> None:
+        bad = subprocess.CompletedProcess([], 1, "", "Error: No such file or directory\n")
+        teardown: dict = {"server_exit": "sigterm", "server_rc": 0}
+        with mock.patch.object(mod.subprocess, "run", return_value=bad) as run:
+            mod.record_nft_teardown(teardown)
+        self.assertEqual(run.call_count, 1)
+        self.assertIsNone(teardown["nft_table_removed_by_server"])
+        self.assertIn("nft_inspection_error", teardown)
+        with self.assertRaises(mod.VerificationError):
+            mod.finalize_report({"informer_sync": {}}, teardown)
+
+    def test_removed_table_passes(self) -> None:
+        gone = subprocess.CompletedProcess([], 0, _nft_json(), "")
+        teardown: dict = {"server_exit": "sigterm", "server_rc": 0}
+        with mock.patch.object(mod.subprocess, "run", return_value=gone):
+            mod.record_nft_teardown(teardown)
+        self.assertEqual(mod.finalize_report({"informer_sync": {}}, teardown)["status"], "PASS")
+
+    def test_harness_source_has_no_nft_delete(self) -> None:
+        src = pathlib.Path(mod.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(src, r'"nft"[^\n]*"delete"')
+        self.assertNotIn("nft_table_fallback_deleted", src)
 
 
 class TestR2NegativeDnsAndSoakContinuity(unittest.TestCase):

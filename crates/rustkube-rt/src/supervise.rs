@@ -182,6 +182,32 @@ pub fn launched_or_error(
     }
 }
 
+/// P1-2: re-validates a **persisted** spec against the active `--isolation`
+/// mode before any launcher argument is built (start and exec, including
+/// containers recovered from a journal written under a stricter mode):
+/// [`launch_spec`] silently drops every field the active mode cannot apply,
+/// so a spec that needs any of them is refused instead.
+///
+/// # Errors
+/// `FailedPrecondition` naming the field and both modes.
+pub fn refuse_weaker_isolation(
+    spec: &ContainerSpec,
+    iso: Isolation,
+    what: &str,
+) -> Result<(), ApiErr> {
+    match crate::handlers::isolation_violation(spec, iso) {
+        None => Ok(()),
+        Some(field) => Err(api_err(
+            ErrorCode::FailedPrecondition,
+            format!(
+                "refusing to {what} container: its persisted {field} requires \
+                 --isolation full, but this runtime runs --isolation {}",
+                iso.as_arg()
+            ),
+        )),
+    }
+}
+
 /// Launcher flags for a container spec.
 #[must_use]
 pub fn launch_spec(
@@ -996,6 +1022,7 @@ impl Rt {
             ));
         }
         let spec = rec.spec.clone();
+        refuse_weaker_isolation(&spec, self.cfg.isolation, "launch")?;
         let pod = spec
             .pod_uid
             .clone()
@@ -1174,6 +1201,7 @@ impl Rt {
             .get(&id)
             .map(|r| r.spec.clone())
             .unwrap_or_default();
+        refuse_weaker_isolation(&spec, self.cfg.isolation, "exec into")?;
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf, None);
         ls.argv = argv.into_iter().map(OsString::from).collect();
         ls.tty = tty;
@@ -1620,6 +1648,96 @@ mod tests {
                 .mounts
                 .is_empty()
         );
+    }
+
+    /// P1-2: a container persisted with full-isolation fields (rootfs,
+    /// read-only root, mounts, uid/gid/groups, capability set) is refused —
+    /// never silently launched as a host process — when its journal is
+    /// reopened under `--isolation none`; it stays `Created`.
+    #[test]
+    fn full_isolation_container_refused_after_reopen_under_none() {
+        use crate::journal::{Journal, JournalLimits};
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("isofull");
+        let pod = PodUid::new("p1").unwrap();
+        let id = ContainerId::new("c1").unwrap();
+        let full = ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/run/rk/rootfs/c1/merged".into(),
+            readonly_rootfs: true,
+            uid: 65534,
+            gid: 65534,
+            groups: vec![5],
+            capabilities: 1 << 10,
+            mounts: vec![crate::api::MountSpec {
+                source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
+                sub_path: String::new(),
+                container_path: "/data".into(),
+                read_only: false,
+                subpath_symlinks_beneath: false,
+                root_identity: Some((1, 2)),
+            }],
+            ..ContainerSpec::default()
+        };
+        // Written as a `--isolation full` rt would have journaled it.
+        for ev in [
+            EventKind::SandboxCreated(Box::new(crate::api::SandboxSpec {
+                pod_uid: pod,
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+            })),
+            EventKind::ContainerCreated(Box::new(full.clone())),
+        ] {
+            rt.append(ev).unwrap();
+        }
+        drop(rt);
+        // A new rt generation reopens that journal under `--isolation none`.
+        let (mut rt, _peer2, dir2) = crate::rt::testkit::rt("isofull-none");
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        rt.journal = Journal::open(&dir.join("journal"), JournalLimits::default())
+            .unwrap()
+            .0;
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(
+            msg.contains("rootfs") && msg.contains("--isolation full") && msg.contains("none"),
+            "{msg}"
+        );
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert_eq!(
+            rt.journal.state().containers.get(&id).unwrap().state,
+            ContainerState::Created
+        );
+        // Every isolation field on its own is enough to refuse.
+        let base = ContainerSpec {
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        };
+        assert!(refuse_weaker_isolation(&base, Isolation::None, "launch").is_ok());
+        let one: [fn(&mut ContainerSpec); 7] = [
+            |s| s.rootfs = "/r".into(),
+            |s| s.readonly_rootfs = true,
+            |s| s.mounts.push(crate::api::MountSpec::default()),
+            |s| s.uid = 1,
+            |s| s.gid = 1,
+            |s| s.groups.push(1),
+            |s| s.capabilities = 1,
+        ];
+        for f in one {
+            let mut s = base.clone();
+            f(&mut s);
+            assert!(
+                refuse_weaker_isolation(&s, Isolation::None, "launch").is_err(),
+                "{s:?}"
+            );
+            assert!(refuse_weaker_isolation(&s, Isolation::Full, "launch").is_ok());
+        }
+        assert!(refuse_weaker_isolation(&full, Isolation::Full, "launch").is_ok());
+        drop(std::fs::remove_dir_all(&dir));
+        drop(std::fs::remove_dir_all(&dir2));
     }
 
     /// P1-7: a launcher's structured setup error is surfaced verbatim; only

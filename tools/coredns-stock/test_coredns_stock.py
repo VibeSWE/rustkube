@@ -1425,31 +1425,60 @@ def classify_negative_answer(resp: dict[str, Any]) -> bool:
     )
 
 
-# `nft` diagnostics that mean exactly "this table does not exist".
-NFT_ABSENT_MARKERS = ("No such file or directory", "ENOENT")
+NFT_LIST_TABLES_ARGV = ("nft", "-j", "list", "tables")
 
 
-def classify_nft_list_table(returncode: int, stderr: str) -> bool:
-    """Whether `nft list table` saw the table. Only a confirmed absence
-    (ENOENT) is `False`; permission, syntax or any other inspection error is
-    a verification failure, never "absent"."""
-    if returncode == 0:
-        return True
-    if any(m in stderr for m in NFT_ABSENT_MARKERS):
-        return False
-    raise VerificationError(
-        f"cannot inspect nftables table {' '.join(PROXY_NFT_TABLE)} (rc={returncode}): {stderr.strip()}"
-    )
+def classify_nft_tables_json(returncode: int, stdout: str, stderr: str) -> bool:
+    """Whether `nft -j list tables` lists exactly `PROXY_NFT_TABLE` (same
+    family AND name). The listing itself must succeed: any non-zero exit —
+    whatever its stderr says, "No such file or directory" included — and any
+    malformed JSON is a verification failure, never "absent". Absence is
+    only ever concluded from a complete, well-formed table listing."""
+    family, name = PROXY_NFT_TABLE
+    what = f"nftables table listing ({' '.join(NFT_LIST_TABLES_ARGV)})"
+    if returncode != 0:
+        raise VerificationError(f"cannot inspect {what}: rc={returncode}: {stderr.strip()}")
+    try:
+        doc = json.loads(stdout)
+    except ValueError as exc:
+        raise VerificationError(f"malformed {what} JSON: {exc}") from exc
+    items = doc.get("nftables") if isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        raise VerificationError(f"malformed {what}: no top-level \"nftables\" array")
+    found = False
+    for item in items:
+        if not isinstance(item, dict):
+            raise VerificationError(f"malformed {what} entry: {item!r}")
+        if "table" not in item:
+            continue
+        tbl = item["table"]
+        if not (isinstance(tbl, dict) and isinstance(tbl.get("family"), str) and isinstance(tbl.get("name"), str)):
+            raise VerificationError(f"malformed {what} table entry: {tbl!r}")
+        if tbl["family"] == family and tbl["name"] == name:
+            found = True
+    return found
 
 
 def nft_table_exists() -> bool:
     try:
         proc = subprocess.run(
-            ["nft", "list", "table", *PROXY_NFT_TABLE], capture_output=True, text=True, timeout=30.0, check=False
+            list(NFT_LIST_TABLES_ARGV), capture_output=True, text=True, timeout=30.0, check=False
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise VerificationError(f"cannot run nft: {exc}") from exc
-    return classify_nft_list_table(proc.returncode, proc.stderr)
+    return classify_nft_tables_json(proc.returncode, proc.stdout, proc.stderr)
+
+
+def record_nft_teardown(teardown: dict[str, Any]) -> None:
+    """Record whether the server removed its own proxy table on SIGTERM.
+    The harness NEVER deletes it: a table still present (or one that
+    cannot be inspected) is only reported, and `finalize_report` fails the
+    run on it."""
+    try:
+        teardown["nft_table_removed_by_server"] = not nft_table_exists()
+    except VerificationError as exc:
+        teardown["nft_table_removed_by_server"] = None
+        teardown["nft_inspection_error"] = str(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1617,17 +1646,8 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
         # Verify default/kubernetes EndpointSlice exists and points at host_ipv4:api_port.
         st_kes, kes = kube.get("/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes")
         check(st_kes == 200, f"default/kubernetes EndpointSlice missing (HTTP {st_kes}): {kes}")
-        # Verify rk-proxy nftables table exists.
-        nft_check = subprocess.run(
-            ["nft", "list", "table", "inet", "rustkube_proxy"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        check(
-            nft_check.returncode == 0,
-            f"rk-proxy nftables table inet rustkube_proxy missing: {nft_check.stderr}",
-        )
+        # Verify rk-proxy nftables table exists (exact family + name).
+        check(nft_table_exists(), f"rk-proxy nftables table {' '.join(PROXY_NFT_TABLE)} missing")
         log("RootCaPublisher, default/kubernetes EndpointSlice, and rk-proxy nftables verified")
 
         # -------------------------------------------------------------------
@@ -2237,19 +2257,10 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
                 reg_srv.server_close()
             except Exception:
                 pass
-        # The server must remove its own proxy table on SIGTERM. Only a table
-        # this run's server created (none existed before) is ever deleted
-        # here, and that fallback still fails the run.
+        # The server must remove its own proxy table on SIGTERM; the harness
+        # never deletes it (a leftover table is a teardown failure only).
         if server_started:
-            try:
-                left = nft_table_exists()
-                teardown["nft_table_removed_by_server"] = not left
-                if left:
-                    subprocess.run(["nft", "delete", "table", *PROXY_NFT_TABLE], capture_output=True, check=False)
-                    teardown["nft_table_fallback_deleted"] = not nft_table_exists()
-            except VerificationError as exc:
-                teardown["nft_table_removed_by_server"] = None
-                teardown["nft_inspection_error"] = str(exc)
+            record_nft_teardown(teardown)
         # Restore net.ipv4.ip_forward only if this run changed it.
         if changed_ip_fwd:
             try:

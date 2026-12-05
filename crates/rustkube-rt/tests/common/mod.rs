@@ -431,6 +431,144 @@ fn umount_tree(dir: &Path) {
     }
 }
 
+/// P0-1: RAII owner of every mount a test case makes on the **host** mount
+/// namespace (rootfs binds of host `/usr`, `/etc`, ...). Each mount is
+/// pushed the moment it succeeds, so `Drop` — on every exit, including an
+/// assertion panic unwinding through the case — lazily detaches all of
+/// them in reverse order. Declare it **after** the [`Stack`] it lives
+/// under: locals drop in reverse order, so the guard always runs before
+/// [`Stack`]'s `Drop` (which in turn refuses to delete a tree that still
+/// has a mount beneath it, see [`remove_tree_unless_mounted`]).
+#[derive(Debug, Default)]
+pub struct MountGuard {
+    mounts: Vec<PathBuf>,
+}
+
+impl MountGuard {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind-mounts `src` on `dst` **read-only**: `MS_BIND`, tracked at once,
+    /// then `MS_REMOUNT | MS_BIND | MS_RDONLY` (inherited per-mount flags
+    /// kept), verified with `fstatvfs` `ST_RDONLY`. A test can never write
+    /// through to the host tree, and a missed unmount cannot let a
+    /// recursive delete reach host files.
+    ///
+    /// # Errors
+    /// Any mount step; the bind (if made) stays tracked and is detached by
+    /// `Drop`.
+    pub fn bind_ro(&mut self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        rustix::mount::mount_bind(src, dst)?;
+        self.mounts.push(dst.to_owned());
+        let pinned = rustix::fs::open(
+            dst,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let flags = rk_mount::inherited_mount_flags(&pinned).map_err(std::io::Error::other)?
+            | rustix::mount::MountFlags::BIND
+            | rustix::mount::MountFlags::RDONLY;
+        rustix::mount::mount_remount(
+            format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pinned)),
+            flags,
+            "",
+        )?;
+        let vfs = rustix::fs::fstatvfs(&pinned)?;
+        if !vfs.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+            return Err(std::io::Error::other(format!(
+                "{} is still writable after the read-only remount",
+                dst.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mounts a fresh `tmpfs` (no `nodev`) on `dst` and tracks it.
+    ///
+    /// # Errors
+    /// `mount(2)`.
+    pub fn tmpfs(&mut self, dst: &Path) -> std::io::Result<()> {
+        rustix::mount::mount(
+            "tmpfs",
+            dst,
+            "tmpfs",
+            rustix::mount::MountFlags::NOSUID,
+            c"mode=755,size=4m",
+        )?;
+        self.mounts.push(dst.to_owned());
+        Ok(())
+    }
+
+    /// Mount points still tracked (most recent last).
+    #[must_use]
+    pub fn tracked(&self) -> &[PathBuf] {
+        &self.mounts
+    }
+
+    /// Detaches every tracked mount, most recent first.
+    pub fn release(&mut self) {
+        while let Some(m) = self.mounts.pop() {
+            if let Err(e) = rustix::mount::unmount(&m, rustix::mount::UnmountFlags::DETACH) {
+                eprintln!("RK e2e MountGuard: umount {} failed: {e}", m.display());
+            }
+        }
+    }
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Mount points (field 5 of `/proc/self/mountinfo`, unescaped) at or
+/// beneath `dir` (component-wise: `/a/bc` is not beneath `/a/b`).
+#[must_use]
+pub fn mounts_beneath(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
+    mountinfo
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(rustkube_rt::launch::unescape_mountinfo)
+        .filter(|p| p.starts_with(dir))
+        .collect()
+}
+
+/// P0-1: `remove_dir_all(dir)` only when **no** mount point exists at or
+/// beneath it (`std::fs::remove_dir_all` descends into mounted
+/// directories, so a leftover bind of a host tree would be wiped through
+/// it). An unreadable `mountinfo` refuses too. Returns the blocking mount
+/// points instead of deleting anything.
+///
+/// # Errors
+/// The live mount points beneath `dir` (nothing was removed).
+pub fn remove_tree_unless_mounted(dir: &Path) -> Result<(), Vec<PathBuf>> {
+    remove_tree_unless_mounted_with(dir, || fs::read_to_string("/proc/self/mountinfo"))
+}
+
+/// [`remove_tree_unless_mounted`] with an injectable `mountinfo` source.
+///
+/// # Errors
+/// As [`remove_tree_unless_mounted`].
+pub fn remove_tree_unless_mounted_with(
+    dir: &Path,
+    mountinfo: impl FnOnce() -> std::io::Result<String>,
+) -> Result<(), Vec<PathBuf>> {
+    let Ok(canon) = fs::canonicalize(dir) else {
+        return Ok(()); // already gone
+    };
+    let live = match mountinfo() {
+        Ok(mi) => mounts_beneath(&mi, &canon),
+        Err(_) => vec![PathBuf::from("<unreadable /proc/self/mountinfo>")],
+    };
+    if !live.is_empty() {
+        return Err(live);
+    }
+    let _ = fs::remove_dir_all(&canon);
+    Ok(())
+}
+
 fn rm_cgroup_tree(p: &Path) {
     if let Ok(rd) = fs::read_dir(p) {
         for e in rd.flatten() {
@@ -462,7 +600,17 @@ impl Drop for Stack {
             rm_cgroup_tree(cg);
         }
         if std::env::var_os("RK_TEST_KEEP").is_none() {
-            let _ = fs::remove_dir_all(&self.dir);
+            // P0-1: never recurse through a mount (e.g. a rootfs bind of a
+            // host tree whose guard did not run): refuse and say so.
+            if let Err(live) = remove_tree_unless_mounted(&self.dir) {
+                eprintln!(
+                    "RK e2e teardown REFUSED remove_dir_all({}): mounts remain beneath it: {live:?}",
+                    self.dir.display()
+                );
+                if !std::thread::panicking() {
+                    panic!("mounts remain beneath {}: {live:?}", self.dir.display());
+                }
+            }
         }
     }
 }

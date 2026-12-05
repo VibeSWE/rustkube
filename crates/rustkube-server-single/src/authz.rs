@@ -182,6 +182,13 @@ pub const KEY_RBAC_MIGRATION_MARKER: &[u8] =
 /// `system:rk-controller-manager` were granted once. Present ⇒ never granted
 /// again, so an admin who later deletes or narrows them keeps that decision.
 pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
+/// Migration marker (current): on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
+/// an **exact** `127db85` R1 controller-manager `ClusterRole` was upgraded in
+/// place (`resourceVersion`-guarded). A fresh marker because `12500f7` already
+/// wrote `v3-controller-manager` *without* that upgrade, so an R1 -> `12500f7`
+/// -> current store must still be checked once; administrator deletions and
+/// customisations are preserved either way.
+pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///

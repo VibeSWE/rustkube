@@ -16,6 +16,9 @@
 //! with, and only under that ownership. A fresh applier is never constructed
 //! to delete a table this instance did not establish; foreign tables are
 //! never touched, and an already-absent table (`ENOENT`) counts as success.
+//! The run loop hands that applier back on every exit, error or not
+//! ([`rk_proxy::ProxyRunOutcome`]), and [`finish_proxy_run`] deletes the
+//! table **before** the run error is propagated.
 
 use rk_controller_manager::ManagerHandle;
 use rk_informer::ShutdownSignal;
@@ -36,7 +39,9 @@ use rk_informer::{SharedInformerFactory, ShutdownController};
 #[cfg(target_os = "linux")]
 use rk_proxy::rk_proxy_nft::NetlinkNftBackend;
 #[cfg(target_os = "linux")]
-use rk_proxy::{ProxyController, ProxyControllerConfig, ProxyError, ProxyHandle};
+use rk_proxy::{
+    ProxyController, ProxyControllerConfig, ProxyErrorKind, ProxyHandle, ProxyRunOutcome,
+};
 #[cfg(target_os = "linux")]
 use tokio::task::JoinHandle;
 
@@ -54,7 +59,7 @@ pub(crate) struct Addons {
 struct ProxyRuntime {
     handle: ProxyHandle,
     stop: ShutdownController,
-    task: JoinHandle<Result<ProxyNftApplier<NetlinkNftBackend>, ProxyError>>,
+    task: JoinHandle<ProxyRunOutcome<NetlinkNftBackend>>,
     /// Exclusive `(netns, table)` ownership, held from before the table can
     /// exist until teardown finished.
     ownership: TableOwnership,
@@ -125,7 +130,7 @@ impl Addons {
         let client = loopback.clone();
         let task = tokio::spawn(async move {
             let factory = SharedInformerFactory::new(client);
-            proxy.run(&factory, sig).await
+            Box::pin(proxy.run_retaining(&factory, sig)).await
         });
         let synced_handle = handle.clone();
         self.proxy = Some(Box::new(ProxyRuntime {
@@ -147,12 +152,13 @@ impl Addons {
 
     /// Stops the controller manager, then stops `rk-proxy` and deletes its
     /// owned nftables table through the applier its run loop returned, under
-    /// the held [`TableOwnership`] ([`teardown_owned_table`]).
+    /// the held [`TableOwnership`] ([`finish_proxy_run`]) — also when the run
+    /// loop itself failed, whose error is reported only after the delete.
     ///
     /// # Errors
-    /// [`ServerError`] if the owned table could not be removed, or the run
-    /// loop lost its applier (the table is then left in place, never deleted
-    /// through a fresh applier).
+    /// [`ServerError`] if the run loop failed, the owned table could not be
+    /// removed, or the run loop lost its applier (the table is then left in
+    /// place, never deleted through a fresh applier).
     pub(crate) async fn stop(mut self) -> Result<(), ServerError> {
         if let Some(mgr) = self.controller_mgr.take() {
             let _report = Box::pin(mgr.shutdown()).await;
@@ -167,29 +173,57 @@ impl Addons {
             } = *p;
             stop.shutdown();
             handle.shutdown();
-            let applier = match task.await {
-                Ok(Ok(applier)) => Some(applier),
-                Ok(Err(_)) | Err(_) => None,
-            };
-            let res = tokio::task::spawn_blocking(move || {
-                let out = teardown_owned_table(applier, &ownership);
+            let outcome = task.await.unwrap_or_else(|e| ProxyRunOutcome {
+                applier: None,
+                result: Err(rk_proxy::ProxyError::new(
+                    ProxyErrorKind::Dataplane,
+                    format!("rk-proxy run task failed: {e}"),
+                )),
+            });
+            return tokio::task::spawn_blocking(move || {
+                let out = finish_proxy_run(outcome, &ownership);
                 drop(ownership);
                 out
             })
-            .await;
-            return match res {
-                Ok(Ok(TableTeardown::NoApplier)) => Err(err_server(
-                    "rk-proxy run loop exited without its applier: owned nftables table left \
-                     in place (never deleted through a fresh applier)",
-                )),
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(e)) => Err(err_server(format!(
-                    "remove rk-proxy nftables table on shutdown: {e}"
-                ))),
-                Err(e) => Err(err_server(format!("rk-proxy teardown task failed: {e}"))),
-            };
+            .await
+            .unwrap_or_else(|e| Err(err_server(format!("rk-proxy teardown task failed: {e}"))));
         }
         Ok(())
+    }
+}
+
+/// R3 P1-6: ends a stopped `rk-proxy` run. Deletes the owned table through
+/// the applier the run loop handed back ([`teardown_owned_table`])
+/// **first**, whatever the run loop returned, and only then propagates the
+/// run error (a cancellation this shutdown requested is not one).
+///
+/// # Errors
+/// [`ServerError`] naming the run error and/or the teardown failure; a
+/// missing applier (table left in place) is always an error.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_proxy_run<B: NftBackend>(
+    outcome: ProxyRunOutcome<B>,
+    ownership: &TableOwnership,
+) -> Result<(), ServerError> {
+    let ProxyRunOutcome { applier, result } = outcome;
+    let teardown = teardown_owned_table(applier, ownership);
+    let run_err = result
+        .err()
+        .filter(|e| e.kind() != ProxyErrorKind::Cancelled)
+        .map(|e| format!("; rk-proxy run loop failed: {e}"));
+    let run_err = run_err.as_deref().unwrap_or("");
+    match teardown {
+        Ok(TableTeardown::NoApplier) => Err(err_server(format!(
+            "rk-proxy run loop exited without its applier: owned nftables table left \
+             in place (never deleted through a fresh applier){run_err}"
+        ))),
+        Ok(_) if run_err.is_empty() => Ok(()),
+        Ok(t) => Err(err_server(format!(
+            "rk-proxy stopped with an error after owned-table teardown ({t:?}){run_err}"
+        ))),
+        Err(e) => Err(err_server(format!(
+            "remove rk-proxy nftables table on shutdown: {e}{run_err}"
+        ))),
     }
 }
 
@@ -239,10 +273,18 @@ pub(crate) fn teardown_owned_table<B: NftBackend>(
 mod tests {
     use std::sync::Arc;
 
-    use rk_proxy::rk_proxy_model::ProxyConfig;
-    use rk_proxy::rk_proxy_nft::{FakeNftBackend, ProxyNftApplier, TableOwnership};
+    use std::collections::BTreeMap;
 
-    use super::{TableTeardown, teardown_owned_table};
+    use rk_api_core::{Service, ServicePort, ServiceSpec};
+    use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
+    use rk_api_meta::{IntOrString, ObjectMeta};
+    use rk_proxy::rk_proxy_model::{LABEL_SERVICE_NAME, ProxyConfig, ProxyState};
+    use rk_proxy::rk_proxy_nft::{
+        ERRNO_EPERM, FakeNftBackend, NftError, NftErrorKind, ProxyNftApplier, TableOwnership,
+    };
+    use rk_proxy::{ProxyError, ProxyErrorKind, ProxyRunOutcome};
+
+    use super::{TableTeardown, finish_proxy_run, teardown_owned_table};
 
     const NFPROTO_INET: u8 = 1;
 
@@ -341,6 +383,132 @@ mod tests {
             teardown_owned_table(Some(a), &own).unwrap(),
             TableTeardown::Deleted
         );
+        assert!(!has_table(&b, &t));
+    }
+
+    /// `n` ClusterIP services with one ready local endpoint each.
+    fn big_state(n: u16) -> ProxyState {
+        let cfg = ProxyConfig::for_node("n1");
+        let (mut svcs, mut slices) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let name = format!("svc-{i}");
+            let [hi, lo] = i.to_be_bytes();
+            svcs.push(Service {
+                metadata: ObjectMeta {
+                    namespace: "default".to_owned(),
+                    name: name.clone(),
+                    ..ObjectMeta::default()
+                },
+                spec: ServiceSpec {
+                    type_: "ClusterIP".to_owned(),
+                    cluster_ip: format!("10.96.{hi}.{lo}"),
+                    ports: vec![ServicePort {
+                        name: "p".to_owned(),
+                        protocol: "TCP".to_owned(),
+                        port: 80,
+                        target_port: IntOrString::from_int(8080),
+                        ..ServicePort::default()
+                    }],
+                    ..ServiceSpec::default()
+                },
+                ..Service::default()
+            });
+            slices.push(EndpointSlice {
+                metadata: ObjectMeta {
+                    namespace: "default".to_owned(),
+                    name: format!("{name}-eps"),
+                    labels: Some(BTreeMap::from([(
+                        LABEL_SERVICE_NAME.to_owned(),
+                        name.clone(),
+                    )])),
+                    ..ObjectMeta::default()
+                },
+                address_type: "IPv4".to_owned(),
+                ports: Some(vec![EndpointPort {
+                    name: Some("p".to_owned()),
+                    protocol: Some("TCP".to_owned()),
+                    port: Some(8080),
+                    app_protocol: None,
+                }]),
+                endpoints: Some(vec![Endpoint {
+                    addresses: Some(vec![format!("10.244.{hi}.{lo}")]),
+                    conditions: EndpointConditions {
+                        ready: Some(true),
+                        serving: Some(true),
+                        terminating: Some(false),
+                    },
+                    node_name: Some("n1".to_owned()),
+                    ..Endpoint::default()
+                }]),
+                ..EndpointSlice::default()
+            });
+        }
+        ProxyState::from_snapshots(&cfg, &svcs, &slices)
+    }
+
+    /// R3 P1-6 (a): the run loop's final reconcile (shutdown flush) failed
+    /// — the outcome still carries the applier, and the owned table is
+    /// deleted before the run error is propagated.
+    #[test]
+    fn failed_final_reconcile_still_deletes_owned_table() {
+        let t = unique("finalfail");
+        let b = Arc::new(FakeNftBackend::new());
+        let own = TableOwnership::acquire(&t).unwrap();
+        let mut a = applier(&b, &t);
+        b.inject_error(NftError::new(
+            NftErrorKind::Io,
+            "final flush",
+            "commit failed",
+        ));
+        let err = a.sync_full(&big_state(3)).unwrap_err();
+        assert!(has_table(&b, &t));
+        let outcome = ProxyRunOutcome {
+            applier: Some(a),
+            result: Err(ProxyError::from(err)),
+        };
+        let res = finish_proxy_run(outcome, &own);
+        assert!(!has_table(&b, &t), "owned table left behind");
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("commit failed"), "run error lost: {msg}");
+    }
+
+    /// R3 P1-6 (b): a multi-batch initial sync whose table-creating first
+    /// prepare batch committed, then a permanent failure before cutover —
+    /// never bootstrapped, yet the applier owns the table and it is deleted.
+    #[test]
+    fn failure_after_table_creation_batch_still_deletes_owned_table() {
+        let t = unique("precut");
+        let b = Arc::new(FakeNftBackend::new().with_max_datagram_bytes(4096));
+        let own = TableOwnership::acquire(&t).unwrap();
+        let cfg = ProxyConfig::for_node("n1");
+        let mut a = ProxyNftApplier::with_proxy_config(Arc::clone(&b), t.as_str(), &cfg).unwrap();
+        b.inject_error_after(1, NftError::kernel(ERRNO_EPERM, "prepare", "denied"));
+        let err = a.sync_full(&big_state(64)).unwrap_err();
+        assert!(err.is_permanent());
+        assert!(has_table(&b, &t), "first batch must have created the table");
+        assert!(!a.is_bootstrapped(), "failed before cutover");
+        assert!(a.owns_programmed_table());
+        let outcome = ProxyRunOutcome {
+            applier: Some(a),
+            result: Err(ProxyError::from(err)),
+        };
+        let res = finish_proxy_run(outcome, &own);
+        assert!(!has_table(&b, &t), "pre-cutover table left behind");
+        assert!(res.unwrap_err().to_string().contains("denied"));
+    }
+
+    /// A clean or self-requested (cancelled) stop with a deleted table is
+    /// success.
+    #[test]
+    fn requested_cancellation_is_not_a_stop_error() {
+        let t = unique("cancel");
+        let b = Arc::new(FakeNftBackend::new());
+        let own = TableOwnership::acquire(&t).unwrap();
+        let outcome = ProxyRunOutcome {
+            applier: Some(applier(&b, &t)),
+            result: Err(ProxyError::new(ProxyErrorKind::Cancelled, "stop")),
+        };
+        finish_proxy_run(outcome, &own).unwrap();
         assert!(!has_table(&b, &t));
     }
 

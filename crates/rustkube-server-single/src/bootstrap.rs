@@ -23,7 +23,7 @@ use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
 
 use crate::authz::{
-    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, MIGRATION_V3_CONTROLLER_MANAGER,
+    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, MIGRATION_V4_CONTROLLER_MANAGER,
     ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
     ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
     bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
@@ -494,11 +494,20 @@ pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions 
     }
 }
 
-/// One-time, idempotent `v3-controller-manager` RBAC migration.
+/// One-time, idempotent `v4-controller-manager` RBAC migration.
 ///
 /// A cluster first bootstrapped by an older server (marker `"v2-complete"`)
 /// never ran the full Waves 2-3 again. Unless
-/// [`MIGRATION_V3_CONTROLLER_MANAGER`] is already recorded:
+/// [`MIGRATION_V4_CONTROLLER_MANAGER`] is already recorded:
+///
+/// * **no migration marker** (pre-`12500f7` store) — the full grant below;
+/// * **any older marker** (e.g. [`crate::authz::MIGRATION_V3_CONTROLLER_MANAGER`], written
+///   by `12500f7` *without* the R1 upgrade): the role and binding were
+///   already granted once, so an absent one is an administrator's deletion
+///   and is **never** recreated — only an exact R1 role still present is
+///   upgraded in place (R1 -> `12500f7` -> current upgrades);
+///
+/// the full grant:
 ///
 /// * `ClusterRole/system:rk-controller-manager` is created if absent; if it
 ///   is **exactly** the `127db85` R1 default
@@ -523,17 +532,21 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
     store: &RaftStore,
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
-    if read_rbac_migration_marker(store).await?.as_deref() == Some(MIGRATION_V3_CONTROLLER_MANAGER)
-    {
+    let marker = read_rbac_migration_marker(store).await?;
+    if marker.as_deref() == Some(MIGRATION_V4_CONTROLLER_MANAGER) {
         return Ok(());
     }
     if !created_by_full_bootstrap {
-        migrate_controller_manager_role(client, ctx).await?;
-        let binding = controller_manager_cluster_role_binding();
-        let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
-        create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+        // Only a store that never recorded any migration was never granted.
+        let granted_before = marker.is_some();
+        migrate_controller_manager_role(client, ctx, !granted_before).await?;
+        if !granted_before {
+            let binding = controller_manager_cluster_role_binding();
+            let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+            create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+        }
     }
-    write_rbac_migration_marker(store, MIGRATION_V3_CONTROLLER_MANAGER).await
+    write_rbac_migration_marker(store, MIGRATION_V4_CONTROLLER_MANAGER).await
 }
 
 /// What [`migrate_controller_manager_role`] did.
@@ -547,9 +560,13 @@ pub(crate) enum RoleMigration {
     AlreadyCurrent,
     /// Administrator-modified: preserved untouched.
     PreservedCustom,
+    /// Absent after an earlier grant (an administrator's deletion): not
+    /// recreated.
+    PreservedAbsent,
 }
 
-/// Creates or upgrades `ClusterRole/system:rk-controller-manager` (see
+/// Creates (only when `create_if_absent`) or upgrades
+/// `ClusterRole/system:rk-controller-manager` (see
 /// [`migrate_controller_manager_rbac`]).
 ///
 /// # Errors
@@ -557,6 +574,7 @@ pub(crate) enum RoleMigration {
 pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
+    create_if_absent: bool,
 ) -> Result<RoleMigration, ServerError> {
     let desired = controller_manager_cluster_role();
     let r1 = controller_manager_cluster_role_r1();
@@ -572,6 +590,9 @@ pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
             .await
         {
             Ok(cr) => cr,
+            Err(e) if e.is_not_found() && !create_if_absent => {
+                return Ok(RoleMigration::PreservedAbsent);
+            }
             Err(e) if e.is_not_found() => {
                 match client
                     .create_typed(

@@ -25,6 +25,34 @@ const LIST_CHUNK: usize = 64;
 /// refusing with a retryable `FailedPrecondition`.
 const REMOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// P1-2: the first isolation field of `s` the active mode `iso` cannot
+/// enforce, or `None`. `--isolation none` launches plain host processes: it
+/// never applies a rootfs (or its read-only remount), bind mounts, a
+/// uid/gid/supplementary-group identity or a capability set (`0` is the
+/// full-isolation "drop every capability" contract). Such a spec is refused
+/// at create **and** re-validated before every launch or exec of a
+/// *persisted* container, so a journal written under `--isolation full` and
+/// reopened under `--isolation none` never turns a confined container into
+/// an unconfined host process. (`none` cannot create a spec carrying any of
+/// these fields, so every such persisted spec came from a stricter mode.)
+#[must_use]
+pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static str> {
+    if iso == Isolation::Full {
+        return None;
+    }
+    [
+        (!s.rootfs.is_empty(), "rootfs"),
+        (s.readonly_rootfs, "readOnlyRootFilesystem"),
+        (!s.mounts.is_empty(), "mounts"),
+        (s.uid != 0, "uid"),
+        (s.gid != 0, "gid"),
+        (!s.groups.is_empty(), "supplementary groups"),
+        (s.capabilities != 0, "capability set"),
+    ]
+    .into_iter()
+    .find_map(|(set, field)| set.then_some(field))
+}
+
 /// Validates a container spec against the runtime's isolation mode, including that
 /// both its `ContainerCreated` event and its per-container compacted snapshot record
 /// fit [`crate::journal::MAX_RECORD`] ([`crate::journal::container_fits`]), so a
@@ -58,9 +86,13 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             ));
         }
     }
-    if iso == Isolation::None && (!s.rootfs.is_empty() || s.readonly_rootfs || !s.mounts.is_empty())
-    {
-        return bad("rootfs and mounts require --isolation full");
+    if let Some(field) = isolation_violation(s, iso) {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{field} requires --isolation full (rootfs and mounts require --isolation full)"
+            ),
+        ));
     }
     if s.readonly_rootfs && s.rootfs.is_empty() {
         // Host-binary mode has no root of its own to make read-only: refuse instead of
@@ -864,6 +896,23 @@ mod tests {
         s.rootfs = "/rootfs".into();
         assert!(validate_container_spec(&s, Isolation::Full).is_ok());
         assert!(validate_container_spec(&s, Isolation::None).is_err());
+        // P1-2: `none` never accepts an identity/capability contract it
+        // cannot apply (so a persisted spec carrying one came from `full`).
+        assert!(validate_container_spec(&spec(), Isolation::None).is_ok());
+        let identity: [fn(&mut ContainerSpec); 4] = [
+            |s| s.uid = 65534,
+            |s| s.gid = 65534,
+            |s| s.groups = vec![1],
+            |s| s.capabilities = 1 << 10,
+        ];
+        for f in identity {
+            let mut s = spec();
+            f(&mut s);
+            let (code, msg) = validate_container_spec(&s, Isolation::None).unwrap_err();
+            assert_eq!(code, ErrorCode::InvalidArgument);
+            assert!(msg.contains("requires --isolation full"), "{msg}");
+            assert!(validate_container_spec(&s, Isolation::Full).is_ok());
+        }
     }
 
     /// P1-1/P1-2/P1-3/P1-4: every mount must carry a pinned identity (a

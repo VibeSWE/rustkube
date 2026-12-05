@@ -6698,7 +6698,7 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -6740,7 +6740,7 @@ async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
         .unwrap();
     assert_eq!(
         m.map(|e| e.value.to_vec()),
-        Some(MIGRATION_V3_CONTROLLER_MANAGER.to_vec())
+        Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec())
     );
 
     // 2. Turn it into a pre-upgrade `v2-complete` store: no controller-manager
@@ -6789,7 +6789,7 @@ async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
         .unwrap();
     assert_eq!(
         m.map(|e| e.value.to_vec()),
-        Some(MIGRATION_V3_CONTROLLER_MANAGER.to_vec())
+        Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec())
     );
 
     // 4. Admin revokes both; the next restarts never recreate them.
@@ -6834,7 +6834,7 @@ async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
 async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
         controller_manager_cluster_role, controller_manager_cluster_role_r1,
     };
     let dir = TempDir::new().unwrap();
@@ -6902,7 +6902,7 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
             .unwrap();
         assert_eq!(
             m.map(|e| e.value.to_vec()),
-            Some(MIGRATION_V3_CONTROLLER_MANAGER.to_vec()),
+            Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
             "{what}"
         );
         h.shutdown().await.unwrap();
@@ -6912,6 +6912,147 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
         let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
         assert_eq!(get_role(remote).await.0.rules, want, "{what} after restart");
         h.shutdown().await.unwrap();
+    }
+}
+
+/// coredns-stock R3 P1-4: a store that already passed through `12500f7`
+/// carries the `v3-controller-manager` marker — written *without* the R1
+/// role upgrade. The fresh `v4-controller-manager` repair still upgrades an
+/// exact R1 role in place (resourceVersion-guarded), while a role the admin
+/// deleted (with its binding) or customised is preserved; restarts after
+/// the v4 marker never touch it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
+    use rk_api_rbac::PolicyRule;
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
+        MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        controller_manager_cluster_role_r1,
+    };
+    #[derive(Clone, Copy, Debug)]
+    enum Prior {
+        ExactR1,
+        Custom,
+        Deleted,
+    }
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let r1 = controller_manager_cluster_role_r1();
+    let current = controller_manager_cluster_role();
+    let mut custom_rules = r1.rules.clone().unwrap();
+    custom_rules.push(PolicyRule {
+        verbs: Some(vec!["list".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["gadgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    });
+    for prior in [Prior::ExactR1, Prior::Custom, Prior::Deleted] {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        let get = |remote: RemoteClient| async move {
+            let ctx = RequestContext::new(Identity::apiserver());
+            let cr = remote
+                .get_typed::<CrObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER,
+                    &GetOptions::default(),
+                )
+                .await
+                .ok();
+            let crb = remote
+                .get_typed::<CrbObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_ok();
+            (cr.map(|r| r.0.rules), crb)
+        };
+        // Make the store look like R1 -> `12500f7`: `v3` marker + the role
+        // in the prior state.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        match prior {
+            Prior::ExactR1 | Prior::Custom => {
+                let mut role = remote
+                    .get_typed::<CrObj>(
+                        &admin_ctx,
+                        NamespaceScope::Cluster,
+                        ROLE_CONTROLLER_MANAGER,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                role.0.rules = if matches!(prior, Prior::ExactR1) {
+                    r1.rules.clone()
+                } else {
+                    Some(custom_rules.clone())
+                };
+                remote
+                    .update_typed(&admin_ctx, &role, &UpdateOptions::default())
+                    .await
+                    .unwrap();
+            }
+            Prior::Deleted => {
+                remote
+                    .delete_typed::<CrbObj>(
+                        &admin_ctx,
+                        NamespaceScope::Cluster,
+                        ROLE_CONTROLLER_MANAGER,
+                        &DeleteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                remote
+                    .delete_typed::<CrObj>(
+                        &admin_ctx,
+                        NamespaceScope::Cluster,
+                        ROLE_CONTROLLER_MANAGER,
+                        &DeleteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V3_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        let want = match prior {
+            Prior::ExactR1 => (Some(current.rules.clone()), true),
+            Prior::Custom => (Some(Some(custom_rules.clone())), true),
+            Prior::Deleted => (None, false),
+        };
+        // Upgrade boot, then a restart: same outcome, v4 marker recorded.
+        for boot in ["upgrade", "restart"] {
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            let (rules, crb) = get(remote).await;
+            assert_eq!((rules, crb), want, "{prior:?} after {boot}");
+            let (m, _) = h
+                .store()
+                .get(KEY_RBAC_MIGRATION_MARKER, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                m.map(|e| e.value.to_vec()),
+                Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+                "{prior:?} after {boot}"
+            );
+            h.shutdown().await.unwrap();
+        }
     }
 }
 

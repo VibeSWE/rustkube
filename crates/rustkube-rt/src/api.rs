@@ -587,10 +587,56 @@ fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
 }
 
 /// Encodes a container spec (also used by the journal): the base fields,
-/// then the versioned mount table.
+/// then the trailing mount table in its most compact released layout
+/// ([`enc_mounts_tail`]).
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    enc_mounts(w, &s.mounts);
+    enc_mounts_tail(w, &s.mounts);
+}
+
+/// P1-5: `true` for a **non-empty** mount table made only of path-only
+/// grants exactly as `127db85` encoded them (no `sub_path`, no
+/// `subpath_symlinks_beneath`, no `root_identity`) — i.e. what
+/// [`dec_mounts_legacy`] produces. Such a table is re-encoded in that same
+/// compact layout ([`enc_mounts_legacy`]), never grown into the tagged one.
+#[must_use]
+pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
+    !mounts.is_empty()
+        && mounts.iter().all(|m| {
+            m.root_identity.is_none() && m.sub_path.is_empty() && !m.subpath_symlinks_beneath
+        })
+}
+
+/// Encodes the exact `127db85` mount table (inverse of
+/// [`dec_mounts_legacy`]): an untagged `u32` count, then `(host_path,
+/// container_path, read_only)` per entry.
+pub fn enc_mounts_legacy(w: &mut Writer<'_>, mounts: &[MountSpec]) {
+    let nm = w.len(mounts.len());
+    for m in mounts.iter().take(nm) {
+        w.str(&m.source_root);
+        w.str(&m.container_path);
+        w.bool(m.read_only);
+    }
+}
+
+/// P1-5: the trailing mount table of a spec in the most compact layout a
+/// released rt ever wrote for it, so re-encoding a **recovered** record
+/// (replay ring, compaction) never makes it larger than it was on disk
+/// and can never push it over [`MAX_FRAME`] / the journal record limit:
+///
+/// * no mounts — nothing at all (the `722d2ae` layout; never larger than
+///   the `127db85` untagged `0` count or the tagged empty table);
+/// * a path-only `127db85` table ([`is_legacy_mount_table`]) — the exact
+///   legacy bytes (a tagged re-encode would add `1 + 6 N` bytes);
+/// * anything else — the tagged [`MOUNTS_WIRE_V1`] table.
+///
+/// [`dec_mounts_tail`] decodes all three exactly.
+pub fn enc_mounts_tail(w: &mut Writer<'_>, mounts: &[MountSpec]) {
+    if is_legacy_mount_table(mounts) {
+        enc_mounts_legacy(w, mounts);
+    } else if !mounts.is_empty() {
+        enc_mounts(w, mounts);
+    }
 }
 
 /// Version tag of the trailing mount table (see [`dec_container_spec`]).
