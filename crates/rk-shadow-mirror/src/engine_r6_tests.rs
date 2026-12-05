@@ -31,16 +31,16 @@ use crate::owners::resolve_guarded;
 use crate::source::ReadOnlySource;
 use crate::target::TargetClient;
 
-const CRD_NAME: &str = "widgets.w.example.io";
+pub(super) const CRD_NAME: &str = "widgets.w.example.io";
 
-struct Cluster {
+pub(super) struct Cluster {
     _server: ServerHandle,
-    url: String,
-    admin: RemoteClient,
+    pub(super) url: String,
+    pub(super) admin: RemoteClient,
 }
 
 impl Cluster {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()).with_crds());
         let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
         let server = ApiServer::new(pipeline)
@@ -57,7 +57,7 @@ impl Cluster {
     }
 }
 
-fn admin_client(url: &str) -> RemoteClient {
+pub(super) fn admin_client(url: &str) -> RemoteClient {
     let cfg = RemoteClientConfig::new(url)
         .expect("client cfg")
         .with_wire_format(WirePreference::JsonOnly);
@@ -95,7 +95,7 @@ async fn try_create(
 }
 
 /// Creates `body`, retrying while the collection is not yet served.
-async fn create(
+pub(super) async fn create(
     admin: &RemoteClient,
     gvr: GroupVersionResource,
     namespace: Option<&str>,
@@ -111,7 +111,7 @@ async fn create(
     }
 }
 
-async fn get(
+pub(super) async fn get(
     admin: &RemoteClient,
     gvr: GroupVersionResource,
     namespace: Option<&str>,
@@ -128,7 +128,7 @@ async fn get(
     }
 }
 
-async fn delete(admin: &RemoteClient, gvr: GroupVersionResource, name: &str) {
+pub(super) async fn delete(admin: &RemoteClient, gvr: GroupVersionResource, name: &str) {
     let target = obj_ref(gvr, None, name);
     let _ = admin
         .delete(
@@ -151,7 +151,7 @@ fn established(crd: &Value) -> bool {
         })
 }
 
-async fn wait_established(admin: &RemoteClient, name: &str) -> Value {
+pub(super) async fn wait_established(admin: &RemoteClient, name: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(crd) = get(admin, crd_gvr(), None, name).await.filter(established) {
@@ -162,7 +162,7 @@ async fn wait_established(admin: &RemoteClient, name: &str) -> Value {
     }
 }
 
-async fn wait_crd_gone(admin: &RemoteClient, name: &str) {
+pub(super) async fn wait_crd_gone(admin: &RemoteClient, name: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while get(admin, crd_gvr(), None, name).await.is_some() {
         assert!(Instant::now() < deadline, "CRD {name} never removed");
@@ -171,7 +171,7 @@ async fn wait_crd_gone(admin: &RemoteClient, name: &str) {
 }
 
 /// The `widgets.w.example.io` CRD, optionally annotated with a source uid.
-fn widget_crd(source_uid: Option<&str>) -> Value {
+pub(super) fn widget_crd(source_uid: Option<&str>) -> Value {
     let mut meta = json!({"name": CRD_NAME});
     if let (Some(m), Some(src)) = (meta.as_object_mut(), source_uid) {
         m.insert(
@@ -195,7 +195,7 @@ fn widget_crd(source_uid: Option<&str>) -> Value {
     })
 }
 
-fn widget_res() -> DiscoveredResource {
+pub(super) fn widget_res() -> DiscoveredResource {
     DiscoveredResource {
         gvr: GroupVersionResource::new("w.example.io", "v1", "widgets"),
         kind: "Widget".to_owned(),
@@ -205,7 +205,7 @@ fn widget_res() -> DiscoveredResource {
     }
 }
 
-fn crd_res() -> DiscoveredResource {
+pub(super) fn crd_res() -> DiscoveredResource {
     DiscoveredResource {
         gvr: crd_gvr(),
         kind: "CustomResourceDefinition".to_owned(),
@@ -217,7 +217,7 @@ fn crd_res() -> DiscoveredResource {
 
 /// A [`MirrorContext`] wired to `source` (read-only) and `target`; the
 /// returned controller keeps the root shutdown signal alive.
-fn test_ctx(source: &Cluster, target: &Cluster) -> (MirrorContext, ShutdownController) {
+pub(super) fn test_ctx(source: &Cluster, target: &Cluster) -> (MirrorContext, ShutdownController) {
     let src = ReadOnlySource::from_config(RemoteClientConfig::new(&source.url).expect("cfg"))
         .expect("ro source");
     let tgt =
@@ -231,7 +231,11 @@ fn test_ctx(source: &Cluster, target: &Cluster) -> (MirrorContext, ShutdownContr
 /// Registers a fake collection watcher for `res` whose shutdown path runs
 /// `on_stop` (an in-flight write finishing) before the task exits; the
 /// returned flag is set once it has fully exited.
-fn fake_watcher<F>(ctx: &MirrorContext, res: DiscoveredResource, on_stop: F) -> Arc<AtomicBool>
+pub(super) fn fake_watcher<F>(
+    ctx: &MirrorContext,
+    res: DiscoveredResource,
+    on_stop: F,
+) -> Arc<AtomicBool>
 where
     F: Future<Output = ()> + Send + 'static,
 {

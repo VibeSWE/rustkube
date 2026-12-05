@@ -1035,17 +1035,41 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
 /// The complete, known Kubernetes immutable-field diagnostics (the detail
 /// text of a `field.Invalid` / `field.Forbidden` error), compared by EXACT
 /// equality after prefix stripping and trimming (R6 P1-1).
-pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 7] = [
+///
+/// R8 P1-5: audited against every RustKube validator `rk-apiserver` serves
+/// (`crates/rk-apiserver/src`, `rk-api-core`, `rk-api-scheduling`,
+/// `rk-api-rbac`, `rk-api-events`, `rk-api-meta`): each set-once /
+/// immutable-after-creation diagnostic they emit is listed here, so a
+/// legacy target object diverging in such a field converges (delete +
+/// recreate) instead of looping on `422`.
+pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 17] = [
     // apimachinery `validation.FieldImmutableErrorMsg`.
     "field is immutable",
     // Immutable ConfigMaps / Secrets.
     "field is immutable when `immutable` is set",
     // RBAC (Cluster)RoleBinding.
     "cannot change roleRef",
+    // Service `clusterIPs` / `ipFamilies` / `loadBalancerClass`, ...
     "may not change once set",
     "may not be changed once set",
     "cannot be changed",
     "may not be changed",
+    // R8 P1-5: PersistentVolumeClaim (`rk-apiserver` `kind.rs`
+    // `ValidatePersistentVolumeClaimUpdate`).
+    "spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims",
+    // Pod spec (`ValidatePodUpdate`) and its tolerations.
+    "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)",
+    "existing toleration can not be modified except its tolerationSeconds",
+    // PriorityClass `value`.
+    "may not be changed in an update.",
+    // Node `podCIDRs` / `providerID` / `externalID`.
+    "node updates may not change podCIDR except from \"\" to valid",
+    "field cannot be modified once set",
+    "field cannot be cleared once set",
+    "may not be updated",
+    // Service primary `clusterIP` / `ipFamily` (set-once).
+    "primary clusterIP can not be unset",
+    "primary ipFamily can not be unset",
 ];
 
 /// The diagnostic detail of one cause `message`: strips (in order) a
@@ -1507,6 +1531,64 @@ mod tests {
                     &[("FieldValueInvalid", message)],
                 )),
                 "{message}"
+            );
+        }
+    }
+
+    /// R8 P1-5: every set-once / immutable diagnostic RustKube's own
+    /// validators emit (rendered with their real field paths and error-type
+    /// prefixes) is an immutable-field rejection.
+    #[test]
+    fn r8_p1_5_rustkube_immutable_diagnostics_are_classified() {
+        for (reason, message) in [
+            (
+                "FieldValueForbidden",
+                "spec: Forbidden: spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims",
+            ),
+            (
+                "FieldValueForbidden",
+                "spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)",
+            ),
+            (
+                "FieldValueForbidden",
+                "spec.tolerations: Forbidden: existing toleration can not be modified except its tolerationSeconds",
+            ),
+            (
+                "FieldValueForbidden",
+                "value: Forbidden: may not be changed in an update.",
+            ),
+            (
+                "FieldValueForbidden",
+                "spec.podCIDRs: Forbidden: node updates may not change podCIDR except from \"\" to valid",
+            ),
+            (
+                "FieldValueInvalid",
+                "spec.providerID: Invalid value: null: field cannot be modified once set",
+            ),
+            (
+                "FieldValueInvalid",
+                "spec.providerID: Invalid value: null: field cannot be cleared once set",
+            ),
+            (
+                "FieldValueForbidden",
+                "spec.externalID: Forbidden: may not be updated",
+            ),
+            (
+                "FieldValueInvalid",
+                "spec.clusterIPs[0]: Invalid value: []string{}: primary clusterIP can not be unset",
+            ),
+            (
+                "FieldValueInvalid",
+                "spec.ipFamilies[0]: Invalid value: []string{}: primary ipFamily can not be unset",
+            ),
+        ] {
+            assert!(
+                is_immutable_field_rejection(&invalid(
+                    "cfg",
+                    "Widget \"cfg\" is invalid",
+                    &[(reason, message)],
+                )),
+                "{reason}: {message}"
             );
         }
     }

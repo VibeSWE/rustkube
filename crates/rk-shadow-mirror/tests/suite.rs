@@ -271,6 +271,9 @@ struct ProxyState {
     delay_done: AtomicUsize,
     delete_hook: Mutex<Option<(String, DeleteHook)>>,
     delete_hook_fired: AtomicUsize,
+    pre_hooks: Mutex<Vec<(Method, String, DeleteHook)>>,
+    post_hooks: Mutex<Vec<(Method, String, DeleteHook)>>,
+    hooks_fired: AtomicUsize,
     blank_uid_paths: Mutex<Vec<String>>,
     pre_delays: Mutex<Vec<PreDelay>>,
     pre_delay_started: AtomicUsize,
@@ -487,6 +490,22 @@ impl SourceTripwireProxy {
 
     fn delete_hook_fired(&self) -> usize {
         self.state.delete_hook_fired.load(Ordering::SeqCst)
+    }
+
+    /// Runs `hook` (once) right BEFORE the next `method` request of exactly
+    /// `path` is forwarded upstream (the real server then answers it).
+    fn before_next(&self, method: Method, path: &str, hook: DeleteHook) {
+        lock(&self.state.pre_hooks).push((method, path.to_owned(), hook));
+    }
+
+    /// Runs `hook` (once) right AFTER the next `method` request of exactly
+    /// `path` was answered upstream, before the response is delivered.
+    fn after_next(&self, method: Method, path: &str, hook: DeleteHook) {
+        lock(&self.state.post_hooks).push((method, path.to_owned(), hook));
+    }
+
+    fn hooks_fired(&self) -> usize {
+        self.state.hooks_fired.load(Ordering::SeqCst)
     }
 
     /// Non-watch GETs of exactly `path` are answered with `metadata.uid`
@@ -757,6 +776,11 @@ async fn proxy_request(
         }
     }
 
+    if let Some(hook) = take_hook(&state.pre_hooks, &method, &path) {
+        hook().await;
+        state.hooks_fired.fetch_add(1, Ordering::SeqCst);
+    }
+
     let upstream_uri: Uri = format!("{upstream_base}{pq}")
         .parse()
         .expect("valid upstream uri");
@@ -788,6 +812,10 @@ async fn proxy_request(
             hook().await;
             state.delete_hook_fired.fetch_add(1, Ordering::SeqCst);
         }
+    }
+    if let Some(hook) = take_hook(&state.post_hooks, &method, &path) {
+        hook().await;
+        state.hooks_fired.fetch_add(1, Ordering::SeqCst);
     }
 
     if method == Method::GET && !is_watch && lock(&state.blank_uid_paths).contains(&path) {
@@ -851,6 +879,20 @@ async fn proxy_request(
         return Response::from_parts(parts, body.boxed());
     }
     resp
+}
+
+/// Removes and returns the first one-shot hook registered for `method` +
+/// exactly `path`.
+fn take_hook(
+    hooks: &Mutex<Vec<(Method, String, DeleteHook)>>,
+    method: &Method,
+    path: &str,
+) -> Option<DeleteHook> {
+    let mut guard = lock(hooks);
+    let idx = guard
+        .iter()
+        .position(|(m, p, _)| m == method && p == path)?;
+    Some(guard.remove(idx).2)
 }
 
 fn boxed_json_response(status: StatusCode, val: &Value) -> Response<ProxyBody> {
@@ -6625,4 +6667,480 @@ async fn r6_p1_6_once_stale_crd_repair_rereads_source_and_never_succeeds_diverge
         proxy.shutdown().await;
         tgt_proxy.shutdown().await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Astra R7 regression tests fixed in R8 (P1-2, P1-3 "after the final empty
+// instance page", P1-4, P1-5; P1-1 / P1-3 "before the first pin check" are
+// white-box tested in `engine_r8_tests.rs`)
+// ---------------------------------------------------------------------------
+
+fn with_source_uid(mut body: Value, src_uid: &str) -> Value {
+    set_nested(
+        &mut body,
+        "metadata",
+        "annotations",
+        json!({rk_shadow_mirror::SOURCE_UID_ANNOTATION: src_uid}),
+    );
+    body
+}
+
+async fn admin_get(
+    admin: &RemoteClient,
+    gvr: GroupVersionResource,
+    namespace: Option<&str>,
+    name: &str,
+) -> Option<Value> {
+    let raw = admin
+        .get(
+            &RequestContext::default(),
+            &obj_ref(gvr, namespace, name),
+            &GetOptions::default(),
+        )
+        .await
+        .ok()?;
+    serde_json::from_slice(raw.body.as_slice()).ok()
+}
+
+/// Creates `body` through `admin`, retrying while the collection is not
+/// yet served.
+async fn admin_create_eventually(
+    admin: &RemoteClient,
+    gvr: GroupVersionResource,
+    namespace: Option<&str>,
+    body: &Value,
+) -> Value {
+    let scope = match namespace {
+        Some(ns) => NamespaceScope::Namespaced(ns.to_owned()),
+        None => NamespaceScope::Cluster,
+    };
+    let col = CollectionRef::new(gvr, scope);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let bytes = serde_json::to_vec(body).expect("encode json");
+        match admin
+            .create(
+                &RequestContext::default(),
+                &col,
+                EncodedBody::new(ContentFormat::Json, bytes),
+                &CreateOptions::default(),
+            )
+            .await
+        {
+            Ok(raw) => return serde_json::from_slice(raw.body.as_slice()).expect("decode"),
+            Err(e) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "create {body} never succeeded: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+}
+
+/// Hook replacing target CRD `crd_name` (incarnation A, drained or
+/// terminating) — once A is gone — with a DIFFERENT incarnation B —
+/// annotated with an unrelated source uid and holding instance `b-inst` —
+/// and recording B's uid in `swapped`.
+fn swap_target_crd_hook(
+    admin: RemoteClient,
+    crd_name: &'static str,
+    crd_b: Value,
+    inst_gvr: GroupVersionResource,
+    inst_b: Value,
+    swapped: Arc<Mutex<Option<String>>>,
+) -> DeleteHook {
+    Box::new(move || {
+        Box::pin(async move {
+            // A may already be terminating (or gone): the outcome is ignored.
+            let _deleted = admin
+                .delete(
+                    &RequestContext::default(),
+                    &ObjectRef::cluster(crd_gvr_t(), crd_name),
+                    &DeleteOptions::default(),
+                )
+                .await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while admin_get(&admin, crd_gvr_t(), None, crd_name)
+                .await
+                .is_some()
+            {
+                assert!(Instant::now() < deadline, "target CRD A never removed");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let created = admin_create_eventually(&admin, crd_gvr_t(), None, &crd_b).await;
+            let _ = admin_create_eventually(&admin, inst_gvr, Some("default"), &inst_b).await;
+            *lock(&swapped) = Some(uid_of(&created));
+        })
+    })
+}
+
+// R8 P1-2 -------------------------------------------------------------------
+
+/// `--once`: the source CRD is DELETED after Phase 3 synced its collection,
+/// so the deferred CRD repair's very first source `GET` is a `404`. It must
+/// take the confirmed-removal path (observe target -> recheck source ->
+/// pinned teardown): target CRD A and its instance are torn down instead of
+/// `--once` succeeding with stale target state left behind.
+#[tokio::test]
+async fn r8_p1_2_once_initial_deferred_repair_404_tears_down_target_crd() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let gones = simple_crd("gone.example.io", "gones", "gone", "Gone");
+    let crd_name = "gones.gone.example.io";
+    let gone_gvr = GroupVersionResource::new("gone.example.io", "v1", "gones");
+    let (_crd_body, once) =
+        once_with_deferred_crd_repair(&source, &target, &proxy, &tgt_proxy, &gones, "gn-own").await;
+    let _tgt_a = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD A");
+
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    assert_eq!(
+        tgt_proxy.pre_delay_done(),
+        0,
+        "the source CRD was removed before the deferred repair's first GET"
+    );
+
+    let _ = once
+        .await
+        .expect("join --once")
+        .expect("--once with an initial-404 CRD repair");
+    assert!(
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none(),
+        "the removed source CRD's target CRD must be torn down"
+    );
+    assert!(
+        try_get(&target, gone_gvr, Some("default"), "a-inst")
+            .await
+            .is_none(),
+        "its instances must be torn down"
+    );
+    assert!(
+        !target_deletes(&tgt_proxy, &format!("customresourcedefinitions/{crd_name}")).is_empty(),
+        "the target CRD was deleted by the repair: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&tgt_proxy.url),
+        "after initial-404 --once repair",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R8 P1-3 (after the final empty instance page) -----------------------------
+
+/// `--once` orphan pass: target CRD A (source CRD gone) is drained; after
+/// the final EMPTY instance page — right before the uid-pinned CRD `DELETE`
+/// reaches the server — A is replaced by B (unrelated source uid, with an
+/// instance). The teardown reports `Replaced` (never `NotDeleted`), so the
+/// CRD pass relists and tears down the orphan B instead of finishing with B
+/// still present.
+#[tokio::test]
+async fn r8_p1_3_replacement_after_final_empty_page_relists_and_removes_orphan() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_ns(&target, "default").await;
+    let swaps = simple_crd("swap.example.io", "swaps", "swap", "Swap");
+    let crd_name = "swaps.swap.example.io";
+    let swap_gvr = GroupVersionResource::new("swap.example.io", "v1", "swaps");
+    let crd_a = target
+        .create_json(
+            crd_gvr_t(),
+            None,
+            &with_source_uid(build_crd_json(&swaps), "src-a-gone"),
+        )
+        .await;
+    let _ = wait_crd_established_on(&target, crd_name).await;
+    let _ = create_eventually(
+        &target,
+        swap_gvr.clone(),
+        Some("default"),
+        &cr_body("swap.example.io", "Swap", "a-inst", &json!({})),
+    )
+    .await;
+
+    let swapped = Arc::new(Mutex::new(None::<String>));
+    tgt_proxy.before_next(
+        Method::DELETE,
+        &format!("{CRD_LIST_PATH}/{crd_name}"),
+        swap_target_crd_hook(
+            target.admin.clone(),
+            crd_name,
+            with_source_uid(build_crd_json(&swaps), "src-b-other"),
+            swap_gvr.clone(),
+            cr_body("swap.example.io", "Swap", "b-inst", &json!({})),
+            Arc::clone(&swapped),
+        ),
+    );
+
+    let _ = MirrorEngine::new(
+        ro_source(&proxy.url),
+        target_client(&tgt_proxy.url),
+        fast_cfg(),
+    )
+    .sync_once()
+    .await
+    .expect("--once with a replacement after the final empty page");
+    assert_eq!(tgt_proxy.hooks_fired(), 1, "the swap ran");
+    let b_uid = lock(&swapped).clone().expect("B created");
+    assert_ne!(b_uid, uid_of(&crd_a));
+    assert!(
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none(),
+        "the orphan replacement B must be relisted and torn down, not left behind"
+    );
+    assert!(
+        try_get(&target, swap_gvr, Some("default"), "b-inst")
+            .await
+            .is_none()
+    );
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&tgt_proxy.url),
+        "after replacement at the final CRD DELETE",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R8 P1-4 -------------------------------------------------------------------
+
+/// Non-watch source CRD `LIST`s seen by `state` (CRD relists).
+fn crd_relists(state: &ProxyState) -> usize {
+    lock(&state.request_log)
+        .iter()
+        .filter(|r| r.starts_with(&format!("GET {CRD_LIST_PATH}?")) && !r.contains("watch=true"))
+        .count()
+}
+
+/// Live mode with periodic reconciliation DISABLED: the live source CRD
+/// `DELETED` event tears down target CRD A (already terminating on target,
+/// held by a target instance finalizer). After A's collection watcher was
+/// stopped, while the drain strips that instance, A finishes and is
+/// replaced by B (unrelated source uid, with an instance): the drain
+/// reports `Replaced`. That outcome reaches the control loop, which relists
+/// CRDs IMMEDIATELY and removes the orphan B — instead of advancing the
+/// watch cursor and leaving B behind forever.
+#[tokio::test]
+async fn r8_p1_4_live_delete_replaced_triggers_immediate_crd_relist() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let lives = simple_crd("live.example.io", "lives", "live", "Live");
+    let crd_name = "lives.live.example.io";
+    let live_gvr = GroupVersionResource::new("live.example.io", "v1", "lives");
+    let lives_path = "/apis/live.example.io/v1/lives";
+    let src_crd = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&lives))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+
+    let cfg = fast_cfg();
+    assert!(
+        cfg.reconcile_interval.is_none(),
+        "periodic reconciliation disabled"
+    );
+    let handle = MirrorEngine::new(ro_source(&proxy.url), target_client(&tgt_proxy.url), cfg)
+        .start()
+        .await
+        .expect("start");
+    wait_until(Duration::from_secs(15), || async {
+        target
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .is_some_and(|c| crd_established(&c) && source_uid_tag(&c) == Some(uid_of(&src_crd)))
+    })
+    .await;
+    let crd_a = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD A");
+
+    // Target A is terminating, held by a target instance's finalizer, so
+    // the source CRD's terminating `MODIFIED` event is a no-op and the live
+    // `DELETED` event drives the teardown.
+    let _ = create_eventually(
+        &target,
+        live_gvr.clone(),
+        Some("default"),
+        &cr_body(
+            "live.example.io",
+            "Live",
+            "t-fin",
+            &json!({"finalizers": ["example.io/hold"]}),
+        ),
+    )
+    .await;
+    target.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .is_some_and(|c| is_terminating(&c))
+    })
+    .await;
+    // The source collection's own watcher never relists / prunes meanwhile.
+    proxy.add_fault(lives_path, false, usize::MAX, 503);
+    proxy.add_fault(lives_path, true, usize::MAX, 503);
+
+    // While the drain strips `t-fin`, A finishes and B replaces it.
+    let swapped = Arc::new(Mutex::new(None::<String>));
+    let swap = swap_target_crd_hook(
+        target.admin.clone(),
+        crd_name,
+        with_source_uid(build_crd_json(&lives), "src-b-other"),
+        live_gvr.clone(),
+        cr_body("live.example.io", "Live", "b-inst", &json!({})),
+        Arc::clone(&swapped),
+    );
+    let relists_at_swap = Arc::new(AtomicUsize::new(usize::MAX));
+    let (src_state, relists_w) = (Arc::clone(&proxy.state), Arc::clone(&relists_at_swap));
+    let hook: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            relists_w.store(crd_relists(&src_state), Ordering::SeqCst);
+            swap().await;
+        })
+    });
+    tgt_proxy.after_next(
+        Method::PUT,
+        "/apis/live.example.io/v1/namespaces/default/lives/t-fin",
+        hook,
+    );
+    let relists_before = crd_relists(&proxy.state);
+    source.delete(crd_gvr_t(), None, crd_name).await;
+
+    wait_until(Duration::from_secs(20), || async {
+        tgt_proxy.hooks_fired() == 1
+            && target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+            && try_get(&target, live_gvr.clone(), Some("default"), "b-inst")
+                .await
+                .is_none()
+    })
+    .await;
+    let b_uid = lock(&swapped).clone().expect("B created");
+    assert_ne!(b_uid, uid_of(&crd_a), "B replaced A during the teardown");
+    let at_swap = relists_at_swap.load(Ordering::SeqCst);
+    assert_eq!(
+        at_swap, relists_before,
+        "the teardown ran from the live DELETED event (no CRD relist before the swap)"
+    );
+    assert!(
+        crd_relists(&proxy.state) > at_swap,
+        "the Replaced outcome triggered an immediate CRD relist"
+    );
+    proxy.clear_faults();
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&tgt_proxy.url),
+        "after live Replaced teardown",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R8 P1-5 -------------------------------------------------------------------
+
+/// A legacy (unannotated) target PVC differs from source in the immutable
+/// `spec.accessModes`: the real `rk-apiserver` rejects the update with its
+/// PVC immutable-spec diagnostic, which is classified as an immutable-field
+/// rejection, so `--once` converges by delete + recreate instead of
+/// looping on `422`.
+#[tokio::test]
+async fn r8_p1_5_legacy_pvc_access_modes_change_converges_by_replacement() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_ns(&target, "default").await;
+    let pvc_gvr = GroupVersionResource::core_v1("persistentvolumeclaims");
+    let pvc = |mode: &str| {
+        json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data", "namespace": "default"},
+            "spec": {"accessModes": [mode],
+                "resources": {"requests": {"storage": "1Gi"}}}})
+    };
+    let src_pvc = source
+        .create_json(pvc_gvr.clone(), Some("default"), &pvc("ReadWriteMany"))
+        .await;
+    let legacy = target
+        .create_json(pvc_gvr.clone(), Some("default"), &pvc("ReadWriteOnce"))
+        .await;
+    assert_eq!(source_uid_tag(&legacy), None, "legacy target PVC");
+
+    // The real server's rejection of the accessModes change is classified.
+    let mut changed = legacy.clone();
+    set_nested(
+        &mut changed,
+        "spec",
+        "accessModes",
+        json!(["ReadWriteMany"]),
+    );
+    let err = target
+        .admin
+        .update(
+            &RequestContext::default(),
+            &obj_ref(pvc_gvr.clone(), Some("default"), "data"),
+            EncodedBody::new(
+                ContentFormat::Json,
+                serde_json::to_vec(&changed).expect("enc"),
+            ),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect_err("accessModes are immutable");
+    assert!(err.is_invalid(), "{err}");
+    assert!(
+        rk_shadow_mirror::is_immutable_field_rejection(&err),
+        "rk-apiserver's PVC immutable diagnostic must be classified: {err}"
+    );
+
+    let _ = MirrorEngine::new(
+        ro_source(&proxy.url),
+        target_client(&target.url),
+        fast_cfg(),
+    )
+    .sync_once()
+    .await
+    .expect("--once converges on an immutable PVC spec change");
+    let now = target
+        .get_json(pvc_gvr, Some("default"), "data")
+        .await
+        .expect("target PVC");
+    assert_ne!(
+        uid_of(&now),
+        uid_of(&legacy),
+        "legacy PVC replaced (delete + recreate)"
+    );
+    assert_eq!(
+        now.pointer("/spec/accessModes"),
+        Some(&json!(["ReadWriteMany"]))
+    );
+    assert_eq!(source_uid_tag(&now), Some(uid_of(&src_pvc)));
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&target.url),
+        "after legacy PVC replacement",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
 }
