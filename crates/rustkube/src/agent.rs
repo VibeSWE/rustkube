@@ -10,13 +10,21 @@
 //!
 //! # Lifecycle
 //!
-//! 1. **TLS bootstrap** ([`request_node_client_certificate`]): unless a still
+//! 1. **TLS bootstrap** ([`enroll_client_certificate`]): unless a still
 //!    valid `system:node:<name>` client certificate is already on disk, the
 //!    agent authenticates with the bootstrap token (group
 //!    `system:bootstrappers`), generates a fresh ECDSA P-256 key + PKCS#10
-//!    request (`CN=system:node:<name>`, `O=system:nodes`), creates a
-//!    `certificates.k8s.io/v1` CSR for `kubernetes.io/kube-apiserver-client-kubelet`
-//!    and waits until the control plane's approver/signer issued it.
+//!    request (`CN=system:node:<name>`, `O=system:nodes`), PERSISTS it with
+//!    its CSR name as a [`PendingEnrollment`]
+//!    (`<data-dir>/pki/kubelet-client-pending.pem`, `0600`, `O_NOFOLLOW`,
+//!    fsync + rename), creates a `certificates.k8s.io/v1` CSR for
+//!    `kubernetes.io/kube-apiserver-client-kubelet` and waits until the
+//!    control plane's approver/signer issued it. After a crash or a lost
+//!    response the restarted agent resumes that EXACT request (same name,
+//!    same key; re-created if it vanished) instead of a new key the
+//!    node-identity claim would refuse; the pending file is removed only
+//!    after the certificate + key are installed, and discarded when the
+//!    request is definitively `Denied` / `Failed`.
 //!    Before anything is published the issued leaf must carry exactly the
 //!    CSR's public key, the `clientAuth` EKU, the requested subject, and a
 //!    validity window containing *now*.
@@ -70,7 +78,7 @@ use rk_kubelet::clock::SystemClock;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
-use rk_proxy::rk_proxy_nft::{FakeNftBackend, NftBackend};
+use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend};
 use rk_proxy::{ProxyController, ProxyControllerConfig, ProxyError, ProxyHandle};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
@@ -113,6 +121,10 @@ pub const DEFAULT_AGENT_DATA_DIR: &str = "/var/lib/rustkube-agent";
 pub const DEFAULT_ROTATION_FRACTION: f64 = 0.7;
 /// File holding the current client certificate + key (one PEM).
 pub const CLIENT_CERT_FILE: &str = "kubelet-client-current.pem";
+/// File holding the pending (persisted before submission, not yet
+/// installed) enrollment: CSR name, request and private key
+/// ([`PendingEnrollment`]).
+pub const PENDING_ENROLLMENT_FILE: &str = "kubelet-client-pending.pem";
 /// How long a CSR may stay un-issued before bootstrap/rotation gives up.
 pub const CSR_ISSUE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Interval of `GET` polls while waiting for issuance.
@@ -176,6 +188,13 @@ pub enum AgentProxy {
     Off,
     /// `rk-proxy` programming the host's `nf_tables` over netlink.
     Nftables,
+    /// `rk-proxy` programming the `nf_tables` of the network namespace at
+    /// this path (e.g. `/proc/<pid>/ns/net` or `/run/netns/<name>`) while
+    /// the agent itself runs in another one: the `NETLINK_NETFILTER` socket
+    /// is opened inside that namespace and stays bound to it. The
+    /// `healthCheckNodePort` server is disabled (it would listen in the
+    /// agent's namespace, not the dataplane's).
+    NftablesInNetns(PathBuf),
     /// `rk-proxy` programming an in-memory verifying `nf_tables` backend
     /// (tests/sandboxes: the dataplane state is inspectable via
     /// [`FakeNftBackend::state_snapshot`]).
@@ -187,6 +206,7 @@ impl core::fmt::Debug for AgentProxy {
         f.write_str(match self {
             Self::Off => "Off",
             Self::Nftables => "Nftables",
+            Self::NftablesInNetns(_) => "NftablesInNetns",
             Self::Fake(_) => "Fake",
         })
     }
@@ -605,8 +625,290 @@ impl core::fmt::Debug for IssuedCert {
     }
 }
 
+/// A kubelet client enrollment that may already be submitted but whose
+/// certificate is not installed yet: the CSR name, the PKCS#10 request and
+/// its private key.
+///
+/// It is persisted ([`PENDING_ENROLLMENT_FILE`], `0600`, `O_NOFOLLOW`,
+/// fsync + rename inside `<data-dir>/pki`) BEFORE the CSR is submitted and
+/// removed only AFTER the issued certificate + key were installed, so an
+/// agent that crashed (or lost the API response) after submission resumes
+/// the EXACT request — same CSR name, same key — instead of generating a
+/// new key the node-identity claim would reject.
+pub struct PendingEnrollment {
+    /// `metadata.name` of the CSR.
+    pub csr_name: String,
+    /// PEM `CERTIFICATE REQUEST`.
+    pub csr_pem: String,
+    /// PKCS#8 PEM private key.
+    pub key_pem: Zeroizing<String>,
+    /// The request's (self-signature verified) public key.
+    pub public_key: Vec<u8>,
+}
+
+impl core::fmt::Debug for PendingEnrollment {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingEnrollment")
+            .field("csr_name", &self.csr_name)
+            .field("key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// First line of a [`PENDING_ENROLLMENT_FILE`].
+const PENDING_HEADER: &str = "rustkube-pending-enrollment v1";
+/// Second-line prefix of a [`PENDING_ENROLLMENT_FILE`].
+const PENDING_NAME_PREFIX: &str = "csr-name: ";
+const CSR_PEM_END: &str = "-----END CERTIFICATE REQUEST-----";
+
+impl PendingEnrollment {
+    /// A fresh key + request for `node` under a new, unique CSR name.
+    ///
+    /// # Errors
+    /// Key generation failure.
+    pub fn generate(node: &str) -> Result<Self, AgentError> {
+        let generated =
+            generate_node_client_csr(node).map_err(|e| agent_err(format!("generate CSR: {e}")))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Ok(Self {
+            csr_name: format!("node-csr-{node}-{nanos:x}"),
+            csr_pem: generated.csr_pem,
+            key_pem: generated.key_pem,
+            public_key: generated.public_key,
+        })
+    }
+
+    /// The on-disk encoding (header, `csr-name:` line, request PEM, key PEM).
+    #[must_use]
+    pub fn encode(&self) -> Zeroizing<String> {
+        let mut out = Zeroizing::new(String::with_capacity(
+            self.csr_pem.len() + self.key_pem.len() + 128,
+        ));
+        out.push_str(PENDING_HEADER);
+        out.push('\n');
+        out.push_str(PENDING_NAME_PREFIX);
+        out.push_str(&self.csr_name);
+        out.push('\n');
+        out.push_str(self.csr_pem.trim_end());
+        out.push('\n');
+        out.push_str(&self.key_pem);
+        if !self.key_pem.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Parses [`PendingEnrollment::encode`] output and checks the request
+    /// is a valid self-signed node client request for `node`.
+    ///
+    /// # Errors
+    /// Malformed content or a request for another identity.
+    pub fn decode(text: &str, node: &str) -> Result<Self, AgentError> {
+        let bad = |why: &str| agent_err(format!("pending enrollment: {why}"));
+        let rest = text
+            .strip_prefix(PENDING_HEADER)
+            .and_then(|r| r.strip_prefix('\n'))
+            .ok_or_else(|| bad("missing header"))?;
+        let (name_line, rest) = rest.split_once('\n').ok_or_else(|| bad("truncated"))?;
+        let csr_name = name_line
+            .strip_prefix(PENDING_NAME_PREFIX)
+            .ok_or_else(|| bad("missing csr-name"))?;
+        if csr_name.is_empty()
+            || csr_name.len() > 253
+            || !csr_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        {
+            return Err(bad("invalid csr-name"));
+        }
+        let end = rest
+            .find(CSR_PEM_END)
+            .ok_or_else(|| bad("missing CERTIFICATE REQUEST"))?
+            + CSR_PEM_END.len();
+        let (csr_pem, key_pem) = (
+            rest.get(..end).ok_or_else(|| bad("truncated request"))?,
+            rest.get(end..)
+                .ok_or_else(|| bad("truncated key"))?
+                .trim_start(),
+        );
+        if !(key_pem.starts_with("-----BEGIN ") && key_pem.contains("PRIVATE KEY-----")) {
+            return Err(bad("missing PRIVATE KEY"));
+        }
+        let parsed = rk_authn::parse_csr_pem(csr_pem.as_bytes())
+            .map_err(|e| bad(&format!("invalid request: {e}")))?;
+        rk_authn::validate_kubelet_client_csr(
+            &parsed,
+            &[
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+        )
+        .ok()
+        .filter(|n| *n == node)
+        .ok_or_else(|| {
+            bad(&format!(
+                "request is not a node client request for {node:?}"
+            ))
+        })?;
+        Ok(Self {
+            csr_name: csr_name.to_owned(),
+            csr_pem: format!("{csr_pem}\n"),
+            key_pem: Zeroizing::new(key_pem.to_owned()),
+            public_key: parsed.public_key,
+        })
+    }
+}
+
+/// Why driving an enrollment stopped.
+enum EnrollFailure {
+    /// Definitive: the request was `Denied` / `Failed`, the name is held by
+    /// a different request, or the issued certificate is unusable. The
+    /// pending enrollment is discarded (the next attempt rotates the key).
+    Rejected(AgentError),
+    /// Transient (API error, not issued in time): the pending enrollment is
+    /// kept and resumed by the next attempt.
+    Retry(AgentError),
+}
+
+impl EnrollFailure {
+    fn into_error(self) -> AgentError {
+        match self {
+            Self::Rejected(e) | Self::Retry(e) => e,
+        }
+    }
+}
+
+fn enroll_ctx() -> RequestContext {
+    // The server derives the requester from the authenticated caller; the
+    // context identity is informational for remote transports.
+    RequestContext::new(Identity::new("system:rustkube-agent"))
+}
+
+/// Makes sure the CSR of `pending` exists: an existing request of that
+/// name must carry exactly `pending`'s PKCS#10 request (it is resumed, in
+/// whatever state it is); a missing one (never submitted, response lost
+/// before the create landed, or garbage-collected) is (re-)created with the
+/// SAME name, request and key.
+async fn ensure_submitted<C: RkClient>(
+    client: &C,
+    pending: &PendingEnrollment,
+    expiration: Option<Duration>,
+) -> Result<(), EnrollFailure> {
+    let ctx = enroll_ctx();
+    let name = pending.csr_name.as_str();
+    for _ in 0..3 {
+        match client
+            .get_typed::<CsrObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+            .await
+        {
+            Ok(got) => {
+                return if got.0.spec.request.as_deref() == Some(pending.csr_pem.as_bytes()) {
+                    Ok(())
+                } else {
+                    Err(EnrollFailure::Rejected(agent_err(format!(
+                        "CSR {name} exists but carries a different request"
+                    ))))
+                };
+            }
+            Err(e) if e.is_not_found() => {}
+            Err(e) => {
+                return Err(EnrollFailure::Retry(agent_err(format!(
+                    "get CSR {name}: {e}"
+                ))));
+            }
+        }
+        let mut csr = CertificateSigningRequest::default();
+        csr.metadata.name = name.to_owned();
+        csr.spec = CertificateSigningRequestSpec {
+            request: Some(pending.csr_pem.clone().into_bytes()),
+            signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+            expiration_seconds: expiration.map(|d| i32::try_from(d.as_secs()).unwrap_or(i32::MAX)),
+            usages: vec![
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+            ..CertificateSigningRequestSpec::default()
+        };
+        match client
+            .create_typed(&ctx, &Kube::new(csr), &CreateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            // Raced with an earlier create whose response was lost: re-read.
+            Err(e) if e.is_already_exists() => {}
+            Err(e) => {
+                return Err(EnrollFailure::Retry(agent_err(format!(
+                    "create CSR {name}: {e}"
+                ))));
+            }
+        }
+    }
+    Err(EnrollFailure::Retry(agent_err(format!(
+        "CSR {name}: create/get did not converge"
+    ))))
+}
+
+/// Polls the CSR of `pending` until it is issued, then verifies the
+/// certificate against `pending`'s key ([`verify_issued_client_cert`]).
+async fn await_issued<C: RkClient>(
+    client: &C,
+    pending: &PendingEnrollment,
+    node: &str,
+) -> Result<IssuedCert, EnrollFailure> {
+    let ctx = enroll_ctx();
+    let name = pending.csr_name.as_str();
+    let deadline = tokio::time::Instant::now() + CSR_ISSUE_TIMEOUT;
+    loop {
+        let got: CsrObj = match client
+            .get_typed(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+            .await
+        {
+            Ok(got) => got,
+            Err(e) => {
+                return Err(EnrollFailure::Retry(agent_err(format!(
+                    "get CSR {name}: {e}"
+                ))));
+            }
+        };
+        if let Some(c) = got
+            .0
+            .status
+            .conditions
+            .iter()
+            .find(|c| (c.type_ == "Denied" || c.type_ == "Failed") && c.status == "True")
+        {
+            return Err(EnrollFailure::Rejected(agent_err(format!(
+                "CSR {name} {}: {} {}",
+                c.type_, c.reason, c.message
+            ))));
+        }
+        if let Some(cert) = got.0.status.certificate.filter(|c| !c.is_empty()) {
+            let rejected =
+                |e: String| EnrollFailure::Rejected(agent_err(format!("CSR {name}: {e}")));
+            let pem = String::from_utf8(cert)
+                .map_err(|e| rejected(format!("certificate is not UTF-8: {e}")))?;
+            let info = verify_issued_client_cert(&pem, node, &pending.public_key, unix_now())
+                .map_err(|e| rejected(e.to_string()))?;
+            return Ok(IssuedCert {
+                cert_pem: pem,
+                key_pem: pending.key_pem.clone(),
+                info,
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(EnrollFailure::Retry(agent_err(format!(
+                "CSR {name} not issued within {CSR_ISSUE_TIMEOUT:?}"
+            ))));
+        }
+        tokio::time::sleep(CSR_POLL_INTERVAL).await;
+    }
+}
+
 /// Creates a kubelet client CSR for `node` with `client`, waits until it is
 /// issued, and returns the certificate after [`verify_issued_client_cert`].
+/// Nothing is persisted (the agent itself uses [`enroll_client_certificate`]).
 ///
 /// # Errors
 /// API failures, a `Denied`/`Failed` request, or no issuance within
@@ -616,67 +918,89 @@ pub async fn request_node_client_certificate<C: RkClient>(
     node: &str,
     expiration: Option<Duration>,
 ) -> Result<IssuedCert, AgentError> {
-    let generated =
-        generate_node_client_csr(node).map_err(|e| agent_err(format!("generate CSR: {e}")))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut csr = CertificateSigningRequest::default();
-    csr.metadata.name = format!("node-csr-{node}-{nanos:x}");
-    csr.spec = CertificateSigningRequestSpec {
-        request: Some(generated.csr_pem.clone().into_bytes()),
-        signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
-        expiration_seconds: expiration.map(|d| i32::try_from(d.as_secs()).unwrap_or(i32::MAX)),
-        usages: vec![
-            usages::DIGITAL_SIGNATURE.to_owned(),
-            usages::CLIENT_AUTH.to_owned(),
-        ],
-        ..CertificateSigningRequestSpec::default()
-    };
-    // The server derives the requester from the authenticated caller; the
-    // context identity is informational for remote transports.
-    let ctx = RequestContext::new(Identity::new("system:rustkube-agent"));
-    let created = client
-        .create_typed(&ctx, &Kube::new(csr), &CreateOptions::default())
+    let pending = PendingEnrollment::generate(node)?;
+    ensure_submitted(client, &pending, expiration)
         .await
-        .map_err(|e| agent_err(format!("create CSR: {e}")))?;
-    let name = created.0.metadata.name.clone();
-    let deadline = tokio::time::Instant::now() + CSR_ISSUE_TIMEOUT;
-    loop {
-        let got: CsrObj = client
-            .get_typed(&ctx, NamespaceScope::Cluster, &name, &GetOptions::default())
-            .await
-            .map_err(|e| agent_err(format!("get CSR {name}: {e}")))?;
-        if let Some(c) = got
-            .0
-            .status
-            .conditions
-            .iter()
-            .find(|c| (c.type_ == "Denied" || c.type_ == "Failed") && c.status == "True")
-        {
-            return Err(agent_err(format!(
-                "CSR {name} {}: {} {}",
-                c.type_, c.reason, c.message
-            )));
+        .map_err(EnrollFailure::into_error)?;
+    await_issued(client, &pending, node)
+        .await
+        .map_err(EnrollFailure::into_error)
+}
+
+/// First half of [`enroll_client_certificate`]: resumes the persisted
+/// [`PendingEnrollment`] of `<data_dir>/pki` (or generates one and
+/// persists it BEFORE submitting), then makes sure its CSR exists
+/// ([`ensure_submitted`]). A definitively rejected pending enrollment is
+/// discarded.
+///
+/// # Errors
+/// Filesystem or API failures.
+pub async fn submit_enrollment<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<PendingEnrollment, AgentError> {
+    let resumed = {
+        let (dir, n) = (data_dir.to_path_buf(), node.to_owned());
+        blocking(move || load_pending_enrollment(&dir, &n)).await?
+    };
+    let pending = match resumed {
+        Some(p) => p,
+        None => {
+            let p = PendingEnrollment::generate(node)?;
+            let (dir, text) = (data_dir.to_path_buf(), p.encode());
+            blocking(move || save_pending_enrollment(&dir, &text)).await?;
+            p
         }
-        if let Some(cert) = got.0.status.certificate.filter(|c| !c.is_empty()) {
-            let pem = String::from_utf8(cert)
-                .map_err(|e| agent_err(format!("CSR {name}: certificate is not UTF-8: {e}")))?;
-            let info = verify_issued_client_cert(&pem, node, &generated.public_key, unix_now())
-                .map_err(|e| agent_err(format!("CSR {name}: {e}")))?;
-            return Ok(IssuedCert {
-                cert_pem: pem,
-                key_pem: generated.key_pem,
-                info,
-            });
+    };
+    match ensure_submitted(client, &pending, expiration).await {
+        Ok(()) => Ok(pending),
+        Err(EnrollFailure::Retry(e)) => Err(e),
+        Err(EnrollFailure::Rejected(e)) => {
+            let dir = data_dir.to_path_buf();
+            blocking(move || clear_pending_enrollment(&dir)).await?;
+            Err(e)
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(agent_err(format!(
-                "CSR {name} not issued within {CSR_ISSUE_TIMEOUT:?}"
-            )));
-        }
-        tokio::time::sleep(CSR_POLL_INTERVAL).await;
     }
+}
+
+/// Obtains and INSTALLS a node client certificate crash-safely: resume or
+/// persist + submit the pending enrollment ([`submit_enrollment`]), wait
+/// for issuance, verify the certificate against the pending key, install
+/// certificate + key atomically ([`CLIENT_CERT_FILE`]), and only THEN
+/// remove the pending enrollment. A `Denied` / `Failed` request (or an
+/// unusable certificate) discards the pending enrollment so the next
+/// attempt rotates the key; any other failure keeps it for the next
+/// attempt to resume.
+///
+/// # Errors
+/// See [`submit_enrollment`]; `Denied` / `Failed` requests, no issuance
+/// within [`CSR_ISSUE_TIMEOUT`], or install failures.
+pub async fn enroll_client_certificate<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<CertInfo, AgentError> {
+    let pending = Box::pin(submit_enrollment(client, data_dir, node, expiration)).await?;
+    let issued = match await_issued(client, &pending, node).await {
+        Ok(issued) => issued,
+        Err(EnrollFailure::Retry(e)) => return Err(e),
+        Err(EnrollFailure::Rejected(e)) => {
+            let dir = data_dir.to_path_buf();
+            blocking(move || clear_pending_enrollment(&dir)).await?;
+            return Err(e);
+        }
+    };
+    let info = issued.info.clone();
+    let dir = data_dir.to_path_buf();
+    blocking(move || {
+        install_client_cert(&dir, &issued.cert_pem, &issued.key_pem)?;
+        clear_pending_enrollment(&dir)
+    })
+    .await?;
+    Ok(info)
 }
 
 /// Atomically writes `cert_pem` + `key_pem` to `path` (`0600`).
@@ -684,14 +1008,21 @@ pub async fn request_node_client_certificate<C: RkClient>(
 /// # Errors
 /// Filesystem failures.
 pub fn write_client_cert(path: &Path, cert_pem: &str, key_pem: &str) -> Result<(), AgentError> {
+    let combined = combined_pem(cert_pem, key_pem);
+    write_secret_file_atomic(path, combined.as_bytes())
+        .map_err(|e| agent_err(format!("write {}: {e}", path.display())))
+}
+
+/// `cert_pem` followed by `key_pem` (one PEM, so a reader can never pair a
+/// new certificate with an old key).
+fn combined_pem(cert_pem: &str, key_pem: &str) -> Zeroizing<String> {
     let mut combined = Zeroizing::new(String::with_capacity(cert_pem.len() + key_pem.len() + 1));
     combined.push_str(cert_pem);
     if !cert_pem.ends_with('\n') {
         combined.push('\n');
     }
     combined.push_str(key_pem);
-    write_secret_file_atomic(path, combined.as_bytes())
-        .map_err(|e| agent_err(format!("write {}: {e}", path.display())))
+    combined
 }
 
 fn bootstrap_client(src: &BootstrapSource) -> Result<RemoteClient, AgentError> {
@@ -775,7 +1106,7 @@ impl RotationStatus {
 #[derive(Debug)]
 pub struct KubeletCertRotator {
     node: String,
-    path: PathBuf,
+    data_dir: PathBuf,
     fraction: f64,
     expiration: Option<Duration>,
     status: Arc<RotationStatus>,
@@ -784,20 +1115,20 @@ pub struct KubeletCertRotator {
 
 impl KubeletCertRotator {
     /// One rotation: request a new certificate as the node itself and
-    /// atomically replace the credential file.
+    /// atomically replace the credential file, crash-safely (a pending
+    /// renewal is persisted before submission and resumed after a restart,
+    /// see [`enroll_client_certificate`]).
     ///
     /// # Errors
-    /// See [`request_node_client_certificate`] / [`write_client_cert`].
+    /// See [`enroll_client_certificate`].
     pub async fn rotate_once<C: RkClient>(&self, client: &C) -> Result<CertInfo, AgentError> {
-        let issued = Box::pin(request_node_client_certificate(
+        let info = Box::pin(enroll_client_certificate(
             client,
+            &self.data_dir,
             &self.node,
             self.expiration,
         ))
         .await?;
-        let info = issued.info.clone();
-        let path = self.path.clone();
-        blocking(move || write_client_cert(&path, &issued.cert_pem, &issued.key_pem)).await?;
         self.status.set(info.clone());
         self.status.rotations.fetch_add(1, Ordering::AcqRel);
         Ok(info)
@@ -1087,18 +1418,12 @@ fn renew_immediately(c: &CertInfo, now: i64) -> bool {
     c.not_after.saturating_sub(now) <= RENEW_IMMEDIATELY_WITHIN_SECS
 }
 
-/// Creates `<data-dir>/pki` (`0700`, opened `O_NOFOLLOW | O_DIRECTORY` so a
-/// symlinked `pki` is refused instead of chmod-ed through) and returns the
-/// on-disk client certificate when it belongs to `node` and is still valid
-/// ([`reusable_cert`]).
-///
-/// An existing credential file must be a regular, non-symlink file of at
-/// most [`MAX_CERT_FILE_BYTES`] without group/other permissions; anything
-/// else is refused rather than trusted.
-fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, AgentError> {
+/// Creates `<data-dir>/pki` (`0700`) and opens it `O_NOFOLLOW |
+/// O_DIRECTORY`, so a symlinked `pki` is refused instead of chmod-ed or
+/// written through. Every credential file is then accessed relative to
+/// this descriptor.
+fn open_pki_dir(data_dir: &Path) -> Result<(rustix::fd::OwnedFd, PathBuf), AgentError> {
     use rustix::fs::{Mode, OFlags};
-    use std::io::Read as _;
-    use std::os::unix::fs::MetadataExt as _;
 
     let pki_dir = data_dir.join("pki");
     std::fs::create_dir_all(data_dir)
@@ -1120,9 +1445,25 @@ fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, A
     })?;
     rustix::fs::fchmod(&dir, Mode::RWXU)
         .map_err(|e| agent_err(format!("chmod {}: {e}", pki_dir.display())))?;
+    Ok((dir, pki_dir))
+}
+
+/// Reads `<pki>/<name>` (`None` when absent). It must be a regular,
+/// non-symlink (`O_NOFOLLOW`) file of at most [`MAX_CERT_FILE_BYTES`]
+/// without group/other permissions; anything else is refused rather than
+/// trusted. Returns the content and the file's mtime.
+fn read_private_file(
+    dir: &rustix::fd::OwnedFd,
+    pki_dir: &Path,
+    name: &str,
+) -> Result<Option<(Zeroizing<String>, i64)>, AgentError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
     let fd = match rustix::fs::openat(
-        &dir,
-        CLIENT_CERT_FILE,
+        dir,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
@@ -1130,42 +1471,150 @@ fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, A
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(e) => {
             return Err(agent_err(format!(
-                "open {}/{CLIENT_CERT_FILE} (must not be a symlink): {e}",
+                "open {}/{name} (must not be a symlink): {e}",
                 pki_dir.display()
             )));
         }
     };
     let file = std::fs::File::from(fd);
-    let st = file.metadata().map_err(|e| {
-        agent_err(format!(
-            "stat {}/{CLIENT_CERT_FILE}: {e}",
-            pki_dir.display()
-        ))
-    })?;
+    let st = file
+        .metadata()
+        .map_err(|e| agent_err(format!("stat {}/{name}: {e}", pki_dir.display())))?;
     if !st.file_type().is_file() || st.len() > MAX_CERT_FILE_BYTES || st.mode() & 0o077 != 0 {
         return Err(agent_err(format!(
-            "refusing {}/{CLIENT_CERT_FILE}: must be a regular file of at most \
-             {MAX_CERT_FILE_BYTES} bytes with mode 0600 (got mode {:o}, {} bytes)",
+            "refusing {}/{name}: must be a regular file of at most {MAX_CERT_FILE_BYTES} bytes \
+             with mode 0600 (got mode {:o}, {} bytes)",
             pki_dir.display(),
             st.mode() & 0o7777,
             st.len(),
         )));
     }
-    let mut pem = Zeroizing::new(String::new());
+    let mut text = Zeroizing::new(String::new());
     file.take(MAX_CERT_FILE_BYTES + 1)
-        .read_to_string(&mut pem)
-        .map_err(|e| {
-            agent_err(format!(
-                "read {}/{CLIENT_CERT_FILE}: {e}",
+        .read_to_string(&mut text)
+        .map_err(|e| agent_err(format!("read {}/{name}: {e}", pki_dir.display())))?;
+    Ok(Some((text, st.mtime())))
+}
+
+/// Atomically replaces `<pki>/<name>` with `data`: a fresh temporary file
+/// is created `O_CREAT | O_EXCL | O_NOFOLLOW` with mode `0600` inside the
+/// (`O_NOFOLLOW`-opened) credential directory, written, `fsync`ed,
+/// `renameat`-ed over `name`, and the directory is `fsync`ed.
+fn write_private_file(
+    dir: &rustix::fd::OwnedFd,
+    pki_dir: &Path,
+    name: &str,
+    data: &[u8],
+) -> Result<(), AgentError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write as _;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = format!(".{name}.{}.{nanos:x}.tmp", std::process::id());
+    let io = |what: &str, e: &dyn core::fmt::Display| {
+        agent_err(format!("{what} {}/{name}: {e}", pki_dir.display()))
+    };
+    let fd = rustix::fs::openat(
+        dir,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|e| io("create temporary for", &e))?;
+    let mut file = std::fs::File::from(fd);
+    let written = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io("write", &e))
+        .and_then(|()| {
+            rustix::fs::renameat(dir, tmp.as_str(), dir, name).map_err(|e| io("rename onto", &e))
+        });
+    if written.is_err() {
+        let _removed = rustix::fs::unlinkat(dir, tmp.as_str(), rustix::fs::AtFlags::empty());
+    }
+    written?;
+    rustix::fs::fsync(dir).map_err(|e| io("fsync directory of", &e))
+}
+
+/// Durably removes `<pki>/<name>` (absent is fine).
+fn remove_private_file(
+    dir: &rustix::fd::OwnedFd,
+    pki_dir: &Path,
+    name: &str,
+) -> Result<(), AgentError> {
+    match rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => {
+            return Err(agent_err(format!(
+                "remove {}/{name}: {e}",
                 pki_dir.display()
-            ))
-        })?;
+            )));
+        }
+    }
+    rustix::fs::fsync(dir).map_err(|e| agent_err(format!("fsync {}: {e}", pki_dir.display())))
+}
+
+/// The persisted [`PendingEnrollment`] of `node` (`None` when there is
+/// none). A pending file that is not private (see [`read_private_file`]) is
+/// refused; one that is malformed or for another node is discarded.
+///
+/// # Errors
+/// Filesystem failures or a non-private pending file.
+pub fn load_pending_enrollment(
+    data_dir: &Path,
+    node: &str,
+) -> Result<Option<PendingEnrollment>, AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    let Some((text, _)) = read_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE)? else {
+        return Ok(None);
+    };
+    match PendingEnrollment::decode(&text, node) {
+        Ok(p) => Ok(Some(p)),
+        Err(_) => {
+            remove_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Atomically persists an encoded [`PendingEnrollment`] (see
+/// [`write_private_file`]).
+fn save_pending_enrollment(data_dir: &Path, encoded: &str) -> Result<(), AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    write_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE, encoded.as_bytes())
+}
+
+/// Durably removes the pending enrollment.
+fn clear_pending_enrollment(data_dir: &Path) -> Result<(), AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    remove_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE)
+}
+
+/// Atomically installs certificate + key as ONE `0600` PEM
+/// ([`CLIENT_CERT_FILE`], see [`write_private_file`]).
+fn install_client_cert(data_dir: &Path, cert_pem: &str, key_pem: &str) -> Result<(), AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    let combined = combined_pem(cert_pem, key_pem);
+    write_private_file(&dir, &pki_dir, CLIENT_CERT_FILE, combined.as_bytes())
+}
+
+/// Opens (creating, `0700`, `O_NOFOLLOW`) `<data-dir>/pki` and returns the
+/// on-disk client certificate when it belongs to `node` and is still valid
+/// ([`reusable_cert`]). The credential file must be private (see
+/// [`read_private_file`]).
+fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    let Some((pem, mtime)) = read_private_file(&dir, &pki_dir, CLIENT_CERT_FILE)? else {
+        return Ok(None);
+    };
     let now = unix_now();
     Ok(inspect_client_cert(&pem, node)
         .ok()
         .filter(|c| reusable_cert(c, now))
         .map(|mut c| {
-            c.issued_at = st.mtime().clamp(c.not_before, c.not_after);
+            c.issued_at = mtime.clamp(c.not_before, c.not_after);
             c
         }))
 }
@@ -1234,6 +1683,21 @@ fn start_proxy(
                 .map_err(|e| agent_err(format!("start proxy (nftables): {e}")))?;
             Some(spawn_proxy(ctl, client.clone(), shutdown))
         }
+        AgentProxy::NftablesInNetns(netns) => {
+            let backend = rk_cni::run_in_netns(netns, || {
+                NetlinkNftBackend::open()
+                    .map_err(|e| rk_cni::CniError::netns("open NETLINK_NETFILTER", e.to_string()))
+            })
+            .map_err(|e| {
+                agent_err(format!(
+                    "start proxy (nftables in netns {}): {e}",
+                    netns.display()
+                ))
+            })?;
+            let ctl = ProxyController::new(pcfg.without_health_check_server(), backend)
+                .map_err(|e| agent_err(format!("start proxy: {e}")))?;
+            Some(spawn_proxy(ctl, client.clone(), shutdown))
+        }
         AgentProxy::Fake(backend) => {
             let ctl = ProxyController::new(pcfg.without_health_check_server(), Arc::clone(backend))
                 .map_err(|e| agent_err(format!("start proxy: {e}")))?;
@@ -1253,25 +1717,35 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
         blocking(move || load_existing_cert(&dir, &node)).await?
     };
+    // A bootstrap (or renewal) submitted before a crash / lost response is
+    // resumed with its exact CSR name and key.
+    let resume_pending = match &existing {
+        Some(_) => {
+            let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
+            blocking(move || load_pending_enrollment(&dir, &node))
+                .await?
+                .is_some()
+        }
+        None => false,
+    };
     let info = match existing {
         Some(info) => info,
         None => {
             let boot = bootstrap_client(&cfg.bootstrap)?;
-            let issued = Box::pin(request_node_client_certificate(
+            Box::pin(enroll_client_certificate(
                 &boot,
+                &cfg.data_dir,
                 &cfg.node_name,
                 cfg.cert_expiration,
             ))
-            .await?;
-            let info = issued.info.clone();
-            let path = cert_path.clone();
-            blocking(move || write_client_cert(&path, &issued.cert_pem, &issued.key_pem)).await?;
-            info
+            .await?
         }
     };
     let client = mtls_client(&cfg.bootstrap, &cert_path)?;
     let status = Arc::new(RotationStatus::default());
-    let renew_now = renew_immediately(&info, unix_now());
+    // A still-valid certificate with a pending renewal resumes that renewal
+    // (over mTLS) right away.
+    let renew_now = resume_pending || renew_immediately(&info, unix_now());
     status.set(info);
     let trigger = Arc::new(Notify::new());
     if renew_now {
@@ -1283,7 +1757,7 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     let bg = ShutdownController::new();
     let rotator = KubeletCertRotator {
         node: cfg.node_name.clone(),
-        path: cert_path.clone(),
+        data_dir: cfg.data_dir.clone(),
         fraction: cfg.rotation_fraction,
         expiration: cfg.cert_expiration,
         status: Arc::clone(&status),
@@ -1623,6 +2097,76 @@ mod tests {
                 .is_err(),
             "a clean exit is not a failure"
         );
+    }
+
+    /// R3 P1-1: the pending enrollment round-trips through a private,
+    /// atomically written file; foreign / malformed files are discarded,
+    /// non-private ones refused, symlinks never followed.
+    #[cfg(unix)]
+    #[test]
+    fn pending_enrollment_is_persisted_privately_and_validated() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("rk-agent-pending-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        assert!(load_pending_enrollment(&root, "n1").unwrap().is_none());
+        let p = PendingEnrollment::generate("n1").unwrap();
+        assert!(!format!("{p:?}").contains("PRIVATE"));
+        save_pending_enrollment(&root, &p.encode()).unwrap();
+        let path = root.join("pki").join(PENDING_ENROLLMENT_FILE);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // No temporary file is left behind.
+        let names: Vec<_> = std::fs::read_dir(root.join("pki"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from(PENDING_ENROLLMENT_FILE)]
+        );
+        let back = load_pending_enrollment(&root, "n1").unwrap().unwrap();
+        assert_eq!(back.csr_name, p.csr_name);
+        assert_eq!(back.csr_pem, p.csr_pem);
+        assert_eq!(*back.key_pem, *p.key_pem);
+        assert_eq!(back.public_key, p.public_key);
+        // The resumed key pairs with a certificate issued for the request.
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let cert = issue(&ca, &back.public_key, "system:node:n1", true);
+        assert!(verify_issued_client_cert(&cert, "n1", &back.public_key, unix_now()).is_ok());
+        // Another node's request: discarded (and removed).
+        assert!(PendingEnrollment::decode(&p.encode(), "n2").is_err());
+        assert!(load_pending_enrollment(&root, "n2").unwrap().is_none());
+        assert!(!path.exists());
+        // Garbage: discarded.
+        save_pending_enrollment(&root, "garbage").unwrap();
+        assert!(load_pending_enrollment(&root, "n1").unwrap().is_none());
+        assert!(!path.exists());
+        // Group-readable: refused, not trusted (and not discarded).
+        save_pending_enrollment(&root, &p.encode()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(load_pending_enrollment(&root, "n1").is_err());
+        assert!(path.exists());
+        // A symlinked pending file: refused, never followed or replaced.
+        std::fs::remove_file(&path).unwrap();
+        let target = root.join("elsewhere.pem");
+        std::fs::write(&target, p.encode().as_bytes()).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(load_pending_enrollment(&root, "n1").is_err());
+        // Clearing removes only the link itself, never its target.
+        clear_pending_enrollment(&root).unwrap();
+        assert!(target.exists() && std::fs::symlink_metadata(&path).is_err());
+        // Installing the credential is atomic and private too.
+        install_client_cert(&root, &cert, &back.key_pem).unwrap();
+        let cert_path = root.join("pki").join(CLIENT_CERT_FILE);
+        let mode = std::fs::metadata(&cert_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(load_existing_cert(&root, "n1").unwrap().is_some());
+        drop(std::fs::remove_dir_all(&root));
     }
 
     #[cfg(unix)]

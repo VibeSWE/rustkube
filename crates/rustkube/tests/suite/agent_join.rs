@@ -6,10 +6,14 @@
 //! Lease-age readiness, Node / Pod / Service / EndpointSlice propagation
 //! (by the server's production EndpointSlice controller), and the
 //! `rk-proxy` Service dataplane of both workers driving a real loopback TCP
-//! forwarder. With `RK_REQUIRE_NETNS=1` (run under `unshare -Urn`), a real
-//! Linux dataplane test wires two Pod network namespaces over veth pairs
-//! and sends HTTP Pod -> Pod IP and Pod -> ClusterIP through the kernel
-//! `nf_tables` DNAT rules `rk-proxy` programs.
+//! forwarder; crash-safe (resumable) enrollment and durable node-identity
+//! claims (ownership epochs, claims for every issuance, backfill before GC).
+//! With `RK_REQUIRE_NETNS=1` (run under `unshare -Urnm`), a real Linux
+//! dataplane test builds two ROUTED worker network namespaces (each with
+//! its own Pod netns behind a veth, joined by an inter-worker veth link
+//! with static routes) and sends HTTP Pod -> Pod IP and Pod -> ClusterIP
+//! across the workers through the kernel `nf_tables` DNAT rules each
+//! worker's `rk-proxy` programs in its own netns.
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
 
@@ -46,7 +50,7 @@ use rk_client_api::{
 use rk_client_remote::{RemoteClient, RemoteClientConfig};
 use rk_controller_manager::csr::{
     CLAIM_NAMESPACE, ClaimOutcome, CsrControllerConfig, NodeClaim, REASON_NODE_IDENTITY_CLAIMED,
-    acquire_claim, claim_name, gc_due, reconcile_csr_at,
+    acquire_claim, claim_name, collect_csr_at, gc_due, reconcile_csr_at,
 };
 use rk_controller_manager::resource::Kube;
 use rk_proxy::rk_proxy_model::Protocol;
@@ -55,10 +59,11 @@ use rk_proxy::rk_proxy_nft::{
     SetElemData, encode_svc_key_v4,
 };
 use rustkube::agent::{
-    AgentConfig, AgentHandle, AgentProxy, AgentRuntime, BootstrapSource,
-    request_node_client_certificate, start_agent, write_client_cert,
+    AgentConfig, AgentHandle, AgentProxy, AgentRuntime, BootstrapSource, PENDING_ENROLLMENT_FILE,
+    PendingEnrollment, inspect_client_cert, request_node_client_certificate, start_agent,
+    submit_enrollment, write_client_cert,
 };
-use rustkube_server_single::{AgentJoin, ServerConfig, SingleNodeServer};
+use rustkube_server_single::{AgentJoin, ServerConfig, ServerHandle, SingleNodeServer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
@@ -74,9 +79,13 @@ fn ctx() -> RequestContext {
     RequestContext::new(Identity::default())
 }
 
+/// A fresh per-test directory under `RK_TEST_TMPDIR` (when the test binary
+/// runs away from its build tree, e.g. copied into a private user + network
+/// namespace) or `CARGO_TARGET_TMPDIR`.
 fn test_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("rustkube-agent-{name}-{}", std::process::id()));
+    let base = std::env::var_os("RK_TEST_TMPDIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
+    let d = base.join(format!("rustkube-agent-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&d));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -1199,6 +1208,141 @@ async fn bootstrap_tokens_cannot_claim_existing_nodes_and_renewal_needs_no_token
     server.shutdown().await.unwrap();
 }
 
+/// The issued certificate PEM of CSR `name`, once issued.
+async fn issued_pem(admin: &RemoteClient, name: &str) -> Option<String> {
+    let c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
+        .await
+        .ok()?;
+    let pem = c.0.status.certificate.filter(|c| !c.is_empty())?;
+    String::from_utf8(pem).ok()
+}
+
+/// The agent "crashed" after persisting + submitting its enrollment
+/// ([`submit_enrollment`]) and before installing the issued certificate.
+async fn crash_after_submit(boot: &RemoteClient, cfg: &AgentConfig) -> PendingEnrollment {
+    let pending = Box::pin(submit_enrollment(
+        boot,
+        &cfg.data_dir,
+        &cfg.node_name,
+        cfg.cert_expiration,
+    ))
+    .await
+    .unwrap();
+    let pki = cfg.data_dir.join("pki");
+    assert!(pki.join(PENDING_ENROLLMENT_FILE).exists());
+    assert!(!cfg.client_cert_path().exists());
+    pending
+}
+
+/// R3 P1-1: the pending enrollment (CSR name + request + key) is persisted
+/// BEFORE submission. An agent that crashes after its CSR was accepted —
+/// before it saved the issued certificate — resumes the EXACT pending CSR
+/// on restart and installs its certificate (a new key would be refused by
+/// the node-identity claim, i.e. locked out); the pending file is cleared
+/// only after the install. A pending CSR that vanished meanwhile (CSR GC)
+/// is re-submitted under the same name with the SAME key and recognised as
+/// the claim's owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_enrollment_resumes_the_exact_pending_csr_after_restart() {
+    let dir = test_dir("resume");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let boot = bootstrap_client(&url, &ca, TOKEN);
+
+    // (a) Issued while the agent was down.
+    let cfg = agent_config(&url, &ca, "node-r", &dir, "10.244.5.0/24", 0.7);
+    let pending = Box::pin(crash_after_submit(&boot, &cfg)).await;
+    let pem = eventually("pending CSR issued", WAIT, || {
+        issued_pem(&admin, &pending.csr_name)
+    })
+    .await;
+    // Without the persisted key the node would be locked out: a NEW key
+    // for node-r is refused by the claim the pending CSR holds.
+    let err = Box::pin(request_node_client_certificate(&boot, "node-r", None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("NodeIdentityAlreadyClaimed"), "{err}");
+    // Restart: the agent resumes the pending CSR and installs ITS cert.
+    let r = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    let issued = inspect_client_cert(&pem, "node-r").unwrap();
+    assert_eq!(
+        r.rotation().current().unwrap().serial_hex,
+        issued.serial_hex
+    );
+    let on_disk = std::fs::read_to_string(cfg.client_cert_path()).unwrap();
+    assert!(on_disk.starts_with(pem.trim_end()) && on_disk.contains(pending.key_pem.trim()));
+    assert!(
+        !cfg.data_dir
+            .join("pki")
+            .join(PENDING_ENROLLMENT_FILE)
+            .exists()
+    );
+    eventually("node-r Ready", WAIT, || node_ready(&admin, "node-r")).await;
+    let claim = claim_of(&admin, "node-r").await.unwrap();
+    assert_eq!(
+        claim.csr_uid,
+        csr_named(&admin, &pending.csr_name).await.metadata.uid
+    );
+    assert!(r.shutdown().await.is_none());
+
+    // (b) The issued pending CSR was garbage-collected while the agent was
+    //     down: it is re-created under the same name with the same key and
+    //     the claim recognises the key's owner.
+    let cfg = agent_config(&url, &ca, "node-g", &dir, "10.244.6.0/24", 0.7);
+    let pending = Box::pin(crash_after_submit(&boot, &cfg)).await;
+    let first_uid = eventually("pending CSR issued", WAIT, || async {
+        issued_pem(&admin, &pending.csr_name).await?;
+        Some(csr_named(&admin, &pending.csr_name).await.metadata.uid)
+    })
+    .await;
+    admin
+        .delete(
+            &ctx(),
+            &ObjectRef::new(
+                Kube::<CertificateSigningRequest>::gvr(),
+                NamespaceScope::Cluster,
+                &pending.csr_name,
+            ),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let g = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    let again = csr_named(&admin, &pending.csr_name).await;
+    assert_ne!(again.metadata.uid, first_uid, "re-created");
+    assert_eq!(
+        again.spec.request.as_deref(),
+        Some(pending.csr_pem.as_bytes())
+    );
+    let pem = String::from_utf8(again.status.certificate.unwrap()).unwrap();
+    assert_eq!(
+        g.rotation().current().unwrap().serial_hex,
+        inspect_client_cert(&pem, "node-g").unwrap().serial_hex
+    );
+    assert!(
+        !cfg.data_dir
+            .join("pki")
+            .join(PENDING_ENROLLMENT_FILE)
+            .exists()
+    );
+    assert_eq!(
+        claim_of(&admin, "node-g").await.unwrap().csr_uid,
+        again.metadata.uid
+    );
+    eventually("node-g Ready", WAIT, || node_ready(&admin, "node-g")).await;
+    assert!(g.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}
+
 async fn csrs_by(admin: &RemoteClient, user: &str) -> usize {
     admin
         .list_typed::<Kube<CertificateSigningRequest>>(
@@ -1314,27 +1458,21 @@ fn unix_now() -> i64 {
     .unwrap()
 }
 
-/// R2 P1-2 / P1-3: bootstrap node-identity claims are durable API objects
-/// created BEFORE approval. A reserved control-plane name is refused with
-/// no `Node` object; a request whose issuance was interrupted after
-/// approval keeps its claim (a competing CSR for the same name is Denied,
-/// its own retry issues idempotently); and the claim outlives the 1 h CSR
-/// garbage collection for the full credential validity, then expires.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bootstrap_identity_claims_are_durable_and_reserved_names_denied() {
-    let dir = test_dir("claims-durable");
-    // No `--enable-agent-join`: no background CSR controller races the
-    // reconciles this test drives step by step.
+/// A server WITHOUT `--enable-agent-join` (no background CSR controller
+/// races the reconciles a test drives step by step) where bootstrappers and
+/// nodes may create CSRs (upstream kubeadm's `system:node-bootstrapper`
+/// binding).
+async fn start_claims_server(name: &str) -> (PathBuf, ServerHandle, RemoteClient) {
+    let dir = test_dir(name);
     let mut config = ServerConfig::for_tests(dir.join("server"));
     config.node_name = "cp".to_owned();
     let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
     let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
-    let signer = server.pki().signing_ca().unwrap();
-    // Let bootstrappers create CSRs (upstream kubeadm's binding).
     let crb = br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding",
         "metadata":{"name":"test-node-bootstrapper"},
         "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:node-bootstrapper"},
-        "subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:bootstrappers"}]}"#;
+        "subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:bootstrappers"},
+                    {"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"}]}"#;
     admin
         .create(
             &ctx(),
@@ -1364,6 +1502,19 @@ async fn bootstrap_identity_claims_are_durable_and_reserved_names_denied() {
         .map(drop)
     })
     .await;
+    (dir, server, admin)
+}
+
+/// R2 P1-2 / P1-3: bootstrap node-identity claims are durable API objects
+/// created BEFORE approval. A reserved control-plane name is refused with
+/// no `Node` object; a request whose issuance was interrupted after
+/// approval keeps its claim (a competing CSR for the same name is Denied,
+/// its own retry issues idempotently); and the claim outlives the 1 h CSR
+/// garbage collection for the full credential validity, then expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_identity_claims_are_durable_and_reserved_names_denied() {
+    let (dir, server, admin) = Box::pin(start_claims_server("claims-durable")).await;
+    let signer = server.pki().signing_ca().unwrap();
     let now = unix_now();
 
     // P1-3: the agent-join server's own node name is reserved from the
@@ -1508,6 +1659,302 @@ async fn bootstrap_identity_claims_are_durable_and_reserved_names_denied() {
     server.shutdown().await.unwrap();
 }
 
+/// `system:node:<node>` (group `system:nodes`), as a self-renewing node.
+fn as_node(node: &str) -> RequestContext {
+    let mut id = Identity::new(format!("system:node:{node}"));
+    id.groups = vec!["system:nodes".to_owned(), "system:authenticated".to_owned()];
+    ctx().with_impersonate(id)
+}
+
+/// Creates a kubelet client CSR `name` for `node` as the caller of `rctx`.
+async fn create_csr_as(
+    admin: &RemoteClient,
+    rctx: &RequestContext,
+    name: &str,
+    node: &str,
+) -> (Kube<CertificateSigningRequest>, rk_authn::GeneratedCsr) {
+    let g = generate_node_client_csr(node).unwrap();
+    let mut csr = CertificateSigningRequest::default();
+    csr.metadata.name = name.to_owned();
+    csr.spec = CertificateSigningRequestSpec {
+        request: Some(g.csr_pem.clone().into_bytes()),
+        signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+        usages: vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::CLIENT_AUTH.to_owned(),
+        ],
+        ..CertificateSigningRequestSpec::default()
+    };
+    let created = Box::pin(admin.create_typed(rctx, &Kube::new(csr), &CreateOptions::default()))
+        .await
+        .unwrap();
+    (created, g)
+}
+
+/// An operator (cluster-admin) approves CSR `name`.
+async fn approve(admin: &RemoteClient, name: &str) {
+    let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
+        .await
+        .unwrap();
+    c.0.status
+        .conditions
+        .push(rk_api_certificates::CertificateSigningRequestCondition {
+            type_: "Approved".to_owned(),
+            status: "True".to_owned(),
+            reason: "OperatorApproved".to_owned(),
+            message: "approved by an operator".to_owned(),
+            ..rk_api_certificates::CertificateSigningRequestCondition::default()
+        });
+    admin
+        .update_subresource_typed(
+            &ctx(),
+            &ObjectRef::new(
+                Kube::<CertificateSigningRequest>::gvr(),
+                NamespaceScope::Cluster,
+                name,
+            ),
+            &Subresource::Custom("approval".to_owned()),
+            &c,
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// An R2-era issued CSR: approved and issued (valid `validity_secs`)
+/// WITHOUT any node-identity claim being recorded.
+async fn legacy_issued_csr(
+    admin: &RemoteClient,
+    signer: &rk_authn::ClusterCa,
+    name: &str,
+    node: &str,
+    validity_secs: u64,
+) -> CertificateSigningRequest {
+    let (_, g) = Box::pin(create_csr_as(admin, &ctx(), name, node)).await;
+    approve(admin, name).await;
+    let issued = signer
+        .sign_public_key(
+            &LeafCertSpec::client(
+                format!("system:node:{node}"),
+                vec!["system:nodes".to_owned()],
+            )
+            .with_validity_secs(validity_secs),
+            &g.public_key,
+            &SystemClock,
+        )
+        .unwrap();
+    let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
+        .await
+        .unwrap();
+    c.0.status.certificate = Some(issued.cert_pem.into_bytes());
+    admin
+        .update_status(&ctx(), &c, &UpdateOptions::default())
+        .await
+        .unwrap();
+    csr_named(admin, name).await
+}
+
+fn assert_denied_claimed(c: &CertificateSigningRequest, type_: &str) {
+    assert_eq!(
+        condition(c, type_),
+        Some(REASON_NODE_IDENTITY_CLAIMED),
+        "{}: {:?}",
+        c.metadata.name,
+        c.status.conditions
+    );
+    assert!(c.status.certificate.is_none(), "{}", c.metadata.name);
+}
+
+/// R3 P1-2: every claim records its ownership period (`claimedAt`,
+/// `ownerGeneration`). Worker 1 queues self-renewals under period 1; its
+/// claim expires and worker 2 bootstraps the SAME node name (period 2,
+/// new `claimedAt` / `csrUid`). Worker 1's queued renewals are then
+/// processed and MUST NOT be issued (pending: `Denied`; already approved:
+/// `Failed`), so only worker 2 holds valid credentials for the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_self_renewal_after_claim_takeover_is_denied() {
+    let (_dir, server, admin) = Box::pin(start_claims_server("claims-epoch")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(3600),
+        ..CsrControllerConfig::default()
+    };
+    let now = unix_now();
+
+    // Worker 1 bootstraps node-s: ownership period 1.
+    let w1 = Box::pin(create_bootstrap_csr(&admin, "w1-boot", "node-s")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "w1-boot", now).await);
+    let w1_boot = csr_named(&admin, "w1-boot").await;
+    assert!(w1_boot.status.certificate.is_some());
+    let claim1 = claim_of(&admin, "node-s").await.unwrap();
+    assert_eq!(claim1.csr_uid, w1.0.metadata.uid);
+    assert_eq!((claim1.claimed_at, claim1.owner_generation), (now, 1));
+    assert!(claim1.expires_at >= cert_not_after(&w1_boot));
+
+    // Worker 1 queues two self-renewals under period 1 (one stays pending,
+    // one is approved but not yet signed).
+    let (pending, _) = Box::pin(create_csr_as(
+        &admin,
+        &as_node("node-s"),
+        "w1-renew",
+        "node-s",
+    ))
+    .await;
+    assert_eq!(pending.0.spec.username, "system:node:node-s");
+    Box::pin(create_csr_as(
+        &admin,
+        &as_node("node-s"),
+        "w1-renew-approved",
+        "node-s",
+    ))
+    .await;
+    approve(&admin, "w1-renew-approved").await;
+
+    // Claim 1 expires (worker 1's certificate expired); GC removes its CSR
+    // (after confirming the claim) and no Node object exists.
+    let t2 = claim1.expires_at + 1;
+    assert!(collect_csr_at(&admin, &ctx(), &cfg, &w1_boot, t2).await);
+
+    // Worker 2 bootstraps node-s: takeover, ownership period 2 at t2.
+    let w2 = Box::pin(create_bootstrap_csr(&admin, "w2-boot", "node-s")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "w2-boot", t2).await);
+    assert!(
+        csr_named(&admin, "w2-boot")
+            .await
+            .status
+            .certificate
+            .is_some()
+    );
+    let claim2 = claim_of(&admin, "node-s").await.unwrap();
+    assert_eq!(claim2.csr_uid, w2.0.metadata.uid);
+    assert_eq!((claim2.claimed_at, claim2.owner_generation), (t2, 2));
+
+    // Worker 1's queued renewals are processed now: never issued.
+    assert!(reconcile(&admin, &signer, &cfg, "w1-renew", t2).await);
+    assert_denied_claimed(&csr_named(&admin, "w1-renew").await, "Denied");
+    assert!(reconcile(&admin, &signer, &cfg, "w1-renew-approved", t2).await);
+    assert_denied_claimed(&csr_named(&admin, "w1-renew-approved").await, "Failed");
+    // The claim still belongs to worker 2's ownership period.
+    assert_eq!(claim_of(&admin, "node-s").await.unwrap(), claim2);
+    server.shutdown().await.unwrap();
+}
+
+/// R3 P1-3: EVERY issued `kube-apiserver-client-kubelet` certificate is
+/// covered by a durable claim, independent of CSR GC: (a) an
+/// operator-approved manual request (requester neither the node nor a
+/// bootstrapper) creates the claim before its certificate is published,
+/// so after the 1 h GC (no Node) a competing bootstrap is still `Denied`;
+/// (b) an R2-era issued request WITHOUT a claim gets it backfilled before
+/// GC deletes it (and on reconcile), while an already expired one needs
+/// none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_issued_kubelet_client_cert_is_claimed_and_backfilled_before_gc() {
+    let (_dir, server, admin) = Box::pin(start_claims_server("claims-all")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(4 * 3600),
+        ..CsrControllerConfig::default()
+    };
+    let now = unix_now();
+
+    // (a) Manual, operator-approved request.
+    let (m, _) = Box::pin(create_csr_as(&admin, &ctx(), "manual-m", "node-m")).await;
+    assert!(
+        !m.0.spec
+            .groups
+            .iter()
+            .any(|g| g == "system:bootstrappers" || g == "system:nodes")
+    );
+    assert!(reconcile(&admin, &signer, &cfg, "manual-m", now).await);
+    assert!(condition(&csr_named(&admin, "manual-m").await, "Approved").is_none());
+    approve(&admin, "manual-m").await;
+    assert!(reconcile(&admin, &signer, &cfg, "manual-m", now).await);
+    let manual = csr_named(&admin, "manual-m").await;
+    let not_after = cert_not_after(&manual);
+    let claim = claim_of(&admin, "node-m")
+        .await
+        .expect("an operator-approved issuance must claim the node");
+    assert_eq!(claim.csr_uid, m.0.metadata.uid);
+    assert_eq!((claim.claimed_at, claim.owner_generation), (now, 1));
+    assert!(claim.expires_at >= not_after);
+    let gc_at = manual.metadata.creation_timestamp.unix_seconds() + 3600;
+    assert!(collect_csr_at(&admin, &ctx(), &cfg, &manual, gc_at).await);
+    assert!(
+        get::<Kube<CertificateSigningRequest>>(&admin, None, "manual-m")
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert!(
+        get::<Kube<Node>>(&admin, None, "node-m")
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    Box::pin(create_bootstrap_csr(&admin, "boot-m", "node-m")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "boot-m", gc_at + 1).await);
+    assert_denied_claimed(&csr_named(&admin, "boot-m").await, "Denied");
+
+    // (b) R2-era issued requests with NO claim.
+    let legacy = Box::pin(legacy_issued_csr(
+        &admin,
+        &signer,
+        "legacy-gc",
+        "node-l",
+        2 * 3600,
+    ))
+    .await;
+    let rec = Box::pin(legacy_issued_csr(
+        &admin,
+        &signer,
+        "legacy-rec",
+        "node-k",
+        2 * 3600,
+    ))
+    .await;
+    let old = Box::pin(legacy_issued_csr(
+        &admin,
+        &signer,
+        "legacy-old",
+        "node-o",
+        600,
+    ))
+    .await;
+    for node in ["node-l", "node-k", "node-o"] {
+        assert_eq!(claim_of(&admin, node).await, None, "{node}");
+    }
+    // GC backfills the claim BEFORE it deletes the request.
+    let not_after = cert_not_after(&legacy);
+    let gc_at = legacy.metadata.creation_timestamp.unix_seconds() + 3600;
+    assert!(gc_at < not_after);
+    assert!(collect_csr_at(&admin, &ctx(), &cfg, &legacy, gc_at).await);
+    let claim = claim_of(&admin, "node-l")
+        .await
+        .expect("GC must backfill the claim of a still-valid certificate");
+    assert_eq!(claim.csr_uid, legacy.metadata.uid);
+    assert!(claim.expires_at >= not_after);
+    assert!(
+        get::<Kube<CertificateSigningRequest>>(&admin, None, "legacy-gc")
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    Box::pin(create_bootstrap_csr(&admin, "boot-l", "node-l")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "boot-l", gc_at + 1).await);
+    assert_denied_claimed(&csr_named(&admin, "boot-l").await, "Denied");
+    // A reconcile of an already issued request backfills too.
+    assert!(reconcile(&admin, &signer, &cfg, "legacy-rec", now).await);
+    let claim = claim_of(&admin, "node-k").await.unwrap();
+    assert_eq!(claim.csr_uid, rec.metadata.uid);
+    assert!(claim.expires_at >= cert_not_after(&rec));
+    // An expired certificate (past notAfter + slack) needs no claim.
+    let expired_at =
+        (cert_not_after(&old) + 300).max(old.metadata.creation_timestamp.unix_seconds() + 3600);
+    assert!(collect_csr_at(&admin, &ctx(), &cfg, &old, expired_at).await);
+    assert_eq!(claim_of(&admin, "node-o").await, None);
+    server.shutdown().await.unwrap();
+}
+
 // --- Real Linux dataplane (network namespaces + kernel nf_tables) --------
 
 fn env_truthy(key: &str) -> bool {
@@ -1571,14 +2018,14 @@ fn require_netns(test: &str) -> bool {
     }
 }
 
-/// A Pod network namespace held open by a `sleep` child, wired to the node
-/// namespace over a veth pair (`<host_if>` <-> `eth0`).
-struct PodNetns {
+/// A network namespace (a worker node's or a Pod's) held open by a
+/// `sleep` child of `unshare -n`.
+struct Netns {
     holder: std::process::Child,
     pid: String,
 }
 
-impl PodNetns {
+impl Netns {
     fn new() -> Self {
         let holder = std::process::Command::new("unshare")
             .args(["-n", "sleep", "3600"])
@@ -1589,48 +2036,66 @@ impl PodNetns {
         let path = format!("/proc/{pid}/ns/net");
         let deadline = Instant::now() + WAIT;
         while std::fs::read_link(&path).ok().is_none_or(|p| p == own) {
-            assert!(Instant::now() < deadline, "pod netns never appeared");
+            assert!(Instant::now() < deadline, "netns never appeared");
             std::thread::sleep(Duration::from_millis(10));
         }
-        Self { holder, pid }
+        let ns = Self { holder, pid };
+        ns.ip(&["link", "set", "lo", "up"]);
+        ns
     }
 
     fn path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/{}/ns/net", self.pid))
     }
 
-    fn ip(&self, args: &[&str]) -> String {
-        let mut cmd = vec!["nsenter", "-t", self.pid.as_str(), "-n", "ip"];
+    /// Runs `args` inside this network namespace.
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let mut cmd = vec!["nsenter", "-t", self.pid.as_str(), "-n"];
         cmd.extend_from_slice(args);
-        must(&cmd)
+        sh(&cmd)
     }
 
-    /// `eth0` = `pod_ip/24` with the default route via `gw` (`host_if` in
-    /// the node namespace).
-    fn wire(&self, host_if: &str, pod_ip: Ipv4Addr, gw: Ipv4Addr) {
-        must(&[
-            "ip",
+    fn ip(&self, args: &[&str]) -> String {
+        let mut cmd = vec!["ip"];
+        cmd.extend_from_slice(args);
+        self.run(&cmd).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A router: IPv4 forwarding on, reverse-path filtering off.
+    fn make_router(&self) {
+        self.run(&[
+            "sh",
+            "-c",
+            "echo 1 > /proc/sys/net/ipv4/ip_forward && \
+             echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter && \
+             echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter",
+        ])
+        .unwrap();
+    }
+
+    /// A veth pair `here_if` (`here_cidr`, in `self`) <-> `there_if`
+    /// (`there_cidr`, in `there`).
+    fn veth(&self, here_if: &str, here_cidr: &str, there: &Self, there_if: &str, there_cidr: &str) {
+        self.ip(&[
             "link",
             "add",
-            host_if,
+            here_if,
             "type",
             "veth",
             "peer",
             "name",
-            "eth0",
+            there_if,
             "netns",
-            self.pid.as_str(),
+            there.pid.as_str(),
         ]);
-        must(&["ip", "addr", "add", &format!("{gw}/24"), "dev", host_if]);
-        must(&["ip", "link", "set", host_if, "up"]);
-        self.ip(&["link", "set", "lo", "up"]);
-        self.ip(&["addr", "add", &format!("{pod_ip}/24"), "dev", "eth0"]);
-        self.ip(&["link", "set", "eth0", "up"]);
-        self.ip(&["route", "add", "default", "via", &gw.to_string()]);
+        self.ip(&["addr", "add", here_cidr, "dev", here_if]);
+        self.ip(&["link", "set", here_if, "up"]);
+        there.ip(&["addr", "add", there_cidr, "dev", there_if]);
+        there.ip(&["link", "set", there_if, "up"]);
     }
 }
 
-impl Drop for PodNetns {
+impl Drop for Netns {
     fn drop(&mut self) {
         drop(self.holder.kill());
         drop(self.holder.wait());
@@ -1693,20 +2158,72 @@ fn http_get_from_netns(netns: &Path, to: SocketAddrV4) -> Result<(u16, String), 
     .map_err(|e| e.to_string())
 }
 
-/// R2 P1-6: two real Pod network namespaces (`pod-a` on node-a, `pod-b`
-/// on node-b) routed through the node namespace over veth pairs, carrying
-/// each Pod's ACTUAL Pod IP. `pod-a` reaches `pod-b` over HTTP (a) at its
-/// Pod IP and (b) at the Service's ACTUAL ClusterIP, DNAT-ed by the kernel
-/// `nf_tables` rules node-a's `rk-proxy` programmed (`AgentProxy::Nftables`)
-/// from the EndpointSlices of the server's production controller.
+/// `GET` from `from` to `to` until `200 <want>` (`Ok`), or the last
+/// result once `timeout` elapsed (`Err`).
+async fn get_until_200(
+    from: &Path,
+    to: SocketAddrV4,
+    want: &str,
+    timeout: Duration,
+) -> Result<(), Result<(u16, String), String>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let p = from.to_path_buf();
+        let got = tokio::task::spawn_blocking(move || http_get_from_netns(&p, to))
+            .await
+            .unwrap();
+        if got == Ok((200, want.to_owned())) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(got);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One `GET` from `from` to `to` (blocking pool).
+async fn get_once(from: &Path, to: SocketAddrV4) -> Result<(u16, String), String> {
+    let p = from.to_path_buf();
+    tokio::task::spawn_blocking(move || http_get_from_netns(&p, to))
+        .await
+        .unwrap()
+}
+
+/// R3 P1-4: a ROUTED two-worker topology of four real network namespaces:
+///
+/// ```text
+/// pod-a-netns 10.244.1.2/24 --veth-- 10.244.1.1/24 node-a-netns 172.30.0.1/30
+///                                                        |  inter-worker veth
+/// pod-b-netns 10.244.2.2/24 --veth-- 10.244.2.1/24 node-b-netns 172.30.0.2/30
+/// ```
+///
+/// Each Pod netns is attached ONLY to its own worker's netns; the workers
+/// are connected only by the dedicated inter-worker link with static routes
+/// (`10.244.2.0/24 via 172.30.0.2` on node-a, `10.244.1.0/24 via
+/// 172.30.0.1` on node-b) and IPv4 forwarding. Each agent's `rk-proxy`
+/// programs the KERNEL `nf_tables` of its own worker netns
+/// (`AgentProxy::NftablesInNetns`) from the EndpointSlices of the server's
+/// production controller. `pod-a` reaches `pod-b` over HTTP (a) at its Pod
+/// IP and (b) at the Service's ClusterIP, DNAT-ed in node-a-netns, both
+/// across node-a -> node-b. Removing node-a's inter-worker route makes BOTH
+/// fail (the traffic really crossed that link); restoring it heals both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_netns_pod_to_pod_ip_and_cluster_ip_via_kernel_nftables() {
     const TEST: &str = "real_netns_pod_to_pod_ip_and_cluster_ip_via_kernel_nftables";
+    const ROUTE_A_TO_B: [&str; 5] = ["route", "add", "10.244.2.0/24", "via", "172.30.0.2"];
     if !require_netns(TEST) {
         return;
     }
     must(&["ip", "link", "set", "lo", "up"]);
-    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+
+    // The two worker network namespaces and their routed inter-worker link.
+    let (node_a, node_b) = (Netns::new(), Netns::new());
+    node_a.make_router();
+    node_b.make_router();
+    node_a.veth("rk-ab", "172.30.0.1/30", &node_b, "rk-ba", "172.30.0.2/30");
+    node_a.ip(&ROUTE_A_TO_B);
+    node_b.ip(&["route", "add", "10.244.1.0/24", "via", "172.30.0.1"]);
 
     let dir = test_dir("netns");
     let server = Box::pin(SingleNodeServer::start(join_config(
@@ -1719,13 +2236,12 @@ async fn real_netns_pod_to_pod_ip_and_cluster_ip_via_kernel_nftables() {
     std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
     let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
     let url = server.server_url().to_owned();
-    // node-a programs the node namespace's kernel nf_tables; node-b (same
-    // namespace in this test) keeps an in-memory backend.
+    // Each worker's rk-proxy programs the kernel nf_tables of ITS netns.
     let mut cfg_a = agent_config(&url, &ca, "node-a", &dir, "10.244.1.0/24", 0.7);
-    cfg_a.proxy = AgentProxy::Nftables;
+    cfg_a.proxy = AgentProxy::NftablesInNetns(node_a.path());
     let a = Box::pin(start_agent(cfg_a)).await.unwrap();
     let mut cfg_b = agent_config(&url, &ca, "node-b", &dir, "10.244.2.0/24", 0.7);
-    cfg_b.proxy = AgentProxy::Fake(Arc::new(FakeNftBackend::new()));
+    cfg_b.proxy = AgentProxy::NftablesInNetns(node_b.path());
     let b = Box::pin(start_agent(cfg_b)).await.unwrap();
     for node in ["node-a", "node-b"] {
         eventually(&format!("{node} Ready"), WAIT, || node_ready(&admin, node)).await;
@@ -1758,60 +2274,117 @@ async fn real_netns_pod_to_pod_ip_and_cluster_ip_via_kernel_nftables() {
     let pa = eventually("pod-a Running", WAIT, || running_on(&admin, "pod-a")).await;
     let pb = eventually("pod-b Running", WAIT, || running_on(&admin, "pod-b")).await;
     let (ip_a, ip_b) = (*pod_ip(&pa, 8080).ip(), *pod_ip(&pb, 8080).ip());
+    assert_eq!(
+        (ip_a, ip_b),
+        (Ipv4Addr::new(10, 244, 1, 2), Ipv4Addr::new(10, 244, 2, 2))
+    );
     let vip = Box::pin(create_service(&admin, "web-b", ("pod", "pod-b"))).await;
     eprintln!("{TEST}: pod-a {ip_a}, pod-b {ip_b}, Service web-b ClusterIP {vip}");
 
-    // The real network: node namespace <-> veth <-> Pod namespaces.
-    let (ns_a, ns_b) = (PodNetns::new(), PodNetns::new());
-    ns_a.wire("rkveth-a", ip_a, Ipv4Addr::new(10, 244, 1, 1));
-    ns_b.wire("rkveth-b", ip_b, Ipv4Addr::new(10, 244, 2, 1));
-    serve_in_netns(&ns_b.path(), SocketAddrV4::new(ip_b, 8080), "pod-b");
+    // Each Pod netns hangs off ONLY its own worker netns.
+    let (pod_a, pod_b) = (Netns::new(), Netns::new());
+    node_a.veth(
+        "rk-pa",
+        "10.244.1.1/24",
+        &pod_a,
+        "eth0",
+        &format!("{ip_a}/24"),
+    );
+    pod_a.ip(&["route", "add", "default", "via", "10.244.1.1"]);
+    node_b.veth(
+        "rk-pb",
+        "10.244.2.1/24",
+        &pod_b,
+        "eth0",
+        &format!("{ip_b}/24"),
+    );
+    pod_b.ip(&["route", "add", "default", "via", "10.244.2.1"]);
+    serve_in_netns(&pod_b.path(), SocketAddrV4::new(ip_b, 8080), "pod-b");
+    eprintln!(
+        "{TEST}: node-a-netns routes:\n{}node-b-netns routes:\n{}",
+        node_a.ip(&["-4", "route", "show"]),
+        node_b.ip(&["-4", "route", "show"])
+    );
 
-    // (a) Pod A -> Pod B at its actual Pod IP.
+    // (1) Pod A -> Pod B at its Pod IP: node-a -> node-b -> pod-b.
     let direct = SocketAddrV4::new(ip_b, 8080);
+    let from_a = pod_a.path();
     assert_eq!(
-        http_get_from_netns(&ns_a.path(), direct),
-        Ok((200, "pod-b".to_owned())),
+        get_until_200(&from_a, direct, "pod-b", WAIT).await,
+        Ok(()),
         "pod-a -> pod-b Pod IP"
     );
 
-    // (b) Pod A -> ClusterIP -> kernel DNAT (node-a's rk-proxy) -> Pod B.
-    let proxy = a.proxy().unwrap();
-    assert!(
-        tokio::time::timeout(WAIT, proxy.wait_synced())
-            .await
-            .unwrap(),
-        "node-a proxy must sync"
-    );
-    let ns_a_path = ns_a.path();
-    let mut last = Err(String::new());
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
-        let p = ns_a_path.clone();
-        last = tokio::task::spawn_blocking(move || http_get_from_netns(&p, vip))
-            .await
-            .unwrap();
-        if last == Ok((200, "pod-b".to_owned())) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    // (2) Pod A -> ClusterIP: kernel DNAT in node-a-netns (node-a's
+    //     rk-proxy), then routed node-a -> node-b -> pod-b.
+    for (name, agent) in [("node-a", &a), ("node-b", &b)] {
+        assert!(
+            tokio::time::timeout(WAIT, agent.proxy().unwrap().wait_synced())
+                .await
+                .unwrap(),
+            "{name} proxy must sync"
+        );
     }
-    let ruleset = must(&["nft", "list", "ruleset"]);
+    let via_vip = get_until_200(&from_a, vip, "pod-b", WAIT).await;
+    let ruleset_a = node_a.run(&["nft", "list", "ruleset"]).unwrap();
     assert_eq!(
-        last,
-        Ok((200, "pod-b".to_owned())),
-        "pod-a -> ClusterIP {vip} -> pod-b; kernel ruleset:\n{ruleset}"
+        via_vip,
+        Ok(()),
+        "pod-a -> ClusterIP {vip} -> pod-b; node-a-netns kernel ruleset:\n{ruleset_a}"
+    );
+    let table = format!("table inet {RUSTKUBE_TABLE}");
+    assert!(
+        ruleset_a.contains(&table),
+        "node-a's rk-proxy must have programmed node-a-netns' KERNEL nf_tables:\n{ruleset_a}"
     );
     assert!(
-        ruleset.contains(&format!("table inet {RUSTKUBE_TABLE}")),
-        "rk-proxy must have programmed the KERNEL nf_tables table:\n{ruleset}"
+        node_b
+            .run(&["nft", "list", "ruleset"])
+            .unwrap()
+            .contains(&table),
+        "node-b's rk-proxy programs node-b-netns"
+    );
+    assert!(
+        !must(&["nft", "list", "ruleset"]).contains(&table),
+        "the control-plane / test namespace carries no dataplane rules"
     );
     eprintln!(
-        "{TEST}: HTTP 200 from pod-b via Pod IP {direct} and via ClusterIP {vip} (kernel DNAT)"
+        "{TEST}: HTTP 200 from pod-b via Pod IP {direct} and via ClusterIP {vip} \
+         (kernel DNAT in node-a-netns), routed node-a-netns -> node-b-netns"
     );
 
-    drop((ns_a, ns_b));
+    // (3) Negative proof: without node-a's inter-worker route BOTH fail ...
+    node_a.ip(&["route", "del", "10.244.2.0/24", "via", "172.30.0.2"]);
+    let (no_route_ip, no_route_vip) = (
+        get_once(&from_a, direct).await,
+        get_once(&from_a, vip).await,
+    );
+    eprintln!(
+        "{TEST}: inter-worker route removed: Pod IP -> {no_route_ip:?}; ClusterIP -> \
+         {no_route_vip:?}"
+    );
+    assert!(no_route_ip.is_err(), "Pod IP must fail without the route");
+    assert!(
+        no_route_vip.is_err(),
+        "ClusterIP must fail without the route"
+    );
+    // ... and restoring it heals both.
+    node_a.ip(&ROUTE_A_TO_B);
+    assert_eq!(
+        get_until_200(&from_a, direct, "pod-b", WAIT).await,
+        Ok(()),
+        "Pod IP after restoring the route"
+    );
+    assert_eq!(
+        get_until_200(&from_a, vip, "pod-b", WAIT).await,
+        Ok(()),
+        "ClusterIP after restoring the route"
+    );
+    eprintln!("{TEST}: inter-worker route restored: Pod IP and ClusterIP HTTP 200 again");
+
+    drop((pod_a, pod_b));
     assert!(a.shutdown().await.is_none());
     assert!(b.shutdown().await.is_none());
     server.shutdown().await.unwrap();
+    drop((node_a, node_b));
 }
