@@ -366,6 +366,86 @@ pub(crate) fn filter_node<E: NodeExtension>(
     filter_rest(cy, pre, (slot_idx, slot), node, None, diag, ext)
 }
 
+/// Upstream Filter status code of one node for the cycle's pod, as far as
+/// `DefaultPreemption` tells them apart (`fwk.Code`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FilterCode {
+    /// Every Filter plugin passed.
+    Success,
+    /// Rejected, but evicting pods from the node might help.
+    Unschedulable,
+    /// Rejected and no eviction on the node can change that.
+    UnschedulableAndUnresolvable,
+}
+
+/// Runs the same Filter pipeline as the scheduling cycle ([`filter_node`],
+/// including the nominated-pods pass) on one node and classifies the status
+/// of the first rejecting plugin exactly like upstream:
+///
+/// * `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity`,
+///   `VolumeBinding`, `DynamicResources`, a missing topology-spread label
+///   and unmatched pod-affinity rules are `UnschedulableAndUnresolvable`;
+/// * `NodePorts`, `Too many pods`, `NodeVolumeLimits`, spread skew and
+///   (existing-pod) anti-affinity are `Unschedulable`;
+/// * `NodeResourcesFit` is `UnschedulableAndUnresolvable` only when an
+///   insufficient resource is requested beyond the node's **allocatable**
+///   (`InsufficientResource.Unresolvable`), else `Unschedulable`.
+pub(crate) fn filter_node_code<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    (slot_idx, slot): (u32, &NodeSlot),
+    node: &NodeInfo,
+    ext: &mut E,
+) -> FilterCode {
+    let mut diag = Diagnosis::default();
+    if filter_node(cy, pre, (slot_idx, slot), node, &mut diag, ext) {
+        return FilterCode::Success;
+    }
+    let req = &cy.pod.requests;
+    let alloc = &node.allocatable;
+    let unresolvable = FailReason::ALL
+        .into_iter()
+        .filter(|r| diag.count(*r) > 0)
+        .any(|r| match r {
+            FailReason::NodeNameMismatch
+            | FailReason::NodeUnschedulable
+            | FailReason::UntoleratedTaint
+            | FailReason::NodeAffinityMismatch
+            | FailReason::SpreadMissingLabel
+            | FailReason::AffinityRulesNotMatch
+            | FailReason::VolumeNodeConflict
+            | FailReason::VolumeBindConflict
+            | FailReason::VolumeNotEnoughSpace
+            | FailReason::VolumePvNotExist
+            | FailReason::DraClaimNotFound
+            | FailReason::DraNodeMismatch
+            | FailReason::DraCannotAllocate
+            | FailReason::DraReservedForFull
+            | FailReason::DraClaimNotAvailable
+            | FailReason::DraClaimWriteUnsettled => true,
+            FailReason::InsufficientCpu => req.milli_cpu > alloc.milli_cpu,
+            FailReason::InsufficientMemory => req.memory > alloc.memory,
+            FailReason::InsufficientEphemeralStorage => {
+                req.ephemeral_storage > alloc.ephemeral_storage
+            }
+            FailReason::NodePortsConflict
+            | FailReason::TooManyPods
+            | FailReason::SpreadConstraintsNotMatch
+            | FailReason::AntiAffinityRulesNotMatch
+            | FailReason::ExistingAntiAffinityRulesNotMatch
+            | FailReason::MaxVolumeCountExceeded => false,
+        })
+        || req
+            .scalars
+            .iter()
+            .any(|&(name, q)| diag.scalar_count(name) > 0 && q > alloc.scalar(name));
+    if unresolvable {
+        FilterCode::UnschedulableAndUnresolvable
+    } else {
+        FilterCode::Unschedulable
+    }
+}
+
 /// `NodePorts` (nominees) + `NodeResourcesFit` + `PodTopologySpread` +
 /// `InterPodAffinity` for one pass.
 #[inline]

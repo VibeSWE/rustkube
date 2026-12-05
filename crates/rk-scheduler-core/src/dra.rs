@@ -39,8 +39,14 @@
 //!   records ([`DraState::record_persisted`]) that override the informer's
 //!   view of a claim (same UID) until it observes a `resourceVersion` at least
 //!   as new, or the claim's deletion, independently of the Pod bind outcome.
-//! * **Preemption**: with `removed_pod_uids`, claims consumed (or controller-
-//!   owned) exclusively by the removed victims release their devices.
+//! * **Preemption**: device occupancy is fixed for the whole scheduling
+//!   attempt, exactly like upstream (`GatherAllocatedState` runs once in
+//!   PreFilter and the plugin has no `PreFilterExtensions` / `RemovePod`).
+//!   Deleting a pod never deallocates a `ResourceClaim` by itself — a
+//!   standalone claim stays allocated, and a generated one only goes away
+//!   once the garbage collector deleted it — so the victim simulation never
+//!   treats a victim's devices as free (`removed_pod_uids` is accepted for
+//!   call-shape compatibility and has no effect).
 //! * The steady-state search ([`DraState::solve_node`] with a reused
 //!   [`DraScratch`] and [`DraUsage`]) performs zero heap allocations
 //!   (`tests/alloc.rs`); owned [`DraPodAllocationPlan`]s are materialized
@@ -1308,23 +1314,26 @@ impl DraState {
         Ok(out)
     }
 
-    /// Device occupancy of every claim (persisted, informer, assumed),
-    /// treating claims consumed / controller-owned only by
-    /// `removed_pod_uids` as released (preemption simulation).
+    /// Device occupancy of every claim (persisted, informer, assumed).
+    ///
+    /// Invariant: occupancy does not depend on which pods a preemption
+    /// simulation removes. `_removed_pod_uids` is kept for call-shape
+    /// compatibility only: evicting a pod does not release the allocation
+    /// of any claim it consumes or owns (upstream never frees devices
+    /// during `SelectVictimsOnNode`).
     #[must_use]
-    pub fn usage(&self, removed_pod_uids: &[&str]) -> DraUsage {
-        self.usage_for_pod(removed_pod_uids, &[])
+    pub fn usage(&self, _removed_pod_uids: &[&str]) -> DraUsage {
+        self.usage_for_pod(&[], &[])
     }
 
-    /// Like [`Self::usage`], but keeps claims in `keep_charged_claims` (the
-    /// incoming preemptor's own already-allocated claims) charged even if
-    /// their sole current consumer is in `removed_pod_uids`, preventing the
-    /// preemptor's unallocated claims from double-allocating its own devices.
+    /// Same as [`Self::usage`]: both arguments are kept for call-shape
+    /// compatibility and have no effect (every allocated claim stays
+    /// charged, so the preemptor's own allocated claims do too).
     #[must_use]
     pub fn usage_for_pod(
         &self,
-        removed_pod_uids: &[&str],
-        keep_charged_claims: &[String],
+        _removed_pod_uids: &[&str],
+        _keep_charged_claims: &[String],
     ) -> DraUsage {
         let n = self.inventory.devices.len();
         let mut usage = DraUsage {
@@ -1336,13 +1345,6 @@ impl DraState {
         keys.extend(self.persisted.keys().map(String::as_str));
         keys.extend(self.assumed.keys().map(String::as_str));
         for key in keys {
-            let keep = keep_charged_claims.iter().any(|k| k == key);
-            if !keep
-                && !removed_pod_uids.is_empty()
-                && self.claim_freed_by_removals(key, removed_pod_uids)
-            {
-                continue;
-            }
             let Some(alloc) = self.effective_allocation(key) else {
                 continue;
             };
@@ -1381,17 +1383,6 @@ impl DraState {
             }
         });
         usage
-    }
-
-    fn claim_freed_by_removals(&self, key: &str, removed_pod_uids: &[&str]) -> bool {
-        let reserved = self.effective_reserved_uids(key);
-        if !reserved.is_empty() {
-            return reserved.iter().all(|uid| removed_pod_uids.contains(uid));
-        }
-        self.claims
-            .get(key)
-            .and_then(|c| c.owner_pod_uid.as_deref())
-            .is_some_and(|owner| !owner.is_empty() && removed_pod_uids.contains(&owner))
     }
 
     /// `firstAvailable` preference of the alternative an already-allocated
@@ -1445,13 +1436,45 @@ impl DraState {
         Ok(())
     }
 
+    /// Appends to `out` the keys of the pod's already-allocated claims whose
+    /// allocation `nodeSelector` does not match `node_id` (not yet in `out`).
+    ///
+    /// Upstream Filter records exactly these as `unavailableClaims` of the
+    /// node it rejects; when the pod ends up unschedulable, PostFilter may
+    /// deallocate one that is reserved for nobody or only for this pod.
+    /// Cold path: only called for a node [`Self::solve_node`] rejected with
+    /// [`FailReason::DraNodeMismatch`].
+    pub fn allocated_claims_off_node(
+        &self,
+        snap: &ClusterSnapshot,
+        node_id: NodeId,
+        prefilter: &DraPodPreFilter,
+        out: &mut Vec<String>,
+    ) {
+        let Some(node) = snap.node_info(node_id) else {
+            return;
+        };
+        let interner = snap.interner();
+        for key in &prefilter.allocated_claims {
+            let off_node = self
+                .effective_allocation(key)
+                .and_then(|a| a.node_selector.as_deref())
+                .is_some_and(|terms| {
+                    !matches_node_selector_terms(terms, &node.labels, node.name, interner)
+                });
+            if off_node && !out.contains(key) {
+                out.push(key.clone());
+            }
+        }
+    }
+
     /// Searches an allocation for every unallocated claim of the pod on
     /// `node_id` (one backtracking search across claim boundaries), leaving
     /// the solution in `scratch` ([`DraScratch::solution`]). `usage` must
-    /// come from [`Self::usage`] of this state (computed for the same
-    /// `removed_pod_uids`, which is where the preemption simulation's removals
-    /// take effect) and `prefilter` from [`Self::prefilter_pod_at`]. Returns
-    /// the solution's `firstAvailable` rank.
+    /// come from [`Self::usage`] of this state and `prefilter` from
+    /// [`Self::prefilter_pod_at`]; `_removed_pod_uids` has no effect (a
+    /// preemption simulation never frees devices). Returns the solution's
+    /// `firstAvailable` rank.
     ///
     /// Zero heap allocations once `scratch` is warmed (same pod shape).
     ///

@@ -41,9 +41,10 @@ pub mod volume;
 
 pub use defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 pub use dra::{
-    DraCelEvaluator, DraClaimRecovery, DraClaimUpdate, DraControllerState, DraCycleResources,
-    DraEvent, DraFilter, DraInFlightWrite, DraKind, DraLogEntry, DraOptions, DraPreBindPlan,
-    DraRecoveryJob, DraRecoveryOutcome, DraWriteLog, POD_CLAIM_NAME_ANNOTATION,
+    CLAIM_WRITE_FENCE_ANNOTATION, DraCelEvaluator, DraClaimRecovery, DraClaimUpdate,
+    DraControllerState, DraCycleResources, DraDeallocation, DraEvent, DraFilter, DraInFlightWrite,
+    DraKind, DraLogEntry, DraOptions, DraPreBindPlan, DraRecoveryJob, DraRecoveryOutcome,
+    DraUnavailable, DraWriteLog, POD_CLAIM_NAME_ANNOTATION, STARTUP_FENCE_OWNER,
     allocation_from_api, allocation_to_api, bind_pod_dra, device_class_to_input, nanos_quantity,
     quantity_nanos, recover_claim, resource_claim_to_input, resource_slice_to_input,
     rollback_dra_claims,
@@ -65,11 +66,11 @@ pub use report::{
     pod_status_patch_with_nomination, report_is_current,
 };
 pub use scheduler::{
-    BindCompletion, BindOutcome, BindRequest, CycleOutcome, DRA_PREBIND_DISABLED, ErrorReport,
-    InvalidConfig, MAX_ASSUME_TTL, NomineeRef, PREBIND_CANCELLED, PreemptBasis, PreemptRequest,
-    PreemptionOptions, PreemptionResult, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
-    SchedulerOptions, UnschedulableReport, WatchConfirmedBind, prebind_and_bind,
-    prebind_and_bind_with_dra,
+    BindCheck, BindCompletion, BindEstablished, BindOutcome, BindRequest, CycleOutcome,
+    DRA_PREBIND_DISABLED, ErrorReport, InvalidConfig, MAX_ASSUME_TTL, NomineeRef,
+    PREBIND_CANCELLED, PreemptBasis, PreemptRequest, PreemptionOptions, PreemptionResult, RunStats,
+    Scheduler, SchedulerCore, SchedulerEvent, SchedulerOptions, UnschedulableReport,
+    WatchConfirmedBind, establish_bind, prebind_and_bind, prebind_and_bind_with_dra,
 };
 pub use translate::{
     DEFAULT_SCHEDULER_NAME, node_to_input, pdb_to_input, pod_key, pod_to_input, quantity_milli,

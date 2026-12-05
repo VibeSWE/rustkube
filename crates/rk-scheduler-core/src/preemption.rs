@@ -4,13 +4,15 @@
 //! Pure, deterministic, zero-async simulation over [`ClusterSnapshot`]:
 //!
 //! * Respects `pod.spec.preemptionPolicy == Never`.
-//! * Upstream `PodEligibleToPreemptOthers`: preserves an existing
-//!   `status.nominatedNodeName` only when the nominated node is not
-//!   unresolvable for the pod (static filters pass **and** the full simulated
-//!   Filter pipeline — including `VolumeBinding` / `DRA` — passes once every
-//!   lower-priority pod is gone) and it still hosts a lower-priority pod that
-//!   is terminating **because the scheduler preempted it**
-//!   (`DisruptionTarget=True`, reason `PreemptionByScheduler`).
+//! * Upstream `PodEligibleToPreemptOthers`: a pod with a
+//!   `status.nominatedNodeName` preempts again only when the nominated node's
+//!   **Filter status of this cycle** is `UnschedulableAndUnresolvable` (or
+//!   the node is gone, upstream's absent-node status); otherwise it waits —
+//!   keeping the nomination — while that node still hosts a lower-priority
+//!   pod that is terminating **because the scheduler preempted it**
+//!   (`DisruptionTarget=True`, reason `PreemptionByScheduler`). No
+//!   feasibility simulation is involved: a node that stays infeasible after
+//!   removing every lower-priority pod is still plain `Unschedulable`.
 //! * Mirror (static) pods are never victims.
 //! * Simulates removing lower-priority pods per candidate node and runs the
 //!   **full** Filter pipeline (`NodePorts`, `NodeResourcesFit`,
@@ -38,7 +40,9 @@ use crate::cycle::ResourceScoringStrategy;
 use crate::extension::{NoExtension, NodeExtension};
 use crate::info::{NodeInfo, PdbInfo, PodInfo};
 use crate::input::PreemptionPolicy;
-use crate::plugins::{Cycle, PreFilterState, filter_simulated_node, filter_static_node};
+use crate::plugins::{
+    Cycle, FilterCode, PreFilterState, filter_node_code, filter_simulated_node, filter_static_node,
+};
 use crate::snapshot::{ClusterSnapshot, NodeId, NodeSlot};
 
 /// One victim pod selected for preemption on a candidate node.
@@ -168,9 +172,10 @@ pub fn select_preemption_candidate_with<E: NodeExtension>(
     pre.compute(&cy);
 
     // Upstream `PodEligibleToPreemptOthers`: if the pod is already nominated
-    // onto a node that is not unresolvable for it and that still has a
-    // lower-priority pod terminating by scheduler preemption, wait for that
-    // termination instead of preempting additional pods elsewhere.
+    // onto a node whose Filter status is not `UnschedulableAndUnresolvable`
+    // and that still has a lower-priority pod terminating by scheduler
+    // preemption, wait for that termination instead of preempting
+    // additional pods (there or elsewhere).
     if has_nomination && existing_nomination_still_waiting(&cy, &pre, ext) {
         return PreemptionOutcome::KeepNomination {
             node_name: snap.interner.resolve(preemptor.nominated_node).to_owned(),
@@ -205,10 +210,16 @@ pub fn select_preemption_candidate_with<E: NodeExtension>(
     }
 }
 
-/// `true` when `preemptor.nominated_node` is a live node that is not
-/// unresolvable for the pod (static filters pass and the full simulated Filter
-/// pipeline passes with every lower-priority pod removed) and still hosts a
-/// lower-priority pod terminating by scheduler preemption.
+/// Upstream `PodEligibleToPreemptOthers` for a pod carrying a nomination:
+/// `true` (not eligible; keep the nomination and wait) when the nominated
+/// node's Filter status is anything but `UnschedulableAndUnresolvable` and
+/// the node hosts a lower-priority pod terminating by scheduler preemption.
+///
+/// Invariant: eligibility is decided by the **status class** the nominated
+/// node got from the Filter plugins (`nominatedNodeStatus.Code()`), never by
+/// whether removing pods would make the node feasible. A node missing from
+/// the snapshot has upstream's absent-node status
+/// (`UnschedulableAndUnresolvable`), so the pod is eligible again.
 fn existing_nomination_still_waiting<E: NodeExtension>(
     cy: &Cycle<'_>,
     pre: &PreFilterState,
@@ -224,11 +235,12 @@ fn existing_nomination_still_waiting<E: NodeExtension>(
     let Some(node) = slot.info.as_ref() else {
         return false;
     };
-    if filter_static_node(cy, node).is_some() {
+    if filter_node_code(cy, pre, (node_id.0, slot), node, ext)
+        == FilterCode::UnschedulableAndUnresolvable
+    {
         return false;
     }
-    let lower: Vec<&PodInfo> = slot
-        .pods
+    slot.pods
         .iter()
         .filter_map(|&ps| {
             cy.snap
@@ -236,18 +248,7 @@ fn existing_nomination_still_waiting<E: NodeExtension>(
                 .get(ps as usize)
                 .and_then(|p| p.info.as_deref())
         })
-        .filter(|p| {
-            p.priority < cy.pod.priority && p.uid != cy.pod.uid && !(p.mirror && !p.terminating)
-        })
-        .collect();
-    let waiting = lower
-        .iter()
-        .any(|p| p.terminating && p.preempted_by_scheduler);
-    if !waiting {
-        return false;
-    }
-    let uids: Vec<&str> = lower.iter().map(|p| &*p.uid).collect();
-    filter_simulated_node(cy, pre, (node_id.0, slot), node, &lower, &uids, ext)
+        .any(|p| p.priority < cy.pod.priority && p.terminating && p.preempted_by_scheduler)
 }
 
 /// Evaluates a single candidate node (`SelectVictimsOnNode`).

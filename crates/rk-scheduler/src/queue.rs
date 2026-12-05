@@ -694,6 +694,35 @@ impl<K: Clock> SchedulingQueue<K> {
         self.unschedulable.insert(key);
     }
 
+    /// The cycle for `key` did not run: the pod waits for something that is
+    /// not a scheduling failure (e.g. DRA start-up fencing). It is parked in
+    /// `unschedulableQ` under `plugins` like [`Self::done_unschedulable`],
+    /// but the attempt is not counted — the event that ends the wait
+    /// re-activates it without a backoff penalty — and a relevant event
+    /// that arrived while it was in flight puts it straight back into
+    /// `activeQ`.
+    pub fn done_waiting(&mut self, key: &str, plugins: PluginSet) {
+        let Some((k, p)) = self.pods.get_key_value(key) else {
+            return;
+        };
+        let key = Arc::clone(k);
+        let retry = p.dirty || self.move_request_cycle >= p.cycle;
+        let now = self.clock.now();
+        if let Some(p) = self.pods.get_mut(&key) {
+            p.attempts = p.attempts.saturating_sub(1);
+            if !retry {
+                p.location = QueueLocation::Unschedulable;
+                p.unschedulable_plugins = plugins;
+                p.timestamp = now;
+            }
+        }
+        if retry {
+            self.push_active(&key);
+        } else {
+            self.unschedulable.insert(key);
+        }
+    }
+
     /// The pod was assumed and its async bind started.
     pub fn binding(&mut self, key: &str) {
         if let Some(p) = self.pods.get_mut(key) {

@@ -2257,6 +2257,103 @@ mod preemption_tests {
         );
     }
 
+    /// R5 P0-4. Invariant: with an existing nomination, eligibility to
+    /// preempt again is decided by the nominated node's Filter status class
+    /// (`UnschedulableAndUnresolvable` or not), never by a feasibility
+    /// simulation.
+    ///
+    /// Node `a` (nominated) hosts a higher-priority resident and a
+    /// lower-priority pod terminating by preemption; the request fits a's
+    /// allocatable, so a's status is plain `Unschedulable`. Node `b` has an
+    /// evictable victim. Upstream waits (`not eligible due to a terminating
+    /// pod on the nominated node`); evicting b's pod would be a second,
+    /// unnecessary disruption.
+    #[test]
+    fn preemption_r5_p0_4_nominated_node_filter_status_class_decides_eligibility() {
+        let mut s = snap_with(&[
+            NodeInput::new("a", 2000, 8 * GI, 110),
+            NodeInput::new("b", 4000, 8 * GI, 110),
+        ]);
+        bind(
+            &mut s,
+            PodInput::new("ns", "resident")
+                .request(1500, GI)
+                .priority(1000),
+            "a",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "dying")
+                .request(500, GI)
+                .priority(1)
+                .terminating_by_preemption(),
+            "a",
+        );
+        bind(
+            &mut s,
+            PodInput::new("ns", "victim").request(4000, GI).priority(1),
+            "b",
+        );
+        let hi = s
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(1000, GI)
+                    .priority(100)
+                    .nominated_on("a"),
+            )
+            .unwrap();
+        assert_eq!(
+            select_preemption_candidate(&s, &hi),
+            PreemptionOutcome::KeepNomination {
+                node_name: "a".to_owned()
+            },
+            "a is Unschedulable (resolvable) and hosts a pod terminating by preemption"
+        );
+
+        // The same pod asking for more CPU than a's allocatable: a's status
+        // is `UnschedulableAndUnresolvable` (`Insufficient cpu`, unresolvable),
+        // so the pod is eligible again and preempts on b.
+        let big = s
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(3000, GI)
+                    .priority(100)
+                    .nominated_on("a"),
+            )
+            .unwrap();
+        let PreemptionOutcome::Preempt(c) = select_preemption_candidate(&s, &big) else {
+            panic!("an unresolvable nominated node makes the pod eligible again");
+        };
+        assert_eq!(c.node_name, "b");
+        assert_eq!(c.victims.len(), 1);
+
+        // A nominated node that no longer exists has upstream's absent-node
+        // status (`UnschedulableAndUnresolvable`): eligible again.
+        let gone = s
+            .compile_pod(
+                &PodInput::new("ns", "hi")
+                    .request(1000, GI)
+                    .priority(100)
+                    .nominated_on("gone"),
+            )
+            .unwrap();
+        assert!(matches!(
+            select_preemption_candidate(&s, &gone),
+            PreemptionOutcome::Preempt(ref c) if c.node_name == "b"
+        ));
+
+        // Without a pod terminating **by preemption** on a, nothing is being
+        // waited for: the pod preempts again even though a is resolvable.
+        s.remove_pod("ns", "dying");
+        let mut plain = PodInput::new("ns", "dying").request(500, GI).priority(1);
+        plain.terminating = true;
+        bind(&mut s, plain, "a");
+        assert!(matches!(
+            select_preemption_candidate(&s, &hi),
+            PreemptionOutcome::Preempt(ref c) if c.node_name == "b"
+        ));
+    }
+
     #[test]
     fn preemption_full_filter_host_port_anti_affinity_and_nominated_reservation() {
         // HostPort preemption + higher-priority nominee blocking lower-priority preemption.
@@ -2808,7 +2905,19 @@ mod dra_tests {
             Err(FailReason::DraCannotAllocate)
         );
 
-        // Preemption simulation with DRA extension frees g0 when `low` is removed!
+        // R5 P0-2: evicting `low` deletes the pod, not its claim's
+        // allocation — g0 stays allocated to `low-claim` (upstream snapshots
+        // the allocated devices once in PreFilter and never frees them in
+        // the victim simulation). The removal list must therefore not make
+        // the node feasible, and no victim may be selected.
+        let low_uid = snap.pod_info("ns/low").unwrap().uid.to_string();
+        assert_eq!(
+            dra.allocate_for_node(&snap, n1, &pf, &[&low_uid], &mut AcceptAllSelectors)
+                .map(|_| ())
+                .map_err(|e| e.fail_reason()),
+            Err(FailReason::DraCannotAllocate),
+            "removing the consumer pod must not release its claim's device"
+        );
         struct TestDraExt<'a> {
             snap: &'a ClusterSnapshot,
             dra: &'a DraState,
@@ -2844,14 +2953,13 @@ mod dra_tests {
             dra: &dra,
             pf: &pf,
         };
-        let PreemptionOutcome::Preempt(cand) =
-            select_preemption_candidate_with(&snap, &hi, &mut ext)
-        else {
-            panic!("expected preemption of low-priority GPU holder");
-        };
-        assert_eq!(cand.node_name, "n1");
-        assert_eq!(cand.victims.len(), 1);
-        assert_eq!(cand.victims[0].name, "low");
+        assert_eq!(
+            select_preemption_candidate_with(&snap, &hi, &mut ext),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: false
+            },
+            "a device held by the victim's claim is not freed by evicting the victim"
+        );
     }
 
     #[test]
@@ -2977,22 +3085,31 @@ mod dra_tests {
                     .nominated_on("n1"),
             )
             .unwrap();
-        // Only 500m can be freed because mirror pod holds 1500m -> NoCandidate (not KeepNomination!).
+        // Only 500m can be freed because the mirror pod holds 1500m, but
+        // upstream `PodEligibleToPreemptOthers` does not simulate that: n1's
+        // Filter status is plain `Unschedulable` ("Insufficient cpu" with
+        // the request within allocatable) and a lower-priority pod is
+        // terminating by preemption there, so the pod is not eligible to
+        // preempt again and keeps its nomination (R5 P0-4).
         assert_eq!(
             select_preemption_candidate(&s3, &hi3),
-            PreemptionOutcome::NoCandidate {
-                clear_nomination: true
+            PreemptionOutcome::KeepNomination {
+                node_name: "n1".to_owned()
             }
         );
 
-        // 4. KeepNomination checks full NodeExtension feasibility (rejects if extension rejects).
+        // 4. A nominated node the extension rejects as
+        //    `UnschedulableAndUnresolvable` (every DRA Filter rejection is)
+        //    makes the pod eligible again; with no candidate the stale
+        //    nomination is cleared. `NodeResourcesFit` passes here, so the
+        //    extension's status is the node's Filter status.
         let mut s4 = ClusterSnapshot::new();
         s4.upsert_node(&NodeInput::new("n1", 2000, 4 * GI, 110))
             .unwrap();
         bind(
             &mut s4,
             PodInput::new("ns", "dying")
-                .request(2000, GI)
+                .request(500, GI)
                 .priority(1)
                 .terminating_by_preemption(),
             "n1",

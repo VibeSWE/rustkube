@@ -68,9 +68,10 @@ pub trait NodeExtension {
     /// with UIDs in `removed_pod_uids` are hypothetically removed from `node`.
     ///
     /// Default implementation delegates to [`Self::filter`]; plugins whose
-    /// feasibility depends on pods occupying resources on the node (e.g. DRA
-    /// exclusive devices or CSI volume limits) override this to account for
-    /// resources freed by `removed_pod_uids`.
+    /// feasibility depends on pods occupying resources on the node (e.g. CSI
+    /// volume limits) override this to account for resources freed by
+    /// `removed_pod_uids`. `DynamicResources` deliberately does not: a
+    /// claim's devices stay allocated when its consumer pod is deleted.
     fn filter_without_pods(
         &mut self,
         node: NodeId,

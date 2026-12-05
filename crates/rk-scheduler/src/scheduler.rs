@@ -49,6 +49,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1::Pod;
@@ -168,9 +169,9 @@ pub struct SchedulerOptions {
     /// deletion and `Preempted` Events; `None` disables preemption).
     pub preemption: Option<PreemptionOptions>,
     /// Dynamic Resource Allocation (`resource.k8s.io/v1` `DeviceClass`,
-    /// `ResourceSlice`, `ResourceClaim`, `ResourceClaimTemplate`) structured
-    /// parameters plugin (`Some` enables DRA informers and Filter / Reserve /
-    /// Unreserve / PreBind; `None` disables DRA).
+    /// `ResourceSlice`, `ResourceClaim`) structured parameters plugin
+    /// (`Some` enables the three DRA informers and Filter / PostFilter /
+    /// Reserve / Unreserve / PreBind; `None` disables DRA).
     pub dra: Option<DraOptions>,
 }
 
@@ -356,6 +357,13 @@ pub struct PreemptRequest {
 /// [holds](Self::still_holds) this basis. [`scheduling_equal`] alone is not
 /// enough: it deliberately ignores `status`, where both
 /// `nominatedNodeName` and the resize requests live.
+///
+/// A nomination onto the preemption's own target node is **not** part of
+/// the basis while victims are still being written: the run publishes its
+/// nomination only after its last victim write, so an earlier one comes
+/// from another writer and changes the decision (upstream
+/// `PodEligibleToPreemptOthers` depends on the nominated node). The target
+/// is accepted only once the run [started publishing](Self::begin_publish).
 #[derive(Clone, Debug)]
 pub struct PreemptBasis {
     /// Nomination the victims were computed with: the in-memory one when it
@@ -371,6 +379,10 @@ pub struct PreemptBasis {
     overlay_ack_rv: Option<u64>,
     /// Node this preemption nominates (its own final patch).
     target: String,
+    /// Set by the preemption task once every victim write is done, right
+    /// before it publishes `target`: from then on (and only then) an
+    /// observed nomination equal to `target` is this run's own patch.
+    publishing: Arc<AtomicBool>,
     /// Kernel input of the preemptor, nomination blanked.
     input: PodInput,
 }
@@ -384,8 +396,16 @@ impl PreemptBasis {
             observed: pod.status.nominated_node_name.clone(),
             overlay_ack_rv,
             target: target.to_owned(),
+            publishing: Arc::new(AtomicBool::new(false)),
             input,
         }
+    }
+
+    /// Marks every victim write of this preemption as done: the run is
+    /// about to publish its own nomination, which [`Self::still_holds`]
+    /// accepts from here on. Never called before the last victim write.
+    fn begin_publish(&self) {
+        self.publishing.store(true, Ordering::SeqCst);
     }
 
     /// `true` while `pod` (a later observation of the preemptor) still has
@@ -398,7 +418,8 @@ impl PreemptBasis {
             let rv: u64 = pod.metadata.resource_version.parse().unwrap_or(0);
             seen == self.observed && !self.overlay_ack_rv.is_some_and(|ack| rv >= ack)
         };
-        if seen != self.nomination && seen != self.target && !lagging() {
+        let own_patch = || seen == self.target && self.publishing.load(Ordering::SeqCst);
+        if seen != self.nomination && !own_patch() && !lagging() {
             return false;
         }
         let mut input = pod_to_input(pod);
@@ -503,6 +524,55 @@ pub struct WatchConfirmedBind {
     pub pod: Arc<PodObject>,
     /// Bound node.
     pub node: String,
+}
+
+/// An ambiguous bind ([`BindOutcome::Unknown`]) of a pod with persisted DRA
+/// claim writes whose assumption TTL expired without confirmation: whether
+/// the binding landed must now be **established** with a fresh read of the
+/// pod ([`establish_bind`]) and reported to
+/// [`SchedulerCore::on_bind_established`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BindCheck {
+    /// `namespace/name`.
+    pub key: Arc<str>,
+    /// UID of the assumed incarnation.
+    pub uid: Arc<str>,
+    /// The ambiguous bind attempt.
+    pub attempt: u64,
+    /// Node the pod was assumed on.
+    pub node: String,
+}
+
+/// What a fresh read of the pod established about an ambiguous bind once
+/// its assumption TTL expired.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindEstablished {
+    /// The same pod UID is assigned to this node: a binding landed.
+    BoundOn(String),
+    /// The pod is gone, was replaced, or the same UID is still unassigned a
+    /// full assumption TTL after the request: the binding did not land.
+    NotBound,
+}
+
+/// One read of `check`'s pod bounded by `limit`. `None`: no answer (the
+/// read failed or stalled) — nothing is established, ask again.
+pub async fn establish_bind<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    check: &BindCheck,
+    limit: Duration,
+) -> Option<BindEstablished> {
+    let (ns, name) = check.key.split_once('/')?;
+    let opts = GetOptions::default();
+    let get = client.get_typed::<PodObject>(ctx, NamespaceScope::namespaced(ns), name, &opts);
+    match tokio::time::timeout(limit, get).await {
+        Ok(Ok(p)) if p.0.metadata.uid == *check.uid && !p.0.spec.node_name.is_empty() => {
+            Some(BindEstablished::BoundOn(p.0.spec.node_name))
+        }
+        Ok(Ok(_)) => Some(BindEstablished::NotBound),
+        Ok(Err(e)) if e.is_not_found() => Some(BindEstablished::NotBound),
+        Ok(Err(_)) | Err(_) => None,
+    }
 }
 
 #[derive(Debug)]
@@ -646,10 +716,16 @@ pub struct SchedulerCore<K: Clock> {
     /// Persistent DRA CEL evaluator + solver scratch lent to each cycle.
     dra_res: DraCycleResources,
     /// `attempt` -> `(pod uid, PreBind plan)` of DRA reservations whose bind
-    /// has not completed: released (and their persisted writes recorded)
-    /// only once the bind task can no longer write
-    /// ([`Self::finish_dra_attempt`]), whatever happened to the ticket.
+    /// is not **resolved**: released (and their persisted writes recorded)
+    /// only once the bind task can no longer write **and** it is known
+    /// whether the pod was bound ([`Self::finish_dra_attempt`]), whatever
+    /// happened to the ticket. An ambiguous bind ([`BindOutcome::Unknown`])
+    /// keeps its record — the only memory of what the attempt wrote to its
+    /// claims — until the ambiguity ends (see [`Self::on_bind_completion`]).
     dra_attempts: std::collections::BTreeMap<u64, (Arc<str>, Arc<DraPreBindPlan>)>,
+    /// Ambiguous DRA binds whose assumption TTL expired, waiting to be
+    /// handed to the driver ([`Self::take_bind_checks`]).
+    bind_checks: Vec<BindCheck>,
     /// In-memory nominations from preemptions, authoritative over Pod watch
     /// updates until the informer observes the acknowledged patch.
     active_nominations: HashMap<Arc<str>, ActiveNomination>,
@@ -703,6 +779,7 @@ impl<K: Clock> SchedulerCore<K> {
             dra: options.dra.map(DraControllerState::new),
             dra_res: DraCycleResources::new(),
             dra_attempts: std::collections::BTreeMap::new(),
+            bind_checks: Vec::new(),
             active_nominations: HashMap::new(),
             preempt_tokens: HashMap::new(),
             next_preempt_attempt: 0,
@@ -811,12 +888,15 @@ impl<K: Clock> SchedulerCore<K> {
         }
     }
 
-    /// Releases DRA attempt `(uid, attempt)` once its bind task finished
-    /// (any completion, even a stale one): its persisted claim writes keep
-    /// counting until the claim informer observes them. `failed`: the bind
-    /// definitely did not happen — whatever the task's rollback could not
-    /// settle or remove stays charged as a claim recovery
-    /// ([`Self::take_dra_recoveries`]).
+    /// Resolves DRA attempt `(uid, attempt)` — exactly once: its record is
+    /// consumed — when its bind task finished and the fate of the binding is
+    /// known. Its persisted claim writes keep counting until the claim
+    /// informer observes them. `failed`: the pod was definitely not bound by
+    /// it — whatever the attempt still owns on its claims (an unsettled
+    /// write, its `reservedFor` entry, the allocation or finalizer it wrote)
+    /// stays charged as a claim recovery ([`Self::take_dra_recoveries`]),
+    /// which removes it with conditional writes. `!failed`: the pod is
+    /// bound and keeps (adopts) what the attempt wrote.
     fn finish_dra_attempt(&mut self, uid: &str, attempt: u64, failed: bool) {
         let Some((owner, plan)) = self.dra_attempts.remove(&attempt) else {
             return;
@@ -834,9 +914,106 @@ impl<K: Clock> SchedulerCore<K> {
         }
     }
 
-    /// Number of DRA reservations whose bind has not completed yet.
+    /// Number of DRA attempts not resolved yet (bind running or ambiguous).
     pub fn dra_attempts_in_flight(&self) -> usize {
         self.dra_attempts.len()
+    }
+
+    /// What an orderly stop still has to settle: DRA attempts whose bind
+    /// task is running (it may have a claim write in flight) plus this
+    /// scheduler's own unsettled claim writes
+    /// ([`DraControllerState::unsettled_writes`]). Ambiguous attempts are
+    /// not counted: every claim write of theirs was acknowledged.
+    pub fn dra_outstanding(&self) -> usize {
+        let running = self
+            .dra_attempts
+            .keys()
+            .filter(|a| {
+                !self
+                    .tickets
+                    .values()
+                    .any(|t| t.attempt == **a && t.completed)
+            })
+            .count();
+        running
+            + self
+                .dra
+                .as_ref()
+                .map_or(0, DraControllerState::unsettled_writes)
+    }
+
+    /// Orderly stop, step one: retires every bind ticket's PreBind. A bind
+    /// task that has not issued `pods/binding` yet issues no further write,
+    /// settles and rolls back its claim writes and completes as failed.
+    pub fn retire_binds(&mut self) {
+        for t in self.tickets.values_mut() {
+            t._retire = None;
+        }
+    }
+
+    /// Drains the ambiguous DRA binds whose assumption TTL expired
+    /// ([`Self::expire_assumed`]): the driver reads each pod
+    /// ([`establish_bind`]) and reports to [`Self::on_bind_established`].
+    pub fn take_bind_checks(&mut self) -> Vec<BindCheck> {
+        std::mem::take(&mut self.bind_checks)
+    }
+
+    /// Ends the ambiguity of `check`'s bind with what a fresh read of the
+    /// pod established:
+    ///
+    /// * bound on the assumed node: the bind landed late — the attempt is
+    ///   adopted (nothing is removed from its claims) and reported once
+    ///   through [`Self::take_watch_confirmed`];
+    /// * bound elsewhere: this attempt's binding lost, but the pod runs and
+    ///   keeps its claim reservations; the node assumption is dropped (the
+    ///   Pod watch delivers the assignment);
+    /// * not bound: failure is established — the assumption is forgotten,
+    ///   the pod requeued, and everything the attempt wrote to its claims is
+    ///   removed by claim recoveries ([`Self::take_dra_recoveries`]).
+    ///
+    /// Returns [`BindCompletion::Stale`] (changing nothing) when the ticket
+    /// is no longer the ambiguous one `check` was issued for — whoever
+    /// dropped or confirmed it resolved the attempt.
+    pub fn on_bind_established(
+        &mut self,
+        check: &BindCheck,
+        established: &BindEstablished,
+    ) -> BindCompletion {
+        let key: &str = &check.key;
+        let live = self.tickets.get(key).is_some_and(|t| {
+            t.uid == check.uid && t.attempt == check.attempt && t.completed && !t.confirmed
+        });
+        if !live {
+            return BindCompletion::Stale;
+        }
+        let Some(t) = self.tickets.remove(key) else {
+            return BindCompletion::Stale;
+        };
+        match established {
+            BindEstablished::BoundOn(node) => {
+                self.finish_dra_attempt(&check.uid, check.attempt, false);
+                if *node == t.node {
+                    self.queue.delete(key);
+                    if !self.snapshot.is_assumed(key) {
+                        self.pending.remove(key);
+                    }
+                    self.watch_confirmed.push(WatchConfirmedBind {
+                        key: Arc::clone(&check.key),
+                        pod: Arc::clone(&t.pod),
+                        node: t.node.clone(),
+                    });
+                } else {
+                    self.unreserve(Some(t));
+                    self.rollback(key, &check.uid);
+                }
+            }
+            BindEstablished::NotBound => {
+                self.finish_dra_attempt(&check.uid, check.attempt, true);
+                self.unreserve(Some(t));
+                self.rollback(key, &check.uid);
+            }
+        }
+        BindCompletion::Applied
     }
 
     /// Drains the queued `ResourceClaim` recoveries: claim writes a failed
@@ -845,9 +1022,14 @@ impl<K: Clock> SchedulerCore<K> {
     /// driver runs [`recover_claim`] for each and reports the result to
     /// [`Self::on_dra_recovered`]; a claim watch event may settle one first.
     pub fn take_dra_recoveries(&mut self) -> Vec<DraRecoveryJob> {
+        self.take_dra_recoveries_up_to(usize::MAX)
+    }
+
+    /// [`Self::take_dra_recoveries`], at most `max` of them.
+    pub fn take_dra_recoveries_up_to(&mut self, max: usize) -> Vec<DraRecoveryJob> {
         self.dra
             .as_mut()
-            .map(DraControllerState::take_recoveries)
+            .map(|d| d.take_recoveries_up_to(max))
             .unwrap_or_default()
     }
 
@@ -955,8 +1137,9 @@ impl<K: Clock> SchedulerCore<K> {
     }
 
     /// Applies a DRA informer event (`DeviceClass`, `ResourceSlice`,
-    /// `ResourceClaim`, `ResourceClaimTemplate`); wakes pods waiting on
-    /// `Plugin::DynamicResources`. Returns `false` when disabled or stale.
+    /// `ResourceClaim` — the scheduler runs no `ResourceClaimTemplate`
+    /// informer); wakes pods waiting on `Plugin::DynamicResources`. Returns
+    /// `false` when disabled or stale.
     pub fn on_dra_event(&mut self, event: &DraEvent) -> bool {
         let Some(dra) = self.dra.as_mut() else {
             return false;
@@ -970,7 +1153,10 @@ impl<K: Clock> SchedulerCore<K> {
         true
     }
 
-    /// Seeds one DRA kind from a lister snapshot listed at `list_rv`.
+    /// Seeds one DRA kind from a lister snapshot listed at `list_rv`. Seeding
+    /// `ResourceClaim`s also queues the start-up fences
+    /// ([`DraControllerState::fence_startup_claims`], run like every claim
+    /// recovery via [`Self::take_dra_recoveries`]).
     pub fn seed_dra(
         &mut self,
         kind: DraKind,
@@ -982,6 +1168,12 @@ impl<K: Clock> SchedulerCore<K> {
         }
         if let Some(dra) = self.dra.as_mut() {
             dra.seal(kind, list_rv);
+            if kind == DraKind::ResourceClaim {
+                // Start-up fencing: no allocation is admitted before every
+                // claim a previous scheduler instance may still be writing
+                // is past the version that write was issued against.
+                dra.fence_startup_claims();
+            }
         }
     }
 
@@ -1045,9 +1237,16 @@ impl<K: Clock> SchedulerCore<K> {
         if let Some(plan) = t.volumes.as_deref() {
             self.release_volumes(plan);
         }
-        // DRA: the dropped ticket cancels the PreBind, whose bind task rolls
-        // back and completes; the reservation is released there
-        // ([`Self::finish_dra_attempt`]) so nothing it wrote can leak.
+        // DRA: a dropped ticket cancels a running PreBind, whose bind task
+        // rolls back and completes; the reservation is released there
+        // ([`Self::finish_dra_attempt`]) so nothing it wrote can leak. An
+        // **ambiguous** ticket has no task any more: dropping it (pod
+        // deleted, replaced, terminating, assumption given up) is what
+        // establishes that its bind failed, so the attempt is resolved here
+        // and its claim writes are handed to claim recoveries.
+        if t.completed {
+            self.finish_dra_attempt(&t.uid, t.attempt, true);
+        }
     }
 
     /// Forgets `uid`'s node volume usage (CSI limits).
@@ -1459,10 +1658,17 @@ impl<K: Clock> SchedulerCore<K> {
         };
         if !keep {
             let t = self.tickets.remove(key);
+            // The pod is bound: an ambiguous attempt (no bind completion
+            // will follow) is adopted — also when the same pod was bound
+            // elsewhere, a running pod keeps its claim reservations.
+            if let Some(t) = t.as_ref().filter(|t| t.completed && &*t.uid == uid) {
+                self.finish_dra_attempt(uid, t.attempt, false);
+            }
             if matches {
                 // Bound: volume assumptions are superseded by informer
-                // updates; DRA claims stay assumed until the bind completion
-                // records what PreBind persisted.
+                // updates; the DRA claims of a still running bind stay
+                // assumed until its completion records what PreBind
+                // persisted.
                 return;
             }
             self.unreserve(t);
@@ -1684,6 +1890,19 @@ impl<K: Clock> SchedulerCore<K> {
             self.queue.delete(&popped.key);
             return Some(CycleOutcome::Skipped(popped.key));
         };
+        // DRA start-up fencing: a pod that needs a new allocation waits —
+        // silently, it did not fail — until every claim a previous
+        // scheduler instance may still be writing is fenced; the settling
+        // recovery (or the claim watch) wakes it.
+        if self
+            .dra
+            .as_ref()
+            .is_some_and(|d| d.awaits_startup_fence(&obj.0))
+        {
+            self.queue
+                .done_waiting(&popped.key, PluginSet::of(&[Plugin::DynamicResources]));
+            return Some(CycleOutcome::Skipped(popped.key));
+        }
         let info = match self.compiled(&popped.key, &obj) {
             Ok(info) => info,
             Err(message) => {
@@ -1747,6 +1966,20 @@ impl<K: Clock> SchedulerCore<K> {
                 let diagnosis = self.scratch.diagnosis();
                 let message = diagnosis.message(self.snapshot.interner());
                 let plugins = diagnosis.failed_plugins();
+                // PostFilter, upstream order: `DynamicResources` first (it
+                // deallocates one idle claim that is unavailable — here:
+                // pinned by its node selector away from a node the DRA
+                // Filter ran on — and reports `Unschedulable`), then
+                // `DefaultPreemption`.
+                if !run.dra_off_node.is_empty() {
+                    if let Some(d) = self.dra.as_mut() {
+                        d.deallocate_unavailable_claims(
+                            &obj.0,
+                            SystemTime::now(),
+                            &run.dra_off_node,
+                        );
+                    }
+                }
                 if self.preemption.is_some() {
                     return Some(self.run_preemption(
                         popped.key,
@@ -1838,6 +2071,7 @@ impl<K: Clock> SchedulerCore<K> {
                 dra_error: None,
                 vol_claims: None,
                 dra_prefilter: None,
+                dra_off_node: Vec::new(),
             });
         }
 
@@ -1858,6 +2092,10 @@ impl<K: Clock> SchedulerCore<K> {
             self.algorithm
                 .schedule_pod_with(&self.snapshot, info, &mut self.scratch, &mut ext);
         let dra_error = ext.dra.as_ref().and_then(|d| d.error().map(str::to_owned));
+        let dra_off_node = match (&outcome, ext.dra.as_ref()) {
+            (ScheduleOutcome::Unschedulable, Some(d)) => d.off_node_claims().to_vec(),
+            _ => Vec::new(),
+        };
         let (vols, dra_plan) = match &outcome {
             ScheduleOutcome::Scheduled(res) => (
                 ext.volume.map(|v| v.take_volumes(res.node)),
@@ -1872,6 +2110,7 @@ impl<K: Clock> SchedulerCore<K> {
             dra_error,
             vol_claims,
             dra_prefilter,
+            dra_off_node,
         })
     }
 
@@ -2254,6 +2493,31 @@ impl<K: Clock> SchedulerCore<K> {
     ///   see [`Self::expire_assumed`]). The deadline never exceeds
     ///   `now + assume_ttl`.
     ///
+    /// # DRA attempts and ambiguous binds
+    ///
+    /// A pod's DRA attempt record (what its PreBind wrote to each claim) is
+    /// resolved exactly once ([`Self::finish_dra_attempt`]). `Bound` adopts
+    /// it, `Failed` hands what it still owns to claim recoveries. `Unknown`
+    /// **keeps** it — the claims stay allocated to and reserved for the pod,
+    /// in the API and in memory — until one of:
+    ///
+    /// * the Pod watch shows the pod assigned: adopted;
+    /// * the pod is deleted, replaced, terminating or otherwise no longer
+    ///   ours (no binding can land any more): failed, claims cleaned up;
+    /// * the assumption TTL expires: the node assumption is **kept** while a
+    ///   fresh read of the pod establishes whether the binding landed
+    ///   ([`BindCheck`], [`Self::on_bind_established`]) — adopted when it
+    ///   did, cleaned up and requeued when it did not.
+    ///
+    /// The cleanup is conditional ([`crate::DraClaimRecovery`]): only this
+    /// pod's `reservedFor` entry, the allocation only if it is exactly the
+    /// one this attempt wrote and nobody else uses it. A binding request
+    /// that is still in flight a full TTL after it was issued **and** lands
+    /// after that read cannot be fenced (`pods/binding` carries no
+    /// precondition this scheduler could invalidate); the pod is then bound
+    /// without its reservation, exactly as upstream after a timed-out bind
+    /// (`Unreserve`).
+    ///
     /// Returns [`BindCompletion::AlreadyConfirmed`] (changing nothing) when
     /// the Pod watch already confirmed this bind — even if the Pod was
     /// deleted since — and [`BindCompletion::Stale`] when the ticket is no
@@ -2266,14 +2530,22 @@ impl<K: Clock> SchedulerCore<K> {
         outcome: BindOutcome,
         assume_deadline: Option<Duration>,
     ) -> BindCompletion {
-        // The bind task finished (whatever the ticket's fate): record what
-        // its DRA PreBind persisted and release the in-flight reservation.
-        self.finish_dra_attempt(uid, attempt, matches!(outcome, BindOutcome::Failed));
+        // The bind task finished. With a definite result (whatever the
+        // ticket's fate) the DRA attempt is resolved now: record what its
+        // PreBind persisted and release the in-flight reservation. An
+        // ambiguous result keeps the attempt record until it is known
+        // whether the pod was bound.
+        let ambiguous = matches!(outcome, BindOutcome::Unknown);
+        if !ambiguous {
+            self.finish_dra_attempt(uid, attempt, matches!(outcome, BindOutcome::Failed));
+        }
         let confirmed = self
             .confirmed_binds
             .iter()
             .position(|(a, u)| *a == attempt && &**u == uid);
         if let Some(i) = confirmed {
+            // The Pod watch saw the pod bound: adopted.
+            self.finish_dra_attempt(uid, attempt, false);
             self.confirmed_binds.swap_remove(i);
             if self
                 .tickets
@@ -2284,14 +2556,26 @@ impl<K: Clock> SchedulerCore<K> {
             }
             return BindCompletion::AlreadyConfirmed;
         }
+        let live = self
+            .tickets
+            .get(key)
+            .is_some_and(|t| &*t.uid == uid && t.attempt == attempt);
+        if !live {
+            // The ticket was dropped while the bind was in flight. For an
+            // ambiguous result nobody else resolves the attempt: the pod is
+            // either observed bound (adopted) or it is gone, replaced or no
+            // longer bindable — the bind failed.
+            let bound = !self.snapshot.is_assumed(key)
+                && self.snapshot.pod_info(key).is_some_and(|i| &*i.uid == uid);
+            self.finish_dra_attempt(uid, attempt, !bound);
+            return BindCompletion::Stale;
+        }
         let Some(ticket) = self.tickets.get_mut(key) else {
             return BindCompletion::Stale;
         };
-        if &*ticket.uid != uid || ticket.attempt != attempt {
-            return BindCompletion::Stale;
-        }
         if ticket.confirmed {
             self.tickets.remove(key);
+            self.finish_dra_attempt(uid, attempt, false);
             return BindCompletion::AlreadyConfirmed;
         }
         match outcome {
@@ -2345,7 +2629,10 @@ impl<K: Clock> SchedulerCore<K> {
     }
 
     /// Forgets (and requeues) every ambiguous-bind assumption whose TTL
-    /// expired without informer confirmation. Returns how many expired.
+    /// expired without informer confirmation. An attempt with persisted DRA
+    /// claim writes keeps its assumption instead and is queued for
+    /// [`Self::take_bind_checks`]: whether its binding landed is established
+    /// first. Returns how many expired.
     pub fn expire_assumed(&mut self) -> usize {
         let now = self.queue.clock().now();
         let expired: Vec<(Arc<str>, Arc<str>)> = self
@@ -2355,6 +2642,20 @@ impl<K: Clock> SchedulerCore<K> {
             .map(|(k, t)| (Arc::clone(k), Arc::clone(&t.uid)))
             .collect();
         for (key, uid) in &expired {
+            if let Some(t) = self
+                .tickets
+                .get_mut(key)
+                .filter(|t| self.dra_attempts.contains_key(&t.attempt))
+            {
+                t.deadline = None;
+                self.bind_checks.push(BindCheck {
+                    key: Arc::clone(key),
+                    uid: Arc::clone(uid),
+                    attempt: t.attempt,
+                    node: t.node.clone(),
+                });
+                continue;
+            }
             let t = self.tickets.remove(key);
             self.unreserve(t);
             self.rollback(key, uid);
@@ -2373,6 +2674,9 @@ struct KernelRun {
     dra_error: Option<String>,
     vol_claims: Option<rk_volume_binding::PodClaims>,
     dra_prefilter: Option<DraPodPreFilter>,
+    /// Allocated claims whose `nodeSelector` rejected a node the DRA Filter
+    /// ran on (upstream `unavailableClaims`).
+    dra_off_node: Vec<String>,
 }
 
 /// `true` when nothing the scheduling plugins read changed between `a` and
@@ -3362,9 +3666,13 @@ struct LiveSubs {
     dra: Option<Box<DraSubs>>,
 }
 
+/// Most claim recovery tasks (start-up fences included) running at once.
+const MAX_RECOVERY_TASKS: usize = 64;
+
 /// The run loop proper: multiplexes informer events, bounded bind / report
 /// task completions, the timer and scheduling cycles until `shutdown`, then
-/// cancels and joins every in-flight task. `limits` is
+/// settles the outstanding DRA attempts ([`settle_on_stop`]) and cancels and
+/// joins every remaining task. `limits` is
 /// `(max_in_flight_binds, max_in_flight_reports)`.
 async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     core: &mut SchedulerCore<TokioClock>,
@@ -3380,8 +3688,11 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     // Recoveries of claim writes a failed bind left unsettled / not rolled
     // back, and deallocations of claims whose device binding failed.
     let mut dra_recoveries: JoinSet<(u64, DraRecoveryOutcome)> = JoinSet::new();
+    // Reads establishing whether an ambiguous DRA bind landed.
+    let mut bind_checks: JoinSet<(BindCheck, BindEstablished)> = JoinSet::new();
     let mut reports = Reports::new(max_reports);
     loop {
+        spawn_queued(core, io, &mut dra_recoveries, &mut bind_checks);
         let wake = next_wake(core);
         let wake_at = clock.instant_at(wake.unwrap_or_default());
         let can_schedule =
@@ -3426,15 +3737,13 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
                 if let Ok(done) = done {
                     let deadline = done.assume_deadline.map(|d| clock.reading_at(d));
                     on_bind_done(core, io, &mut reports, &mut stats, done, deadline);
-                    for job in core.take_dra_recoveries() {
-                        dra_recoveries.spawn(io.recover_claim(job));
-                    }
                 }
             }
+            Some(done) = bind_checks.join_next(), if !bind_checks.is_empty() => {
+                on_bind_check_done(core, io, &mut reports, &mut stats, done.ok());
+            }
             Some(done) = dra_recoveries.join_next(), if !dra_recoveries.is_empty() => {
-                if let Ok((id, outcome)) = done {
-                    core.on_dra_recovered(id, &outcome);
-                }
+                on_recovery_done(core, done.ok());
             }
             Some(done) = reports.tasks.join_next(), if !reports.tasks.is_empty() => {
                 if let Ok(done) = done {
@@ -3449,19 +3758,98 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             }
             () = std::future::ready(()), if can_schedule => {
                 run_cycle(core, io, &mut binds, &mut reports, &mut stats);
-                for job in core.take_dra_recoveries() {
-                    dra_recoveries.spawn(io.recover_claim(job));
-                }
             }
         }
     }
-    // Clean shutdown: cancel and join every in-flight task before the
-    // informers stop.
+    // Orderly stop: settle this scheduler's outstanding claim writes, then
+    // cancel and join every remaining task before the informers stop.
+    settle_on_stop(core, io, &mut binds, &mut dra_recoveries).await;
     binds.shutdown().await;
     dra_recoveries.shutdown().await;
+    bind_checks.shutdown().await;
     reports.waiting.clear();
     reports.tasks.shutdown().await;
     stats
+}
+
+/// Starts the tasks the last event queued in `core`: claim recoveries
+/// (failed binds, dropped ambiguous tickets, deallocations, start-up fences;
+/// at most [`MAX_RECOVERY_TASKS`] at once) and bind checks.
+fn spawn_queued<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
+    core: &mut SchedulerCore<K>,
+    io: &Io<C>,
+    dra_recoveries: &mut JoinSet<(u64, DraRecoveryOutcome)>,
+    bind_checks: &mut JoinSet<(BindCheck, BindEstablished)>,
+) {
+    let room = MAX_RECOVERY_TASKS.saturating_sub(dra_recoveries.len());
+    for job in core.take_dra_recoveries_up_to(room) {
+        dra_recoveries.spawn(io.recover_claim(job));
+    }
+    for check in core.take_bind_checks() {
+        bind_checks.spawn(io.establish_bind(check));
+    }
+}
+
+/// Orderly stop of the DRA plugin.
+///
+/// Guarantee: when this returns with [`SchedulerCore::dra_outstanding`]
+/// `== 0`, **no claim write of this scheduler can commit any more** — a
+/// successor may allocate at once. It gets there without issuing anything
+/// new:
+///
+/// 1. every bind ticket is retired ([`SchedulerCore::retire_binds`]): a
+///    bind task that has not sent `pods/binding` stops, settles the claim
+///    write it may have in flight (the metadata fence of
+///    [`crate::DraClaimRecovery`]) and rolls back what it wrote; a task
+///    already past that point finishes its binding normally;
+/// 2. bind completions and the claim recoveries they leave are run to the
+///    end — nothing is aborted while it has a write outstanding.
+///
+/// The wait is bounded by [`DraOptions::prebind_timeout`] from the stop
+/// signal. If the API is unreachable for that long the remaining tasks are
+/// aborted with their writes unsettled — the same state a **crash** leaves.
+/// That case is not this instance's to solve any more: the next instance
+/// fences every claim such a write could still land on before it admits an
+/// allocation ([`DraControllerState::fence_startup_claims`]).
+///
+/// Ambiguous binds are left as they are: all their claim writes were
+/// acknowledged, so pod and claims are consistent whether or not the
+/// binding lands; the next instance sees the claims allocated to and
+/// reserved for the pod.
+async fn settle_on_stop<C: RkClient + Clone + Send + Sync + 'static>(
+    core: &mut SchedulerCore<TokioClock>,
+    io: &Io<C>,
+    binds: &mut JoinSet<BindDone>,
+    dra_recoveries: &mut JoinSet<(u64, DraRecoveryOutcome)>,
+) {
+    let Some(opts) = io.dra_opts else {
+        return;
+    };
+    core.retire_binds();
+    let now = tokio::time::Instant::now();
+    let deadline = now.checked_add(opts.prebind_timeout).unwrap_or(now);
+    while core.dra_outstanding() > 0 {
+        for job in core.take_dra_recoveries() {
+            dra_recoveries.spawn(io.recover_claim(job));
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => break,
+            Some(done) = binds.join_next(), if !binds.is_empty() => {
+                if let Ok(BindDone { req, result, .. }) = done {
+                    let outcome = match result {
+                        BindResult::Bound => BindOutcome::Bound,
+                        BindResult::Failed(_) => BindOutcome::Failed,
+                        BindResult::Unknown(_) => BindOutcome::Unknown,
+                    };
+                    core.on_bind_completion(&req.key, &req.uid, req.attempt, outcome, None);
+                }
+            }
+            Some(done) = dra_recoveries.join_next(), if !dra_recoveries.is_empty() => {
+                on_recovery_done(core, done.ok());
+            }
+            else => break,
+        }
+    }
 }
 
 /// Message of a PreBind cancelled by its ticket's retirement.
@@ -3604,6 +3992,41 @@ fn on_pod_informer_event<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
 ) {
     stats.informer_events += 1;
     core.on_pod_event(event);
+    report_watch_confirmed(core, io, reports, stats);
+}
+
+/// Applies a finished claim recovery task (`None`: it was cancelled).
+fn on_recovery_done<K: Clock>(
+    core: &mut SchedulerCore<K>,
+    done: Option<(u64, DraRecoveryOutcome)>,
+) {
+    if let Some((id, outcome)) = done {
+        core.on_dra_recovered(id, &outcome);
+    }
+}
+
+/// Applies what a bind check established (`None`: the task was cancelled);
+/// a bind that landed late is reported like a watch-confirmed one.
+fn on_bind_check_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
+    core: &mut SchedulerCore<K>,
+    io: &Io<C>,
+    reports: &mut Reports,
+    stats: &mut RunStats,
+    done: Option<(BindCheck, BindEstablished)>,
+) {
+    if let Some((check, established)) = done {
+        core.on_bind_established(&check, &established);
+        report_watch_confirmed(core, io, reports, stats);
+    }
+}
+
+/// Reports the binds `core` confirmed without a `pods/binding` completion.
+fn report_watch_confirmed<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
+    core: &mut SchedulerCore<K>,
+    io: &Io<C>,
+    reports: &mut Reports,
+    stats: &mut RunStats,
+) {
     for c in core.take_watch_confirmed() {
         on_watch_confirmed(io, reports, stats, c);
     }
@@ -3878,6 +4301,29 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         }
     }
 
+    /// Establishes whether `check`'s ambiguous bind landed
+    /// ([`establish_bind`]); a read without an answer is repeated with a
+    /// capped backoff (the node assumption and the claims are kept
+    /// meanwhile).
+    fn establish_bind(
+        &self,
+        check: BindCheck,
+    ) -> impl Future<Output = (BindCheck, BindEstablished)> + Send + 'static {
+        let client = self.client.clone();
+        let ctx = self.ctx.clone();
+        let limit = self.reconcile_timeout;
+        async move {
+            let mut delay = Duration::from_millis(100);
+            loop {
+                if let Some(e) = establish_bind(&client, &ctx, &check, limit).await {
+                    return (check, e);
+                }
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2).min(Duration::from_secs(10));
+            }
+        }
+    }
+
     /// `POST pods/<name>/binding`; ambiguous errors
     /// ([`bind_error_is_ambiguous`]: transport, timeout, response decode,
     /// `5xx`, ...) are reconciled with a `GET` of the pod bounded by
@@ -4030,7 +4476,9 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
     ///    victims were computed for, and still holding the nomination and
     ///    effective requests they were computed with
     ///    ([`PreemptBasis::still_holds`])) — a stale preemptor never evicts
-    ///    more pods nor publishes a nomination.
+    ///    more pods nor publishes a nomination. A nomination onto this
+    ///    preemption's own target node observed **before** the last victim
+    ///    write is a foreign change like any other and cancels the run.
     /// 2. Each victim gets `DisruptionTarget=True` (reason
     ///    `PreemptionByScheduler`), then a graceful delete with a UID
     ///    precondition; `404` counts as already gone. A `409` proves nothing
@@ -4123,6 +4571,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 result = Some(PreemptionResult::Cancelled);
             }
             if result.is_none() {
+                // Every victim write is done and the preemptor still held
+                // the basis: only from here on is a nomination onto the
+                // target node this run's own.
+                req.basis.begin_publish();
                 for n in &req.clear_nominees {
                     let target = ObjectRef::namespaced(PodObject::gvr(), &n.namespace, &n.name);
                     let body = clear_nominated_node_patch(&n.uid, &n.resource_version);
