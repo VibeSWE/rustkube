@@ -5,7 +5,13 @@
 //! test suites stay fast, while unit/smoke checks and the live WAL `EIO` durability regression
 //! test always run.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stdout,
+    clippy::let_underscore_must_use,
+    clippy::map_err_ignore
+)]
 
 use std::path::PathBuf;
 use std::time::Duration;

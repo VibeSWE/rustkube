@@ -1,7 +1,12 @@
 //! Standalone single-node `openraft 0.9.26` OS process probe for release binary `.text` size,
 //! 3-process idle RSS/PSS (`/proc/<pid>/smaps_rollup`), and idle wakeup measurements.
 
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::let_underscore_must_use,
+    clippy::map_err_ignore
+)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

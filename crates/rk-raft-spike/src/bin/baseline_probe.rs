@@ -1,7 +1,12 @@
 //! Minimal baseline binary (Tokio + loopback TCP + `AsyncDiskWal`, zero Raft engine)
 //! for measuring exact `.text` and stripped release binary size deltas of `openraft` vs `raft-rs`.
 
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::let_underscore_must_use,
+    clippy::map_err_ignore
+)]
 
 use std::path::PathBuf;
 use std::time::Duration;

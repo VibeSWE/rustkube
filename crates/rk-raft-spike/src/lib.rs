@@ -158,6 +158,10 @@
 //!   `RK_RAFT_SPIKE_BENCH=1 cargo test --locked --release -p rk-raft-spike --test bench_3node -- --nocapture --test-threads=1`
 
 #![warn(missing_docs)]
+// Frozen Phase-0 spike (ADR-001 decided): it predates the workspace result-drop
+// lints (`cf8ef19`), and its best-effort `oneshot`/channel sends and stringly
+// spike errors are not worth rewriting. Shipped crates keep these lints denied.
+#![allow(clippy::let_underscore_must_use, clippy::map_err_ignore)]
 
 pub mod net;
 pub mod wal;
