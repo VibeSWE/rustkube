@@ -6316,3 +6316,313 @@ async fn r5_p1_8_once_repair_that_recreates_a_crd_reconciles_its_collection() {
     proxy.shutdown().await;
     tgt_proxy.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Astra R6 regression tests (R6 P1-5, P1-6; P1-1 is unit-tested in
+// `target.rs`, P1-2/P1-3/P1-4 in `engine_r6_tests.rs`)
+// ---------------------------------------------------------------------------
+
+/// Shared `--once` setup: CRD `<plural>.<group>` owned by Namespace
+/// `<owner_ns>` with instance `a-inst`; Phase 3 is held open by a slow
+/// configmap write while the CRD's owner repair waits in the deferred
+/// queue. Returns the running `--once` task once Phase 3 synced `a-inst`.
+async fn once_with_deferred_crd_repair(
+    source: &TestCluster,
+    target: &TestCluster,
+    proxy: &SourceTripwireProxy,
+    tgt_proxy: &SourceTripwireProxy,
+    def: &CrdSpecDef,
+    owner_ns: &str,
+) -> (
+    Value,
+    JoinHandle<Result<rk_shadow_mirror::SyncSummary, rk_shadow_mirror::MirrorError>>,
+) {
+    let _ = create_ns(source, "default").await;
+    let owner = create_ns(source, owner_ns).await;
+    let crd_name = format!("{}.{}", def.plural, def.group);
+    let gvr = GroupVersionResource::new(def.group, "v1", def.plural);
+    let mut crd_body = build_crd_json(def);
+    set_nested(
+        &mut crd_body,
+        "metadata",
+        "ownerReferences",
+        json!([{"apiVersion": "v1", "kind": "Namespace", "name": owner_ns,
+            "uid": uid_of(&owner)}]),
+    );
+    let _ = source.create_json(crd_gvr_t(), None, &crd_body).await;
+    let _ = wait_crd_established_on(source, &crd_name).await;
+    let _ = create_eventually(
+        source,
+        gvr.clone(),
+        Some("default"),
+        &cr_body(def.group, def.kind, "a-inst", &json!({})),
+    )
+    .await;
+    let _ = create_cm(source, "default", "slow", json!({})).await;
+    tgt_proxy.pre_delay_next(
+        Method::POST,
+        "/api/v1/namespaces/default/configmaps",
+        false,
+        Duration::from_millis(4000),
+    );
+    let (once_src, once_tgt) = (ro_source(&proxy.url), target_client(&tgt_proxy.url));
+    let once = tokio::spawn(async move {
+        MirrorEngine::new(once_src, once_tgt, fast_cfg())
+            .sync_once()
+            .await
+    });
+    wait_until(Duration::from_secs(10), || async {
+        tgt_proxy.pre_delay_started() >= 1
+            && try_get(target, gvr.clone(), Some("default"), "a-inst")
+                .await
+                .is_some()
+    })
+    .await;
+    (crd_body, once)
+}
+
+// R6 P1-5 -------------------------------------------------------------------
+
+/// `--once`: the source CRD is recreated (B) after Phase 3 synced A's
+/// collection. The deferred CRD repair drains + deletes target A; right
+/// after that, a concurrent creator wins the name with a target CRD already
+/// annotated with B's source uid, so the repair's create gets `409
+/// AlreadyExists`, restarts provenance validation and ADOPTS it (`Kept`). B's CR collection must
+/// still be reconciled before `--once` completes.
+#[tokio::test]
+async fn r6_p1_5_once_crd_repair_409_kept_after_drain_reconciles_collection() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let kepts = simple_crd("kept.example.io", "kepts", "kept", "Kept");
+    let crd_name = "kepts.kept.example.io";
+    let kept_gvr = GroupVersionResource::new("kept.example.io", "v1", "kepts");
+    let (crd_body, once) =
+        once_with_deferred_crd_repair(&source, &target, &proxy, &tgt_proxy, &kepts, "kp-own").await;
+    let tgt_a = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD A");
+
+    // Recreate the source CRD: new uid, new instance.
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    let crd_b = source.create_json(crd_gvr_t(), None, &crd_body).await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        kept_gvr.clone(),
+        Some("default"),
+        &cr_body("kept.example.io", "Kept", "b-inst", &json!({})),
+    )
+    .await;
+
+    // After the drain deleted target A, a concurrent creator wins the
+    // name: the repair's CRD create gets `409 AlreadyExists`, and the
+    // target CRD now holding the name is annotated with B's source uid.
+    let mut adopted_body = build_crd_json(&kepts);
+    set_nested(
+        &mut adopted_body,
+        "metadata",
+        "annotations",
+        json!({rk_shadow_mirror::SOURCE_UID_ANNOTATION: uid_of(&crd_b)}),
+    );
+    let adopted_uid = Arc::new(Mutex::new(None::<String>));
+    let adopted_w = Arc::clone(&adopted_uid);
+    let admin = target.admin.clone();
+    let hook: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            let ctx = RequestContext::default();
+            let crd_ref = ObjectRef::cluster(crd_gvr_t(), crd_name);
+            assert!(
+                admin
+                    .get(&ctx, &crd_ref, &GetOptions::default())
+                    .await
+                    .is_err_and(|e| e.is_not_found()),
+                "target CRD A must be drained + deleted before the create"
+            );
+            let raw = admin
+                .create(
+                    &ctx,
+                    &CollectionRef::new(crd_gvr_t(), NamespaceScope::Cluster),
+                    EncodedBody::new(
+                        ContentFormat::Json,
+                        serde_json::to_vec(&adopted_body).expect("enc"),
+                    ),
+                    &CreateOptions::default(),
+                )
+                .await
+                .expect("create adopted target CRD");
+            let created: Value = serde_json::from_slice(raw.body.as_slice()).expect("decode");
+            *lock(&adopted_w) = Some(uid_of(&created));
+        })
+    });
+    tgt_proxy.add_write_fault(
+        Method::POST,
+        CRD_LIST_PATH,
+        1,
+        status_json(
+            409,
+            "AlreadyExists",
+            &format!("customresourcedefinitions \"{crd_name}\" already exists"),
+        ),
+        Some(hook),
+    );
+    assert_eq!(
+        tgt_proxy.pre_delay_done(),
+        0,
+        "source changed before the repair drain"
+    );
+
+    let _ = once
+        .await
+        .expect("join --once")
+        .expect("--once with a 409 -> Kept CRD repair");
+    assert_eq!(tgt_proxy.write_fault_hits(), 1, "the create got 409");
+    assert!(
+        !target_deletes(&tgt_proxy, crd_name).is_empty(),
+        "the drain deleted A: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+    let adopted_uid = lock(&adopted_uid).clone().expect("adopted CRD created");
+    let now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("adopted target CRD");
+    assert_ne!(uid_of(&now), uid_of(&tgt_a), "old incarnation drained");
+    assert_eq!(
+        uid_of(&now),
+        adopted_uid,
+        "the 409 retry adopted (Kept) the existing incarnation"
+    );
+    assert_eq!(source_uid_tag(&now), Some(uid_of(&crd_b)));
+    assert!(
+        try_get(&target, kept_gvr.clone(), Some("default"), "b-inst")
+            .await
+            .is_some(),
+        "a Kept CRD repair must reconcile its collection before --once completes"
+    );
+    assert!(
+        try_get(&target, kept_gvr, Some("default"), "a-inst")
+            .await
+            .is_none()
+    );
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&tgt_proxy.url),
+        "after 409 -> Kept --once repair",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R6 P1-6 -------------------------------------------------------------------
+
+/// `--once`: the deferred CRD repair's source `GET` returns incarnation B
+/// (delivered late); meanwhile the source CRD is recreated as C (or simply
+/// deleted). `mirror_crd` proves B stale — which must never be reported as
+/// success with the divergent target A left behind: the repair re-reads
+/// the source and reconciles C (its instance mirrored), or, on `404`,
+/// tears target A down.
+#[tokio::test]
+async fn r6_p1_6_once_stale_crd_repair_rereads_source_and_never_succeeds_divergent() {
+    for recreate in [true, false] {
+        let source = TestCluster::start().await;
+        let target = TestCluster::start().await;
+        let proxy = SourceTripwireProxy::start(&source.url).await;
+        let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+        let stales = simple_crd("stale.example.io", "stales", "stale", "Stale");
+        let crd_name = "stales.stale.example.io";
+        let stale_gvr = GroupVersionResource::new("stale.example.io", "v1", "stales");
+        let (crd_body, once) =
+            once_with_deferred_crd_repair(&source, &target, &proxy, &tgt_proxy, &stales, "st-own")
+                .await;
+        let tgt_a = target
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .expect("target CRD A");
+        // Source A -> B before the repair runs.
+        source.delete(crd_gvr_t(), None, crd_name).await;
+        wait_source_crd_gone(&source, crd_name).await;
+        let _crd_b = source.create_json(crd_gvr_t(), None, &crd_body).await;
+        let _ = wait_crd_established_on(&source, crd_name).await;
+        // The repair's source GET (B) is delivered late; B -> C meanwhile.
+        proxy.delay_next_list(
+            &format!("{CRD_LIST_PATH}/{crd_name}"),
+            Duration::from_millis(4000),
+        );
+        assert_eq!(
+            tgt_proxy.pre_delay_done(),
+            0,
+            "the stale-read delay was armed before the repair"
+        );
+        wait_until(Duration::from_secs(15), || async {
+            proxy.delay_started() >= 1
+        })
+        .await;
+        source.delete(crd_gvr_t(), None, crd_name).await;
+        wait_source_crd_gone(&source, crd_name).await;
+        let crd_c = if recreate {
+            let crd_c = source.create_json(crd_gvr_t(), None, &crd_body).await;
+            let _ = wait_crd_established_on(&source, crd_name).await;
+            let _ = create_eventually(
+                &source,
+                stale_gvr.clone(),
+                Some("default"),
+                &cr_body("stale.example.io", "Stale", "c-inst", &json!({})),
+            )
+            .await;
+            Some(crd_c)
+        } else {
+            None
+        };
+        assert_eq!(proxy.delay_done(), 0, "the delivered repair GET is stale");
+
+        let label = format!("recreate: {recreate}");
+        let _ = once
+            .await
+            .expect("join --once")
+            .unwrap_or_else(|e| panic!("{label}: --once after a stale CRD repair: {e}"));
+        assert_eq!(proxy.delay_done(), 1, "{label}");
+        let now = target.get_json(crd_gvr_t(), None, crd_name).await;
+        match crd_c {
+            Some(crd_c) => {
+                let now = now.expect("target CRD C");
+                assert_ne!(uid_of(&now), uid_of(&tgt_a), "{label}: A replaced");
+                assert_eq!(
+                    source_uid_tag(&now),
+                    Some(uid_of(&crd_c)),
+                    "{label}: the CURRENT source incarnation is mirrored"
+                );
+                assert!(
+                    try_get(&target, stale_gvr.clone(), Some("default"), "c-inst")
+                        .await
+                        .is_some(),
+                    "{label}: C's collection reconciled"
+                );
+            }
+            None => assert!(
+                now.is_none(),
+                "{label}: the removed source CRD's target A must be torn down"
+            ),
+        }
+        assert!(
+            try_get(&target, stale_gvr.clone(), Some("default"), "a-inst")
+                .await
+                .is_none(),
+            "{label}"
+        );
+        assert_verify_equal(
+            &ro_source(&proxy.url),
+            &target_client(&tgt_proxy.url),
+            &label,
+        )
+        .await;
+        assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+        proxy.shutdown().await;
+        tgt_proxy.shutdown().await;
+    }
+}

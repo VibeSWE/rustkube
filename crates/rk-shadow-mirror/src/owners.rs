@@ -680,7 +680,7 @@ async fn resolve_from_target(
 /// the key's epoch is captured BEFORE `fetch` is first polled (i.e. before
 /// the `GET` is issued), and the observed uid is cached only if no mapping
 /// update / removal bumped the epoch meanwhile (R3 P1-7).
-async fn resolve_guarded<F>(
+pub(crate) async fn resolve_guarded<F>(
     tracker: &OwnerTracker,
     src_uid: &str,
     collection: Option<GroupResource>,

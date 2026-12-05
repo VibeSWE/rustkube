@@ -986,19 +986,25 @@ fn crd_replacement_required(obj_ref: &ObjectRef, existing: &Value) -> MirrorErro
 }
 
 /// `true` only for a `422 Invalid` whose STRUCTURED Status reports an
-/// immutable-field violation (R3 P1-8, R4 P1-7, R5 P1-2): `details.causes[]`
-/// must be NON-EMPTY and EVERY cause must have reason `FieldValueInvalid` or
-/// `FieldValueForbidden` and a message — with every double-quoted segment
-/// (rejected values) removed and the object name stripped ONLY from a
-/// leading diagnostic prefix — saying the field `is immutable`.
+/// immutable-field violation (R3 P1-8, R4 P1-7, R5 P1-2, R6 P1-1):
+/// `details.causes[]` must be NON-EMPTY and EVERY cause must have reason
+/// `FieldValueInvalid` or `FieldValueForbidden` and a message whose
+/// diagnostic — after stripping ONLY the standard Kubernetes validation
+/// prefixes (a leading object-name prefix, a field path, and the
+/// `Forbidden: ` / `Invalid value: <value>: ` error-type prefix) — is
+/// EXACTLY one of [`IMMUTABLE_FIELD_DIAGNOSTICS`].
 ///
+/// * There is no substring matching (R6 P1-1): an arbitrary CEL /
+///   validation message that merely mentions `immutable` (e.g. `replicas
+///   must be positive when the profile is immutable`) is an ordinary
+///   validation failure.
 /// * A mixed `422` (one immutable cause plus any other invalid field) is NOT
 ///   an immutable-field rejection, so the target object is never deleted
 ///   for it.
 /// * A `422` WITHOUT causes is ambiguous (its free-form message may join
 ///   several field errors, e.g. `spec.selector: field is immutable,
 ///   spec.replicas: must be nonnegative`) and is NEVER an immutable-field
-///   rejection: there is no message-substring fallback.
+///   rejection: there is no message fallback.
 ///
 /// The object name is never removed from the middle of a message (an
 /// object named `a` must not corrupt `field is immutable`).
@@ -1021,8 +1027,115 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
             matches!(
                 c.reason.as_str(),
                 "FieldValueInvalid" | "FieldValueForbidden"
-            ) && unquoted_text(strip_name_prefix(&c.message, object_name)).contains("is immutable")
+            ) && cause_diagnostic(&c.message, object_name)
+                .is_some_and(|d| IMMUTABLE_FIELD_DIAGNOSTICS.contains(&d))
         })
+}
+
+/// The complete, known Kubernetes immutable-field diagnostics (the detail
+/// text of a `field.Invalid` / `field.Forbidden` error), compared by EXACT
+/// equality after prefix stripping and trimming (R6 P1-1).
+pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 7] = [
+    // apimachinery `validation.FieldImmutableErrorMsg`.
+    "field is immutable",
+    // Immutable ConfigMaps / Secrets.
+    "field is immutable when `immutable` is set",
+    // RBAC (Cluster)RoleBinding.
+    "cannot change roleRef",
+    "may not change once set",
+    "may not be changed once set",
+    "cannot be changed",
+    "may not be changed",
+];
+
+/// The diagnostic detail of one cause `message`: strips (in order) a
+/// leading object-name prefix ([`strip_name_prefix`]), ONE leading field
+/// path (`spec.selector: `, `data[bad key]: `), and the error-type prefix
+/// (`Forbidden: ` or `Invalid value: <value>: `, `<value>` either an
+/// escape-aware double-quoted string or an unquoted Go value). `None` when
+/// an `Invalid value: ` prefix carries no detail.
+fn cause_diagnostic<'a>(message: &'a str, object_name: &str) -> Option<&'a str> {
+    let text = strip_name_prefix(message.trim(), object_name).trim();
+    let text = strip_field_path(text);
+    let detail = if let Some(rest) = text.strip_prefix("Forbidden: ") {
+        rest
+    } else if let Some(rest) = text.strip_prefix("Invalid value: ") {
+        skip_invalid_value(rest)?
+    } else {
+        text
+    };
+    Some(detail.trim())
+}
+
+/// Strips ONE leading Kubernetes field path followed by `": "` (segments of
+/// `[A-Za-z0-9_$-]` joined by `.`, each optionally subscripted `[...]`);
+/// anything else is returned unchanged.
+fn strip_field_path(text: &str) -> &str {
+    let Some((head, rest)) = text.split_once(": ") else {
+        return text;
+    };
+    if is_field_path(head) { rest } else { text }
+}
+
+fn is_field_path(head: &str) -> bool {
+    let mut chars = head.chars();
+    let mut segment_len = 0_usize;
+    let mut saw_any = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '$' | '-' => segment_len += 1,
+            '.' => {
+                if segment_len == 0 {
+                    return false;
+                }
+                segment_len = 0;
+            }
+            '[' => {
+                if segment_len == 0 {
+                    return false;
+                }
+                // Subscript: any text up to the closing bracket.
+                if !chars.by_ref().any(|c| c == ']') {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        saw_any = true;
+    }
+    saw_any && !head.ends_with('.')
+}
+
+/// Skips the rejected value of an `Invalid value: ` prefix and the `": "`
+/// that follows it; returns the detail (`None` when there is none).
+fn skip_invalid_value(rest: &str) -> Option<&str> {
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut depth = 0_usize;
+    for (idx, ch) in rest.char_indices() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quote = true,
+            '{' | '[' | '(' => depth = depth.saturating_add(1),
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                if let Some(detail) = rest.get(idx..).and_then(|t| t.strip_prefix(": ")) {
+                    return Some(detail);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Strips a leading diagnostic prefix naming `object_name` — `<name>: `,
@@ -1051,33 +1164,6 @@ fn strip_name_prefix<'a>(text: &'a str, object_name: &str) -> &'a str {
                     .is_some_and(|(_kind, name)| names_object(name))
         });
     if prefixed { rest } else { text }
-}
-
-/// Lowercased `text` with every double-quoted segment (escape-aware)
-/// replaced by a space.
-fn unquoted_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_quote = false;
-    let mut escaped = false;
-    for ch in text.chars() {
-        if in_quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quote = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_quote = true;
-            out.push(' ');
-            continue;
-        }
-        out.push(ch);
-    }
-    out.to_ascii_lowercase()
 }
 
 fn is_deleting(obj: &Value) -> bool {
@@ -1362,5 +1448,66 @@ mod tests {
             "Job \"job\" is invalid: spec.selector: field is immutable",
             &[("FieldValueInvalid", "field is immutable")],
         )));
+    }
+
+    /// R6 P1-1: only EXACT known immutable-field diagnostics count, after
+    /// stripping the standard validation prefixes; a CEL / validation
+    /// message that merely MENTIONS `immutable` is an ordinary validation
+    /// failure (no substring match).
+    #[test]
+    fn r6_p1_1_immutable_diagnostic_requires_exact_known_message() {
+        // The review's counterexample: a CEL rule message mentioning
+        // `immutable` (with and without the standard prefixes).
+        for message in [
+            "replicas must be positive when the profile is immutable",
+            "Invalid value: \"object\": replicas must be positive when the profile is immutable",
+            "spec.replicas: Invalid value: 0: replicas must be positive when the profile is immutable",
+            "spec: Forbidden: replicas must be positive when the profile is immutable",
+            "Invalid value: \"x\": field is immutable unless the profile is mutable",
+            "Invalid value: \"x\": the field is immutable",
+            "Invalid value: \"x\": spec.selector is immutable",
+            "Forbidden: is immutable",
+            "Invalid value: \"field is immutable\"",
+        ] {
+            assert!(
+                !is_immutable_field_rejection(&invalid(
+                    "cfg",
+                    "Widget \"cfg\" is invalid",
+                    &[("FieldValueInvalid", message)],
+                )),
+                "{message}"
+            );
+            assert!(
+                !is_immutable_field_rejection(&invalid(
+                    "cfg",
+                    "Widget \"cfg\" is invalid",
+                    &[("FieldValueForbidden", message)],
+                )),
+                "{message}"
+            );
+        }
+        // Exact known diagnostics behind every standard prefix form.
+        for message in [
+            "field is immutable",
+            "  field is immutable  ",
+            "Forbidden: field is immutable",
+            "Invalid value: \"10.0.0.9\": field is immutable",
+            "Invalid value: \"a \\\": b\": field is immutable",
+            "Invalid value: 3: field is immutable",
+            "Invalid value: rbac.RoleRef{APIGroup:\"rbac.authorization.k8s.io\", Kind:\"Role\", Name:\"r: x\"}: cannot change roleRef",
+            "spec.selector: Invalid value: v1.LabelSelector{MatchLabels:map[string]string{\"a\":\"b\"}}: field is immutable",
+            "data[bad key]: Forbidden: field is immutable when `immutable` is set",
+            "spec.ports[0].nodePort: Invalid value: 30000: may not change once set",
+            "cfg: spec.claimRef: Forbidden: cannot be changed",
+        ] {
+            assert!(
+                is_immutable_field_rejection(&invalid(
+                    "cfg",
+                    "Widget \"cfg\" is invalid",
+                    &[("FieldValueInvalid", message)],
+                )),
+                "{message}"
+            );
+        }
     }
 }

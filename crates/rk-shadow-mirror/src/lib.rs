@@ -80,7 +80,7 @@ pub use source::{
     DEFAULT_MAX_LIST_PAGES, DEFAULT_MAX_OBJECTS_PER_GVR, ListPage, ListedCollection, ReadOnlySource,
 };
 pub use target::{
-    Applied, ApplyOutcome, DeletePin, TargetClient, crd_is_established,
-    is_immutable_field_rejection,
+    Applied, ApplyOutcome, DeletePin, IMMUTABLE_FIELD_DIAGNOSTICS, TargetClient,
+    crd_is_established, is_immutable_field_rejection,
 };
 pub use verify::{ObjectDiff, ObjectDiffKind, VerifyReport, verify_mirror};
