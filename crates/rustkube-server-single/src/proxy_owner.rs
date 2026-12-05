@@ -12,17 +12,23 @@
 //! restarted server resumes its own surviving table, while a table carrying
 //! any other (or no) marker is still refused.
 //!
-//! Persisting: relative to the pinned data-dir fd, `unlinkat` the temp name,
-//! `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`), write, `fsync`, `linkat` to the
-//! final name (never clobbers an existing marker; a lost race re-reads it),
-//! `unlinkat` the temp name, directory `fsync`. Loading fails closed: a
-//! symlink, a non-regular file, a file of another uid or with group/world
-//! access, or a malformed marker is an error, never silently replaced.
+//! Persisting: relative to the pinned data-dir fd, create a temp file under
+//! a name unique to this writer (R7 P1-3: pid + per-process counter +
+//! clock nanos, `O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`; concurrent
+//! first-starts never share, unlink or link each other's temp file), write,
+//! `fsync`, `linkat` to the final name (never clobbers an existing marker;
+//! a lost race unlinks its own temp file and returns the validated winning
+//! marker), `unlinkat` its own temp name, directory `fsync`. Loading fails
+//! closed: a symlink, a FIFO or other non-regular file (opened
+//! `O_NONBLOCK`, so it cannot stall startup), a file of another uid or with
+//! group/world access, or a malformed marker is an error, never silently
+//! replaced.
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rk_proxy::ProxyController;
 use rk_proxy::rk_proxy_nft::{NFT_USERDATA_MAXLEN, NftBackend, OWNER_MARKER_PREFIX};
@@ -33,8 +39,26 @@ use crate::error::{ServerError, err_io};
 
 /// Marker file name inside `--data-dir`.
 pub(crate) const OWNER_MARKER_FILE: &str = "proxy-table-owner.v1";
-/// Temp name the marker is written through.
-const OWNER_MARKER_TMP: &str = ".proxy-table-owner.v1.tmp";
+/// Prefix of the per-writer temp names the marker is written through
+/// ([`temp_name`]).
+const OWNER_MARKER_TMP_PREFIX: &str = ".proxy-table-owner.v1.tmp.";
+/// Bound on fresh temp names tried when one is unexpectedly taken.
+const TEMP_NAME_ATTEMPTS: usize = 16;
+
+/// R7 P1-3: a temp name unique to this writer — pid, a per-process
+/// counter and the clock's nanoseconds — so concurrent creators (threads
+/// or processes) never open, link or unlink each other's temp file.
+fn temp_name() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!(
+        "{OWNER_MARKER_TMP_PREFIX}{}.{seq}.{nanos:08x}",
+        std::process::id()
+    )
+}
 
 /// Adopts the node's persisted owner marker into `proxy` (persisting the
 /// proxy's fresh marker first when the node has none yet).
@@ -61,6 +85,17 @@ pub(crate) fn load_or_persist_owner_marker(
     data_dir: &Path,
     fresh: &[u8],
 ) -> Result<Vec<u8>, ServerError> {
+    load_or_persist_with(data_dir, fresh, &|| {})
+}
+
+/// [`load_or_persist_owner_marker`] calling `before_link` between the
+/// durable temp-file write and its `linkat` (tests interleave racing
+/// creators there).
+fn load_or_persist_with(
+    data_dir: &Path,
+    fresh: &[u8],
+    before_link: &dyn Fn(),
+) -> Result<Vec<u8>, ServerError> {
     if !is_valid_marker(fresh) {
         return Err(err_io(
             "refusing to persist a malformed rk-proxy owner marker",
@@ -75,10 +110,14 @@ pub(crate) fn load_or_persist_owner_marker(
     if let Some(marker) = read_marker(dir.as_fd(), data_dir)? {
         return Ok(marker);
     }
-    if persist_marker(&dir, fresh).map_err(|e| io_err("persist owner marker in", data_dir, e))? {
+    if persist_marker(&dir, fresh, before_link)
+        .map_err(|e| io_err("persist owner marker in", data_dir, e))?
+    {
         return Ok(fresh.to_vec());
     }
-    // Lost a creation race: the winner's marker is the node's marker.
+    // Lost a creation race (our own temp file is already unlinked): the
+    // winner's published, validated marker is the node's marker — never
+    // our unpublished one.
     read_marker(dir.as_fd(), data_dir)?
         .ok_or_else(|| err_io("rk-proxy owner marker vanished after a concurrent create"))
 }
@@ -89,12 +128,14 @@ fn is_valid_marker(m: &[u8]) -> bool {
         && m.iter().all(u8::is_ascii_graphic)
 }
 
-/// `Ok(None)` when no marker is persisted yet.
+/// `Ok(None)` when no marker is persisted yet. R7 P1-4: opened
+/// `O_NONBLOCK`, so a FIFO (or device) planted at the marker path is
+/// rejected by the regular-file check instead of blocking startup.
 fn read_marker(dir: BorrowedFd<'_>, data_dir: &Path) -> Result<Option<Vec<u8>>, ServerError> {
     let fd = match rustix::fs::openat(
         dir,
         OWNER_MARKER_FILE,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -128,36 +169,43 @@ fn read_marker(dir: BorrowedFd<'_>, data_dir: &Path) -> Result<Option<Vec<u8>>, 
 
 /// `Ok(true)`: `marker` is now durably the node's marker; `Ok(false)`: a
 /// concurrent creator won (nothing of ours left behind).
-fn persist_marker(dir: &OwnedFd, marker: &[u8]) -> std::io::Result<bool> {
-    // Never open an existing inode at the temp name (a planted hard link is
-    // unlinked, never written through).
-    // Best effort: absent, or left for the next start to unlink.
-    let _unlinked = rustix::fs::unlinkat(dir, OWNER_MARKER_TMP, AtFlags::empty());
-    let fd = rustix::fs::openat(
-        dir,
-        OWNER_MARKER_TMP,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?;
+///
+/// R7 P1-3: the temp file is created `O_EXCL` under a name unique to this
+/// writer ([`temp_name`]); only that name is ever linked or unlinked, so a
+/// concurrent creator's (or a stale) temp file is never touched, and the
+/// published marker is always exactly the bytes its linker wrote.
+fn persist_marker(dir: &OwnedFd, marker: &[u8], before_link: &dyn Fn()) -> std::io::Result<bool> {
+    let mut attempt = 0usize;
+    let (tmp, fd) = loop {
+        let tmp = temp_name();
+        match rustix::fs::openat(
+            dir,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => break (tmp, fd),
+            // Someone else's file under our would-be name: never touched;
+            // pick a fresh name.
+            Err(Errno::EXIST) if attempt + 1 < TEMP_NAME_ATTEMPTS => attempt += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
     let mut f = File::from(fd);
     let linked = f
         .write_all(marker)
         .and_then(|()| f.sync_all())
         .and_then(|()| {
-            match rustix::fs::linkat(
-                dir,
-                OWNER_MARKER_TMP,
-                dir,
-                OWNER_MARKER_FILE,
-                AtFlags::empty(),
-            ) {
+            before_link();
+            match rustix::fs::linkat(dir, tmp.as_str(), dir, OWNER_MARKER_FILE, AtFlags::empty()) {
                 Ok(()) => Ok(true),
                 Err(Errno::EXIST) => Ok(false),
                 Err(e) => Err(e.into()),
             }
         });
-    // Best effort: absent, or left for the next start to unlink.
-    let _unlinked = rustix::fs::unlinkat(dir, OWNER_MARKER_TMP, AtFlags::empty());
+    // Our own temp name only. Best effort: on failure it is merely an
+    // orphaned private temp file, never read as a marker.
+    let _unlinked = rustix::fs::unlinkat(dir, tmp.as_str(), AtFlags::empty());
     let linked = linked?;
     rustix::fs::fsync(dir)?;
     Ok(linked)
@@ -180,7 +228,10 @@ mod tests {
     };
     use rk_proxy::{ProxyController, ProxyControllerConfig};
 
-    use super::{OWNER_MARKER_FILE, adopt_persisted_owner_marker, load_or_persist_owner_marker};
+    use super::{
+        OWNER_MARKER_FILE, OWNER_MARKER_TMP_PREFIX, adopt_persisted_owner_marker,
+        load_or_persist_owner_marker, load_or_persist_with,
+    };
 
     const NFPROTO_INET: u8 = 1;
 
@@ -307,5 +358,124 @@ mod tests {
             NftErrorKind::ForeignTable
         );
         assert_eq!(b.state_snapshot(), before, "foreign table untouched");
+    }
+
+    /// R7 P1-3: two first-starts racing to create the marker. Writer B
+    /// has durably written its temp file and is about to link it when
+    /// writer A links; B's `linkat` then gets `EEXIST`. Each writer only
+    /// ever touches its OWN temp file, so the published marker is exactly
+    /// what its linker wrote, and both return that single persisted marker
+    /// (the loser never returns its unpublished one). Stale or foreign
+    /// temp files are never touched.
+    #[test]
+    fn r7_p1_3_racing_creators_agree_on_the_single_published_marker() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Pre-existing temp files (legacy fixed name, a stale per-writer
+        // name): never unlinked, linked or written through.
+        let legacy = dir.path().join(".proxy-table-owner.v1.tmp");
+        let stale = dir.path().join(format!("{OWNER_MARKER_TMP_PREFIX}stale"));
+        for p in [&legacy, &stale] {
+            std::fs::write(p, marker("planted")).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (b_ready_tx, b_ready_rx) = sync_channel::<()>(1);
+        let (a_done_tx, a_done_rx) = sync_channel::<()>(1);
+        let path = dir.path().to_path_buf();
+        let b = std::thread::spawn(move || {
+            load_or_persist_with(&path, &marker("b"), &|| {
+                b_ready_tx.send(()).unwrap();
+                a_done_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("writer A finished");
+            })
+        });
+        let a = load_or_persist_with(dir.path(), &marker("a"), &|| {
+            b_ready_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("writer B wrote its temp file");
+        });
+        a_done_tx.send(()).unwrap();
+        let b = b.join().unwrap();
+
+        let published = std::fs::read(dir.path().join(OWNER_MARKER_FILE)).unwrap();
+        let a = a.expect("winner A");
+        let b = b.expect("loser B returns the winner's marker");
+        assert_eq!(a, published, "winner returns the published marker");
+        assert_eq!(b, published, "loser returns the published marker");
+        assert_eq!(published, marker("a"));
+        for p in [&legacy, &stale] {
+            assert_eq!(std::fs::read(p).unwrap(), marker("planted"), "untouched");
+        }
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names.len(),
+            3,
+            "no temp file of either writer left: {names:?}"
+        );
+
+        // Free-running stress: many concurrent first-starts per data dir
+        // always agree on one published marker.
+        for round in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let got: Vec<_> = (0..8)
+                .map(|i| {
+                    let path = dir.path().to_path_buf();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        load_or_persist_owner_marker(&path, &marker(&format!("r{round}w{i}")))
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap())
+                .collect();
+            let published = std::fs::read(dir.path().join(OWNER_MARKER_FILE)).unwrap();
+            assert!(got.iter().all(|m| *m == published), "round {round}");
+        }
+    }
+
+    /// R7 P1-4: a FIFO planted at the marker path is rejected at once (it
+    /// is opened `O_NONBLOCK` and fails the regular-file check) instead of
+    /// blocking startup forever in `open(2)`.
+    #[test]
+    fn r7_p1_4_fifo_marker_fails_fast_instead_of_blocking() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            dir.path().join(OWNER_MARKER_FILE).as_path(),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let path = dir.path().to_path_buf();
+        let start = Instant::now();
+        // Detached: on a regression the thread stays blocked in `open`.
+        std::thread::spawn(move || {
+            let _sent = tx.send(load_or_persist_owner_marker(&path, &marker("a")));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("startup blocked on a FIFO marker");
+        assert!(res.is_err(), "a FIFO marker must be refused");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let meta = std::fs::symlink_metadata(dir.path().join(OWNER_MARKER_FILE)).unwrap();
+        assert!(
+            std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()),
+            "never replaced"
+        );
     }
 }

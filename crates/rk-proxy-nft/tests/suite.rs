@@ -13049,6 +13049,64 @@ mod r5_table_owner {
         let own = TableOwnership::acquire(&t).unwrap();
         assert!(next.teardown_owned(&own).unwrap().is_some());
     }
+
+    /// R7 P1-2: a crash leaves the owned table behind; the restarted
+    /// applier adopts the persisted marker and is stopped BEFORE its first
+    /// sync (e.g. cancelled while waiting for informer cache sync). Its
+    /// ownership is `PendingVerification`, so `teardown_owned` still probes
+    /// the kernel under the lock and deletes the survivor — while a table
+    /// carrying a different marker is left untouched, and a probe error is
+    /// an `Err` (never a silent "not owned").
+    #[test]
+    fn adopted_marker_teardown_before_first_sync_deletes_crash_survivor_only() {
+        let t = unique("crash");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut first = applier(&b, &t);
+        first.bootstrap().unwrap();
+        let marker = first.owner_marker().to_vec();
+        drop(first); // crash: no teardown, the owned table survives
+        assert!(
+            matches!(live(&b, &t), TableOwnerProbe::Present { userdata: Some(ref u) } if *u == marker)
+        );
+
+        // Restart: adopt the persisted marker, stop before any sync.
+        let mut restarted = applier(&b, &t).with_owner_marker(marker.clone()).unwrap();
+        assert!(!restarted.is_bootstrapped());
+        assert_eq!(
+            restarted.table_ownership(),
+            TableOwnershipState::PendingVerification
+        );
+        let own = TableOwnership::acquire(&t).unwrap();
+        b.inject_probe_error(probe_err());
+        assert_eq!(
+            restarted.teardown_owned(&own).unwrap_err().kind(),
+            NftErrorKind::Io
+        );
+        assert_eq!(deletes(&b), 0);
+        assert!(
+            restarted.teardown_owned(&own).unwrap().is_some(),
+            "crash survivor carrying the adopted marker is deleted"
+        );
+        assert_eq!(deletes(&b), 1);
+        assert_eq!(live(&b, &t), TableOwnerProbe::Absent);
+        assert_eq!(restarted.table_ownership(), TableOwnershipState::NotOwned);
+        drop(own);
+
+        // A same-named table with a different marker survives such a
+        // teardown untouched.
+        let t2 = unique("crash_foreign");
+        b.seed_foreign_table(NFPROTO_INET, &t2, Some(foreign()));
+        let mut other = applier(&b, &t2).with_owner_marker(marker).unwrap();
+        let own2 = TableOwnership::acquire(&t2).unwrap();
+        assert!(other.teardown_owned(&own2).unwrap().is_none());
+        assert_eq!(deletes(&b), 1);
+        assert_eq!(
+            live(&b, &t2),
+            TableOwnerProbe::Present {
+                userdata: Some(foreign())
+            }
+        );
+    }
 }
 
 /// R6 P1-1 (Astra R6): EVERY batch that mutates an existing table —

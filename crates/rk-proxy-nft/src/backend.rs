@@ -309,7 +309,8 @@ impl NetlinkNftBackend {
     }
 
     /// R4 P1-3: `NFT_MSG_GETTABLE` dump of `inet`, reduced to `table`'s
-    /// presence and owner marker.
+    /// presence and owner marker. Any netlink error (including `ENOENT`)
+    /// is an `Err`, never [`TableOwnerProbe::Absent`].
     fn dump_table_owner_locked(sock: &OwnedFd, table: &str) -> Result<TableOwnerProbe, NftError> {
         validate_nft_name("table", table)?;
         let (req, seq) = encode_gettable_dump_request(NFPROTO_INET)?;
@@ -329,18 +330,14 @@ impl NetlinkNftBackend {
                 ));
             }
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            match parse_table_dump_datagram(slice, seq, table, &mut probe) {
-                Ok(true) => return Ok(probe),
-                Ok(false) => {}
-                Err(err)
-                    if err.kind()
-                        == NftErrorKind::Kernel {
-                            errno: ERRNO_ENOENT,
-                        } =>
-                {
-                    return Ok(TableOwnerProbe::Absent);
-                }
-                Err(err) => return Err(err),
+            // R7 P1-1: `Absent` is reported ONLY after a complete,
+            // successful family-wide dump (`NLMSG_DONE`) lacking `table`.
+            // A family-wide `GETTABLE` dump never legitimately fails with
+            // `ENOENT`, so every kernel error — `ENOENT` included — is
+            // propagated: mistaking a failed dump for "absent" would let a
+            // caller recreate or forget a table it never saw.
+            if parse_table_dump_datagram(slice, seq, table, &mut probe)? {
+                return Ok(probe);
             }
         }
     }
@@ -1494,9 +1491,9 @@ mod tests {
     use crate::error::ERRNO_EINVAL;
     use crate::transaction::split_transaction_into_batches;
     use crate::wire::{
-        NFPROTO_INET, NFT_MSG_NEWCHAIN, NFT_MSG_NEWSET, NLMSG_DONE, NLMSG_ERROR, NLMSG_HDRLEN,
-        SetElem, finalize_nlmsg_at, nft_msg_type, push_nfgenmsg, push_nla, push_nla_str,
-        push_nlmsghdr,
+        NFPROTO_INET, NFT_MSG_NEWCHAIN, NFT_MSG_NEWSET, NFT_MSG_NEWTABLE, NFTA_TABLE_USERDATA,
+        NLMSG_DONE, NLMSG_ERROR, NLMSG_HDRLEN, SetElem, finalize_nlmsg_at, nft_msg_type,
+        push_nfgenmsg, push_nla, push_nla_str, push_nlmsghdr,
     };
     use rustix::net::SocketFlags;
 
@@ -1756,6 +1753,91 @@ mod tests {
             t.join().expect("server");
             assert_eq!(err.kind(), NftErrorKind::Unsupported);
             assert!(err.is_permanent());
+        }
+    }
+
+    /// R7 P1-1: the PRODUCTION `NetlinkNftBackend::probe_table_owner`
+    /// (real `GETTABLE` send + recv + dump parsing over a socket) reports
+    /// `Absent` only after a complete dump lacking the table, and turns a
+    /// kernel `ENOENT` reply into `Err` — never `Absent`.
+    #[test]
+    fn r7_p1_1_netlink_gettable_enoent_is_error_and_absent_needs_complete_dump() {
+        fn read_seq(fd: &OwnedFd) -> u32 {
+            let mut buf = [0u8; 256];
+            let (n, _) = rustix::net::recv(fd, &mut buf, RecvFlags::empty()).expect("recv req");
+            assert!(n >= NLMSG_HDRLEN);
+            let b: [u8; 4] = buf.get(8..12).and_then(|s| s.try_into().ok()).expect("seq");
+            u32::from_ne_bytes(b)
+        }
+        fn backend_pair() -> (NetlinkNftBackend, OwnedFd) {
+            let (client_fd, server_fd) = rustix::net::socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("socketpair");
+            let backend = NetlinkNftBackend {
+                sock: Mutex::new(client_fd),
+                use_genid_guard: false,
+                max_genid_retries: 1,
+                max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+            };
+            (backend, server_fd)
+        }
+
+        // 1. `ENOENT` from the GETTABLE dump is an error, not `Absent`.
+        let (backend, server_fd) = backend_pair();
+        let t = std::thread::spawn(move || {
+            let seq = read_seq(&server_fd);
+            let mut reply = Vec::with_capacity(36);
+            let start = push_nlmsghdr(&mut reply, NLMSG_ERROR, 0, seq);
+            reply.extend_from_slice(&(-ERRNO_ENOENT).to_ne_bytes());
+            reply.extend_from_slice(&[0u8; 16]);
+            finalize_nlmsg_at(&mut reply, start).expect("err");
+            rustix::net::send(&server_fd, &reply, SendFlags::empty()).expect("send enoent");
+        });
+        let res = backend.probe_table_owner("rustkube_proxy");
+        t.join().expect("server");
+        let err = res.expect_err("ENOENT from GETTABLE must be Err, never Absent");
+        assert_eq!(
+            err.kind(),
+            NftErrorKind::Kernel {
+                errno: ERRNO_ENOENT
+            }
+        );
+
+        // 2. A complete dump (other tables + `NLMSG_DONE`) lacking the
+        //    table is the only way to get `Absent`; a listed table is
+        //    `Present` with its marker.
+        for (listed, expect) in [
+            ("other_table", TableOwnerProbe::Absent),
+            (
+                "rustkube_proxy",
+                TableOwnerProbe::Present {
+                    userdata: Some(b"mk".to_vec()),
+                },
+            ),
+        ] {
+            let (backend, server_fd) = backend_pair();
+            let t = std::thread::spawn(move || {
+                let seq = read_seq(&server_fd);
+                let mut reply = Vec::new();
+                let s1 = push_nlmsghdr(&mut reply, nft_msg_type(NFT_MSG_NEWTABLE), 0, seq);
+                push_nfgenmsg(&mut reply, NFPROTO_INET, 0);
+                push_nla_str(&mut reply, 1, listed).expect("name");
+                push_nla(&mut reply, NFTA_TABLE_USERDATA, b"mk").expect("udata");
+                finalize_nlmsg_at(&mut reply, s1).expect("fin");
+                let s2 = push_nlmsghdr(&mut reply, NLMSG_DONE, 0, seq);
+                reply.extend_from_slice(&0i32.to_ne_bytes());
+                finalize_nlmsg_at(&mut reply, s2).expect("done");
+                rustix::net::send(&server_fd, &reply, SendFlags::empty()).expect("send dump");
+            });
+            let probe = backend
+                .probe_table_owner("rustkube_proxy")
+                .expect("complete dump probes cleanly");
+            t.join().expect("server");
+            assert_eq!(probe, expect);
         }
     }
 }
