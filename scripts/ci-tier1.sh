@@ -194,6 +194,11 @@ run_step "kubectl-table-and-negotiation syntax check" env PYTHONPYCACHEPREFIX="$
 run_step "kubectl-table-and-negotiation run.sh syntax check" bash -n tools/kubectl-table-and-negotiation/run.sh
 run_step "kubectl-logs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-logs/test_logs.py
 run_step "kubectl-logs run.sh syntax check" bash -n tools/kubectl-logs/run.sh
+run_step "kubectl-krew-plugins syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-krew-plugins/test_krew_plugins.py
+run_step "kubectl-krew-plugins run.sh syntax check" bash -n tools/kubectl-krew-plugins/run.sh
+run_step "kubectl-krew-plugins pins.json check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -c 'import json; json.load(open("tools/kubectl-krew-plugins/pins.json"))'
+run_step "kubectl-krew-plugins self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/kubectl-krew-plugins/test_krew_plugins.py --self-test
+run_step "kubectl-krew-plugins self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/kubectl-krew-plugins/test_krew_plugins.py --self-test
 run_step "kubectl-port-forward-proxy syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-port-forward-proxy/test_port_forward_proxy.py
 run_step "kubectl-port-forward-proxy run.sh syntax check" bash -n tools/kubectl-port-forward-proxy/run.sh
 run_step "kubectl-rollout-scale-events syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-rollout-scale-events/test_rollout_scale_events.py

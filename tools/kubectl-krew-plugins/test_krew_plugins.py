@@ -1,0 +1,1781 @@
+#!/usr/bin/env python3
+"""Phase-2 test-gate `test-kubectl-krew-plugins`: real, unmodified krew-installed
+kubectl plugins (`ctx`, `ns`, `tree`, `neat`, `who-can`, `view-secret`, `stern`)
+plus `kubectl plugin list` discovery, driven through pinned `kubectl` v1.37 against
+a live HTTPS `rk-apiserver` (`client_go_harness`: real mTLS authn, RBAC authz,
+built-in admission, ReplicaSet/Deployment/GC controllers, and a live mTLS
+`rk-kubelet-streaming` CRI log server behind `node_proxy`).
+
+Install (offline after the first run, reproducible):
+  * `pins.json` pins a krew-index git commit plus every plugin's version, archive
+    URL and SHA256 for linux/amd64 + linux/arm64. The index checkout is cached at
+    exactly that commit; each manifest is re-checked to still carry the pinned
+    version/URL/SHA256; every archive is cached and verified against its SHA256.
+  * An isolated cached `KREW_ROOT` is built once per pin set: the pinned krew binary
+    bootstraps itself (`krew install --no-update-index krew`) and `kubectl krew install
+    --no-update-index ctx ns tree neat who-can view-secret stern` installs every plugin
+    from the pinned index (krew verifies each archive SHA256 against the manifest).
+    Every run re-verifies it (index commit, `kubectl krew list`, receipts, recorded
+    binary SHA256s) and rebuilds it on any drift.
+
+Exit criteria exercised (all through `kubectl <plugin>` dispatch):
+  1. `kubectl plugin list` discovers exactly the 8 krew binaries, no warnings.
+  2. `kubectl ctx`: list / switch / `-` / `-c` / rename / unknown-context error on a
+     multi-context kubeconfig, each switch proven live via SelfSubjectReview
+     (`kubectl auth whoami`) and an RBAC 403 for the read-only identity.
+  3. `kubectl ns`: list == live namespace list, switch (validated by a live GET), `-`,
+     `-c`, unknown-namespace error, and a namespaced create landing in the switched
+     namespace.
+  4. `kubectl tree`: Deployment -> ReplicaSet -> Pods (controller-created) plus a
+     Deployment-owned ConfigMap and Pod-owned Secret, rendered exactly (prefixes,
+     kind/name sort order, READY/STATUS from live conditions) via discovery + dynamic
+     list across every listable namespaced resource.
+  5. `kubectl neat`: stdin (`kubectl get -o yaml | kubectl neat`) and `neat get --`
+     modes strip managedFields/status/uid/resourceVersion/creationTimestamp/
+     generation/last-applied, keep only live data, and the result server-side
+     dry-run applies cleanly.
+  6. `kubectl who-can`: byte-exact output (Go tabwriter emulation) and `-o json` equal
+     to an independent RBAC evaluation over the live Roles/ClusterRoles/Bindings for
+     resource, resourceName, subresource, non-resource URL and `-A` queries, plus the
+     SelfSubjectAccessReview warning path (`--as`); every listed subject is confirmed
+     allowed (and every decoy denied) by a live SubjectAccessReview.
+  7. `kubectl view-secret`: single key, `--all`, sole-key auto-select, stringData,
+     multi-line values, missing secret/key errors, all equal to live decoded data.
+  8. `kubectl stern deployment/<name>`: watch + follow across two pods, a container
+     restart (new containerID + `1.log`: upstream `+`/`-`/`+` tail lifecycle, the old
+     stream ending at EOF exactly like kubelet) and a pod restart (pod deleted and
+     replaced by the ReplicaSet), with zero lost and zero duplicated lines; plus
+     `kubectl logs -f` returning when the followed container exits, and
+     `stern --no-follow`.
+
+`--self-test` runs the pure helpers' unit checks (tabwriter, RBAC matcher, tree prefix,
+subset) without a harness; every check uses `expect()` so `PYTHONOPTIMIZE` can't strip it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
+PINS_FILE = Path(__file__).resolve().parent / "pins.json"
+
+sys.path.insert(0, str(SKEW_DIR))
+from skewharness import install as skew_install  # noqa: E402
+from skewharness.util import (  # noqa: E402
+    Interrupted,
+    SignalGuard,
+    defer_signals,
+    kill_children,
+    kill_process_group,
+    register_child,
+    run_in_group,
+    unregister_child,
+)
+
+DEFAULT_STARTUP_TIMEOUT_S = 30.0
+NODE_NAME = "worker-1"
+PAUSE_IMAGE = "registry.k8s.io/pause:3.10.1"
+PLUGIN_ORDER = ("ctx", "ns", "tree", "neat", "who-can", "view-secret", "stern")
+RBAC_GROUP = "rbac.authorization.k8s.io"
+
+
+def expect(cond: object, msg: object = "assertion failed") -> None:
+    """Always-on check that cannot be stripped by `python3 -O` / `PYTHONOPTIMIZE`."""
+    if not cond:
+        raise AssertionError(str(msg))
+
+
+def expect_ok(res: subprocess.CompletedProcess[str], context: str) -> None:
+    expect(
+        res.returncode == 0,
+        f"{context}: rc={res.returncode} stdout={res.stdout[-2000:]!r} stderr={res.stderr[-2000:]!r}",
+    )
+
+
+def expect_fail(res: subprocess.CompletedProcess[str], context: str) -> None:
+    """Clean non-zero exit (`0 < rc < 124`): not success, timeout or signal death."""
+    expect(
+        0 < res.returncode < 124,
+        f"{context}: expected clean failure (0 < rc < 124), got rc={res.returncode} "
+        f"stdout={res.stdout!r} stderr={res.stderr!r}",
+    )
+
+
+# ---------------------------------------------------------------------------------
+# Pure helpers (covered by --self-test)
+# ---------------------------------------------------------------------------------
+
+
+def go_tabwriter(rows: list[list[str]], padding: int = 2) -> str:
+    """Render one Go `text/tabwriter` column block as who-can configures it
+    (`Init(out, 0, 8, 2, ' ', 0)`): every row is `cell\\t...\\tlast\\n`; all cells but
+    the last are padded to `max(rune width) + padding`; the last cell is emitted
+    verbatim (so empty trailing cells leave the previous column's padding)."""
+    if not rows:
+        return ""
+    ncols = len(rows[0])
+    expect(all(len(r) == ncols for r in rows), f"ragged tabwriter block: {rows!r}")
+    widths = [max(len(r[c]) for r in rows) + padding for c in range(ncols - 1)]
+    out = []
+    for r in rows:
+        line = "".join(cell.ljust(widths[i]) for i, cell in enumerate(r[:-1])) + r[-1]
+        out.append(line + "\n")
+    return "".join(out)
+
+
+def rule_matches(
+    rule: dict,
+    *,
+    verb: str,
+    group: str = "",
+    resource: str = "",
+    subresource: str = "",
+    name: str = "",
+    non_resource_url: str = "",
+    who_can_quirks: bool,
+) -> bool:
+    """RBAC `PolicyRule` match. `who_can_quirks=False` is upstream Kubernetes
+    (`rbac/v1` helpers: `*` verbs/groups/resources, `*/subresource`, resourceNames,
+    trailing-`*` non-resource URL prefixes). `who_can_quirks=True` mirrors
+    kubectl-who-can v0.4.0's `policy_rule_matcher.go`, which only knows `*` and exact
+    `resource[/subresource]` and compares non-resource URLs exactly."""
+    verbs = rule.get("verbs") or []
+    if "*" not in verbs and verb not in verbs:
+        return False
+    if non_resource_url:
+        for u in rule.get("nonResourceURLs") or []:
+            if u == non_resource_url:
+                return True
+            if not who_can_quirks and u.endswith("*") and non_resource_url.startswith(u[:-1]):
+                return True
+        return False
+    groups = rule.get("apiGroups") or []
+    if "*" not in groups and group not in groups:
+        return False
+    combined = f"{resource}/{subresource}" if subresource else resource
+    resources = rule.get("resources") or []
+    res_ok = "*" in resources or combined in resources
+    if not res_ok and subresource and not who_can_quirks:
+        res_ok = f"*/{subresource}" in resources
+    if not res_ok:
+        return False
+    names = rule.get("resourceNames") or []
+    return not names or name in names
+
+
+def who_can_bindings(
+    rbac: dict,
+    *,
+    namespace: str,
+    who_can_quirks: bool,
+    **attrs: str,
+) -> tuple[list[dict], list[dict]]:
+    """Bindings granting `attrs` in `namespace` (`""` = `--all-namespaces`, where
+    who-can skips RoleBindings entirely), in live API list order, following
+    kubectl-who-can's Roles/ClusterRoles -> RoleBindings/ClusterRoleBindings walk."""
+
+    def grants(obj: dict) -> bool:
+        return any(rule_matches(r, who_can_quirks=who_can_quirks, **attrs) for r in obj.get("rules") or [])
+
+    roles = {r["metadata"]["name"] for r in rbac["roles"] if grants(r)}
+    cluster_roles = {r["metadata"]["name"] for r in rbac["clusterroles"] if grants(r)}
+    rbs: list[dict] = []
+    if namespace:
+        for rb in rbac["rolebindings"]:
+            ref = rb.get("roleRef") or {}
+            if (ref.get("kind") == "Role" and ref.get("name") in roles) or (
+                ref.get("kind") == "ClusterRole" and ref.get("name") in cluster_roles
+            ):
+                rbs.append(rb)
+    crbs = [c for c in rbac["clusterrolebindings"] if (c.get("roleRef") or {}).get("name") in cluster_roles]
+    return rbs, crbs
+
+
+def who_can_render(
+    action: str,
+    rbs: list[dict],
+    crbs: list[dict],
+    *,
+    resource_mode: bool,
+    warnings: list[str] | None = None,
+) -> str:
+    """Byte-exact kubectl-who-can v0.4.0 `PrintWarnings` + `PrintChecks` (non-wide)."""
+    out = ""
+    if warnings:
+        out += "Warning: The list might not be complete due to missing permission(s):\n"
+        out += "".join(f"\t{w}\n" for w in warnings)
+        out += "\n"
+    if resource_mode:
+        if not rbs:
+            out += f"No subjects found with permissions to {action} assigned through RoleBindings\n"
+        else:
+            rows = [["ROLEBINDING", "NAMESPACE", "SUBJECT", "TYPE", "SA-NAMESPACE"]]
+            for rb in rbs:
+                for s in rb.get("subjects") or []:
+                    rows.append(
+                        [rb["metadata"]["name"], rb["metadata"]["namespace"], s["name"], s["kind"], s.get("namespace", "")]
+                    )
+            out += go_tabwriter(rows)
+        out += "\n"
+    if not crbs:
+        out += f"No subjects found with permissions to {action} assigned through ClusterRoleBindings\n"
+    else:
+        rows = [["CLUSTERROLEBINDING", "SUBJECT", "TYPE", "SA-NAMESPACE"]]
+        for crb in crbs:
+            for s in crb.get("subjects") or []:
+                rows.append([crb["metadata"]["name"], s["name"], s["kind"], s.get("namespace", "")])
+        out += go_tabwriter(rows)
+    return out
+
+
+def who_can_json(rbs: list[dict], crbs: list[dict], *, resource_mode: bool) -> dict:
+    """kubectl-who-can v0.4.0 `ExportData` (`-o json`) as parsed JSON."""
+
+    def rows(items: list[dict]) -> list[dict]:
+        return [
+            {"name": b["metadata"]["name"], "roleRef": b["roleRef"], "subjects": b["subjects"]}
+            for b in items
+            if b.get("subjects")
+        ]
+
+    data: dict = {}
+    if resource_mode and rbs:
+        data["roleBindings"] = rows(rbs)
+    if crbs:
+        data["clusterRoleBindings"] = rows(crbs)
+    return data
+
+
+def tree_print_prefix(p: str) -> str:
+    """Port of kubectl-tree v0.6.0 `printPrefix` (`├─`/`└─`/`│ ` drawing)."""
+    first, last, pipe = "├─", "└─", "│ "
+    if p.endswith(first):
+        p = p.replace(first, pipe, p.count(first) - 1)
+    else:
+        p = p.replace(first, pipe)
+    if p.endswith(last):
+        p = p.replace(last, "  ", p.count(last) - 1)
+    else:
+        p = p.replace(last, "  ")
+    return p
+
+
+def tree_expected_names(node: tuple[str, list], prefix: str = "") -> list[str]:
+    """Expected NAME column for a `(Kind/name, [children...])` tree, children already
+    in kubectl-tree order (Kind, then name)."""
+    label, children = node
+    out = [tree_print_prefix(prefix) + label]
+    for i, child in enumerate(children):
+        p = prefix + ("└─" if i == len(children) - 1 else "├─")
+        out.extend(tree_expected_names(child, p))
+    return out
+
+
+def parse_columns(text: str) -> list[dict[str, str]]:
+    """Parse an aligned table (uitable / tabwriter) by its header column offsets."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    expect(lines, f"empty table output: {text!r}")
+    header = lines[0]
+    cols = [(m.group(0), m.start()) for m in re.finditer(r"\S+", header)]
+    rows = []
+    for ln in lines[1:]:
+        row = {}
+        for i, (name, start) in enumerate(cols):
+            end = cols[i + 1][1] if i + 1 < len(cols) else len(ln)
+            row[name] = ln[start:end].strip()
+        rows.append(row)
+    return rows
+
+
+def is_subset(small: object, big: object) -> bool:
+    """`small` only contains data present in `big` (dict keys recursively; every list
+    element of `small` is a subset of some element of the same list in `big`)."""
+    if isinstance(small, dict):
+        return isinstance(big, dict) and all(k in big and is_subset(v, big[k]) for k, v in small.items())
+    if isinstance(small, list):
+        return isinstance(big, list) and all(any(is_subset(s, b) for b in big) for s in small)
+    return small == big
+
+
+def self_test() -> int:
+    # tabwriter: exact bytes captured from kubectl-who-can v0.4.0 output.
+    got = go_tabwriter(
+        [
+            ["ROLEBINDING", "NAMESPACE", "SUBJECT", "TYPE", "SA-NAMESPACE"],
+            ["alice-reads", "team-a", "alice", "User", ""],
+            ["alice-reads", "team-a", "devs", "Group", ""],
+        ]
+    )
+    expect(
+        got
+        == "ROLEBINDING  NAMESPACE  SUBJECT  TYPE   SA-NAMESPACE\n"
+        "alice-reads  team-a     alice    User   \n"
+        "alice-reads  team-a     devs     Group  \n",
+        repr(got),
+    )
+    # RBAC matcher: upstream vs who-can quirks.
+    star_scale = {"apiGroups": ["*"], "resources": ["*/scale"], "verbs": ["update"]}
+    attrs = {"verb": "update", "group": "apps", "resource": "deployments", "subresource": "scale"}
+    expect(rule_matches(star_scale, who_can_quirks=False, **attrs), "k8s */scale")
+    expect(not rule_matches(star_scale, who_can_quirks=True, **attrs), "who-can */scale")
+    wild_url = {"nonResourceURLs": ["*"], "verbs": ["*"]}
+    expect(rule_matches(wild_url, verb="get", non_resource_url="/x", who_can_quirks=False), "k8s url *")
+    expect(not rule_matches(wild_url, verb="get", non_resource_url="/x", who_can_quirks=True), "who-can url *")
+    named = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"], "resourceNames": ["a"]}
+    for quirks in (False, True):
+        expect(rule_matches(named, verb="get", resource="configmaps", name="a", who_can_quirks=quirks), "name a")
+        expect(not rule_matches(named, verb="get", resource="configmaps", name="b", who_can_quirks=quirks), "b")
+        expect(not rule_matches(named, verb="get", resource="configmaps", who_can_quirks=quirks), "nameless")
+        expect(
+            not rule_matches(named, verb="get", group="apps", resource="configmaps", name="a", who_can_quirks=quirks),
+            "group",
+        )
+        expect(not rule_matches(named, verb="list", resource="configmaps", name="a", who_can_quirks=quirks), "verb")
+    # kubectl-tree prefixes.
+    tree = ("Deployment/d", [("ConfigMap/c", []), ("ReplicaSet/r", [("Pod/a", [("Secret/s", [])]), ("Pod/b", [])])])
+    expect(
+        tree_expected_names(tree)
+        == ["Deployment/d", "├─ConfigMap/c", "└─ReplicaSet/r", "  ├─Pod/a", "  │ └─Secret/s", "  └─Pod/b"],
+        repr(tree_expected_names(tree)),
+    )
+    expect(is_subset({"a": [{"x": 1}]}, {"a": [{"x": 1, "y": 2}, {"z": 3}], "b": 1}), "subset")
+    expect(not is_subset({"a": [{"x": 2}]}, {"a": [{"x": 1}]}), "not subset")
+    rows = parse_columns("A    B  C\nx         z\nlong y  w\n")
+    expect(rows == [{"A": "x", "B": "", "C": "z"}, {"A": "long", "B": "y", "C": "w"}], repr(rows))
+    print("test-kubectl-krew-plugins: self-test OK", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------------
+# Pinned krew + plugin installation
+# ---------------------------------------------------------------------------------
+
+
+def default_cache_dir() -> Path:
+    env = os.environ.get("KREW_PLUGINS_CACHE")
+    if env:
+        return Path(env)
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "rustkube" / "kubectl-krew-plugins"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_verified(url: str, sha256: str, cache: Path) -> Path:
+    """Content-addressed archive cache (`<cache>/archives/<sha256>/<basename>`) for the
+    krew bootstrap tarball, re-verified against the pin on every use."""
+    dest = cache / "archives" / sha256 / url.rsplit("/", 1)[-1]
+    if dest.is_file() and sha256_file(dest) == sha256:
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="krew-dl-", dir=dest.parent) as td:
+        tmp = Path(td) / "archive"
+        print(f"  downloading {url}", flush=True)
+        req = urllib.request.Request(url, headers={"User-Agent": "rustkube-kubectl-krew-plugins"})
+        with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as out:
+            shutil.copyfileobj(resp, out, 1 << 20)
+        got = sha256_file(tmp)
+        if got != sha256:
+            raise SystemExit(f"SHA256 mismatch for {url}: expected {sha256}, got {got}")
+        os.replace(tmp, dest)
+    return dest
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
+    if res.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)} failed in {cwd}: {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
+def _index_ok(path: Path, url: str, commit: str) -> bool:
+    if not (path / ".git").is_dir():
+        return False
+    try:
+        return (
+            _git(["rev-parse", "HEAD"], path) == commit
+            and _git(["status", "--porcelain"], path) == ""
+            and _git(["remote", "get-url", "origin"], path) == url
+            and _git(["symbolic-ref", "--short", "HEAD"], path) == "master"
+        )
+    except SystemExit:
+        return False
+
+
+def ensure_index(cache: Path, url: str, commit: str) -> Path:
+    """krew-index checkout at exactly `commit` (branch `master`, `origin` = `url`, the
+    layout krew expects for its `default` index)."""
+    dest = cache / "krew-index" / commit
+    if _index_ok(dest, url, commit):
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(dest, ignore_errors=True)
+    tmp = Path(tempfile.mkdtemp(prefix="index-", dir=dest.parent))
+    try:
+        print(f"  fetching krew-index {commit} <- {url}", flush=True)
+        _git(["init", "-q", "."], tmp)
+        _git(["remote", "add", "origin", url], tmp)
+        _git(["fetch", "-q", "--depth", "1", "origin", commit], tmp)
+        _git(["checkout", "-q", "-B", "master", "FETCH_HEAD"], tmp)
+        if not _index_ok(tmp, url, commit):
+            raise SystemExit(f"krew-index checkout at {commit} failed verification")
+        os.replace(tmp, dest)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return dest
+
+
+class KrewInstall:
+    """Isolated, cached `KREW_ROOT` populated by real krew from the pinned index.
+
+    Built once per pin set at `<cache>/krew-root/<commit>-<pins digest>` (krew's bin
+    symlinks are absolute, so it is built in place under an exclusive `flock`): the
+    pinned krew binary bootstraps itself (`krew install --no-update-index krew`) and
+    then `kubectl krew install --no-update-index ctx ns tree neat who-can view-secret
+    stern` installs every plugin from the pinned index (krew verifies each archive's
+    SHA256 against the manifest). Every run re-verifies the cached root (index commit,
+    `kubectl krew list`, receipts' versions + SHA256s, and the SHA256 of every installed
+    plugin binary recorded at install time) and rebuilds it on any mismatch."""
+
+    MARKER = ".rk-verified.json"
+
+    def __init__(self, pins: dict, cache: Path, kubectl: Path, workdir: Path) -> None:
+        self.pins = pins
+        self.cache = cache
+        self.kubectl = kubectl
+        self.platform = skew_install.host_platform()
+        digest = hashlib.sha256(
+            json.dumps({"index": pins["krew_index"], "plugins": pins["plugins"]}, sort_keys=True).encode()
+        ).hexdigest()[:16]
+        self.root = cache / "krew-root" / f"{pins['krew_index']['commit'][:12]}-{digest}-{self.platform.replace('/', '_')}"
+        self.bin_dir = self.root / "bin"
+        self.home = workdir / "krew-home"
+        self.versions: dict[str, str] = {}
+        self.reused = False
+
+    def env(self) -> dict[str, str]:
+        self.home.mkdir(parents=True, exist_ok=True)
+        return {
+            "PATH": f"{self.bin_dir}:{self.kubectl.parent}:/usr/bin:/bin",
+            "HOME": str(self.home),
+            "LANG": "C.UTF-8",
+            "KREW_ROOT": str(self.root),
+            "KREW_NO_UPGRADE_CHECK": "1",
+        }
+
+    def _run(self, cmd: list[str], context: str) -> subprocess.CompletedProcess[str]:
+        rc, out, err = run_in_group(cmd, "", 600, self.env(), self.home)
+        res = subprocess.CompletedProcess(cmd, 124 if rc is None else rc, out, err)
+        expect_ok(res, context)
+        return res
+
+    def _bin_digests(self) -> dict[str, str]:
+        out = {}
+        store = (self.root / "store").resolve()
+        for name, spec in self.pins["plugins"].items():
+            link = self.bin_dir / spec["bin"]
+            target = link.resolve()
+            expect(link.is_symlink() and target.is_file(), f"krew bin {link} is not a symlink to a file")
+            expect(store in target.parents, f"krew bin {link} escapes the store: {target}")
+            expect(f"/{name}/{spec['version']}/" in str(target), f"{link} -> {target} is not {name} {spec['version']}")
+            out[spec["bin"]] = sha256_file(target)
+        return out
+
+    def _verify(self, *, record: bool) -> bool:
+        idx = self.pins["krew_index"]
+        expect(_index_ok(self.root / "index" / "default", idx["url"], idx["commit"]), "KREW_ROOT index drifted")
+        listed = self._run([str(self.kubectl), "krew", "list"], "kubectl krew list").stdout.split()
+        expect(
+            sorted(listed) == sorted(self.pins["plugins"]),
+            f"kubectl krew list {listed!r} != index-sourced {sorted(self.pins['plugins'])!r}",
+        )
+        for name, spec in self.pins["plugins"].items():
+            receipt = (self.root / "receipts" / f"{name}.yaml").read_text(encoding="utf-8")
+            expect(
+                re.search(rf'^\s*version:\s*"?{re.escape(spec["version"])}"?\s*$', receipt, re.M)
+                and spec["artifacts"][self.platform]["sha256"] in receipt,
+                f"krew receipt for {name} does not record pinned {spec['version']}",
+            )
+            expect(
+                re.search(r"^\s*name:\s*default\s*$", receipt.split("status:", 1)[-1], re.M),
+                f"krew receipt for {name} is not sourced from the default (pinned) index",
+            )
+        digests = self._bin_digests()
+        marker = self.root / self.MARKER
+        if record:
+            marker.write_text(json.dumps(digests, indent=1, sort_keys=True), encoding="utf-8")
+        else:
+            expect(json.loads(marker.read_text(encoding="utf-8")) == digests, "installed plugin binaries changed")
+        self.versions = {n: s["version"] for n, s in self.pins["plugins"].items()}
+        return True
+
+    def install(self) -> None:
+        import fcntl
+
+        self.cache.mkdir(parents=True, exist_ok=True)
+        with open(self.cache / "krew-root.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if (self.root / self.MARKER).is_file():
+                try:
+                    self.reused = self._verify(record=False)
+                    return
+                except (AssertionError, OSError, ValueError) as e:
+                    print(f"  cached KREW_ROOT failed verification ({e}); rebuilding", flush=True)
+            shutil.rmtree(self.root, ignore_errors=True)
+            self._fresh_install()
+            self._verify(record=True)
+
+    def _fresh_install(self) -> None:
+        idx = self.pins["krew_index"]
+        index_src = ensure_index(self.cache, idx["url"], idx["commit"])
+        self.root.mkdir(parents=True)
+        index_dst = self.root / "index" / "default"
+        shutil.copytree(index_src, index_dst, symlinks=True)
+        for name, spec in self.pins["plugins"].items():
+            art = spec["artifacts"].get(self.platform)
+            expect(art is not None, f"no pinned {name} artifact for {self.platform}")
+            manifest = (index_dst / "plugins" / f"{name}.yaml").read_text(encoding="utf-8")
+            expect(
+                re.search(rf'^\s*version:\s*"?{re.escape(spec["version"])}"?\s*$', manifest, re.M),
+                f"pinned index manifest {name}.yaml does not carry version {spec['version']}",
+            )
+            expect(
+                art["url"] in manifest and art["sha256"] in manifest,
+                f"pinned index manifest {name}.yaml does not carry {art['url']} / {art['sha256']}",
+            )
+
+        # Bootstrap: the pinned (SHA256-verified) krew binary installs krew itself.
+        krew_art = self.pins["plugins"]["krew"]["artifacts"][self.platform]
+        archive = fetch_verified(krew_art["url"], krew_art["sha256"], self.cache)
+        boot_dir = self.home / "krew-bootstrap"
+        boot_dir.mkdir(parents=True, exist_ok=True)
+        boot = boot_dir / "krew"
+        with tarfile.open(archive, "r:gz") as tf:
+            member = tf.getmember(krew_art["bootstrap_member"])
+            expect(member.isfile(), f"{krew_art['bootstrap_member']} is not a regular file")
+            src = tf.extractfile(member)
+            expect(src is not None, "unreadable krew bootstrap member")
+            with open(boot, "wb") as out:
+                shutil.copyfileobj(src, out)
+        boot.chmod(0o755)
+        print("  krew install --no-update-index krew (pinned bootstrap)", flush=True)
+        self._run([str(boot), "install", "--no-update-index", "krew"], "krew bootstrap install")
+        print(f"  kubectl krew install --no-update-index {' '.join(PLUGIN_ORDER)}", flush=True)
+        self._run(
+            [str(self.kubectl), "krew", "install", "--no-update-index", *PLUGIN_ORDER],
+            "kubectl krew install plugins",
+        )
+
+
+# ---------------------------------------------------------------------------------
+# Live harness
+# ---------------------------------------------------------------------------------
+
+
+class HarnessServer:
+    """Live `rk-apiserver` (`client_go_harness`) with RBAC, admission, controllers and
+    an mTLS `rk-kubelet-streaming` CRI log backend wired through `node_proxy`."""
+
+    def __init__(self, binary: Path, workdir: Path, guard: SignalGuard) -> None:
+        self.binary = binary
+        self.workdir = workdir
+        self.guard = guard
+        self.kubeconfig = workdir / "admin.kubeconfig"
+        self.readonly_kubeconfig = workdir / "reader.kubeconfig"
+        self.kubelet_log_dir = workdir / "kubelet-pods-logs"
+        self.kubelet_log_dir.mkdir(parents=True, exist_ok=True)
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.url = ""
+        self.admin_url = ""
+
+    def _read_ready_line(self) -> str:
+        proc = self.proc
+        expect(proc is not None and proc.stdout is not None, "harness stdout unavailable")
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + DEFAULT_STARTUP_TIMEOUT_S
+        buf = bytearray()
+        while b"\n" not in buf:
+            remaining = deadline - time.monotonic()
+            ready, _, _ = select.select([fd], [], [], max(remaining, 0))
+            if remaining <= 0 or not ready:
+                raise TimeoutError(f"harness did not emit READY (partial stdout={bytes(buf)!r})")
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace")
+
+    def _stderr_tail(self) -> str:
+        proc = self.proc
+        if proc is None or proc.stderr is None:
+            return ""
+        fd = proc.stderr.fileno()
+        chunks = []
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                break
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks).decode("utf-8", errors="replace")[-4000:]
+
+    def __enter__(self) -> HarnessServer:
+        try:
+            with self.guard.deferred():
+                self.proc = subprocess.Popen(
+                    [
+                        str(self.binary),
+                        "--kubeconfig",
+                        str(self.kubeconfig),
+                        "--readonly-kubeconfig",
+                        str(self.readonly_kubeconfig),
+                        "--enable-rbac",
+                        "--enable-admission",
+                        "--enable-controllers",
+                        "--enable-node-proxy",
+                        "--kubelet-log-dir",
+                        str(self.kubelet_log_dir),
+                        "--kubelet-node-name",
+                        NODE_NAME,
+                        "--kubelet-log-poll-ms",
+                        "20",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    start_new_session=True,
+                )
+            line = self._read_ready_line()
+            if not line.startswith("READY "):
+                raise RuntimeError(f"harness failed to start: {line!r} stderr={self._stderr_tail()!r}")
+            info = json.loads(line.split("READY ", 1)[1])
+            self.url = str(info["url"])
+            self.admin_url = str(info["admin_url"])
+            return self
+        except BaseException:
+            self._kill()
+            raise
+
+    def _kill(self) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        with self.guard.deferred():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            self.proc = None
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        proc = self.proc
+        error = None
+        if exc_type is None and proc is not None and self.guard.received is None:
+            if proc.poll() is not None:
+                error = f"harness exited prematurely (rc={proc.returncode}) stderr={self._stderr_tail()!r}"
+            else:
+                try:
+                    import http.client
+                    from urllib.parse import urlsplit
+
+                    u = urlsplit(self.admin_url)
+                    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=15)
+                    conn.request("POST", "/shutdown")
+                    conn.getresponse().read()
+                    conn.close()
+                    rc = proc.wait(timeout=15)
+                    if rc != 0:
+                        error = f"harness exited {rc} after /shutdown stderr={self._stderr_tail()!r}"
+                except Exception as e:  # noqa: BLE001 - hard-kill below either way
+                    error = f"graceful harness shutdown failed: {e}"
+        self._kill()
+        if error is not None:
+            raise RuntimeError(error)
+
+
+class Bg:
+    """Background process in its own session, registered for signal-safe cleanup."""
+
+    def __init__(self, cmd: list[str], env: dict[str, str], cwd: Path, name: str) -> None:
+        self.cmd = cmd
+        self.env = env
+        self.cwd = cwd
+        self.out_file = cwd / f"bg-{name}.out"
+        self.err_file = cwd / f"bg-{name}.err"
+        self.proc: subprocess.Popen[str] | None = None
+
+    def __enter__(self) -> Bg:
+        with open(self.out_file, "w", encoding="utf-8") as so, open(self.err_file, "w", encoding="utf-8") as se:
+            with defer_signals():
+                p = subprocess.Popen(
+                    self.cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=so,
+                    stderr=se,
+                    text=True,
+                    env=self.env,
+                    cwd=self.cwd,
+                    start_new_session=True,
+                )
+                register_child(p, pgid=p.pid)
+                self.proc = p
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+    def stdout(self) -> str:
+        return self.out_file.read_text(encoding="utf-8", errors="replace")
+
+    def stderr(self) -> str:
+        return self.err_file.read_text(encoding="utf-8", errors="replace")
+
+    def wait_for(self, predicate, *, desc: str, timeout: float = 20.0, stream: str = "stdout") -> str:
+        deadline = time.monotonic() + timeout
+        while True:
+            text = self.stdout() if stream == "stdout" else self.stderr()
+            if predicate(text):
+                return text
+            if self.proc is not None and self.proc.poll() is not None:
+                text = self.stdout() if stream == "stdout" else self.stderr()
+                if predicate(text):
+                    return text
+                raise AssertionError(
+                    f"background {self.cmd[1:3]} exited (rc={self.proc.returncode}) before {desc}; "
+                    f"stdout={self.stdout()[-1500:]!r} stderr={self.stderr()[-1500:]!r}"
+                )
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"timed out after {timeout:.0f}s waiting for {desc}; "
+                    f"stdout={self.stdout()[-1500:]!r} stderr={self.stderr()[-1500:]!r}"
+                )
+            time.sleep(0.05)
+
+    def wait_exit(self, timeout: float) -> int:
+        expect(self.proc is not None, "process not started")
+        try:
+            return self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise AssertionError(
+                f"{self.cmd[1:3]} still running after {timeout:.0f}s; stdout={self.stdout()[-800:]!r} "
+                f"stderr={self.stderr()[-800:]!r}"
+            ) from e
+
+    def stop(self, sig: int = signal.SIGINT) -> int | None:
+        with defer_signals():
+            p = self.proc
+            if p is None:
+                return None
+            try:
+                if p.poll() is None:
+                    kill_process_group(p, sig)
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        kill_process_group(p, signal.SIGKILL)
+                        p.wait(timeout=5)
+                kill_process_group(p, signal.SIGKILL)
+                return p.returncode
+            finally:
+                unregister_child(p)
+                self.proc = None
+
+
+# ---------------------------------------------------------------------------------
+# Gate
+# ---------------------------------------------------------------------------------
+
+
+def _now_s() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cri_line(msg: str) -> str:
+    ns = time.time_ns()
+    ts = datetime.datetime.fromtimestamp(ns // 1_000_000_000, datetime.timezone.utc)
+    return f"{ts.strftime('%Y-%m-%dT%H:%M:%S')}.{ns % 1_000_000_000:09d}Z stdout F {msg}\n"
+
+
+class Gate:
+    def __init__(self, server: HarnessServer, kubectl: Path, version: str, krew: KrewInstall, workdir: Path) -> None:
+        self.server = server
+        self.kubectl_bin = kubectl
+        self.version = version
+        self.krew = krew
+        self.workdir = workdir / "gate"
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.home = self.workdir / "home"
+        # A real user's ~/.kube (kubectx/kubens persist the previous context/ns there).
+        (self.home / ".kube").mkdir(parents=True, exist_ok=True)
+        self.passed = 0
+        self.failed = 0
+        self.failures: list[str] = []
+        self._ip = 10
+
+    # -- process helpers ----------------------------------------------------------
+
+    def env(self, kubeconfig: Path | None = None) -> dict[str, str]:
+        tmp = self.workdir / "tmp"
+        tmp.mkdir(exist_ok=True)
+        return {
+            "PATH": f"{self.krew.bin_dir}:{self.kubectl_bin.parent}:/usr/bin:/bin",
+            "HOME": str(self.home),
+            "LANG": "C.UTF-8",
+            "TMPDIR": str(tmp),
+            "TERM": "dumb",
+            "NO_COLOR": "1",
+            "KUBECONFIG": str(kubeconfig or self.server.kubeconfig),
+            "KREW_ROOT": str(self.krew.root),
+            "KREW_NO_UPGRADE_CHECK": "1",
+            "KUBECTX_IGNORE_FZF": "1",
+        }
+
+    def kubectl(
+        self,
+        *args: str,
+        stdin: str | dict | None = None,
+        kubeconfig: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout: float = 60,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [str(self.kubectl_bin), *args]
+        text = "" if stdin is None else stdin if isinstance(stdin, str) else json.dumps(stdin)
+        rc, out, err = run_in_group(cmd, text, timeout, env or self.env(kubeconfig), self.workdir)
+        if rc is None:
+            return subprocess.CompletedProcess(cmd, 124, out, err + f"\n<timed out after {timeout}s>")
+        return subprocess.CompletedProcess(cmd, rc, out, err)
+
+    def ok(self, *args: str, **kw) -> str:
+        res = self.kubectl(*args, **kw)
+        expect_ok(res, "kubectl " + " ".join(args))
+        return res.stdout
+
+    def get_json(self, *args: str, **kw) -> dict:
+        return json.loads(self.ok("get", *args, "-o", "json", **kw))
+
+    def bg(self, name: str, *args: str, kubeconfig: Path | None = None) -> Bg:
+        return Bg([str(self.kubectl_bin), *args], self.env(kubeconfig), self.workdir, name)
+
+    def check(self, name: str, fn) -> None:
+        try:
+            detail = fn()
+            self.passed += 1
+            print(f"  [PASS] {name} — {detail}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            self.failed += 1
+            self.failures.append(f"{name}: {exc}")
+            print(f"  [FAIL] {name}: {exc}", flush=True)
+
+    # -- kubelet simulation (this gate is the node's kubelet) ----------------------
+
+    def ensure_ns(self, ns: str) -> None:
+        self.ok("create", "namespace", ns)
+
+    def wait_pods(self, ns: str, selector: str, count: int, *, exclude: set[str] = frozenset(), timeout: float = 30) -> list[dict]:
+        deadline = time.monotonic() + timeout
+        while True:
+            pods = [
+                p
+                for p in self.get_json("pods", "-n", ns, "-l", selector)["items"]
+                if not p["metadata"].get("deletionTimestamp") and p["metadata"]["name"] not in exclude
+            ]
+            if len(pods) == count:
+                return sorted(pods, key=lambda p: p["metadata"]["name"])
+            expect(time.monotonic() < deadline, f"expected {count} pods for {selector} in {ns}, got {len(pods)}")
+            time.sleep(0.2)
+
+    def mark_running(self, ns: str, name: str, *, container_id: str, restarts: int = 0, last_id: str = "") -> dict:
+        """Publish kubelet-style Running status (Ready, containerID, restartCount and
+        lastState.terminated on restart) for every container of the pod."""
+        for _ in range(10):
+            pod = self.get_json("pod", name, "-n", ns)
+            now = _now_s()
+            if "podIP" not in pod.get("status", {}):
+                self._ip += 1
+            ip = pod.get("status", {}).get("podIP") or f"10.244.1.{self._ip}"
+            statuses = []
+            for c in pod["spec"]["containers"]:
+                cs = {
+                    "name": c["name"],
+                    "image": c["image"],
+                    "imageID": f"{c['image']}@sha256:{'ab' * 32}",
+                    "containerID": f"containerd://{container_id}-{c['name']}",
+                    "ready": True,
+                    "started": True,
+                    "restartCount": restarts,
+                    "state": {"running": {"startedAt": now}},
+                }
+                if last_id:
+                    cs["lastState"] = {
+                        "terminated": {
+                            "exitCode": 1,
+                            "reason": "Error",
+                            "startedAt": now,
+                            "finishedAt": now,
+                            "containerID": f"containerd://{last_id}-{c['name']}",
+                        }
+                    }
+                statuses.append(cs)
+            pod["status"] = {
+                "phase": "Running",
+                "hostIP": "127.0.0.1",
+                "podIP": ip,
+                "podIPs": [{"ip": ip}],
+                "startTime": pod.get("status", {}).get("startTime") or now,
+                "conditions": [
+                    {"type": t, "status": "True", "lastTransitionTime": now}
+                    for t in ("PodReadyToStartContainers", "Initialized", "Ready", "ContainersReady", "PodScheduled")
+                ],
+                "containerStatuses": statuses,
+            }
+            res = self.kubectl("replace", "--subresource=status", "-n", ns, "-f", "-", "-o", "json", stdin=pod)
+            if res.returncode == 0:
+                return json.loads(res.stdout)
+            expect("modified" in res.stderr or "Conflict" in res.stderr, f"mark {ns}/{name} running: {res.stderr}")
+        raise AssertionError(f"mark {ns}/{name} running: persistent conflicts")
+
+    def log_file(self, pod: dict, container: str, attempt: int) -> Path:
+        meta = pod["metadata"]
+        d = self.server.kubelet_log_dir / f"{meta['namespace']}_{meta['name']}_{meta['uid']}" / container
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{attempt}.log"
+
+    def write_logs(self, path: Path, lines: list[str]) -> None:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("".join(cri_line(m) for m in lines))
+            f.flush()
+
+    def deployment(self, ns: str, name: str, replicas: int) -> dict:
+        return {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": name, "namespace": ns, "labels": {"app": name}},
+            "spec": {
+                "replicas": replicas,
+                "selector": {"matchLabels": {"app": name}},
+                "template": {
+                    "metadata": {"labels": {"app": name}},
+                    "spec": {"nodeName": NODE_NAME, "containers": [{"name": "app", "image": PAUSE_IMAGE}]},
+                },
+            },
+        }
+
+    # -- 1. plugin list -------------------------------------------------------------
+
+    def test_plugin_list(self) -> str:
+        env = self.env()
+        env["PATH"] = f"{self.krew.bin_dir}:{self.kubectl_bin.parent}"
+        res = self.kubectl("plugin", "list", env=env)
+        expect_ok(res, "kubectl plugin list")
+        bins = sorted(spec["bin"] for spec in self.krew.pins["plugins"].values())
+        want = "The following compatible plugins are available:\n\n" + "".join(
+            f"{self.krew.bin_dir / b}\n" for b in bins
+        )
+        expect(res.stdout == want, f"plugin list stdout mismatch:\n{res.stdout!r}\nwant:\n{want!r}")
+        expect(res.stderr == "", f"plugin list warnings: {res.stderr!r}")
+        return f"{len(bins)} krew plugins discovered, 0 warnings"
+
+    # -- 2. ctx -----------------------------------------------------------------------
+
+    def _ctx_kubeconfig(self) -> Path:
+        kc = self.workdir / "ctx" / "config"
+        if not kc.exists():
+            kc.parent.mkdir(parents=True, exist_ok=True)
+            env = self.env()
+            env["KUBECONFIG"] = f"{self.server.kubeconfig}:{self.server.readonly_kubeconfig}"
+            res = self.kubectl("config", "view", "--flatten", env=env)
+            expect_ok(res, "flatten kubeconfigs")
+            kc.write_text(res.stdout, encoding="utf-8")
+            kc.chmod(0o600)
+        return kc
+
+    def whoami(self, kc: Path) -> str:
+        return self.ok("auth", "whoami", "-o", "jsonpath={.status.userInfo.username}", kubeconfig=kc).strip()
+
+    def test_ctx(self) -> str:
+        kc = self._ctx_kubeconfig()
+        admin, reader = "rustkube-admin@rustkube", "rustkube-reader@rustkube"
+        res = self.kubectl("ctx", kubeconfig=kc)
+        expect_ok(res, "kubectl ctx")
+        expect(res.stdout.splitlines() == sorted([admin, reader]), f"ctx list: {res.stdout!r}")
+        expect(self.ok("ctx", "-c", kubeconfig=kc).strip() == admin, "ctx -c != admin")
+
+        res = self.kubectl("ctx", reader, kubeconfig=kc)
+        expect_ok(res, "kubectl ctx <reader>")
+        expect(f'Switched to context "{reader}"' in res.stdout + res.stderr, f"ctx switch msg: {res!r}")
+        expect(self.ok("config", "current-context", kubeconfig=kc).strip() == reader, "current-context")
+        expect(self.whoami(kc) == "rustkube-reader", "whoami after switch to reader")
+        denied = self.kubectl("get", "secrets", "-n", "default", kubeconfig=kc)
+        expect_fail(denied, "reader lists secrets")
+        expect("forbidden" in denied.stderr.lower(), f"reader 403: {denied.stderr!r}")
+
+        res = self.kubectl("ctx", "-", kubeconfig=kc)
+        expect_ok(res, "kubectl ctx -")
+        expect(self.ok("ctx", "-c", kubeconfig=kc).strip() == admin, "ctx - did not return to admin")
+        expect(self.whoami(kc) == "rustkube-admin", "whoami after ctx -")
+
+        res = self.kubectl("ctx", f"admin={admin}", kubeconfig=kc)
+        expect_ok(res, "kubectl ctx rename")
+        expect(self.ok("ctx", kubeconfig=kc).splitlines() == sorted(["admin", reader]), "ctx list after rename")
+        expect(self.ok("ctx", "-c", kubeconfig=kc).strip() == "admin", "renamed current context")
+        expect(self.whoami(kc) == "rustkube-admin", "whoami after rename")
+
+        bad = self.kubectl("ctx", "no-such-context", kubeconfig=kc)
+        expect_fail(bad, "kubectl ctx <unknown>")
+        expect("no-such-context" in bad.stderr, f"unknown ctx error: {bad.stderr!r}")
+        expect(self.ok("ctx", "-c", kubeconfig=kc).strip() == "admin", "failed switch changed context")
+        return "list, switch (whoami=rustkube-reader + 403), '-', -c, rename, unknown-context error"
+
+    # -- 3. ns ------------------------------------------------------------------------
+
+    def test_ns(self) -> str:
+        kc = self._ctx_kubeconfig()
+        self.ensure_ns("krew-ns-a")
+        self.ensure_ns("krew-ns-b")
+        live = [n["metadata"]["name"] for n in self.get_json("namespaces")["items"]]
+        res = self.kubectl("ns", kubeconfig=kc)
+        expect_ok(res, "kubectl ns")
+        expect(res.stdout.splitlines() == live, f"ns list {res.stdout.splitlines()!r} != live {live!r}")
+
+        res = self.kubectl("ns", "krew-ns-a", kubeconfig=kc)
+        expect_ok(res, "kubectl ns krew-ns-a")
+        expect('Active namespace is "krew-ns-a"' in res.stdout + res.stderr, f"ns switch msg: {res!r}")
+        expect(self.ok("ns", "-c", kubeconfig=kc).strip() == "krew-ns-a", "ns -c")
+        minify = self.ok("config", "view", "--minify", "-o", "jsonpath={..namespace}", kubeconfig=kc).strip()
+        expect(minify == "krew-ns-a", f"kubeconfig namespace {minify!r}")
+        self.ok("create", "configmap", "ns-probe", "--from-literal=k=v", kubeconfig=kc)
+        self.ok("get", "configmap", "ns-probe", "-n", "krew-ns-a")
+
+        self.ok("ns", "krew-ns-b", kubeconfig=kc)
+        expect(self.ok("ns", "-c", kubeconfig=kc).strip() == "krew-ns-b", "ns switch b")
+        self.ok("ns", "-", kubeconfig=kc)
+        expect(self.ok("ns", "-c", kubeconfig=kc).strip() == "krew-ns-a", "ns - did not return to a")
+
+        bad = self.kubectl("ns", "no-such-ns", kubeconfig=kc)
+        expect_fail(bad, "kubectl ns <unknown>")
+        expect('no namespace exists with name "no-such-ns"' in bad.stderr, f"unknown ns error: {bad.stderr!r}")
+        expect(self.ok("ns", "-c", kubeconfig=kc).strip() == "krew-ns-a", "failed switch changed namespace")
+        return f"list == live ({len(live)} namespaces), switch + namespaced create, '-', -c, unknown-ns error"
+
+    # -- 4. tree ----------------------------------------------------------------------
+
+    def test_tree(self) -> str:
+        ns = "krew-tree"
+        self.ensure_ns(ns)
+        # `apply` (not create) so neat can be checked for last-applied stripping.
+        self.ok("apply", "-f", "-", stdin=self.deployment(ns, "web", 2))
+        pods = self.wait_pods(ns, "app=web", 2)
+        for i, p in enumerate(pods):
+            self.mark_running(ns, p["metadata"]["name"], container_id=f"web{i}")
+        deploy = self.get_json("deployment", "web", "-n", ns)
+        rss = self.get_json("replicasets", "-n", ns, "-l", "app=web")["items"]
+        expect(len(rss) == 1, f"expected one ReplicaSet, got {len(rss)}")
+        rs = rss[0]
+        expect(
+            [o["uid"] for o in rs["metadata"].get("ownerReferences", [])] == [deploy["metadata"]["uid"]],
+            "ReplicaSet not owned by Deployment",
+        )
+        for p in pods:
+            expect(
+                [o["uid"] for o in p["metadata"].get("ownerReferences", [])] == [rs["metadata"]["uid"]],
+                "Pod not owned by ReplicaSet",
+            )
+
+        def owner(obj: dict) -> dict:
+            return {
+                "apiVersion": obj["apiVersion"],
+                "kind": obj["kind"],
+                "name": obj["metadata"]["name"],
+                "uid": obj["metadata"]["uid"],
+            }
+
+        self.ok(
+            "create",
+            "-f",
+            "-",
+            stdin={
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "web-config", "namespace": ns, "ownerReferences": [owner(deploy)]},
+                "data": {"k": "v"},
+            },
+        )
+        pod0 = self.get_json("pod", pods[0]["metadata"]["name"], "-n", ns)
+        self.ok(
+            "create",
+            "-f",
+            "-",
+            stdin={
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "pod-token", "namespace": ns, "ownerReferences": [owner(pod0)]},
+                "stringData": {"t": "x"},
+            },
+        )
+        p0, p1 = (p["metadata"]["name"] for p in pods)
+        rs_name = rs["metadata"]["name"]
+        tree = (
+            "Deployment/web",
+            [
+                ("ConfigMap/web-config", []),
+                ("ReplicaSet/" + rs_name, [("Pod/" + p0, [("Secret/pod-token", [])]), ("Pod/" + p1, [])]),
+            ],
+        )
+        # Leading blanks of the NAME cell are column padding once parsed; the drawing
+        # characters themselves (`├─`, `└─`, `│ `) are compared exactly.
+        want_names = [n.strip() for n in tree_expected_names(tree)]
+        res = self.kubectl("tree", "deployment", "web", "-n", ns)
+        expect_ok(res, "kubectl tree deployment web")
+        expect(res.stderr == "", f"tree stderr: {res.stderr!r}")
+        expect(
+            res.stdout.splitlines()[0].split() == ["NAMESPACE", "NAME", "READY", "REASON", "STATUS", "AGE"],
+            f"tree header: {res.stdout!r}",
+        )
+        rows = parse_columns(res.stdout)
+        expect([r["NAME"] for r in rows] == want_names, f"tree NAME column {[r['NAME'] for r in rows]!r} != {want_names!r}")
+        expect(all(r["NAMESPACE"] == ns for r in rows), f"tree namespaces: {rows!r}")
+        for r in rows:
+            kind = r["NAME"].lstrip("│├└─ ").split("/", 1)[0]
+            if kind == "Pod":
+                want = ("True", "", "Current")
+            else:
+                want = ("-", "", "-")
+            got = (r["READY"], r["REASON"], r["STATUS"])
+            expect(got == want, f"tree {r['NAME']}: READY/REASON/STATUS {got!r} != {want!r}")
+
+        sub = self.kubectl("tree", "rs", rs_name, "-n", ns)
+        expect_ok(sub, "kubectl tree rs")
+        want_sub = [n.strip() for n in tree_expected_names(tree[1][1])]
+        expect([r["NAME"] for r in parse_columns(sub.stdout)] == want_sub, f"tree rs: {sub.stdout!r}")
+        bad = self.kubectl("tree", "deployment", "nope", "-n", ns)
+        expect_fail(bad, "kubectl tree deployment nope")
+        expect("not found" in bad.stderr, f"tree missing object error: {bad.stderr!r}")
+        return f"Deployment->ReplicaSet->2 Pods (+ConfigMap, +Secret) exact, rs subtree, NotFound error"
+
+    # -- 5. neat ----------------------------------------------------------------------
+
+    def test_neat(self) -> str:
+        ns = "krew-tree"
+        stripped_meta = ("managedFields", "uid", "resourceVersion", "creationTimestamp", "generation", "selfLink")
+
+        def check_clean(neat_obj: dict, live: dict, what: str) -> None:
+            meta = neat_obj.get("metadata", {})
+            for k in stripped_meta:
+                expect(k not in meta, f"neat {what}: metadata.{k} not stripped")
+            expect("status" not in neat_obj, f"neat {what}: status not stripped")
+            expect(
+                "kubectl.kubernetes.io/last-applied-configuration" not in (meta.get("annotations") or {}),
+                f"neat {what}: last-applied annotation not stripped",
+            )
+            expect(is_subset(neat_obj, live), f"neat {what}: output contains data not in the live object: {neat_obj!r}")
+            expect(
+                meta.get("name") == live["metadata"]["name"] and meta.get("namespace") == ns,
+                f"neat {what}: identity lost: {meta!r}",
+            )
+
+        live_yaml = self.ok("get", "deployment", "web", "-n", ns, "-o", "yaml", "--show-managed-fields")
+        live = self.get_json("deployment", "web", "-n", ns, "--show-managed-fields")
+        expect("managedFields" in live["metadata"] and "status" in live, "live Deployment lacks managedFields/status")
+        expect(
+            "kubectl.kubernetes.io/last-applied-configuration" in live["metadata"].get("annotations", {}),
+            "live Deployment lacks last-applied annotation",
+        )
+        res = self.kubectl("neat", "-o", "json", stdin=live_yaml)
+        expect_ok(res, "kubectl get -o yaml | kubectl neat")
+        dep = json.loads(res.stdout)
+        check_clean(dep, live, "stdin Deployment")
+        expect(dep["spec"]["replicas"] == 2, "neat lost spec.replicas")
+        expect(
+            dep["spec"]["template"]["spec"]["containers"][0]["image"] == PAUSE_IMAGE,
+            "neat lost the container image",
+        )
+
+        pod_name = self.wait_pods(ns, "app=web", 2)[0]["metadata"]["name"]
+        res = self.kubectl("neat", "get", "--", "pod", pod_name, "-n", ns, "-o", "json")
+        expect_ok(res, "kubectl neat get -- pod")
+        pod = json.loads(res.stdout)
+        check_clean(pod, self.get_json("pod", pod_name, "-n", ns, "--show-managed-fields"), "get Pod")
+        expect(pod["spec"]["containers"][0]["name"] == "app", "neat lost the pod container")
+
+        res = self.kubectl("neat", "get", "--", "deployment", "web", "-n", ns, "-o", "yaml")
+        expect_ok(res, "kubectl neat get -- deployment -o yaml")
+        dry = self.kubectl("apply", "--dry-run=server", "-f", "-", stdin=res.stdout)
+        expect_ok(dry, "server dry-run apply of neat output")
+        expect("deployment.apps/web" in dry.stdout and "server dry run" in dry.stdout, f"dry-run: {dry.stdout!r}")
+        return "stdin + `neat get --` strip managedFields/status/uid/RV/last-applied; subset of live; dry-run applies"
+
+    # -- 6. view-secret ---------------------------------------------------------------
+
+    def test_view_secret(self) -> str:
+        ns = "krew-secrets"
+        self.ensure_ns(ns)
+        values = {"user": "admin", "pass": "s3cr3t", "multi": "line1\nline2"}
+        self.ok(
+            "create",
+            "-f",
+            "-",
+            stdin={
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "creds", "namespace": ns},
+                "data": {k: base64.b64encode(v.encode()).decode() for k, v in values.items()},
+            },
+        )
+        self.ok("create", "secret", "generic", "solo", "-n", ns, "--from-literal=only=v1")
+        self.ok(
+            "apply",
+            "-f",
+            "-",
+            stdin={
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "tok", "namespace": ns},
+                "stringData": {"token": "abc def"},
+            },
+        )
+        live = {
+            k: base64.b64decode(v).decode()
+            for k, v in self.get_json("secret", "creds", "-n", ns)["data"].items()
+        }
+        expect(live == values, f"live secret data {live!r}")
+
+        for key, val in values.items():
+            res = self.kubectl("view-secret", "creds", key, "-n", ns)
+            expect_ok(res, f"view-secret creds {key}")
+            expect(res.stdout == val + "\n", f"view-secret creds {key}: {res.stdout!r}")
+        res = self.kubectl("view-secret", "creds", "--all", "-n", ns)
+        expect_ok(res, "view-secret --all")
+        want_all = "".join(f"{k}='{values[k]}'\n" for k in sorted(values))
+        expect(res.stdout == want_all, f"view-secret --all: {res.stdout!r} != {want_all!r}")
+
+        res = self.kubectl("view-secret", "solo", "-n", ns)
+        expect_ok(res, "view-secret solo")
+        expect(res.stdout == "v1\n", f"view-secret solo stdout {res.stdout!r}")
+        expect("Viewing only available key: only" in res.stderr, f"view-secret solo stderr {res.stderr!r}")
+        res = self.kubectl("view-secret", "tok", "token", "-n", ns)
+        expect_ok(res, "view-secret tok token")
+        expect(res.stdout == "abc def\n", f"view-secret stringData: {res.stdout!r}")
+
+        bad = self.kubectl("view-secret", "nope", "-n", ns)
+        expect_fail(bad, "view-secret missing secret")
+        expect('secrets "nope" not found' in bad.stderr, f"missing secret error {bad.stderr!r}")
+        bad = self.kubectl("view-secret", "creds", "zz", "-n", ns)
+        expect_fail(bad, "view-secret missing key")
+        expect("provided key not found in secret" in bad.stderr, f"missing key error {bad.stderr!r}")
+        return "per-key, --all, sole-key, stringData, multi-line, missing secret/key errors == live data"
+
+    # -- 7. who-can -------------------------------------------------------------------
+
+    def _seed_rbac(self, ns: str, other: str) -> None:
+        self.ensure_ns(ns)
+        self.ensure_ns(other)
+
+        def role(kind: str, name: str, rules: list[dict], namespace: str = "") -> dict:
+            meta = {"name": name, **({"namespace": namespace} if namespace else {})}
+            return {"apiVersion": f"{RBAC_GROUP}/v1", "kind": kind, "metadata": meta, "rules": rules}
+
+        def binding(kind: str, name: str, ref_kind: str, ref: str, subjects: list[dict], namespace: str = "") -> dict:
+            meta = {"name": name, **({"namespace": namespace} if namespace else {})}
+            return {
+                "apiVersion": f"{RBAC_GROUP}/v1",
+                "kind": kind,
+                "metadata": meta,
+                "roleRef": {"apiGroup": RBAC_GROUP, "kind": ref_kind, "name": ref},
+                "subjects": subjects,
+            }
+
+        def user(n: str) -> dict:
+            return {"kind": "User", "apiGroup": RBAC_GROUP, "name": n}
+
+        def group(n: str) -> dict:
+            return {"kind": "Group", "apiGroup": RBAC_GROUP, "name": n}
+
+        pods_read = [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}]
+        objs = [
+            role("Role", "pod-reader", pods_read, ns),
+            binding("RoleBinding", "alice-reads", "Role", "pod-reader", [user("alice"), group("devs")], ns),
+            # Decoys: wrong apiGroup, wrong verb, other namespace, resourceName-scoped.
+            role("Role", "pods-in-apps", [{"apiGroups": ["apps"], "resources": ["pods"], "verbs": ["get"]}], ns),
+            binding("RoleBinding", "eve-wrong-group", "Role", "pods-in-apps", [user("eve")], ns),
+            role("Role", "pod-lister", [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}], ns),
+            binding("RoleBinding", "frank-list-only", "Role", "pod-lister", [user("frank")], ns),
+            role("Role", "pod-reader", pods_read, other),
+            binding("RoleBinding", "grace-reads", "Role", "pod-reader", [user("grace")], other),
+            role(
+                "Role",
+                "cm-app-config",
+                [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "update"], "resourceNames": ["app-config"]}],
+                ns,
+            ),
+            binding("RoleBinding", "carol-app-config", "Role", "cm-app-config", [user("carol")], ns),
+            role("ClusterRole", "krew-secret-admin", [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["*"]}]),
+            binding(
+                "ClusterRoleBinding",
+                "krew-bot-secrets",
+                "ClusterRole",
+                "krew-secret-admin",
+                [{"kind": "ServiceAccount", "name": "bot", "namespace": ns}],
+            ),
+            role(
+                "ClusterRole",
+                "krew-deploy-scaler",
+                [{"apiGroups": ["apps"], "resources": ["deployments/scale"], "verbs": ["update", "patch"]}],
+            ),
+            binding("RoleBinding", "dana-scale", "ClusterRole", "krew-deploy-scaler", [user("dana")], ns),
+            role("ClusterRole", "krew-probe-reader", [{"nonResourceURLs": ["/krew-probe"], "verbs": ["get"]}]),
+            binding("ClusterRoleBinding", "krew-probe-readers", "ClusterRole", "krew-probe-reader", [group("krew-probers")]),
+            # Auditor: may read namespaces + all RBAC (rbac group), and list roles in the
+            # core group "" in `ns` only, so who-can's SelfSubjectAccessReview (which
+            # omits the API group) allows "roles" but denies "rolebindings".
+            role(
+                "ClusterRole",
+                "krew-auditor",
+                [
+                    {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"]},
+                    {
+                        "apiGroups": [RBAC_GROUP],
+                        "resources": ["roles", "rolebindings", "clusterroles", "clusterrolebindings"],
+                        "verbs": ["list"],
+                    },
+                ],
+            ),
+            binding("ClusterRoleBinding", "krew-auditor", "ClusterRole", "krew-auditor", [user("auditor")]),
+            role("Role", "core-roles-lister", [{"apiGroups": [""], "resources": ["roles"], "verbs": ["list"]}], ns),
+            binding("RoleBinding", "auditor-core-roles", "Role", "core-roles-lister", [user("auditor")], ns),
+        ]
+        self.ok("create", "serviceaccount", "bot", "-n", ns)
+        for o in objs:
+            self.ok("create", "-f", "-", stdin=o)
+
+    def _rbac_state(self, ns: str) -> dict:
+        def items(*args: str) -> list[dict]:
+            return self.get_json(*args)["items"]
+
+        scope = ["-A"] if not ns else ["-n", ns]
+        return {
+            "roles": items("roles", *scope),
+            "rolebindings": items("rolebindings", *scope),
+            "clusterroles": items("clusterroles"),
+            "clusterrolebindings": items("clusterrolebindings"),
+        }
+
+    def sar(self, subject: dict, ns: str, attrs: dict) -> bool:
+        """Live SubjectAccessReview for a binding subject."""
+        if subject["kind"] == "ServiceAccount":
+            user = f"system:serviceaccount:{subject['namespace']}:{subject['name']}"
+            groups = ["system:serviceaccounts", f"system:serviceaccounts:{subject['namespace']}", "system:authenticated"]
+        elif subject["kind"] == "Group":
+            user, groups = "krew-gate-probe", [subject["name"]]
+        else:
+            user, groups = subject["name"], []
+        spec: dict = {"user": user, "groups": groups}
+        if attrs.get("non_resource_url"):
+            spec["nonResourceAttributes"] = {"verb": attrs["verb"], "path": attrs["non_resource_url"]}
+        else:
+            ra = {"verb": attrs["verb"], "group": attrs.get("group", ""), "resource": attrs["resource"]}
+            for k_attr, k_api in (("subresource", "subresource"), ("name", "name")):
+                if attrs.get(k_attr):
+                    ra[k_api] = attrs[k_attr]
+            if ns:
+                ra["namespace"] = ns
+            spec["resourceAttributes"] = ra
+        out = self.ok(
+            "create",
+            "-f",
+            "-",
+            "-o",
+            "json",
+            stdin={"apiVersion": "authorization.k8s.io/v1", "kind": "SubjectAccessReview", "spec": spec},
+        )
+        return bool(json.loads(out).get("status", {}).get("allowed"))
+
+    def _who_can_case(
+        self,
+        args: list[str],
+        *,
+        ns: str,
+        action: str,
+        attrs: dict,
+        must_rb: list[tuple[str, str, str]],
+        must_crb: list[tuple[str, str, str]],
+        decoys: list[dict],
+        warnings: list[str] | None = None,
+        extra: list[str] | None = None,
+    ) -> int:
+        rbac = self._rbac_state(ns)
+        rbs, crbs = who_can_bindings(rbac, namespace=ns, who_can_quirks=True, **attrs)
+        k8s_rbs, k8s_crbs = who_can_bindings(rbac, namespace=ns, who_can_quirks=False, **attrs)
+        resource_mode = not attrs.get("non_resource_url")
+        want = who_can_render(action, rbs, crbs, resource_mode=resource_mode, warnings=warnings)
+        res = self.kubectl("who-can", *args, *(extra or []))
+        expect_ok(res, f"kubectl who-can {' '.join(args)}")
+        expect(res.stdout == want, f"who-can {' '.join(args)} output mismatch:\n{res.stdout}\n--- want ---\n{want}")
+        expect(res.stderr == "", f"who-can stderr: {res.stderr!r}")
+
+        rows_rb = [(b["metadata"]["name"], s["name"], s["kind"]) for b in rbs for s in b.get("subjects") or []]
+        rows_crb = [(b["metadata"]["name"], s["name"], s["kind"]) for b in crbs for s in b.get("subjects") or []]
+        expect(
+            [r for r in rows_rb if r[0] in {m[0] for m in must_rb} | {d.get("rb", "") for d in decoys}] == must_rb,
+            f"seeded RoleBinding rows {rows_rb!r} != {must_rb!r}",
+        )
+        for m in must_crb:
+            expect(m in rows_crb, f"seeded ClusterRoleBinding row {m!r} missing from {rows_crb!r}")
+        # who-can is sound w.r.t. upstream RBAC; anything upstream adds must come from a
+        # documented who-can matcher limitation (`*/subresource`, `*` URL prefixes).
+        expect(all(b in k8s_rbs for b in rbs) and all(b in k8s_crbs for b in crbs), "who-can listed a non-k8s grant")
+        names_rb = {b["metadata"]["name"] for b in rbs}
+        names_crb = {b["metadata"]["name"] for b in crbs}
+        for b in [*k8s_rbs, *k8s_crbs]:
+            listed = names_rb if b in k8s_rbs else names_crb
+            if b["metadata"]["name"] in listed:
+                continue
+            role = next(
+                (
+                    r
+                    for r in (rbac["roles"] if b["roleRef"]["kind"] == "Role" else rbac["clusterroles"])
+                    if r["metadata"]["name"] == b["roleRef"]["name"]
+                ),
+                {},
+            )
+            expect(
+                any(
+                    any(x.startswith("*/") for x in r.get("resources") or [])
+                    or any(u.endswith("*") for u in r.get("nonResourceURLs") or [])
+                    for r in role.get("rules") or []
+                ),
+                f"binding {b['metadata']['name']} grants {action} upstream but who-can omitted it without a "
+                f"known matcher limitation",
+            )
+        sar_ns = ns
+        checked = 0
+        for b in [*rbs, *crbs]:
+            for s in b.get("subjects") or []:
+                expect(self.sar(s, sar_ns if b in rbs else ns, attrs), f"SAR denies listed subject {s!r} ({action})")
+                checked += 1
+        for d in decoys:
+            expect(not self.sar(d, ns, attrs), f"SAR allows decoy {d!r} ({action})")
+            expect(
+                all(s.get("name") != d["name"] for b in [*rbs, *crbs] for s in b.get("subjects") or []),
+                f"decoy {d['name']} listed by who-can for {action}",
+            )
+
+        if resource_mode and not extra:
+            res_json = self.kubectl("who-can", *args, "-o", "json")
+            expect_ok(res_json, f"who-can {' '.join(args)} -o json")
+            got = json.loads(res_json.stdout)
+            want_json = who_can_json(rbs, crbs, resource_mode=True)
+            expect(got == want_json, f"who-can -o json mismatch: {got!r} != {want_json!r}")
+        return checked
+
+    def test_who_can(self) -> str:
+        ns, other = "krew-rbac", "krew-rbac-other"
+        self._seed_rbac(ns, other)
+        user = lambda n: {"kind": "User", "name": n}  # noqa: E731
+        total = 0
+        total += self._who_can_case(
+            ["get", "pods", "-n", ns],
+            ns=ns,
+            action="get pods",
+            attrs={"verb": "get", "group": "", "resource": "pods"},
+            must_rb=[("alice-reads", "alice", "User"), ("alice-reads", "devs", "Group")],
+            must_crb=[("cluster-admin", "system:masters", "Group")],
+            decoys=[user("eve") | {"rb": "eve-wrong-group"}, user("frank") | {"rb": "frank-list-only"}, user("grace"), user("carol")],
+        )
+        total += self._who_can_case(
+            ["get", "configmaps/app-config", "-n", ns],
+            ns=ns,
+            action="get configmaps/app-config",
+            attrs={"verb": "get", "group": "", "resource": "configmaps", "name": "app-config"},
+            must_rb=[("carol-app-config", "carol", "User")],
+            must_crb=[("cluster-admin", "system:masters", "Group")],
+            decoys=[user("alice")],
+        )
+        total += self._who_can_case(
+            ["get", "configmaps/other-config", "-n", ns],
+            ns=ns,
+            action="get configmaps/other-config",
+            attrs={"verb": "get", "group": "", "resource": "configmaps", "name": "other-config"},
+            must_rb=[],
+            must_crb=[("cluster-admin", "system:masters", "Group")],
+            decoys=[user("carol") | {"rb": "carol-app-config"}],
+        )
+        total += self._who_can_case(
+            ["update", "deployments", "--subresource=scale", "-n", ns],
+            ns=ns,
+            action="update deployments",
+            attrs={"verb": "update", "group": "apps", "resource": "deployments", "subresource": "scale"},
+            must_rb=[("dana-scale", "dana", "User")],
+            must_crb=[("cluster-admin", "system:masters", "Group")],
+            decoys=[user("alice")],
+        )
+        total += self._who_can_case(
+            ["delete", "secrets", "-n", ns],
+            ns=ns,
+            action="delete secrets",
+            attrs={"verb": "delete", "group": "", "resource": "secrets"},
+            must_rb=[],
+            must_crb=[("krew-bot-secrets", "bot", "ServiceAccount")],
+            decoys=[user("alice"), user("carol")],
+        )
+        total += self._who_can_case(
+            ["get", "/krew-probe"],
+            ns="",
+            action="get /krew-probe",
+            attrs={"verb": "get", "non_resource_url": "/krew-probe"},
+            must_rb=[],
+            must_crb=[("krew-probe-readers", "krew-probers", "Group")],
+            decoys=[user("alice")],
+        )
+        total += self._who_can_case(
+            ["list", "pods", "-A"],
+            ns="",
+            action="list pods",
+            attrs={"verb": "list", "group": "", "resource": "pods"},
+            must_rb=[],
+            must_crb=[("cluster-admin", "system:masters", "Group")],
+            decoys=[user("dana")],
+        )
+        # SelfSubjectAccessReview path: who-can's SSAR omits the API group, so the
+        # auditor (core-group "roles" grant only) gets exactly one warning.
+        for res_name, allowed in (("roles", True), ("rolebindings", False)):
+            out = self.ok(
+                "create",
+                "-f",
+                "-",
+                "-o",
+                "json",
+                "--as=auditor",
+                # kubectl's client-side schema fallback would list CRDs, which the
+                # auditor may not do (identical upstream); the review itself is the point.
+                "--validate=false",
+                stdin={
+                    "apiVersion": "authorization.k8s.io/v1",
+                    "kind": "SelfSubjectAccessReview",
+                    "spec": {"resourceAttributes": {"verb": "list", "resource": res_name, "namespace": ns}},
+                },
+            )
+            got = bool(json.loads(out).get("status", {}).get("allowed"))
+            expect(got is allowed, f"SSAR list {res_name} as auditor: allowed={got}, want {allowed}")
+        total += self._who_can_case(
+            ["get", "pods", "-n", ns],
+            ns=ns,
+            action="get pods",
+            attrs={"verb": "get", "group": "", "resource": "pods"},
+            must_rb=[("alice-reads", "alice", "User"), ("alice-reads", "devs", "Group")],
+            must_crb=[("cluster-admin", "system:masters", "Group")],
+            decoys=[],
+            warnings=[f"The user is not allowed to list rolebindings in the {ns} namespace"],
+            extra=["--as=auditor"],
+        )
+        bad = self.kubectl("who-can", "get", "pods", "-n", "no-such-ns")
+        expect_fail(bad, "who-can unknown namespace")
+        expect('"no-such-ns" not found' in bad.stderr, f"who-can unknown ns: {bad.stderr!r}")
+        bad = self.kubectl("who-can", "get", "bogus", "-n", ns)
+        expect_fail(bad, "who-can unknown resource")
+        expect('the server doesn\'t have a resource type "bogus"' in bad.stderr, f"who-can bogus: {bad.stderr!r}")
+        return f"8 queries byte-exact (+json), SSAR warning path, {total} listed subjects SAR-allowed, decoys denied"
+
+    # -- 8. stern + kubectl logs -f across restarts -------------------------------------
+
+    def test_stern(self) -> str:
+        ns = "krew-stern"
+        self.ensure_ns(ns)
+        self.ok("create", "-f", "-", stdin=self.deployment(ns, "chatty", 2))
+        pods = self.wait_pods(ns, "app=chatty", 2)
+        a, b = pods
+        an, bn = a["metadata"]["name"], b["metadata"]["name"]
+        expected: list[str] = []
+
+        def emit(pod: dict, attempt: int, msgs: list[str]) -> None:
+            self.write_logs(self.log_file(pod, "app", attempt), msgs)
+            expected.extend(f"{pod['metadata']['name']} app {m}" for m in msgs)
+
+        emit(a, 0, [f"a-run0-{i}" for i in range(3)])
+        emit(b, 0, [f"b-run0-{i}" for i in range(3)])
+        self.mark_running(ns, an, container_id="a0")
+        self.mark_running(ns, bn, container_id="b0")
+
+        def lines(text: str) -> list[str]:
+            return [ln for ln in text.splitlines() if ln]
+
+        def has_all(want: list[str]):
+            return lambda t: all(w in lines(t) for w in want)
+
+        with self.bg("stern", "stern", "deployment/chatty", "-n", ns, "--color", "never") as stern, self.bg(
+            "logs-f", "logs", "-f", an, "-n", ns
+        ) as logs_f:
+            stern.wait_for(has_all(expected), desc="initial lines of both pods")
+            logs_f.wait_for(lambda t: "a-run0-2" in t, desc="kubectl logs -f initial")
+            emit(a, 0, ["a-run0-live"])
+            emit(b, 0, ["b-run0-live"])
+            stern.wait_for(has_all(expected), desc="live lines")
+
+            # Container restart of A: last words, then attempt 1 with a new containerID.
+            emit(a, 0, ["a-run0-last-words"])
+            emit(a, 1, ["a-run1-0"])
+            self.mark_running(ns, an, container_id="a1", restarts=1, last_id="a0")
+            stern.wait_for(has_all(expected), desc="post-restart line of A")
+            stern.wait_for(
+                lambda t: t.count(f"- {an} › app") == 1 and t.count(f"+ {an} › app") == 2,
+                desc="stern + / - / + lifecycle for the restarted container",
+                stream="stderr",
+            )
+            rc = logs_f.wait_exit(15)
+            expect(rc == 0, f"kubectl logs -f exited rc={rc} stderr={logs_f.stderr()!r}")
+            want_f = [f"a-run0-{i}" for i in range(3)] + ["a-run0-live", "a-run0-last-words"]
+            expect(lines(logs_f.stdout()) == want_f, f"kubectl logs -f output {logs_f.stdout()!r}")
+            emit(a, 1, ["a-run1-live"])
+
+            # Pod restart of B: deleted (kubelet confirms + tears down its logs), the
+            # ReplicaSet replaces it, and the new pod starts logging.
+            self.ok("delete", "pod", bn, "-n", ns, "--grace-period=0", "--force")
+            shutil.rmtree(self.server.kubelet_log_dir / f"{ns}_{bn}_{b['metadata']['uid']}")
+            stern.wait_for(lambda t: f"- {bn} › app" in t, desc="old pod tail ended", stream="stderr")
+            c = self.wait_pods(ns, "app=chatty", 1, exclude={an, bn})[0]
+            cn = c["metadata"]["name"]
+            expect(cn != bn, "replacement pod reused the deleted pod's name")
+            emit(c, 0, [f"c-run0-{i}" for i in range(2)])
+            self.mark_running(ns, cn, container_id="c0")
+            stern.wait_for(has_all(expected), desc="replacement pod lines")
+            emit(c, 0, ["c-run0-live"])
+            emit(a, 1, ["a-run1-final"])
+            stern.wait_for(has_all(expected), desc="final live lines")
+            time.sleep(0.5)
+            out, err = stern.stdout(), stern.stderr()
+
+        got = lines(out)
+        expect(sorted(got) == sorted(expected), f"stern lines (lost/duplicated):\n{sorted(got)}\nwant\n{sorted(expected)}")
+        lifecycle = [ln for ln in err.splitlines() if ln[:2] in ("+ ", "- ")]
+        want_counts = {
+            f"+ {an} › app": 2,
+            f"- {an} › app": 1,
+            f"+ {bn} › app": 1,
+            f"- {bn} › app": 1,
+            f"+ {cn} › app": 1,
+        }
+        got_counts = {k: lifecycle.count(k) for k in want_counts}
+        expect(got_counts == want_counts and len(lifecycle) == 6, f"stern lifecycle {lifecycle!r}")
+        unexpected = [ln for ln in err.splitlines() if ln and ln not in want_counts]
+        expect(not unexpected, f"stern stderr noise: {unexpected!r}")
+
+        res = self.kubectl("stern", "deployment/chatty", "-n", ns, "--color", "never", "--no-follow")
+        expect_ok(res, "stern --no-follow")
+        want_nf = [
+            ln for ln in expected if ln.startswith(f"{an} app a-run1") or ln.startswith(f"{cn} app ")
+        ]
+        expect(sorted(lines(res.stdout)) == sorted(want_nf), f"stern --no-follow: {res.stdout!r}")
+        return (
+            f"{len(expected)} lines across container restart (+/-/+) and pod replacement, 0 lost/dup; "
+            "logs -f ends on container exit; --no-follow"
+        )
+
+    def run_all(self) -> bool:
+        for name, fn in (
+            ("plugin-list", self.test_plugin_list),
+            ("ctx", self.test_ctx),
+            ("ns", self.test_ns),
+            ("tree", self.test_tree),
+            ("neat", self.test_neat),
+            ("view-secret", self.test_view_secret),
+            ("who-can", self.test_who_can),
+            ("stern", self.test_stern),
+        ):
+            self.check(name, fn)
+        return self.failed == 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="RustKube Phase-2 test-kubectl-krew-plugins gate")
+    ap.add_argument("--harness-bin", help="Path to built rk-apiserver client_go_harness binary")
+    ap.add_argument("--cache-dir", default=str(default_cache_dir()), help="krew index/archive cache")
+    ap.add_argument(
+        "--kubectl-cache-dir", default=str(skew_install.default_cache_dir()), help="Pinned kubectl cache directory"
+    )
+    ap.add_argument("--self-test", action="store_true", help="Run pure helper checks only")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if not args.harness_bin:
+        ap.error("--harness-bin is required")
+    self_test()
+
+    pins = json.loads(PINS_FILE.read_text(encoding="utf-8"))
+    versions = skew_install.load_versions()
+    slot = pins["kubectl_slot"]
+    kubectl_version = versions["kubectl"][slot]["version"]
+    kubectl = skew_install.resolve(Path(args.kubectl_cache_dir), "kubectl", slot)
+    t0 = time.monotonic()
+    with SignalGuard() as guard:
+        try:
+            with tempfile.TemporaryDirectory(prefix="rk-kubectl-krew-") as td:
+                workdir = Path(td)
+                krew = KrewInstall(pins, Path(args.cache_dir), kubectl, workdir)
+                krew.install()
+                plugins = ", ".join(f"{k}={v}" for k, v in krew.versions.items())
+                print(
+                    f"==> [test-kubectl-krew-plugins] {'verified cached' if krew.reused else 'freshly krew-installed'} "
+                    f"KREW_ROOT {krew.root} (krew-index {pins['krew_index']['commit'][:12]}): {plugins}",
+                    flush=True,
+                )
+                with HarnessServer(Path(args.harness_bin), workdir, guard) as server:
+                    print(
+                        f"==> [test-kubectl-krew-plugins] live rk-apiserver at {server.url} "
+                        f"(kubectl {slot}={kubectl_version})",
+                        flush=True,
+                    )
+                    gate = Gate(server, kubectl, kubectl_version, krew, workdir)
+                    gate.run_all()
+        except Interrupted as exc:
+            with guard.deferred():
+                kill_children()
+            print(f"test-kubectl-krew-plugins: interrupted by {signal.Signals(exc.signum).name}", file=sys.stderr)
+            return exc.exit_code
+    elapsed = round(time.monotonic() - t0, 2)
+    print(
+        f"==> [test-kubectl-krew-plugins] summary: {gate.passed} passed, {gate.failed} failed ({elapsed}s) "
+        f"[kubectl {slot}={kubectl_version}; {plugins}]",
+        flush=True,
+    )
+    if gate.failures:
+        print("FAILURES:", file=sys.stderr)
+        for f in gate.failures:
+            print("  -", f, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4,7 +4,9 @@
 //! `previous`, `insecureSkipTLSVerifyBackend`), confined directory-fd `openat(O_NOFOLLOW)`
 //! file opens, server-side tail byte budgets, bounded streaming rotation drains, and
 //! rotation/copytruncate-safe `follow=true` streaming (including same-length and longer
-//! in-place overwrites).
+//! in-place overwrites), and kubelet-parity follow termination: once the followed
+//! container instance exits (newer `<attempt>.log`, recreated pod, or runtime state
+//! gone; see [`CONTAINER_STATE_CHECK_PERIOD`]) the stream drains and ends with EOF.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -21,9 +23,9 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 
 use crate::backend::{
     ConfinedLogTarget, ContainerRef, StreamingBackend, open_confined_log_file, open_root_dir_fd,
-    stat_confined_log_id,
+    restart_index, stat_confined_log_id,
 };
-use crate::error::BackendError;
+use crate::error::{BackendError, ErrorKind};
 use crate::route::{Query, RouteError};
 
 /// Maximum buffered bytes for one logical line chunk before flushing incrementally.
@@ -48,6 +50,19 @@ const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 /// Default poll cadence while waiting at EOF in `follow=true` mode.
 pub const DEFAULT_FOLLOW_POLL: Duration = Duration::from_millis(50);
+/// How often a caught-up `follow=true` stream re-resolves the container's *current* log
+/// target to notice that the followed container instance has exited.
+///
+/// Mirrors kubelet's `ReadLogs` follow loop, which re-checks the runtime container state
+/// while waiting at EOF and ends the stream once the followed container is no longer
+/// running, so `kubectl logs -f` returns and `stern` reports `- pod › container` (then
+/// re-tails the restarted container) instead of hanging on a dead attempt forever.
+pub const CONTAINER_STATE_CHECK_PERIOD: Duration = Duration::from_secs(1);
+/// Consecutive `NotFound` re-resolutions (each a full [`CONTAINER_STATE_CHECK_PERIOD`]
+/// apart) after which the followed container counts as gone (pod torn down / runtime
+/// state removed). A single miss can be a CRI rotation window (`0.log` renamed before the
+/// runtime reopens it), so it is never treated as termination on its own.
+const CONTAINER_GONE_AFTER_MISSES: u8 = 2;
 
 type FileTimestamps = (i64, i64, i64, i64);
 
@@ -973,6 +988,32 @@ impl LogFollower {
         Ok((follower, initial))
     }
 
+    /// Whether `current` (a fresh non-`previous` resolution of the same container) proves
+    /// the followed container instance was superseded: a different pod log directory (the
+    /// pod was recreated under a new UID) or a strictly newer `<attempt>.log` (the
+    /// container restarted). An *older* attempt is never positive evidence (it can only
+    /// appear transiently, e.g. while the active file is mid-rotation).
+    #[must_use]
+    pub fn superseded_by(&self, current: &ConfinedLogTarget) -> bool {
+        if current.dirs != self.rel_dirs {
+            return true;
+        }
+        match (
+            restart_index(&self.file_name),
+            restart_index(&current.file_name),
+        ) {
+            (Some(followed), Some(now)) => now > followed,
+            _ => current.file_name != self.file_name,
+        }
+    }
+
+    /// Stop following: subsequent [`Self::poll_batch`] calls drain whatever is still
+    /// readable from the open file, flush any partial `P` line exactly like a non-follow
+    /// EOF, and then report `done` (kubelet's behaviour once the followed container exits).
+    pub fn stop_following(&mut self) {
+        self.opts.follow = false;
+    }
+
     #[cfg(test)]
     fn total_bytes_read(&self) -> u64 {
         self.total_bytes_read
@@ -1804,8 +1845,10 @@ pub(crate) async fn prepare_log_stream(
     let now = Timestamp::now();
     let previous = opts.previous;
     let init_opts = opts.clone();
+    let open_backend = Arc::clone(&backend);
+    let open_target = target.clone();
     let (follower, initial_chunks) = tokio::task::spawn_blocking(move || {
-        let confined = backend.log_target(&target, previous)?;
+        let confined = open_backend.log_target(&open_target, previous)?;
         LogFollower::open_confined_with_budget(confined, init_opts, now, max_tail_bytes)
             .map_err(BackendError::from)
     })
@@ -1822,6 +1865,7 @@ pub(crate) async fn prepare_log_stream(
         if follower.done {
             return;
         }
+        let mut liveness = FollowLiveness::new(previous);
         loop {
             if tx.is_closed() || *shutdown.borrow() {
                 break;
@@ -1839,6 +1883,14 @@ pub(crate) async fn prepare_log_stream(
                 break;
             }
             if batch.wait_for_more {
+                if liveness
+                    .container_exited(&backend, &target, &follower)
+                    .await
+                {
+                    // Drain the exited instance's remaining bytes, then end with EOF.
+                    follower.stop_following();
+                    continue;
+                }
                 tokio::select! {
                     () = tx.closed() => break,
                     _ = shutdown.changed() => break,
@@ -1848,6 +1900,58 @@ pub(crate) async fn prepare_log_stream(
         }
     });
     Ok((rx, driver))
+}
+
+/// Tracks whether a caught-up `follow=true` stream still follows the container's live
+/// instance (see [`CONTAINER_STATE_CHECK_PERIOD`]).
+struct FollowLiveness {
+    previous: bool,
+    last_check: tokio::time::Instant,
+    misses: u8,
+}
+
+impl FollowLiveness {
+    fn new(previous: bool) -> Self {
+        Self {
+            previous,
+            last_check: tokio::time::Instant::now(),
+            misses: 0,
+        }
+    }
+
+    /// True once the followed instance is known to have exited: always for `previous=true`
+    /// (a terminated instance never grows), otherwise when a throttled re-resolution shows
+    /// a newer attempt / different pod directory, or keeps returning `NotFound`.
+    async fn container_exited(
+        &mut self,
+        backend: &Arc<dyn StreamingBackend>,
+        target: &ContainerRef,
+        follower: &LogFollower,
+    ) -> bool {
+        if self.previous {
+            return true;
+        }
+        if self.last_check.elapsed() < CONTAINER_STATE_CHECK_PERIOD {
+            return false;
+        }
+        self.last_check = tokio::time::Instant::now();
+        let backend = Arc::clone(backend);
+        let target = target.clone();
+        let resolved =
+            tokio::task::spawn_blocking(move || backend.log_target(&target, false)).await;
+        match resolved {
+            Ok(Ok(current)) => {
+                self.misses = 0;
+                follower.superseded_by(&current)
+            }
+            Ok(Err(e)) if e.kind() == ErrorKind::NotFound => {
+                self.misses = self.misses.saturating_add(1);
+                self.misses >= CONTAINER_GONE_AFTER_MISSES
+            }
+            // Transient resolution failures never end a healthy stream.
+            Ok(Err(_)) | Err(_) => false,
+        }
+    }
 }
 
 /// Open the container's log file and return a bounded byte stream for the HTTP response.
@@ -1921,6 +2025,42 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn superseded_only_by_newer_attempt_or_other_pod_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdir = dir.path().join("ns_web_abc-1").join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+        std::fs::write(cdir.join("1.log"), b"").unwrap();
+        let cri = |pod_dir: &str, file: &str| {
+            ConfinedLogTarget::cri(
+                dir.path().to_path_buf(),
+                pod_dir.into(),
+                "app".into(),
+                file.into(),
+            )
+            .unwrap()
+        };
+        let opts = LogOptions {
+            follow: true,
+            ..LogOptions::default()
+        };
+        let (mut follower, _) =
+            LogFollower::open_confined(cri("ns_web_abc-1", "1.log"), opts, Timestamp::now())
+                .unwrap();
+        assert!(!follower.superseded_by(&cri("ns_web_abc-1", "1.log")));
+        // Older attempt (transient mid-rotation discovery) is never positive evidence.
+        assert!(!follower.superseded_by(&cri("ns_web_abc-1", "0.log")));
+        assert!(follower.superseded_by(&cri("ns_web_abc-1", "2.log")));
+        assert!(follower.superseded_by(&cri("ns_web_abc-2", "1.log")));
+
+        // After `stop_following` the stream drains to EOF and finishes like non-follow.
+        std::fs::write(cdir.join("1.log"), b"2026-01-01T00:00:00Z stdout P tail-\n").unwrap();
+        follower.stop_following();
+        let batch = follower.poll_batch().unwrap();
+        assert!(batch.done && !batch.wait_for_more);
+        assert_eq!(batch.chunks.concat(), b"tail-\n");
+    }
 
     #[test]
     fn rfc3339_parsing() {
