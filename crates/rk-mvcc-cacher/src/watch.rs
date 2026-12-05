@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -122,6 +122,10 @@ pub(crate) struct Slot {
     /// Set once by [`Registry::close_all`] (store shut down): the cursor fails closed
     /// with a retryable `503` before any further delivery.
     closed: AtomicBool,
+    /// Revision of the newest live delta matched to this watcher (queued, or lost to
+    /// overflow), stored by the writer under the slot lock **before** the commit is
+    /// acknowledged ([`WatchProbe::last_matched`]).
+    last_matched: AtomicU64,
 }
 
 impl Slot {
@@ -140,7 +144,35 @@ impl Slot {
             }),
             overflowed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            last_matched: AtomicU64::new(0),
         })
+    }
+}
+
+/// A cheap, cloneable, lock-free view of one watcher's slot for **other** threads:
+/// the newest revision the store matched to the watcher's prefixes.
+///
+/// The writer records a matching delta's revision before the commit returns, so a
+/// consumer that publishes "applied through revision `r`" (e.g. a derived index fed
+/// by the watch) is provably current for every acknowledged write under its
+/// prefixes iff `r >= last_matched()` — unrelated writes (other prefixes) never
+/// make it look stale.
+#[derive(Clone, Debug)]
+pub struct WatchProbe(Arc<Slot>);
+
+impl WatchProbe {
+    /// Revision of the newest live delta matched to the watcher (`0` = none yet;
+    /// deltas covered by its catch-up / initial snapshot are not counted).
+    #[must_use]
+    pub fn last_matched(&self) -> Revision {
+        Revision(self.0.last_matched.load(Ordering::Acquire))
+    }
+
+    /// `true` once the watcher overflowed or the store closed it: it will deliver
+    /// nothing more and must be re-created.
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        self.0.overflowed.load(Ordering::Acquire) || self.0.closed.load(Ordering::Acquire)
     }
 }
 
@@ -264,6 +296,7 @@ impl Registry {
                 if st.overflow.is_some() || delta.rev <= st.skip_through {
                     continue;
                 }
+                slot.last_matched.store(delta.rev, Ordering::Release);
                 if st.queue.len() >= st.cap {
                     // Deterministic 410: free the queue now, report on next poll.
                     st.overflow = Some(delta.rev);
@@ -326,6 +359,7 @@ impl Registry {
             if st.overflow.is_some() || rev <= st.skip_through {
                 continue;
             }
+            slot.last_matched.store(rev, Ordering::Release);
             if st.queue.len().saturating_add(group.len()) > st.cap {
                 st.overflow = Some(rev);
                 st.queue = VecDeque::new();
@@ -506,6 +540,13 @@ impl MvccWatch {
             buf: VecDeque::new(),
             flags: REGISTERED | WATCHLIST,
         })
+    }
+
+    /// A [`WatchProbe`] other threads can use to learn the newest revision matched
+    /// to this cursor's prefixes (see its docs).
+    #[must_use]
+    pub fn probe(&self) -> WatchProbe {
+        WatchProbe(self.slot.clone())
     }
 
     /// Revision this cursor has delivered (or is known caught up) through.

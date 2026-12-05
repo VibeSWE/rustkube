@@ -20,15 +20,17 @@ use std::net::IpAddr;
 
 use ring::rand::SystemRandom;
 use ring::signature::{
-    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _,
-    UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA384_ASN1,
+    ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ED25519, EcdsaKeyPair, KeyPair as _,
+    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512,
+    UnparsedPublicKey, VerificationAlgorithm,
 };
 use zeroize::Zeroizing;
 
 use crate::der::{
-    self, DerReader, OID_COMMON_NAME, OID_ECDSA_WITH_SHA256, OID_ID_EC_PUBLIC_KEY,
-    OID_ORGANIZATION, OID_PRIME256V1, OID_SUBJECT_ALT_NAME, TAG_BIT_STRING, TAG_INTEGER,
-    TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, TAG_SET,
+    self, DerReader, OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_ECDSA_WITH_SHA256,
+    OID_ID_EC_PUBLIC_KEY, OID_ORGANIZATION, OID_PRIME256V1, OID_SUBJECT_ALT_NAME, TAG_BIT_STRING,
+    TAG_BOOLEAN, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, TAG_SET,
 };
 use crate::error::{AuthError, AuthResult};
 
@@ -50,6 +52,20 @@ const OID_EXTENSION_REQUEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01,
 const TAG_CTX_CONSTRUCTED_0: u8 = 0xA0;
 /// Upper bound of an accepted request.
 const MAX_CSR_DER_BYTES: usize = 16 * 1024;
+/// `ecdsa-with-SHA384` (1.2.840.10045.4.3.3).
+const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+/// `secp384r1` (1.3.132.0.34).
+const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+/// `rsaEncryption` (1.2.840.113549.1.1.1).
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+/// `sha256WithRSAEncryption` (1.2.840.113549.1.1.11).
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+/// `sha384WithRSAEncryption` (1.2.840.113549.1.1.12).
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+/// `sha512WithRSAEncryption` (1.2.840.113549.1.1.13).
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
+/// `id-Ed25519` (1.3.101.112).
+const OID_ED25519: &[u8] = &[0x2B, 0x65, 0x70];
 
 /// A strictly parsed, signature-verified PKCS#10 request.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,6 +83,9 @@ pub struct ParsedCsr {
     /// `true` when the SAN extension carried any other name type (e-mail,
     /// URI, …), which no kubelet signer accepts.
     pub has_other_sans: bool,
+    /// `true` when the request asks for `BasicConstraints` `cA = TRUE`
+    /// (never granted by a kubelet signer).
+    pub requests_ca: bool,
 }
 
 /// A freshly generated private key and the PEM request signed by it.
@@ -96,6 +115,19 @@ impl core::fmt::Debug for GeneratedCsr {
 /// # Errors
 /// [`AuthError`] on an empty / control-character subject or a `ring` failure.
 pub fn generate_csr(common_name: &str, organizations: &[String]) -> AuthResult<GeneratedCsr> {
+    generate_csr_with_extensions(common_name, organizations, &[])
+}
+
+/// [`generate_csr`] additionally requesting the DER `Extension`s in
+/// `extensions` (an `extensionRequest` attribute; e.g. `BasicConstraints`).
+///
+/// # Errors
+/// See [`generate_csr`].
+pub fn generate_csr_with_extensions(
+    common_name: &str,
+    organizations: &[String],
+    extensions: &[Vec<u8>],
+) -> AuthResult<GeneratedCsr> {
     if common_name.is_empty() || common_name.chars().any(char::is_control) {
         return Err(AuthError::invalid_argument(
             "CSR common name must be non-empty without control characters",
@@ -122,7 +154,15 @@ pub fn generate_csr(common_name: &str, organizations: &[String]) -> AuthResult<G
     cri_body.extend_from_slice(&der::encode_integer_unsigned(&[0]));
     cri_body.extend_from_slice(&der::encode_name(common_name, organizations));
     cri_body.extend_from_slice(&der::encode_ec_p256_spki(&public_key)?);
-    cri_body.extend_from_slice(&der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &[]));
+    let attributes = if extensions.is_empty() {
+        Vec::new()
+    } else {
+        let exts = der::encode_sequence(&extensions.concat());
+        let mut attr = der::encode_oid(OID_EXTENSION_REQUEST);
+        attr.extend_from_slice(&der::encode_set(&exts));
+        der::encode_sequence(&attr)
+    };
+    cri_body.extend_from_slice(&der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &attributes));
     let cri = der::encode_sequence(&cri_body);
 
     let sig = kp
@@ -231,9 +271,125 @@ pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
         dns_names: Vec::new(),
         ip_addresses: Vec::new(),
         has_other_sans: false,
+        requests_ca: false,
     };
     parse_attributes(attributes, &mut parsed)?;
     Ok(parsed)
+}
+
+/// Strict PKCS#10 structure check + self-signature verification of a PEM
+/// request for ANY signer (upstream `x509.ParseCertificateRequest` +
+/// `CheckSignature`, run on `certificatesigningrequests` create): exactly one
+/// `CERTIFICATE REQUEST` block; a version-0 `CertificationRequestInfo`; and a
+/// valid signature by the embedded key with one of ECDSA P-256 / P-384
+/// (SHA-256 / SHA-384), RSA PKCS#1 v1.5 (2048–8192 bit, SHA-256 / 384 / 512)
+/// or Ed25519.
+///
+/// # Errors
+/// [`AuthError`] naming the first structural or cryptographic defect.
+pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
+    let text = core::str::from_utf8(pem)
+        .map_err(|_err| AuthError::invalid_certificate("CSR PEM is not valid UTF-8"))?;
+    let blocks = der::decode_pem_all(text, CSR_PEM_LABEL)?;
+    let [der_bytes] = blocks.as_slice() else {
+        return Err(AuthError::invalid_certificate(
+            "expected exactly one CERTIFICATE REQUEST PEM block",
+        ));
+    };
+    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
+        return Err(AuthError::invalid_certificate(
+            "CSR DER is empty or exceeds size limit",
+        ));
+    }
+    let mut outer = DerReader::new(der_bytes);
+    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
+    outer.ensure_empty()?;
+    let mut csr = DerReader::new(csr_body);
+    let (cri_body, cri_raw) = csr.expect_tag_with_raw(TAG_SEQUENCE)?;
+    let sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
+    let sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
+    csr.ensure_empty()?;
+    let mut cri = DerReader::new(cri_body);
+    if cri.expect_tag(TAG_INTEGER)? != [0] {
+        return Err(AuthError::invalid_certificate("unsupported CSR version"));
+    }
+    let subject = cri.expect_tag(TAG_SEQUENCE)?;
+    let spki = cri.expect_tag(TAG_SEQUENCE)?;
+    let _attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
+    cri.ensure_empty()?;
+    parse_subject(subject)?;
+
+    let mut alg = DerReader::new(sig_alg);
+    let sig_oid = alg.expect_tag(TAG_OID)?;
+    let (&unused, sig) = sig_bits
+        .split_first()
+        .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
+    if unused != 0 {
+        return Err(AuthError::invalid_certificate(
+            "non-zero unused bits in CSR signature",
+        ));
+    }
+    let mut sr = DerReader::new(spki);
+    let key_alg = sr.expect_tag(TAG_SEQUENCE)?;
+    let key_bits = sr.expect_tag(TAG_BIT_STRING)?;
+    sr.ensure_empty()?;
+    let (&key_unused, key) = key_bits
+        .split_first()
+        .ok_or_else(|| AuthError::invalid_certificate("empty CSR public key"))?;
+    if key_unused != 0 {
+        return Err(AuthError::invalid_certificate(
+            "non-zero unused bits in CSR public key",
+        ));
+    }
+    let mut kr = DerReader::new(key_alg);
+    let key_oid = kr.expect_tag(TAG_OID)?;
+    let curve = if key_oid == OID_ID_EC_PUBLIC_KEY {
+        Some(kr.expect_tag(TAG_OID)?)
+    } else {
+        None
+    };
+    let algorithm: &'static dyn VerificationAlgorithm = match (key_oid, curve, sig_oid) {
+        (k, Some(c), s) if k == OID_ID_EC_PUBLIC_KEY && c == OID_PRIME256V1 => {
+            if s == OID_ECDSA_WITH_SHA256 {
+                &ECDSA_P256_SHA256_ASN1
+            } else if s == OID_ECDSA_WITH_SHA384 {
+                &ECDSA_P256_SHA384_ASN1
+            } else {
+                return Err(unsupported_csr_algorithm());
+            }
+        }
+        (k, Some(c), s) if k == OID_ID_EC_PUBLIC_KEY && c == OID_SECP384R1 => {
+            if s == OID_ECDSA_WITH_SHA256 {
+                &ECDSA_P384_SHA256_ASN1
+            } else if s == OID_ECDSA_WITH_SHA384 {
+                &ECDSA_P384_SHA384_ASN1
+            } else {
+                return Err(unsupported_csr_algorithm());
+            }
+        }
+        (k, None, s) if k == OID_RSA_ENCRYPTION => {
+            if s == OID_SHA256_WITH_RSA {
+                &RSA_PKCS1_2048_8192_SHA256
+            } else if s == OID_SHA384_WITH_RSA {
+                &RSA_PKCS1_2048_8192_SHA384
+            } else if s == OID_SHA512_WITH_RSA {
+                &RSA_PKCS1_2048_8192_SHA512
+            } else {
+                return Err(unsupported_csr_algorithm());
+            }
+        }
+        (k, None, s) if k == OID_ED25519 && s == OID_ED25519 => &ED25519,
+        _ => return Err(unsupported_csr_algorithm()),
+    };
+    UnparsedPublicKey::new(algorithm, key)
+        .verify(cri_raw, sig)
+        .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_csr_algorithm() -> AuthError {
+    AuthError::invalid_certificate("unsupported CSR public key / signature algorithm")
 }
 
 fn parse_p256_spki(spki: &[u8]) -> AuthResult<Vec<u8>> {
@@ -319,11 +475,38 @@ fn parse_attributes(body: &[u8], out: &mut ParsedCsr) -> AuthResult<()> {
                 if ext_oid == OID_SUBJECT_ALT_NAME {
                     out.has_other_sans |=
                         der::parse_san_pub(value, &mut out.dns_names, &mut out.ip_addresses)?;
+                } else if ext_oid == OID_BASIC_CONSTRAINTS {
+                    out.requests_ca |= basic_constraints_is_ca(value)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// A DER `BasicConstraints` extension (`cA = is_ca`), e.g. for
+/// [`generate_csr_with_extensions`].
+#[must_use]
+pub fn basic_constraints_extension(is_ca: bool) -> Vec<u8> {
+    let body = if is_ca {
+        der::encode_sequence(&der::encode_boolean(true))
+    } else {
+        der::encode_sequence(&[])
+    };
+    der::encode_extension(OID_BASIC_CONSTRAINTS, true, &body)
+}
+
+/// `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }`.
+fn basic_constraints_is_ca(value: &[u8]) -> AuthResult<bool> {
+    let mut r = DerReader::new(value);
+    let body = r.expect_tag(TAG_SEQUENCE)?;
+    r.ensure_empty()?;
+    let mut br = DerReader::new(body);
+    if br.peek_tag() == Some(TAG_BOOLEAN) {
+        let b = br.expect_tag(TAG_BOOLEAN)?;
+        return Ok(b.iter().any(|&x| x != 0));
+    }
+    Ok(false)
 }
 
 /// Requested `spec.usages` of a CSR (upstream `KeyUsage` strings).
@@ -350,6 +533,9 @@ pub fn validate_kubelet_client_csr<'a>(
     requested_usages: &[String],
 ) -> Result<&'a str, String> {
     let node = node_name_of(csr)?;
+    if csr.requests_ca {
+        return Err("kubelet client certificates must not request BasicConstraints cA".to_owned());
+    }
     if !csr.dns_names.is_empty() || !csr.ip_addresses.is_empty() || csr.has_other_sans {
         return Err("kubelet client certificates must not carry subjectAltNames".to_owned());
     }
@@ -378,6 +564,9 @@ pub fn validate_kubelet_serving_csr<'a>(
     requested_usages: &[String],
 ) -> Result<&'a str, String> {
     let node = node_name_of(csr)?;
+    if csr.requests_ca {
+        return Err("kubelet serving certificates must not request BasicConstraints cA".to_owned());
+    }
     if csr.has_other_sans {
         return Err("kubelet serving certificates may only carry DNS and IP SANs".to_owned());
     }
@@ -504,6 +693,53 @@ mod tests {
         assert_eq!(pa.serial.len(), 16);
         assert!(pb.serial > pa.serial, "serials must be time ordered");
         assert!(pa.not_after_unix - pa.not_before_unix <= 600 + 300);
+    }
+
+    #[test]
+    fn rejects_ca_basic_constraints_requests() {
+        let ca_ext = basic_constraints_extension(true);
+        let g = generate_csr_with_extensions(
+            "system:node:x",
+            &["system:nodes".to_owned()],
+            core::slice::from_ref(&ca_ext),
+        )
+        .unwrap();
+        verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert!(p.requests_ca);
+        let err = validate_kubelet_client_csr(&p, &client_usages()).unwrap_err();
+        assert!(err.contains("cA"), "{err}");
+        let serving = vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::SERVER_AUTH.to_owned(),
+        ];
+        assert!(validate_kubelet_serving_csr(&p, &serving).is_err());
+        // A non-CA BasicConstraints is fine.
+        let g = generate_csr_with_extensions(
+            "system:node:x",
+            &["system:nodes".to_owned()],
+            &[basic_constraints_extension(false)],
+        )
+        .unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert!(!p.requests_ca);
+        assert_eq!(validate_kubelet_client_csr(&p, &client_usages()), Ok("x"));
+    }
+
+    #[test]
+    fn generic_pkcs10_verification_rejects_tampering_and_garbage() {
+        let g = generate_node_client_csr("node-a").unwrap();
+        verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+        let mut der = der::decode_pem_all(&g.csr_pem, CSR_PEM_LABEL)
+            .unwrap()
+            .remove(0);
+        let pos = der.windows(6).position(|w| w == b"node-a").unwrap();
+        der[pos + 5] = b'b';
+        let tampered = der::encode_pem(CSR_PEM_LABEL, &der);
+        assert!(verify_pkcs10_pem(tampered.as_bytes()).is_err());
+        assert!(verify_pkcs10_pem(b"not pem").is_err());
+        let junk = der::encode_pem(CSR_PEM_LABEL, &[0x30, 0x03, 0x02, 0x01, 0x00]);
+        assert!(verify_pkcs10_pem(junk.as_bytes()).is_err());
     }
 
     #[test]

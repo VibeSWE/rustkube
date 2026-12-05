@@ -3654,7 +3654,11 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
             assert!(
                 !matches!(
                     base,
-                    "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+                    "secrets"
+                        | "configmaps"
+                        | "persistentvolumeclaims"
+                        | "persistentvolumes"
+                        | "serviceaccounts"
                 ),
                 "ClusterRole/system:node must not retain {r:?}"
             );
@@ -3729,6 +3733,62 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
     }
 
     let node_ctx = RequestContext::new(Identity::node("pvc-node").unwrap());
+
+    // ServiceAccounts are graph-scoped for the local node too (Astra 6.2 R1
+    // P1-6): only the ServiceAccount its own Pod runs as is readable.
+    remote
+        .create_typed(
+            &admin_ctx,
+            &SaObj(ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "unreferenced-sa".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lb.get_typed::<SaObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unreferenced-sa",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "the local node must not read a ServiceAccount none of its Pods uses"
+    );
+    let consumer_sa = remote
+        .get_typed::<PodObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "pvc-consumer",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .spec
+        .service_account_name;
+    assert_eq!(
+        consumer_sa, "default",
+        "ServiceAccount admission defaults it"
+    );
+    lb.get_typed::<SaObj>(
+        &node_ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "default",
+        &GetOptions::default(),
+    )
+    .await
+    .unwrap();
+
     let unref_ref = ObjectRef::new(
         PvcObj::gvr(),
         NamespaceScope::Namespaced("default".to_owned()),

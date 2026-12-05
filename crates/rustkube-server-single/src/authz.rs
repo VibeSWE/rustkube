@@ -15,17 +15,15 @@
 //!   `namespaces` and `get/list/watch/create` on `serviceaccounts` only.
 //! * `system:node:<node-name>` — unrestricted cluster-wide `secrets` /
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
-//!   stripped from `ClusterRole/system:node`; `NodeScopedAuthorizer` permits
-//!   named `get` ONLY for objects referenced by a Pod bound to `<node-name>`.
+//!   stripped from `ClusterRole/system:node` (as is `serviceaccounts`); the
+//!   graph-backed Node authorizer permits named `get` ONLY for objects
+//!   referenced by a Pod bound to `<node-name>`.
 
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rk_api_core::{PersistentVolumeClaim, Pod};
+use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{
     ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject,
@@ -36,11 +34,12 @@ use rk_authz::{
     Decision as RbacDecision, NodeAuthorizer, NodeGraph, NodeScope, RbacAuthorizer,
     RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
-use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_NODES, Identity, NODE_USER_PREFIX};
+use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
 use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
+use crate::node_graph::{NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS};
 
 /// Server-private `RaftStore` key storing the durable 2-state bootstrap
 /// marker outside all Kubernetes API resource prefixes so no API caller
@@ -198,8 +197,6 @@ pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
 pub(crate) const PREFIX_ROLES: &[u8] = b"/registry/roles/";
 pub(crate) const PREFIX_ROLEBINDINGS: &[u8] = b"/registry/rolebindings/";
-const PREFIX_PODS: &str = "/registry/pods/";
-const PREFIX_PVCS: &str = "/registry/persistentvolumeclaims/";
 
 const SNAPSHOT_MAX_RETRIES: usize = 8;
 
@@ -418,12 +415,16 @@ fn is_node_graph_scoped_resource(resource: &str) -> bool {
     let base = resource.split_once('/').map_or(resource, |(b, _)| b);
     matches!(
         base,
-        "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+        "secrets"
+            | "configmaps"
+            | "persistentvolumeclaims"
+            | "persistentvolumes"
+            | "serviceaccounts"
     )
 }
 
 /// Strips unrestricted core-group `secrets`, `configmaps`,
-/// `persistentvolumeclaims`, `persistentvolumes` (and every `<resource>/*`
+/// `persistentvolumeclaims`, `persistentvolumes`, `serviceaccounts` (and every `<resource>/*`
 /// subresource) from `rules` IN PLACE, dropping rules left with neither
 /// `resources` nor `nonResourceURLs`. Every other (possibly admin-edited) rule
 /// is preserved verbatim, so narrowing a persisted `ClusterRole/system:node`
@@ -442,7 +443,7 @@ pub fn strip_node_scoped_resources(rules: &mut Vec<PolicyRule>) {
 /// * unrestricted `secrets`, `configmaps`, `persistentvolumeclaims`, and
 ///   `persistentvolumes` rules (including all `<resource>/*` subresources such
 ///   as `persistentvolumeclaims/status`) stripped from `system:node` (enforced
-///   instead by [`NodeScopedAuthorizer`] per Pod binding);
+///   instead by the graph-backed Node authorizer per Pod binding);
 /// * dedicated least-privilege roles for `system:controller:node-controller`,
 ///   `system:controller:serviceaccount-controller`, `system:rk-rbac-syncer`,
 ///   and `system:rk-bootstrap`.
@@ -593,340 +594,97 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
     }
 }
 
-/// Node-scoped authorizer (upstream `Node` authorizer graph semantics):
-/// allows ONLY the active configured node (`system:node:<local_node_name>`
-/// carrying group `system:nodes`) to:
-/// * `get` a named `Secret`, `ConfigMap`, `PersistentVolumeClaim`, or bound
-///   `PersistentVolume` ONLY when a live `Pod` scheduled on `<local_node_name>`
-///   (`spec.nodeName == <local_node_name>`) references it;
-/// * `get` / `update` / `patch` `persistentvolumeclaims/status` ONLY for a PVC
-///   referenced by a live `Pod` scheduled on `<local_node_name>`.
-///
-/// Never allows `list` or `watch` on Secrets/ConfigMaps/PVCs/PVs, never allows
-/// stale/renamed node identities or callers missing group `system:nodes`, and
-/// never allows reading objects unreferenced by Pods on `<local_node_name>`.
-struct NodeScopedAuthorizer {
-    store: RaftStore,
-    local_node_name: String,
-    /// `true` in agent-join mode: every `system:node:<name>` identity is a
-    /// cluster member (not only `local_node_name`).
-    any_node: bool,
-}
-
-fn poll_ready_sync<F: Future>(fut: F) -> Option<F::Output> {
-    let mut fut = core::pin::pin!(fut);
-    let mut cx = Context::from_waker(Waker::noop());
-    match Pin::as_mut(&mut fut).poll(&mut cx) {
-        Poll::Ready(out) => Some(out),
-        Poll::Pending => None,
-    }
-}
-
-fn pod_references_secret(pod: &Pod, name: &str) -> bool {
-    if pod.spec.image_pull_secrets.iter().any(|s| s.name == name) {
-        return true;
-    }
-    for vol in &pod.spec.volumes {
-        let src = &vol.volume_source;
-        if src.secret.as_ref().is_some_and(|s| s.secret_name == name) {
-            return true;
-        }
-        if let Some(proj) = &src.projected {
-            if proj.sources.iter().flatten().any(|p| {
-                p.secret
-                    .as_ref()
-                    .is_some_and(|s| s.local_object_reference.name == name)
-            }) {
-                return true;
-            }
-        }
-    }
-    let containers = pod
-        .spec
-        .init_containers
-        .iter()
-        .chain(pod.spec.containers.iter().flatten());
-    for c in containers {
-        if c.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.secret_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if c.env_from.iter().any(|ef| {
-            ef.secret_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    for ec in &pod.spec.ephemeral_containers {
-        let common = &ec.ephemeral_container_common;
-        if common.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.secret_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if common.env_from.iter().any(|ef| {
-            ef.secret_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-fn pod_references_configmap(pod: &Pod, name: &str) -> bool {
-    for vol in &pod.spec.volumes {
-        let src = &vol.volume_source;
-        if src
-            .config_map
-            .as_ref()
-            .is_some_and(|cm| cm.local_object_reference.name == name)
-        {
-            return true;
-        }
-        if let Some(proj) = &src.projected {
-            if proj.sources.iter().flatten().any(|p| {
-                p.config_map
-                    .as_ref()
-                    .is_some_and(|cm| cm.local_object_reference.name == name)
-            }) {
-                return true;
-            }
-        }
-    }
-    let containers = pod
-        .spec
-        .init_containers
-        .iter()
-        .chain(pod.spec.containers.iter().flatten());
-    for c in containers {
-        if c.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.config_map_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if c.env_from.iter().any(|ef| {
-            ef.config_map_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    for ec in &pod.spec.ephemeral_containers {
-        let common = &ec.ephemeral_container_common;
-        if common.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.config_map_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if common.env_from.iter().any(|ef| {
-            ef.config_map_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-fn pod_references_pvc(pod: &Pod, claim_name: &str) -> bool {
-    pod.spec.volumes.iter().any(|v| {
-        v.volume_source
-            .persistent_volume_claim
-            .as_ref()
-            .is_some_and(|pvc| pvc.claim_name == claim_name)
-    })
-}
-
-fn pod_is_terminal(pod: &Pod) -> bool {
-    matches!(pod.status.phase.as_str(), "Succeeded" | "Failed")
-}
-
-fn list_all_sync<T>(store: &RaftStore, prefix: &[u8]) -> Vec<T>
-where
-    T: rk_api_meta::schema::Message + Default,
-{
-    let mut out = Vec::new();
-    let mut start_after: Option<Vec<u8>> = None;
+/// Authoritative single-snapshot Node-graph evaluation (the lag fallback of
+/// [`GraphNodeAuthorizer`]): ONE MVCC snapshot of the store is read, the
+/// Pods bound to the caller's node (plus every PVC / PV when the request can
+/// reach a PV or a PV's CSI secret) are fed into a throw-away [`NodeGraph`],
+/// and the very same [`NodeAuthorizer`] rules are evaluated over it. Edge
+/// parity with the live graph is therefore by construction: Secrets,
+/// ConfigMaps, PVCs, generic ephemeral PVCs, reciprocally bound PVs, the PVs'
+/// node-side CSI Secrets and ServiceAccounts (`get` and `token`).
+fn snapshot_graph(store: &RaftStore, node: &str, namespace: &str, all_ns: bool) -> NodeGraph {
+    let snap = store.mvcc().snapshot();
+    let graph = NodeGraph::new();
     let opts = rk_wire::DecodeOptions::default();
-    loop {
-        let Some(Ok(page)) =
-            poll_ready_sync(store.list_page(prefix, start_after.as_deref(), 256, None))
-        else {
-            return out;
-        };
-        for entry in &page.entries {
-            if let Ok(obj) = rk_wire::decode_protobuf::<T>(&entry.value, &opts) {
-                out.push(obj);
+    let ns_prefix;
+    let pods_prefix: &[u8] = if all_ns {
+        PREFIX_PODS
+    } else {
+        ns_prefix = [PREFIX_PODS, namespace.as_bytes(), b"/".as_slice()].concat();
+        &ns_prefix
+    };
+    for e in snap.iter_prefix(pods_prefix) {
+        if let Ok(pod) = rk_wire::decode_protobuf::<Pod>(&e.value, &opts) {
+            if pod.spec.node_name == node {
+                graph.upsert_pod(&pod);
             }
         }
-        let Some(next) = page.continue_after else {
-            break;
-        };
-        start_after = Some(next.to_vec());
     }
-    out
-}
-
-impl NodeScopedAuthorizer {
-    fn check(&self, attrs: &Attributes<'_>) -> bool {
-        let Some(node_name) = attrs.request.user.name.strip_prefix(NODE_USER_PREFIX) else {
-            return false;
-        };
-        if node_name.is_empty()
-            || (!self.any_node && node_name != self.local_node_name)
-            || !attrs
-                .request
-                .user
-                .groups
-                .iter()
-                .any(|g| g == GROUP_SYSTEM_NODES)
-        {
-            return false;
-        }
-        let Target::Resource(res) = attrs.request.target else {
-            return false;
-        };
-        if !res.group.is_empty() || res.name.is_empty() {
-            return false;
-        }
-        match (res.resource, res.subresource, attrs.request.verb) {
-            ("secrets" | "configmaps" | "persistentvolumeclaims", "", "get")
-            | ("persistentvolumeclaims", "status", "get" | "update" | "patch") => {
-                if attrs.request.namespace.is_empty() {
-                    return false;
-                }
-                let require_non_terminal =
-                    res.resource == "persistentvolumeclaims" && res.subresource == "status";
-                let prefix = format!("{PREFIX_PODS}{}/", attrs.request.namespace);
-                let pods: Vec<Pod> = list_all_sync(&self.store, prefix.as_bytes());
-                pods.iter().any(|pod| {
-                    pod.spec.node_name == node_name
-                        && (!require_non_terminal || !pod_is_terminal(pod))
-                        && match res.resource {
-                            "secrets" => pod_references_secret(pod, res.name),
-                            "configmaps" => pod_references_configmap(pod, res.name),
-                            "persistentvolumeclaims" => pod_references_pvc(pod, res.name),
-                            _ => false,
-                        }
-                })
+    if all_ns {
+        for e in snap.iter_prefix(PREFIX_PVCS) {
+            if let Ok(pvc) = rk_wire::decode_protobuf::<PersistentVolumeClaim>(&e.value, &opts) {
+                graph.upsert_pvc(&pvc);
             }
-            ("persistentvolumes", "", "get") => {
-                let pods: Vec<Pod> = list_all_sync(&self.store, PREFIX_PODS.as_bytes());
-                let mut claims: BTreeSet<(String, String)> = BTreeSet::new();
-                for pod in &pods {
-                    if pod.spec.node_name != node_name {
-                        continue;
-                    }
-                    for v in &pod.spec.volumes {
-                        if let Some(pvc) = &v.volume_source.persistent_volume_claim {
-                            claims.insert((pod.metadata.namespace.clone(), pvc.claim_name.clone()));
-                        }
-                    }
-                }
-                let opts = rk_wire::DecodeOptions::default();
-                for (ns, claim) in claims {
-                    let key = format!("{PREFIX_PVCS}{ns}/{claim}");
-                    if let Some(Ok((Some(entry), _))) =
-                        poll_ready_sync(self.store.get(key.as_bytes(), None))
-                    {
-                        if let Ok(pvc) =
-                            rk_wire::decode_protobuf::<PersistentVolumeClaim>(&entry.value, &opts)
-                        {
-                            if pvc.spec.volume_name == res.name {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
+        }
+        for e in snap.iter_prefix(PREFIX_PVS) {
+            if let Ok(pv) = rk_wire::decode_protobuf::<PersistentVolume>(&e.value, &opts) {
+                graph.upsert_pv(&pv);
             }
-            _ => false,
         }
     }
-}
-
-impl RbacTraitAuthorizer for NodeScopedAuthorizer {
-    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
-        if self.check(attrs) {
-            RbacDecision::Allow
-        } else {
-            RbacDecision::NoOpinion
-        }
-    }
-
-    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
-        if self.check(attrs) {
-            AuthorizerResult {
-                decision: RbacDecision::Allow,
-                reason: "allowed by node resource graph authorizer".to_owned(),
-                error: String::new(),
-            }
-        } else {
-            AuthorizerResult::bare(RbacDecision::NoOpinion)
-        }
-    }
-
-    fn rules_for(
-        &self,
-        _user: &rk_authz::Subject<'_>,
-        _namespace: &str,
-    ) -> rk_authz::RuleResolution {
-        // Upstream `kubeapiserver/authorizer` does not register the Node
-        // authorizer as an incomplete `RuleResolver`; it contributes no static
-        // rules to `SelfSubjectRulesReview` and does not mark RBAC resolution
-        // incomplete.
-        rk_authz::RuleResolution::default()
-    }
+    graph
 }
 
 /// The graph-backed Node authorizer ([`rk_authz::NodeAuthorizer`] over the
-/// store-fed [`NodeGraph`], see [`crate::node_graph`]) with an authoritative
-/// fallback: while the graph has not yet applied the store's latest revision
-/// a graph miss on a graph-scoped object is re-checked by scanning the
-/// store ([`NodeScopedAuthorizer`]), so a freshly bound Pod's kubelet never
-/// sees a spurious `403` for its own Secret during graph lag.
+/// store-fed [`NodeGraph`], see [`crate::node_graph`]).
+///
+/// A graph decision on a graph-gated object (Secrets, ConfigMaps, PVCs,
+/// PVs, ServiceAccounts, `serviceaccounts/token`,
+/// `persistentvolumeclaims/status`) — **Allow as well as deny** — is used
+/// ONLY while the graph is provably current: it has applied every
+/// acknowledged Pod / PVC / PV write ([`NodeGraphFeed::is_current`], measured
+/// against the feeder's own watch, so unrelated writes such as Lease
+/// heartbeats never make it look stale). Otherwise (lag, relist, startup)
+/// the request is decided by [`snapshot_graph`] over one store snapshot, so
+/// deleting or re-binding a Pod revokes its node's access at the very next
+/// request and a freshly bound Pod's kubelet never sees a spurious `403`.
 struct GraphNodeAuthorizer {
     node: NodeAuthorizer,
-    fallback: NodeScopedAuthorizer,
+    feed: Arc<NodeGraphFeed>,
+    store: RaftStore,
 }
 
 impl GraphNodeAuthorizer {
-    fn lagging(&self) -> bool {
-        self.node.graph().revision() < self.fallback.store.current_revision().0
-    }
-
     fn evaluate(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
-        let res = RbacTraitAuthorizer::explain(&self.node, attrs);
+        let res = if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
+            let Target::Resource(r) = attrs.request.target else {
+                return AuthorizerResult::bare(RbacDecision::NoOpinion);
+            };
+            let node = attrs
+                .request
+                .user
+                .name
+                .strip_prefix(NODE_USER_PREFIX)
+                .unwrap_or_default();
+            let all_ns = matches!(r.resource, "secrets" | "persistentvolumes");
+            let graph = snapshot_graph(&self.store, node, attrs.request.namespace, all_ns);
+            let mut res =
+                RbacTraitAuthorizer::explain(&self.node.with_graph(Arc::new(graph)), attrs);
+            if res.decision == RbacDecision::Allow {
+                "allowed by node resource graph authorizer".clone_into(&mut res.reason);
+            }
+            res
+        } else {
+            RbacTraitAuthorizer::explain(&self.node, attrs)
+        };
         if res.decision == RbacDecision::Allow {
             return AuthorizerResult {
                 decision: RbacDecision::Allow,
-                reason: "allowed by node authorizer".to_owned(),
-                error: String::new(),
-            };
-        }
-        if self.lagging() && self.fallback.check(attrs) {
-            return AuthorizerResult {
-                decision: RbacDecision::Allow,
-                reason: "allowed by node resource graph authorizer".to_owned(),
+                reason: if res.reason.is_empty() {
+                    "allowed by node authorizer".to_owned()
+                } else {
+                    res.reason
+                },
                 error: String::new(),
             };
         }
@@ -936,9 +694,10 @@ impl GraphNodeAuthorizer {
 
 impl RbacTraitAuthorizer for GraphNodeAuthorizer {
     fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
-        if RbacTraitAuthorizer::decide(&self.node, attrs) == RbacDecision::Allow
-            || (self.lagging() && self.fallback.check(attrs))
-        {
+        if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
+            return self.evaluate(attrs).decision;
+        }
+        if RbacTraitAuthorizer::decide(&self.node, attrs) == RbacDecision::Allow {
             RbacDecision::Allow
         } else {
             RbacDecision::NoOpinion
@@ -965,11 +724,15 @@ pub use rk_controller_manager::csr::CSR_CONTROLLER_USER;
 /// Code-defined (never persisted, so never admin-deletable) grants of
 /// agent-join mode, mirroring upstream's `system:node-bootstrapper` and
 /// `system:controller:certificate-controller` bootstrap roles:
-/// * group `system:bootstrappers` may `create`/`get`/`list`/`watch`
-///   `certificatesigningrequests` (the kubelet TLS bootstrap);
-/// * `system:controller:certificate-controller` may read CSRs, update their
-///   `approval` and `status` subresources, and `approve`/`sign` the kubelet
-///   signers.
+/// * group `system:bootstrappers` may `create` `certificatesigningrequests`
+///   and `get` / `watch` them **by name** only (no cluster-wide `list` or
+///   unnamed `watch`: a bootstrap token never sees other nodes' requests);
+/// * `system:controller:certificate-controller` may read / list / watch /
+///   delete (garbage collection) CSRs, update their `approval` and `status`
+///   subresources, `approve`/`sign` the kubelet signers, and `get` Nodes
+///   (to refuse bootstrap requests for an existing node's identity);
+/// * `system:controller:node-controller` may read the `kube-node-lease`
+///   Leases (Lease-age readiness of joined workers).
 struct AgentJoinAuthorizer;
 
 impl AgentJoinAuthorizer {
@@ -981,13 +744,21 @@ impl AgentJoinAuthorizer {
         let verb = attrs.request.verb;
         match (res.group, res.resource, res.subresource) {
             ("certificates.k8s.io", "certificatesigningrequests", "") => {
-                (user
+                let bootstrapper = user
                     .groups
                     .iter()
-                    .any(|g| g == rk_authn::GROUP_SYSTEM_BOOTSTRAPPERS)
-                    && matches!(verb, "create" | "get" | "list" | "watch"))
+                    .any(|g| g == rk_authn::GROUP_SYSTEM_BOOTSTRAPPERS);
+                (bootstrapper
+                    && (verb == "create"
+                        || (matches!(verb, "get" | "watch") && !res.name.is_empty())))
                     || (user.name == CSR_CONTROLLER_USER
-                        && matches!(verb, "get" | "list" | "watch"))
+                        && matches!(verb, "get" | "list" | "watch" | "delete"))
+            }
+            ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
+            ("coordination.k8s.io", "leases", "") => {
+                user.name == USER_NODE_CONTROLLER
+                    && attrs.request.namespace == rk_authz::NODE_LEASE_NAMESPACE
+                    && matches!(verb, "get" | "list" | "watch")
             }
             ("certificates.k8s.io", "certificatesigningrequests", "approval" | "status") => {
                 user.name == CSR_CONTROLLER_USER && matches!(verb, "get" | "update" | "patch")
@@ -1398,9 +1169,9 @@ pub struct AuthorizerSet {
     /// `system:masters` -> startup-only bootstrap -> node-scoped -> live
     /// gated RBAC. Used ONLY by the internal bootstrap `Loopback`.
     pub internal_bootstrap: ChainAuthorizerAdapter,
-    /// The Node authorizer's graph, fed by
+    /// The Node authorizer's graph + freshness probe, fed by
     /// [`crate::node_graph::run_node_graph_feeder`].
-    pub node_graph: Arc<NodeGraph>,
+    pub node_graph: Arc<NodeGraphFeed>,
 }
 
 /// Builds the [`AuthorizerSet`]: the [`SnapshotStore`] (starting **empty**,
@@ -1454,21 +1225,18 @@ pub fn build_authorizer_with(
     let bootstrap_authz = Arc::new(BootstrapPhaseAuthorizer {
         gate: bootstrap_gate.clone(),
     });
-    let node_graph = Arc::new(NodeGraph::new());
+    let node_graph = Arc::new(NodeGraphFeed::new(Arc::new(NodeGraph::new())));
     let scope = if agent_join {
         NodeScope::AnyNode
     } else {
-        NodeScope::Only(vec![local_node_name.clone()])
+        NodeScope::Only(vec![local_node_name])
     };
     let node_authz = Arc::new(GraphNodeAuthorizer {
-        node: NodeAuthorizer::new(Arc::clone(&node_graph))
+        node: NodeAuthorizer::new(Arc::clone(node_graph.graph()))
             .with_scope(scope)
             .graph_only(!agent_join),
-        fallback: NodeScopedAuthorizer {
-            store,
-            local_node_name,
-            any_node: agent_join,
-        },
+        feed: Arc::clone(&node_graph),
+        store,
     });
     let rbac_authz = Arc::new(HealthGatedRbacAuthorizer {
         inner: RbacAuthorizer::new(Arc::clone(&snapshot_store)),

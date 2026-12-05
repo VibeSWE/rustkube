@@ -201,6 +201,18 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// Upstream `certificates/approval` + `certificates/signing` admission:
+    /// `Some((verb, signerName))` when this `mode` write of `self` over
+    /// `old` additionally requires `verb` (`approve` / `sign`) on
+    /// `certificates.k8s.io` `signers/<signerName>` (or `<domain>/*`).
+    fn signer_permission<'s>(
+        &'s self,
+        _old: &Self,
+        _mode: crate::pipeline::UpdateMode,
+    ) -> Option<(&'static str, &'s str)> {
+        None
+    }
+
     /// Namespace-lifecycle delete state ([`LifecycleDelete::Generic`] for
     /// every kind but `Namespace`).
     fn lifecycle_delete(&self) -> LifecycleDelete {
@@ -1385,14 +1397,13 @@ fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
     match csr.spec.request.as_deref() {
         None | Some([]) => errs.push(FieldError::required(&spec.child("request"), "")),
         Some(req) => {
-            let ok = core::str::from_utf8(req).ok().is_some_and(|t| {
-                rk_authn::decode_pem_all(t, "CERTIFICATE REQUEST").is_ok_and(|b| b.len() == 1)
-            });
-            if !ok {
+            // Upstream `x509.ParseCertificateRequest` + `CheckSignature`:
+            // structure AND proof of possession, for every signer.
+            if let Err(e) = rk_authn::verify_pkcs10_pem(req) {
                 errs.push(FieldError::invalid(
                     &spec.child("request"),
                     "",
-                    "must be a single PEM-encoded CERTIFICATE REQUEST",
+                    format!("must be a single valid PEM-encoded CERTIFICATE REQUEST: {e}"),
                 ));
             }
         }
@@ -1514,6 +1525,26 @@ api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequ
 
     fn validate_approval_update(&self, old: &Self) -> ErrorList {
         validate_csr_update(self, old)
+    }
+
+    /// Every `/approval` write needs `approve`; a `/status` write that
+    /// changes `status.certificate` needs `sign` (upstream admission
+    /// plugins `CertificateApproval` / `CertificateSigning`).
+    fn signer_permission<'s>(
+        &'s self,
+        old: &Self,
+        mode: crate::pipeline::UpdateMode,
+    ) -> Option<(&'static str, &'s str)> {
+        let signer = self.spec.signer_name.as_str();
+        match mode {
+            crate::pipeline::UpdateMode::Approval => Some(("approve", signer)),
+            crate::pipeline::UpdateMode::Status
+                if self.status.certificate != old.status.certificate =>
+            {
+                Some(("sign", signer))
+            }
+            _ => None,
+        }
     }
 
     fn stamp_requester(&mut self, identity: &rk_client_api::Identity) {

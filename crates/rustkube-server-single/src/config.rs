@@ -280,11 +280,21 @@ pub struct ServerConfig {
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
 pub const DEFAULT_KUBELET_CERT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Default age of a joined worker's `kube-node-lease` Lease after which it
+/// is tainted `node.kubernetes.io/unreachable:NoSchedule` (upstream
+/// `nodeLeaseDurationSeconds`).
+pub const DEFAULT_NODE_LEASE_GRACE: Duration = Duration::from_secs(40);
 
 /// Remote `rustkube agent` join settings: kubelet TLS bootstrap tokens
 /// (`<id>.<secret>`, group `system:bootstrappers`), the in-process
 /// `certificates.k8s.io/v1` approver + signer, the multi-node Node
-/// authorizer, and an unpinned scheduler.
+/// authorizer, Lease-age readiness of joined workers, and an unpinned
+/// scheduler.
+///
+/// `bootstrap_tokens` may be EMPTY (`--enable-agent-join`): enrollment is
+/// then closed, yet every already joined node keeps renewing its client
+/// certificate as itself (`selfnodeclient`) and stays confined by the Node
+/// authorizer.
 #[derive(Clone, Eq, PartialEq)]
 pub struct AgentJoin {
     /// Accepted bootstrap tokens (secret: never printed by `Debug`).
@@ -292,6 +302,9 @@ pub struct AgentJoin {
     /// Upper bound of issued kubelet certificate lifetimes (a CSR's
     /// `expirationSeconds` may only shorten it, never below 10 minutes).
     pub kubelet_cert_ttl: Duration,
+    /// A joined worker whose Lease is older than this is tainted
+    /// `unreachable:NoSchedule` (no new Pods) until it renews again.
+    pub node_lease_grace: Duration,
 }
 
 impl Default for AgentJoin {
@@ -299,6 +312,7 @@ impl Default for AgentJoin {
         Self {
             bootstrap_tokens: Vec::new(),
             kubelet_cert_ttl: DEFAULT_KUBELET_CERT_TTL,
+            node_lease_grace: DEFAULT_NODE_LEASE_GRACE,
         }
     }
 }
@@ -308,6 +322,7 @@ impl core::fmt::Debug for AgentJoin {
         f.debug_struct("AgentJoin")
             .field("bootstrap_tokens", &self.bootstrap_tokens.len())
             .field("kubelet_cert_ttl", &self.kubelet_cert_ttl)
+            .field("node_lease_grace", &self.node_lease_grace)
             .finish()
     }
 }
@@ -461,10 +476,8 @@ impl ServerConfig {
             )));
         }
         if let Some(join) = &self.agent_join {
-            if join.bootstrap_tokens.is_empty() {
-                return Err(err_config(
-                    "agent join needs at least one --bootstrap-token",
-                ));
+            if join.node_lease_grace < Duration::from_secs(1) {
+                return Err(err_config("agent join node lease grace must be >= 1s"));
             }
             if join.kubelet_cert_ttl < Duration::from_secs(600) {
                 return Err(err_config("--kubelet-cert-ttl-secs must be >= 600"));

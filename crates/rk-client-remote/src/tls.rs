@@ -209,6 +209,17 @@ pub(crate) fn load_client_cert_sync(
             key_path,
             ..
         } => {
+            if cert_path == key_path {
+                // One combined cert + key PEM: read it ONCE so a concurrent
+                // atomic rotation can never pair a new cert with an old key.
+                let raw = read_file_bounded_zeroizing(
+                    cert_path,
+                    MAX_CERT_MATERIAL_BYTES,
+                    "client certificate",
+                    false,
+                )?;
+                return parse_client_cert_pair(raw.to_vec(), raw);
+            }
             let cert_raw =
                 read_file_bounded(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")?;
             let key_raw = read_file_bounded_zeroizing(

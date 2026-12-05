@@ -1400,6 +1400,9 @@ impl<S: KvStore> ApiPipeline<S> {
             new.meta_mut().managed_fields = m;
             keep_managed_timestamps(&mut new, old);
         }
+        if let Some((verb, signer)) = new.signer_permission(old, mode) {
+            self.authorize_signer(verb, signer, w.identity)?;
+        }
         // A `/status` (or `/finalize`) write that removes the last
         // finalizer of a deleting Service deletes it too: its spec is the
         // stored one (reset by the strategy), so every reservation it still
@@ -1415,6 +1418,34 @@ impl<S: KvStore> ApiPipeline<S> {
             self.admit_validate::<K>(&a, &new, Some(old), w).await?;
         }
         Ok((new, plan))
+    }
+
+    /// Upstream `certificates.IsAuthorizedForSignerName`: `verb` on
+    /// `certificates.k8s.io` `signers/<signer>`, else on the domain wildcard
+    /// `signers/<domain>/*`; `403` otherwise.
+    fn authorize_signer(&self, verb: &str, signer: &str, identity: &Identity) -> ApiResult<()> {
+        let attrs = |name: &'_ str| -> bool {
+            self.authz.authorize(&AuthzAttributes {
+                identity,
+                verb,
+                resource_request: true,
+                api_group: "certificates.k8s.io",
+                resource: "signers",
+                subresource: "",
+                namespace: "",
+                name,
+                path: "",
+            }) == crate::auth::Decision::Allow
+        };
+        if attrs(signer) {
+            return Ok(());
+        }
+        if let Some((domain, _)) = signer.split_once('/') {
+            if attrs(&format!("{domain}/*")) {
+                return Ok(());
+            }
+        }
+        Err(signer_forbidden(verb, signer))
     }
 
     /// Create-on-update authorization (verb `create` on the target).
@@ -2471,6 +2502,17 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
         return Err(invalid::<K>(&new.meta().name, &errs));
     }
     Ok(new)
+}
+
+#[cold]
+#[inline(never)]
+fn signer_forbidden(verb: &str, signer: &str) -> ApiError {
+    let action = if verb == "approve" { "approve" } else { "sign" };
+    ApiError::forbidden(
+        crate::error::gr("certificates.k8s.io", "certificatesigningrequests"),
+        "",
+        &format!("user not permitted to {action} requests with signerName {signer:?}"),
+    )
 }
 
 /// The object an `/approval` write stores: `old` with the request's

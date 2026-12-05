@@ -13,8 +13,14 @@
 //!   `envFrom` references;
 //! * `PersistentVolumeClaim`s: `persistentVolumeClaim` volumes and generic
 //!   ephemeral volumes (`<pod>-<volume>`), then PVC -> `PersistentVolume`
-//!   (`spec.volumeName`) -> the PV's CSI secrets;
-//! * the Pod's `ServiceAccount` (for `serviceaccounts/token`).
+//!   ONLY for a **reciprocal** binding (`pvc.status.phase == Bound`,
+//!   `pvc.spec.volumeName == pv` AND `pv.spec.claimRef == (namespace, name,
+//!   non-empty uid)` of that very PVC) -> the PV's **node-side** CSI secrets
+//!   (`nodeStageSecretRef`, `nodePublishSecretRef`, `nodeExpandSecretRef`;
+//!   the controller-only `controllerPublishSecretRef` /
+//!   `controllerExpandSecretRef` are never reachable from a kubelet);
+//! * the Pod's `ServiceAccount` (`get serviceaccounts` and
+//!   `serviceaccounts/token`).
 //!
 //! Every mutation is `O(edges of the changed object)`: a Pod upsert removes
 //! the Pod's previous edges and adds its new ones; a PVC / PV upsert replaces
@@ -29,9 +35,10 @@
 //! for ordinary users and ServiceAccounts). For a node identity it applies
 //! upstream `NodeAuthorizer.Authorize`:
 //!
-//! * `secrets`, `configmaps`, `persistentvolumeclaims`, `persistentvolumes`:
-//!   named `get` (and name-scoped `list` / `watch` for Secrets / ConfigMaps)
-//!   ONLY along a graph path from the node; `persistentvolumeclaims/status`
+//! * `secrets`, `configmaps`, `persistentvolumeclaims`, `persistentvolumes`,
+//!   `serviceaccounts`: named `get` ONLY (never `list` / `watch`, so a node
+//!   can never hold a watch open across the Pod's deletion) and only along
+//!   a graph path from the node; `persistentvolumeclaims/status` `get` /
 //!   `update` / `patch` likewise;
 //! * `serviceaccounts/token` `create` ONLY for a ServiceAccount used by a Pod
 //!   bound to the node;
@@ -224,16 +231,35 @@ pub fn pod_refs(pod: &Pod) -> Option<PodRefs> {
     Some(refs)
 }
 
+/// A `Bound` PVC's side of a PVC <-> PV binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PvcBinding {
+    /// `spec.volumeName`.
+    volume: String,
+    /// `metadata.uid` (non-empty).
+    uid: String,
+}
+
+/// A PV's graph-relevant state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PvInfo {
+    /// `spec.claimRef` `(namespace, name, uid)` (uid non-empty).
+    claim: Option<(String, String, String)>,
+    /// Node-side CSI secret `(namespace, name)` references.
+    secrets: Vec<(String, String)>,
+}
+
 #[derive(Debug, Default)]
 struct GraphInner {
     /// `namespace/name` of every bound Pod -> its references.
     pods: HashMap<(String, String), PodRefs>,
     /// Node name -> reference counts.
     nodes: HashMap<String, NodeEdges>,
-    /// PVC namespace -> name -> bound PV name (`spec.volumeName`).
-    pvc_volume: HashMap<String, HashMap<String, String>>,
-    /// PV name -> CSI secret `(namespace, name)` references.
-    pv_secrets: HashMap<String, Vec<(String, String)>>,
+    /// PVC namespace -> name -> binding (only `Bound` PVCs with a volume
+    /// name and a uid).
+    pvc_volume: HashMap<String, HashMap<String, PvcBinding>>,
+    /// PV name -> claim reference + node-side CSI secrets.
+    pvs: HashMap<String, PvInfo>,
 }
 
 impl GraphInner {
@@ -274,33 +300,37 @@ impl GraphInner {
         }
     }
 
-    /// Some PVC of `node` is bound to PV `pv`.
+    /// The PV reciprocally bound to PVC `ns/claim` (`None` unless the PVC
+    /// is `Bound` to a PV whose `claimRef` names this PVC's uid).
+    fn bound_pv(&self, ns: &str, claim: &str) -> Option<(&str, &PvInfo)> {
+        let b = self.pvc_volume.get(ns)?.get(claim)?;
+        let pv = self.pvs.get(b.volume.as_str())?;
+        let (cns, cname, cuid) = pv.claim.as_ref()?;
+        (cns == ns && cname == claim && *cuid == b.uid).then_some((b.volume.as_str(), pv))
+    }
+
+    /// Some PVC of `node` is reciprocally bound to PV `pv`.
     fn node_has_pv(&self, edges: &NodeEdges, pv: &str) -> bool {
         edges.pvcs.iter().any(|(ns, claims)| {
-            claims.keys().any(|c| {
-                self.pvc_volume
-                    .get(ns.as_str())
-                    .and_then(|m| m.get(c.as_str()))
-                    .is_some_and(|v| v == pv)
-            })
+            claims
+                .keys()
+                .any(|c| self.bound_pv(ns, c).is_some_and(|(v, _)| v == pv))
         })
     }
 
-    /// A PV of some PVC of `node` references Secret `ns/name`.
+    /// The PV of some PVC of `node` references Secret `ns/name` node-side.
     fn node_has_pv_secret(&self, edges: &NodeEdges, ns: &str, name: &str) -> bool {
         edges.pvcs.iter().any(|(pvc_ns, claims)| {
             claims.keys().any(|c| {
-                self.pvc_volume
-                    .get(pvc_ns.as_str())
-                    .and_then(|m| m.get(c.as_str()))
-                    .and_then(|pv| self.pv_secrets.get(pv))
-                    .is_some_and(|refs| refs.iter().any(|(sn, s)| sn == ns && s == name))
+                self.bound_pv(pvc_ns, c).is_some_and(|(_, info)| {
+                    info.secrets.iter().any(|(sn, s)| sn == ns && s == name)
+                })
             })
         })
     }
 }
 
-fn remove_pvc(map: &mut HashMap<String, HashMap<String, String>>, ns: &str, name: &str) {
+fn remove_pvc(map: &mut HashMap<String, HashMap<String, PvcBinding>>, ns: &str, name: &str) {
     if let Some(m) = map.get_mut(ns) {
         m.remove(name);
         if m.is_empty() {
@@ -409,17 +439,25 @@ impl NodeGraph {
         }
     }
 
-    /// Adds or replaces `pvc` (its `spec.volumeName` edge).
+    /// Adds or replaces `pvc`: its PVC -> PV edge exists only while it is
+    /// `Bound` with a non-empty `spec.volumeName` and `metadata.uid` (the PV
+    /// side must name it back, see [`Self::upsert_pv`]).
     pub fn upsert_pvc(&self, pvc: &PersistentVolumeClaim) {
         let (ns, name) = (pvc.metadata.namespace.as_str(), pvc.metadata.name.as_str());
+        let bound = pvc.status.phase == "Bound"
+            && !pvc.spec.volume_name.is_empty()
+            && !pvc.metadata.uid.is_empty();
         let mut g = self.write();
-        if pvc.spec.volume_name.is_empty() {
-            remove_pvc(&mut g.pvc_volume, ns, name);
+        if bound {
+            g.pvc_volume.entry(ns.to_owned()).or_default().insert(
+                name.to_owned(),
+                PvcBinding {
+                    volume: pvc.spec.volume_name.clone(),
+                    uid: pvc.metadata.uid.clone(),
+                },
+            );
         } else {
-            g.pvc_volume
-                .entry(ns.to_owned())
-                .or_default()
-                .insert(name.to_owned(), pvc.spec.volume_name.clone());
+            remove_pvc(&mut g.pvc_volume, ns, name);
         }
     }
 
@@ -428,15 +466,27 @@ impl NodeGraph {
         remove_pvc(&mut self.write().pvc_volume, namespace, name);
     }
 
-    /// Adds or replaces `pv` (its CSI secret edges).
+    /// Adds or replaces `pv`: its `spec.claimRef` (only with a non-empty
+    /// uid) and its **node-side** CSI secrets (`nodeStageSecretRef`,
+    /// `nodePublishSecretRef`, `nodeExpandSecretRef`; the controller-side
+    /// refs are consumed by the external CSI controller, never a kubelet).
     pub fn upsert_pv(&self, pv: &PersistentVolume) {
+        let claim = pv
+            .spec
+            .claim_ref
+            .as_ref()
+            .filter(|c| !c.uid.is_empty() && !c.name.is_empty())
+            .map(|c| (c.namespace.clone(), c.name.clone(), c.uid.clone()));
+        let Some(claim) = claim else {
+            // An unclaimed PV is reachable from no node.
+            self.write().pvs.remove(pv.metadata.name.as_str());
+            return;
+        };
         let mut secrets = Vec::new();
         if let Some(csi) = &pv.spec.persistent_volume_source.csi {
             for r in [
-                &csi.controller_publish_secret_ref,
                 &csi.node_stage_secret_ref,
                 &csi.node_publish_secret_ref,
-                &csi.controller_expand_secret_ref,
                 &csi.node_expand_secret_ref,
             ]
             .into_iter()
@@ -448,17 +498,18 @@ impl NodeGraph {
                 }
             }
         }
-        let mut g = self.write();
-        if secrets.is_empty() {
-            g.pv_secrets.remove(pv.metadata.name.as_str());
-        } else {
-            g.pv_secrets.insert(pv.metadata.name.clone(), secrets);
-        }
+        self.write().pvs.insert(
+            pv.metadata.name.clone(),
+            PvInfo {
+                claim: Some(claim),
+                secrets,
+            },
+        );
     }
 
     /// Removes the PV `name`.
     pub fn delete_pv(&self, name: &str) {
-        self.write().pv_secrets.remove(name);
+        self.write().pvs.remove(name);
     }
 
     /// Replaces the whole graph (initial list / relist).
@@ -580,9 +631,6 @@ pub fn node_rules() -> Vec<Rule> {
         Rule::new(["create"])
             .groups([""])
             .resources(["pods/eviction"]),
-        Rule::new(["get"])
-            .groups([""])
-            .resources(["serviceaccounts"]),
         Rule::new(["create", "get", "list", "watch"])
             .groups(["certificates.k8s.io"])
             .resources(["certificatesigningrequests"]),
@@ -642,7 +690,8 @@ impl NodeAuthorizer {
     }
 
     /// Decides ONLY the graph-scoped resources (Secrets, ConfigMaps, PVCs,
-    /// PVs, `persistentvolumeclaims/status`, `serviceaccounts/token`) and
+    /// PVs, ServiceAccounts, `persistentvolumeclaims/status`,
+    /// `serviceaccounts/token`) and
     /// has no opinion on anything else, leaving `NodeRules()` to RBAC
     /// (a single-node server whose `ClusterRole/system:node` binding is
     /// admin-editable).
@@ -663,6 +712,40 @@ impl NodeAuthorizer {
     #[must_use]
     pub fn graph(&self) -> &std::sync::Arc<NodeGraph> {
         &self.graph
+    }
+
+    /// The same authorizer (scope, mode, rules) over another `graph` (e.g. a
+    /// throw-away graph built from one authoritative store snapshot).
+    #[must_use]
+    pub fn with_graph(&self, graph: std::sync::Arc<NodeGraph>) -> Self {
+        Self {
+            graph,
+            rules: self.rules.clone(),
+            scope: self.scope.clone(),
+            graph_only: self.graph_only,
+        }
+    }
+
+    /// `true` when `attrs` is a request of a served node identity whose
+    /// decision depends on the graph (core-group `secrets`, `configmaps`,
+    /// `persistentvolumeclaims` (+`/status`), `persistentvolumes`,
+    /// `serviceaccounts` (+`/token`)): exactly the requests a stale graph
+    /// could decide wrongly.
+    #[must_use]
+    pub fn is_graph_gated(&self, attrs: &Attributes<'_>) -> bool {
+        let Target::Resource(res) = attrs.request.target else {
+            return false;
+        };
+        res.group.is_empty()
+            && matches!(
+                res.resource,
+                "secrets"
+                    | "configmaps"
+                    | "persistentvolumeclaims"
+                    | "persistentvolumes"
+                    | "serviceaccounts"
+            )
+            && self.node_name(attrs).is_some()
     }
 
     /// `Some(node)` when the caller is a node identity served by this authorizer.
@@ -691,6 +774,15 @@ impl NodeAuthorizer {
         match (res.group, res.resource, res.subresource) {
             ("", "secrets", "") => self.read_namespaced(node, verb, res.name, ns, true),
             ("", "configmaps", "") => self.read_namespaced(node, verb, res.name, ns, false),
+            ("", "serviceaccounts", "") => {
+                if ns.is_empty() {
+                    return (NO, "can only read namespaced object of this type");
+                }
+                self.get_only(node, verb, res.name, |name| GraphObject::ServiceAccount {
+                    namespace: ns,
+                    name,
+                })
+            }
             ("", "persistentvolumeclaims", "") => self.get_only(node, verb, res.name, |name| {
                 GraphObject::PersistentVolumeClaim {
                     namespace: ns,
@@ -819,8 +911,10 @@ impl NodeAuthorizer {
         namespace: &str,
         secret: bool,
     ) -> Verdict {
-        if !matches!(verb, "get" | "list" | "watch") {
-            return (NO, "can only read resources of this type");
+        // `get` ONLY: a named `watch` (or `list`) would outlive the Pod
+        // binding that authorized it.
+        if verb != "get" {
+            return (NO, "can only get individual resources of this type");
         }
         if namespace.is_empty() {
             return (NO, "can only read namespaced object of this type");
@@ -1005,43 +1099,203 @@ mod tests {
         assert_eq!(graph.pod_count(), 0);
     }
 
+    fn bound_pvc(ns: &str, name: &str, uid: &str, pv: &str, phase: &str) -> PersistentVolumeClaim {
+        let mut pvc = PersistentVolumeClaim::default();
+        pvc.metadata.namespace = ns.to_owned();
+        pvc.metadata.name = name.to_owned();
+        pvc.metadata.uid = uid.to_owned();
+        pvc.spec.volume_name = pv.to_owned();
+        pvc.status.phase = phase.to_owned();
+        pvc
+    }
+
+    fn sref(ns: &str, name: &str) -> Option<Box<rk_api_core::SecretReference>> {
+        Some(Box::new(rk_api_core::SecretReference {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+        }))
+    }
+
+    /// A CSI PV claimed by `claim` (`(ns, name, uid)`) with one secret per
+    /// CSI secret ref, named after the ref.
+    fn csi_pv(name: &str, claim: (&str, &str, &str)) -> PersistentVolume {
+        let mut pv = PersistentVolume::default();
+        pv.metadata.name = name.to_owned();
+        pv.spec.claim_ref = Some(Box::new(rk_api_core::ObjectReference {
+            namespace: claim.0.to_owned(),
+            name: claim.1.to_owned(),
+            uid: claim.2.to_owned(),
+            ..rk_api_core::ObjectReference::default()
+        }));
+        pv.spec.persistent_volume_source.csi =
+            Some(Box::new(rk_api_core::CSIPersistentVolumeSource {
+                node_publish_secret_ref: sref("drivers", "node-publish"),
+                node_stage_secret_ref: sref("drivers", "node-stage"),
+                node_expand_secret_ref: sref("drivers", "node-expand"),
+                controller_publish_secret_ref: sref("drivers", "controller-publish"),
+                controller_expand_secret_ref: sref("drivers", "controller-expand"),
+                ..rk_api_core::CSIPersistentVolumeSource::default()
+            }));
+        pv
+    }
+
+    fn has_secret(graph: &NodeGraph, node: &str, ns: &str, name: &str) -> bool {
+        graph.has_path(
+            node,
+            GraphObject::Secret {
+                namespace: ns,
+                name,
+            },
+        )
+    }
+
     #[test]
     fn pvc_pv_and_csi_secret_paths() {
         let graph = Arc::new(NodeGraph::new());
         graph.upsert_pod(&pod("ns", "p", "a", "s", "claim"));
-        let mut pvc = PersistentVolumeClaim::default();
-        pvc.metadata.namespace = "ns".to_owned();
-        pvc.metadata.name = "claim".to_owned();
-        pvc.spec.volume_name = "pv1".to_owned();
-        graph.upsert_pvc(&pvc);
-        let mut pv = PersistentVolume::default();
-        pv.metadata.name = "pv1".to_owned();
-        pv.spec.persistent_volume_source.csi =
-            Some(Box::new(rk_api_core::CSIPersistentVolumeSource {
-                node_publish_secret_ref: Some(Box::new(rk_api_core::SecretReference {
-                    namespace: "drivers".to_owned(),
-                    name: "creds".to_owned(),
-                })),
-                ..rk_api_core::CSIPersistentVolumeSource::default()
-            }));
-        graph.upsert_pv(&pv);
+        graph.upsert_pvc(&bound_pvc("ns", "claim", "u1", "pv1", "Bound"));
+        graph.upsert_pv(&csi_pv("pv1", ("ns", "claim", "u1")));
         assert!(graph.has_path("a", GraphObject::PersistentVolume { name: "pv1" }));
         assert!(!graph.has_path("b", GraphObject::PersistentVolume { name: "pv1" }));
-        assert!(graph.has_path(
-            "a",
-            GraphObject::Secret {
-                namespace: "drivers",
-                name: "creds"
-            }
-        ));
+        for s in ["node-publish", "node-stage", "node-expand"] {
+            assert!(has_secret(&graph, "a", "drivers", s), "{s}");
+        }
+        // Controller-only CSI secrets are never reachable from a kubelet.
+        for s in ["controller-publish", "controller-expand"] {
+            assert!(!has_secret(&graph, "a", "drivers", s), "{s}");
+        }
         graph.delete_pv("pv1");
-        assert!(!graph.has_path(
-            "a",
-            GraphObject::Secret {
-                namespace: "drivers",
-                name: "creds"
+        assert!(!has_secret(&graph, "a", "drivers", "node-publish"));
+        assert!(!graph.has_path("a", GraphObject::PersistentVolume { name: "pv1" }));
+    }
+
+    #[test]
+    fn pvc_to_pv_edge_requires_reciprocal_bound_binding() {
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let nodes = vec![GROUP_SYSTEM_NODES.to_owned()];
+        // `victim` (node b) is genuinely bound to pv-v.
+        graph.upsert_pod(&pod("ns", "pv-owner", "b", "s", "victim"));
+        graph.upsert_pvc(&bound_pvc("ns", "victim", "uid-v", "pv-v", "Bound"));
+        graph.upsert_pv(&csi_pv("pv-v", ("ns", "victim", "uid-v")));
+        assert!(graph.has_path("b", GraphObject::PersistentVolume { name: "pv-v" }));
+        // Node a's Pod uses a conflicting claim naming the same PV.
+        graph.upsert_pod(&pod("ns", "thief", "a", "s", "conflict"));
+        let pv = |n| ResourceAttrs::new("", "persistentvolumes").name(n);
+        let secret = |n| ResourceAttrs::new("", "secrets").name(n);
+        for phase in ["Pending", "Bound", "Lost"] {
+            graph.upsert_pvc(&bound_pvc("ns", "conflict", "uid-c", "pv-v", phase));
+            assert_eq!(
+                decide(&authz, "system:node:a", &nodes, "get", "", pv("pv-v")),
+                NO,
+                "{phase}"
+            );
+            assert_eq!(
+                decide(
+                    &authz,
+                    "system:node:a",
+                    &nodes,
+                    "get",
+                    "drivers",
+                    secret("node-publish")
+                ),
+                NO,
+                "{phase}"
+            );
+        }
+        // A Bound PVC without a uid, or a claimRef without one, binds nothing.
+        graph.upsert_pvc(&bound_pvc("ns", "victim", "", "pv-v", "Bound"));
+        assert!(!graph.has_path("b", GraphObject::PersistentVolume { name: "pv-v" }));
+        graph.upsert_pvc(&bound_pvc("ns", "victim", "uid-v", "pv-v", "Bound"));
+        graph.upsert_pv(&csi_pv("pv-v", ("ns", "victim", "")));
+        assert!(!graph.has_path("b", GraphObject::PersistentVolume { name: "pv-v" }));
+        // An unbound (Pending) claim with a volumeName binds nothing either.
+        graph.upsert_pv(&csi_pv("pv-v", ("ns", "victim", "uid-v")));
+        graph.upsert_pvc(&bound_pvc("ns", "victim", "uid-v", "pv-v", "Pending"));
+        assert!(!graph.has_path("b", GraphObject::PersistentVolume { name: "pv-v" }));
+        graph.upsert_pvc(&bound_pvc("ns", "victim", "uid-v", "pv-v", "Bound"));
+        assert_eq!(
+            decide(&authz, "system:node:b", &nodes, "get", "", pv("pv-v")),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn graph_scoped_reads_are_get_only() {
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let nodes = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let mut p = pod("ns", "p", "a", "s1", "claim");
+        p.spec.volumes.push(Volume {
+            name: "cm".to_owned(),
+            volume_source: VolumeSource {
+                config_map: Some(Box::new(rk_api_core::ConfigMapVolumeSource {
+                    local_object_reference: rk_api_core::LocalObjectReference {
+                        name: "cm1".to_owned(),
+                    },
+                    ..rk_api_core::ConfigMapVolumeSource::default()
+                })),
+                ..VolumeSource::default()
+            },
+        });
+        graph.upsert_pod(&p);
+        let u = "system:node:a";
+        for (resource, name) in [("secrets", "s1"), ("configmaps", "cm1")] {
+            let r = || ResourceAttrs::new("", resource).name(name);
+            assert_eq!(decide(&authz, u, &nodes, "get", "ns", r()), Decision::Allow);
+            for verb in ["watch", "list"] {
+                assert_eq!(
+                    decide(&authz, u, &nodes, verb, "ns", r()),
+                    NO,
+                    "{verb} {resource}"
+                );
             }
-        ));
+        }
+        for verb in ["watch", "list"] {
+            assert_eq!(
+                decide(
+                    &authz,
+                    u,
+                    &nodes,
+                    verb,
+                    "ns",
+                    ResourceAttrs::new("", "persistentvolumeclaims").name("claim")
+                ),
+                NO
+            );
+        }
+    }
+
+    #[test]
+    fn serviceaccount_get_follows_pod_binding() {
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let nodes = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let mut pa = pod("ns", "pa", "a", "s", "");
+        pa.spec.service_account_name = "sa-a".to_owned();
+        let mut pb = pod("ns", "pb", "b", "s", "");
+        pb.spec.service_account_name = "sa-b".to_owned();
+        graph.upsert_pod(&pa);
+        graph.upsert_pod(&pb);
+        let sa = |n| ResourceAttrs::new("", "serviceaccounts").name(n);
+        let u = "system:node:a";
+        assert_eq!(
+            decide(&authz, u, &nodes, "get", "ns", sa("sa-a")),
+            Decision::Allow
+        );
+        assert_eq!(decide(&authz, u, &nodes, "get", "ns", sa("sa-b")), NO);
+        assert_eq!(decide(&authz, u, &nodes, "get", "ns", sa("unused")), NO);
+        assert_eq!(decide(&authz, u, &nodes, "list", "ns", sa("")), NO);
+        assert_eq!(decide(&authz, u, &nodes, "watch", "ns", sa("sa-a")), NO);
+        // Graph-only mode (single node) scopes it identically.
+        let graph_only = NodeAuthorizer::new(Arc::clone(&graph)).graph_only(true);
+        assert_eq!(
+            decide(&graph_only, u, &nodes, "get", "ns", sa("sa-a")),
+            Decision::Allow
+        );
+        assert_eq!(decide(&graph_only, u, &nodes, "get", "ns", sa("sa-b")), NO);
+        graph.delete_pod("ns", "pa");
+        assert_eq!(decide(&authz, u, &nodes, "get", "ns", sa("sa-a")), NO);
     }
 
     #[test]

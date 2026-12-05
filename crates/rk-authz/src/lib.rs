@@ -60,7 +60,9 @@ pub use compile::{
     RbacObjectCache, SnapshotStore, compile_snapshot, policy_rule_from_rule, rule_from_policy_rule,
     try_compile_snapshot,
 };
-pub use node::{GraphObject, NodeAuthorizer, NodeGraph, NodeScope, node_rules, pod_refs};
+pub use node::{
+    GraphObject, NODE_LEASE_NAMESPACE, NodeAuthorizer, NodeGraph, NodeScope, node_rules, pod_refs,
+};
 pub use rk_authz_eval::{
     AuthzRequest, Decision, RbacSnapshot, ResourceAttrs, Rule, Target, UserInfo,
 };

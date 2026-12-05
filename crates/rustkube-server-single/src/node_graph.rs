@@ -3,19 +3,70 @@
 //! [`run_node_graph_feeder`] runs ONE `watch_list` over the Pod, PVC and PV
 //! key prefixes and applies every event to the shared [`NodeGraph`] in
 //! O(edges of the changed object). The graph's applied revision only
-//! advances on completed store revisions (never mid-batch) so
-//! [`crate::authz`] can detect lag and fall back to an authoritative store
-//! scan. Any cursor fault (compaction, overflow) clears the graph and
-//! relists.
+//! advances on completed store revisions (never mid-batch).
+//!
+//! [`NodeGraphFeed::is_current`] compares that applied revision with the
+//! feeder watch's [`WatchProbe`] — the newest Pod / PVC / PV revision the
+//! store matched to it, recorded before the write is acknowledged — so
+//! [`crate::authz`] knows *exactly* when the graph may be stale (and only
+//! then pays for an authoritative single-snapshot check); unrelated writes
+//! (Lease heartbeats, Events, …) never make it look stale. Any cursor fault
+//! (compaction, overflow) clears the graph and relists.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_authz::NodeGraph;
 use rk_informer::ShutdownSignal;
-use rk_raft_store::RaftStore;
+use rk_raft_store::{RaftStore, WatchProbe};
 use rk_store_api::{KvEntry, KvStore, WatchCursor, WatchEvent};
+
+/// The Node authorizer's [`NodeGraph`] plus the probe of the watch feeding it.
+#[derive(Debug)]
+pub struct NodeGraphFeed {
+    graph: Arc<NodeGraph>,
+    probe: RwLock<Option<WatchProbe>>,
+}
+
+impl NodeGraphFeed {
+    /// A feed over `graph` (not current until [`run_node_graph_feeder`] synced it).
+    #[must_use]
+    pub fn new(graph: Arc<NodeGraph>) -> Self {
+        Self {
+            graph,
+            probe: RwLock::new(None),
+        }
+    }
+
+    /// The graph.
+    #[must_use]
+    pub fn graph(&self) -> &Arc<NodeGraph> {
+        &self.graph
+    }
+
+    fn set_probe(&self, probe: Option<WatchProbe>) {
+        *self.probe.write().unwrap_or_else(PoisonError::into_inner) = probe;
+    }
+
+    /// `true` iff the graph has applied every **acknowledged** Pod / PVC / PV
+    /// write: it finished its initial sync, its watch is alive, and its
+    /// applied revision is at least the newest revision the store matched to
+    /// that watch. `false` during startup, relists and while events are
+    /// queued but not yet applied.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        let applied = self.graph.revision();
+        if applied == 0 {
+            return false;
+        }
+        self.probe
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|p| !p.is_dead() && p.last_matched().0 <= applied)
+    }
+}
 
 /// Pod key prefix (`/registry/pods/<ns>/<name>`).
 pub const PREFIX_PODS: &[u8] = b"/registry/pods/";
@@ -70,15 +121,18 @@ fn apply_delete(graph: &NodeGraph, key: &[u8]) {
     }
 }
 
-/// Feeds `graph` from `store` until `shutdown` fires.
+/// Feeds `feed`'s graph from `store` until `shutdown` fires.
 pub async fn run_node_graph_feeder(
     store: RaftStore,
-    graph: Arc<NodeGraph>,
+    feed: Arc<NodeGraphFeed>,
     mut shutdown: ShutdownSignal,
 ) {
+    let graph = Arc::clone(feed.graph());
     loop {
         graph.clear();
+        feed.set_probe(None);
         if let Ok(mut cursor) = store.watch_list_prefixes(&[PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS]) {
+            feed.set_probe(Some(cursor.probe()));
             let mut synced = false;
             loop {
                 let ev = tokio::select! {
@@ -108,6 +162,7 @@ pub async fn run_node_graph_feeder(
                 }
             }
         }
+        feed.set_probe(None);
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(RELIST_BACKOFF) => {}

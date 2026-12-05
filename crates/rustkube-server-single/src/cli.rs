@@ -54,9 +54,15 @@ Options:
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
+  --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
+                               keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
                                Admit remote `rustkube agent` workers that TLS-bootstrap
-                               with this token (repeatable; enables multi-node join)
+                               with this token (repeatable; enables multi-node join;
+                               visible on argv: prefer --bootstrap-token-file)
+  --bootstrap-token-file <PATH>
+                               Read bootstrap tokens (one per line, `#` comments) from a
+                               regular file without group/other access (repeatable)
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   -h, --help                   Show this help message
@@ -132,6 +138,15 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .get_or_insert_with(AgentJoin::default)
                 .bootstrap_tokens
                 .push(value);
+        }
+        "--bootstrap-token-file" => {
+            let tokens = read_bootstrap_token_file(std::path::Path::new(&value))?;
+            state
+                .cfg
+                .agent_join
+                .get_or_insert_with(AgentJoin::default)
+                .bootstrap_tokens
+                .extend(tokens);
         }
         "--kubelet-cert-ttl-secs" => {
             let secs: u64 = value.parse().map_err(|e| {
@@ -229,6 +244,13 @@ where
                 };
             }
             "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
+            "--enable-agent-join" => {
+                if switch()? {
+                    let _join = state.cfg.agent_join.get_or_insert_with(AgentJoin::default);
+                } else {
+                    state.cfg.agent_join = None;
+                }
+            }
             _ => {
                 let value = match inline_val {
                     Some(v) => v.to_owned(),
@@ -268,7 +290,7 @@ where
     if let Some(ttl) = state.kubelet_cert_ttl {
         let Some(join) = state.cfg.agent_join.as_mut() else {
             return Err(err_config(
-                "--kubelet-cert-ttl-secs requires --bootstrap-token",
+                "--kubelet-cert-ttl-secs requires --bootstrap-token[-file] or --enable-agent-join",
             ));
         };
         join.kubelet_cert_ttl = ttl;
@@ -284,9 +306,123 @@ where
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
 }
 
+/// Upper bound of a `--bootstrap-token-file`.
+const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+
+/// Reads `--bootstrap-token-file`: a regular (never symlinked) file of at
+/// most 64 KiB without group/other permission bits, one `<id>.<secret>` per
+/// non-empty, non-`#` line.
+fn read_bootstrap_token_file(path: &std::path::Path) -> Result<Vec<String>, ServerError> {
+    use std::io::Read as _;
+    let shown = path.display();
+    #[cfg(unix)]
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|e| err_config(format!("--bootstrap-token-file {shown}: {e}")))?;
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)
+        .map_err(|e| err_config(format!("--bootstrap-token-file {shown}: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| err_config(format!("--bootstrap-token-file {shown}: {e}")))?;
+    if !meta.is_file() || meta.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(err_config(format!(
+            "--bootstrap-token-file {shown} must be a regular file of at most 64 KiB"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(err_config(format!(
+                "--bootstrap-token-file {shown} must not be accessible by group/other (chmod 600)"
+            )));
+        }
+    }
+    let mut text = zeroize::Zeroizing::new(String::new());
+    file.take(MAX_TOKEN_FILE_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|e| err_config(format!("--bootstrap-token-file {shown}: {e}")))?;
+    let mut tokens = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        rk_authn::BootstrapToken::parse(line).map_err(|e| {
+            err_config(format!(
+                "--bootstrap-token-file {shown}: invalid token: {e}"
+            ))
+        })?;
+        tokens.push(line.to_owned());
+    }
+    if tokens.is_empty() {
+        return Err(err_config(format!(
+            "--bootstrap-token-file {shown} contains no token"
+        )));
+    }
+    Ok(tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enable_agent_join_and_token_file() {
+        let base = ["server", "--single-node", "--fake-runtime", "--ephemeral"];
+        let Command::RunSingleNode(cfg) =
+            parse_args(base.into_iter().chain(["--enable-agent-join"])).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        let join = cfg.agent_join.as_ref().unwrap();
+        assert!(join.bootstrap_tokens.is_empty(), "enrollment closed");
+        cfg.validate().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens");
+        std::fs::write(&path, "# comment\n\nabcdef.0123456789abcdef\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let p = path.to_str().unwrap();
+            assert!(
+                parse_args(base.into_iter().chain(["--bootstrap-token-file", p])).is_err(),
+                "group/other-readable token file must be refused"
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(
+                parse_args(
+                    base.into_iter()
+                        .chain(["--bootstrap-token-file", link.to_str().unwrap()])
+                )
+                .is_err(),
+                "symlinked token file must be refused"
+            );
+        }
+        let p = path.to_str().unwrap();
+        let Command::RunSingleNode(cfg) =
+            parse_args(base.into_iter().chain(["--bootstrap-token-file", p])).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.agent_join.as_ref().unwrap().bootstrap_tokens,
+            vec!["abcdef.0123456789abcdef".to_owned()]
+        );
+        std::fs::write(&path, "not-a-token\n").unwrap();
+        assert!(parse_args(base.into_iter().chain(["--bootstrap-token-file", p])).is_err());
+    }
 
     #[test]
     fn parses_agent_join_flags() {

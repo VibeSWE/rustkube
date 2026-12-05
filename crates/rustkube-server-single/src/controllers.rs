@@ -36,7 +36,7 @@ use rk_informer::{
     InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
     SubscriptionConfig,
 };
-use rk_kubelet::api::{NodeObj, Typed};
+use rk_kubelet::api::{LeaseObj, NodeObj, Typed};
 use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError, WatchCursor};
 use tokio::sync::oneshot;
@@ -384,13 +384,149 @@ pub fn node_has_not_ready_taint(node: &Node) -> bool {
         .any(|t| t.key == TAINT_NOT_READY && t.effect == EFFECT_NO_SCHEDULE)
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// `Some(false)` when the joined worker `node` has not renewed its
+/// `kube-node-lease` Lease within `grace` (a Node younger than `grace`
+/// without a Lease yet is still fresh); `None` on a read error.
+async fn lease_fresh<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &Node,
+    grace: Duration,
+) -> Option<bool> {
+    let grace = i64::try_from(grace.as_secs()).unwrap_or(i64::MAX);
+    let now = unix_now();
+    let last = match client
+        .get_typed::<LeaseObj>(
+            ctx,
+            NamespaceScope::Namespaced(rk_authz::NODE_LEASE_NAMESPACE.to_owned()),
+            &node.metadata.name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(lease) => lease
+            .0
+            .spec
+            .renew_time
+            .as_ref()
+            .map_or(0, rk_api_meta::MicroTime::unix_seconds),
+        Err(e) if e.is_not_found() => node.metadata.creation_timestamp.unix_seconds(),
+        Err(_) => return None,
+    };
+    Some(now.saturating_sub(last) < grace)
+}
+
+/// Joined-worker lease monitoring: `Some(grace)` in agent-join mode.
+type LeaseGrace = Option<Duration>;
+
 async fn reconcile_node<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     node_name: &str,
     local_node_name: &str,
     pod_cidr: Ipv4Cidr,
+    lease_grace: LeaseGrace,
+) -> bool {
+    // A joined worker that stopped renewing its Lease (powered off,
+    // partitioned) is `unreachable`.
+    let reachable = match lease_grace {
+        Some(grace) if node_name != local_node_name => {
+            let Ok(node) = client
+                .get_typed::<NodeObj>(
+                    ctx,
+                    NamespaceScope::Cluster,
+                    node_name,
+                    &GetOptions::default(),
+                )
+                .await
+            else {
+                return false;
+            };
+            match lease_fresh(client, ctx, &node.0, grace).await {
+                Some(fresh) => fresh,
+                None => return false,
+            }
+        }
+        _ => true,
+    };
+    let spec_ok = Box::pin(reconcile_node_spec(
+        client,
+        ctx,
+        node_name,
+        local_node_name,
+        pod_cidr,
+        lease_grace.is_some(),
+        reachable,
+    ))
+    .await;
+    if reachable {
+        spec_ok
+    } else {
+        Box::pin(mark_node_status_unknown(client, ctx, node_name)).await && spec_ok
+    }
+}
+
+/// Upstream `NodeLifecycleController.tryUpdateNodeHealth`: once a worker's
+/// Lease expired, every node condition it last posted (notably
+/// `Ready=True`) becomes `Unknown` / `NodeStatusUnknown`, so nothing keeps
+/// trusting a dead kubelet's last report.
+async fn mark_node_status_unknown<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node_name: &str,
+) -> bool {
+    for _ in 0..5 {
+        let Ok(mut node) = client
+            .get_typed::<NodeObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                node_name,
+                &GetOptions::default(),
+            )
+            .await
+        else {
+            return false;
+        };
+        let now = rk_api_meta::Time::from_unix_seconds(unix_now());
+        let mut changed = false;
+        for c in &mut node.0.status.conditions {
+            if c.status != "Unknown" {
+                c.status = "Unknown".to_owned();
+                c.reason = "NodeStatusUnknown".to_owned();
+                c.message = "Kubelet stopped posting node status.".to_owned();
+                c.last_transition_time = now;
+                changed = true;
+            }
+        }
+        if !changed {
+            return true;
+        }
+        match client
+            .update_status(ctx, &Typed(node.0), &UpdateOptions::default())
+            .await
+        {
+            Err(e) if e.is_conflict() => {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+async fn reconcile_node_spec<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node_name: &str,
+    local_node_name: &str,
+    pod_cidr: Ipv4Cidr,
     agent_join: bool,
+    reachable: bool,
 ) -> bool {
     let cidr_str = pod_cidr.to_string();
     for _ in 0..5 {
@@ -410,13 +546,26 @@ async fn reconcile_node<C: RkClient>(
         // Agent-join mode: every Node is a live cluster member (a joined
         // `rustkube agent` reports its own Ready condition and podCIDR).
         let is_member = is_local || agent_join;
+        // An unreachable worker (expired Lease) is tainted
+        // `unreachable:NoSchedule`: no new Pods are scheduled onto it.
         let mut changed = false;
-        if is_local && node.0.spec.pod_cidr.is_empty() {
-            node.0.spec.pod_cidr = cidr_str.clone();
-            node.0.spec.pod_cidrs = vec![cidr_str.clone()];
-            changed = true;
-        }
-        if is_member && node_is_ready(&node.0) {
+        if !reachable {
+            if !node
+                .0
+                .spec
+                .taints
+                .iter()
+                .any(|t| t.key == TAINT_UNREACHABLE && t.effect == EFFECT_NO_SCHEDULE)
+            {
+                node.0.spec.taints.push(Taint {
+                    key: TAINT_UNREACHABLE.to_owned(),
+                    value: String::new(),
+                    effect: EFFECT_NO_SCHEDULE.to_owned(),
+                    time_added: None,
+                });
+                changed = true;
+            }
+        } else if is_member && node_is_ready(&node.0) {
             let before = node.0.spec.taints.len();
             node.0.spec.taints.retain(|t| {
                 !((t.key == TAINT_NOT_READY || t.key == TAINT_UNREACHABLE)
@@ -436,6 +585,11 @@ async fn reconcile_node<C: RkClient>(
                 effect: EFFECT_NO_SCHEDULE.to_owned(),
                 time_added: None,
             });
+            changed = true;
+        }
+        if is_local && node.0.spec.pod_cidr.is_empty() {
+            node.0.spec.pod_cidr = cidr_str.clone();
+            node.0.spec.pod_cidrs = vec![cidr_str.clone()];
             changed = true;
         }
         let annotations = node
@@ -515,7 +669,7 @@ pub async fn run_node_controller_with_ready<C>(
         client,
         local_node_name,
         pod_cidr,
-        false,
+        None,
         initial_reconcile_tx,
         shutdown,
     )
@@ -526,14 +680,17 @@ pub async fn run_node_controller_with_ready<C>(
 /// once the initial pass over all persisted Nodes (including tainting every
 /// abandoned Node with `name != local_node_name`) has completed cleanly.
 ///
-/// With `agent_join`, Nodes other than `local_node_name` are joined agents
-/// (never cordoned as abandoned; `not-ready` taint follows their Ready
-/// condition).
+/// With `lease_grace` (agent-join mode), Nodes other than `local_node_name`
+/// are joined agents: never cordoned as abandoned, the `not-ready` taint
+/// follows their Ready condition, and every node-monitor period
+/// (`min(5s, grace / 2)`) a worker whose `kube-node-lease` Lease is older
+/// than `grace` is tainted `node.kubernetes.io/unreachable:NoSchedule` until
+/// it renews again, so a powered-off worker stops receiving new Pods.
 pub async fn run_node_controller_with_join<C>(
     client: C,
     local_node_name: String,
     pod_cidr: Ipv4Cidr,
-    agent_join: bool,
+    lease_grace: LeaseGrace,
     mut initial_reconcile_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
 ) where
@@ -586,7 +743,7 @@ pub async fn run_node_controller_with_join<C>(
             &node.0.metadata.name,
             &local_node_name,
             pod_cidr,
-            agent_join,
+            lease_grace,
         )
         .await
         {
@@ -601,19 +758,39 @@ pub async fn run_node_controller_with_join<C>(
         return;
     }
 
+    let monitor_period = lease_grace.map_or(Duration::from_secs(3600), |g| {
+        (g / 2).clamp(Duration::from_millis(100), Duration::from_secs(5))
+    });
+    let mut monitor = tokio::time::interval(monitor_period);
+    monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let name = tokio::select! {
+        let names = tokio::select! {
             () = shutdown.cancelled() => break,
             Some(ev) = node_sub.recv() => match ev {
-                InformerEvent::Added(n) | InformerEvent::Resync(n) => Some(n.0.metadata.name.clone()),
-                InformerEvent::Modified { new, .. } => Some(new.0.metadata.name.clone()),
-                InformerEvent::Deleted(_) => None,
+                InformerEvent::Added(n) | InformerEvent::Resync(n) => vec![n.0.metadata.name.clone()],
+                InformerEvent::Modified { new, .. } => vec![new.0.metadata.name.clone()],
+                InformerEvent::Deleted(_) => Vec::new(),
             },
+            _ = monitor.tick(), if lease_grace.is_some() => node_inf
+                .lister()
+                .snapshot()
+                .list_all()
+                .into_iter()
+                .map(|n| n.0.metadata.name.clone())
+                .filter(|n| *n != local_node_name)
+                .collect(),
             else => break,
         };
-        if let Some(name) = name {
-            let _ok =
-                reconcile_node(&client, &ctx, &name, &local_node_name, pod_cidr, agent_join).await;
+        for name in names {
+            let _ok = reconcile_node(
+                &client,
+                &ctx,
+                &name,
+                &local_node_name,
+                pod_cidr,
+                lease_grace,
+            )
+            .await;
         }
     }
     handle.shutdown_and_join().await;

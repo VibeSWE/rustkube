@@ -4,7 +4,7 @@
 //! rustkube agent --server https://cp:6443 --ca-cert ca.crt --bootstrap-token abcdef.0123456789abcdef \
 //!                --node-name worker-1 [--node-ip IP] [--data-dir DIR] [--pod-cidr CIDR] \
 //!                [--fake-runtime | --runtime-socket PATH] [--cert-rotation-fraction F] \
-//!                [--cert-expiration-secs N]
+//!                [--cert-expiration-secs N] [--enable-proxy | --disable-proxy]
 //! rustkube agent --bootstrap-kubeconfig bootstrap.kubeconfig --node-name worker-1 …
 //! ```
 //!
@@ -17,19 +17,31 @@
 //!    request (`CN=system:node:<name>`, `O=system:nodes`), creates a
 //!    `certificates.k8s.io/v1` CSR for `kubernetes.io/kube-apiserver-client-kubelet`
 //!    and waits until the control plane's approver/signer issued it.
+//!    Before anything is published the issued leaf must carry exactly the
+//!    CSR's public key, the `clientAuth` EKU, the requested subject, and a
+//!    validity window containing *now*.
 //! 2. The certificate **and** key are written as ONE PEM file
 //!    (`<data-dir>/pki/kubelet-client-current.pem`, `0600`, atomic rename) so
-//!    a reader can never pair a new certificate with an old key.
+//!    a reader can never pair a new certificate with an old key. The `pki`
+//!    directory is opened `O_NOFOLLOW` (never chmod-ed through a symlink) and
+//!    an existing credential file is only trusted when it is a regular,
+//!    non-symlink, owner-only file of bounded size.
 //! 3. **mTLS**: every further request (kubelet Node registration, Lease
 //!    heartbeat, Pod sync and status) uses an `rk-client-remote` client
 //!    whose credential source is that file, re-read live on change.
-//! 4. **Rotation** ([`rotation_deadline`]): at `--cert-rotation-fraction` of the
-//!    current certificate's lifetime the agent requests a new certificate,
+//! 4. **Rotation** ([`rotation_deadline`]): at `issued_at + fraction *
+//!    (not_after - issued_at)` (never sooner than [`MIN_ROTATION_INTERVAL`]
+//!    after the previous attempt) the agent requests a new certificate,
 //!    authenticated as itself (`selfnodeclient` auto-approval), and atomically
 //!    replaces the file; the client swaps its connection pool on the next
 //!    request, so the kubelet keeps syncing and heartbeating throughout.
+//! 5. **Service proxy** ([`AgentProxy`]): `rk-proxy` watches Services and
+//!    EndpointSlices over the same rotating mTLS client and programs the
+//!    node's `nf_tables` ClusterIP/NodePort dataplane (on by default with a
+//!    real runtime; `--enable-proxy` / `--disable-proxy` override).
 //!
-//! The control plane must run with `--bootstrap-token` (agent-join mode):
+//! The control plane must run in agent-join mode (`--enable-agent-join`
+//! and/or `--bootstrap-token`):
 //! the multi-node Node authorizer and `NodeRestriction` then confine this
 //! agent to its own Node, Lease and the Secrets/ConfigMaps/PVCs/PVs of Pods
 //! bound to it.
@@ -52,12 +64,14 @@ use rk_client_remote::{RemoteClient, RemoteClientConfig};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::csr::CsrObj;
 use rk_controller_manager::resource::Kube;
-use rk_informer::{ShutdownController, ShutdownSignal};
+use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
 use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
+use rk_proxy::rk_proxy_nft::{FakeNftBackend, NftBackend};
+use rk_proxy::{ProxyController, ProxyControllerConfig, ProxyError, ProxyHandle};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use tokio::sync::Notify;
@@ -86,6 +100,10 @@ options:
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin)
   --cert-rotation-fraction <F>    rotate the client cert at F of its lifetime (default: 0.7)
   --cert-expiration-secs <N>      requested client-cert lifetime (CSR expirationSeconds)
+  --enable-proxy                  run the rk-proxy nftables Service proxy
+                                  (default with a real runtime)
+  --disable-proxy                 do not run the Service proxy
+                                  (default with --fake-runtime)
   -h, --help                      show this help
 ";
 
@@ -101,6 +119,11 @@ pub const CSR_ISSUE_TIMEOUT: Duration = Duration::from_secs(60);
 const CSR_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Retry pause after a failed rotation attempt.
 const ROTATION_RETRY: Duration = Duration::from_secs(1);
+/// Minimum spacing between two scheduled rotation attempts, so a short or
+/// backdated certificate can never drive a hot CSR loop.
+pub const MIN_ROTATION_INTERVAL: Duration = Duration::from_secs(1);
+/// Upper bound of the combined certificate + key file.
+pub const MAX_CERT_FILE_BYTES: u64 = 64 * 1024;
 /// Tokio worker threads of the `rustkube agent` process.
 const AGENT_WORKER_THREADS: usize = 4;
 /// Cap of Tokio's blocking pool (file I/O, image unpacking).
@@ -143,6 +166,38 @@ pub enum AgentRuntime {
         /// CNI plugin dir.
         cni_bin_dir: PathBuf,
     },
+}
+
+/// Service proxy of the agent.
+#[derive(Clone, Default)]
+pub enum AgentProxy {
+    /// No Service proxy.
+    #[default]
+    Off,
+    /// `rk-proxy` programming the host's `nf_tables` over netlink.
+    Nftables,
+    /// `rk-proxy` programming an in-memory verifying `nf_tables` backend
+    /// (tests/sandboxes: the dataplane state is inspectable via
+    /// [`FakeNftBackend::state_snapshot`]).
+    Fake(Arc<FakeNftBackend>),
+}
+
+impl core::fmt::Debug for AgentProxy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Off",
+            Self::Nftables => "Nftables",
+            Self::Fake(_) => "Fake",
+        })
+    }
+}
+
+impl AgentProxy {
+    /// `true` unless [`AgentProxy::Off`].
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
 }
 
 /// How the agent authenticates its TLS bootstrap.
@@ -196,6 +251,10 @@ pub struct AgentConfig {
     pub rotation_fraction: f64,
     /// Requested certificate lifetime (`None`: the signer's maximum).
     pub cert_expiration: Option<Duration>,
+    /// Service proxy.
+    pub proxy: AgentProxy,
+    /// Node Lease renew interval override (`None`: kubelet default).
+    pub lease_renew_interval: Option<Duration>,
 }
 
 impl AgentConfig {
@@ -211,6 +270,8 @@ impl AgentConfig {
             runtime: AgentRuntime::Fake,
             rotation_fraction: DEFAULT_ROTATION_FRACTION,
             cert_expiration: None,
+            proxy: AgentProxy::Off,
+            lease_renew_interval: None,
         }
     }
 
@@ -279,6 +340,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut data_dir = None;
     let mut pod_cidr = None;
     let mut fake = false;
+    let mut proxy: Option<bool> = None;
     let mut socket = None;
     let mut cni_conf = None;
     let mut cni_bin = None;
@@ -294,6 +356,15 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "-h" | "--help" => return Ok(AgentCommand::Help),
             "--fake-runtime" => {
                 fake = true;
+                i += 1;
+                continue;
+            }
+            "--enable-proxy" | "--disable-proxy" => {
+                let on = flag == "--enable-proxy";
+                if proxy.is_some_and(|p| p != on) {
+                    return Err("--enable-proxy excludes --disable-proxy".to_owned());
+                }
+                proxy = Some(on);
                 i += 1;
                 continue;
             }
@@ -385,6 +456,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             cni_bin_dir: cni_bin.unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
         }
     };
+    cfg.proxy = if proxy.unwrap_or(!fake) {
+        AgentProxy::Nftables
+    } else {
+        AgentProxy::Off
+    };
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -393,12 +469,17 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     Ok(AgentCommand::Run(Box::new(cfg)))
 }
 
-/// When to rotate a certificate valid `[not_before, not_after]` (unix
-/// seconds): `not_before + fraction * lifetime`, never after `not_after`.
+/// When to rotate a certificate issued (received) at `issued_at` and
+/// expiring at `not_after` (unix seconds):
+/// `issued_at + fraction * (not_after - issued_at)`, never after `not_after`.
+///
+/// Measuring from the issue time rather than `notBefore` keeps a backdated
+/// certificate (signers backdate `notBefore` for clock skew) from being
+/// considered due the instant it arrives.
 #[must_use]
-pub fn rotation_deadline(not_before: i64, not_after: i64, fraction: f64) -> SystemTime {
-    let lifetime = u64::try_from(not_after.saturating_sub(not_before)).unwrap_or(0);
-    let start = UNIX_EPOCH + Duration::from_secs(u64::try_from(not_before).unwrap_or(0));
+pub fn rotation_deadline(issued_at: i64, not_after: i64, fraction: f64) -> SystemTime {
+    let lifetime = u64::try_from(not_after.saturating_sub(issued_at)).unwrap_or(0);
+    let start = UNIX_EPOCH + Duration::from_secs(u64::try_from(issued_at).unwrap_or(0));
     let offset = Duration::from_secs(lifetime).mul_f64(fraction.clamp(0.0, 1.0));
     start + offset
 }
@@ -412,6 +493,10 @@ pub struct CertInfo {
     pub not_before: i64,
     /// `notAfter` (unix seconds).
     pub not_after: i64,
+    /// When this agent obtained the certificate (unix seconds, clamped to
+    /// `[not_before, not_after]`): the issue time of a freshly issued
+    /// certificate, the file's mtime of one loaded from disk.
+    pub issued_at: i64,
 }
 
 fn unix_now() -> i64 {
@@ -430,12 +515,7 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
-/// Parses the leaf of a combined PEM and checks it is a node client
-/// certificate for `node`.
-///
-/// # Errors
-/// Unparseable PEM or a certificate for another identity.
-pub fn inspect_client_cert(pem: &str, node: &str) -> Result<CertInfo, AgentError> {
+fn parse_node_leaf(pem: &str, node: &str) -> Result<rk_authn::ParsedCertificate, AgentError> {
     let ders = decode_pem_all(pem, "CERTIFICATE").map_err(|e| agent_err(format!("{e}")))?;
     let leaf = ders
         .first()
@@ -447,15 +527,86 @@ pub fn inspect_client_cert(pem: &str, node: &str) -> Result<CertInfo, AgentError
             "certificate subject is not CN={want}, O=system:nodes"
         )));
     }
+    if !cert.has_client_auth_eku() {
+        return Err(agent_err(
+            "certificate lacks the clientAuth extended key usage",
+        ));
+    }
+    if cert.is_ca() {
+        return Err(agent_err("node client certificate must not be a CA"));
+    }
+    Ok(cert)
+}
+
+/// Parses the leaf of a combined PEM and checks it is a node client
+/// certificate (`clientAuth` EKU, not a CA) for `node`. `issued_at` is set
+/// to `notBefore`.
+///
+/// # Errors
+/// Unparseable PEM or a certificate for another identity or purpose.
+pub fn inspect_client_cert(pem: &str, node: &str) -> Result<CertInfo, AgentError> {
+    let cert = parse_node_leaf(pem, node)?;
     Ok(CertInfo {
         serial_hex: hex(&cert.serial),
         not_before: cert.not_before_unix,
         not_after: cert.not_after_unix,
+        issued_at: cert.not_before_unix,
     })
 }
 
+/// Verifies a freshly issued certificate before it is published: a node
+/// client certificate for `node` (see [`inspect_client_cert`]) whose
+/// public key is exactly `public_key` (the CSR's key) and whose validity
+/// window contains `now` (unix seconds).
+///
+/// # Errors
+/// Any mismatch.
+pub fn verify_issued_client_cert(
+    pem: &str,
+    node: &str,
+    public_key: &[u8],
+    now: i64,
+) -> Result<CertInfo, AgentError> {
+    let cert = parse_node_leaf(pem, node)?;
+    if cert.subject_public_key != public_key {
+        return Err(agent_err(
+            "issued certificate does not carry the requested public key",
+        ));
+    }
+    if now < cert.not_before_unix || now > cert.not_after_unix {
+        return Err(agent_err(format!(
+            "issued certificate is not valid now ({now} outside [{}, {}])",
+            cert.not_before_unix, cert.not_after_unix
+        )));
+    }
+    Ok(CertInfo {
+        serial_hex: hex(&cert.serial),
+        not_before: cert.not_before_unix,
+        not_after: cert.not_after_unix,
+        issued_at: now,
+    })
+}
+
+/// A verified, freshly issued client credential.
+pub struct IssuedCert {
+    /// Certificate chain PEM.
+    pub cert_pem: String,
+    /// PKCS#8 private key PEM.
+    pub key_pem: Zeroizing<String>,
+    /// Verified facts about the leaf.
+    pub info: CertInfo,
+}
+
+impl core::fmt::Debug for IssuedCert {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IssuedCert")
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Creates a kubelet client CSR for `node` with `client`, waits until it is
-/// issued, and returns `(certificate PEM, private key PEM)`.
+/// issued, and returns the certificate after [`verify_issued_client_cert`].
 ///
 /// # Errors
 /// API failures, a `Denied`/`Failed` request, or no issuance within
@@ -464,7 +615,7 @@ pub async fn request_node_client_certificate<C: RkClient>(
     client: &C,
     node: &str,
     expiration: Option<Duration>,
-) -> Result<(String, Zeroizing<String>), AgentError> {
+) -> Result<IssuedCert, AgentError> {
     let generated =
         generate_node_client_csr(node).map_err(|e| agent_err(format!("generate CSR: {e}")))?;
     let nanos = SystemTime::now()
@@ -511,8 +662,13 @@ pub async fn request_node_client_certificate<C: RkClient>(
         if let Some(cert) = got.0.status.certificate.filter(|c| !c.is_empty()) {
             let pem = String::from_utf8(cert)
                 .map_err(|e| agent_err(format!("CSR {name}: certificate is not UTF-8: {e}")))?;
-            inspect_client_cert(&pem, node)?;
-            return Ok((pem, generated.key_pem));
+            let info = verify_issued_client_cert(&pem, node, &generated.public_key, unix_now())
+                .map_err(|e| agent_err(format!("CSR {name}: {e}")))?;
+            return Ok(IssuedCert {
+                cert_pem: pem,
+                key_pem: generated.key_pem,
+                info,
+            });
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(agent_err(format!(
@@ -631,32 +787,37 @@ impl KubeletCertRotator {
     /// # Errors
     /// See [`request_node_client_certificate`] / [`write_client_cert`].
     pub async fn rotate_once<C: RkClient>(&self, client: &C) -> Result<CertInfo, AgentError> {
-        let (cert, key) = Box::pin(request_node_client_certificate(
+        let issued = Box::pin(request_node_client_certificate(
             client,
             &self.node,
             self.expiration,
         ))
         .await?;
-        let info = inspect_client_cert(&cert, &self.node)?;
+        let info = issued.info.clone();
         let path = self.path.clone();
-        blocking(move || write_client_cert(&path, &cert, &key)).await?;
+        blocking(move || write_client_cert(&path, &issued.cert_pem, &issued.key_pem)).await?;
         self.status.set(info.clone());
         self.status.rotations.fetch_add(1, Ordering::AcqRel);
         Ok(info)
     }
 
     async fn run(self, client: RemoteClient, mut shutdown: ShutdownSignal) {
+        let mut last_attempt: Option<tokio::time::Instant> = None;
         loop {
-            let wait = self.status.current().map_or(Duration::ZERO, |c| {
-                rotation_deadline(c.not_before, c.not_after, self.fraction)
+            let due = self.status.current().map_or(Duration::ZERO, |c| {
+                rotation_deadline(c.issued_at, c.not_after, self.fraction)
                     .duration_since(SystemTime::now())
                     .unwrap_or(Duration::ZERO)
             });
+            let spacing = last_attempt.map_or(Duration::ZERO, |t| {
+                MIN_ROTATION_INTERVAL.saturating_sub(t.elapsed())
+            });
             tokio::select! {
                 () = shutdown.cancelled() => return,
-                () = tokio::time::sleep(wait) => {}
+                () = tokio::time::sleep(due.max(spacing)) => {}
                 () = self.trigger.notified() => {}
             }
+            last_attempt = Some(tokio::time::Instant::now());
             if Box::pin(self.rotate_once(&client)).await.is_err() {
                 self.status.failures.fetch_add(1, Ordering::AcqRel);
                 tokio::select! {
@@ -704,6 +865,9 @@ impl AgentKubelet {
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.log_root = cfg.data_dir.join("logs");
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
+        if let Some(every) = cfg.lease_renew_interval {
+            kcfg.lease_renew_interval = every;
+        }
         let clock = Arc::new(SystemClock);
         let client = Arc::new(client);
         match &cfg.runtime {
@@ -713,7 +877,10 @@ impl AgentKubelet {
                     runtime: Arc::new(FakeRuntime::new(clock.clone())),
                     images: Arc::new(FakeImages::default()),
                     volumes: Arc::new(FakeVolumes::default()),
-                    network: Arc::new(FakeNetwork::default()),
+                    network: Arc::new(match cfg.pod_cidr.as_deref() {
+                        Some(cidr) => FakeNetwork::default().with_pod_cidr(cidr),
+                        None => FakeNetwork::default(),
+                    }),
                     clock,
                 };
                 Kubelet::new(deps, kcfg)
@@ -795,6 +962,7 @@ pub struct AgentHandle {
     cert_path: PathBuf,
     bg: ShutdownController,
     rotator: JoinHandle<()>,
+    proxy: Option<ProxyTask>,
 }
 
 impl core::fmt::Debug for AgentHandle {
@@ -837,17 +1005,36 @@ impl AgentHandle {
         self.kubelet.published_ready()
     }
 
+    /// The Service proxy, when enabled ([`AgentConfig::proxy`]).
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyHandle> {
+        self.proxy.as_ref().map(|(h, _)| h)
+    }
+
     /// Requests an immediate certificate rotation (normally driven by
     /// `--cert-rotation-fraction`).
     pub fn rotate_now(&self) {
         self.trigger.notify_one();
     }
 
-    /// Stops the rotator and the kubelet (pods keep running on a real runtime).
-    pub async fn shutdown(self) {
+    /// Stops the proxy, the rotator and the kubelet (pods keep running on a
+    /// real runtime; the proxy's nftables rules stay installed).
+    ///
+    /// Returns the proxy's terminal error, if it failed.
+    pub async fn shutdown(self) -> Option<String> {
         self.bg.shutdown();
+        let mut proxy_error = None;
+        if let Some((handle, task)) = self.proxy {
+            handle.shutdown();
+            proxy_error = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(format!("proxy task: {e}")),
+            };
+        }
         let _joined = self.rotator.await;
         self.kubelet.shutdown().await;
+        proxy_error
     }
 }
 
@@ -860,26 +1047,125 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| agent_err(format!("blocking task: {e}")))?
 }
 
-/// Creates `<data-dir>/pki` (`0700`) and returns the on-disk client
-/// certificate when it belongs to `node` and stays valid for another minute.
-fn load_existing_cert(
-    data_dir: &Path,
-    cert_path: &Path,
-    node: &str,
-) -> Result<Option<CertInfo>, AgentError> {
+/// Creates `<data-dir>/pki` (`0700`, opened `O_NOFOLLOW | O_DIRECTORY` so a
+/// symlinked `pki` is refused instead of chmod-ed through) and returns the
+/// on-disk client certificate when it belongs to `node` and stays valid for
+/// another minute.
+///
+/// An existing credential file must be a regular, non-symlink file of at
+/// most [`MAX_CERT_FILE_BYTES`] without group/other permissions; anything
+/// else is refused rather than trusted.
+fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, AgentError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
     let pki_dir = data_dir.join("pki");
-    std::fs::create_dir_all(&pki_dir)
-        .map_err(|e| agent_err(format!("create {}: {e}", pki_dir.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&pki_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| agent_err(format!("chmod {}: {e}", pki_dir.display())))?;
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| agent_err(format!("create {}: {e}", data_dir.display())))?;
+    match rustix::fs::mkdir(&pki_dir, Mode::RWXU) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(agent_err(format!("create {}: {e}", pki_dir.display()))),
     }
-    Ok(std::fs::read_to_string(cert_path)
+    let dir = rustix::fs::open(
+        &pki_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        agent_err(format!(
+            "open {} (must be a real directory, not a symlink): {e}",
+            pki_dir.display()
+        ))
+    })?;
+    rustix::fs::fchmod(&dir, Mode::RWXU)
+        .map_err(|e| agent_err(format!("chmod {}: {e}", pki_dir.display())))?;
+    let fd = match rustix::fs::openat(
+        &dir,
+        CLIENT_CERT_FILE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            return Err(agent_err(format!(
+                "open {}/{CLIENT_CERT_FILE} (must not be a symlink): {e}",
+                pki_dir.display()
+            )));
+        }
+    };
+    let file = std::fs::File::from(fd);
+    let st = file.metadata().map_err(|e| {
+        agent_err(format!(
+            "stat {}/{CLIENT_CERT_FILE}: {e}",
+            pki_dir.display()
+        ))
+    })?;
+    if !st.file_type().is_file() || st.len() > MAX_CERT_FILE_BYTES || st.mode() & 0o077 != 0 {
+        return Err(agent_err(format!(
+            "refusing {}/{CLIENT_CERT_FILE}: must be a regular file of at most \
+             {MAX_CERT_FILE_BYTES} bytes with mode 0600 (got mode {:o}, {} bytes)",
+            pki_dir.display(),
+            st.mode() & 0o7777,
+            st.len(),
+        )));
+    }
+    let mut pem = Zeroizing::new(String::new());
+    file.take(MAX_CERT_FILE_BYTES + 1)
+        .read_to_string(&mut pem)
+        .map_err(|e| {
+            agent_err(format!(
+                "read {}/{CLIENT_CERT_FILE}: {e}",
+                pki_dir.display()
+            ))
+        })?;
+    let now = unix_now();
+    Ok(inspect_client_cert(&pem, node)
         .ok()
-        .and_then(|pem| inspect_client_cert(&pem, node).ok())
-        .filter(|c| c.not_after > unix_now() + 60))
+        .filter(|c| c.not_before <= now && c.not_after > now + 60)
+        .map(|mut c| {
+            c.issued_at = st.mtime().clamp(c.not_before, c.not_after);
+            c
+        }))
+}
+
+/// A running Service proxy and its task.
+type ProxyTask = (ProxyHandle, JoinHandle<Result<(), ProxyError>>);
+
+fn spawn_proxy<B: NftBackend + 'static>(
+    controller: ProxyController<B>,
+    client: RemoteClient,
+    shutdown: ShutdownSignal,
+) -> ProxyTask {
+    let handle = controller.handle();
+    let task = tokio::spawn(async move {
+        let factory = SharedInformerFactory::new(client);
+        Box::pin(controller.run(&factory, shutdown)).await.map(drop)
+    });
+    (handle, task)
+}
+
+/// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled).
+fn start_proxy(
+    cfg: &AgentConfig,
+    client: &RemoteClient,
+    shutdown: ShutdownSignal,
+) -> Result<Option<ProxyTask>, AgentError> {
+    let pcfg = ProxyControllerConfig::for_node(cfg.node_name.clone());
+    Ok(match &cfg.proxy {
+        AgentProxy::Off => None,
+        AgentProxy::Nftables => {
+            let ctl = ProxyController::open_netlink(pcfg, None)
+                .map_err(|e| agent_err(format!("start proxy (nftables): {e}")))?;
+            Some(spawn_proxy(ctl, client.clone(), shutdown))
+        }
+        AgentProxy::Fake(backend) => {
+            let ctl = ProxyController::new(pcfg.without_health_check_server(), Arc::clone(backend))
+                .map_err(|e| agent_err(format!("start proxy: {e}")))?;
+            Some(spawn_proxy(ctl, client.clone(), shutdown))
+        }
+    })
 }
 
 /// Bootstraps credentials (if needed) and starts the kubelet + rotator.
@@ -890,26 +1176,22 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
     let cert_path = cfg.client_cert_path();
     let existing = {
-        let (dir, path, node) = (
-            cfg.data_dir.clone(),
-            cert_path.clone(),
-            cfg.node_name.clone(),
-        );
-        blocking(move || load_existing_cert(&dir, &path, &node)).await?
+        let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
+        blocking(move || load_existing_cert(&dir, &node)).await?
     };
     let info = match existing {
         Some(info) => info,
         None => {
             let boot = bootstrap_client(&cfg.bootstrap)?;
-            let (cert, key) = Box::pin(request_node_client_certificate(
+            let issued = Box::pin(request_node_client_certificate(
                 &boot,
                 &cfg.node_name,
                 cfg.cert_expiration,
             ))
             .await?;
-            let info = inspect_client_cert(&cert, &cfg.node_name)?;
+            let info = issued.info.clone();
             let path = cert_path.clone();
-            blocking(move || write_client_cert(&path, &cert, &key)).await?;
+            blocking(move || write_client_cert(&path, &issued.cert_pem, &issued.key_pem)).await?;
             info
         }
     };
@@ -929,6 +1211,15 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         trigger: Arc::clone(&trigger),
     };
     let rotator = tokio::spawn(rotator.run(client.clone(), bg.signal()));
+    let proxy = match start_proxy(&cfg, &client, bg.signal()) {
+        Ok(p) => p,
+        Err(e) => {
+            bg.shutdown();
+            let _joined = rotator.await;
+            kubelet.shutdown().await;
+            return Err(e);
+        }
+    };
     Ok(AgentHandle {
         node_name: cfg.node_name,
         client,
@@ -938,6 +1229,7 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         cert_path,
         bg,
         rotator,
+        proxy,
     })
 }
 
@@ -975,7 +1267,10 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             handle.cert_path().display()
         ));
         wait_for_signal().await;
-        handle.shutdown().await;
+        if let Some(e) = handle.shutdown().await {
+            drop(writeln!(err, "rustkube agent: proxy: {e}"));
+            return 1;
+        }
         0
     })
 }
@@ -1033,7 +1328,29 @@ mod tests {
         assert_eq!(cfg.runtime, AgentRuntime::Fake);
         assert_eq!(cfg.pod_cidr.as_deref(), Some("10.244.1.0/24"));
         assert!((cfg.rotation_fraction - 0.5).abs() < f64::EPSILON);
+        assert!(!cfg.proxy.is_enabled(), "fake runtime defaults to no proxy");
         assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn proxy_defaults_on_with_a_real_runtime() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let parse = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)) {
+                Ok(AgentCommand::Run(cfg)) => cfg.proxy.is_enabled(),
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        assert!(parse(&[]));
+        assert!(!parse(&["--disable-proxy"]));
+        assert!(!parse(&["--fake-runtime"]));
+        assert!(parse(&["--fake-runtime", "--enable-proxy"]));
+        let mut both = base.to_vec();
+        both.extend_from_slice(&["--enable-proxy", "--disable-proxy"]);
+        assert!(parse_args(&args(&both)).is_err());
     }
 
     #[test]
@@ -1082,6 +1399,16 @@ mod tests {
     }
 
     #[test]
+    fn rotation_deadline_is_a_fraction_of_remaining_lifetime_since_issue() {
+        // A certificate backdated to 0 but received at 1_000 rotates at
+        // 1_000 + 0.7 * (2_000 - 1_000), not at 0.7 * 2_000.
+        assert_eq!(
+            rotation_deadline(1_000, 2_000, 0.7),
+            UNIX_EPOCH + Duration::from_secs(1_700)
+        );
+    }
+
+    #[test]
     fn rotation_deadline_is_a_fraction_of_lifetime() {
         let d = rotation_deadline(1_000, 2_000, 0.7);
         assert_eq!(d, UNIX_EPOCH + Duration::from_secs(1_700));
@@ -1098,5 +1425,89 @@ mod tests {
     #[test]
     fn inspects_only_matching_node_certs() {
         assert!(inspect_client_cert("garbage", "a").is_err());
+    }
+
+    fn issue(ca: &rk_authn::ClusterCa, public_key: &[u8], cn: &str, client_auth: bool) -> String {
+        let mut spec = rk_authn::LeafCertSpec::client(cn, vec!["system:nodes".to_owned()]);
+        if !client_auth {
+            spec.usages = rk_authn::LeafKeyUsage::ServerAuth;
+        }
+        ca.sign_public_key(&spec, public_key, &rk_authn::SystemClock)
+            .unwrap()
+            .cert_pem
+    }
+
+    #[test]
+    fn issued_certs_must_match_key_purpose_and_time() {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let mine = generate_node_client_csr("n1").unwrap();
+        let other = generate_node_client_csr("n1").unwrap();
+        let good = issue(&ca, &mine.public_key, "system:node:n1", true);
+        let now = unix_now();
+        let info = verify_issued_client_cert(&good, "n1", &mine.public_key, now).unwrap();
+        assert_eq!(info.issued_at, now);
+        // A certificate for a different key (e.g. a swapped CSR) is refused.
+        assert!(verify_issued_client_cert(&good, "n1", &other.public_key, now).is_err());
+        // Wrong subject.
+        assert!(verify_issued_client_cert(&good, "n2", &mine.public_key, now).is_err());
+        // Outside the validity window.
+        assert!(
+            verify_issued_client_cert(&good, "n1", &mine.public_key, info.not_after + 1).is_err()
+        );
+        assert!(
+            verify_issued_client_cert(&good, "n1", &mine.public_key, info.not_before - 1).is_err()
+        );
+        // No clientAuth EKU.
+        let server_only = issue(&ca, &mine.public_key, "system:node:n1", false);
+        assert!(verify_issued_client_cert(&server_only, "n1", &mine.public_key, now).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_credentials_must_be_private_regular_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("rk-agent-pki-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        // Fresh state: pki is created 0700, no credential yet.
+        assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
+        let pki = root.join("pki");
+        let mode = std::fs::metadata(&pki).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let cert = pki.join(CLIENT_CERT_FILE);
+        // Group/other readable: refused.
+        std::fs::write(&cert, "x").unwrap();
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        // Oversized: refused.
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&cert, vec![b'a'; 64 * 1024 + 1]).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        // A symlinked credential: refused (never followed).
+        std::fs::remove_file(&cert).unwrap();
+        let target = root.join("elsewhere.pem");
+        std::fs::write(&target, "x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &cert).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        // A symlinked pki dir: refused, and its target is not chmod-ed.
+        std::fs::remove_dir_all(&pki).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&outside, &pki).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "symlink target must not be chmod-ed");
+        // A valid regular-file credential with junk content is simply not reused.
+        std::fs::remove_file(&pki).unwrap();
+        std::fs::create_dir(&pki).unwrap();
+        std::fs::write(&cert, "garbage").unwrap();
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
+        drop(std::fs::remove_dir_all(&root));
     }
 }

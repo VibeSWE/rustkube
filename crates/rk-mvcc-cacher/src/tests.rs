@@ -2256,3 +2256,37 @@ fn rev_has_more_marks_atomic_batch_boundaries() {
         assert_eq!(marks, [(1, true), (1, true), (1, false), (2, false)]);
     }
 }
+
+/// `WatchProbe::last_matched` tracks only deltas under the watcher's prefixes, is
+/// set before the commit returns, and ignores what the WatchList snapshot covers.
+#[test]
+fn watch_probe_tracks_only_matching_commits() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::new();
+    put(&s, "/p/seed", "0");
+    let w = s.watch_list_prefixes(&[b"/p/", b"/r/"]).unwrap();
+    let probe = w.probe();
+    assert_eq!(
+        probe.last_matched(),
+        Revision(0),
+        "snapshot-covered: not counted"
+    );
+    let r1 = put(&s, "/p/a", "1");
+    assert_eq!(probe.last_matched(), r1);
+    // Unrelated writes never advance it.
+    put(&s, "/q/lease", "x");
+    put(&s, "/q/lease", "y");
+    assert_eq!(probe.last_matched(), r1);
+    let r2 = del(&s, "/p/a");
+    assert_eq!(probe.last_matched(), r2);
+    let r3 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/q/x", "skip"),
+            BatchOp::put("/r/b", "2"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(probe.last_matched(), r3);
+    assert!(!probe.is_dead());
+    drop(w);
+}

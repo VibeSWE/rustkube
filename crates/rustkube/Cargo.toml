@@ -1,6 +1,6 @@
 [package]
 name = "rustkube"
-description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube server --single-node` (execs the sibling `rustkube-server-single`), and `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation)."
+description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube server --single-node` (execs the sibling `rustkube-server-single`), and `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation, rk-proxy Service dataplane)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,9 +23,11 @@ rk-cni.workspace = true
 rk-controller-manager.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+rk-proxy.workspace = true
 rk-raft-store-snapshot.workspace = true
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
+rustix.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
 zeroize = "1"
 
@@ -38,6 +40,7 @@ rk-raft-store.workspace = true
 rk-store-api.workspace = true
 rk-wal.workspace = true
 rustkube-server-single.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]
 workspace = true

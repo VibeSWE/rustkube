@@ -595,7 +595,10 @@ impl SingleNodeServer {
                 ca,
                 CsrControllerConfig {
                     max_duration: join.kubelet_cert_ttl,
-                    approve_bootstrap: true,
+                    // Enrollment closed (`--enable-agent-join` without tokens):
+                    // only `selfnodeclient` renewals are approved.
+                    approve_bootstrap: !join.bootstrap_tokens.is_empty(),
+                    ..CsrControllerConfig::default()
                 },
                 None,
                 bg_shutdown.signal(),
@@ -1042,7 +1045,7 @@ fn spawn_node_controller(
         loopback.clone(),
         config.node_name.clone(),
         config.pod_cidr,
-        config.agent_join.is_some(),
+        config.agent_join.as_ref().map(|j| j.node_lease_grace),
         Some(node_init_tx),
         bg_signal.clone(),
     ))
