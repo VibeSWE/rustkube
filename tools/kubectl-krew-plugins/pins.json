@@ -11,8 +11,8 @@
       "version": "v0.5.0",
       "bin": "kubectl-krew",
       "artifacts": {
-        "linux/amd64": {"url": "https://github.com/kubernetes-sigs/krew/releases/download/v0.5.0/krew-linux_amd64.tar.gz", "sha256": "5d5a221fffdf331d1c5c68d9917530ecd102e0def5b5a6d62eeed1c404efb28a", "bootstrap_member": "./krew-linux_amd64"},
-        "linux/arm64": {"url": "https://github.com/kubernetes-sigs/krew/releases/download/v0.5.0/krew-linux_arm64.tar.gz", "sha256": "ab7a98b992424e76b6c162f8b67fb76c4b1e243598aa2807bdf226752f964548", "bootstrap_member": "./krew-linux_arm64"}
+        "linux/amd64": {"url": "https://github.com/kubernetes-sigs/krew/releases/download/v0.5.0/krew-linux_amd64.tar.gz", "sha256": "5d5a221fffdf331d1c5c68d9917530ecd102e0def5b5a6d62eeed1c404efb28a", "bootstrap_member": "./krew-linux_amd64", "bootstrap_sha256": "7e3170836d1ab3b339dc79ceb06a2a978923375cc2bdc64734081571b3e402be"},
+        "linux/arm64": {"url": "https://github.com/kubernetes-sigs/krew/releases/download/v0.5.0/krew-linux_arm64.tar.gz", "sha256": "ab7a98b992424e76b6c162f8b67fb76c4b1e243598aa2807bdf226752f964548", "bootstrap_member": "./krew-linux_arm64", "bootstrap_sha256": "05359bdff09a597511a35fd909dc5ea87207d6a82436ee5ff3d873fd2b933e1c"}
       }
     },
     "ctx": {

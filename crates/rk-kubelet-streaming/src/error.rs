@@ -65,6 +65,7 @@ pub struct BackendError(Box<Inner>);
 struct Inner {
     kind: ErrorKind,
     message: String,
+    missing_log_file_only: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<BackendError>() <= 24);
@@ -77,7 +78,29 @@ impl BackendError {
         Self(Box::new(Inner {
             kind,
             message: message.into(),
+            missing_log_file_only: false,
         }))
+    }
+
+    /// `NotFound` specifically indicating that the container log directory still exists
+    /// on disk and only the numeric `<attempt>.log` file is currently absent (e.g. a
+    /// slow CRI log rotation gap). Maps to HTTP `404` on initial open, while
+    /// [`crate::StreamingBackend::log_status`] treats it as [`crate::ContainerLogStatus::Rotating`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn missing_log_file(message: impl Into<String>) -> Self {
+        Self(Box::new(Inner {
+            kind: ErrorKind::NotFound,
+            message: message.into(),
+            missing_log_file_only: true,
+        }))
+    }
+
+    /// True when this `NotFound` came from an existing container log directory that
+    /// temporarily contains no numeric `<attempt>.log` file.
+    #[must_use]
+    pub(crate) fn is_missing_log_file_only(&self) -> bool {
+        self.0.missing_log_file_only
     }
 
     /// `NotFound` shorthand.

@@ -52,6 +52,33 @@ pub struct ContainerRef {
     pub container: String,
 }
 
+/// Lifecycle state of a resolved container log attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AttemptState {
+    /// The container attempt is still running (or its runtime state is not known to be
+    /// terminated, e.g. under filesystem-only discovery); a `follow=true` stream waits
+    /// at EOF for new bytes or rotation.
+    #[default]
+    Running,
+    /// The container attempt has terminated while its log file remains readable (e.g. a
+    /// completed Job/Pod or `previous=true`); a `follow=true` stream drains every
+    /// remaining byte and ends cleanly with EOF.
+    Terminated,
+}
+
+/// Liveness probe result for a followed container log stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerLogStatus {
+    /// The container is present and its current log target was resolved.
+    Active(ConfinedLogTarget),
+    /// The container (or its log directory) still exists, but no numeric log file is
+    /// present right now (e.g. a slow CRI log rotation gap before `0.log` is reopened).
+    Rotating,
+    /// The container or pod is gone (removed from runtime state or its log directory was
+    /// deleted); drain any remaining bytes from the open fd and end the stream with EOF.
+    Gone,
+}
+
 /// Explicit runtime metadata identifying the active pod UID and container restart
 /// attempts for CRI log resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +89,8 @@ pub struct ContainerLogState {
     pub current_attempt: u64,
     /// Previous terminated container restart attempt index, if any.
     pub previous_attempt: Option<u64>,
+    /// Lifecycle state of `current_attempt` (running vs terminated).
+    pub current_state: AttemptState,
 }
 
 /// Deterministic resolver mapping `(namespace, pod, container)` to explicit runtime log
@@ -143,6 +172,9 @@ pub struct ConfinedLogTarget {
     pub dirs: Vec<String>,
     /// Leaf regular log file name (e.g. `"0.log"`).
     pub file_name: String,
+    /// Running vs terminated state of this resolved attempt (defaults safely to
+    /// [`AttemptState::Running`] when using filesystem-only discovery).
+    pub attempt_state: AttemptState,
 }
 
 impl ConfinedLogTarget {
@@ -160,6 +192,7 @@ impl ConfinedLogTarget {
             root,
             dirs: vec![pod_dir, container],
             file_name,
+            attempt_state: AttemptState::Running,
         };
         target.validate()?;
         Ok(target)
@@ -175,9 +208,23 @@ impl ConfinedLogTarget {
             root,
             dirs,
             file_name,
+            attempt_state: AttemptState::Running,
         };
         target.validate()?;
         Ok(target)
+    }
+
+    /// Attach an explicit [`AttemptState`] to this resolved log target.
+    #[must_use]
+    pub const fn with_attempt_state(mut self, attempt_state: AttemptState) -> Self {
+        self.attempt_state = attempt_state;
+        self
+    }
+
+    /// True when the resolved attempt is known to have terminated.
+    #[must_use]
+    pub const fn is_terminated(&self) -> bool {
+        matches!(self.attempt_state, AttemptState::Terminated)
     }
 
     /// Full filesystem path (for display/testing; never used directly to open files).
@@ -434,6 +481,23 @@ pub trait StreamingBackend: Send + Sync + 'static {
         previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError>;
 
+    /// Probe whether the container's current log target is still live, mid-rotation, or gone.
+    ///
+    /// Used by `follow=true` streams to distinguish a slow log rotation (log directory
+    /// still exists while `0.log` is temporarily renamed away) from container termination
+    /// or removal. Called on a blocking thread.
+    ///
+    /// # Errors
+    /// Transient I/O or backend errors (never treated as container exit by the follower).
+    fn log_status(&self, target: &ContainerRef) -> Result<ContainerLogStatus, BackendError> {
+        match self.log_target(target, false) {
+            Ok(confined) => Ok(ContainerLogStatus::Active(confined)),
+            Err(e) if e.is_missing_log_file_only() => Ok(ContainerLogStatus::Rotating),
+            Err(e) if e.kind() == crate::ErrorKind::NotFound => Ok(ContainerLogStatus::Gone),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Full filesystem display path derived from [`Self::log_target`] (never used directly
     /// to open files).
     ///
@@ -475,23 +539,25 @@ fn locate_with_resolver(
             )));
         }
     }
-    let attempt = if previous {
-        state.previous_attempt.ok_or_else(|| {
+    let (attempt, attempt_state) = if previous {
+        let prev = state.previous_attempt.ok_or_else(|| {
             BackendError::bad_request(format!(
                 "previous terminated container {:?} in pod {:?} not found",
                 target.container, pod.name
             ))
-        })?
+        })?;
+        (prev, AttemptState::Terminated)
     } else {
-        state.current_attempt
+        (state.current_attempt, state.current_state)
     };
     let pod_dir = format!("{}_{}_{}", pod.namespace, pod.name, state.pod_uid);
-    ConfinedLogTarget::cri(
+    Ok(ConfinedLogTarget::cri(
         root.to_path_buf(),
         pod_dir,
         target.container.clone(),
         format!("{attempt}.log"),
-    )
+    )?
+    .with_attempt_state(attempt_state))
 }
 
 fn discover_pod_dir(root_fd: BorrowedFd<'_>, pod: &PodRef) -> Result<String, BackendError> {
@@ -608,17 +674,22 @@ pub fn locate_cri_log_confined(
         indices.first()
     };
     match pick {
-        Some(i) => ConfinedLogTarget::cri(
+        Some(i) => Ok(ConfinedLogTarget::cri(
             root.to_path_buf(),
             pod_dir,
             target.container.clone(),
             format!("{i}.log"),
-        ),
+        )?
+        .with_attempt_state(if previous {
+            AttemptState::Terminated
+        } else {
+            AttemptState::Running
+        })),
         None if previous => Err(BackendError::bad_request(format!(
             "previous terminated container {:?} in pod {:?} not found",
             target.container, pod.name
         ))),
-        None => Err(BackendError::not_found(format!(
+        None => Err(BackendError::missing_log_file(format!(
             "container {:?} has no log file",
             target.container
         ))),
@@ -713,6 +784,7 @@ mod tests {
                 pod_uid: "aaaa-1111".into(),
                 current_attempt: 5,
                 previous_attempt: None,
+                current_state: AttemptState::Running,
             },
         );
 
@@ -732,6 +804,7 @@ mod tests {
                 pod_uid: "aaaa-1111".into(),
                 current_attempt: 5,
                 previous_attempt: Some(0),
+                current_state: AttemptState::Running,
             },
         );
         let prev = locate_cri_log_confined(root, &target(None), true, Some(&resolver)).unwrap();

@@ -54,8 +54,8 @@ pub mod server;
 pub mod stats;
 
 pub use backend::{
-    ConfinedLogTarget, ContainerRef, ExitFuture, PodRef, ProcessIo, ProcessStdio, StreamRequest,
-    StreamingBackend,
+    AttemptState, ConfinedLogTarget, ContainerLogStatus, ContainerRef, ExitFuture, PodRef,
+    ProcessIo, ProcessStdio, StreamRequest, StreamingBackend,
 };
 pub use error::{BackendError, ErrorKind};
 pub use server::{

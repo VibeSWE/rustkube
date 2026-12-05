@@ -22,10 +22,10 @@ use bytes::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 
 use crate::backend::{
-    ConfinedLogTarget, ContainerRef, StreamingBackend, open_confined_log_file, open_root_dir_fd,
-    restart_index, stat_confined_log_id,
+    ConfinedLogTarget, ContainerLogStatus, ContainerRef, StreamingBackend, open_confined_log_file,
+    open_root_dir_fd, restart_index, stat_confined_log_id,
 };
-use crate::error::{BackendError, ErrorKind};
+use crate::error::BackendError;
 use crate::route::{Query, RouteError};
 
 /// Maximum buffered bytes for one logical line chunk before flushing incrementally.
@@ -927,13 +927,16 @@ impl LogFollower {
     /// Opening, symlink/non-regular rejection, or reading the log file fails.
     pub fn open_confined_with_budget(
         target: ConfinedLogTarget,
-        opts: LogOptions,
+        mut opts: LogOptions,
         now: Timestamp,
         max_tail_bytes: usize,
     ) -> io::Result<(Self, Vec<Bytes>)> {
         target
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned()))?;
+        if opts.previous || target.is_terminated() {
+            opts.follow = false;
+        }
         let root_fd = open_root_dir_fd(&target.root)?;
         let file = open_confined_log_file(root_fd.as_fd(), &target.dirs, &target.file_name)?;
         let meta = file.metadata()?;
@@ -1005,6 +1008,19 @@ impl LogFollower {
             (Some(followed), Some(now)) => now > followed,
             _ => current.file_name != self.file_name,
         }
+    }
+
+    /// Whether `current` (a fresh non-`previous` resolution of the same container) shows
+    /// the followed container attempt has ended: either superseded by a newer attempt or
+    /// recreated pod ([`Self::superseded_by`]), or reported
+    /// [`crate::AttemptState::Terminated`] while its log file remains readable (e.g. a
+    /// completed Job/Pod).
+    #[must_use]
+    pub fn attempt_ended(&self, current: &ConfinedLogTarget) -> bool {
+        self.superseded_by(current)
+            || (current.is_terminated()
+                && current.dirs == self.rel_dirs
+                && current.file_name == self.file_name)
     }
 
     /// Stop following: subsequent [`Self::poll_batch`] calls drain whatever is still
@@ -1937,14 +1953,19 @@ impl FollowLiveness {
         self.last_check = tokio::time::Instant::now();
         let backend = Arc::clone(backend);
         let target = target.clone();
-        let resolved =
-            tokio::task::spawn_blocking(move || backend.log_target(&target, false)).await;
+        let resolved = tokio::task::spawn_blocking(move || backend.log_status(&target)).await;
         match resolved {
-            Ok(Ok(current)) => {
+            Ok(Ok(ContainerLogStatus::Active(current))) => {
                 self.misses = 0;
-                follower.superseded_by(&current)
+                follower.attempt_ended(&current)
             }
-            Ok(Err(e)) if e.kind() == ErrorKind::NotFound => {
+            Ok(Ok(ContainerLogStatus::Rotating)) => {
+                // Container directory still exists; only the numeric log file is absent
+                // during a slow rotation gap. Never treat this as container exit.
+                self.misses = 0;
+                false
+            }
+            Ok(Ok(ContainerLogStatus::Gone)) => {
                 self.misses = self.misses.saturating_add(1);
                 self.misses >= CONTAINER_GONE_AFTER_MISSES
             }
@@ -2051,6 +2072,13 @@ mod tests {
         assert!(!follower.superseded_by(&cri("ns_web_abc-1", "1.log")));
         // Older attempt (transient mid-rotation discovery) is never positive evidence.
         assert!(!follower.superseded_by(&cri("ns_web_abc-1", "0.log")));
+        assert!(!follower.attempt_ended(
+            &cri("ns_web_abc-1", "0.log").with_attempt_state(crate::AttemptState::Terminated)
+        ));
+        assert!(!follower.attempt_ended(&cri("ns_web_abc-1", "1.log")));
+        assert!(follower.attempt_ended(
+            &cri("ns_web_abc-1", "1.log").with_attempt_state(crate::AttemptState::Terminated)
+        ));
         assert!(follower.superseded_by(&cri("ns_web_abc-1", "2.log")));
         assert!(follower.superseded_by(&cri("ns_web_abc-2", "1.log")));
 
@@ -2060,6 +2088,53 @@ mod tests {
         let batch = follower.poll_batch().unwrap();
         assert!(batch.done && !batch.wait_for_more);
         assert_eq!(batch.chunks.concat(), b"tail-\n");
+    }
+
+    #[test]
+    fn previous_follow_tail_lines_includes_trailing_partial_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdir = dir.path().join("ns_job_abc-1").join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+
+        // Plain trailing partial line without trailing `\n` (`first\n` + `last`).
+        std::fs::write(cdir.join("0.log"), b"first\nlast").unwrap();
+        let target = ConfinedLogTarget::cri(
+            dir.path().to_path_buf(),
+            "ns_job_abc-1".into(),
+            "app".into(),
+            "0.log".into(),
+        )
+        .unwrap();
+        let opts = LogOptions {
+            previous: true,
+            follow: true,
+            tail_lines: Some(1),
+            ..LogOptions::default()
+        };
+        let (mut follower, initial) =
+            LogFollower::open_confined(target.clone(), opts.clone(), Timestamp::now()).unwrap();
+        let mut out = initial.concat();
+        let batch = follower.poll_batch().unwrap();
+        assert!(batch.done && !batch.wait_for_more);
+        out.extend_from_slice(&batch.chunks.concat());
+        assert_eq!(out, b"last\n");
+
+        // CRI partial (`P`) trailing record without closing `F`.
+        std::fs::write(
+            cdir.join("0.log"),
+            concat!(
+                "2026-01-01T00:00:01Z stdout F first\n",
+                "2026-01-01T00:00:02Z stdout P last\n",
+            ),
+        )
+        .unwrap();
+        let (mut follower, initial) =
+            LogFollower::open_confined(target, opts, Timestamp::now()).unwrap();
+        let mut out = initial.concat();
+        let batch = follower.poll_batch().unwrap();
+        assert!(batch.done && !batch.wait_for_more);
+        out.extend_from_slice(&batch.chunks.concat());
+        assert_eq!(out, b"last\n");
     }
 
     #[test]
