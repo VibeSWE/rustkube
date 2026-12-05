@@ -770,6 +770,7 @@ fn crontabs() -> VersionInfo {
                 verbs: ["get", "patch", "update"].map(str::to_owned).to_vec(),
             }],
             delete_returns_object: true,
+            json_only: false,
             schema: Some(Arc::new(json!({
                 "type": "object",
                 "properties": { "spec": { "type": "object", "properties": { "cronSpec": { "type": "string" } } } }
@@ -1440,6 +1441,7 @@ fn example_resource(plural: &str, kind: &str) -> ResourceInfo {
         storage_version_hash: storage_version_hash("example.com", "v1", kind),
         subresources: Vec::new(),
         delete_returns_object: true,
+        json_only: false,
         schema: Some(Arc::new(json!({
             "type": "object",
             "properties": { "spec": { "type": "object", "properties": { "size": { "type": "integer" } } } }

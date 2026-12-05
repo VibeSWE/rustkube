@@ -327,6 +327,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// Dynamic admission: webhooks and admission policies
     /// ([`crate::webhook`]).
     pub(crate) hooks: Arc<crate::webhook::AdmissionHooks>,
+    /// Built-in `metrics.k8s.io/v1beta1` ([`Self::with_metrics_api`]).
+    pub(crate) metrics_api: Option<Arc<rk_metrics_api::MetricsApi>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -448,6 +450,7 @@ impl<S: KvStore> ApiPipeline<S> {
             crds: None,
             aggregation: None,
             hooks: Arc::new(crate::webhook::AdmissionHooks::default()),
+            metrics_api: None,
         }
     }
 

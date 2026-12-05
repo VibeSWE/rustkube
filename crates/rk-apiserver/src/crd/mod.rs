@@ -194,9 +194,24 @@ static SERVED_BUILTINS: LazyLock<Vec<BuiltinNames>> = LazyLock::new(|| {
         .collect()
 });
 
-/// The names reserved by this server's built-in resources.
-pub(crate) fn served_builtins() -> &'static [BuiltinNames] {
-    &SERVED_BUILTINS
+/// [`SERVED_BUILTINS`] plus the built-in `metrics.k8s.io/v1beta1` `nodes` /
+/// `pods` (reserved while [`ApiPipeline::with_metrics_api`] is enabled).
+static SERVED_BUILTINS_WITH_METRICS: LazyLock<Vec<BuiltinNames>> = LazyLock::new(|| {
+    SERVED_BUILTINS
+        .iter()
+        .copied()
+        .chain(crate::metrics_api::RESERVED_NAMES)
+        .collect()
+});
+
+/// The names reserved by this server's built-in resources (with the
+/// built-in metrics API's when `metrics` is enabled).
+pub(crate) fn served_builtins(metrics: bool) -> &'static [BuiltinNames] {
+    if metrics {
+        &SERVED_BUILTINS_WITH_METRICS
+    } else {
+        &SERVED_BUILTINS
+    }
 }
 
 /// `prefix` overlaps (is, contains or is contained in) a built-in storage
@@ -225,10 +240,14 @@ fn served_names(
 }
 
 /// `Established`, unless a served name is reserved by a built-in resource
-/// (then the CRD is never routed, whatever its stored status says).
-pub(crate) fn effectively_established(crd: &CustomResourceDefinition) -> bool {
+/// of `reserved` (then the CRD is never routed, whatever its stored status
+/// says).
+pub(crate) fn effectively_established(
+    crd: &CustomResourceDefinition,
+    reserved: &[BuiltinNames],
+) -> bool {
     is_condition_true(crd, condition::ESTABLISHED)
-        && !rk_crd::reserved::names_reserved(&crd.spec.group, served_names(crd), served_builtins())
+        && !rk_crd::reserved::names_reserved(&crd.spec.group, served_names(crd), reserved)
 }
 
 /// The `mod_revision` of a stored CRD (its `resourceVersion`).
@@ -247,6 +266,7 @@ pub(crate) fn crd_terminating(crd: &CustomResourceDefinition) -> bool {
 pub(crate) fn refresh_compiled(
     stale: &CompiledCrd,
     crd: &CustomResourceDefinition,
+    reserved: &[BuiltinNames],
 ) -> Option<CompiledCrd> {
     let same = stale.uid == crd.metadata.uid
         && stale.generation == crd.metadata.generation
@@ -254,7 +274,7 @@ pub(crate) fn refresh_compiled(
     same.then(|| {
         let mut c = stale.clone();
         c.mod_rev = crd_mod_rev(crd);
-        c.established = effectively_established(crd);
+        c.established = effectively_established(crd, reserved);
         c.terminating = crd_terminating(crd);
         c
     })
@@ -263,15 +283,18 @@ pub(crate) fn refresh_compiled(
 /// [`rk_crd::compile_crd`] with the server's own reserved names applied.
 pub(crate) fn compile_served(
     crd: &CustomResourceDefinition,
+    reserved: &[BuiltinNames],
 ) -> Result<CompiledCrd, rk_api_meta::validation::ErrorList> {
     let mut c = rk_crd::compile_crd(crd)?;
-    c.established = effectively_established(crd);
+    c.established = effectively_established(crd, reserved);
     Ok(c)
 }
 
-/// `group/version/resource` is served by a built-in resource.
-fn is_builtin(group: &str, version: &str, resource: &str) -> bool {
+/// `group/version/resource` is served by a built-in resource (the
+/// built-in metrics API's included when `metrics` is enabled).
+fn is_builtin(group: &str, version: &str, resource: &str, metrics: bool) -> bool {
     registry::lookup_with(group, version, resource, true).is_some()
+        || (metrics && crate::metrics_api::is_metrics_resource(group, version, resource))
 }
 
 /// The catalog entry of custom resource version `v` of `crd`.
@@ -303,6 +326,7 @@ fn cr_resource_info(crd: &CompiledCrd, v: &CompiledVersion) -> ResourceInfo {
         storage_version_hash: storage_version_hash(&crd.group, &crd.storage_version, &n.kind),
         subresources,
         delete_returns_object: true,
+        json_only: false,
         schema: Some(Arc::clone(&v.openapi)),
     }
 }
@@ -507,7 +531,7 @@ where
                 continue;
             };
             let mut next = cur.clone();
-            if !reconcile_names(&mut next, crds.iter(), now, served_builtins()) {
+            if !reconcile_names(&mut next, crds.iter(), now, self.crd_reserved_names()) {
                 continue;
             }
             wrote = true;
@@ -557,6 +581,7 @@ where
     /// `mod_revision` of its CRD (the write fence); a CRD whose served
     /// names are reserved by a built-in is never established.
     pub(crate) fn publish_crds(&self, st: &CrdState<S::Watch>, crds: &[CustomResourceDefinition]) {
+        let reserved = self.crd_reserved_names();
         let snap = st.registry.load();
         let mut seen = BTreeSet::new();
         let mut upserts = Vec::new();
@@ -564,7 +589,7 @@ where
         for crd in crds {
             seen.insert(crd.metadata.name.as_str());
             let cur = snap.get(&crd.metadata.name);
-            if let Some(next) = cur.and_then(|c| refresh_compiled(c, crd)) {
+            if let Some(next) = cur.and_then(|c| refresh_compiled(c, crd, reserved)) {
                 let unchanged = cur.is_some_and(|c| {
                     c.mod_rev == next.mod_rev
                         && c.established == next.established
@@ -575,7 +600,7 @@ where
                 }
                 continue;
             }
-            match compile_served(crd) {
+            match compile_served(crd, reserved) {
                 Ok(c) => upserts.push(c),
                 // A stored CRD this server cannot compile is not served.
                 Err(_) => removes.push(crd.metadata.name.clone()),
@@ -595,11 +620,12 @@ where
     /// (`coordination.k8s.io/v1`) adds / withdraws only its own resource,
     /// never the built-in ones next to it.
     fn sync_crd_catalog(&self, st: &CrdState<S::Watch>) {
+        let metrics = self.metrics_api.is_some();
         let reg = st.registry.load();
         let mut want: BTreeMap<(String, String), Vec<ResourceInfo>> = BTreeMap::new();
         for crd in reg.iter().filter(|c| c.established) {
             for v in crd.versions.iter().filter(|v| v.served) {
-                if is_builtin(&crd.group, &v.name, &crd.names.plural) {
+                if is_builtin(&crd.group, &v.name, &crd.names.plural, metrics) {
                     continue;
                 }
                 want.entry((crd.group.clone(), v.name.clone()))
@@ -618,7 +644,7 @@ where
             let remove: Vec<&str> = prev
                 .into_iter()
                 .flatten()
-                .filter(|n| !names.contains(*n) && !is_builtin(&g, &v, n))
+                .filter(|n| !names.contains(*n) && !is_builtin(&g, &v, n, metrics))
                 .map(String::as_str)
                 .collect();
             let upsert: Vec<ResourceInfo> = wanted

@@ -2889,12 +2889,20 @@ async fn https_confined_logs_resolver_and_linux_root_stats() {
     std::fs::create_dir_all(&log_root).unwrap();
     std::fs::create_dir_all(&cgroup_root).unwrap();
 
-    // Real Linux root cgroup layout: cpu.stat present, NO memory.current, synthetic /proc/meminfo!
+    // Real Linux root cgroup layout: cpu.stat + memory.stat present, NO memory.current.
+    // The root working set is cAdvisor's `anon + file - inactive_file` from the root
+    // memory.stat; the synthetic /proc/meminfo (whose `MemTotal - MemFree - ...` total
+    // would be far larger) must not be used.
     std::fs::write(cgroup_root.join("cpu.stat"), "usage_usec 9000000\n").unwrap();
+    std::fs::write(
+        cgroup_root.join("memory.stat"),
+        "anon 10485760\nfile 6291456\ninactive_file 2097152\nactive_file 4194304\n",
+    )
+    .unwrap();
     let meminfo = dir.path().join("meminfo");
     std::fs::write(
         &meminfo,
-        "MemTotal: 20480 kB\nMemFree: 4096 kB\nInactive(file): 2048 kB\n",
+        "MemTotal: 204800 kB\nMemFree: 4096 kB\nAnonPages: 1 kB\nBuffers: 1 kB\nCached: 1 kB\nInactive(file): 2048 kB\n",
     )
     .unwrap();
     let stats = CgroupV2StatsSource::new(&cgroup_root)
@@ -3016,7 +3024,7 @@ async fn https_confined_logs_resolver_and_linux_root_stats() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Linux root cgroup v2 without memory.current publishes both node CPU and /proc/meminfo working set with scrape_error 0!
+    // Linux root cgroup v2 without memory.current publishes both node CPU and the root memory.stat working set with scrape_error 0!
     let (status, _, body) = rig
         .request(
             Some(&rig.pki.admin_client),
@@ -3032,7 +3040,7 @@ async fn https_confined_logs_resolver_and_linux_root_stats() {
         text.contains("node_cpu_usage_seconds_total 9\n"),
         "got:\n{text}"
     );
-    // (20480 - 4096 - 2048) * 1024 = 14_680_064
+    // anon + file - inactive_file = 10485760 + 6291456 - 2097152 = 14_680_064
     assert!(
         text.contains("node_memory_working_set_bytes 14680064\n"),
         "got:\n{text}"

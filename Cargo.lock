@@ -1679,6 +1679,7 @@ dependencies = [
  "rk-dyndoc",
  "rk-kubelet-streaming",
  "rk-meta-soa",
+ "rk-metrics-api",
  "rk-mvcc-cacher",
  "rk-schema",
  "rk-ssa",
@@ -1994,6 +1995,27 @@ version = "0.0.1"
 [[package]]
 name = "rk-metrics"
 version = "0.0.1"
+
+[[package]]
+name = "rk-metrics-api"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rk-api-meta",
+ "rk-kubelet-streaming",
+ "rk-meta-soa",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
 
 [[package]]
 name = "rk-mount"

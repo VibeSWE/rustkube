@@ -30,6 +30,9 @@
 //!   and the aggregation layer: availability, front-proxy mTLS proxying to
 //!   extension API servers, merged discovery / OpenAPI and the
 //!   `extension-apiserver-authentication` ConfigMap.
+//! * [`metrics_api`] — opt-in built-in `metrics.k8s.io/v1beta1`
+//!   ([`rk_metrics_api`]): read-only, never written to storage, and
+//!   yielding to a user `v1beta1.metrics.k8s.io` `APIService`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -55,6 +58,7 @@ pub mod error;
 pub mod httpcache;
 pub mod kind;
 pub mod loopback;
+pub mod metrics_api;
 pub mod node_proxy;
 pub mod openapi;
 pub mod patch;

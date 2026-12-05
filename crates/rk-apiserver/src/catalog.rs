@@ -79,6 +79,10 @@ pub struct ResourceInfo {
     /// OpenAPI v3 structural schema of the kind (CRD-style). `None` resolves
     /// the built-in generated tables by `group/version/kind`.
     pub schema: Option<Arc<serde_json::Value>>,
+    /// Served as JSON only, without watch (the built-in
+    /// `metrics.k8s.io/v1beta1` resources): OpenAPI operations then list
+    /// only `application/json` and no watch parameters.
+    pub json_only: bool,
 }
 
 /// One served version of a group.
@@ -367,6 +371,7 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
         storage_version_hash: storage_version_hash(sg, sv, sk),
         subresources,
         delete_returns_object: d.return_deleted,
+        json_only: false,
         schema: None,
     }
 }
@@ -429,6 +434,7 @@ fn review_resource(resource: &str, singular: &str, kind: &str, namespaced: bool)
         storage_version_hash: String::new(),
         subresources: Vec::new(),
         delete_returns_object: false,
+        json_only: false,
         schema: None,
     }
 }

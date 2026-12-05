@@ -24,6 +24,10 @@
 //! v2 / v3 (built-in documents never corrupted by hostile or malformed
 //! extension documents), `503` while unavailable, and a remote `APIService`
 //! taking over a built-in group-version (and giving it back).
+//!
+//! [`metrics_api`] (a child module, sharing this rig) covers the built-in
+//! `metrics.k8s.io/v1beta1` end to end, including its takeover by a
+//! metrics-server `APIService`.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -159,6 +163,9 @@ enum Flavor {
     Wardle,
     /// KEDA-style `external.metrics.k8s.io/v1beta1` (malformed OpenAPI).
     Keda,
+    /// kubernetes-sigs/metrics-server-style `metrics.k8s.io/v1beta1`
+    /// (taking over the built-in, see [`metrics_api`]).
+    MetricsServer,
 }
 
 struct ExtState {
@@ -379,6 +386,7 @@ impl ExtState {
             }
             (Flavor::Wardle, "GET", WARDLE_GV) => json_resp(200, &wardle_discovery()),
             (Flavor::Keda, "GET", METRICS_GV) => json_resp(200, &metrics_discovery()),
+            (Flavor::MetricsServer, "GET", p) => metrics_api::remote_metrics_server(p),
             (Flavor::Wardle, "GET", "/openapi/v2") => json_resp(200, &wardle_openapi_v2()),
             (Flavor::Wardle, "GET", "/openapi/v3") => json_resp(
                 200,
@@ -610,6 +618,7 @@ struct Rig {
     api: ServerHandle,
     wardle: Option<TcpListener>,
     keda: Option<TcpListener>,
+    metrics_server: Option<TcpListener>,
     authz_log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -644,19 +653,30 @@ impl Rig {
 
     /// A rig whose aggregation configuration is adjusted by `tune`.
     async fn start_with(tune: impl FnOnce(AggregationConfig) -> AggregationConfig) -> Self {
+        Self::start_full(tune, |p| p).await
+    }
+
+    /// A rig whose aggregation configuration and pipeline are adjusted.
+    async fn start_full(
+        tune: impl FnOnce(AggregationConfig) -> AggregationConfig,
+        pipe: impl FnOnce(ApiPipeline<MvccCacher>) -> ApiPipeline<MvccCacher>,
+    ) -> Self {
         let cluster = new_ca("cluster-ca");
         let ext_ca = new_ca("extension-ca");
         let wardle = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let wardle_port = wardle.local_addr().unwrap().port();
         let keda = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let keda_port = keda.local_addr().unwrap().port();
+        let metrics_server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let metrics_port = metrics_server.local_addr().unwrap().port();
         let target = |port| Target {
             host: "127.0.0.1".to_owned(),
             port,
         };
         let resolver = StaticResolver::new()
             .with("wardle", "api", target(wardle_port))
-            .with("keda", "keda-metrics-apiserver", target(keda_port));
+            .with("keda", "keda-metrics-apiserver", target(keda_port))
+            .with("kube-system", "metrics-server", target(metrics_port));
         let cfg = tune(
             AggregationConfig::generate(cluster.cert_pem())
                 .unwrap()
@@ -666,11 +686,11 @@ impl Rig {
                 .with_resync_interval(Duration::from_secs(3600)),
         );
         let authz_log = Arc::new(Mutex::new(Vec::new()));
-        let pipeline = Arc::new(
+        let pipeline = Arc::new(pipe(
             ApiPipeline::new(MvccCacher::new())
                 .with_authorizer(TestAuthz(Arc::clone(&authz_log)))
                 .with_aggregation(cfg),
-        );
+        ));
         let bundle = rk_authn::CaBundle::from_single_der(cluster.cert_der()).unwrap();
         let authn = ChainAuthenticator::new(
             rk_authn::AuthenticatorChain::new()
@@ -701,6 +721,7 @@ impl Rig {
             api,
             wardle: Some(wardle),
             keda: Some(keda),
+            metrics_server: Some(metrics_server),
             authz_log,
         };
         rig.reconcile().await;
@@ -848,6 +869,17 @@ impl Rig {
         let serving = server_cert(&self.ext_ca, &["keda-metrics-apiserver.keda.svc"]);
         let trust = self.front_proxy_trust().await;
         start_ext(self.keda.take().unwrap(), &serving, trust, Flavor::Keda)
+    }
+
+    async fn start_metrics_server(&mut self) -> Ext {
+        let serving = server_cert(&self.ext_ca, &["metrics-server.kube-system.svc"]);
+        let trust = self.front_proxy_trust().await;
+        start_ext(
+            self.metrics_server.take().unwrap(),
+            &serving,
+            trust,
+            Flavor::MetricsServer,
+        )
     }
 
     fn ext_ca_bundle(&self) -> String {
@@ -2204,3 +2236,5 @@ async fn a_discovery_upgrade_never_outwaits_the_header_timeout() {
         "took {took:?} (discovery {discovery:?})"
     );
 }
+
+mod metrics_api;

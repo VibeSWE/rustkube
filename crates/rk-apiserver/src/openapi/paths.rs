@@ -323,6 +323,18 @@ const LIST_PARAMS: [Param; 10] = [
     TIMEOUT_SECONDS,
     WATCH,
 ];
+/// List parameters of a resource served without watch
+/// ([`ResourceInfo::json_only`]): [`LIST_PARAMS`] minus `watch`,
+/// `allowWatchBookmarks` and `sendInitialEvents`.
+const LIST_PARAMS_NO_WATCH: [Param; 7] = [
+    CONTINUE,
+    FIELD_SELECTOR,
+    LABEL_SELECTOR,
+    LIMIT,
+    RESOURCE_VERSION,
+    RESOURCE_VERSION_MATCH,
+    TIMEOUT_SECONDS,
+];
 const WRITE_PARAMS: [Param; 3] = [DRY_RUN, FIELD_MANAGER, FIELD_VALIDATION];
 const PATCH_PARAMS: [Param; 4] = [DRY_RUN, FIELD_MANAGER, FIELD_VALIDATION, FORCE];
 const DELETE_PARAMS: [Param; 5] = [
@@ -361,6 +373,8 @@ const MT_LIST: [&str; 5] = [
     "application/vnd.kubernetes.protobuf;stream=watch",
 ];
 const MT_ANY: [&str; 1] = ["*/*"];
+/// [`ResourceInfo::json_only`] resources.
+const MT_JSON: [&str; 1] = ["application/json"];
 /// `pods/log` (upstream `LogREST.ProducesMIMETypes`).
 const MT_LOG: [&str; 4] = [
     "text/plain",
@@ -880,9 +894,33 @@ impl ResCtx<'_> {
             query: &[],
             body: Body::None,
             responses: Vec::new(),
-            produces: &MT_PLAIN,
+            produces: if self.r.json_only {
+                &MT_JSON
+            } else {
+                &MT_PLAIN
+            },
             consumes: &MT_ANY,
         }
+    }
+
+    /// A `list` operation: JSON only and without watch parameters for a
+    /// [`ResourceInfo::json_only`] resource.
+    fn list_op(&self, id: String) -> Op {
+        let k = &self.r.kind;
+        let desc = if self.r.json_only {
+            format!("list objects of kind {k}")
+        } else {
+            format!("list or watch objects of kind {k}")
+        };
+        let mut op = self.op("get", id, "list", desc);
+        op.responses = vec![("200", Some(self.list_ref.clone())), ("401", None)];
+        if self.r.json_only {
+            op.query = &LIST_PARAMS_NO_WATCH;
+        } else {
+            op.query = &LIST_PARAMS;
+            op.produces = &MT_LIST;
+        }
+        op
     }
 
     fn patch_consumes(&self) -> &'static [&'static str] {
@@ -898,16 +936,7 @@ fn collection_ops(c: &ResCtx<'_>) -> Vec<Op> {
     let (p, k, ns) = (&c.gv.prefix, &c.r.kind, c.ns);
     let mut ops = Vec::new();
     if c.has("list") {
-        let mut op = c.op(
-            "get",
-            format!("list{p}{ns}{k}"),
-            "list",
-            format!("list or watch objects of kind {k}"),
-        );
-        op.query = &LIST_PARAMS;
-        op.responses = vec![("200", Some(c.list_ref.clone())), ("401", None)];
-        op.produces = &MT_LIST;
-        ops.push(op);
+        ops.push(c.list_op(format!("list{p}{ns}{k}")));
     }
     if c.has("create") {
         let mut op = c.op(
@@ -1420,15 +1449,7 @@ fn resource_paths(
     }
     if r.namespaced {
         if c.has("list") {
-            let mut op = c.op(
-                "get",
-                format!("list{p}{k}ForAllNamespaces"),
-                "list",
-                format!("list or watch objects of kind {k}"),
-            );
-            op.query = &LIST_PARAMS;
-            op.responses = vec![("200", Some(c.list_ref.clone())), ("401", None)];
-            op.produces = &MT_LIST;
+            let op = c.list_op(format!("list{p}{k}ForAllNamespaces"));
             out.push(PathSpec {
                 path: format!("{}/{}", gv.base, r.resource),
                 path_params: Vec::new(),

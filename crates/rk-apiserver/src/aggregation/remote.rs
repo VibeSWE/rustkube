@@ -176,6 +176,7 @@ pub(crate) fn parse_resource_list(
             storage_version_hash: str_of(r, "storageVersionHash").to_owned(),
             subresources: Vec::new(),
             delete_returns_object: false,
+            json_only: false,
             schema: None,
         });
     }

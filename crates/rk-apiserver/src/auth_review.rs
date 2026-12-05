@@ -1556,6 +1556,7 @@ pub(crate) mod tests {
                     storage_version_hash: String::new(),
                     subresources: Vec::new(),
                     delete_returns_object: false,
+                    json_only: false,
                     schema: None,
                 }],
             },

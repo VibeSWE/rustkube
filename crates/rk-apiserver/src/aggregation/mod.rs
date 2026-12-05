@@ -916,7 +916,12 @@ where
         let mut desired = BTreeSet::new();
         for g in snap.groups() {
             for v in &g.versions {
-                let builtin = is_builtin_gv(&g.name, &v.version);
+                // The built-in metrics API is automanaged `onstart` like
+                // any built-in, but keeps metrics-server's manifest
+                // priorities (`100` / `100`) and never takes back a
+                // user-owned remote spec (a takeover survives restarts).
+                let metrics = self.serves_builtin_metrics(&g.name, &v.version);
+                let builtin = metrics || is_builtin_gv(&g.name, &v.version);
                 let name = required_name(&g.name, &v.version);
                 desired.insert(name.clone());
                 if builtin && seeded.contains(&name) {
@@ -926,7 +931,7 @@ where
                     group: g.name.clone(),
                     version: v.version.clone(),
                     group_priority_minimum: g.priority,
-                    version_priority: if builtin {
+                    version_priority: if builtin && !metrics {
                         default_version_priority(&v.version)
                     } else {
                         CRD_VERSION_PRIORITY
@@ -955,8 +960,9 @@ where
                     }
                     Some(cur) => {
                         let managed = automanaged(cur);
-                        let sync = managed == Some(AUTOMANAGED_TRUE)
-                            || (builtin && managed == Some(AUTOMANAGED_ON_START));
+                        let sync = (managed == Some(AUTOMANAGED_TRUE)
+                            || (builtin && managed == Some(AUTOMANAGED_ON_START)))
+                            && !(metrics && cur.spec.service.is_some());
                         if sync && cur.spec != spec {
                             let mut next = cur.clone();
                             next.spec = spec;

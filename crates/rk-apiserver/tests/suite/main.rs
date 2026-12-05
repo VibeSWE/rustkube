@@ -72,7 +72,11 @@
 //! * [`aggregation`] — `apiregistration.k8s.io/v1` `APIService`s and the
 //!   aggregation layer in front of real mTLS mock extension servers
 //!   (`sample-apiserver` + KEDA external metrics): front-proxy identity,
-//!   availability reasons, streaming proxying, merged discovery / OpenAPI.
+//!   availability reasons, streaming proxying, merged discovery / OpenAPI;
+//!   its child `aggregation::metrics_api` covers the built-in
+//!   `metrics.k8s.io/v1beta1` (`rk-metrics-api`) over HTTPS: RBAC, APF,
+//!   discovery / OpenAPI, selectors, Tables, zero storage writes, a
+//!   kubelet mTLS scrape, and metrics-server takeover / fallback.
 
 #![forbid(unsafe_code)]
 #![allow(

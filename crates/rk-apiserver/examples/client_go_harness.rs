@@ -297,6 +297,7 @@ fn demo_version_info() -> VersionInfo {
             storage_version_hash: storage_version_hash(DEMO_GROUP, "v1", "Widget"),
             subresources: Vec::new(),
             delete_returns_object: false,
+            json_only: false,
             schema: Some(Arc::new(serde_json::json!({
                 "description": "Widget is a synthetic discovery demo resource.",
                 "type": "object",

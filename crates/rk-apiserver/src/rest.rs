@@ -1191,6 +1191,12 @@ where
             self.crds.is_some(),
             self.aggregation.is_some(),
         ) else {
+            if self.serves_builtin_metrics_resource(info.api_group, info.api_version, info.resource)
+            {
+                // Cold: opt-in built-in `metrics.k8s.io/v1beta1` `nodes` /
+                // `pods` (other resources of the group-version are CRDs).
+                return Box::pin(self.metrics_resource(info, req)).await;
+            }
             if self.crds.is_some() {
                 // Cold: only requests no built-in serves reach the CRD path.
                 return Box::pin(self.cr_route(info, req)).await;

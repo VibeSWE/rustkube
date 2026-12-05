@@ -49,6 +49,8 @@ rk-ssa.workspace = true
 # Upgrade-aware node proxy (`node_proxy`): WebSocket / SPDY protocol vocabulary and
 # the RFC 6455 accept-key check of the kubelet's `101 Switching Protocols`.
 rk-stream.workspace = true
+# Built-in `metrics.k8s.io/v1beta1` engine (`metrics_api`, opt-in).
+rk-metrics-api.workspace = true
 bytes.workspace = true
 base64 = "0.22"
 # `openapi.gz` bundles (bounded decompression) + gzip content-coding.

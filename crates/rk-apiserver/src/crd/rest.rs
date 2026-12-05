@@ -955,10 +955,11 @@ where
                 ApiError::conflict_modified(r.gr(), name)
             });
         };
-        let fresh = match super::refresh_compiled(stale, &stored) {
+        let reserved = self.crd_reserved_names();
+        let fresh = match super::refresh_compiled(stale, &stored, reserved) {
             Some(c) => c,
             None => {
-                let mut c = super::compile_served(&stored).map_err(|e| {
+                let mut c = super::compile_served(&stored, reserved).map_err(|e| {
                     ApiError::internal(format!(
                         "failed to compile custom resource definition {}: {e:?}",
                         stale.name

@@ -45,6 +45,10 @@
 #     crates/rk-crd         dynamic CRD TypeRegistry: CRD validation, compiled per-version schema / CEL / SMD / printer IR
 #   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
 #     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
+#   Tier 1 (metrics engine, tokio + bare hyper HTTPS client, zero storage writes):
+#     crates/rk-metrics-api built-in metrics.k8s.io/v1beta1: kubelet /metrics/resource parser
+#                           (in-process or HTTPS/mTLS scrapes), bounded two-sample rate store,
+#                           NodeMetrics/PodMetrics/Table rendering (served by rk-apiserver)
 #   Tier 1 (storage binding library, zero async runtime / zero I/O):
 #     crates/rk-volume-binding shared VolumeBinding library (Track 09): PV matching, WFFC topology,
 #                           assume cache, CSI limits, VolumeAttachment naming
@@ -116,6 +120,7 @@ members = [
     "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
     "crates/rk-crd",
+    "crates/rk-metrics-api",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -204,6 +209,7 @@ default-members = [
     "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
     "crates/rk-crd",
+    "crates/rk-metrics-api",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -293,6 +299,7 @@ rk-raft-store-snapshot = { path = "crates/rk-raft-store-snapshot" }
 rk-wire = { path = "crates/rk-wire" }
 rk-ssa = { path = "crates/rk-ssa" }
 rk-crd = { path = "crates/rk-crd" }
+rk-metrics-api = { path = "crates/rk-metrics-api" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
