@@ -802,7 +802,7 @@ fn has_valid_escapes(raw: &str) -> bool {
 /// percent-escape in the key or value are dropped (never a watch intent),
 /// then the first remaining `watch` value that is not `0` / `false` routes
 /// the request as a watch (upstream `NewRequestInfo` fallback).
-fn query_routes_watch(raw: &str) -> bool {
+pub(crate) fn query_routes_watch(raw: &str) -> bool {
     raw.split('&')
         .filter(|p| !p.is_empty())
         .filter_map(|pair| {
@@ -1033,15 +1033,39 @@ where
                 if openapi && self.crds.is_some() {
                     Box::pin(self.crd_ready(false)).await?;
                 }
+                // One atomic load once loaded: no boxed readiness future
+                // on the hot discovery / OpenAPI path. A failed load is a
+                // `503`: the merged documents could otherwise present
+                // built-ins for a persisted remote takeover.
+                if openapi && self.aggregation_needs_load() {
+                    Box::pin(self.aggregation_load()).await?;
+                }
                 self.non_resource(info, req)
             }
             RequestKind::Discovery => {
                 if self.crds.is_some() {
                     Box::pin(self.crd_ready(false)).await?;
                 }
+                // Fail closed (`503`): discovery must never present the
+                // built-in resources of a group-version a persisted remote
+                // `APIService` took over because its routes did not load.
+                if self.aggregation_needs_load() {
+                    Box::pin(self.aggregation_load()).await?;
+                }
                 self.discovery(info, req)
             }
-            RequestKind::Resource => self.resource(info, req).await,
+            RequestKind::Resource => {
+                if self.aggregation.is_some() && !info.api_group.is_empty() {
+                    // Routes are loaded before any `/apis/<g>/<v>` request is
+                    // served locally, and a remotely owned group-version is
+                    // never served from local storage (`503`).
+                    if self.aggregation_needs_load() {
+                        Box::pin(self.aggregation_load()).await?;
+                    }
+                    self.aggregation_local_guard(info.api_group, info.api_version)?;
+                }
+                self.resource(info, req).await
+            }
         }
     }
 
@@ -1154,11 +1178,12 @@ where
                 return Ok(reply);
             }
         }
-        let Some(def) = registry::lookup_with(
+        let Some(def) = registry::lookup_opt(
             info.api_group,
             info.api_version,
             info.resource,
             self.crds.is_some(),
+            self.aggregation.is_some(),
         ) else {
             if self.crds.is_some() {
                 // Cold: only requests no built-in serves reach the CRD path.
@@ -1231,6 +1256,14 @@ where
             // Boxed (cold): the reply is moved, not held across the await.
             return Box::pin(self.after_crd_write(out)).await;
         }
+        let api_service_write = def.id == ResourceId::ApiServices
+            && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
+            && out.is_ok()
+            && !request_dry_run(info, req);
+        if api_service_write {
+            // Boxed (cold): routes and the discovery overlay follow at once.
+            return Box::pin(self.after_api_service_write(out)).await;
+        }
         out
     }
 
@@ -1240,6 +1273,8 @@ where
     /// retried by the next request; the CRD write itself already committed.
     async fn after_crd_write(&self, out: ApiResult<RestReply>) -> ApiResult<RestReply> {
         let _recorded = self.reconcile_crds().await;
+        // CRD group-versions get (or lose) their automanaged APIService.
+        self.kick_aggregation();
         out
     }
 

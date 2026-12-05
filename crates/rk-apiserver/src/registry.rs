@@ -65,6 +65,9 @@ pub enum ResourceId {
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
     CustomResourceDefinitions,
+    /// `apiregistration.k8s.io/v1` `apiservices` (opt-in: served only by a
+    /// pipeline built with the aggregation layer enabled, never in [`ALL`]).
+    ApiServices,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -130,6 +133,7 @@ impl ResourceDef {
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
+            ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
             _ => "",
         }
     }
@@ -390,6 +394,16 @@ def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io
     prefix = "/registry/apiextensions.k8s.io/customresourcedefinitions/", sub = SUB_STATUS,
     gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["crd", "crds"], fields = []);
 
+// ---- apiregistration.k8s.io/v1 (opt-in) -------------------------------------
+// Upstream `kube-aggregator` storage: `/registry/apiregistration.k8s.io/apiservices/<name>`;
+// no generation tracking (`apiServerStrategy` never bumps it), and no
+// unconditional update (`AllowUnconditionalUpdate() == false`: a PUT must
+// carry `metadata.resourceVersion`).
+def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "apiservice",
+    "APIService", "APIServiceList", ns = false,
+    prefix = "/registry/apiregistration.k8s.io/apiservices/", sub = SUB_STATUS, gen = false,
+    ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
+
 /// Every registered resource in discovery order.
 pub static ALL: [&ResourceDef; 35] = [
     &PODS,
@@ -459,9 +473,28 @@ pub fn lookup_with(
     resource: &str,
     crds: bool,
 ) -> Option<&'static ResourceDef> {
+    lookup_opt(group, version, resource, crds, false)
+}
+
+/// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds` and
+/// [`APISERVICES`] when `aggregation`.
+#[must_use]
+pub fn lookup_opt(
+    group: &str,
+    version: &str,
+    resource: &str,
+    crds: bool,
+    aggregation: bool,
+) -> Option<&'static ResourceDef> {
+    let is = |d: &ResourceDef| d.group == group && d.version == version && d.resource == resource;
     lookup(group, version, resource).or_else(|| {
-        let d = &CUSTOMRESOURCEDEFINITIONS;
-        (crds && d.group == group && d.version == version && d.resource == resource).then_some(d)
+        if crds && is(&CUSTOMRESOURCEDEFINITIONS) {
+            Some(&CUSTOMRESOURCEDEFINITIONS)
+        } else if aggregation && is(&APISERVICES) {
+            Some(&APISERVICES)
+        } else {
+            None
+        }
     })
 }
 
@@ -628,6 +661,10 @@ macro_rules! with_kind {
             }
             __Rid::CustomResourceDefinitions => {
                 type $K = $crate::kind::types::CustomResourceDefinition;
+                $body
+            }
+            __Rid::ApiServices => {
+                type $K = $crate::kind::types::APIService;
                 $body
             }
         }

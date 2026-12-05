@@ -32,6 +32,7 @@ use crate::registry::{self, ResourceDef};
 /// Concrete Rust types of every registered kind (the `with_kind!` targets).
 pub mod types {
     pub use rk_api_apiextensions::CustomResourceDefinition;
+    pub use rk_api_apiregistration::APIService;
     pub use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
     pub use rk_api_autoscaling::HorizontalPodAutoscaler;
     pub use rk_api_coordination::Lease;
@@ -123,6 +124,11 @@ pub trait ApiKind:
 
     /// `PrepareForCreate` beyond the generic metadata handling.
     fn prepare_for_create(&mut self) {}
+
+    /// The clock-dependent part of `PrepareForCreate` (run right after
+    /// [`Self::prepare_for_create`] with the creation time), e.g. a local
+    /// `APIService`'s `Available` condition.
+    fn stamp_create_time(&mut self, _now: rk_api_meta::Time) {}
 
     /// Main-resource `PrepareForUpdate`: carry fields the main endpoint must
     /// not change (status) over from `old`.
@@ -1833,6 +1839,49 @@ api_kind!(
             "CustomResourceDefinition marked for deletion; CustomResource deletion will begin soon",
             now,
         );
+    }
+});
+
+api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
+    defaults!(crate::aggregation::validation::set_defaults);
+    validators!(
+        crate::aggregation::validation::validate_api_service,
+        crate::aggregation::validation::validate_api_service_update
+    );
+    spec_eq!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::api_service(items, list, opts)
+    }
+    status_kind!();
+
+    /// `apiServerStrategy.PrepareForCreate`: the status is reset, and a
+    /// local `APIService` (`spec.service: null`) is immediately
+    /// `Available=True` / `Local`.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    fn stamp_create_time(&mut self, now: rk_api_meta::Time) {
+        crate::aggregation::validation::mark_local_available(self, now);
+    }
+
+    /// `apiServerStatusStrategy.PrepareForUpdate`: `spec`, labels,
+    /// annotations, finalizers and owner references are kept from the
+    /// stored object.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[
+        &["spec"],
+        &["metadata", "labels"],
+        &["metadata", "annotations"],
+        &["metadata", "finalizers"],
+        &["metadata", "ownerReferences"],
+    ]);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        crate::aggregation::validation::validate_api_service_status_update(self, old)
     }
 });
 

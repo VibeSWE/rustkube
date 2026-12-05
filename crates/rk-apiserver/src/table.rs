@@ -5,6 +5,7 @@
 //! Column names, types, formats, priorities and cell formatting mirror
 //! `k8s.io/kubernetes/pkg/printers/internalversion/printers.go` (`v1.37.3`).
 
+use rk_api_apiregistration::APIService;
 use rk_api_autoscaling::HorizontalPodAutoscaler;
 use rk_api_events::Event as EventV1;
 use rk_api_meta::{ListMeta, Table};
@@ -697,6 +698,46 @@ pub(crate) fn priority_class(
         row.push_bool(pc.global_default);
         row.push_str(&since(&pc.metadata.creation_timestamp, now));
         row.push_str(pc.preemption_policy.as_deref().unwrap_or(""));
+    })
+}
+
+// ===========================================================================
+// apiregistration.k8s.io/v1 APIService (kube-aggregator `apiservice/etcd`)
+// ===========================================================================
+
+const API_SERVICE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Service",
+        "string",
+        "The reference to the service that hosts this API endpoint.",
+    ),
+    col("Available", "string", "Whether this service is available."),
+    AGE,
+];
+
+/// Server-side `Table` for `apiregistration.k8s.io/v1` `APIService`
+/// (upstream `kube-aggregator` `printAPIService`: `Local` or
+/// `<namespace>/<name>`, the `Available` condition with its reason when not
+/// `True`, `Unknown` without one).
+pub(crate) fn api_service(
+    items: &[APIService],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, API_SERVICE_COLUMNS, opts, |a, now, row| {
+        row.push_str(&a.metadata.name);
+        match &a.spec.service {
+            Some(s) => row.push_str(&format!("{}/{}", s.namespace, s.name)),
+            None => row.push_str("Local"),
+        }
+        let available = a.status.conditions.iter().find(|c| c.type_ == "Available");
+        match available {
+            Some(c) if c.status == "True" => row.push_str("True"),
+            Some(c) => row.push_str(&format!("{} ({})", c.status, c.reason)),
+            None => row.push_str("Unknown"),
+        }
+        row.push_str(&since(&a.metadata.creation_timestamp, now));
     })
 }
 

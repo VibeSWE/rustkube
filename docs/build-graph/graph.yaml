@@ -1968,7 +1968,7 @@
   title: APIService aggregation layer
   phase: 2
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-apiserver-discovery-openapi

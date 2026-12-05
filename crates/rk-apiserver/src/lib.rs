@@ -26,6 +26,10 @@
 //! * [`node_proxy`] — upgrade-aware connect subresources (`pods/log`,
 //!   `pods/exec|attach|portforward` over WebSocket v5 / SPDY/3.1,
 //!   `pods|services|nodes/proxy`) to verified-mTLS kubelets and backends.
+//! * [`aggregation`] — opt-in `apiregistration.k8s.io/v1` `APIService`s
+//!   and the aggregation layer: availability, front-proxy mTLS proxying to
+//!   extension API servers, merged discovery / OpenAPI and the
+//!   `extension-apiserver-authentication` ConfigMap.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -40,6 +44,7 @@
 
 pub mod admission;
 pub mod aggregated;
+pub mod aggregation;
 pub mod alloc;
 pub mod auth;
 mod auth_review;
@@ -65,13 +70,18 @@ pub(crate) mod table;
 pub mod watch;
 
 pub use admission::AdmissionPlugin;
+pub use aggregation::{
+    AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders, ResolveContext,
+    ServiceResolver, StaticResolver, Target, Unavailable,
+};
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
     BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
     ImpersonationRequest,
 };
 pub use catalog::{
-    ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo, SubresourceInfo, VersionInfo,
+    ApiCatalog, CatalogSnapshot, GroupInfo, RemoteVersion, ResourceInfo, SubresourceInfo,
+    VersionInfo,
 };
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};

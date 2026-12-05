@@ -321,6 +321,9 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) rbac_sync: Arc<crate::rbac::RbacSyncState>,
     /// CustomResourceDefinitions + custom resources ([`Self::with_crds`]).
     pub(crate) crds: Option<Arc<crate::crd::CrdState<S::Watch>>>,
+    /// `apiregistration.k8s.io/v1` APIServices + the aggregation layer
+    /// ([`Self::with_aggregation`]).
+    pub(crate) aggregation: Option<Arc<crate::aggregation::AggregationState>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -440,6 +443,7 @@ impl<S: KvStore> ApiPipeline<S> {
             rbac_store: None,
             rbac_sync: Arc::new(crate::rbac::RbacSyncState::default()),
             crds: None,
+            aggregation: None,
         }
     }
 
@@ -1127,6 +1131,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         obj.prepare_for_create();
         let now = self.now();
+        obj.stamp_create_time(now);
         let uid = self.new_uid();
         let m = obj.meta_mut();
         m.creation_timestamp = now;

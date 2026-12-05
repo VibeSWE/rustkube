@@ -639,7 +639,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use rk_admission::AdmissionObject;
@@ -661,7 +661,9 @@ mod tests {
     use crate::pipeline::{ApiPipeline, WriteOpts};
     use crate::rest::RestRequest;
 
-    struct TestRbac(AuthorizerChain);
+    /// The RBAC authorizer chain as a pipeline [`Authorizer`] (shared with
+    /// the aggregation proxy tests).
+    pub(crate) struct TestRbac(pub(crate) AuthorizerChain);
 
     impl TestRbac {
         fn full<'a>(attrs: &'a AuthzAttributes<'a>) -> Attributes<'a> {

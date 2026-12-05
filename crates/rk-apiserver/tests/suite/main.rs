@@ -67,6 +67,10 @@
 //!   `services/proxy`, `nodes/proxy` through a real mTLS
 //!   `rk-kubelet-streaming` kubelet (WebSocket v5 + SPDY/3.1 tunnels,
 //!   kubelet certificate verification, exact subresource RBAC).
+//! * [`aggregation`] — `apiregistration.k8s.io/v1` `APIService`s and the
+//!   aggregation layer in front of real mTLS mock extension servers
+//!   (`sample-apiserver` + KEDA external metrics): front-proxy identity,
+//!   availability reasons, streaming proxying, merged discovery / OpenAPI.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -83,6 +87,7 @@
     missing_docs
 )]
 
+mod aggregation;
 mod common;
 mod compat;
 mod conformance;

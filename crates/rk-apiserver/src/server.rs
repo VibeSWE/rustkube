@@ -21,6 +21,10 @@
 //!   impersonation, before any body is read — to the optional
 //!   [`NodeProxy`](crate::node_proxy::NodeProxy) ([`ApiServer::with_node_proxy`]);
 //!   connections are served with HTTP/1.1 upgrade support.
+//! * Requests for a group-version a remote `APIService` serves are proxied
+//!   — after authentication and impersonation, before any body is read —
+//!   to its extension API server ([`crate::aggregation`]); a pipeline with
+//!   the aggregation layer also gets its background controller.
 //! * Discovery / OpenAPI documents answer `If-None-Match` with `304` and
 //!   carry their `ETag` / `Vary` / `Cache-Control` / `Content-Encoding`
 //!   headers ([`RestResponse::headers`](crate::rest::RestResponse)).
@@ -399,9 +403,14 @@ where
         self
     }
 
-    /// Binds `addr` and serves.
+    /// Binds `addr` and serves. With the aggregation layer, the stored
+    /// `APIService` routes are published before the listener accepts (a
+    /// failure is retried before the first request is routed).
     pub async fn bind(self, addr: SocketAddr) -> std::io::Result<ServerHandle> {
         let l = TcpListener::bind(addr).await?;
+        if self.pipeline.aggregation_needs_load() {
+            let _retried_on_first_request = Box::pin(self.pipeline.aggregation_load()).await;
+        }
         self.serve(l)
     }
 
@@ -420,6 +429,13 @@ where
             body_read_timeout: self.body_read_timeout,
             stop: stop_rx,
         });
+        if self.pipeline.aggregation_enabled() {
+            // The availability / registration controller lives as long as
+            // the server (it stops with the shutdown signal).
+            drop(tokio::spawn(
+                Arc::clone(&self.pipeline).run_aggregation_controller(shared.stop.clone()),
+            ));
+        }
         let acceptor = self.tls.map(tokio_rustls::TlsAcceptor::from);
         let task = tokio::spawn(accept_loop(
             listener,
@@ -824,6 +840,9 @@ where
     resp
 }
 
+// One linear request flow (authn → impersonation → proxies → APF → body →
+// pipeline); splitting it would only thread its locals through helpers.
+#[allow(clippy::too_many_lines)]
 async fn handle_request<S>(
     shared: &Arc<Shared<S>>,
     certs: &[Vec<u8>],
@@ -889,6 +908,32 @@ where
         }
         Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
     };
+    // Aggregated group-versions (a remote `APIService`): see `proxy_aggregated`.
+    // Routes are (re)loaded before a request is routed — at first and after
+    // a failed post-write relist. While that fails, `/apis…` requests are
+    // `503`: never routed by stale routes, never served locally (the
+    // pipeline refuses percent-encoded spellings the same way); other paths
+    // are never aggregated.
+    let mut routable = true;
+    if shared.pipeline.aggregation_needs_load() {
+        if let Err(e) = Box::pin(shared.pipeline.aggregation_load()).await {
+            if req.uri().path().starts_with("/apis") {
+                return (build(error_response(meta.accept, &e), meta.head), false);
+            }
+            routable = false;
+        }
+    }
+    let route = if routable {
+        shared.pipeline.aggregation_route(req.uri().path())
+    } else {
+        None
+    };
+    if let Some(route) = route {
+        return (
+            Box::pin(proxy_aggregated(shared, route, &identity, req, meta)).await,
+            false,
+        );
+    }
     // Long-running connect/proxy subresources bypass APF seat acquisition
     // (matching upstream Kubernetes APF longRunningRequestCheck semantics).
     if let Some(np) = &shared.node_proxy {
@@ -958,6 +1003,63 @@ where
         RestReply::Watch(w) => stream_watch(w, shared, permit),
     };
     (resp, dry_run)
+}
+
+/// Proxies a request for a remote `APIService`'s group-version to its
+/// extension API server ([`crate::aggregation::proxy`]), before any body is
+/// read. Like every API request it passes API Priority and Fairness first
+/// (classified exactly like local requests), except long-running ones —
+/// decided by the request attributes alone (watches, `proxy`, connect
+/// subresources: upstream `longRunningRequestCheck`), never by a
+/// client-supplied `Upgrade` header, so an ordinary resource request cannot
+/// bypass APF by attaching one; the seat is held until the response headers
+/// (for discovery: the whole buffered document) arrive.
+async fn proxy_aggregated<S>(
+    shared: &Arc<Shared<S>>,
+    route: Arc<crate::aggregation::Route>,
+    identity: &rk_client_api::Identity,
+    req: Request<Incoming>,
+    meta: &RequestMeta<'_>,
+) -> Response<ResBody>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let attrs =
+        match crate::aggregation::proxy::request_attrs_of(req.method().as_str(), meta.target) {
+            Ok(a) => a,
+            Err(e) => return build(error_response(meta.accept, &e), meta.head),
+        };
+    let permit = if attrs.long_running {
+        None
+    } else {
+        let apf_req = crate::rest::apf_request_info(
+            req.method().as_str(),
+            meta.method,
+            meta.target,
+            req.uri(),
+            identity,
+        );
+        match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
+            Ok(p) => Some(p),
+            Err(err) => return apf_rejected_response(&err, meta.head),
+        }
+    };
+    let stop = shared.stop.clone();
+    let mut resp = Box::pin(crate::aggregation::proxy::serve(
+        &shared.pipeline,
+        route,
+        identity,
+        &attrs,
+        req,
+        stop,
+    ))
+    .await
+    .unwrap_or_else(|e| build(error_response(meta.accept, &e), meta.head));
+    if let Some(p) = &permit {
+        p.write_http_headers(resp.headers_mut());
+    }
+    resp
 }
 
 fn stream_watch<S: KvStore>(

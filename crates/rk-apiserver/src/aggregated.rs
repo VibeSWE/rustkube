@@ -286,11 +286,15 @@ pub(crate) fn rendered(snap: &CatalogSnapshot, root: Root) -> Arc<(Artifact, Art
 }
 
 fn render(snap: &CatalogSnapshot, root: Root) -> (Artifact, Artifact) {
-    let groups: Vec<&GroupInfo> = snap.groups().iter().filter(|g| root.includes(g)).collect();
+    let groups: Vec<&GroupInfo> = snap
+        .served_groups()
+        .iter()
+        .filter(|g| root.includes(g))
+        .collect();
     // Distinct representations, distinct strong ETags (RFC 9110 §8.8.3).
     (
-        Artifact::new(render_json(&groups)),
-        Artifact::new(render_proto(&groups)),
+        Artifact::new(render_json(snap, &groups)),
+        Artifact::new(render_proto(snap, &groups)),
     )
 }
 
@@ -402,7 +406,17 @@ fn json_resource(out: &mut String, r: &ResourceInfo) {
     out.push('}');
 }
 
-fn json_group(out: &mut String, g: &GroupInfo) {
+/// `freshness` of `group/version`: `Stale` for a remote group-version
+/// whose last discovery fetch failed, `Current` otherwise.
+fn freshness(snap: &CatalogSnapshot, group: &str, version: &str) -> &'static str {
+    if snap.is_stale(group, version) {
+        "Stale"
+    } else {
+        "Current"
+    }
+}
+
+fn json_group(out: &mut String, snap: &CatalogSnapshot, g: &GroupInfo) {
     out.push_str("{\"metadata\":{");
     if !g.name.is_empty() {
         out.push_str("\"name\":");
@@ -425,12 +439,14 @@ fn json_group(out: &mut String, g: &GroupInfo) {
             }
             out.push(']');
         }
-        out.push_str(",\"freshness\":\"Current\"}");
+        out.push_str(",\"freshness\":\"");
+        out.push_str(freshness(snap, &g.name, &v.version));
+        out.push_str("\"}");
     }
     out.push_str("]}");
 }
 
-fn render_json(groups: &[&GroupInfo]) -> Vec<u8> {
+fn render_json(snap: &CatalogSnapshot, groups: &[&GroupInfo]) -> Vec<u8> {
     let mut out = String::with_capacity(16 * 1024);
     out.push_str(
         "{\"kind\":\"APIGroupDiscoveryList\",\"apiVersion\":\"apidiscovery.k8s.io/v2\",\"metadata\":{},\"items\":[",
@@ -439,7 +455,7 @@ fn render_json(groups: &[&GroupInfo]) -> Vec<u8> {
         if i > 0 {
             out.push(',');
         }
-        json_group(&mut out, g);
+        json_group(&mut out, snap, g);
     }
     out.push_str("]}");
     out.into_bytes()
@@ -496,7 +512,7 @@ fn proto_resource(out: &mut Vec<u8>, r: &ResourceInfo) {
     end_nested(out, at);
 }
 
-fn proto_group(out: &mut Vec<u8>, g: &GroupInfo) {
+fn proto_group(out: &mut Vec<u8>, snap: &CatalogSnapshot, g: &GroupInfo) {
     put_key(out, 2, WT_LEN);
     let at = begin_nested(out);
     put_key(out, 1, WT_LEN);
@@ -515,13 +531,13 @@ fn proto_group(out: &mut Vec<u8>, g: &GroupInfo) {
         for r in &v.resources {
             proto_resource(out, r);
         }
-        pstr(out, 3, "Current");
+        pstr(out, 3, freshness(snap, &g.name, &v.version));
         end_nested(out, va);
     }
     end_nested(out, at);
 }
 
-fn render_proto(groups: &[&GroupInfo]) -> Vec<u8> {
+fn render_proto(snap: &CatalogSnapshot, groups: &[&GroupInfo]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 * 1024);
     out.extend_from_slice(&MAGIC);
     // runtime.Unknown.typeMeta
@@ -541,7 +557,7 @@ fn render_proto(groups: &[&GroupInfo]) -> Vec<u8> {
     ));
     end_nested(&mut out, lm);
     for g in groups {
-        proto_group(&mut out, g);
+        proto_group(&mut out, snap, g);
     }
     end_nested(&mut out, raw);
     // contentEncoding, contentType

@@ -118,13 +118,18 @@ fn built_in_reads_allocate_no_dispatch_future() {
     for api in [
         ApiPipeline::new(MvccCacher::new()),
         ApiPipeline::new(MvccCacher::new()).with_crds(),
+        // Aggregation enabled with no remote `APIService`: after the first
+        // (lazy) route load, built-in reads pay one atomic load — never a
+        // boxed readiness / routing future.
+        ApiPipeline::new(MvccCacher::new())
+            .with_aggregation(rk_apiserver::AggregationConfig::generate("").unwrap()),
     ] {
         let cm =
             br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c"},"data":{"k":"v"}}"#;
         let cms = "/api/v1/namespaces/default/configmaps";
         assert_eq!(request(&api, &id, Method::Post, cms, cm), 201);
         let one = "/api/v1/namespaces/default/configmaps/c";
-        // Warm-up (lazy CRD load, caches).
+        // Warm-up (lazy CRD load, lazy aggregation route load, caches).
         assert_eq!(request(&api, &id, Method::Get, one, &[]), 200);
         assert_eq!(request(&api, &id, Method::Get, cms, &[]), 200);
         for (target, max) in [(one, MAX_GET_ALLOCS), (cms, MAX_LIST_ALLOCS)] {
@@ -140,4 +145,32 @@ fn built_in_reads_allocate_no_dispatch_future() {
             "GET {target}: {n} allocations (largest {largest} B) > ({max}, {MAX_SINGLE_ALLOC_BYTES} B) — a boxed dispatch future? {seen:?}"
         );
     }
+}
+
+/// Built-in discovery with the aggregation layer enabled (and no remote
+/// `APIService`) allocates exactly what it does without the layer: once
+/// routes are loaded, the readiness check is one atomic load — no boxed
+/// readiness future per request.
+#[test]
+fn aggregation_adds_no_allocation_to_built_in_discovery() {
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let mut counts = Vec::new();
+    for api in [
+        ApiPipeline::new(MvccCacher::new()),
+        ApiPipeline::new(MvccCacher::new())
+            .with_aggregation(rk_apiserver::AggregationConfig::generate("").unwrap()),
+    ] {
+        let target = "/apis/apps/v1";
+        // Warm-up (lazy route load, rendered discovery caches).
+        assert_eq!(request(&api, &id, Method::Get, target, &[]), 200);
+        assert_eq!(request(&api, &id, Method::Get, target, &[]), 200);
+        let (n, largest) = profile(|| {
+            assert_eq!(request(&api, &id, Method::Get, target, &[]), 200);
+        });
+        counts.push((n, largest));
+    }
+    assert!(
+        counts[1].0 <= counts[0].0,
+        "aggregation-enabled discovery allocates more than built-in: {counts:?}"
+    );
 }
