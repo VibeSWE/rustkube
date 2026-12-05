@@ -721,6 +721,11 @@ impl WatchCursor for MvccWatch {
         self.flags & MORE_IN_REV != 0
     }
 
+    /// Set (`Release`, under the slot mutex) by [`crate::MvccCacher::close_watches`].
+    fn is_closed(&self) -> bool {
+        self.slot.closed.load(Ordering::Acquire)
+    }
+
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         loop {
             // Close and overflow are terminal and checked before *any* delivery

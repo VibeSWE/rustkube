@@ -791,6 +791,10 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
         self.inner.current_revision()
     }
 
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+
     fn compacted_revision(&self) -> Revision {
         self.inner.compacted_revision()
     }
@@ -950,6 +954,10 @@ impl<W: WatchCursor> WatchCursor for EncryptedWatch<W> {
     /// re-delivered unchanged), so its end-of-revision signal applies as is.
     fn rev_has_more(&self) -> bool {
         self.inner.rev_has_more()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
     }
 }
 

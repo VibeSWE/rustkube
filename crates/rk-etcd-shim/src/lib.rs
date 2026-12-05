@@ -15,6 +15,7 @@
 pub mod backend;
 pub mod client;
 pub mod error;
+pub mod ha;
 pub mod lease;
 pub mod proto;
 pub mod range;
@@ -31,11 +32,12 @@ use tokio::net::TcpListener;
 
 pub use backend::{ETCD_SERVER_VERSION, ETCD_STORAGE_VERSION, EtcdBackend, ShimConfig};
 pub use client::EtcdClient;
+pub use ha::{ClusterMemberInfo, DelayBlockStore, HaClusterHook};
 #[cfg(unix)]
 pub use service::serve_on_unix_path;
 pub use service::{
     ListenerGuard, SHUTDOWN_DRAIN_DEADLINE, ServerEndpoint, ServerHandle, build_grpc_routes,
-    serve_on_listener,
+    serve_on_listener, serve_on_listener_with_cluster,
 };
 
 /// High-level entry point for launching an etcd v3 shim over any [`KvStore`].
@@ -73,6 +75,16 @@ impl<S: KvStore> EtcdShim<S> {
         listener: TcpListener,
     ) -> std::io::Result<(Arc<EtcdBackend<S>>, ServerHandle)> {
         serve_on_listener(self.store, self.config, listener)
+    }
+
+    /// Serve on an already-bound [`TcpListener`] with live HA cluster metadata and
+    /// follower-to-leader write forwarding.
+    pub fn serve_on_with_cluster(
+        self,
+        listener: TcpListener,
+        cluster: Arc<HaClusterHook>,
+    ) -> std::io::Result<(Arc<EtcdBackend<S>>, ServerHandle)> {
+        serve_on_listener_with_cluster(self.store, self.config, cluster, listener)
     }
 
     /// Bind a Unix-domain socket at `path` and serve on it (a live socket or a

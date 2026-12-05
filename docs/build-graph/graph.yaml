@@ -2084,7 +2084,7 @@
   title: etcd robustness suite (Kubernetes traffic) against 3-voter RustKube storage
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-ha
   - rk-etcd-shim

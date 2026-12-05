@@ -1009,7 +1009,10 @@ async fn maintenance_cluster_and_http_health_version_endpoints() {
 
     let h1 = client.hash(HashRequest {}).await.unwrap();
     let hkv = client.hash_kv(HashKvRequest { revision: 0 }).await.unwrap();
-    assert_eq!(h1.hash, hkv.hash);
+    // `HashKV` covers the retained MVCC history (superseded versions and
+    // tombstones), not just the live keyspace `Hash` digests: stable per revision.
+    let again = client.hash_kv(HashKvRequest { revision: 0 }).await.unwrap();
+    assert_eq!(hkv.hash, again.hash);
     assert_eq!(hkv.hash_revision, h1.header.unwrap().revision);
 
     let _ = client.defragment(DefragmentRequest {}).await.unwrap();
@@ -1020,6 +1023,17 @@ async fn maintenance_cluster_and_http_health_version_endpoints() {
         .unwrap();
     assert_eq!(members.members.len(), 1);
     assert_eq!(members.members[0].client_urls, vec![handle.endpoint_url()]);
+
+    let health = client
+        .health_check(rk_etcd_shim::proto::grpc_health_v1::HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        health.status,
+        rk_etcd_shim::proto::grpc_health_v1::health_check_response::ServingStatus::Serving as i32
+    );
 
     // HTTP/1.1 GET /health, /version, /livez, /readyz on the SAME port!
     for (path, content_type, needle) in [
@@ -2617,6 +2631,39 @@ async fn watch_compacted_revision(client: &mut EtcdClient, start_revision: i64) 
     canceled.compact_revision
 }
 
+/// Regression test for etcd v3.7 parity (`v3rpc/watch.go:270`): a watch with a
+/// negative `start_revision` (such as `-60`, exercised by etcd robustness K8s traffic)
+/// MUST be rejected immediately with `watch_id = -1`, `created = true`,
+/// `canceled = true`, and `cancel_reason = MSG_COMPACTED` instead of silently
+/// starting a live watch from `head + 1`.
+#[tokio::test]
+async fn watch_negative_start_revision_rejected_as_compacted() {
+    let (mut client, handle) = start_default_server().await;
+    let _ = put_rev(&mut client, "/registry/pods/a", "v1").await;
+
+    let (wtx, wrx) = mpsc::channel(4);
+    let mut stream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/registry/pods/".to_vec(),
+            range_end: b"/registry/pods0".to_vec(),
+            start_revision: -60,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let resp = next_watch_response(&mut stream).await;
+    assert_eq!(resp.watch_id, -1);
+    assert!(resp.created);
+    assert!(resp.canceled);
+    assert_eq!(resp.cancel_reason, rk_etcd_shim::error::MSG_COMPACTED);
+    assert!(resp.events.is_empty());
+
+    drop(wtx);
+    handle.shutdown().await;
+}
+
 async fn put_rev(client: &mut EtcdClient, key: &str, value: &str) -> i64 {
     client
         .put(PutRequest {
@@ -3918,4 +3965,669 @@ async fn shutdown_ends_open_streams_and_drains_within_deadline() {
         "keep-alive stream must end: {k:?}"
     );
     drop(ktx);
+}
+
+// ------------------------------------------------- R2: fenced writes, HashKV, HA leases
+
+/// A [`KvStore`](rk_store_api::KvStore) over [`MvccCacher`] that commits an injected
+/// foreign write (as another HA member's leader would) immediately before the next
+/// `batch_txn` reaches the inner store, i.e. strictly after the shim planned it.
+struct RacyStore {
+    inner: Arc<MvccCacher>,
+    inject: std::sync::Mutex<Option<Vec<rk_store_api::BatchOp>>>,
+    batches: std::sync::atomic::AtomicUsize,
+    /// Revisions by which `watch_progress_revision` trails the head: models a write
+    /// whose events were fanned out (and delivered) before its watermark published.
+    progress_lag: std::sync::atomic::AtomicU64,
+}
+
+impl RacyStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(MvccCacher::new()),
+            inject: std::sync::Mutex::new(None),
+            batches: std::sync::atomic::AtomicUsize::new(0),
+            progress_lag: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn race_next_batch_with(&self, ops: Vec<rk_store_api::BatchOp>) {
+        *self.inject.lock().expect("inject lock") = Some(ops);
+    }
+
+    fn injected(&self) -> bool {
+        self.inject.lock().expect("inject lock").is_none()
+    }
+}
+
+impl rk_store_api::KvStore for RacyStore {
+    type Watch = <MvccCacher as rk_store_api::KvStore>::Watch;
+
+    fn current_revision(&self) -> rk_store_api::Revision {
+        self.inner.current_revision()
+    }
+    fn watch_progress_revision(&self) -> rk_store_api::Revision {
+        let lag = self.progress_lag.load(std::sync::atomic::Ordering::SeqCst);
+        rk_store_api::Revision(
+            self.inner
+                .watch_progress_revision()
+                .get()
+                .saturating_sub(lag),
+        )
+    }
+    fn compacted_revision(&self) -> rk_store_api::Revision {
+        self.inner.compacted_revision()
+    }
+    fn read_index(
+        &self,
+    ) -> impl Future<Output = Result<rk_store_api::Revision, rk_store_api::StoreError>> + Send {
+        self.inner.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<rk_store_api::Revision>,
+    ) -> impl Future<
+        Output = Result<
+            (Option<rk_store_api::KvEntry>, rk_store_api::Revision),
+            rk_store_api::StoreError,
+        >,
+    > + Send {
+        self.inner.get(key, at)
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<rk_store_api::Revision>,
+    ) -> impl Future<Output = Result<rk_store_api::ListPage, rk_store_api::StoreError>> + Send {
+        self.inner.list_page(prefix, start_after, limit, at)
+    }
+    fn txn(
+        &self,
+        req: rk_store_api::TxnRequest,
+    ) -> impl Future<Output = Result<rk_store_api::TxnOutcome, rk_store_api::StoreError>> + Send
+    {
+        self.inner.txn(req)
+    }
+    async fn batch_txn(
+        &self,
+        req: rk_store_api::BatchTxnRequest,
+    ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+        self.batches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let foreign = self.inject.lock().expect("inject lock").take();
+        if let Some(ops) = foreign {
+            self.inner
+                .batch_txn(rk_store_api::BatchTxnRequest::new(ops))
+                .await
+                .expect("foreign write commits");
+        }
+        self.inner.batch_txn(req).await
+    }
+    fn compact(
+        &self,
+        rev: rk_store_api::Revision,
+    ) -> impl Future<Output = Result<rk_store_api::Revision, rk_store_api::StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+    fn subscribe(
+        &self,
+        prefix: &[u8],
+        from_rev: rk_store_api::Revision,
+    ) -> Result<Self::Watch, rk_store_api::StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+async fn serve_racy() -> (Arc<RacyStore>, EtcdClient, ServerHandle) {
+    let store = Arc::new(RacyStore::new());
+    let (_backend, handle) = EtcdShim::new(Arc::clone(&store), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .expect("bind racy shim");
+    let client = EtcdClient::connect(handle.endpoint_url())
+        .await
+        .expect("connect racy shim");
+    (store, client, handle)
+}
+
+async fn get_value(client: &mut EtcdClient, key: &str) -> Option<Vec<u8>> {
+    let resp = client
+        .range(RangeRequest {
+            key: key.as_bytes().to_vec(),
+            ..Default::default()
+        })
+        .await
+        .expect("range");
+    resp.kvs.into_iter().next().map(|kv| kv.value)
+}
+
+/// P1-1: `if x = 0 then put y` planned at a snapshot where `x = 0`, while `x = 1`
+/// commits between the plan and the commit. The head fence must reject the stale plan
+/// and re-evaluate the compare: the txn takes the failure branch and `y` is never
+/// written (without the fence the shim committed `y` after observing a stale `x`).
+#[tokio::test]
+async fn txn_compare_is_fenced_against_a_write_racing_the_plan() {
+    let (store, mut client, handle) = serve_racy().await;
+    put_rev(&mut client, "/race/x", "0").await;
+
+    store.race_next_batch_with(vec![rk_store_api::BatchOp::put(&b"/race/x"[..], &b"1"[..])]);
+    let resp = client
+        .txn(TxnRequest {
+            compare: vec![Compare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Value as i32,
+                key: b"/race/x".to_vec(),
+                target_union: Some(TargetUnion::Value(b"0".to_vec())),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(OpReq::RequestPut(PutRequest {
+                    key: b"/race/y".to_vec(),
+                    value: b"y".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![RequestOp {
+                request: Some(OpReq::RequestRange(RangeRequest {
+                    key: b"/race/x".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(store.injected(), "the racing write was committed");
+    assert!(
+        !resp.succeeded,
+        "compare `x = 0` must be re-evaluated after the racing `x = 1`"
+    );
+    match resp.responses.first().and_then(|r| r.response.as_ref()) {
+        Some(OpResp::ResponseRange(r)) => {
+            assert_eq!(
+                r.kvs.first().map(|kv| kv.value.clone()),
+                Some(b"1".to_vec())
+            );
+        }
+        other => panic!("expected the failure-branch range, got {other:?}"),
+    }
+    assert_eq!(
+        get_value(&mut client, "/race/y").await,
+        None,
+        "y must not exist"
+    );
+    assert_eq!(get_value(&mut client, "/race/x").await, Some(b"1".to_vec()));
+    handle.shutdown().await;
+}
+
+/// P1-1: `DeleteRange [/r/, /r0)` planned when only `/r/a` exists, while `/r/b` is
+/// inserted between the plan and the commit. The fenced delete re-plans: both keys go,
+/// `deleted == 2`, and the range is empty afterwards.
+#[tokio::test]
+async fn delete_range_is_fenced_against_an_insert_racing_the_plan() {
+    let (store, mut client, handle) = serve_racy().await;
+    put_rev(&mut client, "/r/a", "a").await;
+
+    store.race_next_batch_with(vec![rk_store_api::BatchOp::put(&b"/r/b"[..], &b"b"[..])]);
+    let resp = client
+        .delete_range(DeleteRangeRequest {
+            key: b"/r/".to_vec(),
+            range_end: b"/r0".to_vec(),
+            prev_kv: true,
+        })
+        .await
+        .unwrap();
+    assert!(store.injected(), "the racing insert was committed");
+    assert!(
+        store.batches.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the stale plan must be re-planned"
+    );
+    assert_eq!(resp.deleted, 2, "the delete linearizes after the insert");
+    let mut keys: Vec<_> = resp.prev_kvs.iter().map(|kv| kv.key.clone()).collect();
+    keys.sort();
+    assert_eq!(keys, vec![b"/r/a".to_vec(), b"/r/b".to_vec()]);
+    let left = client
+        .range(RangeRequest {
+            key: b"/r/".to_vec(),
+            range_end: b"/r0".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(left.count, 0, "range must be empty: {:?}", left.kvs);
+    handle.shutdown().await;
+}
+
+async fn hash_at(client: &mut EtcdClient, revision: i64) -> (u32, i64, i64) {
+    let r = client
+        .hash_kv(HashKvRequest { revision })
+        .await
+        .expect("HashKV");
+    (r.hash, r.compact_revision, r.hash_revision)
+}
+
+/// P1-6: records are length-prefixed (`a`=`bc` never collides with `ab`=`c`), the hash
+/// covers superseded versions (two histories converging on the same live state hash
+/// differently), and identical histories hash identically.
+#[tokio::test]
+async fn hash_kv_frames_records_and_covers_superseded_history() {
+    let (mut c1, h1) = start_default_server().await;
+    let (mut c2, h2) = start_default_server().await;
+    let (mut c3, h3) = start_default_server().await;
+
+    let r1 = put_rev(&mut c1, "a", "bc").await;
+    let r2 = put_rev(&mut c2, "ab", "c").await;
+    assert_eq!(r1, r2);
+    assert_ne!(
+        hash_at(&mut c1, r1).await.0,
+        hash_at(&mut c2, r2).await.0,
+        "`a`=`bc` and `ab`=`c` must not collide"
+    );
+
+    // c3 replays c1's exact history; c4 reaches the same live state (`k`=`v2`,
+    // version 2, same create/mod revisions) through a different superseded value.
+    let (mut c4, h4) = start_default_server().await;
+    put_rev(&mut c3, "a", "bc").await;
+    put_rev(&mut c4, "a", "bc").await;
+    for (c, first) in [(&mut c1, "v1"), (&mut c3, "v1"), (&mut c4, "other")] {
+        put_rev(c, "k", first).await;
+        put_rev(c, "k", "v2").await;
+    }
+    let (hash1, compact1, at1) = hash_at(&mut c1, 0).await;
+    let (hash3, compact3, at3) = hash_at(&mut c3, 0).await;
+    let (hash4, compact4, at4) = hash_at(&mut c4, 0).await;
+    assert_eq!((at1, compact1), (at3, compact3));
+    assert_eq!((at1, compact1), (at4, compact4));
+    assert_eq!(hash1, hash3, "identical histories hash identically");
+    let live1 = c1.hash(HashRequest {}).await.unwrap().hash;
+    let live4 = c4.hash(HashRequest {}).await.unwrap().hash;
+    assert_eq!(live1, live4, "same live state");
+    assert_ne!(hash1, hash4, "HashKV must cover superseded revisions");
+
+    for h in [h1, h2, h3, h4] {
+        h.shutdown().await;
+    }
+}
+
+/// P1-6: `compact_revision` is the member's effective floor: the explicit `Compact`
+/// watermark, or the implicit floor of a store whose retained history is shorter.
+#[tokio::test]
+async fn hash_kv_reports_the_effective_compaction_floor() {
+    let (mut client, handle) = start_default_server().await;
+    let mut revs = Vec::new();
+    for i in 0..4 {
+        revs.push(put_rev(&mut client, "/h/k", &format!("v{i}")).await);
+    }
+    let (_, before, _) = hash_at(&mut client, 0).await;
+    assert!(before < revs[0], "nothing compacted yet: {before}");
+    client
+        .compact(CompactionRequest {
+            revision: revs[2],
+            physical: true,
+        })
+        .await
+        .unwrap();
+    let (_, floor, at) = hash_at(&mut client, 0).await;
+    assert_eq!((floor, at), (revs[2], revs[3]));
+    let (_, floor_at_target, at) = hash_at(&mut client, revs[2]).await;
+    assert_eq!((floor_at_target, at), (revs[2], revs[2]));
+    let err = client
+        .hash_kv(HashKvRequest { revision: revs[1] })
+        .await
+        .unwrap_err();
+    assert!(err.message().contains(MSG_COMPACTED), "{err:?}");
+    handle.shutdown().await;
+
+    // Implicit floor: the ring retains only the last two revisions.
+    let store = Arc::new(MvccCacher::with_config(MvccConfig {
+        ring_max_events: 2,
+        ..MvccConfig::default()
+    }));
+    let (backend, handle) = EtcdShim::new(Arc::clone(&store), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .unwrap();
+    let mut client = EtcdClient::connect(handle.endpoint_url()).await.unwrap();
+    let mut revs = Vec::new();
+    for i in 0..4 {
+        revs.push(put_rev(&mut client, &format!("/imp/{i}"), "v").await);
+    }
+    let floor = backend.effective_compact_rev() as i64;
+    assert_eq!(floor, revs[2]);
+    let (_, reported, at) = hash_at(&mut client, 0).await;
+    assert_eq!(
+        (reported, at),
+        (floor, revs[3]),
+        "HashKV must report the implicit floor it actually hashed from"
+    );
+    handle.shutdown().await;
+}
+
+/// In-process Raft transport: delivers each message to the addressed replica's inbound
+/// callback (which never blocks; a full queue drops, as Raft tolerates).
+#[derive(Clone, Default)]
+struct LoopbackRaft(
+    Arc<std::sync::Mutex<std::collections::BTreeMap<u64, rk_raft_store::ha::tls::Inbound>>>,
+);
+
+impl rk_raft_store::ha::RaftTransport for LoopbackRaft {
+    fn send(&self, msg: rk_raft_store::ha::Message) {
+        let to = self.0.lock().expect("routes lock").get(&msg.to).cloned();
+        if let Some(deliver) = to {
+            deliver(msg);
+        }
+    }
+}
+
+/// P1-7: leases are not replicated in `--backend=raft-ha`, so every lease RPC and every
+/// write that attaches a lease is refused with `Unimplemented` on followers and on the
+/// leader alike, while plain writes keep working (forwarded from a follower).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_ha_rejects_lease_rpcs_and_leased_writes_on_every_member() {
+    use rk_etcd_shim::backend::MSG_HA_LEASES_UNSUPPORTED;
+    use rk_raft_store::ha::{HaConfig, HaRaftStore, HaStoreConfig, Role};
+
+    const CLUSTER: u64 = 0x1ea5e;
+    let voters = [1u64, 2, 3];
+    let net = LoopbackRaft::default();
+    let mut listeners = Vec::new();
+    for _ in voters {
+        listeners.push(
+            tokio::net::TcpListener::bind(loopback_ephemeral())
+                .await
+                .unwrap(),
+        );
+    }
+    let members: Vec<rk_etcd_shim::ClusterMemberInfo> = voters
+        .iter()
+        .zip(&listeners)
+        .map(|(&id, l)| rk_etcd_shim::ClusterMemberInfo {
+            member_id: 0xE7C0_0000 + id,
+            node_id: id,
+            name: format!("m{id}"),
+            peer_urls: vec![format!("http://127.0.0.1:{}", 40_000 + id)],
+            client_urls: vec![format!("http://{}", l.local_addr().unwrap())],
+        })
+        .collect();
+
+    let mut stores = Vec::new();
+    for &id in &voters {
+        let mut ha = HaConfig::new(CLUSTER, id, &voters);
+        ha.node.seed = 0x5EED ^ id;
+        let mut cfg = HaStoreConfig::new(ha);
+        cfg.tick = Duration::from_millis(10);
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 1 << 20,
+            slots: 8,
+        })
+        .unwrap();
+        let routes = net.clone();
+        let store = HaRaftStore::open(
+            cfg,
+            wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            move |inbound| {
+                routes.0.lock().unwrap().insert(id, inbound);
+                Ok(routes)
+            },
+        )
+        .unwrap();
+        stores.push(Arc::new(store));
+    }
+
+    let mut clients = Vec::new();
+    let mut handles = Vec::new();
+    let mut hooks = Vec::new();
+    for ((store, listener), m) in stores.iter().zip(listeners).zip(&members) {
+        let hook = Arc::new(rk_etcd_shim::HaClusterHook::new(
+            Arc::clone(store),
+            m.member_id,
+            members.clone(),
+        ));
+        let cfg = ShimConfig {
+            member_id: m.member_id,
+            member_name: m.name.clone(),
+            advertise_client_urls: m.client_urls.clone(),
+            ..ShimConfig::default()
+        };
+        let (_backend, handle) = EtcdShim::new(Arc::clone(store), cfg)
+            .serve_on_with_cluster(listener, Arc::clone(&hook))
+            .unwrap();
+        clients.push(EtcdClient::connect(handle.endpoint_url()).await.unwrap());
+        handles.push(handle);
+        hooks.push(hook);
+    }
+
+    let leader = hooks[0]
+        .resolve_leader_node(Duration::from_secs(20))
+        .await
+        .expect("leader elected");
+    let leader_idx = voters.iter().position(|&v| v == leader).unwrap();
+    let follower_idx = (leader_idx + 1) % voters.len();
+    let follower = &stores[follower_idx];
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = {
+            let s = Arc::clone(follower);
+            tokio::task::spawn_blocking(move || s.status())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        if st.role == Role::Follower && st.leader == leader {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "follower never saw the leader"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Plain writes still work from the follower (forwarded to the leader).
+    let rev = put_rev(&mut clients[follower_idx], "/ha/plain", "v").await;
+    assert!(rev > 0);
+
+    for idx in [follower_idx, leader_idx] {
+        let c = &mut clients[idx];
+        let expect_unimplemented = |what: &str, status: Box<tonic::Status>| {
+            assert_eq!(
+                status.code(),
+                Code::Unimplemented,
+                "{what} on member {idx}: {status:?}"
+            );
+            assert!(
+                status.message().contains(MSG_HA_LEASES_UNSUPPORTED),
+                "{status:?}"
+            );
+        };
+        let err = c
+            .lease_grant(LeaseGrantRequest { ttl: 30, id: 0 })
+            .await
+            .unwrap_err();
+        expect_unimplemented("LeaseGrant", err);
+        let err = c
+            .lease_revoke(LeaseRevokeRequest { id: 7 })
+            .await
+            .unwrap_err();
+        expect_unimplemented("LeaseRevoke", err);
+        let err = c
+            .lease_time_to_live(LeaseTimeToLiveRequest { id: 7, keys: false })
+            .await
+            .unwrap_err();
+        expect_unimplemented("LeaseTimeToLive", err);
+        let err = c.lease_leases(LeaseLeasesRequest {}).await.unwrap_err();
+        expect_unimplemented("LeaseLeases", err);
+        let err = c
+            .put(PutRequest {
+                key: b"/ha/leased".to_vec(),
+                value: b"v".to_vec(),
+                lease: 7,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        expect_unimplemented("Put with lease", err);
+        let err = c
+            .txn(TxnRequest {
+                success: vec![RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/ha/leased".to_vec(),
+                        value: b"v".to_vec(),
+                        lease: 7,
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        expect_unimplemented("Txn put with lease", err);
+        assert_eq!(get_value(c, "/ha/leased").await, None);
+    }
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(clients);
+    drop(hooks);
+    for s in stores {
+        tokio::task::spawn_blocking(move || s.shutdown())
+            .await
+            .unwrap();
+    }
+}
+
+/// A watch resumed at `R + 1` on a member whose head is still below `R` (clientv3
+/// resumes after a bookmark at `R` from another member) must never receive a progress
+/// notification below `R`: neither the periodic one nor a stream-wide
+/// `ProgressRequest` broadcast may regress the client's bookmark. Once the member
+/// catches up, events and notifications flow at or above the start revision.
+#[tokio::test]
+async fn progress_never_regresses_below_a_resumed_watch_start_revision() {
+    let (mut client, handle) = start_default_server().await;
+    let head = put_rev(&mut client, "/resume/a", "v").await;
+    let start = head + 4;
+
+    let (wtx, wrx) = mpsc::channel(8);
+    let mut stream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/resume/".to_vec(),
+            range_end: b"/resume0".to_vec(),
+            start_revision: start,
+            progress_notify: true,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created = next_watch_response(&mut stream).await;
+    assert!(created.created && !created.canceled, "{created:?}");
+
+    // Periodic notifications (120 ms) and an explicit stream-wide request while the
+    // member is 3 revisions behind the watch's start.
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+    })
+    .await
+    .unwrap();
+    let quiet = timeout(Duration::from_millis(600), stream.message()).await;
+    assert!(
+        quiet.is_err(),
+        "no notification may advertise a revision below {}: {quiet:?}",
+        start - 1
+    );
+
+    // Catch up to the start revision: the first event is delivered, and every later
+    // notification is at or above it.
+    for i in 0..4 {
+        put_rev(&mut client, &format!("/resume/k{i}"), "v").await;
+    }
+    let mut saw_event = false;
+    while !saw_event {
+        let resp = next_watch_response(&mut stream).await;
+        let rev = resp.header.as_ref().unwrap().revision;
+        assert!(rev >= start - 1, "regressed to {rev} (< {})", start - 1);
+        for ev in &resp.events {
+            assert!(ev.kv.as_ref().unwrap().mod_revision >= start);
+            saw_event = true;
+        }
+    }
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+    })
+    .await
+    .unwrap();
+    let resp = next_watch_response(&mut stream).await;
+    assert!(resp.events.is_empty());
+    assert!(
+        resp.header.unwrap().revision >= start,
+        "progress after catch-up"
+    );
+    handle.shutdown().await;
+}
+
+/// A stream-wide `ProgressRequest` sampled while the watermark still trails an event
+/// a watcher already put on the stream must not broadcast a bookmark below it: the
+/// barrier is raised to the highest revision any watcher emitted (all watchers flush
+/// to it while paused), so the broadcast follows every substream's events. The raised
+/// target is only broadcast once the store's fan-out watermark covers it (every
+/// cursor then holds that revision's events), so it is withheld while the lag lasts.
+#[tokio::test]
+async fn stream_progress_never_trails_events_already_sent() {
+    let (store, mut client, handle) = serve_racy().await;
+    put_rev(&mut client, "/bm/a", "v").await;
+    let (wtx, mut stream) = open_watch(&mut client, b"/bm/", b"/bm0", 0).await;
+    let (wtx2, mut other) = open_watch(&mut client, b"/other/", b"/other0", 0).await;
+
+    let rev = put_rev(&mut client, "/bm/b", "v").await;
+    let ev = next_watch_response(&mut stream).await;
+    assert_eq!(ev.events.len(), 1);
+    assert_eq!(ev.events[0].kv.as_ref().unwrap().mod_revision, rev);
+
+    // The watermark now trails the delivered event by one revision.
+    store
+        .progress_lag
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+    })
+    .await
+    .unwrap();
+    // Fan-out of `rev` is still "in flight": no broadcast at `rev` yet.
+    let early = timeout(Duration::from_millis(150), stream.message()).await;
+    assert!(
+        early.is_err(),
+        "bookmark before the fan-out watermark: {early:?}"
+    );
+    store
+        .progress_lag
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let progress = next_watch_response(&mut stream).await;
+    assert!(
+        progress.events.is_empty() && progress.watch_id == -1,
+        "{progress:?}"
+    );
+    assert!(
+        progress.header.unwrap().revision >= rev,
+        "stream-wide bookmark below an event already sent on the stream"
+    );
+    // A second stream (own watcher, nothing delivered) gets the plain barrier.
+    store
+        .progress_lag
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    wtx2.send(WatchRequest {
+        request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+    })
+    .await
+    .unwrap();
+    let p2 = next_watch_response(&mut other).await;
+    assert_eq!(p2.header.unwrap().revision, rev - 1);
+    handle.shutdown().await;
 }

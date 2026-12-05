@@ -1,0 +1,10 @@
+{
+  "etcd_robustness": {
+    "repo": "https://github.com/etcd-io/etcd",
+    "commit": "ba12fade988899cbf8e708feb38d23b0954f4587",
+    "archive_url": "https://github.com/etcd-io/etcd/archive/ba12fade988899cbf8e708feb38d23b0954f4587.tar.gz",
+    "archive_sha256": "4cbcafbf8f879a570117ef15fc231ae16b69186bb495e5fa4aa13b02cd17a8f9",
+    "extracted_dir": "etcd-ba12fade988899cbf8e708feb38d23b0954f4587",
+    "min_go_version": "1.27"
+  }
+}

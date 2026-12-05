@@ -462,20 +462,52 @@ impl BatchOp {
 /// `Err(StoreError::Conflict { current })`: zero mutations, no revision bump.
 /// When a key appears more than once in `ops`, each occurrence's `expect` is
 /// still checked against the pre-batch snapshot (not against earlier ops).
+///
+/// [`Self::expect_head`] is a whole-store revision fence: when `Some(h)`, the batch
+/// applies only if the store's pre-batch head revision (in a replicated store: the
+/// leader's tentative head, i.e. including every entry proposed before it) is exactly
+/// `h`; otherwise it fails with `Err(StoreError::Conflict { current: Some(head) })`
+/// before any per-op precondition or the no-op fast path, applying zero mutations.
+/// A caller that evaluated arbitrary reads (multi-key compares, range scans) at
+/// snapshot `h` thereby commits strictly serializably at `h + 1`: no write it did
+/// not observe can be ordered between its reads and its mutations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchTxnRequest {
     /// Ordered mutations to apply atomically at a single revision.
     pub ops: Vec<BatchOp>,
     /// Which values (`prev`/`current`) to materialize per operation.
     pub return_flags: TxnReturnFlags,
+    /// Optional whole-store head-revision fence (see the type docs).
+    pub expect_head: Option<Revision>,
 }
 
 impl BatchTxnRequest {
-    /// Construct a batch request with default return flags.
+    /// Construct a batch request with default return flags and no head fence.
     pub fn new(ops: Vec<BatchOp>) -> Self {
         BatchTxnRequest {
             ops,
             return_flags: TxnReturnFlags::default(),
+            expect_head: None,
+        }
+    }
+
+    /// Fence the batch on the store's pre-batch head revision (see the type docs).
+    pub fn with_expect_head(mut self, head: Revision) -> Self {
+        self.expect_head = Some(head);
+        self
+    }
+
+    /// Evaluate [`Self::expect_head`] against the store's pre-batch `head`.
+    ///
+    /// Returns `Err(StoreError::Conflict { current: Some(head) })` when fenced on a
+    /// different revision.
+    #[inline]
+    pub fn check_head(&self, head: Revision) -> Result<(), StoreError> {
+        match self.expect_head {
+            Some(h) if h != head => Err(StoreError::Conflict {
+                current: Some(head),
+            }),
+            _ => Ok(()),
         }
     }
 
@@ -745,6 +777,19 @@ pub trait WatchCursor: Send {
         false
     }
 
+    /// `true` once the store closed this cursor (e.g. an HA member replaced its state
+    /// machine on a snapshot install): every further poll fails with a retryable
+    /// [`StoreError::Transient`], and the cursor's history is no longer authoritative.
+    /// A consumer about to acknowledge progress **without** polling (e.g. it already
+    /// holds an event above the progress target) must check this first and fail
+    /// instead: a progress notification at a revision read from the replacement state
+    /// could otherwise cover writes this cursor never delivered. The default (never
+    /// closed by the store) suits cursors that end only through `poll_event` errors;
+    /// wrappers must forward it.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
     /// Non-blocking pull: `Ok(None)` when caught up.
     fn try_next(&mut self) -> Result<Option<WatchEvent>, StoreError> {
         let mut cx = Context::from_waker(Waker::noop());
@@ -804,7 +849,22 @@ pub trait KvStore: Send + Sync + 'static {
     type Watch: WatchCursor;
 
     /// Latest committed revision.
+    ///
+    /// Coherent with reads: a latest read (`get` / `list_page` with `at = None`)
+    /// that returned revision `R` happens-before any later call returning `>= R`.
     fn current_revision(&self) -> Revision;
+
+    /// Highest revision `R` whose events have already been fanned out to every
+    /// registered watch cursor (`<= current_revision()` when sampled together).
+    ///
+    /// A watch progress notification (etcd `progress_notify`, Kubernetes
+    /// `BOOKMARK`) may advertise `R` only once every event at `<= R` is queued in
+    /// the watcher's cursor; stores that publish a new head before fanning its
+    /// events out override this. The default is [`Self::current_revision`], correct
+    /// for stores whose fan-out completes before the head is published.
+    fn watch_progress_revision(&self) -> Revision {
+        self.current_revision()
+    }
 
     /// Compaction floor: reads/watches at revisions below this fail with `410`.
     fn compacted_revision(&self) -> Revision;

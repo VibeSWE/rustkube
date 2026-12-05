@@ -296,6 +296,11 @@ impl SimKvStore {
     }
 
     fn commit_batch(g: &mut Inner, req: &BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        if let Err(e) = req.check_head(Revision(g.rev)) {
+            g.trace
+                .push(format!("batch_txn ops={} -> HEAD CONFLICT", req.ops.len()));
+            return Err(e);
+        }
         if req.ops.is_empty() {
             return Ok(BatchTxnResponse {
                 rev: Revision(g.rev),

@@ -1174,6 +1174,29 @@ impl Replica {
         Arc::clone(&self.slot)
     }
 
+    /// Replaces the state machine with `mvcc` (a snapshot install), closing every watch
+    /// cursor of the old one **strictly before** the replacement becomes visible.
+    ///
+    /// The order is load-bearing. Readers (`HaRaftStore`: progress barriers, periodic
+    /// progress, new watches) reach the state machine only through the slot. Were the
+    /// replacement published first, a progress request could read the snapshot
+    /// revision `S` from it while an old watcher drained its still-open (empty) old
+    /// cursor and acknowledged `CaughtUp`, queueing a bookmark at `S` ahead of the
+    /// `Unavailable` reset: clientv3 would then resume at `S + 1` and skip every write
+    /// the snapshot covers. Here each old cursor's `closed` flag is stored (`Release`,
+    /// under its slot mutex) before the slot's write lock is taken, and the write
+    /// lock's release happens-before every later read lock: any thread that observes
+    /// the replacement (any revision of it) observes every old cursor closed, so its
+    /// barrier flush fails with `503` (`Unavailable`) instead of acknowledging a
+    /// bookmark. A reader still holding the old handle sees only old revisions (whose
+    /// bookmarks stay truthful) and a closed store (`subscribe` is refused).
+    fn publish_replacement(&mut self, mvcc: MvccCacher) {
+        self.mvcc.close_watches();
+        let old = core::mem::replace(&mut self.mvcc, mvcc);
+        *self.slot.write().unwrap_or_else(PoisonError::into_inner) = self.mvcc.clone();
+        drop(old);
+    }
+
     /// Applied index.
     #[must_use]
     pub fn applied(&self) -> u64 {
@@ -2401,9 +2424,7 @@ impl Replica {
                 return;
             }
         }
-        let old = core::mem::replace(&mut self.mvcc, mvcc);
-        *self.slot.write().unwrap_or_else(PoisonError::into_inner) = self.mvcc.clone();
-        old.close_watches();
+        self.publish_replacement(mvcc);
         self.applied = index;
         self.compacted_rev = ck.meta.compacted_rev;
         self.tent = None;
@@ -2507,12 +2528,20 @@ fn plan_txn(t: &Tentative, req: &TxnRequest) -> Plan {
     }
 }
 
-/// Exactly the single-voter `stage_batch`: every per-op [`rk_store_api::BatchOp::expect`]
+/// Exactly the single-voter `stage_batch`: the [`BatchTxnRequest::expect_head`] fence
+/// and every per-op [`rk_store_api::BatchOp::expect`]
 /// is evaluated against the **pre-batch** tentative state before anything is staged (and
 /// before the no-op fast path); the first failing one aborts the whole batch with
 /// `Conflict { current }` — no entry, no revision bump. A failed precondition *reads*
 /// tentative state, so it is answered linearizably ([`Plan::Read`]).
 fn plan_batch_req(t: &Tentative, req: &BatchTxnRequest) -> Plan {
+    // Whole-store head fence against the leader's tentative head (every entry already
+    // proposed, committed or not): a fenced batch is ordered immediately after the
+    // snapshot its caller read, or not at all. A mismatch reads tentative state, so it
+    // is answered linearizably like any failed precondition.
+    if let Err(e) = req.check_head(Revision(t.rev)) {
+        return Plan::Read(Err(e));
+    }
     for op in &req.ops {
         if let Err(e) = op.expect.check(t.get(&op.key).map(|e| e.mod_rev)) {
             return Plan::Read(Err(e));
@@ -2570,5 +2599,188 @@ fn plan_compact(t: &Tentative, rev: Revision) -> Plan {
         changes: Vec::new(),
         floor: Some(target),
         flags: TxnReturnFlags::default(),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_swap_tests {
+    //! A snapshot install's state-machine swap against watchers of the old one (Astra
+    //! 6.2 R3 sign-off P1 of `test-etcd-robustness-k8s`).
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use rk_store_api::WatchCursor;
+    use rk_wal::{Geometry, MemStore};
+
+    use super::*;
+    use crate::checkpoint::MemCheckpointStore;
+    use crate::ha::msg::{MsgBody, SnapshotChunk};
+    use crate::ha::snapshot::encode_snapshot;
+
+    const CLUSTER: u64 = 0x5_4a90;
+
+    /// Parked on an old watch cursor: `close_watches` wakes it synchronously, on the
+    /// replica's thread, at the instant that cursor is closed. It then does what a
+    /// stream-wide `ProgressRequest` (or a periodic progress tick) does first — read
+    /// the barrier revision from the published state machine — and records it
+    /// (`None`: the slot is write-locked, i.e. nothing newer is visible yet).
+    struct ProgressProbe {
+        slot: MvccSlot,
+        barriers: Mutex<Vec<Option<u64>>>,
+    }
+
+    impl Wake for ProgressProbe {
+        fn wake(self: Arc<Self>) {
+            let barrier = match self.slot.try_read() {
+                Ok(m) => Some(m.watch_notified_revision().get()),
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    Some(p.into_inner().watch_notified_revision().get())
+                }
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            self.barriers.lock().unwrap().push(barrier);
+        }
+    }
+
+    fn pump(r: &mut Replica, w: &mut WalWriter<MemStore>, ck: &mut MemCheckpointStore) {
+        for _ in 0..16 {
+            let ready = r.advance(ck);
+            if let Some(f) = ready.wal_floor {
+                w.advance_floor(f).unwrap();
+            }
+            let busy =
+                !ready.persist.is_empty() || ready.snapshot.is_some() || !ready.messages.is_empty();
+            for job in &ready.persist {
+                let done = w.persist(job, ck).unwrap();
+                r.on_persisted(done);
+            }
+            if let Some(t) = ready.snapshot {
+                let run = t.run(ck);
+                r.on_snapshot_done(run);
+            }
+            if !busy {
+                return;
+            }
+        }
+    }
+
+    /// The old state machine's watch cursors are closed **strictly before** the
+    /// replacement is published: at the instant an old cursor is closed, the slot every
+    /// reader (progress requests, periodic progress, new watches) goes through still
+    /// holds the old state machine, so no reader can see the snapshot revision `S`
+    /// while an old cursor is open. Publishing first (the R3 bug) lets a progress
+    /// request read `S` while an old watcher drains its still-open empty cursor and
+    /// acknowledges `CaughtUp`, queueing a bookmark at `S` before `Unavailable`
+    /// (clientv3 then resumes at `S + 1`, skipping the writes the snapshot covers):
+    /// this probe then reads `S` and the test fails. Afterwards every old cursor fails
+    /// with a retryable `503` (`Unavailable` on the etcd stream), never `CaughtUp`.
+    #[test]
+    fn snapshot_install_closes_old_watches_before_publishing_the_replacement() {
+        let mut cfg = HaConfig::new(CLUSTER, 4, &[1, 2, 3]);
+        cfg.node.boot_nonce = 1;
+        cfg.max_entry_bytes = 8 << 10;
+        let wal = MemStore::new(Geometry {
+            segment_len: 64 << 10,
+            slots: 4,
+        })
+        .unwrap();
+        let mut ck = MemCheckpointStore::default();
+        let (mut r, mut w) = Replica::open(cfg, wal, &mut ck).unwrap();
+        pump(&mut r, &mut w, &mut ck);
+
+        // An old watcher, parked (empty queue) with the probe as its waker.
+        let slot = r.mvcc_slot();
+        let old_barrier = slot.read().unwrap().watch_notified_revision().get();
+        let mut old = r
+            .mvcc()
+            .subscribe(b"/s/", r.mvcc().current_revision())
+            .unwrap();
+        let probe = Arc::new(ProgressProbe {
+            slot: Arc::clone(&slot),
+            barriers: Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        assert!(
+            old.poll_event(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(!old.is_closed());
+
+        // The leader's snapshot covers writes this member never applied.
+        let src = MvccCacher::new();
+        for i in 0..5 {
+            src.txn_sync(TxnRequest::put(format!("/s/{i}"), "v"))
+                .unwrap();
+        }
+        let meta = HaSnapMeta {
+            cluster_id: CLUSTER,
+            index: 8,
+            term: 2,
+            wal_floor: 0,
+            membership: Membership::with_voters(&[1, 2, 3]),
+            requires_reset: false,
+            min_replay_lsn: 0,
+            authoritative_membership: false,
+            lineage_id: lineage::fresh(CLUSTER, &[1, 2, 3]),
+        };
+        let bytes = encode_snapshot(
+            &meta,
+            KvStore::current_revision(&src),
+            KvStore::compacted_revision(&src),
+            &src.snapshot(),
+            1,
+        )
+        .unwrap()
+        .bytes;
+        r.step(Message {
+            cluster_id: CLUSTER,
+            from: 1,
+            to: 4,
+            term: 2,
+            lineage_id: 0,
+            body: MsgBody::Snapshot(SnapshotChunk {
+                index: 8,
+                term: 2,
+                total_len: u64::try_from(bytes.len()).unwrap(),
+                total_crc: rk_wal::crc32c(&bytes),
+                offset: 0,
+                data: bytes.clone(),
+            }),
+        });
+        pump(&mut r, &mut w, &mut ck);
+        assert_eq!(r.stats().snapshots_installed, 1, "snapshot not installed");
+        assert_eq!(r.applied(), 8);
+
+        // The replacement is published, at a revision covering the skipped writes.
+        let s = slot.read().unwrap().watch_notified_revision().get();
+        assert_eq!(s, KvStore::current_revision(&src).get());
+        assert!(
+            s > old_barrier,
+            "S = {s} must cover writes past {old_barrier}"
+        );
+
+        // At the instant the old cursor was closed, no reader could see `S`.
+        let barriers = probe.barriers.lock().unwrap().clone();
+        assert!(!barriers.is_empty(), "the old cursor was never closed");
+        for b in &barriers {
+            assert!(
+                b.is_none_or(|b| b < s),
+                "a progress request saw the snapshot revision {s} while an old watch \
+                 cursor was still open (barriers seen at close: {barriers:?})"
+            );
+        }
+
+        // The old cursor fails closed (retryable 503 -> `Unavailable`), never caught up.
+        assert!(old.is_closed());
+        assert!(matches!(old.try_next(), Err(StoreError::Transient(_))));
+        assert!(matches!(
+            old.poll_event(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(StoreError::Transient(_)))
+        ));
+        // New watches attach to the replacement.
+        let fresh = r.mvcc().subscribe(b"/s/", Revision(s)).unwrap();
+        assert!(!fresh.is_closed());
     }
 }

@@ -177,6 +177,10 @@ impl<W: WatchCursor> WatchCursor for EtcdWatch<W> {
         self.0.rev_has_more()
     }
 
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
     fn try_next_batch(
         &mut self,
         out: &mut Vec<WatchEvent>,
@@ -197,6 +201,10 @@ impl<S: KvStore> KvStore for EtcdRevisions<S> {
 
     fn current_revision(&self) -> Revision {
         to_etcd(self.inner.current_revision())
+    }
+
+    fn watch_progress_revision(&self) -> Revision {
+        to_etcd(self.inner.watch_progress_revision())
     }
 
     fn compacted_revision(&self) -> Revision {
@@ -259,6 +267,7 @@ impl<S: KvStore> KvStore for EtcdRevisions<S> {
                 *rev = to_store(*rev);
             }
         }
+        req.expect_head = req.expect_head.map(to_store);
         let fut = self.inner.batch_txn(req);
         async move { fut.await.map(batch_to_etcd).map_err(error_to_etcd) }
     }

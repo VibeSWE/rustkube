@@ -770,6 +770,10 @@ impl KvStore for RaftStore {
         self.shared.mvcc.current_revision()
     }
 
+    fn watch_progress_revision(&self) -> Revision {
+        self.shared.mvcc.watch_notified_revision()
+    }
+
     fn compacted_revision(&self) -> Revision {
         self.shared.mvcc.compacted_revision()
     }

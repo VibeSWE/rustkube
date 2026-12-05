@@ -1974,6 +1974,7 @@ fn version_overflow_fails_cleanly_and_saturated_restore_is_refused() {
             rk_store_api::BatchOp::put("/v/a", "2"),
         ],
         return_flags: TxnReturnFlags::default(),
+        expect_head: None,
     };
     assert!(matches!(
         s.batch_txn_sync(batch),
@@ -2255,4 +2256,140 @@ fn rev_has_more_marks_atomic_batch_boundaries() {
         }
         assert_eq!(marks, [(1, true), (1, true), (1, false), (2, false)]);
     }
+}
+
+/// Regression test for etcd Watch Bookmarkable guarantee: observing
+/// `watch_progress_revision() == R` MUST guarantee every watch event `<= R` is
+/// already present in live watcher queues (no visibility window between snapshot
+/// publish and `hub.fanout`).
+#[test]
+fn watch_progress_revision_never_precedes_watch_fanout() {
+    use rk_store_api::BatchOp;
+
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 8192,
+        ..MvccConfig::default()
+    });
+    let start = s.current_revision();
+    let mut watch = s.subscribe(b"/p/", start).unwrap();
+    let writer_store = s.clone();
+    let total = 2000u64;
+
+    let writer = std::thread::Builder::new()
+        .name("mvcc-bookmark-writer".to_owned())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            for i in 0..total {
+                let key = format!("/p/{}", i % 16);
+                let val = format!("v-{i}");
+                writer_store
+                    .batch_txn_sync(BatchTxnRequest::new(vec![BatchOp::put(key, val)]))
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+    let mut last_event_rev = start.get();
+    let mut last_bookmark_rev = start.get();
+    while last_bookmark_rev < start.get() + total {
+        let barrier = s.watch_progress_revision().get();
+        while let Some(ev) = watch.try_next().unwrap() {
+            let r = ev.rev().get();
+            assert!(
+                r > last_bookmark_rev,
+                "event rev {r} arrived after bookmark rev {last_bookmark_rev}"
+            );
+            last_event_rev = r;
+        }
+        assert!(
+            last_event_rev >= barrier,
+            "watch_progress_revision()={barrier} observed before watch received rev {barrier} (last_event_rev={last_event_rev})"
+        );
+        last_bookmark_rev = last_bookmark_rev.max(barrier).max(last_event_rev);
+    }
+    writer.join().unwrap();
+}
+
+/// P1-3 (R2): deterministic interleaving inside the commit window (head snapshot
+/// published, fan-out not yet run). A latest read already returns `R` there, so
+/// `current_revision()` (and `read_index()`) must too — never `R - 1` — while the
+/// watch-progress revision must still say `R - 1` and no watcher holds `R` yet.
+#[test]
+fn current_revision_is_coherent_with_latest_reads_inside_the_fanout_window() {
+    use rk_store_api::BatchOp;
+    use std::sync::atomic::AtomicBool;
+
+    let s = MvccCacher::new();
+    s.txn_sync(TxnRequest::put("/w/a", "0")).unwrap();
+    let base = s.current_revision();
+    let mut watch = s.subscribe(b"/w/", base).unwrap();
+    let ran = Arc::new(AtomicBool::new(false));
+    let (s2, ran2) = (s.clone(), Arc::clone(&ran));
+    *lock(&s.core.before_fanout) = Some(Box::new(move || {
+        let (_, got) = s2.get_sync(b"/w/a", None).unwrap();
+        let head = KvStore::current_revision(&s2);
+        assert_eq!(got, Revision(base.get() + 1), "the head is published");
+        assert!(
+            head >= got,
+            "current_revision()={head} regressed below a latest read at {got}"
+        );
+        assert_eq!(
+            s2.watch_progress_revision(),
+            base,
+            "progress must not advertise a revision whose events are not fanned out"
+        );
+        ran2.store(true, Ordering::SeqCst);
+    }));
+    // Both commit paths run the window check.
+    s.txn_sync(TxnRequest::put("/w/a", "1")).unwrap();
+    assert!(ran.swap(false, Ordering::SeqCst));
+    let (_, got) = s.get_sync(b"/w/a", None).unwrap();
+    *lock(&s.core.before_fanout) = Some(Box::new({
+        let (s2, ran2) = (s.clone(), Arc::clone(&ran));
+        move || {
+            let (_, got2) = s2.get_sync(b"/w/a", None).unwrap();
+            assert_eq!(KvStore::current_revision(&s2), got2);
+            assert_eq!(s2.watch_progress_revision(), Revision(got2.get() - 1));
+            ran2.store(true, Ordering::SeqCst);
+        }
+    }));
+    s.batch_txn_sync(BatchTxnRequest::new(vec![BatchOp::put("/w/a", "2")]))
+        .unwrap();
+    assert!(ran.load(Ordering::SeqCst));
+    *lock(&s.core.before_fanout) = None;
+    // After the commit both revisions agree and the events are queued.
+    let head = s.current_revision();
+    assert_eq!(head, Revision(got.get() + 1));
+    assert_eq!(s.watch_progress_revision(), head);
+    let mut seen = Vec::new();
+    while let Some(ev) = watch.try_next().unwrap() {
+        seen.push(ev.rev());
+    }
+    assert_eq!(seen, vec![got, head]);
+}
+
+/// The whole-store head fence: a batch fenced on a stale head applies nothing.
+#[test]
+fn batch_head_fence_rejects_a_stale_snapshot() {
+    use rk_store_api::BatchOp;
+
+    let s = MvccCacher::new();
+    let h0 = s.current_revision();
+    s.txn_sync(TxnRequest::put("/f/x", "1")).unwrap();
+    let h1 = s.current_revision();
+    let stale = BatchTxnRequest::new(vec![BatchOp::put("/f/y", "1")]).with_expect_head(h0);
+    assert_eq!(
+        s.batch_txn_sync(stale),
+        Err(StoreError::Conflict { current: Some(h1) })
+    );
+    assert_eq!(s.current_revision(), h1);
+    assert!(s.get_sync(b"/f/y", None).unwrap().0.is_none());
+    // A no-op batch is fenced as well (it would otherwise be answered at h1).
+    let noop = BatchTxnRequest::new(vec![BatchOp::delete("/f/absent")]).with_expect_head(h0);
+    assert!(matches!(
+        s.batch_txn_sync(noop),
+        Err(StoreError::Conflict { .. })
+    ));
+    let fresh = BatchTxnRequest::new(vec![BatchOp::put("/f/y", "1")]).with_expect_head(h1);
+    assert_eq!(s.batch_txn_sync(fresh).unwrap().rev, Revision(h1.get() + 1));
 }

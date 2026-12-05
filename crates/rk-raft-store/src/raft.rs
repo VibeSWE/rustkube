@@ -1018,8 +1018,11 @@ impl<S: BlockStore> RaftCore<S> {
         slot: usize,
         req: &BatchTxnRequest,
     ) -> Option<ProposalOutcome> {
-        // Leader pre-evaluates every per-op precondition against the tentative
-        // pre-batch state; the log entry itself stays precondition-free.
+        // Leader pre-evaluates the head fence and every per-op precondition against
+        // the tentative pre-batch state; the log entry itself stays precondition-free.
+        if let Err(e) = req.check_head(Revision(t.rev)) {
+            return Some(Err(e));
+        }
         for op in &req.ops {
             if let Err(e) = op.expect.check(t.get(&op.key).map(|e| e.mod_rev)) {
                 return Some(Err(e));
@@ -1586,6 +1589,8 @@ fn apply_batch(
             return_prev: flags.return_prev,
             return_current: true,
         },
+        // The fence was evaluated at staging; the entry applies at exactly `rev`.
+        expect_head: None,
     };
     let mut resp = match mvcc.batch_txn_sync(req) {
         Ok(r) if r.mutated && r.rev == rev && r.results.len() == ops.len() => r,

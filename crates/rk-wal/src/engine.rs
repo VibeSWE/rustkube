@@ -172,6 +172,36 @@ impl<S: BlockStore> WalEngine<S> {
     /// [`BlockStore::prepare_for_writes`]. The recovered tail is **sealed**: the first commit
     /// activates a fresh slot with a new epoch.
     pub fn open(store: S, opts: EngineOptions) -> Result<Self> {
+        let mut eng = Self::recovered(store, opts.chain_break)?;
+        let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
+        eng.compacted_index = opts.compacted_index;
+        eng.store.prepare_for_writes()?;
+        eng.scrub_slots(reset_to.is_some())?;
+        if let Some(next) = reset_to {
+            eng.chain.clear();
+            eng.next_index = next;
+        }
+        eng.buf.shrink_idle();
+        Ok(eng)
+    }
+
+    /// Read-only inspection (offline tooling): recovers the ring exactly like
+    /// [`Self::open`] but performs **no** compaction-floor check, never calls
+    /// [`BlockStore::prepare_for_writes`], and never scrubs or writes a byte. Its
+    /// [`Self::compacted_index`] is `first_index - 1`, so [`Self::replay`] serves every
+    /// surviving record even when the ring already recycled its prefix (where
+    /// [`Self::open`] with a lower floor fails with [`WalErrorKind::MissingPrefix`]).
+    /// The engine is poisoned: every [`Self::commit`] fails.
+    pub fn open_read_only(store: S, chain_break: ChainBreakPolicy) -> Result<Self> {
+        let mut eng = Self::recovered(store, chain_break)?;
+        eng.compacted_index = eng.first_index().saturating_sub(1);
+        eng.poisoned = true;
+        Ok(eng)
+    }
+
+    /// Builds the engine and runs the read-only recovery (no writes), refusing a chain
+    /// break under [`ChainBreakPolicy::Refuse`].
+    fn recovered(store: S, chain_break: ChainBreakPolicy) -> Result<Self> {
         let geo = store.geometry().validate()?;
         let slots = usize::try_from(geo.slots)
             .map_err(|_| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
@@ -197,21 +227,12 @@ impl<S: BlockStore> WalEngine<S> {
             stats: EngineStats::default(),
         };
         eng.recover()?;
-        if eng.report.chain_break() && opts.chain_break == ChainBreakPolicy::Refuse {
+        if eng.report.chain_break() && chain_break == ChainBreakPolicy::Refuse {
             return Err(err(
                 WalErrorKind::Corrupt,
                 "WAL chain break or corrupt segment header; refusing to start (nothing modified)",
             ));
         }
-        let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
-        eng.compacted_index = opts.compacted_index;
-        eng.store.prepare_for_writes()?;
-        eng.scrub_slots(reset_to.is_some())?;
-        if let Some(next) = reset_to {
-            eng.chain.clear();
-            eng.next_index = next;
-        }
-        eng.buf.shrink_idle();
         Ok(eng)
     }
 

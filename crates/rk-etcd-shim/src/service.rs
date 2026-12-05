@@ -37,6 +37,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tower_service::Service;
 
 use crate::backend::{ETCD_SERVER_VERSION, ETCD_STORAGE_VERSION, EtcdBackend, ShimConfig};
+use crate::ha::{FORWARDED_HEADER, HaClusterHook};
 use crate::proto::etcdserverpb::{
     AlarmRequest, AlarmResponse, CompactionRequest, CompactionResponse, DefragmentRequest,
     DefragmentResponse, DeleteRangeRequest, DeleteRangeResponse, HashKvRequest, HashKvResponse,
@@ -46,7 +47,10 @@ use crate::proto::etcdserverpb::{
     MemberListResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, StatusRequest,
     StatusResponse, TxnRequest, TxnResponse, WatchRequest, WatchResponse,
 };
-use crate::watch::{WatchResponseStream, spawn_watch_stream};
+use crate::proto::grpc_health_v1::{
+    HealthCheckRequest, HealthCheckResponse, health_check_response::ServingStatus,
+};
+use crate::watch::{WatchResponseStream, spawn_watch_stream_with_opts};
 
 /// Additional gRPC framing overhead added to `max_request_bytes` (matching etcd's 512 KiB).
 const GRPC_OVERHEAD_BYTES: usize = 512 * 1024;
@@ -137,16 +141,42 @@ macro_rules! unary_svc {
     };
 }
 
+macro_rules! unary_svc_forwarded {
+    ($name:ident, $req:ty, $resp:ty, $method:ident) => {
+        struct $name<S: KvStore>(Arc<EtcdBackend<S>>);
+        impl<S: KvStore> UnaryService<$req> for $name<S> {
+            type Response = $resp;
+            type Future = BoxFuture<Result<Response<$resp>, Status>>;
+            fn call(&mut self, request: Request<$req>) -> Self::Future {
+                let backend = Arc::clone(&self.0);
+                let forwarded = request.metadata().get(FORWARDED_HEADER).is_some();
+                Box::pin(async move {
+                    backend
+                        .$method(request.into_inner(), forwarded)
+                        .await
+                        .map(Response::new)
+                        .map_err(|e| *e)
+                })
+            }
+        }
+    };
+}
+
 unary_svc!(RangeSvc, RangeRequest, RangeResponse, range);
-unary_svc!(PutSvc, PutRequest, PutResponse, put);
-unary_svc!(
+unary_svc_forwarded!(PutSvc, PutRequest, PutResponse, put_maybe_forwarded);
+unary_svc_forwarded!(
     DeleteRangeSvc,
     DeleteRangeRequest,
     DeleteRangeResponse,
-    delete_range
+    delete_range_maybe_forwarded
 );
-unary_svc!(TxnSvc, TxnRequest, TxnResponse, txn);
-unary_svc!(CompactSvc, CompactionRequest, CompactionResponse, compact);
+unary_svc_forwarded!(TxnSvc, TxnRequest, TxnResponse, txn_maybe_forwarded);
+unary_svc_forwarded!(
+    CompactSvc,
+    CompactionRequest,
+    CompactionResponse,
+    compact_maybe_forwarded
+);
 
 impl<S: KvStore> Service<HttpRequest<BoxBody>> for KvGrpcService<S> {
     type Response = HttpResponse<BoxBody>;
@@ -214,8 +244,14 @@ impl<S: KvStore> StreamingService<WatchRequest> for WatchStreamSvc<S> {
 
     fn call(&mut self, request: Request<Streaming<WatchRequest>>) -> Self::Future {
         let backend = Arc::clone(&self.0);
+        let require_leader = request
+            .metadata()
+            .get("hasleader")
+            .and_then(|v| v.to_str().ok())
+            == Some("true");
         Box::pin(async move {
-            let stream = spawn_watch_stream(backend, request.into_inner());
+            let stream =
+                spawn_watch_stream_with_opts(backend, request.into_inner(), require_leader);
             Ok(Response::new(stream))
         })
     }
@@ -297,6 +333,7 @@ impl<S: KvStore> StreamingService<LeaseKeepAliveRequest> for LeaseKeepAliveSvc<S
     fn call(&mut self, request: Request<Streaming<LeaseKeepAliveRequest>>) -> Self::Future {
         let backend = Arc::clone(&self.0);
         Box::pin(async move {
+            backend.reject_leases_in_ha().map_err(|s| *s)?;
             let mut inbound = request.into_inner();
             let (tx, rx) = mpsc::channel(KEEPALIVE_CHANNEL_CAPACITY);
             let shutdown = backend.shutdown_requested();
@@ -489,9 +526,84 @@ impl<S: KvStore> Service<HttpRequest<BoxBody>> for ClusterGrpcService<S> {
     }
 }
 
+// ------------------------------------------------------------- Health service
+
+/// `tonic` gRPC service implementing `/grpc.health.v1.Health/Check`.
+pub struct HealthGrpcService<S: KvStore> {
+    backend: Arc<EtcdBackend<S>>,
+}
+
+impl<S: KvStore> Clone for HealthGrpcService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: Arc::clone(&self.backend),
+        }
+    }
+}
+
+impl<S: KvStore> NamedService for HealthGrpcService<S> {
+    const NAME: &'static str = "grpc.health.v1.Health";
+}
+
+struct HealthCheckSvc<S: KvStore>(Arc<EtcdBackend<S>>);
+
+impl<S: KvStore> UnaryService<HealthCheckRequest> for HealthCheckSvc<S> {
+    type Response = HealthCheckResponse;
+    type Future = BoxFuture<Result<Response<HealthCheckResponse>, Status>>;
+
+    fn call(&mut self, _request: Request<HealthCheckRequest>) -> Self::Future {
+        let backend = Arc::clone(&self.0);
+        Box::pin(async move {
+            if !backend.is_healthy() {
+                return Ok(Response::new(HealthCheckResponse {
+                    status: ServingStatus::NotServing as i32,
+                }));
+            }
+            // In HA mode, briefly wait for a leader hint if a member just rejoined or
+            // finished a network fault recovery, matching etcd's cluster health check.
+            if let Some(cluster) = backend.cluster() {
+                if cluster
+                    .resolve_leader_node(Duration::from_secs(3))
+                    .await
+                    .is_none()
+                {
+                    return Ok(Response::new(HealthCheckResponse {
+                        status: ServingStatus::NotServing as i32,
+                    }));
+                }
+            }
+            Ok(Response::new(HealthCheckResponse {
+                status: ServingStatus::Serving as i32,
+            }))
+        })
+    }
+}
+
+impl<S: KvStore> Service<HttpRequest<BoxBody>> for HealthGrpcService<S> {
+    type Response = HttpResponse<BoxBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
+        let backend = Arc::clone(&self.backend);
+        let max_bytes = backend.config().max_request_bytes;
+        match req.uri().path() {
+            "/grpc.health.v1.Health/Check" => Box::pin(async move {
+                let mut grpc = new_grpc::<HealthCheckResponse, HealthCheckRequest>(max_bytes);
+                Ok(grpc.unary(HealthCheckSvc(backend), req).await)
+            }),
+            _ => Box::pin(async { Ok(unimplemented_grpc()) }),
+        }
+    }
+}
+
 // -------------------------------------------------------- Dual HTTP/gRPC server
 
-/// Build a `tonic` [`Routes`] router serving all five etcd v3 services.
+/// Build a `tonic` [`Routes`] router serving all five etcd v3 services plus gRPC health.
 pub fn build_grpc_routes<S: KvStore>(backend: Arc<EtcdBackend<S>>) -> Routes {
     Routes::new(KvGrpcService {
         backend: Arc::clone(&backend),
@@ -505,7 +617,10 @@ pub fn build_grpc_routes<S: KvStore>(backend: Arc<EtcdBackend<S>>) -> Routes {
     .add_service(MaintenanceGrpcService {
         backend: Arc::clone(&backend),
     })
-    .add_service(ClusterGrpcService { backend })
+    .add_service(ClusterGrpcService {
+        backend: Arc::clone(&backend),
+    })
+    .add_service(HealthGrpcService { backend })
     .prepare()
 }
 
@@ -537,14 +652,32 @@ fn is_grpc_request(req: &HttpRequest<Incoming>) -> bool {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("application/grpc"))
         || req.uri().path().starts_with("/etcdserverpb.")
+        || req.uri().path().starts_with("/grpc.health.v1.")
 }
 
 async fn handle_http_or_grpc(
     mut routes: Routes,
+    metrics: Option<Arc<HaClusterHook>>,
     req: HttpRequest<Incoming>,
 ) -> Result<HttpResponse<BoxBody>, Infallible> {
     if !is_grpc_request(&req) {
         match req.uri().path() {
+            "/metrics" => {
+                let text = match metrics {
+                    Some(cluster) => cluster.prometheus_metrics().await,
+                    None => {
+                        String::from("# rk-etcd-shim: replica metrics need --backend=raft-ha\n")
+                    }
+                };
+                let body = Full::new(Bytes::from(text))
+                    .map_err(|never: Infallible| match never {})
+                    .boxed_unsync();
+                return Ok(HttpResponse::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
+                    .body(body)
+                    .unwrap_or_else(|_| HttpResponse::new(tonic::body::empty_body())));
+            }
             "/health" => {
                 return Ok(json_http_response(
                     StatusCode::OK,
@@ -1039,8 +1172,12 @@ impl PathIdentity {
 /// Serves one accepted connection until it closes or the server stops; on stop the
 /// connection is asked to finish in-flight requests and close (the accept loop
 /// bounds the wait with [`SHUTDOWN_DRAIN_DEADLINE`]).
-async fn serve_connection<Io>(io: Io, routes: Routes, mut stop: watch::Receiver<bool>)
-where
+async fn serve_connection<Io>(
+    io: Io,
+    routes: Routes,
+    metrics: Option<Arc<HaClusterHook>>,
+    mut stop: watch::Receiver<bool>,
+) where
     Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let mut builder = AutoBuilder::new(TokioExecutor::new());
@@ -1055,7 +1192,7 @@ where
         .keep_alive_timeout(Duration::from_secs(20));
 
     let svc = hyper::service::service_fn(move |req: HttpRequest<Incoming>| {
-        handle_http_or_grpc(routes.clone(), req)
+        handle_http_or_grpc(routes.clone(), metrics.clone(), req)
     });
     let conn = builder.serve_connection(TokioIo::new(io), svc);
     tokio::pin!(conn);
@@ -1071,6 +1208,26 @@ where
     }
 }
 
+/// Serve etcd v3 gRPC + HTTP `/health` and `/version` on `listener` with an HA cluster hook.
+pub fn serve_on_listener_with_cluster<S: KvStore>(
+    store: Arc<S>,
+    mut config: ShimConfig,
+    cluster: Arc<HaClusterHook>,
+    listener: TcpListener,
+) -> std::io::Result<(Arc<EtcdBackend<S>>, ServerHandle)> {
+    let local_addr = listener.local_addr()?;
+    if config.advertise_client_urls.is_empty() {
+        config.advertise_client_urls = vec![format!("http://{local_addr}")];
+    }
+    let backend = Arc::new(EtcdBackend::with_cluster(store, config, cluster));
+    Ok(spawn_server_backend(
+        backend,
+        listener,
+        ServerEndpoint::Tcp(local_addr),
+        ListenerGuard::default(),
+    ))
+}
+
 fn spawn_server<S: KvStore, L: Acceptor>(
     store: Arc<S>,
     config: ShimConfig,
@@ -1079,7 +1236,17 @@ fn spawn_server<S: KvStore, L: Acceptor>(
     listener_guard: ListenerGuard,
 ) -> (Arc<EtcdBackend<S>>, ServerHandle) {
     let backend = Arc::new(EtcdBackend::new(store, config));
+    spawn_server_backend(backend, listener, endpoint, listener_guard)
+}
+
+fn spawn_server_backend<S: KvStore, L: Acceptor>(
+    backend: Arc<EtcdBackend<S>>,
+    listener: L,
+    endpoint: ServerEndpoint,
+    listener_guard: ListenerGuard,
+) -> (Arc<EtcdBackend<S>>, ServerHandle) {
     let routes = build_grpc_routes(Arc::clone(&backend));
+    let metrics = backend.cluster().cloned();
 
     let (shutdown_tx, mut shutdown_oneshot) = oneshot::channel::<()>();
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -1099,7 +1266,12 @@ fn spawn_server<S: KvStore, L: Acceptor>(
                     match accept_res {
                         Ok(stream) => {
                             // PERF-ALLOW(spawn-in-loop): accept loop spawns one connection task per accepted socket
-                            conns.spawn(serve_connection(stream, routes.clone(), stop_rx.clone()));
+                            conns.spawn(serve_connection(
+                                stream,
+                                routes.clone(),
+                                metrics.clone(),
+                                stop_rx.clone(),
+                            ));
                         }
                         Err(_) => {
                             // PERF-ALLOW(fast-polling-timer): transient accept error backoff, not a steady-state polling loop

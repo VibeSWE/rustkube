@@ -544,6 +544,7 @@ fn proposal(rng: &mut DstRng, model: &Model, life: u32) -> Proposal {
             Proposal::Batch(BatchTxnRequest {
                 ops,
                 return_flags: flags(rng),
+                expect_head: None,
             })
         }
         _ => {

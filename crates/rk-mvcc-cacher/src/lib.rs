@@ -343,6 +343,10 @@ pub(crate) struct Core {
     /// read and *before* its lease is renewed (no locks held).
     #[cfg(test)]
     pub(crate) before_lease_renew: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Test-only hook run by a commit after its head snapshot is published and
+    /// *before* its watch fan-out (writer lock held; must not take `hub`/`writer`).
+    #[cfg(test)]
+    pub(crate) before_fanout: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl std::fmt::Debug for Core {
@@ -485,6 +489,8 @@ impl MvccCacherBuilder {
                 history_examined: AtomicU64::new(0),
                 #[cfg(test)]
                 before_lease_renew: Mutex::new(None),
+                #[cfg(test)]
+                before_fanout: Mutex::new(None),
             }),
         }
     }
@@ -653,6 +659,10 @@ impl MvccCacher {
             }
             None => *write(&core.current) = next,
         }
+        #[cfg(test)]
+        if let Some(hook) = lock(&core.before_fanout).as_ref() {
+            hook();
+        }
         // 3. Fan out to scoped watchers (never blocks on consumers).
         let mut wakers = std::mem::take(&mut w.wakers);
         let overflowed = lock(&core.hub).fanout(&delta, &mut wakers);
@@ -684,6 +694,10 @@ impl MvccCacher {
         let core = &*self.core;
         let mut w = lock(&core.writer);
         let snap = read(&core.current).clone();
+
+        // Whole-store head fence first: the caller's reads were taken at exactly
+        // `expect_head` (nothing commits in between under the writer lock).
+        req.check_head(Revision(snap.rev))?;
 
         if req.ops.is_empty() {
             return Ok(BatchTxnResponse {
@@ -770,6 +784,10 @@ impl MvccCacher {
             None => *write(&core.current) = next,
         }
 
+        #[cfg(test)]
+        if let Some(hook) = lock(&core.before_fanout).as_ref() {
+            hook();
+        }
         // 3. Fan out all deltas of this atomic revision to scoped watchers.
         let mut wakers = std::mem::take(&mut w.wakers);
         let overflowed = lock(&core.hub).fanout_batch(&deltas, &mut wakers);
@@ -835,6 +853,18 @@ impl MvccCacher {
     /// `true` once [`Self::close_watches`] ran.
     pub fn watches_closed(&self) -> bool {
         self.core.watches_closed.load(Ordering::Acquire)
+    }
+
+    /// Highest revision whose events every registered watch cursor already holds
+    /// (`core.rev`, published with `Release` strictly after `hub.fanout` /
+    /// `hub.fanout_batch`). It trails the published head snapshot
+    /// ([`KvStore::current_revision`]) for the instant between a commit's publish and
+    /// its fan-out, so progress notifications built on it never advertise a revision
+    /// whose events a watcher could still miss (etcd `Bookmarkable`), while
+    /// `current_revision()` stays coherent with latest reads.
+    #[must_use]
+    pub fn watch_notified_revision(&self) -> Revision {
+        Revision(self.core.rev.load(Ordering::Acquire))
     }
 
     /// Queue a progress `BOOKMARK` at the head revision for every watcher that
@@ -1406,7 +1436,14 @@ impl KvStore for MvccCacher {
     type Watch = MvccWatch;
 
     fn current_revision(&self) -> Revision {
+        // The published head snapshot: exactly what a latest `get` / `list_page`
+        // reads, so `current_revision()` never regresses below a revision a latest
+        // read already returned (read-your-writes / `read_index` coherence).
         Revision(read(&self.core.current).rev)
+    }
+
+    fn watch_progress_revision(&self) -> Revision {
+        self.watch_notified_revision()
     }
 
     fn compacted_revision(&self) -> Revision {
