@@ -53,7 +53,6 @@ use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1::Pod;
 use rk_api_meta::{Preconditions, Status};
-use rk_api_resource::ResourceClaim;
 use rk_client_api::{
     ClientError, CreateOptions, DeleteOptions, GetOptions, NamespaceScope, ObjectRef, PatchBody,
     PatchOptions, RequestContext, ResourceObject, RkClient, Subresource,
@@ -63,10 +62,10 @@ use rk_informer::{
     SharedIndexInformer, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
 use rk_scheduler_core::{
-    ClusterSnapshot, DraPodAllocationPlan, DraPodPreFilter, ExtVerdict, GenericScheduler,
-    NodeExtension, NodeId, NodeInput, Plugin, PluginSet, PodInfo, PodInput, PreemptionOutcome,
-    PreemptionPolicy, ScheduleOutcome, ScheduleResult, ScheduleScratch, SchedulerConfig, VictimPod,
-    select_preemption_candidate_with,
+    ClusterSnapshot, DraPodAllocationPlan, DraPodPreFilter, ExtVerdict, FailReason,
+    GenericScheduler, NodeExtension, NodeId, NodeInput, Plugin, PluginSet, PodInfo, PodInput,
+    PreemptionOutcome, PreemptionPolicy, ScheduleOutcome, ScheduleResult, ScheduleScratch,
+    SchedulerConfig, VictimPod, select_preemption_candidate_with,
 };
 use rk_volume_binding::{AssumeOwner, BindPlan, NodeView, PodVolumes};
 use tokio::sync::{mpsc, watch};
@@ -75,7 +74,8 @@ use tokio::task::JoinSet;
 use crate::defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 use crate::dra::{
     DraControllerState, DraCycleResources, DraEvent, DraFilter, DraKind, DraOptions,
-    DraPreBindPlan, DraUnresolvedWrite, bind_pod_dra, reread_unresolved_claim, rollback_dra_claims,
+    DraPreBindPlan, DraRecoveryJob, DraRecoveryOutcome, bind_pod_dra, recover_claim,
+    rollback_dra_claims,
 };
 use crate::objects::{
     CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject, NamespaceObject,
@@ -307,6 +307,10 @@ pub struct UnschedulableReport {
     pub clear_nominated_node: bool,
 }
 
+/// A running preemption: `(preemptor uid, attempt id, cancellation token
+/// (dropping it cancels), basis the victims were computed for)`.
+type PreemptToken = (Arc<str>, u64, watch::Sender<()>, Arc<PreemptBasis>);
+
 /// A preemption decision produced by `DefaultPreemption` PostFilter: nominate
 /// `pod` onto `nominated_node` and gracefully delete `victims`.
 #[derive(Clone, Debug)]
@@ -339,6 +343,69 @@ pub struct PreemptRequest {
     /// Lower-priority pods nominated on `nominated_node` whose nomination
     /// this preemption clears (upstream `prepareCandidate`).
     pub clear_nominees: Vec<NomineeRef>,
+    /// The preemptor state the victims were selected for; revalidated
+    /// against the live pod before every victim write.
+    pub basis: Arc<PreemptBasis>,
+}
+
+/// What `DefaultPreemption` computed a victim set **for**: the preemptor's
+/// nomination and its kernel input (effective resource requests — spec and
+/// in-place-resize status —, priority, constraints).
+///
+/// Invariant: no victim is written to (status patch or `DELETE`) and no
+/// nomination is published unless the live preemptor still
+/// [holds](Self::still_holds) this basis. [`scheduling_equal`] alone is not
+/// enough: it deliberately ignores `status`, where both
+/// `nominatedNodeName` and the resize requests live.
+#[derive(Clone, Debug)]
+pub struct PreemptBasis {
+    /// Nomination the victims were computed with: the in-memory one when it
+    /// overlaid a lagging watch, else the observed
+    /// `status.nominatedNodeName`.
+    nomination: String,
+    /// `status.nominatedNodeName` of the object the cycle saw.
+    observed: String,
+    /// Set when `nomination` overlaid `observed`: the resourceVersion at
+    /// which the watch has caught up with the overlaid nomination (`None`:
+    /// its patch is not acknowledged yet). From there on `observed` is no
+    /// longer "the watch lagging" but a real change.
+    overlay_ack_rv: Option<u64>,
+    /// Node this preemption nominates (its own final patch).
+    target: String,
+    /// Kernel input of the preemptor, nomination blanked.
+    input: PodInput,
+}
+
+impl PreemptBasis {
+    fn new(pod: &Pod, nomination: String, overlay_ack_rv: Option<u64>, target: &str) -> Self {
+        let mut input = pod_to_input(pod);
+        input.nominated_node_name.clear();
+        Self {
+            nomination,
+            observed: pod.status.nominated_node_name.clone(),
+            overlay_ack_rv,
+            target: target.to_owned(),
+            input,
+        }
+    }
+
+    /// `true` while `pod` (a later observation of the preemptor) still has
+    /// the nomination and the effective requests / constraints the victims
+    /// were selected for.
+    #[must_use]
+    pub fn still_holds(&self, pod: &Pod) -> bool {
+        let seen = pod.status.nominated_node_name.as_str();
+        let lagging = || {
+            let rv: u64 = pod.metadata.resource_version.parse().unwrap_or(0);
+            seen == self.observed && !self.overlay_ack_rv.is_some_and(|ack| rv >= ack)
+        };
+        if seen != self.nomination && seen != self.target && !lagging() {
+            return false;
+        }
+        let mut input = pod_to_input(pod);
+        input.nominated_node_name.clear();
+        input == self.input
+    }
 }
 
 /// A pod whose `status.nominatedNodeName` a preemption clears (patched with
@@ -588,7 +655,7 @@ pub struct SchedulerCore<K: Clock> {
     /// updates until the informer observes the acknowledged patch.
     active_nominations: HashMap<Arc<str>, ActiveNomination>,
     /// Cancellation tokens of running preemptions (dropping one cancels).
-    preempt_tokens: HashMap<Arc<str>, (Arc<str>, u64, watch::Sender<()>)>,
+    preempt_tokens: HashMap<Arc<str>, PreemptToken>,
     /// Monotonic preemption attempt id generator.
     next_preempt_attempt: u64,
 }
@@ -649,7 +716,7 @@ impl<K: Clock> SchedulerCore<K> {
         if self
             .preempt_tokens
             .get(key)
-            .is_some_and(|(u, _, _)| uid.is_none_or(|x| &**u == x))
+            .is_some_and(|(u, _, _, _)| uid.is_none_or(|x| &**u == x))
         {
             self.preempt_tokens.remove(key);
         }
@@ -689,7 +756,7 @@ impl<K: Clock> SchedulerCore<K> {
         let ours = self
             .preempt_tokens
             .get(key)
-            .is_some_and(|(u, id, _)| &**u == uid && *id == attempt_id);
+            .is_some_and(|(u, id, _, _)| &**u == uid && *id == attempt_id);
         let current = self
             .active_nominations
             .get(key)
@@ -747,8 +814,11 @@ impl<K: Clock> SchedulerCore<K> {
 
     /// Releases DRA attempt `(uid, attempt)` once its bind task finished
     /// (any completion, even a stale one): its persisted claim writes keep
-    /// counting until the claim informer observes them.
-    fn finish_dra_attempt(&mut self, uid: &str, attempt: u64) {
+    /// counting until the claim informer observes them. `failed`: the bind
+    /// definitely did not happen — whatever the task's rollback could not
+    /// settle or remove stays charged as a claim recovery
+    /// ([`Self::take_dra_recoveries`]).
+    fn finish_dra_attempt(&mut self, uid: &str, attempt: u64, failed: bool) {
         let Some((owner, plan)) = self.dra_attempts.remove(&attempt) else {
             return;
         };
@@ -756,11 +826,10 @@ impl<K: Clock> SchedulerCore<K> {
             self.dra_attempts.insert(attempt, (owner, plan));
             return;
         }
-        let log = plan.log_snapshot();
         let changed = self
             .dra
             .as_mut()
-            .is_some_and(|d| d.finish_attempt(uid, attempt, &log));
+            .is_some_and(|d| d.finish_attempt(uid, attempt, &plan, failed));
         if changed {
             self.queue.on_event(ClusterEvent::RESOURCE_CLAIM_CHANGE);
         }
@@ -771,30 +840,27 @@ impl<K: Clock> SchedulerCore<K> {
         self.dra_attempts.len()
     }
 
-    /// Drains the `ResourceClaim` `/status` writes a finished bind left
-    /// unresolved (no response, failed reconciliation `GET`): their
-    /// reservations stay charged until the driver re-reads each claim
-    /// ([`reread_unresolved_claim`]) and reports it to
-    /// [`Self::on_dra_reconciled`], or a newer claim watch event arrives.
-    pub fn take_dra_unresolved_writes(&mut self) -> Vec<DraUnresolvedWrite> {
+    /// Drains the queued `ResourceClaim` recoveries: claim writes a failed
+    /// bind left unsettled or not rolled back (their reservations stay
+    /// charged) and deallocations of claims whose device binding failed. The
+    /// driver runs [`recover_claim`] for each and reports the result to
+    /// [`Self::on_dra_recovered`]; a claim watch event may settle one first.
+    pub fn take_dra_recoveries(&mut self) -> Vec<DraRecoveryJob> {
         self.dra
             .as_mut()
-            .map(DraControllerState::take_unresolved_writes)
+            .map(DraControllerState::take_recoveries)
             .unwrap_or_default()
     }
 
-    /// Applies the re-read of `write`'s claim (`None` = `404`), establishing
-    /// the outcome of the unresolved write and waking pods waiting on
-    /// `Plugin::DynamicResources`. Returns `true` when the DRA state changed.
-    pub fn on_dra_reconciled(
-        &mut self,
-        write: &DraUnresolvedWrite,
-        observed: Option<&ResourceClaim>,
-    ) -> bool {
+    /// Applies the completion of recovery `id`, releasing exactly its own
+    /// reservation and waking pods waiting on `Plugin::DynamicResources`.
+    /// Returns `true` when the DRA state changed (`false` for a recovery the
+    /// claim watch already settled).
+    pub fn on_dra_recovered(&mut self, id: u64, outcome: &DraRecoveryOutcome) -> bool {
         let changed = self
             .dra
             .as_mut()
-            .is_some_and(|d| d.reconcile_claim(write, observed));
+            .is_some_and(|d| d.complete_recovery(id, outcome));
         if changed {
             self.queue.on_event(ClusterEvent::RESOURCE_CLAIM_CHANGE);
         }
@@ -1275,14 +1341,26 @@ impl<K: Clock> SchedulerCore<K> {
             return;
         }
         let key: Arc<str> = Arc::from(key);
+        let basis_changed = self
+            .preempt_tokens
+            .get(&key)
+            .is_some_and(|(u, _, _, basis)| &**u == uid && !basis.still_holds(pod));
+        if basis_changed {
+            // The nomination or the effective requests the running
+            // preemption selected its victims for changed (both live in
+            // `status`, which `scheduling_equal` ignores): cancel it before
+            // its next victim write, fall back to the observed nomination
+            // and schedule the pod again.
+            self.forget_preemption(&key, Some(uid));
+        }
         self.update_nomination(&key, obj);
         let prev = self.pending.insert(Arc::clone(&key), Arc::clone(obj));
-        let unchanged = prev.is_some_and(|p| scheduling_equal(&p.0, pod));
+        let unchanged = !basis_changed && prev.is_some_and(|p| scheduling_equal(&p.0, pod));
         if !unchanged
             && self
                 .preempt_tokens
                 .get(&key)
-                .is_some_and(|(u, _, _)| &**u == uid)
+                .is_some_and(|(u, _, _, _)| &**u == uid)
         {
             // A scheduling-relevant field changed (spec, labels,
             // resourceClaimStatuses, ...): cancel the running preemption
@@ -1307,7 +1385,7 @@ impl<K: Clock> SchedulerCore<K> {
         let stale_preemption = self
             .preempt_tokens
             .get(key)
-            .map(|(u, _, _)| &**u != uid)
+            .map(|(u, _, _, _)| &**u != uid)
             .or_else(|| self.active_nominations.get(key).map(|a| &*a.uid != uid))
             .unwrap_or(false);
         if stale_preemption {
@@ -1724,21 +1802,30 @@ impl<K: Clock> SchedulerCore<K> {
             },
             _ => None,
         };
-        let dra_prefilter = match self.dra.as_ref() {
-            Some(d) if self.snapshot.num_nodes() > 0 => match d.prefilter_pod(&obj.0) {
-                Ok(pf) => pf,
-                Err(reason) => {
-                    return Err((
-                        PluginSet::of(&[Plugin::DynamicResources]),
-                        format!(
-                            "0/{} nodes are available: {}.",
-                            self.snapshot.num_nodes(),
-                            reason.message()
-                        ),
-                    ));
+        let dra_checked = match self.dra.as_ref() {
+            Some(d) if self.snapshot.num_nodes() > 0 => d.prefilter_pod(&obj.0),
+            _ => Ok(None),
+        };
+        let dra_prefilter = match dra_checked {
+            Ok(pf) => pf,
+            Err(reason) => {
+                if reason == FailReason::DraClaimNotAvailable {
+                    // PostFilter: deallocate a claim whose device binding
+                    // failed or timed out so a later cycle can allocate
+                    // it again.
+                    if let Some(d) = self.dra.as_mut() {
+                        d.deallocate_unavailable(&obj.0, std::time::SystemTime::now());
+                    }
                 }
-            },
-            _ => None,
+                return Err((
+                    PluginSet::of(&[Plugin::DynamicResources]),
+                    format!(
+                        "0/{} nodes are available: {}.",
+                        self.snapshot.num_nodes(),
+                        reason.message()
+                    ),
+                ));
+            }
         };
 
         if vol_claims.is_none() && dra_prefilter.is_none() {
@@ -1789,6 +1876,29 @@ impl<K: Clock> SchedulerCore<K> {
         })
     }
 
+    /// The nomination a preemption decision for `info` is computed with:
+    /// `(overlay node, overlay acknowledgement RV, effective nomination)`.
+    /// The overlay is the in-memory nomination of this pod UID that the
+    /// compiled pod does not carry yet; without one the effective nomination
+    /// is the compiled pod's own.
+    fn nomination_overlay(
+        &self,
+        key: &str,
+        info: &PodInfo,
+    ) -> (Option<String>, Option<u64>, String) {
+        let compiled = self.snapshot.interner().resolve(info.nominated_node);
+        let overlay = self
+            .active_nominations
+            .get(key)
+            .filter(|a| *a.uid == *info.uid && compiled != a.node);
+        let effective = overlay.map_or(compiled, |a| a.node.as_str()).to_owned();
+        (
+            overlay.map(|a| a.node.clone()),
+            overlay.and_then(|a| a.ack_rv),
+            effective,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_preemption(
         &mut self,
@@ -1802,12 +1912,8 @@ impl<K: Clock> SchedulerCore<K> {
     ) -> CycleOutcome {
         // Own eligibility uses the in-memory nomination (a stale watch
         // update may not carry it yet).
-        let overlay_node = self
-            .active_nominations
-            .get(&key)
-            .filter(|a| *a.uid == *info.uid)
-            .filter(|a| self.snapshot.interner().resolve(info.nominated_node) != a.node)
-            .map(|a| a.node.clone());
+        let (overlay_node, overlay_ack_rv, computed_nomination) =
+            self.nomination_overlay(&key, info);
         let overlay = overlay_node.and_then(|node| {
             let mut input = self.pod_input(&obj.0);
             input.nominated_node_name = node;
@@ -1846,8 +1952,16 @@ impl<K: Clock> SchedulerCore<K> {
                 // gets a fresh cancellation token and unique attempt id.
                 self.preempt_tokens.remove(&key);
                 let (tx, rx) = watch::channel(());
-                self.preempt_tokens
-                    .insert(Arc::clone(&key), (Arc::clone(&uid), attempt_id, tx));
+                let basis = Arc::new(PreemptBasis::new(
+                    &obj.0,
+                    computed_nomination,
+                    overlay_ack_rv,
+                    &cand.node_name,
+                ));
+                self.preempt_tokens.insert(
+                    Arc::clone(&key),
+                    (Arc::clone(&uid), attempt_id, tx, Arc::clone(&basis)),
+                );
                 self.active_nominations.insert(
                     Arc::clone(&key),
                     ActiveNomination {
@@ -1886,6 +2000,7 @@ impl<K: Clock> SchedulerCore<K> {
                     plugins: wake_plugins,
                     cancel: Some(rx),
                     clear_nominees,
+                    basis,
                 })
             }
             PreemptionOutcome::KeepNomination { .. } => {
@@ -2154,7 +2269,7 @@ impl<K: Clock> SchedulerCore<K> {
     ) -> BindCompletion {
         // The bind task finished (whatever the ticket's fate): record what
         // its DRA PreBind persisted and release the in-flight reservation.
-        self.finish_dra_attempt(uid, attempt);
+        self.finish_dra_attempt(uid, attempt, matches!(outcome, BindOutcome::Failed));
         let confirmed = self
             .confirmed_binds
             .iter()
@@ -2262,7 +2377,9 @@ struct KernelRun {
 }
 
 /// `true` when nothing the scheduling plugins read changed between `a` and
-/// `b` (only status / `resourceVersion` / managed fields differ).
+/// `b` (only status / `resourceVersion` / managed fields differ). Decides
+/// whether a pod update requeues the pod; it is **not** the guard of a
+/// running preemption, whose inputs include `status` ([`PreemptBasis`]).
 fn scheduling_equal(a: &Pod, b: &Pod) -> bool {
     a.metadata.uid == b.metadata.uid
         && a.metadata.labels == b.metadata.labels
@@ -3266,8 +3383,9 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     let mut stats = RunStats::default();
     let (max_binds, max_reports) = limits;
     let mut binds: JoinSet<BindDone> = JoinSet::new();
-    // Re-reads of claims whose `/status` write was left unresolved.
-    let mut dra_rereads: JoinSet<(DraUnresolvedWrite, Option<ResourceClaim>)> = JoinSet::new();
+    // Recoveries of claim writes a failed bind left unsettled / not rolled
+    // back, and deallocations of claims whose device binding failed.
+    let mut dra_recoveries: JoinSet<(u64, DraRecoveryOutcome)> = JoinSet::new();
     let mut reports = Reports::new(max_reports);
     loop {
         let wake = next_wake(core);
@@ -3314,14 +3432,14 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
                 if let Ok(done) = done {
                     let deadline = done.assume_deadline.map(|d| clock.reading_at(d));
                     on_bind_done(core, io, &mut reports, &mut stats, done, deadline);
-                    for write in core.take_dra_unresolved_writes() {
-                        dra_rereads.spawn(io.reread_claim(write));
+                    for job in core.take_dra_recoveries() {
+                        dra_recoveries.spawn(io.recover_claim(job));
                     }
                 }
             }
-            Some(done) = dra_rereads.join_next(), if !dra_rereads.is_empty() => {
-                if let Ok((write, observed)) = done {
-                    core.on_dra_reconciled(&write, observed.as_ref());
+            Some(done) = dra_recoveries.join_next(), if !dra_recoveries.is_empty() => {
+                if let Ok((id, outcome)) = done {
+                    core.on_dra_recovered(id, &outcome);
                 }
             }
             Some(done) = reports.tasks.join_next(), if !reports.tasks.is_empty() => {
@@ -3337,13 +3455,16 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             }
             () = std::future::ready(()), if can_schedule => {
                 run_cycle(core, io, &mut binds, &mut reports, &mut stats);
+                for job in core.take_dra_recoveries() {
+                    dra_recoveries.spawn(io.recover_claim(job));
+                }
             }
         }
     }
     // Clean shutdown: cancel and join every in-flight task before the
     // informers stop.
     binds.shutdown().await;
-    dra_rereads.shutdown().await;
+    dra_recoveries.shutdown().await;
     reports.waiting.clear();
     reports.tasks.shutdown().await;
     stats
@@ -3748,17 +3869,18 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         }
     }
 
-    /// Re-reads the claim of unresolved `/status` write `write` until its
-    /// outcome is known ([`reread_unresolved_claim`]).
-    fn reread_claim(
+    /// Settles and rolls back what a failed bind left on a claim
+    /// ([`recover_claim`]).
+    fn recover_claim(
         &self,
-        write: DraUnresolvedWrite,
-    ) -> impl Future<Output = (DraUnresolvedWrite, Option<ResourceClaim>)> + Send + 'static {
+        job: DraRecoveryJob,
+    ) -> impl Future<Output = (u64, DraRecoveryOutcome)> + Send + 'static {
         let client = self.client.clone();
         let ctx = self.ctx.clone();
+        let opts = self.dra_opts.unwrap_or_default();
         async move {
-            let observed = reread_unresolved_claim(&client, &ctx, &write).await;
-            (write, observed)
+            let id = job.id;
+            (id, recover_claim(&client, &ctx, job, opts).await)
         }
     }
 
@@ -3910,9 +4032,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
     /// 1. Before every victim write (status patch and `DELETE` alike) and
     ///    before the nomination patch, the preemptor is revalidated
     ///    (cancellation token still live; the lister still has the same UID,
-    ///    unassigned, not terminating and [`scheduling_equal`] to the pod the
-    ///    victims were computed for) — a stale preemptor never evicts more
-    ///    pods nor publishes a nomination.
+    ///    unassigned, not terminating, [`scheduling_equal`] to the pod the
+    ///    victims were computed for, and still holding the nomination and
+    ///    effective requests they were computed with
+    ///    ([`PreemptBasis::still_holds`])) — a stale preemptor never evicts
+    ///    more pods nor publishes a nomination.
     /// 2. Each victim gets `DisruptionTarget=True` (reason
     ///    `PreemptionByScheduler`), then a graceful delete with a UID
     ///    precondition; `404` counts as already gone. A `409` proves nothing
@@ -3949,6 +4073,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                                 && !is_terminal(&cur.0)
                                 && !is_gated(&cur.0)
                                 && scheduling_equal(&cur.0, p)
+                                && req.basis.still_holds(&cur.0)
                         })
             };
             let mut victim_keys = Vec::with_capacity(req.victims.len());

@@ -18,7 +18,10 @@
 //!   propagated ([`DraAllocError::Eval`]), never coerced to `false`, so `All`
 //!   can never silently skip an errored device. Device taints / tolerations,
 //!   capacity requests (with the device's `requestPolicy`), and devices that
-//!   require unsupported `bindingConditions` (never allocated).
+//!   require unsupported `bindingConditions` (never allocated). Claims
+//!   **already allocated** elsewhere with `bindingConditions` follow upstream
+//!   ([`claim_binding_state`]): pending and unexpired passes Filter (PreBind
+//!   waits), failed or timed out rejects every node.
 //! * **One backtracking search over every unallocated claim of the pod**
 //!   ([`DraState::solve_node`]): `ExactCount`, `All` (the FULL matching set
 //!   must be available or the request fails), `firstAvailable` alternatives,
@@ -540,6 +543,96 @@ pub struct ResourceClaimInput {
     pub reserved_for: Vec<DraConsumerRef>,
     /// `status.devices` (driver-reported allocated device conditions).
     pub device_statuses: Vec<DraAllocatedDeviceStatus>,
+    /// `status.allocation.allocationTimestamp` (Unix epoch seconds): start of
+    /// the `bindingConditions` timeout.
+    pub allocation_timestamp_secs: Option<i64>,
+}
+
+/// Binding-condition state of an allocated claim (upstream
+/// `isClaimReadyForBinding` + `isClaimTimeout`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DraBindingState {
+    /// No `bindingConditions`, or every one is `True` and no
+    /// `bindingFailureConditions` is `True`: the pod may bind.
+    Ready,
+    /// Some `bindingConditions` is not `True` yet (or the device has no
+    /// status) and the timeout has not expired: Filter passes, PreBind waits.
+    Pending,
+    /// A `bindingFailureConditions` is `True` (upstream
+    /// `ErrDeviceBindingFailed`).
+    Failed,
+    /// Not ready and `allocationTimestamp + timeout` is in the past (upstream
+    /// `ErrDeviceBindingTimeout`).
+    TimedOut,
+}
+
+/// Wall-clock inputs of the `bindingConditions` timeout (upstream
+/// `DynamicResourcesArgs.bindingTimeout`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DraBindingClock {
+    /// Current time (Unix epoch seconds).
+    pub now_secs: i64,
+    /// Binding timeout in seconds.
+    pub timeout_secs: i64,
+}
+
+/// Classifies an allocated claim exactly like upstream v1.37.3
+/// `isClaimReadyForBinding` followed by `isClaimTimeout`:
+///
+/// * results are visited in order and only those **with** `bindingConditions`
+///   are considered;
+/// * the device status is looked up by `(driver, pool, device)`; a missing
+///   status is "not ready yet" (and ends the scan, like upstream);
+/// * a `True` failure condition is [`DraBindingState::Failed`];
+/// * a binding condition that is not `True` is "not ready yet";
+/// * "not ready yet" is [`DraBindingState::TimedOut`] once
+///   `allocationTimestamp + timeout < now` (never without a timestamp or a
+///   `clock`), else [`DraBindingState::Pending`].
+#[must_use]
+pub fn claim_binding_state(
+    alloc: &DraClaimAllocation,
+    statuses: &[DraAllocatedDeviceStatus],
+    allocation_timestamp_secs: Option<i64>,
+    clock: Option<DraBindingClock>,
+) -> DraBindingState {
+    let mut ready = true;
+    for res in &alloc.results {
+        if res.binding_conditions.is_empty() {
+            continue;
+        }
+        let Some(status) = statuses
+            .iter()
+            .find(|s| s.driver == res.driver && s.pool == res.pool && s.device == res.device)
+        else {
+            ready = false;
+            break;
+        };
+        let is_true = |cond: &String| {
+            status
+                .conditions
+                .iter()
+                .any(|(t, v)| t == cond && v == "True")
+        };
+        if res.binding_failure_conditions.iter().any(is_true) {
+            return DraBindingState::Failed;
+        }
+        if !res.binding_conditions.iter().all(is_true) {
+            ready = false;
+            break;
+        }
+    }
+    if ready {
+        return DraBindingState::Ready;
+    }
+    let expired = match (allocation_timestamp_secs, clock) {
+        (Some(ts), Some(c)) => ts.saturating_add(c.timeout_secs) < c.now_secs,
+        _ => false,
+    };
+    if expired {
+        DraBindingState::TimedOut
+    } else {
+        DraBindingState::Pending
+    }
 }
 
 impl ResourceClaimInput {
@@ -792,11 +885,11 @@ struct AssumedClaimEntry {
     consumer: DraConsumerRef,
     /// `Some` when this reservation allocates a previously unallocated claim.
     allocation: Option<DraClaimAllocation>,
-    /// `Some(base_rv)` when a status write's outcome could not be confirmed
-    /// (lost response + failed reconciliation GET): kept charged across
-    /// `unreserve` until a newer watch event (`rv > base_rv`), deletion,
-    /// replacement UID, or reconciliation GET (`rv >= base_rv`) resolves it.
-    unresolved_base_rv: Option<u64>,
+    /// `true` while a write of this attempt on the claim has an unknown
+    /// outcome or an effect that is not rolled back yet: kept charged across
+    /// `unreserve` until its owner settles it by identity
+    /// ([`DraState::settle_unresolved`]) or the claim is deleted / replaced.
+    unresolved: bool,
 }
 
 /// Last state of a claim written (or reconciled) by this scheduler, kept
@@ -992,10 +1085,13 @@ impl DraState {
     /// Adds or replaces a `ResourceClaim` as observed by the informer. A
     /// persisted-write record for the same UID is dropped once this
     /// observation is at least as new; a different UID (replacement claim)
-    /// drops it too. An unresolved reservation ([`Self::mark_unresolved`]) is
-    /// released once the observation is newer than the version its write was
-    /// issued against (the write either landed and is part of this view, or
-    /// can no longer land) or names a replacement claim.
+    /// drops it too. An unresolved reservation ([`Self::mark_unresolved`]) of
+    /// the **same** claim UID is never released here, whatever the observed
+    /// version: an unchanged claim does not prove the write cannot commit
+    /// any more, and a landed write still has to be rolled back by its owner
+    /// ([`Self::settle_unresolved`]). Only a replacement claim (other UID —
+    /// no write against the old incarnation can land on it) drops the old
+    /// incarnation's unresolved reservations.
     pub fn upsert_resource_claim(&mut self, claim: ResourceClaimInput) {
         let key = claim.key();
         let observed = claim.rv();
@@ -1007,10 +1103,7 @@ impl DraState {
             self.persisted.remove(&key);
         }
         if let Some(entries) = self.assumed.get_mut(&key) {
-            entries.retain(|e| {
-                e.unresolved_base_rv
-                    .is_none_or(|base_rv| e.claim_uid == claim.uid && observed <= base_rv)
-            });
+            entries.retain(|e| !e.unresolved || e.claim_uid == claim.uid);
             if entries.is_empty() {
                 self.assumed.remove(&key);
             }
@@ -1113,18 +1206,43 @@ impl DraState {
         uids
     }
 
+    /// [`Self::prefilter_pod_at`] without a binding-timeout clock (a pending
+    /// `bindingConditions` claim never times out).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::prefilter_pod_at`].
+    pub fn prefilter_pod(
+        &self,
+        pod_uid: &str,
+        claims: &[PodDraClaimRef],
+    ) -> Result<DraPodPreFilter, FailReason> {
+        self.prefilter_pod_at(pod_uid, claims, None)
+    }
+
     /// PreFilter: validates every referenced `ResourceClaim` exists, is not
     /// terminating, is controller-owned by the pod when generated from a
     /// template (checked **before** de-duplication), has `reservedFor` room,
     /// and partitions claims into already-allocated vs unallocated (sorted).
     ///
+    /// Everything node-independent about an already-allocated claim is
+    /// decided here, **once per pod** instead of once per node:
+    ///
+    /// * `reservedFor` capacity (the distinct consumers are de-duplicated a
+    ///   single time; [`Self::reserve`] re-checks atomically);
+    /// * its binding state ([`claim_binding_state`] at `clock`): a failed or
+    ///   timed-out device binding makes the claim unavailable on every node
+    ///   ([`FailReason::DraClaimNotAvailable`], upstream Filter), while a
+    ///   pending, unexpired one passes — PreBind waits for it.
+    ///
     /// # Errors
     ///
     /// The `UnschedulableAndUnresolvable`-style [`FailReason`].
-    pub fn prefilter_pod(
+    pub fn prefilter_pod_at(
         &self,
         pod_uid: &str,
         claims: &[PodDraClaimRef],
+        clock: Option<DraBindingClock>,
     ) -> Result<DraPodPreFilter, FailReason> {
         let mut out = DraPodPreFilter {
             pod_uid: pod_uid.to_owned(),
@@ -1159,6 +1277,17 @@ impl DraState {
                 if !reserved.contains(pod_uid) && reserved.len() >= RESOURCE_CLAIM_MAX_RESERVED_FOR
                 {
                     return Err(FailReason::DraReservedForFull);
+                }
+                if matches!(
+                    claim_binding_state(
+                        alloc,
+                        &claim.device_statuses,
+                        claim.allocation_timestamp_secs,
+                        clock,
+                    ),
+                    DraBindingState::Failed | DraBindingState::TimedOut
+                ) {
+                    return Err(FailReason::DraClaimNotAvailable);
                 }
                 out.allocated_claims.push(cref.claim_key.clone());
             } else {
@@ -1265,86 +1394,6 @@ impl DraState {
             .is_some_and(|owner| !owner.is_empty() && removed_pod_uids.contains(&owner))
     }
 
-    /// `true` when every `bindingConditions` on `alloc` is reported `"True"` in
-    /// `status.devices` and no `bindingFailureConditions` is reported `"True"`.
-    fn binding_conditions_satisfied(&self, key: &str, alloc: &DraClaimAllocation) -> bool {
-        let statuses = self
-            .claims
-            .get(key)
-            .map_or(&[][..], |c| c.device_statuses.as_slice());
-        for res in &alloc.results {
-            if res.binding_conditions.is_empty() && res.binding_failure_conditions.is_empty() {
-                continue;
-            }
-            let status = statuses.iter().find(|s| {
-                s.driver == res.driver
-                    && s.pool == res.pool
-                    && s.device == res.device
-                    && s.share_id == res.share_id
-            });
-            let cond_is_true = |cond: &str| {
-                status.is_some_and(|st| st.conditions.iter().any(|(t, v)| t == cond && v == "True"))
-            };
-            if res
-                .binding_failure_conditions
-                .iter()
-                .any(|c| cond_is_true(c))
-            {
-                return false;
-            }
-            if !res.binding_conditions.iter().all(|c| cond_is_true(c)) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// `true` when `pod_uid` already is an effective `reservedFor` consumer
-    /// of `key`, or a slot remains below [`RESOURCE_CLAIM_MAX_RESERVED_FOR`]
-    /// once the consumers in `removed_pod_uids` are gone.
-    ///
-    /// Allocation-free (it runs per node for every already-allocated claim):
-    /// while the raw entry count is below the limit — every claim PreFilter
-    /// admitted with room to spare — no de-duplication is needed at all.
-    fn reserved_capacity_ok(&self, key: &str, pod_uid: &str, removed_pod_uids: &[&str]) -> bool {
-        let persisted = self.persisted_view(key).map(|p| p.reserved_for.as_slice());
-        let observed = match persisted {
-            Some(_) => &[][..],
-            None => self
-                .claims
-                .get(key)
-                .map_or(&[][..], |c| c.reserved_for.as_slice()),
-        };
-        let assumed = self.assumed.get(key).map_or(&[][..], Vec::as_slice);
-        let raw = persisted.map_or(0, <[String]>::len) + observed.len() + assumed.len();
-        if raw < RESOURCE_CLAIM_MAX_RESERVED_FOR {
-            return true;
-        }
-        // At (or over) the limit: count the distinct surviving consumers.
-        let current_uid = self.current_uid(key);
-        let uids = persisted
-            .unwrap_or(&[])
-            .iter()
-            .map(String::as_str)
-            .chain(observed.iter().map(|r| r.uid.as_str()))
-            .chain(
-                assumed
-                    .iter()
-                    .filter(|e| current_uid.is_none_or(|u| u == e.claim_uid))
-                    .map(|e| e.consumer.uid.as_str()),
-            );
-        let mut live = 0usize;
-        for (i, uid) in uids.clone().enumerate() {
-            if uid == pod_uid {
-                return true;
-            }
-            if !removed_pod_uids.contains(&uid) && !uids.clone().take(i).any(|prev| prev == uid) {
-                live += 1;
-            }
-        }
-        live < RESOURCE_CLAIM_MAX_RESERVED_FOR
-    }
-
     /// `firstAvailable` preference of the alternative an already-allocated
     /// claim was allocated from: per `firstAvailable` request,
     /// [`FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE`]` - chosen_index` (the same
@@ -1372,28 +1421,25 @@ impl DraState {
         rank
     }
 
-    /// Checks the pod's already-allocated claims against `node`.
+    /// Checks the pod's already-allocated claims against `node`: only the
+    /// allocation's `nodeSelector` depends on the node. `reservedFor`
+    /// capacity and the binding state were decided once for the pod by
+    /// [`Self::prefilter_pod_at`] (`prefilter` must come from this state),
+    /// so no consumer list is scanned per node.
     fn check_allocated(
         &self,
         node: &NodeInfo,
         interner: &Interner,
         prefilter: &DraPodPreFilter,
-        removed_pod_uids: &[&str],
     ) -> Result<(), FailReason> {
         for key in &prefilter.allocated_claims {
             let Some(alloc) = self.effective_allocation(key) else {
                 return Err(FailReason::DraClaimNotFound);
             };
-            if !self.binding_conditions_satisfied(key, alloc) {
-                return Err(FailReason::DraCannotAllocate);
-            }
             if let Some(terms) = alloc.node_selector.as_deref() {
                 if !matches_node_selector_terms(terms, &node.labels, node.name, interner) {
                     return Err(FailReason::DraNodeMismatch);
                 }
-            }
-            if !self.reserved_capacity_ok(key, prefilter.pod_uid.as_str(), removed_pod_uids) {
-                return Err(FailReason::DraReservedForFull);
             }
         }
         Ok(())
@@ -1402,8 +1448,10 @@ impl DraState {
     /// Searches an allocation for every unallocated claim of the pod on
     /// `node_id` (one backtracking search across claim boundaries), leaving
     /// the solution in `scratch` ([`DraScratch::solution`]). `usage` must
-    /// come from [`Self::usage`] of this state. Returns the solution's
-    /// `firstAvailable` rank.
+    /// come from [`Self::usage`] of this state (computed for the same
+    /// `removed_pod_uids`, which is where the preemption simulation's removals
+    /// take effect) and `prefilter` from [`Self::prefilter_pod_at`]. Returns
+    /// the solution's `firstAvailable` rank.
     ///
     /// Zero heap allocations once `scratch` is warmed (same pod shape).
     ///
@@ -1417,7 +1465,7 @@ impl DraState {
         snap: &ClusterSnapshot,
         node_id: NodeId,
         prefilter: &DraPodPreFilter,
-        removed_pod_uids: &[&str],
+        _removed_pod_uids: &[&str],
         usage: &DraUsage,
         eval: &mut E,
         scratch: &mut DraScratch,
@@ -1426,7 +1474,7 @@ impl DraState {
             return Err(FailReason::DraNodeMismatch.into());
         };
         let interner = snap.interner();
-        self.check_allocated(node, interner, prefilter, removed_pod_uids)?;
+        self.check_allocated(node, interner, prefilter)?;
         scratch.picks.clear();
         scratch.consumed.clear();
         let alloc_rank = prefilter.allocated_first_available_rank;
@@ -1722,28 +1770,27 @@ impl DraState {
                     claim_uid,
                     consumer: consumer.clone(),
                     allocation: alloc.cloned(),
-                    unresolved_base_rv: None,
+                    unresolved: false,
                 });
         }
         Ok(())
     }
 
-    /// Marks `(owner_uid, attempt)`'s reservation on claim `claim_key` as
-    /// **unresolved**: a write issued against the claim at `base_rv` got no
-    /// response and could not be reconciled, so it may or may not have
-    /// landed. An unresolved reservation survives [`Self::unreserve`] and
-    /// keeps its devices charged until the claim's outcome is established by
-    /// an informer observation newer than `base_rv`
-    /// ([`Self::upsert_resource_claim`]), the claim's deletion or replacement,
-    /// or a fresh read ([`Self::resolve_unresolved`]). Returns `true` when a
-    /// reservation was marked.
+    /// Marks `(owner_uid, attempt)`'s reservation on `(claim_key, claim_uid)`
+    /// as **unresolved**: a write of that attempt on the claim has an unknown
+    /// outcome (issued, no response) or an effect that is not rolled back
+    /// yet. An unresolved reservation survives [`Self::unreserve`] and keeps
+    /// its devices and `reservedFor` slot charged until its owner settles it
+    /// **by identity** ([`Self::settle_unresolved`]), or the claim is deleted
+    /// ([`Self::remove_resource_claim`]) or replaced by another UID
+    /// ([`Self::upsert_resource_claim`]). An observation of the same claim
+    /// UID never releases it. Returns `true` when a reservation was marked.
     pub fn mark_unresolved(
         &mut self,
         owner_uid: &str,
         attempt: u64,
         claim_key: &str,
         claim_uid: &str,
-        base_rv: u64,
     ) -> bool {
         let Some(entries) = self.assumed.get_mut(claim_key) else {
             return false;
@@ -1751,34 +1798,38 @@ impl DraState {
         let mut marked = false;
         for e in entries.iter_mut() {
             if &*e.owner_uid == owner_uid && e.attempt == attempt && e.claim_uid == claim_uid {
-                e.unresolved_base_rv = Some(base_rv);
+                e.unresolved = true;
                 marked = true;
             }
         }
         marked
     }
 
-    /// Releases the unresolved reservations on `(claim_key, claim_uid)` whose
-    /// write was issued against a version at or below `observed_rv`, the
-    /// `resourceVersion` of a read made **after** that write was abandoned
-    /// (record what the read saw with [`Self::record_persisted`] first, so a
-    /// landed allocation stays charged). A read that found another UID at the
-    /// key — or nothing: pass an empty `claim_uid` — resolves every other
-    /// incarnation's unresolved reservation. Returns `true` when one was
+    /// Releases exactly the unresolved reservation of `(owner_uid, attempt)`
+    /// on `(claim_key, claim_uid)` — the identity of the write that created
+    /// it. Call it once that write's outcome is established and, when it
+    /// landed, rolled back (record the final server state with
+    /// [`Self::record_persisted`] first). A reservation any **other** attempt
+    /// or claim incarnation holds at the same key is never touched, so a
+    /// delayed completion for a superseded claim UID cannot expose its
+    /// replacement's devices. Returns `true` when the reservation was
     /// released.
-    pub fn resolve_unresolved(
+    pub fn settle_unresolved(
         &mut self,
+        owner_uid: &str,
+        attempt: u64,
         claim_key: &str,
         claim_uid: &str,
-        observed_rv: u64,
     ) -> bool {
         let Some(entries) = self.assumed.get_mut(claim_key) else {
             return false;
         };
         let before = entries.len();
         entries.retain(|e| {
-            e.unresolved_base_rv
-                .is_none_or(|base_rv| e.claim_uid == claim_uid && observed_rv < base_rv)
+            !(e.unresolved
+                && &*e.owner_uid == owner_uid
+                && e.attempt == attempt
+                && e.claim_uid == claim_uid)
         });
         let released = entries.len() != before;
         if entries.is_empty() {
@@ -1792,7 +1843,7 @@ impl DraState {
     pub fn num_unresolved_claims(&self) -> usize {
         self.assumed
             .values()
-            .filter(|es| es.iter().any(|e| e.unresolved_base_rv.is_some()))
+            .filter(|es| es.iter().any(|e| e.unresolved))
             .count()
     }
 
@@ -1805,11 +1856,8 @@ impl DraState {
         let mut released = false;
         self.assumed.retain(|_, entries| {
             let before = entries.len();
-            entries.retain(|e| {
-                !(&*e.owner_uid == owner_uid
-                    && e.attempt == attempt
-                    && e.unresolved_base_rv.is_none())
-            });
+            entries
+                .retain(|e| !(&*e.owner_uid == owner_uid && e.attempt == attempt && !e.unresolved));
             released |= entries.len() != before;
             !entries.is_empty()
         });
@@ -2565,14 +2613,28 @@ fn device_selection(
     })
 }
 
-/// `AllocationResult.nodeSelector`: conjunction of every selected device's
-/// node selector, conjoined with `metadata.name In [node_name]` whenever some
-/// selected device is pinned to that node (`None` when all devices are
-/// available on all nodes).
+/// `AllocationResult.nodeSelector`, exactly like upstream v1.37.3
+/// `allocator.createNodeSelector`:
+///
+/// * as soon as **one** selected device is local to the node (slice or
+///   device `nodeName`) or `bindsToNode`, the selector is the name-only term
+///   `metadata.name In [node_name]` and nothing else. The other devices'
+///   label terms are deliberately **not** conjoined: the allocation is pinned
+///   to that node, and a later relabel of the node must not make its own
+///   allocation unusable for further consumers;
+/// * otherwise the selected devices' (single-term) node selectors are merged
+///   into one term (requirements de-duplicated);
+/// * `None` when every device is available on all nodes.
 fn allocation_node_selector(
     selections: &[Selection],
     node_name: &str,
 ) -> Option<Vec<NodeSelectorTermInput>> {
+    if selections.contains(&Selection::Node) {
+        return Some(vec![NodeSelectorTermInput {
+            match_expressions: Vec::new(),
+            match_fields: vec![RequirementInput::new("metadata.name", "In", &[node_name])],
+        }]);
+    }
     let mut acc: Option<Vec<NodeSelectorTermInput>> = None;
     let mut seen: Vec<&[NodeSelectorTermInput]> = Vec::new();
     for sel in selections {
@@ -2604,23 +2666,6 @@ fn allocation_node_selector(
                     }
                 }
                 out
-            }
-        });
-    }
-    if selections.contains(&Selection::Node) {
-        let node_req = RequirementInput::new("metadata.name", "In", &[node_name]);
-        acc = Some(match acc {
-            None => vec![NodeSelectorTermInput {
-                match_expressions: Vec::new(),
-                match_fields: vec![node_req],
-            }],
-            Some(mut terms) => {
-                for t in &mut terms {
-                    if !t.match_fields.contains(&node_req) {
-                        t.match_fields.push(node_req.clone());
-                    }
-                }
-                terms
             }
         });
     }

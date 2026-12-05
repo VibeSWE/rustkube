@@ -3739,6 +3739,7 @@ mod dra_tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn dra_r3_superseded_persisted_binding_conditions_and_counters() {
         use rk_scheduler_core::{DraAllocatedDevice, DraAllocatedDeviceStatus, DraClaimAllocation};
 
@@ -3818,10 +3819,13 @@ mod dra_tests {
         }
 
         // ------------------------------------------------------------------
-        // P1-8: Binding conditions / failure conditions enforced on
-        // ALREADY-ALLOCATED claims!
+        // P1-8 (R4): binding conditions of ALREADY-ALLOCATED claims follow
+        // upstream v1.37.3: Filter only rejects a claim whose binding
+        // failed or timed out; a pending one passes (PreBind waits).
         // ------------------------------------------------------------------
         {
+            use rk_scheduler_core::{DraBindingClock, DraBindingState, claim_binding_state};
+
             let snap = snap_with(&[node("n1")]);
             let n1 = snap.node_id("n1").unwrap();
             let mut dra = DraState::new();
@@ -3830,6 +3834,7 @@ mod dra_tests {
                 name: "c-bc".to_owned(),
                 uid: "uid-bc".to_owned(),
                 resource_version: "1".to_owned(),
+                allocation_timestamp_secs: Some(1_000),
                 allocation: Some(DraClaimAllocation {
                     results: vec![DraAllocatedDevice {
                         request: "r1".to_owned(),
@@ -3844,24 +3849,49 @@ mod dra_tests {
                 }),
                 ..ResourceClaimInput::default()
             };
-            dra.upsert_resource_claim(claim.clone());
-            let pf = dra
-                .prefilter_pod(
-                    "pod-bc",
-                    &[PodDraClaimRef {
-                        pod_claim_name: "fpga".to_owned(),
-                        claim_key: "ns/c-bc".to_owned(),
-                        from_template: false,
-                    }],
+            let refs = [PodDraClaimRef {
+                pod_claim_name: "fpga".to_owned(),
+                claim_key: "ns/c-bc".to_owned(),
+                from_template: false,
+            }];
+            let at = |now_secs: i64| {
+                Some(DraBindingClock {
+                    now_secs,
+                    timeout_secs: 600,
+                })
+            };
+            let state = |c: &ResourceClaimInput, now: i64| {
+                claim_binding_state(
+                    c.allocation.as_ref().unwrap(),
+                    &c.device_statuses,
+                    c.allocation_timestamp_secs,
+                    at(now),
                 )
-                .unwrap();
-            assert_eq!(
-                alloc(&dra, &snap, n1, &pf),
-                Err(FailReason::DraCannotAllocate),
-                "already-allocated claim with unsatisfied bindingConditions must be rejected"
-            );
+            };
 
-            // Mark FabricReady=True -> now schedulable!
+            // Pending (no device status yet, timeout not reached): the pod
+            // passes PreFilter and Filter.
+            dra.upsert_resource_claim(claim.clone());
+            assert_eq!(state(&claim, 1_600), DraBindingState::Pending);
+            let pf = dra.prefilter_pod_at("pod-bc", &refs, at(1_600)).unwrap();
+            assert!(
+                alloc(&dra, &snap, n1, &pf).is_ok(),
+                "a claim whose bindingConditions are pending must pass Filter"
+            );
+            // Timeout: `allocationTimestamp + bindingTimeout < now`.
+            assert_eq!(state(&claim, 1_601), DraBindingState::TimedOut);
+            assert_eq!(
+                dra.prefilter_pod_at("pod-bc", &refs, at(1_601)).err(),
+                Some(FailReason::DraClaimNotAvailable),
+                "a timed-out binding makes the claim unavailable"
+            );
+            // Without a clock (or a timestamp) nothing ever times out.
+            assert!(dra.prefilter_pod("pod-bc", &refs).is_ok());
+            let mut no_stamp = claim.clone();
+            no_stamp.allocation_timestamp_secs = None;
+            assert_eq!(state(&no_stamp, i64::MAX), DraBindingState::Pending);
+
+            // FabricReady=True -> ready, even long after the timeout.
             claim.resource_version = "2".to_owned();
             claim.device_statuses = vec![DraAllocatedDeviceStatus {
                 driver: "fpga.example.com".to_owned(),
@@ -3871,22 +3901,43 @@ mod dra_tests {
                 conditions: vec![("FabricReady".to_owned(), "True".to_owned())],
             }];
             dra.upsert_resource_claim(claim.clone());
-            assert!(
-                alloc(&dra, &snap, n1, &pf).is_ok(),
-                "satisfied bindingConditions must allow scheduling"
-            );
+            assert_eq!(state(&claim, 9_999), DraBindingState::Ready);
+            let pf = dra.prefilter_pod_at("pod-bc", &refs, at(9_999)).unwrap();
+            assert!(alloc(&dra, &snap, n1, &pf).is_ok());
 
-            // Mark FabricFailed=True -> rejected again!
+            // FabricFailed=True -> failed: unavailable whatever the clock.
             claim.resource_version = "3".to_owned();
             claim.device_statuses[0]
                 .conditions
                 .push(("FabricFailed".to_owned(), "True".to_owned()));
-            dra.upsert_resource_claim(claim);
+            dra.upsert_resource_claim(claim.clone());
+            assert_eq!(state(&claim, 1_000), DraBindingState::Failed);
             assert_eq!(
-                alloc(&dra, &snap, n1, &pf),
-                Err(FailReason::DraCannotAllocate),
-                "triggered bindingFailureConditions must reject scheduling"
+                dra.prefilter_pod_at("pod-bc", &refs, at(1_000)).err(),
+                Some(FailReason::DraClaimNotAvailable)
             );
+            assert_eq!(
+                dra.prefilter_pod("pod-bc", &refs).err(),
+                Some(FailReason::DraClaimNotAvailable)
+            );
+            assert_eq!(
+                FailReason::DraClaimNotAvailable.message(),
+                "resourceclaim not available on the node"
+            );
+
+            // A status entry for another share of the device still counts
+            // (upstream looks the status up by driver / pool / device only),
+            // and a result without bindingConditions is never waited for.
+            let mut shared = claim.clone();
+            shared.device_statuses[0].conditions.pop();
+            shared.device_statuses[0].share_id = Some("s-1".to_owned());
+            assert_eq!(state(&shared, 1_000), DraBindingState::Ready);
+            let mut plain = claim;
+            plain.device_statuses.clear();
+            plain.allocation.as_mut().unwrap().results[0]
+                .binding_conditions
+                .clear();
+            assert_eq!(state(&plain, i64::MAX), DraBindingState::Ready);
         }
 
         // ------------------------------------------------------------------
@@ -3947,13 +3998,15 @@ mod dra_tests {
         }
     }
 
-    /// R3 P1-3: a reservation whose `/status` write is unresolved (no
-    /// response, failed reconciliation read) survives `unreserve` and keeps
-    /// its exclusive device charged until an informer observation newer than
-    /// the write's base version, the claim's deletion / replacement, or a
-    /// fresh read establishes the outcome. The state recorded for the write
-    /// *before* it (the finalizer update, same version) resolves nothing.
+    /// R3 P1-3 / R4 P0-1, P0-2: a reservation whose `/status` write is
+    /// unresolved (no response, failed reconciliation read) survives
+    /// `unreserve` and keeps its exclusive device charged until its owner
+    /// settles it by write identity (`settle_unresolved`), or the claim is
+    /// deleted / replaced. No observation of the same claim UID releases it,
+    /// and the state recorded for the write *before* it (the finalizer
+    /// update, same version) resolves nothing.
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn dra_r3_unresolved_write_stays_charged_until_outcome_known() {
         use rk_scheduler_core::DraConsumerRef;
 
@@ -4000,7 +4053,7 @@ mod dra_tests {
                 uid: "p1".to_owned(),
             };
             dra.reserve("p1", 1, &consumer, &plan1).unwrap();
-            assert!(dra.mark_unresolved("p1", 1, "ns/c1", "uid-c1", 6));
+            assert!(dra.mark_unresolved("p1", 1, "ns/c1", "uid-c1"));
             // The finalizer update's response (RV 6, unallocated) is recorded
             // by the bind completion: it predates the status write.
             assert!(dra.record_persisted("ns/c1", "uid-c1", 6, None, Vec::new()));
@@ -4013,8 +4066,10 @@ mod dra_tests {
             alloc(dra, &snap, n1, &pf2).is_ok()
         };
 
-        // Still charged; an observation at the write's base version (the
-        // finalizer update seen through the watch) does not resolve it.
+        // R4 P0-1: still charged, and NO observation of the same claim UID
+        // releases it — not at the write's base version (an unchanged claim
+        // does not prove the write cannot commit any more) and not past it
+        // (a landed write still has to be rolled back by its owner).
         let (mut dra, _) = unresolved();
         assert!(
             !g0_free(&dra),
@@ -4023,49 +4078,68 @@ mod dra_tests {
         dra.upsert_resource_claim(claim("c1", "uid-c1", "6"));
         assert!(
             !g0_free(&dra),
-            "an observation at the base version resolved it"
+            "an observation at the base version released it"
         );
-        // A newer observation (the write can no longer land): released.
         dra.upsert_resource_claim(claim("c1", "uid-c1", "7"));
+        assert_eq!(dra.num_unresolved_claims(), 1);
+        assert!(!g0_free(&dra), "only the write's owner may release it");
+        // R4 P0-2: the owner settles by identity — another attempt, pod or
+        // claim incarnation releases nothing — and exactly once.
+        assert!(!dra.settle_unresolved("p1", 2, "ns/c1", "uid-c1"));
+        assert!(!dra.settle_unresolved("p2", 1, "ns/c1", "uid-c1"));
+        assert!(!dra.settle_unresolved("p1", 1, "ns/c1", "uid-c1-new"));
+        assert!(!dra.settle_unresolved("p1", 1, "ns/c2", "uid-c1"));
+        assert!(!g0_free(&dra));
+        assert!(dra.settle_unresolved("p1", 1, "ns/c1", "uid-c1"));
+        assert!(!dra.settle_unresolved("p1", 1, "ns/c1", "uid-c1"));
         assert_eq!(dra.num_unresolved_claims(), 0);
         assert!(g0_free(&dra));
 
-        // The write landed: the newer observation carries the allocation, so
-        // the device stays charged through the informer view instead.
+        // The write landed: the newer observation carries the allocation;
+        // the reservation stays until the owner rolled it back.
         let (mut dra, alloc1) = unresolved();
         let mut landed = claim("c1", "uid-c1", "7");
-        landed.allocation = Some(alloc1.clone());
+        landed.allocation = Some(alloc1);
         dra.upsert_resource_claim(landed);
-        assert_eq!(dra.num_unresolved_claims(), 0);
+        assert_eq!(dra.num_unresolved_claims(), 1);
         assert!(!g0_free(&dra));
+        assert!(dra.record_persisted("ns/c1", "uid-c1", 8, None, Vec::new()));
+        assert!(dra.settle_unresolved("p1", 1, "ns/c1", "uid-c1"));
+        assert!(g0_free(&dra), "rolled back and settled: g0 is free again");
 
-        // A fresh read at the base version: not landed -> released; a read
-        // older than the write's base resolves nothing.
-        let (mut dra, _) = unresolved();
-        assert!(!dra.resolve_unresolved("ns/c1", "uid-c1", 5));
-        assert!(!g0_free(&dra));
-        assert!(dra.resolve_unresolved("ns/c1", "uid-c1", 6));
-        assert!(g0_free(&dra));
-
-        // A fresh read that shows the landed allocation: recorded first, so
-        // releasing the reservation never frees the device.
-        let (mut dra, alloc1) = unresolved();
-        assert!(dra.record_persisted("ns/c1", "uid-c1", 7, Some(alloc1), vec!["p1".to_owned()]));
-        assert!(dra.resolve_unresolved("ns/c1", "uid-c1", 7));
-        assert_eq!(dra.num_unresolved_claims(), 0);
-        assert!(!g0_free(&dra));
-
-        // Replacement claim / `404` read / observed deletion: released.
+        // Replacement claim / observed deletion: released.
         let (mut dra, _) = unresolved();
         dra.upsert_resource_claim(claim("c1", "uid-c1-new", "8"));
         assert_eq!(dra.num_unresolved_claims(), 0);
         assert!(g0_free(&dra));
         let (mut dra, _) = unresolved();
-        assert!(dra.resolve_unresolved("ns/c1", "", u64::MAX));
-        assert!(g0_free(&dra));
-        let (mut dra, _) = unresolved();
         assert!(dra.remove_resource_claim("ns/c1"));
         assert_eq!(dra.num_unresolved_claims(), 0);
+        assert!(g0_free(&dra));
+
+        // R4 P0-2: claim UID A is replaced by UID B at the same key and B
+        // gets its own (unresolved) reservation on g0. A's delayed
+        // completion must not release B's reservation.
+        let (mut dra, _) = unresolved();
+        dra.upsert_resource_claim(claim("c1", "uid-c1-new", "8"));
+        let pf_b = dra.prefilter_pod("p3", &[cref("c1")]).unwrap();
+        let plan_b = alloc(&dra, &snap, n1, &pf_b).unwrap();
+        let consumer_b = DraConsumerRef {
+            api_group: String::new(),
+            resource: "pods".to_owned(),
+            name: "p3".to_owned(),
+            uid: "p3".to_owned(),
+        };
+        dra.reserve("p3", 2, &consumer_b, &plan_b).unwrap();
+        assert!(dra.mark_unresolved("p3", 2, "ns/c1", "uid-c1-new"));
+        assert!(!dra.unreserve("p3", 2));
+        assert!(
+            !dra.settle_unresolved("p1", 1, "ns/c1", "uid-c1"),
+            "A's completion released something at B's key"
+        );
+        assert_eq!(dra.num_unresolved_claims(), 1);
+        assert!(!g0_free(&dra), "B's device was exposed by A's completion");
+        assert!(dra.settle_unresolved("p3", 2, "ns/c1", "uid-c1-new"));
         assert!(g0_free(&dra));
     }
 
@@ -4331,9 +4405,11 @@ mod dra_tests {
         }
 
         // ------------------------------------------------------------------
-        // P2-3: `allocation.nodeSelector` conjoins `metadata.name` with all
-        // other selected devices' label `nodeSelectorTerms` instead of
-        // dropping label restrictions!
+        // R4 P1-14: `allocation.nodeSelector` is exactly upstream v1.37.3
+        // `createNodeSelector`: one node-local device pins the allocation
+        // with the name-only term; the other devices' label terms are NOT
+        // conjoined (a later relabel of the node must not strand its own
+        // allocation).
         // ------------------------------------------------------------------
         {
             let mut n1 = node("n1");
@@ -4419,28 +4495,285 @@ mod dra_tests {
             let plan = dra
                 .allocate_for_node(&snap, n1_id, &pf, &[], &mut PrefixEval)
                 .unwrap();
-            let terms = plan.new_allocations[0]
-                .1
-                .node_selector
-                .as_deref()
-                .expect("must conjoin metadata.name and zone=east");
-            assert_eq!(terms.len(), 1);
-            assert!(
-                terms[0].match_fields.contains(&RequirementInput::new(
-                    "metadata.name",
-                    "In",
-                    &["n1"]
-                )),
-                "missing metadata.name: {terms:?}"
+            let allocation = plan.new_allocations[0].1.clone();
+            assert_eq!(allocation.results.len(), 2);
+            assert_eq!(
+                allocation.node_selector,
+                Some(vec![NodeSelectorTermInput {
+                    match_expressions: Vec::new(),
+                    match_fields: vec![RequirementInput::new("metadata.name", "In", &["n1"])],
+                }]),
+                "a node-local device must yield the name-only selector"
+            );
+
+            // The claim is allocated; the node is then relabelled out of the
+            // zonal device's selector. A second consumer of the SAME
+            // allocation must still be schedulable on n1.
+            dra.upsert_resource_claim(ResourceClaimInput {
+                namespace: "ns".to_owned(),
+                name: "c-mix".to_owned(),
+                uid: "uid-mix".to_owned(),
+                resource_version: "2".to_owned(),
+                requests: vec![
+                    exact_req("r-loc", "local", DraAllocationMode::ExactCount(1)),
+                    exact_req("r-zon", "zonal", DraAllocationMode::ExactCount(1)),
+                ],
+                allocation: Some(allocation),
+                ..ResourceClaimInput::default()
+            });
+            let mut relabelled = node("n1");
+            relabelled = relabelled.label("zone", "west");
+            let snap2 = snap_with(&[relabelled, node("n2")]);
+            let pf2 = dra
+                .prefilter_pod(
+                    "p-mix-2",
+                    &[PodDraClaimRef {
+                        pod_claim_name: "mix".to_owned(),
+                        claim_key: "ns/c-mix".to_owned(),
+                        from_template: false,
+                    }],
+                )
+                .unwrap();
+            let reuse = dra.allocate_for_node(
+                &snap2,
+                snap2.node_id("n1").unwrap(),
+                &pf2,
+                &[],
+                &mut PrefixEval,
             );
             assert!(
-                terms[0].match_expressions.contains(&RequirementInput::new(
-                    "zone",
-                    "In",
-                    &["east"]
-                )),
-                "label restriction zone=east was dropped: {terms:?}"
+                reuse.is_ok(),
+                "allocation unusable on its own node after a relabel: {reuse:?}"
+            );
+            // It stays pinned to n1.
+            assert!(
+                dra.allocate_for_node(
+                    &snap2,
+                    snap2.node_id("n2").unwrap(),
+                    &pf2,
+                    &[],
+                    &mut PrefixEval
+                )
+                .is_err()
+            );
+
+            // No node-local device: the label terms are still merged.
+            let mut zonal_only = DraState::new();
+            zonal_only.upsert_device_class(DeviceClassInput {
+                name: "zonal".to_owned(),
+                cel_selectors: Vec::new(),
+            });
+            zonal_only.upsert_resource_slice(ResourceSliceInput {
+                name: "s-zonal".to_owned(),
+                driver: "zonal.example.com".to_owned(),
+                pool_name: "east".to_owned(),
+                pool_generation: 1,
+                resource_slice_count: 1,
+                node_selection: DraNodeSelection::NodeSelector(vec![NodeSelectorTermInput {
+                    match_expressions: vec![RequirementInput::new("zone", "In", &["east"])],
+                    match_fields: Vec::new(),
+                }]),
+                devices: vec![DraDeviceInput {
+                    name: "zon0".to_owned(),
+                    ..DraDeviceInput::default()
+                }],
+            });
+            zonal_only.upsert_resource_claim(ResourceClaimInput {
+                namespace: "ns".to_owned(),
+                name: "c-zon".to_owned(),
+                uid: "uid-zon".to_owned(),
+                resource_version: "1".to_owned(),
+                requests: vec![exact_req(
+                    "r-zon",
+                    "zonal",
+                    DraAllocationMode::ExactCount(1),
+                )],
+                ..ResourceClaimInput::default()
+            });
+            let pf3 = zonal_only
+                .prefilter_pod(
+                    "p-zon",
+                    &[PodDraClaimRef {
+                        pod_claim_name: "zon".to_owned(),
+                        claim_key: "ns/c-zon".to_owned(),
+                        from_template: false,
+                    }],
+                )
+                .unwrap();
+            let plan3 = zonal_only
+                .allocate_for_node(&snap, n1_id, &pf3, &[], &mut PrefixEval)
+                .unwrap();
+            assert_eq!(
+                plan3.new_allocations[0].1.node_selector,
+                Some(vec![NodeSelectorTermInput {
+                    match_expressions: vec![RequirementInput::new("zone", "In", &["east"])],
+                    match_fields: Vec::new(),
+                }])
             );
         }
+    }
+
+    /// R4 P1-14. Invariant (upstream v1.37.3 `createNodeSelector`): an
+    /// allocation holding a node-local device is pinned by the name-only
+    /// term alone, so relabelling its node can never make the allocation
+    /// unusable for another consumer on that same node.
+    #[test]
+    fn dra_r4_p1_14_node_local_allocation_survives_a_node_relabel() {
+        use rk_scheduler_core::{DeviceSelectorEval, DraDeviceView, RequirementInput};
+
+        struct ByDriverPrefix;
+        impl DeviceSelectorEval for ByDriverPrefix {
+            fn eval_selector(
+                &mut self,
+                expr: &str,
+                device: DraDeviceView<'_>,
+            ) -> Result<bool, rk_scheduler_core::Error> {
+                Ok(device.driver.starts_with(expr))
+            }
+        }
+
+        let snap = snap_with(&[node("n1").label("zone", "east")]);
+        let mut dra = DraState::new();
+        for class in ["local", "zonal"] {
+            dra.upsert_device_class(DeviceClassInput {
+                name: class.to_owned(),
+                cel_selectors: vec![class.to_owned()],
+            });
+        }
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "s-local".to_owned(),
+            driver: "local.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: vec![DraDeviceInput {
+                name: "loc0".to_owned(),
+                ..DraDeviceInput::default()
+            }],
+        });
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: "s-zonal".to_owned(),
+            driver: "zonal.example.com".to_owned(),
+            pool_name: "east".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeSelector(vec![NodeSelectorTermInput {
+                match_expressions: vec![RequirementInput::new("zone", "In", &["east"])],
+                match_fields: Vec::new(),
+            }]),
+            devices: vec![DraDeviceInput {
+                name: "zon0".to_owned(),
+                ..DraDeviceInput::default()
+            }],
+        });
+        let claim = |rv: &str| ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-mix".to_owned(),
+            uid: "uid-mix".to_owned(),
+            resource_version: rv.to_owned(),
+            requests: vec![
+                exact_req("r-loc", "local", DraAllocationMode::ExactCount(1)),
+                exact_req("r-zon", "zonal", DraAllocationMode::ExactCount(1)),
+            ],
+            ..ResourceClaimInput::default()
+        };
+        let cref = [PodDraClaimRef {
+            pod_claim_name: "mix".to_owned(),
+            claim_key: "ns/c-mix".to_owned(),
+            from_template: false,
+        }];
+        dra.upsert_resource_claim(claim("1"));
+        let pf = dra.prefilter_pod("p-1", &cref).unwrap();
+        let plan = dra
+            .allocate_for_node(
+                &snap,
+                snap.node_id("n1").unwrap(),
+                &pf,
+                &[],
+                &mut ByDriverPrefix,
+            )
+            .unwrap();
+        let allocation = plan.new_allocations[0].1.clone();
+        assert_eq!(allocation.results.len(), 2);
+
+        // The allocation is persisted; n1 then leaves the zonal device's
+        // zone. A second pod sharing the claim must still fit on n1.
+        let mut allocated = claim("2");
+        allocated.allocation = Some(allocation);
+        dra.upsert_resource_claim(allocated);
+        let relabelled = snap_with(&[node("n1").label("zone", "west")]);
+        let pf2 = dra.prefilter_pod("p-2", &cref).unwrap();
+        let reuse = dra.allocate_for_node(
+            &relabelled,
+            relabelled.node_id("n1").unwrap(),
+            &pf2,
+            &[],
+            &mut ByDriverPrefix,
+        );
+        assert!(
+            reuse.is_ok(),
+            "allocation unusable on its own node after a relabel: {reuse:?}"
+        );
+    }
+
+    /// R4 P1-8. Invariant (upstream v1.37.3 Filter): an already-allocated
+    /// claim whose `bindingConditions` are still pending does not reject the
+    /// node — the wait belongs to PreBind; only a failed (or timed-out)
+    /// binding makes the claim unavailable.
+    #[test]
+    fn dra_r4_p1_8_pending_binding_conditions_pass_filter() {
+        use rk_scheduler_core::{DraAllocatedDevice, DraAllocatedDeviceStatus, DraClaimAllocation};
+
+        let snap = snap_with(&[node("n1")]);
+        let n1 = snap.node_id("n1").unwrap();
+        let mut dra = DraState::new();
+        let mut claim = ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: "c-bc".to_owned(),
+            uid: "uid-bc".to_owned(),
+            resource_version: "1".to_owned(),
+            allocation: Some(DraClaimAllocation {
+                results: vec![DraAllocatedDevice {
+                    request: "r1".to_owned(),
+                    driver: "fpga.example.com".to_owned(),
+                    pool: "n1".to_owned(),
+                    device: "f0".to_owned(),
+                    binding_conditions: vec!["FabricReady".to_owned()],
+                    binding_failure_conditions: vec!["FabricFailed".to_owned()],
+                    ..DraAllocatedDevice::default()
+                }],
+                node_selector: None,
+            }),
+            ..ResourceClaimInput::default()
+        };
+        let cref = [PodDraClaimRef {
+            pod_claim_name: "fpga".to_owned(),
+            claim_key: "ns/c-bc".to_owned(),
+            from_template: false,
+        }];
+        dra.upsert_resource_claim(claim.clone());
+        let pending = dra
+            .prefilter_pod("pod-bc", &cref)
+            .and_then(|pf| alloc(&dra, &snap, n1, &pf));
+        assert!(
+            pending.is_ok(),
+            "pending bindingConditions must pass Filter (PreBind waits): {pending:?}"
+        );
+
+        // A failure condition makes the claim unavailable.
+        claim.resource_version = "2".to_owned();
+        claim.device_statuses = vec![DraAllocatedDeviceStatus {
+            driver: "fpga.example.com".to_owned(),
+            pool: "n1".to_owned(),
+            device: "f0".to_owned(),
+            share_id: None,
+            conditions: vec![("FabricFailed".to_owned(), "True".to_owned())],
+        }];
+        dra.upsert_resource_claim(claim);
+        let failed = dra
+            .prefilter_pod("pod-bc", &cref)
+            .and_then(|pf| alloc(&dra, &snap, n1, &pf));
+        assert!(failed.is_err(), "a failed binding must reject the claim");
     }
 }

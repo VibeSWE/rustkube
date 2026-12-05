@@ -19,12 +19,18 @@
 //!   before writing `status.allocation` + `status.reservedFor` with the
 //!   returned `resourceVersion`; every write is recorded in a shared
 //!   [`DraWriteLog`] outside the cancellable future so a timeout, ticket
-//!   retirement or partial failure is reconciled (`GET`) and rolled back with
-//!   claim-UID / allocation-identity checks and `409` retries.
+//!   retirement or partial failure is settled and rolled back with
+//!   claim-UID / full allocation-identity checks and `409` retries. PreBind
+//!   then waits for the `bindingConditions` of already-allocated claims.
+//! * [`DraClaimRecovery`] / [`recover_claim`]: whatever a failed attempt
+//!   could not settle or roll back keeps its reservation charged and is
+//!   owned by a recovery task until it is (see [`DraClaimRecovery`] for the
+//!   state machine).
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_api_core::core_v1::{NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod};
 use rk_api_meta::{ObjectMeta, Quantity, Time, write_json_string};
@@ -46,13 +52,15 @@ use rk_informer::InformerEvent;
 use rk_scheduler_core::{
     ClusterSnapshot, DELETE_PROTECTION_FINALIZER, DeviceClassInput, DeviceSelectorEval,
     DraAllocError, DraAllocatedDevice, DraAllocatedDeviceStatus, DraAllocationMode,
-    DraAttributeValue, DraCapacity, DraClaimAllocation, DraConstraintInput, DraConsumerRef,
-    DraDeviceInput, DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraNodeSelection,
-    DraNodeSolution, DraPodAllocationPlan, DraPodPreFilter, DraRequestInput, DraRequestMode,
-    DraRequestPolicy, DraScratch, DraState, DraSubRequestInput, DraUsage, DraValidRange, Error,
-    ErrorKind, ExtVerdict, FailReason, NANO, NodeExtension, NodeId, NodeSelectorTermInput,
-    PodDraClaimRef, RequirementInput, ResourceClaimInput, ResourceSliceInput,
+    DraAttributeValue, DraBindingClock, DraBindingState, DraCapacity, DraClaimAllocation,
+    DraConstraintInput, DraConsumerRef, DraDeviceInput, DraDeviceTaint, DraDeviceToleration,
+    DraDeviceView, DraNodeSelection, DraNodeSolution, DraPodAllocationPlan, DraPodPreFilter,
+    DraRequestInput, DraRequestMode, DraRequestPolicy, DraScratch, DraState, DraSubRequestInput,
+    DraUsage, DraValidRange, Error, ErrorKind, ExtVerdict, FailReason, NANO, NodeExtension, NodeId,
+    NodeSelectorTermInput, PodDraClaimRef, RequirementInput, ResourceClaimInput,
+    ResourceSliceInput, claim_binding_state,
 };
+use tokio::sync::watch;
 
 use crate::objects::{
     DeviceClassObject, ResourceClaimObject, ResourceClaimTemplateObject, ResourceSliceObject,
@@ -74,14 +82,41 @@ const DRA_SCORE_WEIGHT: i64 = 1;
 /// DRA scheduler plugin configuration.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DraOptions {
-    /// Timeout for DRA PreBind (`ResourceClaim` status updates).
+    /// Timeout for the DRA PreBind `ResourceClaim` writes.
     pub prebind_timeout: Duration,
+    /// Upstream `DynamicResourcesArgs.bindingTimeout`: how long an allocated
+    /// device may take to report its `bindingConditions`, counted from
+    /// `status.allocation.allocationTimestamp` (and the longest PreBind waits
+    /// for them).
+    pub binding_timeout: Duration,
+    /// Interval between two PreBind reads of a claim whose
+    /// `bindingConditions` are still pending (upstream polls every 5 s).
+    pub binding_poll_interval: Duration,
+    /// Bound of a single API request made while settling or rolling back a
+    /// claim write (reconciliation `GET`, fencing write, rollback write): a
+    /// request that stalls is abandoned and retried.
+    pub claim_request_timeout: Duration,
 }
 
 impl Default for DraOptions {
     fn default() -> Self {
         Self {
             prebind_timeout: Duration::from_secs(60),
+            binding_timeout: Duration::from_secs(600),
+            binding_poll_interval: Duration::from_secs(5),
+            claim_request_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl DraOptions {
+    /// The binding-timeout clock at wall-clock time `now`.
+    #[must_use]
+    pub fn binding_clock(&self, now: SystemTime) -> DraBindingClock {
+        let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+        DraBindingClock {
+            now_secs: now.duration_since(UNIX_EPOCH).map_or(0, secs),
+            timeout_secs: secs(self.binding_timeout),
         }
     }
 }
@@ -493,8 +528,21 @@ pub struct DraControllerState {
     raw_claims: HashMap<String, Arc<ResourceClaim>>,
     templates: HashMap<String, Arc<ResourceClaimTemplate>>,
     rv: DraRv,
-    /// Unresolved `/status` writes not yet handed to the reconciler.
-    unresolved: Vec<DraUnresolvedWrite>,
+    /// Claim writes failed attempts left unsettled or not rolled back, each
+    /// owning a charged reservation until its recovery completes.
+    recoveries: Vec<RecoveryRecord>,
+    next_recovery: u64,
+}
+
+/// A live [`DraClaimRecovery`] (see there for the state machine).
+#[derive(Debug)]
+struct RecoveryRecord {
+    id: u64,
+    rec: DraClaimRecovery,
+    /// Not handed to a recovery task yet.
+    queued: bool,
+    /// Dropped with the record: retires the recovery task.
+    retire: watch::Sender<()>,
 }
 
 fn claim_rv(c: &ResourceClaim) -> u64 {
@@ -512,7 +560,8 @@ impl DraControllerState {
             raw_claims: HashMap::new(),
             templates: HashMap::new(),
             rv: DraRv::default(),
-            unresolved: Vec::new(),
+            recoveries: Vec::new(),
+            next_recovery: 0,
         }
     }
 
@@ -586,6 +635,7 @@ impl DraControllerState {
                 if del {
                     self.raw_claims.remove(&key);
                     self.core.remove_resource_claim(&key);
+                    self.settle_recoveries_from_watch(&key, &o.0, true);
                 } else {
                     // Never regress the raw snapshot below a newer object this
                     // scheduler wrote itself (same UID).
@@ -593,10 +643,11 @@ impl DraControllerState {
                         r.metadata.uid == o.0.metadata.uid && claim_rv(r) > claim_rv(&o.0)
                     });
                     if !newer_raw {
-                        self.raw_claims.insert(key, Arc::new(o.0.clone()));
+                        self.raw_claims.insert(key.clone(), Arc::new(o.0.clone()));
                     }
                     self.core
                         .upsert_resource_claim(resource_claim_to_input(&o.0));
+                    self.settle_recoveries_from_watch(&key, &o.0, false);
                 }
                 ClusterEvent::RESOURCE_CLAIM_CHANGE
             }
@@ -627,13 +678,49 @@ impl DraControllerState {
     /// Template claims are then validated as controller-owned by the pod
     /// **before** de-duplication ([`DraState::prefilter_pod`]).
     ///
+    /// A claim with a live [`DraClaimRecovery`] is unusable until that
+    /// recovery completes ([`FailReason::DraClaimWriteUnsettled`]): its
+    /// persisted state is about to be rolled back, so no attempt may build on
+    /// it. Binding conditions are judged at the current wall-clock time
+    /// ([`Self::prefilter_pod_at`]).
+    ///
     /// Returns `Ok(None)` when the pod declares no `resourceClaims`.
     pub fn prefilter_pod(&self, pod: &Pod) -> Result<Option<DraPodPreFilter>, FailReason> {
+        self.prefilter_pod_at(pod, SystemTime::now())
+    }
+
+    /// [`Self::prefilter_pod`] with an explicit wall-clock `now` for the
+    /// `bindingConditions` timeout.
+    ///
+    /// # Errors
+    ///
+    /// The [`FailReason`] rejecting the pod on every node.
+    pub fn prefilter_pod_at(
+        &self,
+        pod: &Pod,
+        now: SystemTime,
+    ) -> Result<Option<DraPodPreFilter>, FailReason> {
         if pod.spec.resource_claims.is_empty() {
             return Ok(None);
         }
+        let refs = self.claim_refs(pod)?;
+        if refs.is_empty() {
+            return Ok(None);
+        }
+        if refs.iter().any(|r| self.claim_recovering(&r.claim_key)) {
+            return Err(FailReason::DraClaimWriteUnsettled);
+        }
+        let clock = self.options.binding_clock(now);
+        let pf = self
+            .core
+            .prefilter_pod_at(&pod.metadata.uid, &refs, Some(clock))?;
+        Ok(Some(pf))
+    }
+
+    /// Resolves `pod.spec.resourceClaims` to claim keys (see
+    /// [`Self::prefilter_pod`] for the template rules).
+    fn claim_refs(&self, pod: &Pod) -> Result<Vec<PodDraClaimRef>, FailReason> {
         let ns = &pod.metadata.namespace;
-        let pod_uid = &pod.metadata.uid;
         let mut refs = Vec::with_capacity(pod.spec.resource_claims.len());
         for rc in &pod.spec.resource_claims {
             if let Some(claim_name) = rc.resource_claim_name.as_deref() {
@@ -674,11 +761,90 @@ impl DraControllerState {
                 from_template: true,
             });
         }
-        if refs.is_empty() {
-            return Ok(None);
+        Ok(refs)
+    }
+
+    /// PostFilter (upstream v1.37.3 `deallocateOrDeletePodClaims`): `pod` is
+    /// unschedulable because an allocated claim's device binding failed or
+    /// timed out ([`FailReason::DraClaimNotAvailable`]). The first such
+    /// claim that is reserved for nobody, or only for `pod`, is queued for
+    /// deallocation so the next cycle can allocate it again: `reservedFor`
+    /// loses `pod`, and `status.allocation` / `status.devices` are cleared
+    /// provided the claim still carries exactly the allocation judged here
+    /// and nobody else reserved it meanwhile.
+    ///
+    /// The write runs as a [`DraClaimRecovery`] (it "owns" the judged
+    /// allocation and the pod's reservation): bounded, retried and
+    /// `resourceVersion`-conditional, with the claim unusable until it is
+    /// done. Returns `true` when a deallocation was queued
+    /// ([`Self::take_recoveries`]).
+    pub fn deallocate_unavailable(&mut self, pod: &Pod, now: SystemTime) -> bool {
+        let Ok(refs) = self.claim_refs(pod) else {
+            return false;
+        };
+        let clock = self.options.binding_clock(now);
+        for r in &refs {
+            if self.claim_recovering(&r.claim_key) {
+                continue;
+            }
+            let Some(raw) = self.raw_claims.get(&r.claim_key) else {
+                continue;
+            };
+            let Some(api) = raw.status.allocation.as_deref() else {
+                continue;
+            };
+            let input = resource_claim_to_input(raw);
+            let Some(alloc) = input.allocation else {
+                continue;
+            };
+            let state = claim_binding_state(
+                &alloc,
+                &input.device_statuses,
+                input.allocation_timestamp_secs,
+                Some(clock),
+            );
+            let unavailable = matches!(state, DraBindingState::Failed | DraBindingState::TimedOut);
+            let only_this_pod = raw
+                .status
+                .reserved_for
+                .iter()
+                .all(|c| c.uid == pod.metadata.uid);
+            if !unavailable || !only_this_pod {
+                continue;
+            }
+            let rec = DraClaimRecovery {
+                pod_uid: pod.metadata.uid.clone(),
+                attempt: 0,
+                consumer: DraConsumerRef {
+                    api_group: String::new(),
+                    resource: "pods".to_owned(),
+                    name: pod.metadata.name.clone(),
+                    uid: pod.metadata.uid.clone(),
+                },
+                entry: DraLogEntry {
+                    namespace: raw.metadata.namespace.clone(),
+                    name: raw.metadata.name.clone(),
+                    uid: raw.metadata.uid.clone(),
+                    our_allocation: Some(alloc),
+                    our_api_allocation: Some(api.clone()),
+                    added_finalizer: false,
+                    consumer_added: true,
+                    last: None,
+                },
+                in_flight: None,
+                snapshot_had_finalizer: true,
+            };
+            self.next_recovery += 1;
+            let (retire, _) = watch::channel(());
+            self.recoveries.push(RecoveryRecord {
+                id: self.next_recovery,
+                rec,
+                queued: true,
+                retire,
+            });
+            return true;
         }
-        let pf = self.core.prefilter_pod(pod_uid, &refs)?;
-        Ok(Some(pf))
+        false
     }
 
     fn find_template_claim(&self, pod: &Pod, slot: &str) -> Option<String> {
@@ -720,9 +886,17 @@ impl DraControllerState {
     /// current `resourceVersion` preconditions) plus the allocation
     /// configuration (`DeviceClass` then claim config) to persist in PreBind.
     ///
+    /// Every claim of the pod is carried in the plan — also an
+    /// already-allocated claim whose Filter snapshot **already lists the pod**
+    /// in `status.reservedFor`: PreBind must still verify, against live
+    /// state, that the claim has the same UID, the same allocation and the
+    /// pod's reservation (it may have been unreserved and reallocated to
+    /// another node since Filter).
+    ///
     /// # Errors
     ///
-    /// A claim disappeared or a concurrent reservation took its devices.
+    /// A claim disappeared, has a live [`DraClaimRecovery`], or a concurrent
+    /// reservation took its devices.
     pub fn reserve(
         &mut self,
         pod: &Pod,
@@ -737,6 +911,18 @@ impl DraControllerState {
         };
         let mut updates =
             Vec::with_capacity(plan.new_allocations.len() + plan.existing_claims.len());
+        let planned = plan
+            .new_allocations
+            .iter()
+            .map(|(k, _)| k)
+            .chain(&plan.existing_claims);
+        for key in planned {
+            if self.claim_recovering(key) {
+                return Err(format!(
+                    "resource claim {key} has a status write that is still being settled"
+                ));
+            }
+        }
         for (key, alloc) in &plan.new_allocations {
             let Some(raw) = self.raw_claims.get(key) else {
                 return Err(format!("resource claim {key} disappeared before Reserve"));
@@ -767,20 +953,13 @@ impl DraControllerState {
                 .as_deref()
                 .filter(|a| allocation_from_api(a) == expected)
                 .cloned();
-            let already_reserved = raw
-                .status
-                .reserved_for
-                .iter()
-                .any(|r| r.uid == pod.metadata.uid);
-            if !already_reserved {
-                updates.push(DraClaimUpdate {
-                    claim: Arc::clone(raw),
-                    set_allocation: None,
-                    config: Vec::new(),
-                    expected_allocation: Some(expected),
-                    expected_api_allocation: expected_api,
-                });
-            }
+            updates.push(DraClaimUpdate {
+                claim: Arc::clone(raw),
+                set_allocation: None,
+                config: Vec::new(),
+                expected_allocation: Some(expected),
+                expected_api_allocation: expected_api,
+            });
         }
         self.core
             .reserve(&pod.metadata.uid, attempt, &consumer, plan)
@@ -885,40 +1064,57 @@ impl DraControllerState {
     }
 
     /// Releases the in-flight reservation of `(pod_uid, attempt)` when its
-    /// bind can no longer write (bind completion of any kind, or a failed
-    /// Reserve / assume). Every claim state the attempt persisted (forward
-    /// writes, reconciled reads and rollbacks) recorded in `log` keeps
-    /// overriding the informer view until the informer observes it, so the
-    /// devices can never be double-booked meanwhile. A completion for a claim
-    /// that was deleted or replaced since is ignored
-    /// ([`DraState::record_persisted`]).
+    /// bind can no longer write (bind completion of any kind). Every claim
+    /// state the attempt persisted (forward writes, reconciled reads and
+    /// rollbacks) recorded in `plan`'s log keeps overriding the informer view
+    /// until the informer observes it, so the devices can never be
+    /// double-booked meanwhile. A completion for a claim that was deleted or
+    /// replaced since is ignored ([`DraState::record_persisted`]).
     ///
-    /// A `/status` write still **in flight** in `log` (no response, and the
-    /// rollback's reconciliation `GET` failed too) may have landed: its
-    /// reservation stays charged ([`DraState::mark_unresolved`]) and the write
-    /// is queued for [`Self::take_unresolved_writes`] until a claim watch
-    /// event or [`Self::reconcile_claim`] establishes the outcome.
+    /// `failed` (the bind definitely did not happen, so the attempt's claim
+    /// writes had to be rolled back): whatever the bind task's rollback left
+    /// behind — a write still **in flight** (no response, not settled) or an
+    /// effect it could not remove (this pod's `reservedFor` entry, the
+    /// allocation or the finalizer the attempt wrote) — becomes a
+    /// [`DraClaimRecovery`]. Its reservation stays charged
+    /// ([`DraState::mark_unresolved`]) and it is queued for
+    /// [`Self::take_recoveries`] until [`Self::complete_recovery`] or a claim
+    /// watch event settles it.
     ///
     /// Returns `true` when anything changed.
-    pub fn finish_attempt(&mut self, pod_uid: &str, attempt: u64, log: &DraWriteLog) -> bool {
+    pub fn finish_attempt(
+        &mut self,
+        pod_uid: &str,
+        attempt: u64,
+        plan: &DraPreBindPlan,
+        failed: bool,
+    ) -> bool {
+        let log = plan.log_snapshot();
         let mut changed = false;
         for entry in &log.entries {
             if let Some(last) = entry.last.as_ref() {
                 changed |= self.record_claim_state(last);
             }
         }
-        if let Some(f) = log.in_flight.as_ref().filter(|f| f.updates_status) {
-            let key = format!("{}/{}", f.namespace, f.name);
-            if self
-                .core
-                .mark_unresolved(pod_uid, attempt, &key, &f.uid, f.base_rv)
-            {
-                self.unresolved.push(DraUnresolvedWrite {
-                    namespace: f.namespace.clone(),
-                    name: f.name.clone(),
-                    uid: f.uid.clone(),
-                    base_rv: f.base_rv,
-                });
+        if failed {
+            for rec in plan_recoveries(plan, &log, pod_uid, attempt) {
+                if !rec.owns_anything() {
+                    continue;
+                }
+                let key = format!("{}/{}", rec.entry.namespace, rec.entry.name);
+                if self
+                    .core
+                    .mark_unresolved(pod_uid, attempt, &key, &rec.entry.uid)
+                {
+                    self.next_recovery += 1;
+                    let (retire, _) = watch::channel(());
+                    self.recoveries.push(RecoveryRecord {
+                        id: self.next_recovery,
+                        rec,
+                        queued: true,
+                        retire,
+                    });
+                }
             }
         }
         changed | self.core.unreserve(pod_uid, attempt)
@@ -952,33 +1148,88 @@ impl DraControllerState {
         true
     }
 
-    /// Drains the `/status` writes [`Self::finish_attempt`] left unresolved;
-    /// the caller re-reads each claim ([`reread_unresolved_claim`]) and
-    /// reports the result to [`Self::reconcile_claim`].
-    pub fn take_unresolved_writes(&mut self) -> Vec<DraUnresolvedWrite> {
-        std::mem::take(&mut self.unresolved)
+    /// `true` while a [`DraClaimRecovery`] is live on claim `key`.
+    #[must_use]
+    pub fn claim_recovering(&self, key: &str) -> bool {
+        self.recoveries.iter().any(|r| r.rec.claim_key_is(key))
     }
 
-    /// Establishes the outcome of unresolved write `write` from `observed`, a
-    /// read of its claim made after the write was abandoned (`None` = `404`):
-    /// the observed state is recorded (a landed allocation stays charged
-    /// until the informer catches up) and the reservation kept for the write
-    /// is released. Returns `true` when the DRA state changed.
-    pub fn reconcile_claim(
-        &mut self,
-        write: &DraUnresolvedWrite,
-        observed: Option<&ResourceClaim>,
-    ) -> bool {
-        let key = format!("{}/{}", write.namespace, write.name);
-        match observed {
-            Some(claim) => {
-                let recorded = self.record_claim_state(&Arc::new(claim.clone()));
-                recorded
-                    | self
-                        .core
-                        .resolve_unresolved(&key, &claim.metadata.uid, claim_rv(claim))
+    /// Number of live [`DraClaimRecovery`] records.
+    #[must_use]
+    pub fn num_recoveries(&self) -> usize {
+        self.recoveries.len()
+    }
+
+    /// Drains the recoveries [`Self::finish_attempt`] queued: the caller runs
+    /// [`recover_claim`] for each and reports the result to
+    /// [`Self::complete_recovery`].
+    pub fn take_recoveries(&mut self) -> Vec<DraRecoveryJob> {
+        let mut out = Vec::new();
+        for r in &mut self.recoveries {
+            if r.queued {
+                r.queued = false;
+                out.push(DraRecoveryJob {
+                    id: r.id,
+                    recovery: r.rec.clone(),
+                    retired: r.retire.subscribe(),
+                });
             }
-            None => self.core.resolve_unresolved(&key, "", u64::MAX),
+        }
+        out
+    }
+
+    /// Applies the completion of recovery `id`: the final server state it
+    /// observed or wrote is recorded and **exactly its own** reservation —
+    /// `(pod uid, attempt, claim UID)` of the write it settled — is released.
+    /// A completion whose record is gone (settled by the watch meanwhile, or
+    /// [`DraRecoveryOutcome::Retired`]) changes nothing, whatever it read: a
+    /// delayed result for a superseded claim UID can never release the
+    /// reservation its replacement acquired at the same key. Returns `true`
+    /// when the DRA state changed.
+    pub fn complete_recovery(&mut self, id: u64, outcome: &DraRecoveryOutcome) -> bool {
+        let DraRecoveryOutcome::Settled(last) = outcome else {
+            return false;
+        };
+        let Some(pos) = self.recoveries.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        let record = self.recoveries.swap_remove(pos);
+        let rec = &record.rec;
+        if let Some(last) = last.as_ref().filter(|c| c.metadata.uid == rec.entry.uid) {
+            self.record_claim_state(last);
+        }
+        let key = format!("{}/{}", rec.entry.namespace, rec.entry.name);
+        self.core
+            .settle_unresolved(&rec.pod_uid, rec.attempt, &key, &rec.entry.uid);
+        true
+    }
+
+    /// A claim watch event can settle a recovery without any read
+    /// (retiring its task): the claim was deleted or replaced by another UID
+    /// (no write against the old incarnation can land), or the same claim is
+    /// observed **past** the version its unsettled write was issued against
+    /// with nothing of that write in it and nothing else left to roll back
+    /// (the write can no longer commit). An unchanged claim, or one showing
+    /// the write's effect, stays with the recovery task.
+    fn settle_recoveries_from_watch(&mut self, key: &str, observed: &ResourceClaim, deleted: bool) {
+        let mut i = 0;
+        while let Some(r) = self.recoveries.get(i) {
+            let rec = &r.rec;
+            let settled = rec.claim_key_is(key)
+                && if observed.metadata.uid != rec.entry.uid {
+                    // A delete of another incarnation says nothing about ours.
+                    !deleted
+                } else {
+                    deleted || rec.proves_nothing_left(observed)
+                };
+            if settled {
+                let record = self.recoveries.swap_remove(i);
+                let rec = &record.rec;
+                self.core
+                    .settle_unresolved(&rec.pod_uid, rec.attempt, key, &rec.entry.uid);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -1013,29 +1264,177 @@ pub struct DraClaimUpdate {
     pub set_allocation: Option<DraClaimAllocation>,
     /// `AllocationResult.devices.config` for `set_allocation`.
     pub config: Vec<DeviceAllocationConfiguration>,
-    /// Exact Filter-selected allocation for an already-allocated claim:
-    /// verified before accepting or appending `reservedFor` on every attempt
-    /// and conflict refresh `GET`.
+    /// Filter-selected allocation of an already-allocated claim (kernel
+    /// view; selects which claims need the binding-condition wait).
     pub expected_allocation: Option<DraClaimAllocation>,
-    /// Exact API `AllocationResult` from the Filter-time snapshot (includes
-    /// `allocationTimestamp` and `devices.config`) when available.
+    /// The exact API `AllocationResult` Filter matched the node against.
+    /// PreBind only joins (or accepts an existing reservation on) the claim
+    /// while its **live** `status.allocation` equals this value in full
+    /// ([`allocation_results_equal`]). `None`: the allocation was only
+    /// assumed (another attempt's write not persisted yet) — PreBind fails
+    /// and the pod retries once it is.
     pub expected_api_allocation: Option<AllocationResult>,
 }
 
-/// A `ResourceClaim` `/status` write whose outcome is unknown: it got no
-/// response and the reconciliation `GET` failed too, so its reservation
-/// stays charged until the claim is re-read ([`reread_unresolved_claim`]) or
-/// a newer claim watch event arrives.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DraUnresolvedWrite {
-    /// `metadata.namespace`.
-    pub namespace: String,
-    /// `metadata.name`.
-    pub name: String,
-    /// `metadata.uid` the write targeted.
-    pub uid: String,
-    /// `resourceVersion` the write was issued against.
-    pub base_rv: u64,
+/// Everything one **failed** bind attempt still owns on one `ResourceClaim`
+/// after its own rollback: a write whose outcome is unknown and/or effects
+/// that are not rolled back yet. Its in-memory reservation stays charged
+/// ([`DraState::mark_unresolved`]) for as long as the recovery is live, and
+/// no attempt may use the claim meanwhile
+/// ([`DraControllerState::claim_recovering`]).
+///
+/// # Lifetime of an unresolved claim write
+///
+/// ```text
+///  issued ──response──────────────► Acknowledged (log entry, rolled back by
+///    │                                the attempt if the bind fails)
+///    │ no response / cancelled
+///    ▼
+///  InFlight ──GET: 404 / other UID──────────────────────► Gone      ─┐
+///    │       ──GET: same UID, RV > base ───────────────► Classified │
+///    │           (the write can no longer commit; its     │         │
+///    │            effect, if any, is in that object)      │         │
+///    │       ──GET: same UID, RV == base ──► Fence:       │         │
+///    │           re-issue the SAME write, conditional     │         │
+///    │           on (UID, base RV). Exactly one of the    │         │
+///    │           two commits and the RV advances, so      │         │
+///    │           the original must now conflict:          │         │
+///    │             ok  ─────────────────────────────────► Classified │
+///    │             409 ──► read again                     │         │
+///    │             other failure ──► stay InFlight        ▼         │
+///    │       ──GET failed / stalled / RV < base ──► stay InFlight   │
+///    │                                                    │         │
+///    │                              Classified: owned effects        │
+///    │                              (reservedFor entry, the exact    │
+///    │                              AllocationResult written, the    │
+///    │                              finalizer added) are removed     │
+///    │                              with RV-conditional writes;      │
+///    │                              409 / unknown ──► read again     │
+///    │                                                    ▼         ▼
+///    └── claim watch: deleted, replaced, or newer ────► Settled: reservation
+///        than base with nothing of ours and nothing     released exactly once
+///        to roll back (task retired)                    (by write identity)
+/// ```
+///
+/// Invariants:
+///
+/// * The reservation is released only from **Settled**, by the identity
+///   `(pod uid, attempt, claim UID)` of the write that created it — never
+///   because a read returned the claim unchanged, and never for another
+///   attempt or claim incarnation at the same key.
+/// * A landed write is never just recorded: its consumer, exact allocation
+///   and attempt ownership are kept until the conditional rollback removed
+///   them (there is no adoption path: a retry of the pod waits for Settled).
+/// * Every request is bounded ([`DraOptions::claim_request_timeout`]) and
+///   retried with capped backoff, so a stalled request cannot hold the
+///   reservation for ever while the API is reachable. A fencing write the
+///   server rejects for another reason than a conflict proves nothing about
+///   the original, so the recovery stays InFlight and keeps retrying.
+///
+/// The same machine performs the PostFilter deallocation of a claim whose
+/// device binding failed or timed out
+/// ([`DraControllerState::deallocate_unavailable`]): a record that starts
+/// in **Classified**, owning the judged allocation and the pod's
+/// `reservedFor` entry, with no reservation to release.
+#[derive(Clone, Debug)]
+pub struct DraClaimRecovery {
+    /// UID of the pod whose attempt wrote the claim.
+    pub pod_uid: String,
+    /// The bind attempt.
+    pub attempt: u64,
+    /// The consumer (pod) the attempt added to `status.reservedFor`.
+    pub consumer: DraConsumerRef,
+    /// The claim (namespace, name, UID) and what the attempt still owns on
+    /// it: `consumer_added`, `our_api_allocation`, `added_finalizer`.
+    pub entry: DraLogEntry,
+    /// The attempt's write on this claim whose outcome is unknown.
+    pub in_flight: Option<DraInFlightWrite>,
+    /// The claim carried the finalizer before the attempt touched it.
+    pub snapshot_had_finalizer: bool,
+}
+
+impl DraClaimRecovery {
+    fn claim_key_is(&self, key: &str) -> bool {
+        key.split_once('/')
+            .is_some_and(|(ns, name)| ns == self.entry.namespace && name == self.entry.name)
+    }
+
+    /// `true` while something is left to settle or roll back.
+    #[must_use]
+    pub fn owns_anything(&self) -> bool {
+        self.in_flight.is_some() || self.entry.owns_anything()
+    }
+
+    /// What `claim` shows of in-flight write `f`, for a `claim` of the same
+    /// UID observed past `f.base_rv` (the write can no longer commit).
+    fn classify(&mut self, claim: &ResourceClaim, f: &DraInFlightWrite) {
+        if f.updates_status
+            && claim
+                .status
+                .reserved_for
+                .iter()
+                .any(|r| r.uid == self.consumer.uid)
+        {
+            self.entry.consumer_added = true;
+        }
+        if let (Some(cur), Some(sent)) = (claim.status.allocation.as_deref(), &f.api_allocation) {
+            if allocation_results_equal(cur, sent) {
+                self.entry.our_api_allocation = Some(cur.clone());
+                self.entry.our_allocation.clone_from(&f.allocation);
+            }
+        }
+        if f.adds_finalizer && has_finalizer(claim) && !self.snapshot_had_finalizer {
+            self.entry.added_finalizer = true;
+        }
+    }
+
+    /// The claim is gone (deleted or replaced by another UID): nothing of
+    /// the attempt can exist or land any more.
+    fn gone(&mut self) -> RecoveryStep {
+        self.in_flight = None;
+        self.entry.consumer_added = false;
+        self.entry.added_finalizer = false;
+        self.entry.our_allocation = None;
+        self.entry.our_api_allocation = None;
+        RecoveryStep::Done(None)
+    }
+
+    /// `true` when `observed` (same UID) proves this recovery has nothing
+    /// left: it only waits on an in-flight write, `observed` is past the
+    /// version that write was issued against, and it shows none of the
+    /// write's effects.
+    fn proves_nothing_left(&self, observed: &ResourceClaim) -> bool {
+        let Some(f) = self.in_flight.as_ref() else {
+            return false;
+        };
+        if self.entry.owns_anything() || claim_rv(observed) <= f.base_rv {
+            return false;
+        }
+        let mut probe = self.clone();
+        probe.classify(observed, f);
+        !probe.entry.owns_anything()
+    }
+}
+
+/// A queued [`DraClaimRecovery`] to run with [`recover_claim`].
+#[derive(Clone, Debug)]
+pub struct DraRecoveryJob {
+    /// Identity of the recovery ([`DraControllerState::complete_recovery`]).
+    pub id: u64,
+    /// What to settle and roll back.
+    pub recovery: DraClaimRecovery,
+    /// Closed when a claim watch event settled the recovery first.
+    pub retired: watch::Receiver<()>,
+}
+
+/// Result of [`recover_claim`].
+#[derive(Clone, Debug)]
+pub enum DraRecoveryOutcome {
+    /// The write is settled and nothing of the attempt is left on the claim;
+    /// carries the last server state (`None`: the claim is gone or replaced).
+    Settled(Option<Arc<ResourceClaim>>),
+    /// A claim watch event settled the recovery first.
+    Retired,
 }
 
 /// One claim this PreBind attempt touched, with the last server state it
@@ -1060,6 +1459,18 @@ pub struct DraLogEntry {
     pub consumer_added: bool,
     /// Last server object returned by a write / reconcile `GET`.
     pub last: Option<Arc<ResourceClaim>>,
+}
+
+impl DraLogEntry {
+    /// `true` while the attempt still owns something on the claim that a
+    /// failed bind must remove.
+    #[must_use]
+    pub fn owns_anything(&self) -> bool {
+        self.consumer_added
+            || self.added_finalizer
+            || self.our_allocation.is_some()
+            || self.our_api_allocation.is_some()
+    }
 }
 
 /// A claim write whose outcome is not known yet (issued, no response).
@@ -1357,13 +1768,138 @@ pub async fn bind_pod_dra<C: RkClient>(
         for u in &plan.updates {
             Box::pin(write_claim(client, ctx, plan, u)).await?;
         }
-        Ok(())
+        Ok::<(), String>(())
     };
     match tokio::time::timeout_at(deadline, work).await {
-        Ok(res) => res,
+        Ok(res) => res?,
         Err(_) => {
-            Err("allocating dynamic resources: timed out updating ResourceClaim status".to_owned())
+            return Err(
+                "allocating dynamic resources: timed out updating ResourceClaim status".to_owned(),
+            );
         }
+    }
+    Box::pin(wait_binding_conditions(client, ctx, plan, options)).await
+}
+
+/// `true` when `alloc` has a result with `bindingConditions`.
+fn has_binding_conditions(alloc: &DraClaimAllocation) -> bool {
+    alloc
+        .results
+        .iter()
+        .any(|r| !r.binding_conditions.is_empty())
+}
+
+/// Second half of PreBind (upstream v1.37.3 `PreBind` after `bindClaim`:
+/// `wait.PollUntilContextTimeout(5s, bindingTimeout, immediate)` over
+/// `isPodReadyForBinding`): every claim of the pod whose allocation carries
+/// `bindingConditions` — allocated by this attempt **or already allocated** —
+/// is read **live** until its devices report them.
+///
+/// Each read re-verifies that the claim still is the one Filter chose (same
+/// UID, exactly the same allocation, this pod in `reservedFor`), then
+/// classifies it with [`claim_binding_state`]:
+///
+/// * `Ready` for every claim: the pod may bind;
+/// * `Pending`: sleep `binding_poll_interval` and read again (a failed or
+///   stalled read counts as pending);
+/// * `Failed` (`bindingFailureConditions`): error — the caller rolls the
+///   attempt back and the next Filter sees the claim as unavailable;
+/// * `TimedOut` (`allocationTimestamp + binding_timeout` passed, or this
+///   wait itself lasted `binding_timeout`): error, likewise.
+async fn wait_binding_conditions<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &DraPreBindPlan,
+    options: DraOptions,
+) -> Result<(), String> {
+    let waiting: Vec<&DraClaimUpdate> = plan
+        .updates
+        .iter()
+        .filter(|u| {
+            u.set_allocation
+                .as_ref()
+                .or(u.expected_allocation.as_ref())
+                .is_some_and(has_binding_conditions)
+        })
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let started = tokio::time::Instant::now();
+    loop {
+        let mut pending = false;
+        for u in &waiting {
+            let ns = u.claim.metadata.namespace.as_str();
+            let name = u.claim.metadata.name.as_str();
+            let read = get_claim(client, ctx, ns, name);
+            let claim = match tokio::time::timeout(options.claim_request_timeout, read).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) if e.is_not_found() => {
+                    return Err(format!(
+                        "ResourceClaim {ns}/{name} was deleted while waiting for binding conditions"
+                    ));
+                }
+                Ok(Err(_)) | Err(_) => {
+                    pending = true;
+                    continue;
+                }
+            };
+            // What this attempt wrote, or what Filter matched.
+            let expected = if u.set_allocation.is_some() {
+                plan.lock_log()
+                    .entries
+                    .iter()
+                    .find(|e| e.uid == u.claim.metadata.uid)
+                    .and_then(|e| e.our_api_allocation.clone())
+            } else {
+                u.expected_api_allocation.clone()
+            };
+            let same_allocation = match (claim.status.allocation.as_deref(), expected.as_ref()) {
+                (Some(cur), Some(exp)) => allocation_results_equal(cur, exp),
+                _ => false,
+            };
+            let reserved = claim
+                .status
+                .reserved_for
+                .iter()
+                .any(|r| r.uid == plan.consumer.uid);
+            if claim.metadata.uid != u.claim.metadata.uid || !same_allocation || !reserved {
+                return Err(format!(
+                    "ResourceClaim {ns}/{name} changed while waiting for binding conditions"
+                ));
+            }
+            let input = resource_claim_to_input(&claim);
+            let state = input
+                .allocation
+                .as_ref()
+                .map_or(DraBindingState::Ready, |a| {
+                    claim_binding_state(
+                        a,
+                        &input.device_statuses,
+                        input.allocation_timestamp_secs,
+                        Some(options.binding_clock(SystemTime::now())),
+                    )
+                });
+            match state {
+                DraBindingState::Ready => {}
+                DraBindingState::Pending => pending = true,
+                DraBindingState::Failed => {
+                    return Err(format!("ResourceClaim {ns}/{name}: device binding failed"));
+                }
+                DraBindingState::TimedOut => {
+                    return Err(format!("ResourceClaim {ns}/{name}: device binding timeout"));
+                }
+            }
+        }
+        if !pending {
+            return Ok(());
+        }
+        if started.elapsed() >= options.binding_timeout {
+            return Err(
+                "timed out waiting for the binding conditions of allocated devices".to_owned(),
+            );
+        }
+        tokio::time::sleep(options.binding_poll_interval).await;
     }
 }
 
@@ -1439,47 +1975,20 @@ fn record_written(
     e.last = Some(Arc::new(written.clone()));
 }
 
-/// Identity of an API `AllocationResult`: the same devices (requests, share
-/// IDs, exact `consumedCapacity`, tolerations, binding conditions), the same
-/// `nodeSelector`, the same `devices.config` and the same
-/// `allocationTimestamp`. A claim deallocated and allocated again is a
-/// different allocation even when it picks the same device names. The
-/// timestamp compares at the wire's second precision (a locally built value
-/// still carries sub-second digits the server never stores).
+/// Identity of an API `AllocationResult`: **every** field of
+/// `devices.results` (request, driver, pool, device, `adminAccess`,
+/// tolerations, binding conditions, `shareID`, `consumedCapacity`,
+/// `skipNodeOperations`) and `devices.config`, the same `nodeSelector` and
+/// the same `allocationTimestamp`, compared on the API types themselves — no
+/// lossy projection. A claim deallocated and allocated again is a different
+/// allocation even when it picks the same device names.
+///
+/// The only normalisation is the wire's: the timestamp compares at second
+/// precision (a locally built value still carries sub-second digits the
+/// server never stores) and quantities compare by value.
 fn allocation_results_equal(a: &AllocationResult, b: &AllocationResult) -> bool {
     let stamp = |r: &AllocationResult| r.allocation_timestamp.map(|t| t.truncate_to_seconds());
-    stamp(a) == stamp(b)
-        && a.devices.config == b.devices.config
-        && allocation_from_api(a) == allocation_from_api(b)
-}
-
-/// First delay between two reads of a claim with an unresolved write.
-const UNRESOLVED_REREAD_MIN_DELAY: Duration = Duration::from_millis(100);
-/// Cap of the (doubling) delay between two such reads.
-const UNRESOLVED_REREAD_MAX_DELAY: Duration = Duration::from_secs(10);
-
-/// Re-reads the claim of unresolved write `write` until a read establishes
-/// the write's outcome: the claim at (or past) the version the write was
-/// issued against, a replacement claim, or `None` for `404`. Failed reads are
-/// retried with a capped exponential backoff for as long as the caller keeps
-/// polling (the run loop drops the task on shutdown).
-pub async fn reread_unresolved_claim<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    write: &DraUnresolvedWrite,
-) -> Option<ResourceClaim> {
-    let mut delay = UNRESOLVED_REREAD_MIN_DELAY;
-    loop {
-        match get_claim(client, ctx, &write.namespace, &write.name).await {
-            Ok(c) if c.metadata.uid != write.uid || claim_rv(&c) >= write.base_rv => {
-                return Some(c);
-            }
-            Err(e) if e.is_not_found() => return None,
-            Ok(_) | Err(_) => {}
-        }
-        tokio::time::sleep(delay).await;
-        delay = delay.saturating_mul(2).min(UNRESOLVED_REREAD_MAX_DELAY);
-    }
+    stamp(a) == stamp(b) && a.devices == b.devices && a.node_selector == b.node_selector
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1497,7 +2006,10 @@ async fn write_claim<C: RkClient>(
         format!("updating ResourceClaim {ns}/{name} {what}: {}", e.message())
     };
     let mut current: ResourceClaim = (*u.claim).clone();
-    for _ in 0..CLAIM_WRITE_ATTEMPTS {
+    // `current` was read from the API by this attempt (not the Filter-time
+    // informer snapshot): only then may "nothing to write" be concluded.
+    let mut live = false;
+    for _ in 0..=CLAIM_WRITE_ATTEMPTS {
         if current.metadata.uid != uid {
             return Err(format!(
                 "ResourceClaim {ns}/{name} was replaced (UID {} != {uid})",
@@ -1512,11 +2024,10 @@ async fn write_claim<C: RkClient>(
             .reserved_for
             .iter()
             .any(|r| r.uid == plan.consumer.uid);
-        if let Some(alloc) = &u.set_allocation {
-            if let Some(existing) = current.status.allocation.as_deref() {
-                if &allocation_from_api(existing) == alloc && consumer_present {
-                    return Ok(());
-                }
+        if u.set_allocation.is_some() {
+            // An allocation this attempt did not write (its own write
+            // returns below): never adopted, whatever it looks like.
+            if current.status.allocation.is_some() {
                 return Err(format!(
                     "ResourceClaim {ns}/{name} was allocated concurrently"
                 ));
@@ -1548,6 +2059,7 @@ async fn write_claim<C: RkClient>(
                         current = get_claim(client, ctx, ns, name)
                             .await
                             .map_err(|g| fail("(refresh)", &g))?;
+                        live = true;
                         continue;
                     }
                     Err(e) => {
@@ -1562,20 +2074,30 @@ async fn write_claim<C: RkClient>(
             let Some(existing) = current.status.allocation.as_deref() else {
                 return Err(format!("ResourceClaim {ns}/{name} is no longer allocated"));
             };
-            let matches_expected = if let Some(expected_api) = &u.expected_api_allocation {
-                allocation_results_equal(existing, expected_api)
-            } else if let Some(expected) = &u.expected_allocation {
-                &allocation_from_api(existing) == expected
-            } else {
-                true
+            let Some(expected) = &u.expected_api_allocation else {
+                return Err(format!(
+                    "ResourceClaim {ns}/{name} allocation is not persisted yet"
+                ));
             };
-            if !matches_expected {
+            if !allocation_results_equal(existing, expected) {
                 return Err(format!(
                     "ResourceClaim {ns}/{name} allocation changed before PreBind"
                 ));
             }
             if consumer_present {
-                return Ok(());
+                if live {
+                    // Verified against live state: same UID, same
+                    // allocation, this pod already in `reservedFor`.
+                    record_written(plan, &current, |_| {});
+                    return Ok(());
+                }
+                // The Filter snapshot lists the pod already; the claim may
+                // have been unreserved and reallocated since.
+                current = get_claim(client, ctx, ns, name)
+                    .await
+                    .map_err(|g| fail("(verify)", &g))?;
+                live = true;
+                continue;
             }
         }
         let mut upd = current.clone();
@@ -1631,6 +2153,7 @@ async fn write_claim<C: RkClient>(
                 current = get_claim(client, ctx, ns, name)
                     .await
                     .map_err(|g| fail("(refresh)", &g))?;
+                live = true;
             }
             Err(e) => {
                 if write_definitely_rejected(&e) {
@@ -1645,21 +2168,24 @@ async fn write_claim<C: RkClient>(
     ))
 }
 
-/// Rolls back every claim write recorded in `plan.log` (after a PreBind
-/// error, timeout or cancellation, or a definite `pods/binding` failure):
+/// Settles and rolls back every claim write recorded in `plan.log` (after a
+/// PreBind error, timeout or cancellation, or a definite `pods/binding`
+/// failure): one bounded pass of the [`DraClaimRecovery`] state machine per
+/// touched claim (`409 Conflict` re-reads and retries a few times).
 ///
-/// 1. A write still in flight is reconciled with a fresh `GET` (did our
-///    consumer / allocation / finalizer land?).
-/// 2. For each touched claim (fresh `GET`, same UID only — a replacement
-///    claim is never modified): remove **only** this pod's `reservedFor`
-///    entry; clear `status.allocation` only when this attempt wrote exactly
-///    that allocation and no other consumer remains; remove the finalizer
-///    only when this attempt added it and the claim is no longer allocated.
-///    `409 Conflict` re-reads and retries.
+/// * A write still in flight is settled first — never assumed lost because
+///   a read shows the claim unchanged.
+/// * Then, on the same claim UID only (a replacement claim is never
+///   modified): remove **only** this pod's `reservedFor` entry; clear
+///   `status.allocation` only when this attempt wrote exactly that
+///   allocation and no other consumer remains; remove the finalizer only
+///   when this attempt added it and the claim is no longer allocated.
 ///
-/// Every resulting server state is recorded in the log (for
-/// [`DraControllerState::finish_attempt`]). Best effort, bounded by
-/// `options.prebind_timeout`.
+/// Every resulting server state and whatever could **not** be settled or
+/// removed stays recorded in the log: [`DraControllerState::finish_attempt`]
+/// turns that residue into [`DraClaimRecovery`] records. Bounded by
+/// `options.prebind_timeout`, each request by
+/// `options.claim_request_timeout`.
 pub async fn rollback_dra_claims<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -1669,119 +2195,303 @@ pub async fn rollback_dra_claims<C: RkClient>(
     let deadline = tokio::time::Instant::now()
         .checked_add(options.prebind_timeout)
         .unwrap_or_else(tokio::time::Instant::now);
-    drop(tokio::time::timeout_at(deadline, Box::pin(rollback_inner(client, ctx, plan))).await);
+    let work = Box::pin(rollback_inner(
+        client,
+        ctx,
+        plan,
+        options.claim_request_timeout,
+    ));
+    drop(tokio::time::timeout_at(deadline, work).await);
 }
 
-async fn rollback_inner<C: RkClient>(client: &C, ctx: &RequestContext, plan: &DraPreBindPlan) {
-    let consumer = plan.consumer.uid.clone();
-    let in_flight = plan.lock_log().in_flight.clone();
-    if let Some(f) = in_flight {
-        match get_claim(client, ctx, &f.namespace, &f.name).await {
-            Ok(c) => {
-                plan.lock_log().in_flight = None;
-                if c.metadata.uid == f.uid {
-                    let snapshot_had_finalizer = plan
-                        .updates
-                        .iter()
-                        .find(|u| u.claim.metadata.uid == f.uid)
-                        .is_some_and(|u| has_finalizer(&u.claim));
-                    record_written(plan, &c, |e| {
-                        if c.status.reserved_for.iter().any(|r| r.uid == consumer) {
-                            e.consumer_added = true;
-                        }
-                        if let Some(cur) = c.status.allocation.as_deref() {
-                            let matched = match (&f.api_allocation, &f.allocation) {
-                                (Some(sent), _) => allocation_results_equal(cur, sent),
-                                (None, Some(ours)) => &allocation_from_api(cur) == ours,
-                                (None, None) => false,
-                            };
-                            if matched {
-                                e.our_api_allocation = Some(cur.clone());
-                                e.our_allocation = f
-                                    .allocation
-                                    .clone()
-                                    .or_else(|| Some(allocation_from_api(cur)));
-                            }
-                        }
-                        if f.adds_finalizer && has_finalizer(&c) && !snapshot_had_finalizer {
-                            e.added_finalizer = true;
-                        }
-                    });
-                }
-            }
-            Err(e) if e.is_not_found() => {
-                plan.lock_log().in_flight = None;
-            }
-            Err(_) => {
-                // Reconciliation GET failed: preserve `in_flight` so
-                // `finish_attempt` keeps the device charged until a watch
-                // event or subsequent reconciliation establishes the outcome.
+async fn rollback_inner<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &DraPreBindPlan,
+    limit: Duration,
+) {
+    let log = plan.log_snapshot();
+    for mut rec in plan_recoveries(plan, &log, &plan.consumer.uid, 0) {
+        if !rec.owns_anything() {
+            continue;
+        }
+        for _ in 0..CLAIM_WRITE_ATTEMPTS {
+            let step = recover_step(client, ctx, &mut rec, limit).await;
+            // Cancellation between a request and this store loses nothing:
+            // the log then still says "in flight" / "owned" and the next
+            // pass re-derives the truth from the server.
+            store_recovery(plan, &rec);
+            if !matches!(step, RecoveryStep::RetryNow) {
+                break;
             }
         }
     }
-    let entries = plan.lock_log().entries.clone();
-    let opts = UpdateOptions::default();
-    for entry in entries {
-        for _ in 0..CLAIM_WRITE_ATTEMPTS {
-            let Ok(mut c) = get_claim(client, ctx, &entry.namespace, &entry.name).await else {
-                break;
-            };
-            if c.metadata.uid != entry.uid {
-                break;
+}
+
+/// One [`DraClaimRecovery`] per claim `log` touched (attaching the write
+/// still in flight to its claim).
+fn plan_recoveries(
+    plan: &DraPreBindPlan,
+    log: &DraWriteLog,
+    pod_uid: &str,
+    attempt: u64,
+) -> Vec<DraClaimRecovery> {
+    let had_finalizer = |uid: &str| {
+        plan.updates
+            .iter()
+            .find(|u| u.claim.metadata.uid == uid)
+            .is_some_and(|u| has_finalizer(&u.claim))
+    };
+    let recovery = |entry: DraLogEntry| DraClaimRecovery {
+        pod_uid: pod_uid.to_owned(),
+        attempt,
+        consumer: plan.consumer.clone(),
+        snapshot_had_finalizer: had_finalizer(&entry.uid),
+        entry,
+        in_flight: None,
+    };
+    let mut out: Vec<DraClaimRecovery> = log.entries.iter().cloned().map(recovery).collect();
+    if let Some(f) = &log.in_flight {
+        let pos = out.iter().position(|r| {
+            r.entry.namespace == f.namespace && r.entry.name == f.name && r.entry.uid == f.uid
+        });
+        match pos.and_then(|i| out.get_mut(i)) {
+            Some(r) => r.in_flight = Some(f.clone()),
+            None => {
+                let mut r = recovery(DraLogEntry {
+                    namespace: f.namespace.clone(),
+                    name: f.name.clone(),
+                    uid: f.uid.clone(),
+                    ..DraLogEntry::default()
+                });
+                r.in_flight = Some(f.clone());
+                out.push(r);
             }
-            let mut upd = c.clone();
-            let mut changed = false;
-            if entry.consumer_added {
-                let before = upd.status.reserved_for.len();
-                upd.status.reserved_for.retain(|r| r.uid != consumer);
-                changed |= upd.status.reserved_for.len() != before;
-            }
-            let ours = match (&entry.our_api_allocation, &entry.our_allocation) {
-                (Some(api_a), _) => upd
-                    .status
-                    .allocation
-                    .as_deref()
-                    .is_some_and(|cur| allocation_results_equal(cur, api_a)),
-                (None, Some(a)) => upd
-                    .status
-                    .allocation
-                    .as_deref()
-                    .is_some_and(|cur| &allocation_from_api(cur) == a),
-                (None, None) => false,
-            };
-            if ours && upd.status.reserved_for.is_empty() {
-                upd.status.allocation = None;
-                changed = true;
-            }
-            if changed {
-                match client
-                    .update_status(ctx, &ResourceClaimObject(upd), &opts)
-                    .await
-                {
-                    Ok(o) => {
-                        record_written(plan, &o.0, |_| {});
-                        c = o.0;
-                    }
-                    Err(e) if e.is_conflict() => continue,
-                    Err(_) => break,
-                }
-            }
-            if entry.added_finalizer && c.status.allocation.is_none() && has_finalizer(&c) {
-                let mut upd = c.clone();
-                upd.metadata
-                    .finalizers
-                    .retain(|f| f != DELETE_PROTECTION_FINALIZER);
-                match client
-                    .update_typed(ctx, &ResourceClaimObject(upd), &opts)
-                    .await
-                {
-                    Ok(o) => record_written(plan, &o.0, |_| {}),
-                    Err(e) if e.is_conflict() => continue,
-                    Err(_) => {}
-                }
-            }
-            break;
         }
+    }
+    out
+}
+
+/// Writes the progress of `rec` back to the attempt's log.
+fn store_recovery(plan: &DraPreBindPlan, rec: &DraClaimRecovery) {
+    let e = &rec.entry;
+    let mut log = plan.lock_log();
+    if log
+        .in_flight
+        .as_ref()
+        .is_some_and(|f| f.namespace == e.namespace && f.name == e.name && f.uid == e.uid)
+    {
+        log.in_flight.clone_from(&rec.in_flight);
+    }
+    *log.entry_mut(&e.namespace, &e.name, &e.uid) = e.clone();
+}
+
+/// Result of one [`recover_step`].
+enum RecoveryStep {
+    /// Settled: nothing of the attempt is left on the claim. Carries the last
+    /// server state (`None`: the claim is gone or was replaced).
+    Done(Option<Arc<ResourceClaim>>),
+    /// Lost an optimistic-concurrency race: read again now.
+    RetryNow,
+    /// A request failed, stalled or returned stale data: read again later.
+    RetryLater,
+}
+
+/// A request bounded by `limit` (`None`: it stalled and was abandoned — its
+/// outcome is unknown).
+async fn bounded<T>(
+    limit: Duration,
+    request: impl Future<Output = Result<T, ClientError>>,
+) -> Option<Result<T, ClientError>> {
+    tokio::time::timeout(limit, request).await.ok()
+}
+
+impl DraInFlightWrite {
+    /// The same write again, built on `claim` (the claim at exactly
+    /// `base_rv`, i.e. the object the original was built on) and therefore
+    /// conditional on `(UID, base_rv)`.
+    fn reissue(&self, claim: &ResourceClaim, consumer: &DraConsumerRef) -> ResourceClaim {
+        let mut upd = claim.clone();
+        if self.adds_finalizer && !has_finalizer(&upd) {
+            upd.metadata
+                .finalizers
+                .push(DELETE_PROTECTION_FINALIZER.to_owned());
+        }
+        if self.updates_status {
+            if let Some(a) = &self.api_allocation {
+                upd.status.allocation = Some(Box::new(a.clone()));
+            }
+            if !upd
+                .status
+                .reserved_for
+                .iter()
+                .any(|r| r.uid == consumer.uid)
+            {
+                upd.status
+                    .reserved_for
+                    .push(ResourceClaimConsumerReference {
+                        api_group: consumer.api_group.clone(),
+                        resource: consumer.resource.clone(),
+                        name: consumer.name.clone(),
+                        uid: consumer.uid.clone(),
+                    });
+            }
+        }
+        upd
+    }
+}
+
+/// One pass of the [`DraClaimRecovery`] state machine over `rec`, every
+/// request bounded by `limit`: read the claim, settle the in-flight write
+/// (fencing it when the claim is unchanged), then remove what the attempt
+/// owns with `resourceVersion`-conditional writes. `rec` always reflects
+/// what is proven so far, so a pass can be repeated (or abandoned) at any
+/// point.
+#[allow(clippy::too_many_lines)]
+async fn recover_step<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    rec: &mut DraClaimRecovery,
+    limit: Duration,
+) -> RecoveryStep {
+    let opts = UpdateOptions::default();
+    let read = get_claim(client, ctx, &rec.entry.namespace, &rec.entry.name);
+    let mut c = match bounded(limit, read).await {
+        Some(Ok(c)) if c.metadata.uid == rec.entry.uid => c,
+        // Deleted or replaced: no write against the old incarnation can
+        // land, and the replacement is never touched.
+        Some(Ok(_)) => return rec.gone(),
+        Some(Err(e)) if e.is_not_found() => return rec.gone(),
+        Some(Err(_)) | None => return RecoveryStep::RetryLater,
+    };
+    if let Some(f) = rec.in_flight.clone() {
+        let rv = claim_rv(&c);
+        if rv < f.base_rv {
+            // Older than what the write was built on: proves nothing.
+            return RecoveryStep::RetryLater;
+        }
+        if rv == f.base_rv {
+            // Unchanged: the write may still commit. Fence it by issuing the
+            // same write on the same base — exactly one of the two commits.
+            let upd = ResourceClaimObject(f.reissue(&c, &rec.consumer));
+            let fenced = if f.updates_status {
+                bounded(limit, client.update_status(ctx, &upd, &opts)).await
+            } else {
+                bounded(limit, client.update_typed(ctx, &upd, &opts)).await
+            };
+            match fenced {
+                Some(Ok(o)) => c = o.0,
+                Some(Err(e)) if e.is_conflict() => return RecoveryStep::RetryNow,
+                Some(Err(_)) | None => return RecoveryStep::RetryLater,
+            }
+        }
+        // Past `base_rv`: the write can no longer commit, and `c` shows
+        // whether it did.
+        rec.classify(&c, &f);
+        rec.in_flight = None;
+        rec.entry.last = Some(Arc::new(c.clone()));
+    }
+    let e = &rec.entry;
+    if e.consumer_added || e.our_allocation.is_some() || e.our_api_allocation.is_some() {
+        let mut upd = c.clone();
+        let mut changed = false;
+        if e.consumer_added {
+            let before = upd.status.reserved_for.len();
+            upd.status
+                .reserved_for
+                .retain(|r| r.uid != rec.consumer.uid);
+            changed |= upd.status.reserved_for.len() != before;
+        }
+        let ours = match (upd.status.allocation.as_deref(), &e.our_api_allocation) {
+            (Some(cur), Some(written)) => allocation_results_equal(cur, written),
+            _ => false,
+        };
+        if ours && upd.status.reserved_for.is_empty() {
+            upd.status.allocation = None;
+            upd.status.devices.clear();
+            changed = true;
+        }
+        if changed {
+            let upd = ResourceClaimObject(upd);
+            let write = client.update_status(ctx, &upd, &opts);
+            match bounded(limit, write).await {
+                Some(Ok(o)) => c = o.0,
+                Some(Err(e)) if e.is_conflict() => return RecoveryStep::RetryNow,
+                Some(Err(_)) | None => return RecoveryStep::RetryLater,
+            }
+        }
+        // Removed, or no longer ours to remove (still used by others).
+        rec.entry.consumer_added = false;
+        rec.entry.our_allocation = None;
+        rec.entry.our_api_allocation = None;
+        rec.entry.last = Some(Arc::new(c.clone()));
+    }
+    if rec.entry.added_finalizer {
+        if c.status.allocation.is_none() && has_finalizer(&c) {
+            let mut upd = c.clone();
+            upd.metadata
+                .finalizers
+                .retain(|f| f != DELETE_PROTECTION_FINALIZER);
+            let upd = ResourceClaimObject(upd);
+            let write = client.update_typed(ctx, &upd, &opts);
+            match bounded(limit, write).await {
+                Some(Ok(o)) => c = o.0,
+                Some(Err(e)) if e.is_conflict() => return RecoveryStep::RetryNow,
+                Some(Err(_)) | None => return RecoveryStep::RetryLater,
+            }
+        }
+        rec.entry.added_finalizer = false;
+        rec.entry.last = Some(Arc::new(c.clone()));
+    }
+    RecoveryStep::Done(Some(Arc::new(c)))
+}
+
+/// First delay between two passes of a recovery.
+const RECOVERY_MIN_DELAY: Duration = Duration::from_millis(100);
+/// Cap of the (doubling) delay between two passes.
+const RECOVERY_MAX_DELAY: Duration = Duration::from_secs(10);
+
+/// Drives `job` through the [`DraClaimRecovery`] state machine until it is
+/// settled: failed, stalled (each request is bounded by
+/// `options.claim_request_timeout`) or inconclusive passes are retried with
+/// a capped exponential backoff for as long as the caller keeps polling
+/// (the run loop drops the task on shutdown). Ends early with
+/// [`DraRecoveryOutcome::Retired`] once a claim watch event settled the
+/// recovery ([`DraControllerState`] dropped its record).
+pub async fn recover_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    job: DraRecoveryJob,
+    options: DraOptions,
+) -> DraRecoveryOutcome {
+    let DraRecoveryJob {
+        mut recovery,
+        mut retired,
+        ..
+    } = job;
+    let limit = options.claim_request_timeout;
+    let work = async {
+        let mut delay = RECOVERY_MIN_DELAY;
+        let mut races = 0;
+        loop {
+            match recover_step(client, ctx, &mut recovery, limit).await {
+                RecoveryStep::Done(last) => return last,
+                RecoveryStep::RetryNow if races < CLAIM_WRITE_ATTEMPTS => {
+                    races += 1;
+                    continue;
+                }
+                RecoveryStep::RetryNow | RecoveryStep::RetryLater => {}
+            }
+            races = 0;
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2).min(RECOVERY_MAX_DELAY);
+        }
+    };
+    tokio::select! {
+        biased;
+        // The record was dropped (sender gone): settled by the watch.
+        _ = retired.changed() => DraRecoveryOutcome::Retired,
+        last = Box::pin(work) => DraRecoveryOutcome::Settled(last),
     }
 }
 
@@ -2024,6 +2734,12 @@ pub fn resource_claim_to_input(rc: &ResourceClaim) -> ResourceClaimInput {
         requests,
         constraints,
         allocation,
+        allocation_timestamp_secs: rc
+            .status
+            .allocation
+            .as_deref()
+            .and_then(|a| a.allocation_timestamp)
+            .map(|t| t.unix_seconds()),
         reserved_for,
         device_statuses,
     }

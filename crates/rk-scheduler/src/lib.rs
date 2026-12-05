@@ -41,11 +41,12 @@ pub mod volume;
 
 pub use defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 pub use dra::{
-    DraCelEvaluator, DraClaimUpdate, DraControllerState, DraCycleResources, DraEvent, DraFilter,
-    DraInFlightWrite, DraKind, DraLogEntry, DraOptions, DraPreBindPlan, DraUnresolvedWrite,
-    DraWriteLog, POD_CLAIM_NAME_ANNOTATION, allocation_from_api, allocation_to_api, bind_pod_dra,
-    device_class_to_input, nanos_quantity, quantity_nanos, reread_unresolved_claim,
-    resource_claim_to_input, resource_slice_to_input, rollback_dra_claims,
+    DraCelEvaluator, DraClaimRecovery, DraClaimUpdate, DraControllerState, DraCycleResources,
+    DraEvent, DraFilter, DraInFlightWrite, DraKind, DraLogEntry, DraOptions, DraPreBindPlan,
+    DraRecoveryJob, DraRecoveryOutcome, DraWriteLog, POD_CLAIM_NAME_ANNOTATION,
+    allocation_from_api, allocation_to_api, bind_pod_dra, device_class_to_input, nanos_quantity,
+    quantity_nanos, recover_claim, resource_claim_to_input, resource_slice_to_input,
+    rollback_dra_claims,
 };
 pub use objects::{
     BindingObject, CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject,
@@ -65,7 +66,7 @@ pub use report::{
 };
 pub use scheduler::{
     BindCompletion, BindOutcome, BindRequest, CycleOutcome, DRA_PREBIND_DISABLED, ErrorReport,
-    InvalidConfig, MAX_ASSUME_TTL, NomineeRef, PREBIND_CANCELLED, PreemptRequest,
+    InvalidConfig, MAX_ASSUME_TTL, NomineeRef, PREBIND_CANCELLED, PreemptBasis, PreemptRequest,
     PreemptionOptions, PreemptionResult, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
     SchedulerOptions, UnschedulableReport, WatchConfirmedBind, prebind_and_bind,
     prebind_and_bind_with_dra,

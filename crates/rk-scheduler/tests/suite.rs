@@ -7381,197 +7381,14 @@ mod preemption_dra_integration {
         );
     }
 
-    /// One P1-3 scenario: p1's PreBind adds c1's finalizer, its `/status`
-    /// write then gets no response and the rollback's reconciliation `GET`
-    /// fails too, and the bind completes as failed. Returns the core, its
-    /// clock, the claim as observed, the queued unresolved write and p1.
-    async fn p1_3_unresolved_write() -> (
-        Core,
-        Arc<FakeClock>,
-        ResourceClaim,
-        rk_scheduler::DraUnresolvedWrite,
-        Pod,
-    ) {
-        let clock = FakeClock::new();
-        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
-        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
-        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
-            mk_device_class("gpu", &[]),
-        ))));
-        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
-            mk_slice(
-                "s-n1",
-                "gpu.example.com",
-                "n1",
-                1,
-                Some("n1"),
-                None,
-                vec![Device {
-                    name: "g0".to_owned(),
-                    ..Device::default()
-                }],
-            ),
-        ))));
-        // c1 already carries the finalizer, so the status update is the only
-        // write of the attempt: were the rollback to write the claim itself
-        // (removing a finalizer it added), that RV-preconditioned write
-        // would settle the outcome (the run-loop test below covers that).
-        let mut c1 = mk_claim("ns", "c1", "gpu", &[], 1, "ExactCount");
-        c1.metadata
-            .finalizers
-            .push("resource.kubernetes.io/delete-protection".to_owned());
-        for c in [
-            c1.clone(),
-            mk_claim("ns", "c2", "gpu", &[], 1, "ExactCount"),
-        ] {
-            core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(c))));
-        }
-        let p1 = with_dra_claim(pod("ns", "p1", "500m", "512Mi"), "gpu", "c1");
-        core.on_pod_event(&added(PodObject(p1.clone())));
-        let CycleOutcome::Bind(req1) = core.schedule_one().unwrap() else {
-            panic!("p1 must reserve g0");
-        };
-        let plan1 = req1.dra.as_deref().unwrap();
-
-        let mock = MockClient::new();
-        let claim_path = "/apis/resource.k8s.io/v1/namespaces/ns/resourceclaims/c1";
-        mock.seed_object(
-            &ObjectRef::namespaced(ResourceClaimObject::gvr(), "ns", "c1"),
-            raw(&ResourceClaimObject(c1.clone())),
-        )
-        .unwrap();
-        // The status write gets no response.
-        mock.inject_error(
-            format!("{claim_path}/status"),
-            ClientError::timeout("status response lost"),
-        );
-        let ctx = RequestContext::default();
-        let res = bind_pod_dra(&mock, &ctx, plan1, DraOptions::default()).await;
-        assert!(res.is_err(), "a lost status response must fail PreBind");
-        let log = plan1.log_snapshot();
-        assert!(log.in_flight.as_ref().is_some_and(|f| f.updates_status));
-        // The rollback's reconciliation GET fails: the write stays in flight
-        // (and nothing may be rolled back on a guess).
-        mock.inject_error(claim_path, ClientError::transport("reconcile GET failed"));
-        rollback_dra_claims(&mock, &ctx, plan1, DraOptions::default()).await;
-        assert!(
-            plan1.log_snapshot().in_flight.is_some(),
-            "the write must stay unresolved when the reconciliation GET fails"
-        );
-
-        // The bind completes (PreBind failed): g0 must stay charged.
-        assert!(core.on_bind_result(&req1.key, &req1.uid, req1.attempt, BindOutcome::Failed));
-        assert_eq!(core.dra_attempts_in_flight(), 0);
-        assert_eq!(core.dra_state().unwrap().core().num_unresolved_claims(), 1);
-        let mut writes = core.take_dra_unresolved_writes();
-        assert_eq!(writes.len(), 1, "{writes:?}");
-        let write = writes.remove(0);
-        assert_eq!(
-            (
-                write.namespace.as_str(),
-                write.name.as_str(),
-                write.uid.as_str()
-            ),
-            ("ns", "c1", c1.metadata.uid.as_str())
-        );
-        assert!(core.take_dra_unresolved_writes().is_empty(), "queued once");
-
-        // p2 wants the same exclusive device through c2: no double-booking.
-        core.on_pod_event(&deleted(PodObject(p1.clone())));
-        core.on_pod_event(&added(PodObject(with_dra_claim(
-            pod("ns", "p2", "500m", "512Mi"),
-            "gpu",
-            "c2",
-        ))));
-        let out2 = core.schedule_one().unwrap();
-        assert!(
-            matches!(out2, CycleOutcome::Unschedulable(_)),
-            "g0 must stay charged while c1's status write is unresolved: {out2:?}"
-        );
-        (core, clock, c1, write, p1)
-    }
-
-    /// P1-3: a `/status` write with a lost response **and** a failed
-    /// reconciliation `GET` keeps its exclusive device charged until a later
-    /// read of the claim or a newer watch event establishes the outcome.
-    #[tokio::test]
-    async fn dra_r3_unresolved_status_write_keeps_device_charged_until_reconciled() {
-        let p2_binds = |core: &mut Core, clock: &FakeClock| {
-            clock.advance(Duration::from_secs(60));
-            matches!(
-                core.schedule_one(),
-                Some(CycleOutcome::Bind(ref r)) if r.key.as_ref() == "ns/p2" && r.node == "n1"
-            )
-        };
-
-        // (a) A later read shows the write never landed (the claim is still
-        // at the version the write was issued against): g0 is released.
-        let (mut core, clock, c1, write, _) = Box::pin(p1_3_unresolved_write()).await;
-        let mut not_landed = c1.clone();
-        not_landed.metadata.resource_version = write.base_rv.to_string();
-        assert!(core.on_dra_reconciled(&write, Some(&not_landed)));
-        assert_eq!(core.dra_state().unwrap().core().num_unresolved_claims(), 0);
-        assert!(
-            p2_binds(&mut core, &clock),
-            "g0 must be free once reconciled"
-        );
-
-        // (b) A later read shows the write landed: the reservation is
-        // released but the allocation it wrote keeps g0 charged, before the
-        // claim watch delivers it.
-        let (mut core, clock, c1, write, p1) = Box::pin(p1_3_unresolved_write()).await;
-        let mut landed = c1.clone();
-        landed.metadata.resource_version = next_rv();
-        landed.status.allocation = Some(Box::new(rk_api_resource::AllocationResult {
-            devices: rk_api_resource::DeviceAllocationResult {
-                results: vec![rk_api_resource::DeviceRequestAllocationResult {
-                    request: "gpu".to_owned(),
-                    driver: "gpu.example.com".to_owned(),
-                    pool: "n1".to_owned(),
-                    device: "g0".to_owned(),
-                    ..rk_api_resource::DeviceRequestAllocationResult::default()
-                }],
-                config: Vec::new(),
-            },
-            ..rk_api_resource::AllocationResult::default()
-        }));
-        landed
-            .status
-            .reserved_for
-            .push(ResourceClaimConsumerReference {
-                api_group: String::new(),
-                resource: "pods".to_owned(),
-                name: "p1".to_owned(),
-                uid: p1.metadata.uid.clone(),
-            });
-        assert!(core.on_dra_reconciled(&write, Some(&landed)));
-        assert_eq!(core.dra_state().unwrap().core().num_unresolved_claims(), 0);
-        assert!(
-            !p2_binds(&mut core, &clock),
-            "the landed allocation must keep g0 charged"
-        );
-
-        // (c) The claim is gone (`404`): released.
-        let (mut core, clock, _, write, _) = Box::pin(p1_3_unresolved_write()).await;
-        assert!(core.on_dra_reconciled(&write, None));
-        assert!(p2_binds(&mut core, &clock));
-
-        // (d) A newer claim watch event (unallocated: the write can no longer
-        // land) resolves it without any read.
-        let (mut core, clock, c1, _, _) = Box::pin(p1_3_unresolved_write()).await;
-        let mut newer = c1;
-        newer.metadata.resource_version = next_rv();
-        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(newer))));
-        assert_eq!(core.dra_state().unwrap().core().num_unresolved_claims(), 0);
-        assert!(p2_binds(&mut core, &clock));
-    }
-
     /// P1-3 through `Scheduler::run` against the real in-process
     /// `rk-apiserver`: the claim's first `/status` write is lost before it
     /// reaches the server and every claim `GET` fails for a while, so only
-    /// the run loop's re-read of the unresolved write can establish that it
-    /// never landed. Without it the pod's retries would keep treating the
-    /// claim as allocated and fail PreBind forever.
+    /// the run loop's recovery of the unresolved write can settle it (R4:
+    /// fence the unchanged claim, roll the attempt back, release). Without
+    /// it the pod's retries would keep treating the claim as allocated and
+    /// fail PreBind forever. (The unit-level cases — unchanged claim, landed
+    /// write, `404`, newer watch event — live in the `r4` module below.)
     #[tokio::test]
     async fn apiserver_r3_run_rereads_unresolved_claim_write_and_recovers() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7687,6 +7504,11 @@ mod preemption_dra_integration {
                     assert_eq!((pod.as_str(), node.as_str()), ("ns/p-lost", "n1"));
                     break;
                 }
+                // While its claim's write is being settled the pod is
+                // parked as unschedulable.
+                SchedulerEvent::Unschedulable { ref pod, .. }
+                | SchedulerEvent::ReportObsolete { ref pod }
+                    if pod == "ns/p-lost" => {}
                 other => panic!("unexpected event {other:?}"),
             }
         }
@@ -7802,12 +7624,16 @@ mod preemption_dra_integration {
         // Deallocates the claim, allocates it again with `allocation` (same
         // claim UID, nobody in `reservedFor`), then rolls the older PreBind
         // attempt back: returns the allocation the rollback left behind.
+        // A rollback settles its attempt's ownership for good (R4), so each
+        // scenario starts from the log the PreBind left (`written`).
+        let written = plan.log_snapshot();
         async fn reallocate_then_rollback<C: RkClient>(
             client: &C,
             ctx: &RequestContext,
-            plan: &rk_scheduler::DraPreBindPlan,
+            (plan, written): (&rk_scheduler::DraPreBindPlan, &rk_scheduler::DraWriteLog),
             allocation: &rk_api_resource::AllocationResult,
         ) -> Option<rk_api_resource::AllocationResult> {
+            *plan.lock_log() = written.clone();
             let get = || async {
                 client
                     .get_typed::<ResourceClaimObject>(
@@ -7843,6 +7669,7 @@ mod preemption_dra_integration {
         // Same device, same config, another allocationTimestamp.
         let mut other_time = ours.clone();
         other_time.allocation_timestamp = Some(Time::from_unix_seconds(1_999_999_999));
+        let plan = (plan, &written);
         assert_eq!(
             Box::pin(reallocate_then_rollback(&client, &ctx, plan, &other_time)).await,
             Some(other_time),
@@ -7867,6 +7694,15 @@ mod preemption_dra_integration {
             Box::pin(reallocate_then_rollback(&client, &ctx, plan, &other_config)).await,
             Some(other_config),
             "a reallocation with another devices.config is not ours to clear"
+        );
+        // R4 P1-5: same device, config and timestamp, one result field the
+        // allocator does not read (`skipNodeOperations`) differs.
+        let mut other_field = ours.clone();
+        other_field.devices.results[0].skip_node_operations = vec!["*".to_owned()];
+        assert_eq!(
+            Box::pin(reallocate_then_rollback(&client, &ctx, plan, &other_field)).await,
+            Some(other_field),
+            "a reallocation differing in one result field is not ours to clear"
         );
         // Control: the allocation this attempt wrote (equal in full) is
         // rolled back.
@@ -8857,7 +8693,9 @@ mod preemption_dra_integration {
                     .pod_watch
                     .push_event(ClientWatchEvent::Modified(raw(&PodObject(pre_mut))))
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            // Release the gate only once the scheduler has applied that
+            // watch event (no timing assumption).
+            r4::pod_watch_barrier(&cluster, &mut obs_rx, "marker-rcs").await;
             gate.add_permits(4);
 
             let ev = tokio::time::timeout(Duration::from_secs(5), obs_rx.recv())
@@ -8994,5 +8832,1513 @@ mod preemption_dra_integration {
         filter.prepare_score(&[n1.index(), n2.index()]);
         assert_eq!(filter.score(n1, "n1"), 100);
         assert_eq!(filter.score(n2, "n2"), 87);
+    }
+
+    // ========================================================================
+    // R4: unresolved-write state machine, live PreBind verification, full
+    // allocation identity, binding conditions, preemption basis
+    // ========================================================================
+    mod r4 {
+        use super::*;
+        use rk_api_meta::Condition;
+        use rk_api_resource::AllocatedDeviceStatus;
+        use rk_scheduler::{BindRequest, DraRecoveryJob, DraRecoveryOutcome, recover_claim};
+        use rk_scheduler_core::DELETE_PROTECTION_FINALIZER;
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        type Api = rk_apiserver::LoopbackClient<rk_mvcc_cacher::MvccCacher>;
+
+        /// `ResourceClaim` requests [`ScriptedApi`] can script.
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub(super) enum ClaimOp {
+            Get,
+            Update,
+            UpdateStatus,
+        }
+
+        /// What happens to one scripted `ResourceClaim` request.
+        pub(super) enum Fate {
+            /// Never reaches the server (lost request / client timeout).
+            Lost(ClientError),
+            /// Reaches the server and takes effect; the response is lost.
+            ResponseLost(ClientError),
+            /// Never completes, never reaches the server.
+            Stall,
+            /// Stays **in flight** — even after the caller gave up — until a
+            /// permit is added, then reaches the server. Its outcome is
+            /// reported on the channel returned by [`ScriptedApi::new`]
+            /// (`Err(true)`: `409 Conflict`).
+            Hold(Arc<Semaphore>),
+        }
+
+        /// Scripted fates, FIFO per request kind.
+        type FateScript = Vec<(ClaimOp, VecDeque<Fate>)>;
+
+        /// The real in-process `rk-apiserver` loopback client with scripted
+        /// fates for `ResourceClaim` requests (FIFO per [`ClaimOp`];
+        /// unscripted requests pass through).
+        #[derive(Clone)]
+        pub(super) struct ScriptedApi {
+            inner: Api,
+            fates: Arc<Mutex<FateScript>>,
+            calls: Arc<Mutex<Vec<ClaimOp>>>,
+            held: mpsc::Sender<Result<(), bool>>,
+        }
+
+        impl ScriptedApi {
+            fn new(inner: Api) -> (Self, mpsc::Receiver<Result<(), bool>>) {
+                let (held, held_rx) = mpsc::channel(16);
+                (
+                    Self {
+                        inner,
+                        fates: Arc::default(),
+                        calls: Arc::default(),
+                        held,
+                    },
+                    held_rx,
+                )
+            }
+
+            /// Scripts the next not-yet-scripted `op` request.
+            fn then(&self, op: ClaimOp, fate: Fate) {
+                let mut fates = self.fates.lock().unwrap();
+                match fates.iter_mut().find(|(o, _)| *o == op) {
+                    Some((_, q)) => q.push_back(fate),
+                    None => fates.push((op, VecDeque::from([fate]))),
+                }
+            }
+
+            /// Number of `op` requests issued so far.
+            fn count(&self, op: ClaimOp) -> usize {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|o| **o == op)
+                    .count()
+            }
+
+            fn fate(&self, op: ClaimOp, target: &ObjectRef) -> Option<Fate> {
+                if target.gvr.resource != "resourceclaims" {
+                    return None;
+                }
+                self.calls.lock().unwrap().push(op);
+                self.fates
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|(o, _)| *o == op)
+                    .and_then(|(_, q)| q.pop_front())
+            }
+
+            /// Applies `fate` to `send` (the request itself).
+            async fn apply<F>(
+                fate: Option<Fate>,
+                held: mpsc::Sender<Result<(), bool>>,
+                send: F,
+            ) -> Result<RawObject, ClientError>
+            where
+                F: Future<Output = Result<RawObject, ClientError>> + Send + 'static,
+            {
+                match fate {
+                    None => send.await,
+                    Some(Fate::Lost(e)) => Err(e),
+                    Some(Fate::ResponseLost(e)) => {
+                        drop(send.await);
+                        Err(e)
+                    }
+                    Some(Fate::Stall) => std::future::pending().await,
+                    Some(Fate::Hold(gate)) => {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        tokio::spawn(async move {
+                            gate.acquire().await.unwrap().forget();
+                            let res = send.await;
+                            let verdict =
+                                res.as_ref().map(|_| ()).map_err(ClientError::is_conflict);
+                            held.try_send(verdict).ok();
+                            drop(tx.send(res));
+                        });
+                        rx.await
+                            .unwrap_or_else(|_| Err(ClientError::transport("held request dropped")))
+                    }
+                }
+            }
+        }
+
+        impl RkClient for ScriptedApi {
+            type Watch = <Api as RkClient>::Watch;
+            type TypedWatch<T: ResourceObject> = <Api as RkClient>::TypedWatch<T>;
+
+            fn get(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                opts: &GetOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                let fate = self.fate(ClaimOp::Get, target);
+                let (inner, ctx, target, opts) = (
+                    self.inner.clone(),
+                    ctx.clone(),
+                    target.clone(),
+                    opts.clone(),
+                );
+                Self::apply(fate, self.held.clone(), async move {
+                    inner.get(&ctx, &target, &opts).await
+                })
+            }
+            fn list(
+                &self,
+                ctx: &RequestContext,
+                target: &CollectionRef,
+                opts: &ListOptions,
+            ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send
+            {
+                self.inner.list(ctx, target, opts)
+            }
+            fn create(
+                &self,
+                ctx: &RequestContext,
+                target: &CollectionRef,
+                body: EncodedBody,
+                opts: &CreateOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                self.inner.create(ctx, target, body, opts)
+            }
+            fn update(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                body: EncodedBody,
+                opts: &UpdateOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                let fate = self.fate(ClaimOp::Update, target);
+                let (inner, ctx, target, opts) = (
+                    self.inner.clone(),
+                    ctx.clone(),
+                    target.clone(),
+                    opts.clone(),
+                );
+                Self::apply(fate, self.held.clone(), async move {
+                    inner.update(&ctx, &target, body, &opts).await
+                })
+            }
+            fn patch(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                body: PatchBody,
+                opts: &PatchOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                self.inner.patch(ctx, target, body, opts)
+            }
+            fn delete(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                opts: &DeleteOptions,
+            ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send
+            {
+                self.inner.delete(ctx, target, opts)
+            }
+            fn delete_collection(
+                &self,
+                ctx: &RequestContext,
+                target: &CollectionRef,
+                opts: &DeleteCollectionOptions,
+            ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send
+            {
+                self.inner.delete_collection(ctx, target, opts)
+            }
+            fn watch(
+                &self,
+                ctx: &RequestContext,
+                target: &CollectionRef,
+                opts: &WatchOptions,
+            ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+                self.inner.watch(ctx, target, opts)
+            }
+            fn get_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                sub: &Subresource,
+                opts: &GetOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                self.inner.get_subresource(ctx, target, sub, opts)
+            }
+            fn update_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                sub: &Subresource,
+                body: EncodedBody,
+                opts: &UpdateOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                let fate = if *sub == Subresource::Status {
+                    self.fate(ClaimOp::UpdateStatus, target)
+                } else {
+                    None
+                };
+                let (inner, ctx, target, sub, opts) = (
+                    self.inner.clone(),
+                    ctx.clone(),
+                    target.clone(),
+                    sub.clone(),
+                    opts.clone(),
+                );
+                Self::apply(fate, self.held.clone(), async move {
+                    inner
+                        .update_subresource(&ctx, &target, &sub, body, &opts)
+                        .await
+                })
+            }
+            fn patch_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                sub: &Subresource,
+                body: PatchBody,
+                opts: &PatchOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                self.inner.patch_subresource(ctx, target, sub, body, opts)
+            }
+            fn create_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                sub: &Subresource,
+                body: EncodedBody,
+                opts: &CreateOptions,
+            ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+                self.inner.create_subresource(ctx, target, sub, body, opts)
+            }
+            fn watch_typed<T: ResourceObject>(
+                &self,
+                ctx: &RequestContext,
+                scope: NamespaceScope,
+                opts: &WatchOptions,
+            ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+                self.inner.watch_typed::<T>(ctx, scope, opts)
+            }
+        }
+
+        fn rv_of(c: &ResourceClaim) -> u64 {
+            c.metadata.resource_version.parse().unwrap()
+        }
+
+        async fn get_claim(client: &Api, ctx: &RequestContext, name: &str) -> ResourceClaim {
+            client
+                .get_typed::<ResourceClaimObject>(
+                    ctx,
+                    NamespaceScope::namespaced("ns"),
+                    name,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap()
+                .0
+        }
+
+        /// Creates claim `name` (class `gpu`, one device) in the API,
+        /// already carrying the delete-protection finalizer so that the
+        /// status update is the only write of a PreBind attempt.
+        async fn create_claim(client: &Api, ctx: &RequestContext, name: &str) -> ResourceClaim {
+            let mut c = mk_claim("ns", name, "gpu", &[], 1, "ExactCount");
+            c.metadata.uid.clear();
+            c.metadata.resource_version.clear();
+            c.metadata
+                .finalizers
+                .push(DELETE_PROTECTION_FINALIZER.to_owned());
+            client
+                .create_typed(ctx, &ResourceClaimObject(c), &CreateOptions::default())
+                .await
+                .unwrap()
+                .0
+        }
+
+        fn devices_of(c: &ResourceClaim) -> Vec<&str> {
+            c.status
+                .allocation
+                .as_deref()
+                .map(|a| {
+                    a.devices
+                        .results
+                        .iter()
+                        .map(|r| r.device.as_str())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        /// One node `n1` with one exclusive device `g0`, and claims `c1` and
+        /// `c2` (real API objects) that both need it.
+        struct Fx {
+            client: Api,
+            api: ScriptedApi,
+            held: mpsc::Receiver<Result<(), bool>>,
+            ctx: RequestContext,
+            core: Core,
+            clock: Arc<FakeClock>,
+        }
+
+        impl Fx {
+            async fn new() -> Self {
+                let client = api_client();
+                let ctx = admin_ctx();
+                create_ns(&client, &ctx, "ns").await;
+                let clock = FakeClock::new();
+                let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+                core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+                core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+                    mk_device_class("gpu", &[]),
+                ))));
+                core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+                    mk_slice(
+                        "s-n1",
+                        "gpu.example.com",
+                        "n1",
+                        1,
+                        Some("n1"),
+                        None,
+                        vec![Device {
+                            name: "g0".to_owned(),
+                            ..Device::default()
+                        }],
+                    ),
+                ))));
+                for name in ["c1", "c2"] {
+                    let c = create_claim(&client, &ctx, name).await;
+                    core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(c))));
+                }
+                let (api, held) = ScriptedApi::new(client.clone());
+                Self {
+                    client,
+                    api,
+                    held,
+                    ctx,
+                    core,
+                    clock,
+                }
+            }
+
+            fn add_pod(&mut self, name: &str, claim: &str) -> Pod {
+                let p = with_dra_claim(pod("ns", name, "500m", "512Mi"), "gpu", claim);
+                self.core.on_pod_event(&added(PodObject(p.clone())));
+                p
+            }
+
+            fn remove_pod(&mut self, p: &Pod) {
+                self.core.on_pod_event(&deleted(PodObject(p.clone())));
+            }
+
+            /// The next cycle must assume `key` onto `n1`.
+            fn bind_request(&mut self, key: &str) -> BindRequest {
+                self.clock.advance(Duration::from_secs(60));
+                match self.core.schedule_one() {
+                    Some(CycleOutcome::Bind(req))
+                        if req.key.as_ref() == key && req.node == "n1" =>
+                    {
+                        req
+                    }
+                    other => panic!("{key} must be assumed on n1, got {other:?}"),
+                }
+            }
+
+            /// The next cycle must find `key` unschedulable.
+            fn unschedulable(&mut self, key: &str) -> String {
+                self.clock.advance(Duration::from_secs(60));
+                match self.core.schedule_one() {
+                    Some(CycleOutcome::Unschedulable(rep)) if rep.key.as_ref() == key => {
+                        rep.message
+                    }
+                    other => panic!("{key} must be unschedulable, got {other:?}"),
+                }
+            }
+
+            /// Runs `req`'s PreBind (which must fail), its rollback and its
+            /// failed bind completion; returns the claim recovery it left.
+            async fn fail_attempt(
+                &mut self,
+                req: &BindRequest,
+                opts: DraOptions,
+            ) -> DraRecoveryJob {
+                let plan = req.dra.as_deref().expect("a DRA PreBind plan");
+                bind_pod_dra(&self.api, &self.ctx, plan, opts)
+                    .await
+                    .expect_err("PreBind must fail");
+                rollback_dra_claims(&self.api, &self.ctx, plan, opts).await;
+                assert!(self.core.on_bind_result(
+                    &req.key,
+                    &req.uid,
+                    req.attempt,
+                    BindOutcome::Failed
+                ));
+                assert_eq!(self.core.dra_attempts_in_flight(), 0);
+                let mut jobs = self.core.take_dra_recoveries();
+                assert_eq!(jobs.len(), 1, "one claim recovery expected: {jobs:?}");
+                assert!(self.core.take_dra_recoveries().is_empty(), "queued once");
+                jobs.remove(0)
+            }
+
+            fn unresolved(&self) -> (usize, usize) {
+                let dra = self.core.dra_state().unwrap();
+                (dra.num_recoveries(), dra.core().num_unresolved_claims())
+            }
+
+            /// `key` binds on `n1` and its PreBind gives claim `c2` device `g0`.
+            async fn p2_takes_g0(&mut self) {
+                let req = self.bind_request("ns/p2");
+                bind_pod_dra(
+                    &self.client,
+                    &self.ctx,
+                    req.dra.as_deref().unwrap(),
+                    DraOptions::default(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    devices_of(&get_claim(&self.client, &self.ctx, "c2").await),
+                    ["g0"]
+                );
+            }
+        }
+
+        fn quick() -> DraOptions {
+            DraOptions {
+                prebind_timeout: Duration::from_millis(150),
+                claim_request_timeout: Duration::from_millis(100),
+                ..DraOptions::default()
+            }
+        }
+
+        async fn recover(fx: &Fx, job: DraRecoveryJob, opts: DraOptions) -> DraRecoveryOutcome {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                recover_claim(&fx.api, &fx.ctx, job, opts),
+            )
+            .await
+            .expect("the recovery must settle")
+        }
+
+        /// P0-1. Invariant: a claim read at the version an unsettled write
+        /// was issued against proves nothing — the write may still commit —
+        /// so the device stays charged until the claim's resourceVersion has
+        /// moved (here: by fencing the unchanged claim with a write
+        /// conditional on that same version).
+        ///
+        /// p1's `/status` write is held in flight across the rollback's
+        /// `GET` (which returns the claim unchanged, at the base version).
+        /// B (p2 via c2) must not get `g0` meanwhile, and once the write is
+        /// settled the original, released at last, must be rejected.
+        #[tokio::test]
+        async fn dra_r4_p0_1_base_version_read_never_releases_a_write_still_in_flight() {
+            let mut fx = Box::pin(Fx::new()).await;
+            let gate = Arc::new(Semaphore::new(0));
+            fx.api
+                .then(ClaimOp::UpdateStatus, Fate::Hold(Arc::clone(&gate)));
+            // The rollback's own fencing write does not get through either.
+            fx.api.then(
+                ClaimOp::UpdateStatus,
+                Fate::Lost(ClientError::timeout("fence lost")),
+            );
+            let p1 = fx.add_pod("p1", "c1");
+            let req1 = fx.bind_request("ns/p1");
+            let job = fx.fail_attempt(&req1, quick()).await;
+            let id = job.id;
+            let base_rv = job.recovery.in_flight.as_ref().expect("in flight").base_rv;
+
+            // The rollback did read the claim: unchanged, at the base version.
+            assert_eq!(fx.api.count(ClaimOp::Get), 1);
+            let unchanged = get_claim(&fx.client, &fx.ctx, "c1").await;
+            assert_eq!(rv_of(&unchanged), base_rv);
+            assert!(unchanged.status.allocation.is_none());
+            assert_eq!(fx.unresolved(), (1, 1));
+
+            // B wants the same exclusive device: it must not get it.
+            fx.remove_pod(&p1);
+            fx.add_pod("p2", "c2");
+            fx.unschedulable("ns/p2");
+
+            // The recovery fences the unchanged claim (its resourceVersion
+            // advances), rolls its own write back and only then releases.
+            let outcome = recover(&fx, job, quick()).await;
+            let DraRecoveryOutcome::Settled(Some(last)) = &outcome else {
+                panic!("unexpected outcome {outcome:?}");
+            };
+            assert!(
+                rv_of(last) > base_rv,
+                "settling must move the claim past the write's base version"
+            );
+            assert!(last.status.allocation.is_none() && last.status.reserved_for.is_empty());
+            assert!(fx.core.on_dra_recovered(id, &outcome));
+            assert!(!fx.core.on_dra_recovered(id, &outcome), "released once");
+            assert_eq!(fx.unresolved(), (0, 0));
+
+            // The original write reaches the server only now: it must lose.
+            gate.add_permits(1);
+            let late = tokio::time::timeout(Duration::from_secs(5), fx.held.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(late, Err(true), "the held write must get 409 Conflict");
+            let c1 = get_claim(&fx.client, &fx.ctx, "c1").await;
+            assert!(c1.status.allocation.is_none() && c1.status.reserved_for.is_empty());
+
+            // g0 is free for B, and for B only.
+            fx.p2_takes_g0().await;
+            assert!(devices_of(&get_claim(&fx.client, &fx.ctx, "c1").await).is_empty());
+        }
+
+        /// P0-2. Invariant: a recovery releases exactly the reservation of
+        /// the write it settled — `(pod, attempt, claim UID)` — never
+        /// another incarnation's at the same key.
+        ///
+        /// Claim UID A's write is unresolved; the claim is replaced by UID B
+        /// which gets its own unresolved reservation on `g0`. A's delayed
+        /// completion then arrives.
+        #[tokio::test]
+        async fn dra_r4_p0_2_delayed_completion_of_replaced_claim_keeps_the_replacements_charge() {
+            let mut fx = Box::pin(Fx::new()).await;
+            let lost = || {
+                (
+                    Fate::Lost(ClientError::timeout("status request lost")),
+                    Fate::Lost(ClientError::transport("reconcile GET failed")),
+                )
+            };
+            let (w, g) = lost();
+            fx.api.then(ClaimOp::UpdateStatus, w);
+            fx.api.then(ClaimOp::Get, g);
+            let p1 = fx.add_pod("p1", "c1");
+            let req1 = fx.bind_request("ns/p1");
+            let job_a = fx.fail_attempt(&req1, quick()).await;
+            let id_a = job_a.id;
+            fx.remove_pod(&p1);
+
+            // c1 is deleted and re-created (UID B); the watch delivers both.
+            let mut old = get_claim(&fx.client, &fx.ctx, "c1").await;
+            old.metadata.finalizers.clear();
+            let old = fx
+                .client
+                .update_typed(
+                    &fx.ctx,
+                    &ResourceClaimObject(old),
+                    &UpdateOptions::default(),
+                )
+                .await
+                .unwrap()
+                .0;
+            fx.client
+                .delete_typed::<ResourceClaimObject>(
+                    &fx.ctx,
+                    NamespaceScope::namespaced("ns"),
+                    "c1",
+                    &DeleteOptions::default(),
+                )
+                .await
+                .unwrap();
+            let new = create_claim(&fx.client, &fx.ctx, "c1").await;
+            assert_ne!(new.metadata.uid, old.metadata.uid);
+            let mut gone = old;
+            gone.metadata.resource_version = (rv_of(&new) - 1).to_string();
+            fx.core
+                .on_dra_event(&DraEvent::ResourceClaim(deleted(ResourceClaimObject(gone))));
+            fx.core
+                .on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(new))));
+            assert_eq!(fx.unresolved(), (0, 0), "A is settled by its deletion");
+
+            // B: p3's write on the replacement is unresolved in turn.
+            let (w, g) = lost();
+            fx.api.then(ClaimOp::UpdateStatus, w);
+            fx.api.then(ClaimOp::Get, g);
+            let p3 = fx.add_pod("p3", "c1");
+            let req3 = fx.bind_request("ns/p3");
+            let job_b = fx.fail_attempt(&req3, quick()).await;
+            let id_b = job_b.id;
+            assert_ne!(id_a, id_b);
+            fx.remove_pod(&p3);
+            assert_eq!(fx.unresolved(), (1, 1));
+
+            // A's delayed completion arrives (its read found the claim
+            // replaced), in both shapes a late task can produce.
+            assert!(
+                !fx.core
+                    .on_dra_recovered(id_a, &DraRecoveryOutcome::Settled(None))
+            );
+            let late = recover(&fx, job_a, quick()).await;
+            assert!(matches!(late, DraRecoveryOutcome::Retired), "{late:?}");
+            assert!(!fx.core.on_dra_recovered(id_a, &late));
+            assert_eq!(fx.unresolved(), (1, 1), "B's reservation was released");
+            fx.add_pod("p2", "c2");
+            fx.unschedulable("ns/p2");
+
+            // B's own completion releases it.
+            let outcome = recover(&fx, job_b, quick()).await;
+            assert!(matches!(outcome, DraRecoveryOutcome::Settled(Some(_))));
+            assert!(fx.core.on_dra_recovered(id_b, &outcome));
+            assert_eq!(fx.unresolved(), (0, 0));
+            fx.p2_takes_g0().await;
+        }
+
+        /// P1-6. Invariant: a write that landed after its PreBind failed is
+        /// never just "recorded": its consumer, exact allocation and attempt
+        /// ownership are kept until a conditional rollback removed them, and
+        /// only then is the device released.
+        ///
+        /// p1's `/status` write commits but its response is lost and the
+        /// reconciliation `GET` fails. p1 can never return to `n1` (the node
+        /// gets a taint it does not tolerate), so nothing but the recovery
+        /// can free `g0`.
+        #[tokio::test]
+        async fn dra_r4_p1_6_landed_write_is_rolled_back_before_its_device_is_released() {
+            let mut fx = Box::pin(Fx::new()).await;
+            fx.api.then(
+                ClaimOp::UpdateStatus,
+                Fate::ResponseLost(ClientError::timeout("status response lost")),
+            );
+            fx.api.then(
+                ClaimOp::Get,
+                Fate::Lost(ClientError::transport("reconcile GET failed")),
+            );
+            let p1 = fx.add_pod("p1", "c1");
+            let req1 = fx.bind_request("ns/p1");
+            let job = fx.fail_attempt(&req1, quick()).await;
+            let id = job.id;
+
+            let landed = get_claim(&fx.client, &fx.ctx, "c1").await;
+            assert_eq!(devices_of(&landed), ["g0"], "the write did land");
+            assert_eq!(landed.status.reserved_for.len(), 1);
+            assert_eq!(landed.status.reserved_for[0].uid, p1.metadata.uid);
+
+            // The claim watch delivers the landed write: ownership stays
+            // with the recovery (the claim is not usable, g0 not free).
+            fx.core
+                .on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(landed))));
+            assert_eq!(fx.unresolved(), (1, 1));
+
+            // p1 cannot retry on n1; p2 (tolerating) wants g0 through c2.
+            fx.core.on_node_event(&added(NodeObject(taint_node(
+                node("n1", "4", "8Gi"),
+                "dedicated",
+                "NoSchedule",
+            ))));
+            let mut p2 = with_dra_claim(pod("ns", "p2", "500m", "512Mi"), "gpu", "c2");
+            p2.spec.tolerations.push(Toleration {
+                key: "dedicated".to_owned(),
+                operator: "Exists".to_owned(),
+                effect: "NoSchedule".to_owned(),
+                ..Toleration::default()
+            });
+            fx.core.on_pod_event(&added(PodObject(p2)));
+            fx.clock.advance(Duration::from_secs(60));
+            let mut parked = Vec::new();
+            while let Some(out) = fx.core.schedule_one() {
+                match out {
+                    CycleOutcome::Unschedulable(rep) => parked.push(rep.key.to_string()),
+                    other => panic!("nothing may be scheduled yet, got {other:?}"),
+                }
+            }
+            parked.sort();
+            assert_eq!(parked, ["ns/p1", "ns/p2"]);
+
+            // The recovery rolls the landed write back, then releases.
+            let outcome = recover(&fx, job, quick()).await;
+            let DraRecoveryOutcome::Settled(Some(last)) = &outcome else {
+                panic!("unexpected outcome {outcome:?}");
+            };
+            assert!(last.status.allocation.is_none() && last.status.reserved_for.is_empty());
+            assert!(fx.core.on_dra_recovered(id, &outcome));
+            assert_eq!(fx.unresolved(), (0, 0));
+            let c1 = get_claim(&fx.client, &fx.ctx, "c1").await;
+            assert!(c1.status.allocation.is_none() && c1.status.reserved_for.is_empty());
+            assert!(
+                c1.metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == DELETE_PROTECTION_FINALIZER),
+                "a finalizer the attempt did not add must stay"
+            );
+
+            // The device is available again: p2 gets it (p1 stays parked).
+            fx.clock.advance(Duration::from_secs(60));
+            let mut bound = None;
+            while let Some(out) = fx.core.schedule_one() {
+                match out {
+                    CycleOutcome::Bind(req) => bound = Some(req),
+                    CycleOutcome::Unschedulable(rep) => assert_eq!(rep.key.as_ref(), "ns/p1"),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            let req2 = bound.expect("p2 must get g0 once c1 is rolled back");
+            assert_eq!((req2.key.as_ref(), req2.node.as_str()), ("ns/p2", "n1"));
+            bind_pod_dra(
+                &fx.client,
+                &fx.ctx,
+                req2.dra.as_deref().unwrap(),
+                DraOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                devices_of(&get_claim(&fx.client, &fx.ctx, "c2").await),
+                ["g0"]
+            );
+        }
+
+        /// P1-7. Invariant: no single request can hold an unresolved
+        /// reservation for ever — every recovery request is bounded and
+        /// retried — and a recovery task ends as soon as the claim watch
+        /// settled its write.
+        #[tokio::test]
+        async fn dra_r4_p1_7_stalled_reread_is_bounded_retried_and_retired_by_the_watch() {
+            let unresolved = |fx: &Fx| {
+                fx.api.then(
+                    ClaimOp::UpdateStatus,
+                    Fate::Lost(ClientError::timeout("status request lost")),
+                );
+                fx.api.then(
+                    ClaimOp::Get,
+                    Fate::Lost(ClientError::transport("reconcile GET failed")),
+                );
+            };
+
+            // (a) The first re-read stalls for ever: it is abandoned after
+            // `claim_request_timeout` and the next one settles the write.
+            let mut fx = Box::pin(Fx::new()).await;
+            unresolved(&fx);
+            fx.api.then(ClaimOp::Get, Fate::Stall);
+            let p1 = fx.add_pod("p1", "c1");
+            let req1 = fx.bind_request("ns/p1");
+            let job = fx.fail_attempt(&req1, quick()).await;
+            let id = job.id;
+            fx.remove_pod(&p1);
+            fx.add_pod("p2", "c2");
+            fx.unschedulable("ns/p2");
+            let gets = fx.api.count(ClaimOp::Get);
+            let outcome = recover(&fx, job, quick()).await;
+            assert!(
+                matches!(outcome, DraRecoveryOutcome::Settled(Some(_))),
+                "{outcome:?}"
+            );
+            assert!(
+                fx.api.count(ClaimOp::Get) >= gets + 2,
+                "the stalled GET must be retried"
+            );
+            assert!(fx.core.on_dra_recovered(id, &outcome));
+            fx.p2_takes_g0().await;
+
+            // (b) Every re-read stalls. A claim watch event past the
+            // write's base version (showing nothing of it) settles the
+            // write and retires the task.
+            let mut fx = Box::pin(Fx::new()).await;
+            unresolved(&fx);
+            for _ in 0..64 {
+                fx.api.then(ClaimOp::Get, Fate::Stall);
+            }
+            let p1 = fx.add_pod("p1", "c1");
+            let req1 = fx.bind_request("ns/p1");
+            let job = fx.fail_attempt(&req1, quick()).await;
+            let id = job.id;
+            fx.remove_pod(&p1);
+            fx.add_pod("p2", "c2");
+            fx.unschedulable("ns/p2");
+            let (api, ctx) = (fx.api.clone(), fx.ctx.clone());
+            let task = tokio::spawn(async move { recover_claim(&api, &ctx, job, quick()).await });
+            let mut touched = get_claim(&fx.client, &fx.ctx, "c1").await;
+            touched.metadata.labels = Some(smap(&[("touched", "yes")]));
+            let newer = fx
+                .client
+                .update_typed(
+                    &fx.ctx,
+                    &ResourceClaimObject(touched),
+                    &UpdateOptions::default(),
+                )
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(fx.unresolved(), (1, 1));
+            fx.core
+                .on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(newer))));
+            assert_eq!(fx.unresolved(), (0, 0), "settled by the newer watch event");
+            let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the stalled recovery task must be retired")
+                .unwrap();
+            assert!(
+                matches!(outcome, DraRecoveryOutcome::Retired),
+                "{outcome:?}"
+            );
+            assert!(!fx.core.on_dra_recovered(id, &outcome));
+            fx.p2_takes_g0().await;
+
+            // (c) The claim is gone (`404`): settled, released.
+            let mut fx = Box::pin(Fx::new()).await;
+            unresolved(&fx);
+            let p1 = fx.add_pod("p1", "c1");
+            let req1 = fx.bind_request("ns/p1");
+            let job = fx.fail_attempt(&req1, quick()).await;
+            let id = job.id;
+            fx.remove_pod(&p1);
+            let mut old = get_claim(&fx.client, &fx.ctx, "c1").await;
+            old.metadata.finalizers.clear();
+            fx.client
+                .update_typed(
+                    &fx.ctx,
+                    &ResourceClaimObject(old),
+                    &UpdateOptions::default(),
+                )
+                .await
+                .unwrap();
+            fx.client
+                .delete_typed::<ResourceClaimObject>(
+                    &fx.ctx,
+                    NamespaceScope::namespaced("ns"),
+                    "c1",
+                    &DeleteOptions::default(),
+                )
+                .await
+                .unwrap();
+            let outcome = recover(&fx, job, quick()).await;
+            assert!(
+                matches!(outcome, DraRecoveryOutcome::Settled(None)),
+                "{outcome:?}"
+            );
+            assert!(fx.core.on_dra_recovered(id, &outcome));
+            assert_eq!(fx.unresolved(), (0, 0));
+            fx.add_pod("p2", "c2");
+            fx.p2_takes_g0().await;
+        }
+
+        fn node_a_allocation(dev: &str, node: &str, ts_sec: i64) -> AllocationResult {
+            AllocationResult {
+                devices: DeviceAllocationResult {
+                    results: vec![DeviceRequestAllocationResult {
+                        request: "gpu".to_owned(),
+                        driver: "gpu.example.com".to_owned(),
+                        pool: node.to_owned(),
+                        device: dev.to_owned(),
+                        ..DeviceRequestAllocationResult::default()
+                    }],
+                    config: Vec::new(),
+                },
+                node_selector: Some(Box::new(NodeSelector {
+                    node_selector_terms: Some(vec![NodeSelectorTerm {
+                        match_expressions: Vec::new(),
+                        match_fields: vec![NodeSelectorRequirement {
+                            key: "metadata.name".to_owned(),
+                            operator: "In".to_owned(),
+                            values: vec![node.to_owned()],
+                        }],
+                    }]),
+                })),
+                allocation_timestamp: Some(Time::from_unix_seconds(ts_sec)),
+            }
+        }
+
+        async fn put_status(client: &Api, ctx: &RequestContext, c: ResourceClaim) -> ResourceClaim {
+            client
+                .update_status(ctx, &ResourceClaimObject(c), &UpdateOptions::default())
+                .await
+                .unwrap()
+                .0
+        }
+
+        fn consumer(p: &Pod) -> ResourceClaimConsumerReference {
+            ResourceClaimConsumerReference {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: p.metadata.name.clone(),
+                uid: p.metadata.uid.clone(),
+            }
+        }
+
+        /// A core knowing `node-a` / `node-b`, class `gpu` and `claim`.
+        fn two_node_core(claim: &ResourceClaim) -> Core {
+            let mut core = SchedulerCore::new(&opts_preempt_dra(), FakeClock::new());
+            core.on_node_event(&added(NodeObject(node("node-a", "4", "8Gi"))));
+            core.on_node_event(&added(NodeObject(node("node-b", "4", "8Gi"))));
+            core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+                mk_device_class("gpu", &[]),
+            ))));
+            core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+                claim.clone(),
+            ))));
+            core
+        }
+
+        /// P0-3 (already-reserved variant of
+        /// `apiserver_r3_prebind_rejects_reallocated_claim_to_other_node`).
+        /// Invariant: PreBind never binds on a Filter-time snapshot — a
+        /// claim that already lists the pod in `reservedFor` is still
+        /// carried in the plan and verified against live state (same UID,
+        /// same allocation, pod still reserved).
+        #[tokio::test]
+        async fn dra_r4_p0_3_already_reserved_claim_is_verified_live_before_binding() {
+            let client = api_client();
+            let ctx = admin_ctx();
+            create_ns(&client, &ctx, "ns").await;
+            let p = with_dra_claim(pod("ns", "pod-a", "500m", "512Mi"), "gpu", "c-held");
+            let mut claim = create_claim(&client, &ctx, "c-held").await;
+            claim.status.allocation = Some(Box::new(node_a_allocation(
+                "gpu-a",
+                "node-a",
+                1_700_000_001,
+            )));
+            claim.status.reserved_for.push(consumer(&p));
+            let claim = put_status(&client, &ctx, claim).await;
+
+            let mut core = two_node_core(&claim);
+            core.on_pod_event(&added(PodObject(p.clone())));
+            let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+                panic!("expected bind on node-a");
+            };
+            assert_eq!(req.node, "node-a");
+            let plan = req.dra.as_deref().expect("a DRA PreBind plan");
+
+            // Control: nothing changed — PreBind verifies and writes nothing.
+            bind_pod_dra(&client, &ctx, plan, DraOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                get_claim(&client, &ctx, "c-held")
+                    .await
+                    .metadata
+                    .resource_version,
+                claim.metadata.resource_version
+            );
+
+            // Since Filter: unreserved, deallocated, reallocated to node-b.
+            let mut dealloc = claim.clone();
+            dealloc.status.allocation = None;
+            dealloc.status.reserved_for.clear();
+            let mut realloc = put_status(&client, &ctx, dealloc).await;
+            realloc.status.allocation = Some(Box::new(node_a_allocation(
+                "gpu-b",
+                "node-b",
+                1_700_000_002,
+            )));
+            let realloc = put_status(&client, &ctx, realloc).await;
+            assert_eq!(realloc.metadata.uid, claim.metadata.uid);
+
+            let err = bind_pod_dra(&client, &ctx, plan, DraOptions::default())
+                .await
+                .expect_err("PreBind must verify an already-reserved claim against live state");
+            assert!(
+                err.contains("allocation changed"),
+                "unexpected error: {err}"
+            );
+            let stored = get_claim(&client, &ctx, "c-held").await;
+            assert!(stored.status.reserved_for.is_empty());
+            assert_eq!(devices_of(&stored), ["gpu-b"]);
+
+            // Same allocation again, but the pod is no longer reserved: the
+            // reservation is written (conditionally), not assumed.
+            let mut back = stored;
+            back.status.allocation = None;
+            let mut back = put_status(&client, &ctx, back).await;
+            back.status.allocation = Some(Box::new(node_a_allocation(
+                "gpu-a",
+                "node-a",
+                1_700_000_001,
+            )));
+            put_status(&client, &ctx, back).await;
+            bind_pod_dra(&client, &ctx, plan, DraOptions::default())
+                .await
+                .unwrap();
+            let stored = get_claim(&client, &ctx, "c-held").await;
+            assert_eq!(stored.status.reserved_for, vec![consumer(&p)]);
+        }
+
+        /// P1-5. Invariant: "the same allocation" means equal in **every**
+        /// API field of `devices` and `nodeSelector` (plus the timestamp at
+        /// wire precision), not equal after projection to the fields the
+        /// allocator reads.
+        ///
+        /// The claim is reallocated between Filter and PreBind to an
+        /// allocation that differs in a single result field
+        /// (`skipNodeOperations`) the kernel type does not carry.
+        #[tokio::test]
+        async fn dra_r4_p1_5_allocation_identity_compares_every_api_field() {
+            let client = api_client();
+            let ctx = admin_ctx();
+            create_ns(&client, &ctx, "ns").await;
+            let mut claim = create_claim(&client, &ctx, "c-ident").await;
+            let original = node_a_allocation("gpu-a", "node-a", 1_700_000_001);
+            claim.status.allocation = Some(Box::new(original.clone()));
+            let claim = put_status(&client, &ctx, claim).await;
+
+            let mut core = two_node_core(&claim);
+            let p = with_dra_claim(pod("ns", "pod-a", "500m", "512Mi"), "gpu", "c-ident");
+            core.on_pod_event(&added(PodObject(p.clone())));
+            let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+                panic!("expected bind on node-a");
+            };
+            let plan = req.dra.as_deref().expect("a DRA PreBind plan");
+
+            let mut dealloc = claim.clone();
+            dealloc.status.allocation = None;
+            let mut realloc = put_status(&client, &ctx, dealloc).await;
+            let mut replacement = original;
+            replacement.devices.results[0].skip_node_operations = vec!["*".to_owned()];
+            realloc.status.allocation = Some(Box::new(replacement));
+            let realloc = put_status(&client, &ctx, realloc).await;
+            assert_eq!(
+                realloc
+                    .status
+                    .allocation
+                    .as_deref()
+                    .unwrap()
+                    .devices
+                    .results[0]
+                    .skip_node_operations,
+                ["*"],
+                "fixture: the server must keep the differing field"
+            );
+
+            let err = bind_pod_dra(&client, &ctx, plan, DraOptions::default())
+                .await
+                .expect_err("a replacement differing in one result field is another allocation");
+            assert!(
+                err.contains("allocation changed"),
+                "unexpected error: {err}"
+            );
+            let stored = get_claim(&client, &ctx, "c-ident").await;
+            assert!(
+                stored.status.reserved_for.is_empty(),
+                "the pod was reserved on a different allocation: {:?}",
+                stored.status.reserved_for
+            );
+        }
+
+        fn fpga_device() -> Device {
+            Device {
+                name: "f0".to_owned(),
+                binding_conditions: vec!["Ready".to_owned()],
+                binding_failure_conditions: vec!["Failed".to_owned()],
+                ..Device::default()
+            }
+        }
+
+        fn fpga_allocation(ts: Time) -> AllocationResult {
+            let mut a = node_a_allocation("f0", "n1", 0);
+            a.allocation_timestamp = Some(ts);
+            a.devices.results[0].driver = "fpga.example.com".to_owned();
+            a.devices.results[0].binding_conditions = vec!["Ready".to_owned()];
+            a.devices.results[0].binding_failure_conditions = vec!["Failed".to_owned()];
+            a
+        }
+
+        fn fpga_status(condition: &str) -> AllocatedDeviceStatus {
+            AllocatedDeviceStatus {
+                driver: "fpga.example.com".to_owned(),
+                pool: "n1".to_owned(),
+                device: "f0".to_owned(),
+                conditions: Some(vec![Condition {
+                    type_: condition.to_owned(),
+                    status: "True".to_owned(),
+                    reason: "Reported".to_owned(),
+                    message: "reported by the driver".to_owned(),
+                    last_transition_time: Time::from_unix_seconds(1_700_000_000),
+                    ..Condition::default()
+                }]),
+                ..AllocatedDeviceStatus::default()
+            }
+        }
+
+        /// A core with node `n1`, class `gpu` and the FPGA slice: device `f0`
+        /// with binding conditions (this allocator never hands such a device
+        /// out itself — only an already-allocated claim can hold it) and the
+        /// plain device `f1`.
+        fn fpga_core() -> (Core, Arc<FakeClock>) {
+            let clock = FakeClock::new();
+            let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+            core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+            core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+                mk_device_class("gpu", &[]),
+            ))));
+            core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+                mk_slice(
+                    "s-fpga",
+                    "fpga.example.com",
+                    "n1",
+                    1,
+                    Some("n1"),
+                    None,
+                    vec![
+                        fpga_device(),
+                        Device {
+                            name: "f1".to_owned(),
+                            ..Device::default()
+                        },
+                    ],
+                ),
+            ))));
+            (core, clock)
+        }
+
+        /// Waits until the stored claim satisfies `pred`.
+        async fn claim_when(
+            client: &Api,
+            ctx: &RequestContext,
+            name: &str,
+            pred: impl Fn(&ResourceClaim) -> bool,
+        ) -> ResourceClaim {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let c = get_claim(client, ctx, name).await;
+                    if pred(&c) {
+                        return c;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("claim state")
+        }
+
+        fn poll_fast() -> DraOptions {
+            DraOptions {
+                binding_poll_interval: Duration::from_millis(10),
+                ..DraOptions::default()
+            }
+        }
+
+        /// P1-8, pending and failure paths of an **already-allocated**
+        /// claim. Invariant (upstream v1.37.3): Filter only rejects a claim
+        /// whose device binding failed or timed out; PreBind reserves the
+        /// claim, then waits on its **current** device status — ready
+        /// binds, a failure condition fails the attempt — and a claim left
+        /// unavailable is deallocated (PostFilter) so it can be allocated
+        /// again.
+        #[tokio::test]
+        async fn dra_r4_p1_8_prebind_waits_on_binding_conditions_of_allocated_claims() {
+            let client = api_client();
+            let ctx = admin_ctx();
+            create_ns(&client, &ctx, "ns").await;
+            let now = Time::from_system_time(std::time::SystemTime::now());
+
+            // ---- Pending, then ready: the pod binds.
+            let mut claim = create_claim(&client, &ctx, "c-wait").await;
+            claim.status.allocation = Some(Box::new(fpga_allocation(now)));
+            let claim = put_status(&client, &ctx, claim).await;
+            let (mut core, _clock) = fpga_core();
+            core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim))));
+            let p = with_dra_claim(pod("ns", "p-wait", "500m", "512Mi"), "gpu", "c-wait");
+            core.on_pod_event(&added(PodObject(p.clone())));
+            let Some(CycleOutcome::Bind(req)) = core.schedule_one() else {
+                panic!("pending bindingConditions must pass Filter (PreBind waits)");
+            };
+            let plan = Arc::clone(req.dra.as_ref().unwrap());
+            let (c2, x2) = (client.clone(), ctx.clone());
+            let prebind =
+                tokio::spawn(async move { bind_pod_dra(&c2, &x2, &plan, poll_fast()).await });
+            let reserved = claim_when(&client, &ctx, "c-wait", |c| {
+                c.status
+                    .reserved_for
+                    .iter()
+                    .any(|r| r.uid == p.metadata.uid)
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !prebind.is_finished(),
+                "PreBind must wait while bindingConditions are pending"
+            );
+            let mut ready = reserved;
+            ready.status.devices = vec![fpga_status("Ready")];
+            put_status(&client, &ctx, ready).await;
+            tokio::time::timeout(Duration::from_secs(10), prebind)
+                .await
+                .expect("PreBind must finish once the device is ready")
+                .unwrap()
+                .expect("ready bindingConditions must let the pod bind");
+
+            // ---- Pending, then a failure condition: the attempt fails.
+            let mut claim = create_claim(&client, &ctx, "c-fail").await;
+            claim.status.allocation = Some(Box::new(fpga_allocation(now)));
+            let claim = put_status(&client, &ctx, claim).await;
+            let (mut core, clock) = fpga_core();
+            core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim))));
+            let p = with_dra_claim(pod("ns", "p-fail", "500m", "512Mi"), "gpu", "c-fail");
+            core.on_pod_event(&added(PodObject(p.clone())));
+            let Some(CycleOutcome::Bind(req)) = core.schedule_one() else {
+                panic!("pending bindingConditions must pass Filter (PreBind waits)");
+            };
+            let plan = Arc::clone(req.dra.as_ref().unwrap());
+            let (c2, x2, plan2) = (client.clone(), ctx.clone(), Arc::clone(&plan));
+            let prebind =
+                tokio::spawn(async move { bind_pod_dra(&c2, &x2, &plan2, poll_fast()).await });
+            let reserved = claim_when(&client, &ctx, "c-fail", |c| {
+                c.status
+                    .reserved_for
+                    .iter()
+                    .any(|r| r.uid == p.metadata.uid)
+            })
+            .await;
+            let mut failed = reserved;
+            failed.status.devices = vec![fpga_status("Failed")];
+            put_status(&client, &ctx, failed).await;
+            let err = tokio::time::timeout(Duration::from_secs(10), prebind)
+                .await
+                .expect("PreBind must finish once the binding failed")
+                .unwrap()
+                .expect_err("a bindingFailureCondition must fail PreBind");
+            assert!(
+                err.contains("device binding failed"),
+                "unexpected error: {err}"
+            );
+            rollback_dra_claims(&client, &ctx, &plan, DraOptions::default()).await;
+            assert!(core.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Failed));
+            let unreserved = get_claim(&client, &ctx, "c-fail").await;
+            assert!(unreserved.status.reserved_for.is_empty());
+            assert_eq!(
+                devices_of(&unreserved),
+                ["f0"],
+                "an allocation the attempt did not write is not its to clear"
+            );
+            assert!(
+                core.take_dra_recoveries().is_empty(),
+                "nothing left to recover"
+            );
+
+            // Next cycle: the failed claim is unavailable (Filter) and gets
+            // deallocated (PostFilter).
+            core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+                unreserved,
+            ))));
+            clock.advance(Duration::from_secs(60));
+            let Some(CycleOutcome::Unschedulable(rep)) = core.schedule_one() else {
+                panic!("a claim whose binding failed is unavailable");
+            };
+            assert!(
+                rep.message
+                    .contains("resourceclaim not available on the node"),
+                "{}",
+                rep.message
+            );
+            let mut jobs = core.take_dra_recoveries();
+            assert_eq!(jobs.len(), 1, "the unavailable claim must be deallocated");
+            let job = jobs.remove(0);
+            let id = job.id;
+            let outcome = recover_claim(&client, &ctx, job, DraOptions::default()).await;
+            assert!(core.on_dra_recovered(id, &outcome));
+            let freed = get_claim(&client, &ctx, "c-fail").await;
+            assert!(freed.status.allocation.is_none() && freed.status.devices.is_empty());
+
+            // It can then be allocated afresh (the plain device).
+            clock.advance(Duration::from_secs(60));
+            let Some(CycleOutcome::Bind(req)) = core.schedule_one() else {
+                panic!("the deallocated claim must be allocatable again");
+            };
+            assert_eq!(req.node, "n1");
+            bind_pod_dra(
+                &client,
+                &ctx,
+                req.dra.as_deref().unwrap(),
+                DraOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                devices_of(&get_claim(&client, &ctx, "c-fail").await),
+                ["f1"]
+            );
+        }
+
+        /// P1-8, timeout paths. Invariant: a claim not ready
+        /// `bindingTimeout` after its `allocationTimestamp` is failed by
+        /// PreBind (and unavailable to Filter), exactly like upstream
+        /// `isClaimTimeout`.
+        #[tokio::test]
+        async fn dra_r4_p1_8_binding_conditions_time_out_in_prebind_and_filter() {
+            let client = api_client();
+            let ctx = admin_ctx();
+            create_ns(&client, &ctx, "ns").await;
+
+            // ---- PreBind: the claim was allocated just now (Filter
+            // passes: pending), the device never reports: PreBind gives up
+            // at the binding timeout.
+            let mut claim = create_claim(&client, &ctx, "c-slow").await;
+            claim.status.allocation = Some(Box::new(fpga_allocation(Time::from_system_time(
+                std::time::SystemTime::now(),
+            ))));
+            let claim = put_status(&client, &ctx, claim).await;
+            let (mut core, _clock) = fpga_core();
+            core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim))));
+            let p = with_dra_claim(pod("ns", "p-slow", "500m", "512Mi"), "gpu", "c-slow");
+            core.on_pod_event(&added(PodObject(p.clone())));
+            let Some(CycleOutcome::Bind(req)) = core.schedule_one() else {
+                panic!("pending bindingConditions must pass Filter (PreBind waits)");
+            };
+            let plan = req.dra.as_deref().unwrap();
+            let opts = DraOptions {
+                binding_timeout: Duration::from_secs(1),
+                ..poll_fast()
+            };
+            let started = std::time::Instant::now();
+            let err = tokio::time::timeout(
+                Duration::from_secs(20),
+                bind_pod_dra(&client, &ctx, plan, opts),
+            )
+            .await
+            .expect("PreBind must give up at the binding timeout")
+            .expect_err("bindingConditions that never report must time out");
+            assert!(
+                err.contains("device binding timeout") || err.contains("timed out waiting"),
+                "unexpected error: {err}"
+            );
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            let waiting = get_claim(&client, &ctx, "c-slow").await;
+            assert_eq!(waiting.status.reserved_for, vec![consumer(&p)]);
+            rollback_dra_claims(&client, &ctx, plan, opts).await;
+            let rolled = get_claim(&client, &ctx, "c-slow").await;
+            assert!(rolled.status.reserved_for.is_empty());
+            assert_eq!(devices_of(&rolled), ["f0"]);
+
+            // ---- Filter: a claim allocated long ago whose device still has
+            // not reported is unavailable, and is deallocated.
+            let mut claim = create_claim(&client, &ctx, "c-stale").await;
+            let long_ago =
+                Time::from_system_time(std::time::SystemTime::now() - Duration::from_secs(3_600));
+            claim.status.allocation = Some(Box::new(fpga_allocation(long_ago)));
+            let claim = put_status(&client, &ctx, claim).await;
+            let (mut core, clock) = fpga_core();
+            core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim))));
+            let p = with_dra_claim(pod("ns", "p-stale", "500m", "512Mi"), "gpu", "c-stale");
+            core.on_pod_event(&added(PodObject(p)));
+            let Some(CycleOutcome::Unschedulable(rep)) = core.schedule_one() else {
+                panic!("a claim whose binding timed out is unavailable");
+            };
+            assert!(
+                rep.message
+                    .contains("resourceclaim not available on the node"),
+                "{}",
+                rep.message
+            );
+            let mut jobs = core.take_dra_recoveries();
+            assert_eq!(jobs.len(), 1, "the timed-out claim must be deallocated");
+            let job = jobs.remove(0);
+            let id = job.id;
+            let outcome = recover_claim(&client, &ctx, job, DraOptions::default()).await;
+            assert!(core.on_dra_recovered(id, &outcome));
+            assert!(
+                get_claim(&client, &ctx, "c-stale")
+                    .await
+                    .status
+                    .allocation
+                    .is_none()
+            );
+            clock.advance(Duration::from_secs(60));
+            assert!(
+                matches!(core.schedule_one(), Some(CycleOutcome::Bind(_))),
+                "the deallocated claim must be allocatable again"
+            );
+        }
+
+        /// Pushes a marker pod through the pod watch stream and waits for
+        /// the scheduler to bind it: every watch event pushed before it has
+        /// then been applied (lister and core), without sleeping.
+        pub(super) async fn pod_watch_barrier(
+            cluster: &Cluster,
+            obs_rx: &mut mpsc::Receiver<SchedulerEvent>,
+            name: &str,
+        ) {
+            let mut marker = pod("ns", name, "10m", "16Mi");
+            marker.spec.priority = Some(1_000_000);
+            cluster
+                .router
+                .pods
+                .seed_object(
+                    &ObjectRef::namespaced(PodObject::gvr(), "ns", name),
+                    raw(&PodObject(marker.clone())),
+                )
+                .unwrap();
+            assert!(
+                cluster
+                    .pod_watch
+                    .push_event(ClientWatchEvent::Added(raw(&PodObject(marker))))
+            );
+            let ev = tokio::time::timeout(Duration::from_secs(5), obs_rx.recv())
+                .await
+                .expect("the marker pod must be scheduled")
+                .unwrap();
+            assert!(
+                matches!(ev, SchedulerEvent::Bound { ref pod, .. } if *pod == format!("ns/{name}")),
+                "unexpected event before the marker pod bound: {ev:?}"
+            );
+        }
+
+        /// P0-4. Invariant: no victim is written to unless the live
+        /// preemptor still has the nomination (and effective requests) its
+        /// victims were selected for — both live in `status`, which
+        /// `scheduling_equal` ignores.
+        ///
+        /// The victim's `DisruptionTarget` patch is gated; meanwhile the
+        /// preemptor's `status.nominatedNodeName` is moved to another node.
+        /// The victim must not be deleted.
+        #[tokio::test]
+        async fn preemption_r4_p0_4_nomination_change_cancels_before_the_victim_delete() {
+            let n1 = node("n1", "2", "4Gi");
+            let mut victim = on_node(pod("ns", "v-nom", "1500m", "1Gi"), "n1");
+            victim.spec.priority = Some(10);
+            let mut pre = pod("ns", "pre-nom", "1500m", "1Gi");
+            pre.spec.priority = Some(100);
+            let mut cluster = Cluster::new(&[n1], &[victim, pre.clone()]);
+            let (_pdb_h, pdb_s) = MockWatchStream::pair();
+            let (_pc_h, pc_s) = MockWatchStream::pair();
+            cluster.router.pdbs.enqueue_watch(pdb_s);
+            cluster.router.pcs.enqueue_watch(pc_s);
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let gate = Arc::new(Semaphore::new(0));
+            cluster.router.patch_entered = Some(Arc::clone(&entered));
+            cluster.router.patch_gate = Some(Arc::clone(&gate));
+            let opts = SchedulerOptions {
+                default_spread: false,
+                preemption: Some(PreemptionOptions::default()),
+                ..SchedulerOptions::default()
+            };
+            let (task, ctrl, mut obs_rx) = cluster.start_with(opts, None);
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+
+            // Somebody else nominates the preemptor elsewhere while the
+            // victim's status patch is still held.
+            let mut moved = pre;
+            moved.metadata.resource_version = next_rv();
+            moved.status.nominated_node_name = "n-elsewhere".to_owned();
+            assert!(
+                cluster
+                    .pod_watch
+                    .push_event(ClientWatchEvent::Modified(raw(&PodObject(moved))))
+            );
+            pod_watch_barrier(&cluster, &mut obs_rx, "marker-nom").await;
+            gate.add_permits(4);
+
+            let ev = tokio::time::timeout(Duration::from_secs(5), obs_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                ev,
+                SchedulerEvent::PreemptionCancelled {
+                    pod: "ns/pre-nom".to_owned(),
+                },
+                "a nomination change must cancel the preemption"
+            );
+            ctrl.shutdown();
+            let stats = task.await.unwrap();
+            assert_eq!(stats.preemptions_cancelled, 1);
+            assert_eq!(stats.victims_evicted, 0);
+            assert!(
+                !cluster
+                    .router
+                    .pods
+                    .recorded_calls()
+                    .iter()
+                    .any(|c| c.verb == MockVerb::Delete),
+                "no victim DELETE may be issued after the nomination changed"
+            );
+        }
     }
 }

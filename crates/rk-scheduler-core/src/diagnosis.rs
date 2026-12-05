@@ -179,9 +179,17 @@ pub enum FailReason {
     DraCannotAllocate = 21,
     /// `dynamicresources`: allocated claim's `status.reservedFor` is at capacity.
     DraReservedForFull = 22,
+    /// `dynamicresources`: an allocated claim's device binding failed
+    /// (`bindingFailureConditions`) or timed out waiting for its
+    /// `bindingConditions` (upstream `resourceclaim not available on the
+    /// node`).
+    DraClaimNotAvailable = 23,
+    /// `dynamicresources`: a `/status` write of this scheduler on the claim
+    /// has an unknown outcome and is still being settled / rolled back.
+    DraClaimWriteUnsettled = 24,
 }
 
-const REASON_COUNT: usize = 23;
+const REASON_COUNT: usize = 25;
 
 impl FailReason {
     /// All reasons.
@@ -209,6 +217,8 @@ impl FailReason {
         Self::DraNodeMismatch,
         Self::DraCannotAllocate,
         Self::DraReservedForFull,
+        Self::DraClaimNotAvailable,
+        Self::DraClaimWriteUnsettled,
     ];
 
     /// Upstream status reason string.
@@ -246,6 +256,10 @@ impl FailReason {
             Self::DraNodeMismatch => "node(s) didn't match allocated resource claim node selector",
             Self::DraCannotAllocate => "cannot allocate dynamic resources",
             Self::DraReservedForFull => "resource claim reservedFor is full",
+            Self::DraClaimNotAvailable => "resourceclaim not available on the node",
+            Self::DraClaimWriteUnsettled => {
+                "resource claim has a status write whose outcome is still being settled"
+            }
         }
     }
 
@@ -274,7 +288,9 @@ impl FailReason {
             Self::DraClaimNotFound
             | Self::DraNodeMismatch
             | Self::DraCannotAllocate
-            | Self::DraReservedForFull => Plugin::DynamicResources,
+            | Self::DraReservedForFull
+            | Self::DraClaimNotAvailable
+            | Self::DraClaimWriteUnsettled => Plugin::DynamicResources,
         }
     }
 }
