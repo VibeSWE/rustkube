@@ -45,8 +45,8 @@ pub use assertions::{AssertKind, AssertionRegistry};
 pub use clock::{SimClock, TICK_NS};
 pub use faults::{Fault, FaultPlan, FaultPoint};
 pub use k8s_driver::{
-    DriverConfig, LinearizabilityRunReport, OpCounts, TargetConfig, WireFormatCounts, WireMode,
-    run_http_linearizability,
+    DriverConfig, DriverError, DriverErrorKind, LinearizabilityRunReport, OpCounts, TargetConfig,
+    WireFormatCounts, WireMode, run_http_linearizability,
 };
 pub use kv_model::{GetRvMode, KvInput, KvModel, KvOutput, KvState, ListRvMode, LiveEntry};
 pub use oracle::{

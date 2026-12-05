@@ -224,10 +224,23 @@ pub struct KvState {
     /// Chronological historical snapshots with constrained revision intervals
     /// (populated when `track_snapshots` is enabled).
     pub snapshots: Arc<Vec<SnapshotEntry>>,
-    /// Maps a currently-absent key to the `op.id` of the tracked `Delete`
-    /// operation that most recently removed it in this branch (populated only
-    /// when the history contains a potential concurrent delete-vs-conflict race).
-    pub last_delete_op_by_key: BTreeMap<String, usize>,
+    /// Maps a currently-absent key to `(op.id, latest_ns)` of the tracked
+    /// `Delete` operation that most recently removed it in this branch
+    /// (populated only when the history contains a potential concurrent
+    /// delete-vs-conflict race). `latest_ns` is the latest instant at which
+    /// that removal can still have taken effect given every operation
+    /// linearized since: the minimum of the effective returns of the Delete
+    /// and of all operations ordered after it, rounded down to the invocation
+    /// time of a conflicting request that could still use it.
+    pub last_delete_op_by_key: BTreeMap<String, (usize, u64)>,
+    /// Largest watch-observed commit RV this branch has attributed to a
+    /// linearized operation. Observed commits are attributed in RV order, one
+    /// operation each, and none may be skipped.
+    pub observed_upto: u64,
+    /// Lower bound of the RV at which each key was most recently deleted in
+    /// this branch (populated only when the history carries UID-guarded
+    /// requests, see [`KvModel::with_incarnation_guards`]).
+    pub removed_floor: BTreeMap<String, u64>,
     /// Unresolved commit RV intervals `(rv_lo, rv_hi, snap_idx)` for live keys
     /// created or updated by an unhinted `Unknown` mutation whose true server RV
     /// may be constrained later by a CAS precondition, `Get`, `Delete`, or `List`.
@@ -266,6 +279,37 @@ fn propagate_snapshot_bounds(chain: &mut [SnapshotEntry]) -> bool {
         }
     }
     chain[0].rev_lo <= chain[0].rev_hi
+}
+
+/// Rewrites the placeholder RV `old_rv` that snapshots `si..` carry for a
+/// pending `key` (still holding `value`) to `new_rv`.
+fn rewrite_placeholder_rv(
+    chain: &mut [SnapshotEntry],
+    si: usize,
+    key: &str,
+    old_rv: u64,
+    value: &str,
+    new_rv: u64,
+) {
+    for snap in chain.iter_mut().skip(si) {
+        if snap
+            .live
+            .get(key)
+            .is_some_and(|e| e.rv == old_rv && e.value == value)
+        {
+            let mut updated = (*snap.live).clone();
+            updated.insert(
+                key.to_owned(),
+                LiveEntry {
+                    value: value.to_owned(),
+                    rv: new_rv,
+                },
+            );
+            snap.live = Arc::new(updated);
+        } else {
+            break;
+        }
+    }
 }
 
 impl KvState {
@@ -319,24 +363,57 @@ impl KvState {
                     target_snap.rev_lo = target_snap.rev_lo.max(exact_rv);
                     target_snap.rev_hi = target_snap.rev_hi.min(exact_rv);
                 }
-                for snap in chain.iter_mut().skip(si) {
-                    if snap
-                        .live
-                        .get(key)
-                        .is_some_and(|e| e.rv == lo && e.value == old_val)
-                    {
-                        let mut updated = (*snap.live).clone();
-                        updated.insert(
-                            key.to_owned(),
-                            LiveEntry {
-                                value: old_val.clone(),
-                                rv: exact_rv,
-                            },
-                        );
-                        snap.live = Arc::new(updated);
-                    } else {
-                        break;
-                    }
+                rewrite_placeholder_rv(&mut chain, si, key, lo, &old_val, exact_rv);
+                if !propagate_snapshot_bounds(&mut chain) {
+                    return false;
+                }
+                if let Some(last) = chain.last() {
+                    self.rev = self.rev.max(last.rev_lo);
+                }
+                self.snapshots = Arc::new(chain);
+            }
+        }
+        true
+    }
+
+    /// Narrows a pending key's unknown commit RV to `[new_lo, new_hi]` (a
+    /// sub-interval of its current bounds), updating `live`, `rev`, and the
+    /// snapshot chain consistently. Returns `false` if the narrowed interval
+    /// contradicts another constraint of this branch.
+    fn restrict_pending_key(
+        &mut self,
+        key: &str,
+        new_lo: u64,
+        new_hi: u64,
+        track_snapshots: bool,
+    ) -> bool {
+        if new_lo > new_hi {
+            return false;
+        }
+        if new_lo == new_hi {
+            return self.pin_pending_key(key, new_lo, track_snapshots);
+        }
+        let Some(&(lo, hi, snap_idx)) = self.pending_rv_bounds.get(key) else {
+            return false;
+        };
+        if new_lo < lo || new_hi > hi {
+            return false;
+        }
+        let Some(entry) = self.live.get_mut(key) else {
+            return false;
+        };
+        let old_val = entry.value.clone();
+        entry.rv = new_lo;
+        self.rev = self.rev.max(new_lo);
+        if track_snapshots {
+            if let Some(si) = snap_idx {
+                let mut chain = (*self.snapshots).clone();
+                if let Some(target_snap) = chain.get_mut(si) {
+                    target_snap.rev_lo = target_snap.rev_lo.max(new_lo);
+                    target_snap.rev_hi = target_snap.rev_hi.min(new_hi);
+                }
+                if new_lo != lo {
+                    rewrite_placeholder_rv(&mut chain, si, key, lo, &old_val, new_lo);
                 }
                 if !propagate_snapshot_bounds(&mut chain) {
                     return false;
@@ -347,6 +424,8 @@ impl KvState {
                 self.snapshots = Arc::new(chain);
             }
         }
+        self.pending_rv_bounds
+            .insert(key.to_owned(), (new_lo, new_hi, snap_idx));
         true
     }
 
@@ -509,6 +588,83 @@ struct CoveredWatchStream {
     delete_events: HashMap<String, Vec<CoveredDeleteEvent>>,
 }
 
+/// What a live watch event says committed at one RV.
+#[derive(Clone, Debug)]
+enum ObservedEffect {
+    /// `ADDED` / `MODIFIED` of `key` carrying `value`.
+    Value {
+        kind: WatchEventKind,
+        key: String,
+        value: String,
+    },
+    /// `DELETED` of `key`, whose last state was `prev_val` at `prev_rv`.
+    Delete {
+        key: String,
+        prev_rv: Option<u64>,
+        prev_val: Option<String>,
+    },
+    /// Streams disagree about this RV; no single operation explains both.
+    Contradictory,
+}
+
+/// A commit some watch stream delivered as a live event at an RV above the
+/// baseline. The WGL witness must attribute it to exactly one operation.
+#[derive(Clone, Debug)]
+struct ObservedCommit {
+    effect: ObservedEffect,
+    /// Earliest non-zero receipt time across streams (0 when unknown).
+    min_recv_ns: u64,
+}
+
+/// The effect a candidate operation would have at its commit point.
+enum CommitEffect<'a> {
+    Value {
+        kind: WatchEventKind,
+        key: &'a str,
+        value: &'a str,
+    },
+    /// Removal of `key`, currently holding `value` at an RV in `rv_lo..=rv_hi`.
+    Delete {
+        key: &'a str,
+        rv_lo: u64,
+        rv_hi: u64,
+        value: &'a str,
+    },
+}
+
+impl ObservedCommit {
+    fn explained_by(&self, effect: &CommitEffect<'_>) -> bool {
+        match (&self.effect, effect) {
+            (
+                ObservedEffect::Value { kind, key, value },
+                CommitEffect::Value {
+                    kind: c_kind,
+                    key: c_key,
+                    value: c_value,
+                },
+            ) => kind == c_kind && key == c_key && value == c_value,
+            (
+                ObservedEffect::Delete {
+                    key,
+                    prev_rv,
+                    prev_val,
+                },
+                CommitEffect::Delete {
+                    key: c_key,
+                    rv_lo,
+                    rv_hi,
+                    value,
+                },
+            ) => {
+                key == c_key
+                    && prev_rv.is_none_or(|pr| pr >= *rv_lo && pr <= *rv_hi)
+                    && prev_val.as_deref() == Some(*value)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Deduplicated live `DELETED` event across watch streams for 1-to-1 delete matching.
 struct CollectedDeleteEvent {
     del_rv: u64,
@@ -565,6 +721,16 @@ pub struct KvModel {
     /// `(key, value)` pairs produced solely by post-baseline CRUD operations
     /// (never admissible in a pre-epoch historical snapshot).
     post_epoch_only_values: HashSet<(String, String)>,
+    /// Every commit above the baseline that a watch stream delivered as a
+    /// live event, by RV. Each must be the commit of exactly one operation in
+    /// the witness, attributed in RV order.
+    observed_commits: BTreeMap<u64, ObservedCommit>,
+    /// For each tracked `Delete` `op.id`: the sorted invocation times of the
+    /// `Conflict` operations that list it in `overlapping_deletes_by_conflict`.
+    conflict_calls_by_delete: BTreeMap<usize, Vec<u64>>,
+    /// `op.id -> guard_rv` for requests that carried a UID precondition: the
+    /// RV at which the client had observed the incarnation it named.
+    incarnation_guards: BTreeMap<usize, u64>,
 }
 
 impl Default for KvModel {
@@ -595,6 +761,9 @@ impl KvModel {
             overlapping_deletes_by_conflict: BTreeMap::new(),
             tracked_delete_ops: BTreeSet::new(),
             post_epoch_only_values: HashSet::new(),
+            observed_commits: BTreeMap::new(),
+            conflict_calls_by_delete: BTreeMap::new(),
+            incarnation_guards: BTreeMap::new(),
         }
     }
 
@@ -620,6 +789,21 @@ impl KvModel {
         snapshots.sort_by_key(|(rv, _)| *rv);
         snapshots.dedup_by_key(|(rv, _)| *rv);
         self.pre_baseline_snapshots = snapshots;
+        self
+    }
+
+    /// Declares which `Delete` operations carried a UID precondition
+    /// (`op.id -> guard_rv`, the RV at which the client had observed the
+    /// object whose UID it sent).
+    ///
+    /// A UID names one incarnation of a key. Such a `Delete` removes the key
+    /// only while that incarnation is still the live one; once the key has
+    /// been deleted after `guard_rv` (and so, if live, re-created), the only
+    /// admissible outcome against the live key is `Conflict`, whatever its
+    /// resourceVersion precondition.
+    #[must_use]
+    pub fn with_incarnation_guards(mut self, guards: BTreeMap<usize, u64>) -> Self {
+        self.incarnation_guards = guards;
         self
     }
 
@@ -763,6 +947,15 @@ impl KvModel {
                                 if ev.rv > self.initial_rev && ev.recv_ns > 0 {
                                     raw_receipt_floors.push((ev.recv_ns, ev.rv));
                                 }
+                                self.record_observed_commit(
+                                    ev.rv,
+                                    ObservedEffect::Value {
+                                        kind: ev.kind,
+                                        key: k.clone(),
+                                        value: v.clone(),
+                                    },
+                                    ev.recv_ns,
+                                );
                                 self.bind_watch_value_event(ops, ev.kind, k, v, ev.rv, ev.recv_ns);
                             }
                         }
@@ -792,6 +985,15 @@ impl KvModel {
                                 if ev.rv > self.initial_rev && ev.recv_ns > 0 {
                                     raw_receipt_floors.push((ev.recv_ns, ev.rv));
                                 }
+                                self.record_observed_commit(
+                                    ev.rv,
+                                    ObservedEffect::Delete {
+                                        key: k.clone(),
+                                        prev_rv,
+                                        prev_val: ev.value.clone(),
+                                    },
+                                    ev.recv_ns,
+                                );
                                 let entry = collected_deletes_by_key
                                     .entry(k.clone())
                                     .or_default()
@@ -896,14 +1098,460 @@ impl KvModel {
                 }
                 if !overlapping.is_empty() {
                     self.tracked_delete_ops.extend(overlapping.iter().copied());
+                    for &did in &overlapping {
+                        self.conflict_calls_by_delete
+                            .entry(did)
+                            .or_default()
+                            .push(op.call);
+                    }
                     self.overlapping_deletes_by_conflict
                         .insert(op.id, overlapping);
                 }
             }
         }
+        for calls in self.conflict_calls_by_delete.values_mut() {
+            calls.sort_unstable();
+            calls.dedup();
+        }
 
         self.track_snapshots = needs_snapshots;
         self
+    }
+
+    /// Records a live watch event at `rv` as a commit the witness must
+    /// attribute to one operation (events at or below the baseline are state
+    /// the model starts from, not commits of recorded operations).
+    fn record_observed_commit(&mut self, rv: u64, effect: ObservedEffect, recv_ns: u64) {
+        if rv <= self.initial_rev {
+            return;
+        }
+        let Some(cur) = self.observed_commits.get_mut(&rv) else {
+            self.observed_commits.insert(
+                rv,
+                ObservedCommit {
+                    effect,
+                    min_recv_ns: recv_ns,
+                },
+            );
+            return;
+        };
+        if recv_ns > 0 && (cur.min_recv_ns == 0 || recv_ns < cur.min_recv_ns) {
+            cur.min_recv_ns = recv_ns;
+        }
+        let agrees = match (&mut cur.effect, &effect) {
+            (
+                ObservedEffect::Value { kind, key, value },
+                ObservedEffect::Value {
+                    kind: o_kind,
+                    key: o_key,
+                    value: o_value,
+                },
+            ) => kind == o_kind && key == o_key && value == o_value,
+            (
+                ObservedEffect::Delete {
+                    key,
+                    prev_rv,
+                    prev_val,
+                },
+                ObservedEffect::Delete {
+                    key: o_key,
+                    prev_rv: o_prev_rv,
+                    prev_val: o_prev_val,
+                },
+            ) => {
+                let same = key == o_key
+                    && prev_val == o_prev_val
+                    && (prev_rv.is_none() || o_prev_rv.is_none() || prev_rv == o_prev_rv);
+                if same && prev_rv.is_none() {
+                    *prev_rv = *o_prev_rv;
+                }
+                same
+            }
+            _ => false,
+        };
+        if !agrees {
+            cur.effect = ObservedEffect::Contradictory;
+        }
+    }
+
+    /// Smallest watch-observed commit this branch has not yet attributed.
+    fn next_unconsumed_observed(&self, state: &KvState) -> Option<(u64, &ObservedCommit)> {
+        self.observed_commits
+            .range((
+                std::ops::Bound::Excluded(state.observed_upto),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .map(|(&rv, commit)| (rv, commit))
+    }
+
+    /// Decides whether an operation with `effect` may commit at exactly `rv`
+    /// and returns the branch's new `observed_upto` if so.
+    ///
+    /// Commit RVs only grow along a witness, so committing above an observed
+    /// commit that is still unattributed would leave it without an operation
+    /// for good; committing exactly at one requires being the operation the
+    /// watch saw.
+    fn attribute_exact_commit(
+        &self,
+        state: &KvState,
+        rv: u64,
+        effect: &CommitEffect<'_>,
+    ) -> Option<u64> {
+        if rv <= state.observed_upto {
+            return None;
+        }
+        match self.next_unconsumed_observed(state) {
+            Some((next_rv, _)) if next_rv < rv => None,
+            Some((next_rv, commit)) if next_rv == rv => commit.explained_by(effect).then_some(rv),
+            _ => Some(state.observed_upto),
+        }
+    }
+
+    /// Intervals in which an operation may commit at an RV no watch reported:
+    /// outside every covered watch window and strictly below the next
+    /// observed commit this branch still has to attribute.
+    fn hidden_commit_intervals(&self, state: &KvState, min_rev_lo: u64) -> Vec<(u64, u64)> {
+        let mut intervals = self.uncovered_commit_intervals(min_rev_lo);
+        if let Some((next_rv, _)) = self.next_unconsumed_observed(state) {
+            let cap = next_rv.saturating_sub(1);
+            intervals.retain_mut(|(lo, hi)| {
+                *hi = (*hi).min(cap);
+                *lo <= *hi
+            });
+        }
+        intervals
+    }
+
+    /// Post-processes one successor produced by linearizing an operation
+    /// whose effective return is `eff_return`; returns `false` to drop it.
+    fn settle_successor(&self, next: &mut KvState, eff_return: u64) -> bool {
+        // An observed commit at or below the branch's revision floor can no
+        // longer be produced by any later operation.
+        if self
+            .observed_commits
+            .range(..=next.rev)
+            .next_back()
+            .is_some_and(|(&rv, _)| rv > next.observed_upto)
+        {
+            return false;
+        }
+        // Everything ordered after a removal takes effect no earlier than it,
+        // so the removal happened no later than each such operation returned.
+        if !next.last_delete_op_by_key.is_empty() {
+            next.last_delete_op_by_key.retain(|_, (did, latest)| {
+                let bound = (*latest).min(eff_return);
+                let usable = self.conflict_calls_by_delete.get(did).and_then(|calls| {
+                    let pos = calls.partition_point(|&call| call <= bound);
+                    pos.checked_sub(1).and_then(|p| calls.get(p).copied())
+                });
+                usable.is_some_and(|call| {
+                    *latest = call;
+                    true
+                })
+            });
+        }
+        true
+    }
+
+    fn settle_successors(&self, eff_return: u64, start: usize, out: &mut Vec<KvState>) {
+        let mut pos = 0usize;
+        out.retain_mut(|next| {
+            let idx = pos;
+            pos += 1;
+            idx < start || self.settle_successor(next, eff_return)
+        });
+    }
+
+    /// A `Conflict` against an absent key is a delete race only if the
+    /// removing `Delete` overlaps the request AND the removal can still be
+    /// placed at or after the request's invocation.
+    fn absent_conflict_is_delete_race(
+        &self,
+        state: &KvState,
+        op_id: usize,
+        call_ns: u64,
+        key: &str,
+    ) -> bool {
+        self.overlapping_deletes_by_conflict
+            .get(&op_id)
+            .is_some_and(|dels| {
+                state
+                    .last_delete_op_by_key
+                    .get(key)
+                    .is_some_and(|(did, latest)| dels.contains(did) && call_ns <= *latest)
+            })
+    }
+
+    /// A CAS at `expected_rv` lost against the live `key`, so the key's RV is
+    /// not `expected_rv`. When that RV is still a hidden interval the point is
+    /// removed from it (splitting the branch in two when it lies inside), so
+    /// the same hidden RV can never also explain a CAS success at
+    /// `expected_rv`.
+    fn push_cas_conflict_successors(
+        &self,
+        state: &KvState,
+        key: &str,
+        expected_rv: u64,
+        out: &mut Vec<KvState>,
+    ) {
+        let Some(cur) = state.live.get(key) else {
+            return;
+        };
+        let Some(&(lo, hi, _)) = state.pending_rv_bounds.get(key) else {
+            if cur.rv != expected_rv {
+                out.push(state.clone());
+            }
+            return;
+        };
+        if expected_rv < lo || expected_rv > hi {
+            out.push(state.clone());
+            return;
+        }
+        if expected_rv > lo {
+            let mut below = state.clone();
+            if below.restrict_pending_key(key, lo, expected_rv - 1, self.track_snapshots) {
+                out.push(below);
+            }
+        }
+        if expected_rv < hi {
+            let mut above = state.clone();
+            if above.restrict_pending_key(key, expected_rv + 1, hi, self.track_snapshots) {
+                out.push(above);
+            }
+        }
+    }
+
+    /// `true` iff `op_id` carried a UID precondition naming an incarnation of
+    /// `key` that this branch has deleted since the client observed it.
+    fn incarnation_replaced(&self, state: &KvState, op_id: usize, key: &str) -> bool {
+        self.incarnation_guards
+            .get(&op_id)
+            .is_some_and(|&guard_rv| {
+                state
+                    .removed_floor
+                    .get(key)
+                    .is_some_and(|&removed| removed > guard_rv)
+            })
+    }
+
+    /// Pushes the successor of `base` in which `key` is written with `value`
+    /// at exactly `rv`, if that commit is admissible.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_value_exact(
+        &self,
+        base: &KvState,
+        kind: WatchEventKind,
+        key: &str,
+        value: &str,
+        rv: u64,
+        min_bm_rev: u64,
+        out: &mut Vec<KvState>,
+    ) {
+        if rv <= base.rev.max(min_bm_rev) || !self.covered_value_event_ok(kind, key, value, rv) {
+            return;
+        }
+        let Some(observed_upto) =
+            self.attribute_exact_commit(base, rv, &CommitEffect::Value { kind, key, value })
+        else {
+            return;
+        };
+        let mut next = base.clone();
+        if !next.tighten_pending_hi_before_commit(rv) {
+            return;
+        }
+        next.live.insert(
+            key.to_owned(),
+            LiveEntry {
+                value: value.to_owned(),
+                rv,
+            },
+        );
+        next.last_delete_op_by_key.remove(key);
+        next.rev = rv;
+        next.observed_upto = observed_upto;
+        if next
+            .push_mutation_snapshot(rv, rv, self.track_snapshots)
+            .is_some()
+        {
+            out.push(next);
+        }
+    }
+
+    /// Pushes the successors of `base` in which an ambiguous write of `key`
+    /// committed: at its hinted RV, at the next unattributed observed commit
+    /// when that event carries the same write, or (with no hint at all) at a
+    /// hidden RV.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_ambiguous_value(
+        &self,
+        base: &KvState,
+        forced_rv: Option<u64>,
+        kind: WatchEventKind,
+        key: &str,
+        value: &str,
+        min_bm_rev: u64,
+        out: &mut Vec<KvState>,
+    ) {
+        let hint_rv = forced_rv.or_else(|| {
+            self.value_rv_hints
+                .get(&(key.to_owned(), value.to_owned()))
+                .copied()
+        });
+        let Some(rv) = hint_rv else {
+            let min_next_rv = base.rev.max(min_bm_rev).saturating_add(1);
+            for (iv_lo, iv_hi) in self.hidden_commit_intervals(base, min_next_rv) {
+                let mut next = base.clone();
+                if !next.tighten_pending_hi_before_commit(iv_hi) {
+                    continue;
+                }
+                next.live.insert(
+                    key.to_owned(),
+                    LiveEntry {
+                        value: value.to_owned(),
+                        rv: iv_lo,
+                    },
+                );
+                next.last_delete_op_by_key.remove(key);
+                next.rev = iv_lo;
+                if let Some(snap_idx) =
+                    next.push_mutation_snapshot(iv_lo, iv_hi, self.track_snapshots)
+                {
+                    if iv_lo < iv_hi {
+                        next.pending_rv_bounds
+                            .insert(key.to_owned(), (iv_lo, iv_hi, snap_idx));
+                    }
+                    out.push(next);
+                }
+            }
+            return;
+        };
+        self.commit_value_exact(base, kind, key, value, rv, min_bm_rev, out);
+        // The hint table keeps one RV per `(key, value)`. When the same write
+        // was issued more than once, the next unattributed observed commit
+        // carrying it is the other RV this operation may own.
+        if forced_rv.is_none() {
+            if let Some((next_rv, commit)) = self.next_unconsumed_observed(base) {
+                if next_rv != rv && commit.explained_by(&CommitEffect::Value { kind, key, value }) {
+                    self.commit_value_exact(base, kind, key, value, next_rv, min_bm_rev, out);
+                }
+            }
+        }
+    }
+
+    /// Pushes every admissible successor of `base` in which `op_id` removes
+    /// the live `key` (holding `cur_val` at an RV in `eff_lo..=eff_hi`).
+    ///
+    /// The removal commits either at an exact RV (the one pinned for this
+    /// operation, else the next unattributed observed `DELETED` it explains)
+    /// or, unless pinned, at a hidden RV. Both alternatives are kept when a
+    /// `DELETED` event could belong to this or to another `Delete`.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_delete(
+        &self,
+        base: &KvState,
+        op_id: usize,
+        key: &str,
+        cur_val: &str,
+        eff_lo: u64,
+        eff_hi: u64,
+        pinned_rv: Option<u64>,
+        min_bm_rev: u64,
+        out: &mut Vec<KvState>,
+    ) {
+        let min_del_rv = base.rev.max(min_bm_rev).saturating_add(1);
+        let effect = CommitEffect::Delete {
+            key,
+            rv_lo: eff_lo,
+            rv_hi: eff_hi,
+            value: cur_val,
+        };
+        let exact_rv = pinned_rv.or_else(|| {
+            self.next_unconsumed_observed(base)
+                .filter(|(_, commit)| commit.explained_by(&effect))
+                .map(|(rv, _)| rv)
+        });
+        if let Some(del_rv) = exact_rv {
+            if del_rv >= min_del_rv
+                && self.covered_delete_event_ok(key, eff_lo, eff_hi, cur_val, del_rv)
+            {
+                if let Some(observed_upto) = self.attribute_exact_commit(base, del_rv, &effect) {
+                    let mut next = base.clone();
+                    if next.tighten_pending_hi_before_commit(del_rv) {
+                        next.observed_upto = observed_upto;
+                        // A watch that delivered this removal bounds when it
+                        // took effect.
+                        let commit_bound_ns = self
+                            .observed_commits
+                            .get(&del_rv)
+                            .map(|commit| commit.min_recv_ns)
+                            .filter(|&recv_ns| recv_ns > 0)
+                            .unwrap_or(u64::MAX);
+                        self.finish_delete(next, op_id, key, del_rv, del_rv, commit_bound_ns, out);
+                    }
+                }
+            }
+        }
+        if pinned_rv.is_none() {
+            for (iv_lo, iv_hi) in self.hidden_commit_intervals(base, min_del_rv) {
+                let mut next = base.clone();
+                if !next.tighten_pending_hi_before_commit(iv_hi) {
+                    continue;
+                }
+                self.finish_delete(next, op_id, key, iv_lo, iv_hi, u64::MAX, out);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_delete(
+        &self,
+        mut next: KvState,
+        op_id: usize,
+        key: &str,
+        rv_lo: u64,
+        rv_hi: u64,
+        commit_bound_ns: u64,
+        out: &mut Vec<KvState>,
+    ) {
+        next.live.remove(key);
+        if self.tracked_delete_ops.contains(&op_id) {
+            next.last_delete_op_by_key
+                .insert(key.to_owned(), (op_id, commit_bound_ns));
+        } else {
+            next.last_delete_op_by_key.remove(key);
+        }
+        if !self.incarnation_guards.is_empty() {
+            next.removed_floor.insert(key.to_owned(), rv_lo);
+        }
+        next.rev = rv_lo;
+        if next
+            .push_mutation_snapshot(rv_lo, rv_hi, self.track_snapshots)
+            .is_some()
+        {
+            out.push(next);
+        }
+    }
+
+    /// Resolves `key`'s pending RV interval ahead of its removal: pinned to
+    /// `exact_prev` when the request or response names the removed RV,
+    /// otherwise simply dropped with the key.
+    fn resolve_pending_before_delete(
+        &self,
+        base: &mut KvState,
+        key: &str,
+        exact_prev: Option<u64>,
+    ) -> bool {
+        match exact_prev {
+            Some(rv) => {
+                !base.pending_rv_bounds.contains_key(key)
+                    || base.pin_pending_key(key, rv, self.track_snapshots)
+            }
+            None => {
+                base.pending_rv_bounds.remove(key);
+                true
+            }
+        }
     }
 
     fn build_prefix_max_floor(mut raw: Vec<(u64, u64)>, out: &mut Vec<(u64, u64)>) {
@@ -1186,35 +1834,6 @@ impl KvModel {
         true
     }
 
-    /// Collects all exact `DELETED` RVs `>= min_del_rv` from covered watches
-    /// compatible with the key's current state `(cur_rv_lo..=cur_rv_hi, cur_val)`.
-    fn covered_delete_candidates(
-        &self,
-        key: &str,
-        cur_rv_lo: u64,
-        cur_rv_hi: u64,
-        cur_val: &str,
-        min_del_rv: u64,
-    ) -> Vec<u64> {
-        let mut rvs = BTreeSet::new();
-        for cw in &self.covered_watches {
-            if let Some(evs) = cw.delete_events.get(key) {
-                for ev in evs {
-                    if ev.rv >= min_del_rv
-                        && ev
-                            .prev_rv
-                            .is_none_or(|pr| pr >= cur_rv_lo && pr <= cur_rv_hi)
-                        && ev.prev_val.as_deref() == Some(cur_val)
-                        && self.covered_delete_event_ok(key, cur_rv_lo, cur_rv_hi, cur_val, ev.rv)
-                    {
-                        rvs.insert(ev.rv);
-                    }
-                }
-            }
-        }
-        rvs.into_iter().collect()
-    }
-
     /// Returns all maximal inclusive intervals `[a, b]` within `[min_rev_lo, u64::MAX]`
     /// that are disjoint from every covered watch window `(cw.lo, cw.hi]`.
     fn uncovered_commit_intervals(&self, min_rev_lo: u64) -> Vec<(u64, u64)> {
@@ -1254,30 +1873,16 @@ impl KvModel {
         let min_bm_rev = self.min_bookmark_rev_before(call_ns);
         match output {
             KvOutput::Created { rv } => {
-                if state.rev >= min_rev
-                    && !state.live.contains_key(key)
-                    && *rv > state.rev.max(min_bm_rev)
-                    && self.covered_value_event_ok(WatchEventKind::Added, key, value, *rv)
-                {
-                    let mut next = state.clone();
-                    if !next.tighten_pending_hi_before_commit(*rv) {
-                        return;
-                    }
-                    next.live.insert(
-                        key.to_owned(),
-                        LiveEntry {
-                            value: value.to_owned(),
-                            rv: *rv,
-                        },
+                if state.rev >= min_rev && !state.live.contains_key(key) {
+                    self.commit_value_exact(
+                        state,
+                        WatchEventKind::Added,
+                        key,
+                        value,
+                        *rv,
+                        min_bm_rev,
+                        out,
                     );
-                    next.last_delete_op_by_key.remove(key);
-                    next.rev = *rv;
-                    if next
-                        .push_mutation_snapshot(*rv, *rv, self.track_snapshots)
-                        .is_some()
-                    {
-                        out.push(next);
-                    }
                 }
             }
             KvOutput::AlreadyExists => {
@@ -1291,64 +1896,19 @@ impl KvModel {
                 if forced_rv.is_none() {
                     out.push(state.clone());
                 }
-                // Branch 2: committed (if key is currently absent).
-                if !state.live.contains_key(key) {
-                    let hint_rv = forced_rv.or_else(|| {
-                        self.value_rv_hints
-                            .get(&(key.to_owned(), value.to_owned()))
-                            .copied()
-                    });
-                    if let Some(rv) = hint_rv {
-                        if rv > state.rev.max(min_bm_rev)
-                            && self.covered_value_event_ok(WatchEventKind::Added, key, value, rv)
-                        {
-                            let mut next = state.clone();
-                            if !next.tighten_pending_hi_before_commit(rv) {
-                                return;
-                            }
-                            next.live.insert(
-                                key.to_owned(),
-                                LiveEntry {
-                                    value: value.to_owned(),
-                                    rv,
-                                },
-                            );
-                            next.last_delete_op_by_key.remove(key);
-                            next.rev = rv;
-                            if next
-                                .push_mutation_snapshot(rv, rv, self.track_snapshots)
-                                .is_some()
-                            {
-                                out.push(next);
-                            }
-                        }
-                    } else {
-                        let min_next_rv = state.rev.max(min_bm_rev).saturating_add(1);
-                        for (iv_lo, iv_hi) in self.uncovered_commit_intervals(min_next_rv) {
-                            let mut next = state.clone();
-                            if !next.tighten_pending_hi_before_commit(iv_hi) {
-                                continue;
-                            }
-                            next.live.insert(
-                                key.to_owned(),
-                                LiveEntry {
-                                    value: value.to_owned(),
-                                    rv: iv_lo,
-                                },
-                            );
-                            next.last_delete_op_by_key.remove(key);
-                            next.rev = iv_lo;
-                            if let Some(snap_idx) =
-                                next.push_mutation_snapshot(iv_lo, iv_hi, self.track_snapshots)
-                            {
-                                if iv_lo < iv_hi {
-                                    next.pending_rv_bounds
-                                        .insert(key.to_owned(), (iv_lo, iv_hi, snap_idx));
-                                }
-                                out.push(next);
-                            }
-                        }
-                    }
+                // Branch 2: committed (if key is currently absent). A commit
+                // takes effect after the request was invoked, hence after
+                // every commit a watch had already delivered by then.
+                if state.rev >= min_rev && !state.live.contains_key(key) {
+                    self.commit_ambiguous_value(
+                        state,
+                        forced_rv,
+                        WatchEventKind::Added,
+                        key,
+                        value,
+                        min_bm_rev,
+                        out,
+                    );
                 }
             }
             _ => {}
@@ -1551,70 +2111,36 @@ impl KvModel {
                 if state.rev >= min_rev {
                     if let Some(cur) = state.live.get(key) {
                         let (lo, hi) = state.key_rv_bounds(key, cur.rv);
-                        if expected_rv >= lo
-                            && expected_rv <= hi
-                            && *rv > state.rev.max(expected_rv).max(min_bm_rev)
-                            && self.covered_value_event_ok(
+                        if expected_rv >= lo && expected_rv <= hi && *rv > expected_rv {
+                            let mut base = state.clone();
+                            if base.pending_rv_bounds.contains_key(key)
+                                && !base.pin_pending_key(key, expected_rv, self.track_snapshots)
+                            {
+                                return;
+                            }
+                            self.commit_value_exact(
+                                &base,
                                 WatchEventKind::Modified,
                                 key,
                                 value,
                                 *rv,
-                            )
-                        {
-                            let mut next = state.clone();
-                            if next.pending_rv_bounds.contains_key(key)
-                                && !next.pin_pending_key(key, expected_rv, self.track_snapshots)
-                            {
-                                return;
-                            }
-                            if !next.tighten_pending_hi_before_commit(*rv) {
-                                return;
-                            }
-                            if *rv <= next.rev {
-                                return;
-                            }
-                            next.live.insert(
-                                key.to_owned(),
-                                LiveEntry {
-                                    value: value.to_owned(),
-                                    rv: *rv,
-                                },
+                                min_bm_rev,
+                                out,
                             );
-                            next.rev = *rv;
-                            if next
-                                .push_mutation_snapshot(*rv, *rv, self.track_snapshots)
-                                .is_some()
-                            {
-                                out.push(next);
-                            }
                         }
                     }
                 }
             }
             KvOutput::Conflict => {
                 if state.rev >= min_rev {
-                    match state.live.get(key) {
-                        Some(cur) => {
-                            let (lo, hi) = state.key_rv_bounds(key, cur.rv);
-                            if lo != hi || lo != expected_rv {
-                                out.push(state.clone());
-                            }
-                        }
-                        None if self
-                            .overlapping_deletes_by_conflict
-                            .get(&op_id)
-                            .is_some_and(|dels| {
-                                state
-                                    .last_delete_op_by_key
-                                    .get(key)
-                                    .is_some_and(|did| dels.contains(did))
-                            }) =>
-                        {
-                            // Admissible ONLY when an overlapping concurrent Delete
-                            // is the exact Delete that removed this key in this branch.
-                            out.push(state.clone());
-                        }
-                        _ => {}
+                    if state.live.contains_key(key) {
+                        self.push_cas_conflict_successors(state, key, expected_rv, out);
+                    } else if self.absent_conflict_is_delete_race(state, op_id, call_ns, key) {
+                        // Admissible ONLY when an overlapping concurrent Delete
+                        // is the exact Delete that removed this key in this
+                        // branch and that removal can still fall inside this
+                        // request's own interval.
+                        out.push(state.clone());
                     }
                 }
             }
@@ -1630,74 +2156,27 @@ impl KvModel {
                     out.push(state.clone());
                 }
                 // Branch 2: committed iff current RV (or pending interval) admits `expected_rv`.
+                if state.rev < min_rev {
+                    return;
+                }
                 if let Some(cur) = state.live.get(key) {
                     let (lo, hi) = state.key_rv_bounds(key, cur.rv);
                     if expected_rv >= lo && expected_rv <= hi {
-                        let mut base_next = state.clone();
-                        if base_next.pending_rv_bounds.contains_key(key)
-                            && !base_next.pin_pending_key(key, expected_rv, self.track_snapshots)
+                        let mut base = state.clone();
+                        if base.pending_rv_bounds.contains_key(key)
+                            && !base.pin_pending_key(key, expected_rv, self.track_snapshots)
                         {
                             return;
                         }
-                        let hint_rv = forced_rv.or_else(|| {
-                            self.value_rv_hints
-                                .get(&(key.to_owned(), value.to_owned()))
-                                .copied()
-                        });
-                        if let Some(rv) = hint_rv {
-                            if rv > base_next.rev.max(min_bm_rev)
-                                && self.covered_value_event_ok(
-                                    WatchEventKind::Modified,
-                                    key,
-                                    value,
-                                    rv,
-                                )
-                            {
-                                let mut next = base_next;
-                                if !next.tighten_pending_hi_before_commit(rv) {
-                                    return;
-                                }
-                                next.live.insert(
-                                    key.to_owned(),
-                                    LiveEntry {
-                                        value: value.to_owned(),
-                                        rv,
-                                    },
-                                );
-                                next.rev = rv;
-                                if next
-                                    .push_mutation_snapshot(rv, rv, self.track_snapshots)
-                                    .is_some()
-                                {
-                                    out.push(next);
-                                }
-                            }
-                        } else {
-                            let min_next_rv = base_next.rev.max(min_bm_rev).saturating_add(1);
-                            for (iv_lo, iv_hi) in self.uncovered_commit_intervals(min_next_rv) {
-                                let mut next = base_next.clone();
-                                if !next.tighten_pending_hi_before_commit(iv_hi) {
-                                    continue;
-                                }
-                                next.live.insert(
-                                    key.to_owned(),
-                                    LiveEntry {
-                                        value: value.to_owned(),
-                                        rv: iv_lo,
-                                    },
-                                );
-                                next.rev = iv_lo;
-                                if let Some(snap_idx) =
-                                    next.push_mutation_snapshot(iv_lo, iv_hi, self.track_snapshots)
-                                {
-                                    if iv_lo < iv_hi {
-                                        next.pending_rv_bounds
-                                            .insert(key.to_owned(), (iv_lo, iv_hi, snap_idx));
-                                    }
-                                    out.push(next);
-                                }
-                            }
-                        }
+                        self.commit_ambiguous_value(
+                            &base,
+                            forced_rv,
+                            WatchEventKind::Modified,
+                            key,
+                            value,
+                            min_bm_rev,
+                            out,
+                        );
                     }
                 }
             }
@@ -1722,19 +2201,14 @@ impl KvModel {
     ) {
         let min_rev = self.min_watch_rev_before(call_ns);
         let min_bm_rev = self.min_bookmark_rev_before(call_ns);
-        let record_del = |next: &mut KvState| {
-            if self.tracked_delete_ops.contains(&op_id) {
-                next.last_delete_op_by_key.insert(key.to_owned(), op_id);
-            } else {
-                next.last_delete_op_by_key.remove(key);
-            }
-        };
+        // A UID-guarded Delete never removes another incarnation of the key.
+        let replaced = self.incarnation_replaced(state, op_id, key);
         match output {
             KvOutput::Deleted {
                 prev_rv,
                 prev_value,
             } => {
-                if state.rev < min_rev {
+                if state.rev < min_rev || replaced {
                     return;
                 }
                 if let Some(cur) = state.live.get(key) {
@@ -1747,21 +2221,12 @@ impl KvModel {
                     };
                     let val_ok = prev_value.as_ref().is_none_or(|v| cur.value == *v);
                     if pre_ok && rv_ok && agree_ok && val_ok {
-                        let mut base_next = state.clone();
-                        let cur_val = cur.value.clone();
-                        if let Some(exact_prev) = prev_rv.or(precondition_rv) {
-                            if base_next.pending_rv_bounds.contains_key(key)
-                                && !base_next.pin_pending_key(key, exact_prev, self.track_snapshots)
-                            {
-                                return;
-                            }
-                        } else {
-                            base_next.pending_rv_bounds.remove(key);
+                        let mut base = state.clone();
+                        let exact_prev = prev_rv.or(precondition_rv);
+                        if !self.resolve_pending_before_delete(&mut base, key, exact_prev) {
+                            return;
                         }
-                        let (eff_lo, eff_hi) = match prev_rv.or(precondition_rv) {
-                            Some(r) => (r, r),
-                            None => (lo, hi),
-                        };
+                        let (eff_lo, eff_hi) = exact_prev.map_or((lo, hi), |r| (r, r));
                         let pinned_rv = self.delete_rv_by_op.get(&op_id).copied().or_else(|| {
                             if eff_lo == eff_hi {
                                 self.delete_rv_hints.get(&(key.to_owned(), eff_lo)).copied()
@@ -1769,60 +2234,10 @@ impl KvModel {
                                 None
                             }
                         });
-                        let min_del_rv = base_next.rev.max(min_bm_rev).saturating_add(1);
-                        if let Some(del_rv) = pinned_rv {
-                            if del_rv >= min_del_rv
-                                && self
-                                    .covered_delete_event_ok(key, eff_lo, eff_hi, &cur_val, del_rv)
-                            {
-                                let mut next = base_next;
-                                if !next.tighten_pending_hi_before_commit(del_rv) {
-                                    return;
-                                }
-                                next.live.remove(key);
-                                record_del(&mut next);
-                                next.rev = del_rv;
-                                if next
-                                    .push_mutation_snapshot(del_rv, del_rv, self.track_snapshots)
-                                    .is_some()
-                                {
-                                    out.push(next);
-                                }
-                            }
-                        } else {
-                            for del_rv in self.covered_delete_candidates(
-                                key, eff_lo, eff_hi, &cur_val, min_del_rv,
-                            ) {
-                                let mut next = base_next.clone();
-                                if !next.tighten_pending_hi_before_commit(del_rv) {
-                                    continue;
-                                }
-                                next.live.remove(key);
-                                record_del(&mut next);
-                                next.rev = del_rv;
-                                if next
-                                    .push_mutation_snapshot(del_rv, del_rv, self.track_snapshots)
-                                    .is_some()
-                                {
-                                    out.push(next);
-                                }
-                            }
-                            for (iv_lo, iv_hi) in self.uncovered_commit_intervals(min_del_rv) {
-                                let mut next = base_next.clone();
-                                if !next.tighten_pending_hi_before_commit(iv_hi) {
-                                    continue;
-                                }
-                                next.live.remove(key);
-                                record_del(&mut next);
-                                next.rev = iv_lo;
-                                if next
-                                    .push_mutation_snapshot(iv_lo, iv_hi, self.track_snapshots)
-                                    .is_some()
-                                {
-                                    out.push(next);
-                                }
-                            }
-                        }
+                        self.commit_delete(
+                            &base, op_id, key, &cur.value, eff_lo, eff_hi, pinned_rv, min_bm_rev,
+                            out,
+                        );
                     }
                 }
             }
@@ -1832,30 +2247,20 @@ impl KvModel {
                 }
             }
             KvOutput::Conflict => {
-                if state.rev >= min_rev {
-                    if let Some(exp) = precondition_rv {
-                        match state.live.get(key) {
-                            Some(cur) => {
-                                let (lo, hi) = state.key_rv_bounds(key, cur.rv);
-                                if lo != hi || lo != exp {
-                                    out.push(state.clone());
-                                }
-                            }
-                            None if self
-                                .overlapping_deletes_by_conflict
-                                .get(&op_id)
-                                .is_some_and(|dels| {
-                                    state
-                                        .last_delete_op_by_key
-                                        .get(key)
-                                        .is_some_and(|did| dels.contains(did))
-                                }) =>
-                            {
-                                out.push(state.clone());
-                            }
-                            _ => {}
-                        }
+                if state.rev < min_rev {
+                    return;
+                }
+                if state.live.contains_key(key) {
+                    if replaced {
+                        // The UID precondition names an incarnation that is gone.
+                        out.push(state.clone());
+                    } else if let Some(exp) = precondition_rv {
+                        self.push_cas_conflict_successors(state, key, exp, out);
                     }
+                } else if precondition_rv.is_some()
+                    && self.absent_conflict_is_delete_race(state, op_id, call_ns, key)
+                {
+                    out.push(state.clone());
                 }
             }
             KvOutput::Unknown { .. } => {
@@ -1864,7 +2269,10 @@ impl KvModel {
                 if forced.is_none() {
                     out.push(state.clone());
                 }
-                // Branch 2: committed iff key exists and precondition holds.
+                // Branch 2: committed iff key exists and the preconditions hold.
+                if state.rev < min_rev || replaced {
+                    return;
+                }
                 if let Some(cur) = state.live.get(key) {
                     let (lo, hi) = state.key_rv_bounds(key, cur.rv);
                     let forced_pre_ok = forced.is_none_or(|(pr, _)| pr >= lo && pr <= hi);
@@ -1874,22 +2282,12 @@ impl KvModel {
                         _ => true,
                     };
                     if forced_pre_ok && pre_ok && agree_ok {
-                        let mut base_next = state.clone();
-                        let cur_val = cur.value.clone();
+                        let mut base = state.clone();
                         let exact_prev = forced.map(|(pr, _)| pr).or(precondition_rv);
-                        if let Some(ep) = exact_prev {
-                            if base_next.pending_rv_bounds.contains_key(key)
-                                && !base_next.pin_pending_key(key, ep, self.track_snapshots)
-                            {
-                                return;
-                            }
-                        } else {
-                            base_next.pending_rv_bounds.remove(key);
+                        if !self.resolve_pending_before_delete(&mut base, key, exact_prev) {
+                            return;
                         }
-                        let (eff_lo, eff_hi) = match exact_prev {
-                            Some(r) => (r, r),
-                            None => (lo, hi),
-                        };
+                        let (eff_lo, eff_hi) = exact_prev.map_or((lo, hi), |r| (r, r));
                         let pinned_rv = forced
                             .map(|(_, drv)| drv)
                             .or_else(|| self.delete_rv_by_op.get(&op_id).copied())
@@ -1900,60 +2298,10 @@ impl KvModel {
                                     None
                                 }
                             });
-                        let min_del_rv = base_next.rev.max(min_bm_rev).saturating_add(1);
-                        if let Some(del_rv) = pinned_rv {
-                            if del_rv >= min_del_rv
-                                && self
-                                    .covered_delete_event_ok(key, eff_lo, eff_hi, &cur_val, del_rv)
-                            {
-                                let mut next = base_next;
-                                if !next.tighten_pending_hi_before_commit(del_rv) {
-                                    return;
-                                }
-                                next.live.remove(key);
-                                record_del(&mut next);
-                                next.rev = del_rv;
-                                if next
-                                    .push_mutation_snapshot(del_rv, del_rv, self.track_snapshots)
-                                    .is_some()
-                                {
-                                    out.push(next);
-                                }
-                            }
-                        } else {
-                            for del_rv in self.covered_delete_candidates(
-                                key, eff_lo, eff_hi, &cur_val, min_del_rv,
-                            ) {
-                                let mut next = base_next.clone();
-                                if !next.tighten_pending_hi_before_commit(del_rv) {
-                                    continue;
-                                }
-                                next.live.remove(key);
-                                record_del(&mut next);
-                                next.rev = del_rv;
-                                if next
-                                    .push_mutation_snapshot(del_rv, del_rv, self.track_snapshots)
-                                    .is_some()
-                                {
-                                    out.push(next);
-                                }
-                            }
-                            for (iv_lo, iv_hi) in self.uncovered_commit_intervals(min_del_rv) {
-                                let mut next = base_next.clone();
-                                if !next.tighten_pending_hi_before_commit(iv_hi) {
-                                    continue;
-                                }
-                                next.live.remove(key);
-                                record_del(&mut next);
-                                next.rev = iv_lo;
-                                if next
-                                    .push_mutation_snapshot(iv_lo, iv_hi, self.track_snapshots)
-                                    .is_some()
-                                {
-                                    out.push(next);
-                                }
-                            }
-                        }
+                        self.commit_delete(
+                            &base, op_id, key, &cur.value, eff_lo, eff_hi, pinned_rv, min_bm_rev,
+                            out,
+                        );
                     }
                 }
             }
@@ -2042,12 +2390,15 @@ impl Model for KvModel {
             rev: self.initial_rev,
             snapshots,
             last_delete_op_by_key: BTreeMap::new(),
+            observed_upto: 0,
+            removed_floor: BTreeMap::new(),
             pending_rv_bounds: BTreeMap::new(),
             pre_epoch_unverified: false,
         }
     }
 
     fn steps(&self, state: &KvState, input: &KvInput, output: &KvOutput, out: &mut Vec<KvState>) {
+        let start = out.len();
         match input {
             KvInput::Create { key, value } => {
                 self.step_create(state, usize::MAX, 0, key, value, output, out);
@@ -2064,9 +2415,11 @@ impl Model for KvModel {
                 precondition_rv,
             } => self.step_delete(state, usize::MAX, 0, key, *precondition_rv, output, out),
         }
+        self.settle_successors(u64::MAX, start, out);
     }
 
     fn steps_op(&self, state: &KvState, op: &Operation<KvInput, KvOutput>, out: &mut Vec<KvState>) {
+        let start = out.len();
         match &op.input {
             KvInput::Create { key, value } => {
                 self.step_create(state, op.id, op.call, key, value, &op.output, out);
@@ -2102,6 +2455,7 @@ impl Model for KvModel {
                 out,
             ),
         }
+        self.settle_successors(self.effective_return(op), start, out);
     }
 
     fn effective_return(&self, op: &Operation<KvInput, KvOutput>) -> u64 {
@@ -2127,6 +2481,16 @@ impl Model for KvModel {
         } else {
             op.return_.max(op.call)
         }
+    }
+
+    /// A complete witness must have attributed every watch-observed commit
+    /// to one of its operations.
+    fn final_state_rejection(&self, state: &KvState) -> Option<String> {
+        let (rv, commit) = self.next_unconsumed_observed(state)?;
+        Some(format!(
+            "watch-observed commit at rv={rv} ({:?}) is not the commit of any linearized operation",
+            commit.effect
+        ))
     }
 
     fn inconclusive_reason(&self, state: &KvState) -> Option<UnknownReason> {
@@ -3221,5 +3585,456 @@ mod tests {
             res.is_illegal(),
             "absent-key Conflict MUST be rejected when only non-overlapping Delete#1 committed, got {res:?}"
         );
+    }
+    // ------------------------------------------------------------------
+    // R4 regressions. Each test carries the reviewer's exact history plus a
+    // nearby legal history that must stay accepted.
+    // ------------------------------------------------------------------
+
+    fn r4_op(
+        id: usize,
+        input: KvInput,
+        call: u64,
+        output: KvOutput,
+        return_: u64,
+    ) -> Operation<KvInput, KvOutput> {
+        Operation {
+            id,
+            client_id: id,
+            input,
+            call,
+            output,
+            return_,
+        }
+    }
+
+    fn r4_unknown() -> KvOutput {
+        KvOutput::Unknown {
+            detail: "timeout".to_owned(),
+        }
+    }
+
+    fn r4_create(key: &str, value: &str) -> KvInput {
+        KvInput::Create {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    fn r4_update(key: &str, expected_rv: u64, value: &str) -> KvInput {
+        KvInput::Update {
+            key: key.to_owned(),
+            expected_rv,
+            value: value.to_owned(),
+        }
+    }
+
+    fn r4_delete(key: &str, precondition_rv: Option<u64>) -> KvInput {
+        KvInput::Delete {
+            key: key.to_owned(),
+            precondition_rv,
+        }
+    }
+
+    fn r4_live(entries: &[(&str, &str, u64)]) -> BTreeMap<String, LiveEntry> {
+        entries
+            .iter()
+            .map(|&(k, v, rv)| {
+                (
+                    k.to_owned(),
+                    LiveEntry {
+                        value: v.to_owned(),
+                        rv,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn r4_event(
+        kind: WatchEventKind,
+        key: &str,
+        value: &str,
+        rv: u64,
+        recv_ns: u64,
+    ) -> RecordedWatchEvent {
+        RecordedWatchEvent {
+            kind,
+            key: Some(key.to_owned()),
+            value: Some(value.to_owned()),
+            rv,
+            initial_events_end: false,
+            recv_ns,
+        }
+    }
+
+    fn r4_check(
+        initial_rev: u64,
+        initial_live: &BTreeMap<String, LiveEntry>,
+        ops: &[Operation<KvInput, KvOutput>],
+        watches: &[WatchStreamRecord],
+    ) -> CheckResult<KvInput, KvOutput> {
+        let model = KvModel::with_initial(initial_rev, initial_live.clone())
+            .with_history_hints(ops, watches);
+        check_operations(&model, ops, &CheckConfig::default())
+    }
+
+    // R4 finding 2: a hidden resourceVersion cannot explain both a CAS Conflict
+    // and a CAS success at the same expected RV when nothing wrote in between.
+    #[test]
+    fn r4_p0_2_conflict_excludes_expected_rv_from_hidden_interval() {
+        let empty = BTreeMap::new();
+        let prefix = || {
+            vec![
+                r4_op(0, r4_create("x", "a"), 1, r4_unknown(), 2),
+                r4_op(1, r4_create("x", "dup"), 3, KvOutput::AlreadyExists, 4),
+            ]
+        };
+
+        // Reviewer history: Update(expected 7) -> Conflict, then
+        // Update(expected 7) -> Updated@8 with no write in between.
+        let mut bad = prefix();
+        bad.push(r4_op(2, r4_update("x", 7, "b"), 5, KvOutput::Conflict, 6));
+        bad.push(r4_op(
+            3,
+            r4_update("x", 7, "c"),
+            7,
+            KvOutput::Updated { rv: 8 },
+            8,
+        ));
+        let res = r4_check(1, &empty, &bad, &[]);
+        assert!(
+            res.is_illegal(),
+            "Conflict@7 then success@7 with no intervening write must be rejected, got {res:?}"
+        );
+
+        // Legal: the Conflict was at a different expected RV.
+        let mut ok = prefix();
+        ok.push(r4_op(2, r4_update("x", 6, "b"), 5, KvOutput::Conflict, 6));
+        ok.push(r4_op(
+            3,
+            r4_update("x", 7, "c"),
+            7,
+            KvOutput::Updated { rv: 8 },
+            8,
+        ));
+        let res = r4_check(1, &empty, &ok, &[]);
+        assert!(
+            res.is_linearizable(),
+            "Conflict@6 leaves RV 7 possible, got {res:?}"
+        );
+
+        // Legal: Conflict@7 while `x` was at RV 5; a write then moves it to 7.
+        let mut ok = prefix();
+        ok.push(r4_op(2, r4_update("x", 7, "b"), 5, KvOutput::Conflict, 6));
+        ok.push(r4_op(
+            3,
+            r4_update("x", 5, "c"),
+            7,
+            KvOutput::Updated { rv: 7 },
+            8,
+        ));
+        ok.push(r4_op(
+            4,
+            r4_update("x", 7, "d"),
+            9,
+            KvOutput::Updated { rv: 8 },
+            10,
+        ));
+        let res = r4_check(1, &empty, &ok, &[]);
+        assert!(
+            res.is_linearizable(),
+            "an intervening write may bring x to RV 7, got {res:?}"
+        );
+
+        // Same rule for a preconditioned Delete.
+        let deleted_at_7 = KvOutput::Deleted {
+            prev_rv: Some(7),
+            prev_value: Some("a".to_owned()),
+        };
+        let mut bad = prefix();
+        bad.push(r4_op(2, r4_delete("x", Some(7)), 5, KvOutput::Conflict, 6));
+        bad.push(r4_op(
+            3,
+            r4_delete("x", Some(7)),
+            7,
+            deleted_at_7.clone(),
+            8,
+        ));
+        let res = r4_check(1, &empty, &bad, &[]);
+        assert!(
+            res.is_illegal(),
+            "Delete Conflict@7 then Delete success@7 must be rejected, got {res:?}"
+        );
+        let mut ok = prefix();
+        ok.push(r4_op(2, r4_delete("x", Some(6)), 5, KvOutput::Conflict, 6));
+        ok.push(r4_op(3, r4_delete("x", Some(7)), 7, deleted_at_7, 8));
+        let res = r4_check(1, &empty, &ok, &[]);
+        assert!(res.is_linearizable(), "{res:?}");
+
+        // The exclusions accumulate: with `x` confined to RV 2..=3 (another
+        // key committed at RV 4 after `x` was seen to exist), Conflicts at
+        // both 2 and 3 leave no RV at all.
+        let confined = |second_conflict: bool| {
+            let mut ops = prefix();
+            ops.push(r4_op(
+                2,
+                r4_create("y", "w"),
+                5,
+                KvOutput::Created { rv: 4 },
+                6,
+            ));
+            ops.push(r4_op(3, r4_update("x", 2, "b"), 7, KvOutput::Conflict, 8));
+            if second_conflict {
+                ops.push(r4_op(4, r4_update("x", 3, "c"), 9, KvOutput::Conflict, 10));
+            } else {
+                ops.push(r4_op(
+                    4,
+                    r4_update("x", 3, "c"),
+                    9,
+                    KvOutput::Updated { rv: 5 },
+                    10,
+                ));
+            }
+            ops
+        };
+        let res = r4_check(1, &empty, &confined(true), &[]);
+        assert!(res.is_illegal(), "no RV left for x in 2..=3, got {res:?}");
+        let res = r4_check(1, &empty, &confined(false), &[]);
+        assert!(res.is_linearizable(), "{res:?}");
+    }
+
+    // R4 finding 3: every observed DELETED event must be the commit of a
+    // distinct Delete in the WGL witness; ambiguity between candidate Deletes
+    // is kept as alternatives, never resolved by letting none of them commit.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r4_p0_3_observed_deletion_must_be_committed_by_a_delete_in_the_witness() {
+        let initial = r4_live(&[("x", "a", 2)]);
+        let watch = |events: Vec<RecordedWatchEvent>, completed_cleanly: bool| WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 2,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events,
+            completed_cleanly,
+            required_fence_rv: Some(4),
+        };
+        let covered = watch(
+            vec![
+                r4_event(WatchEventKind::Deleted, "x", "a", 3, 22),
+                r4_event(WatchEventKind::Added, "s", "d", 4, 24),
+            ],
+            true,
+        );
+        let history = |third: KvInput, final_items: &[(&str, &str, u64)]| {
+            vec![
+                r4_op(0, r4_delete("x", None), 10, r4_unknown(), 11),
+                r4_op(1, r4_delete("x", None), 12, r4_unknown(), 13),
+                r4_op(2, third, 14, r4_unknown(), 15),
+                r4_op(3, r4_create("s", "d"), 20, KvOutput::Created { rv: 4 }, 25),
+                r4_op(
+                    4,
+                    KvInput::List {
+                        mode: ListRvMode::Quorum,
+                    },
+                    30,
+                    KvOutput::ListOk {
+                        list_rv: 5,
+                        items: r4_live(final_items),
+                    },
+                    31,
+                ),
+                r4_op(
+                    5,
+                    KvInput::List {
+                        mode: ListRvMode::Exact(4),
+                    },
+                    32,
+                    KvOutput::Expired,
+                    33,
+                ),
+            ]
+        };
+
+        // Reviewer history: the watch saw x deleted at RV 3, yet the final
+        // List shows the Update of x@2 applied at RV 5.
+        let bad = history(r4_update("x", 2, "b"), &[("x", "b", 5), ("s", "d", 4)]);
+        let res = r4_check(2, &initial, &bad, std::slice::from_ref(&covered));
+        assert!(
+            res.is_illegal(),
+            "Update of x@2 is impossible after the observed DELETED(x)@3, got {res:?}"
+        );
+
+        // Legal: same watch, but x reappears through a (re)Create.
+        let ok = history(r4_create("x", "b"), &[("x", "b", 5), ("s", "d", 4)]);
+        let res = r4_check(2, &initial, &ok, std::slice::from_ref(&covered));
+        assert!(
+            res.is_linearizable(),
+            "delete@3 then re-create@5 must pass, got {res:?}"
+        );
+
+        // Legal: either ambiguous Delete may be the one the watch saw; the
+        // Update then cannot commit and x stays absent.
+        let ok = history(r4_update("x", 2, "b"), &[("s", "d", 4)]);
+        let res = r4_check(2, &initial, &ok, std::slice::from_ref(&covered));
+        assert!(
+            res.is_linearizable(),
+            "either Delete explains DELETED(x)@3, got {res:?}"
+        );
+
+        // An observed deletion that no recorded Delete can have produced (the
+        // only Delete was invoked after the event was received) is never
+        // explained by leaving it out of the witness.
+        let late = vec![r4_op(0, r4_delete("x", None), 30, r4_unknown(), 31)];
+        let uncovered = watch(
+            vec![r4_event(WatchEventKind::Deleted, "x", "a", 3, 20)],
+            false,
+        );
+        let res = r4_check(2, &initial, &late, std::slice::from_ref(&uncovered));
+        assert!(
+            res.is_illegal(),
+            "DELETED(x)@3 received before the only Delete was invoked, got {res:?}"
+        );
+        // Legal control: the same Delete invoked before the receipt.
+        let early = vec![r4_op(0, r4_delete("x", None), 10, r4_unknown(), 11)];
+        let res = r4_check(2, &initial, &early, std::slice::from_ref(&uncovered));
+        assert!(res.is_linearizable(), "{res:?}");
+    }
+
+    // R4 finding 4: an absent-key Conflict is a delete race only if the
+    // removal can be placed inside the conflicting request's own interval.
+    #[test]
+    fn r4_p0_4_absent_conflict_needs_removal_inside_the_request_interval() {
+        let initial = r4_live(&[("x", "a", 2)]);
+        let history = |conflicting: KvInput, get_return: Option<u64>| {
+            let mut ops = vec![r4_op(0, r4_delete("x", None), 10, r4_unknown(), 20)];
+            if let Some(ret) = get_return {
+                ops.push(r4_op(
+                    1,
+                    KvInput::Get {
+                        key: "x".to_owned(),
+                        mode: GetRvMode::Quorum,
+                    },
+                    30,
+                    KvOutput::NotFound,
+                    ret,
+                ));
+            }
+            ops.push(r4_op(2, conflicting, 50, KvOutput::Conflict, 60));
+            ops
+        };
+
+        for conflicting in [r4_update("x", 2, "b"), r4_delete("x", Some(2))] {
+            // Reviewer history: the quorum GET -> NotFound completed before the
+            // conflicting request was even invoked, so the delete won earlier.
+            let res = r4_check(2, &initial, &history(conflicting.clone(), Some(40)), &[]);
+            assert!(
+                res.is_illegal(),
+                "absence was observed before {conflicting:?} began, got {res:?}"
+            );
+
+            // Legal: the GET is still in flight when the request is invoked,
+            // so the delete can commit inside the request's interval.
+            let res = r4_check(2, &initial, &history(conflicting.clone(), Some(55)), &[]);
+            assert!(
+                res.is_linearizable(),
+                "GET overlapping {conflicting:?} keeps the race possible, got {res:?}"
+            );
+
+            // Legal: no intervening observation at all.
+            let res = r4_check(2, &initial, &history(conflicting.clone(), None), &[]);
+            assert!(res.is_linearizable(), "{res:?}");
+        }
+    }
+
+    // R4 finding 1 (model half): the driver puts the UID of the incarnation it
+    // owned on its Deletes. Such a Delete can only ever remove that
+    // incarnation; against a later one a correct server answers 409.
+    #[test]
+    fn r4_p0_1_uid_guarded_delete_only_removes_the_incarnation_it_named() {
+        let initial = r4_live(&[("x", "a", 2)]);
+        // x=a@2 is deleted @3 and recreated as x=b@4; then op 2, an
+        // unconditional (no resourceVersion) Delete, returns `last`.
+        let history = |last: KvOutput, then_get: Option<KvOutput>| {
+            let mut ops = vec![
+                r4_op(
+                    0,
+                    r4_delete("x", None),
+                    10,
+                    KvOutput::Deleted {
+                        prev_rv: Some(2),
+                        prev_value: Some("a".to_owned()),
+                    },
+                    20,
+                ),
+                r4_op(1, r4_create("x", "b"), 30, KvOutput::Created { rv: 4 }, 40),
+                r4_op(2, r4_delete("x", None), 50, last, 60),
+            ];
+            if let Some(out) = then_get {
+                ops.push(r4_op(
+                    3,
+                    KvInput::Get {
+                        key: "x".to_owned(),
+                        mode: GetRvMode::Quorum,
+                    },
+                    70,
+                    out,
+                    80,
+                ));
+            }
+            ops
+        };
+        let check = |guard_rv: Option<u64>, ops: &[Operation<KvInput, KvOutput>]| {
+            let guards: BTreeMap<usize, u64> = guard_rv.map(|rv| (2, rv)).into_iter().collect();
+            let model = KvModel::with_initial(2, initial.clone())
+                .with_incarnation_guards(guards)
+                .with_history_hints(ops, &[]);
+            check_operations(&model, ops, &CheckConfig::default())
+        };
+        let deleted_b = || KvOutput::Deleted {
+            prev_rv: Some(4),
+            prev_value: Some("b".to_owned()),
+        };
+        let found_b = || KvOutput::Found {
+            value: "b".to_owned(),
+            rv: 4,
+        };
+
+        // Guard names the incarnation seen at rv 2, which was deleted at 3:
+        // the request can only be refused, never applied to x=b@4.
+        let res = check(Some(2), &history(KvOutput::Conflict, None));
+        assert!(res.is_linearizable(), "{res:?}");
+        let res = check(Some(2), &history(deleted_b(), None));
+        assert!(
+            res.is_illegal(),
+            "a stale UID guard cannot delete x@4: {res:?}"
+        );
+        // ... not even when its outcome is unknown.
+        let res = check(Some(2), &history(r4_unknown(), Some(KvOutput::NotFound)));
+        assert!(
+            res.is_illegal(),
+            "a stale UID guard cannot delete x@4: {res:?}"
+        );
+        let res = check(Some(2), &history(r4_unknown(), Some(found_b())));
+        assert!(res.is_linearizable(), "{res:?}");
+
+        // Guard names the live incarnation (seen at rv 4): an ordinary
+        // unconditional Delete, which removes it and cannot conflict.
+        let res = check(Some(4), &history(deleted_b(), None));
+        assert!(res.is_linearizable(), "{res:?}");
+        let res = check(Some(4), &history(KvOutput::Conflict, None));
+        assert!(res.is_illegal(), "{res:?}");
+        let res = check(Some(4), &history(r4_unknown(), Some(KvOutput::NotFound)));
+        assert!(res.is_linearizable(), "{res:?}");
+
+        // No guard recorded: unchanged behaviour of an unconditional Delete.
+        let res = check(None, &history(deleted_b(), None));
+        assert!(res.is_linearizable(), "{res:?}");
+        let res = check(None, &history(KvOutput::Conflict, None));
+        assert!(res.is_illegal(), "{res:?}");
     }
 }

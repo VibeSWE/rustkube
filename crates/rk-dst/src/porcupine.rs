@@ -97,6 +97,14 @@ pub trait Model {
         None
     }
 
+    /// Optional hook rejecting a complete witness whose final state leaves an
+    /// obligation of the history unmet (e.g. an externally observed commit
+    /// that no linearized operation produced). Returns the reason; the search
+    /// then backtracks exactly as if the last transition had been illegal.
+    fn final_state_rejection(&self, _state: &Self::State) -> Option<String> {
+        None
+    }
+
     /// Splits operation indices into independent partitions checked separately.
     ///
     /// Default implementation places all operations in a single partition.
@@ -591,6 +599,7 @@ fn check_partition<M: Model>(
     let mut best_prefix: Vec<usize> = Vec::new();
     let mut best_frontier: Vec<usize> = list.frontier_ops();
     let mut found_inconclusive: Option<UnknownReason> = None;
+    let mut final_rejection: Option<String> = None;
     let mut cur = list.first();
 
     loop {
@@ -604,7 +613,11 @@ fn check_partition<M: Model>(
                     };
                 }
             }
-            if let Some(reason) = model.inconclusive_reason(&state) {
+            if let Some(why) = model.final_state_rejection(&state) {
+                // Every operation is linearized, but this witness is not
+                // admissible: backtrack and keep searching.
+                final_rejection.get_or_insert(why);
+            } else if let Some(reason) = model.inconclusive_reason(&state) {
                 found_inconclusive.get_or_insert(reason);
                 // Keep searching for a strictly verified linearization before
                 // falling back to `Unknown`.
@@ -727,12 +740,18 @@ fn check_partition<M: Model>(
                 }
                 let blocking_ops: Vec<Operation<M::Input, M::Output>> =
                     best_frontier.iter().map(|&idx| ops[idx].clone()).collect();
-                let summary = format_counterexample_summary(
+                let mut summary = format_counterexample_summary(
                     &best_prefix,
                     &blocking_ops,
                     ops.len(),
                     partition_index,
                 );
+                if let Some(why) = final_rejection {
+                    let _written = write!(
+                        summary,
+                        "; every complete ordering reached was rejected at its final state: {why}"
+                    );
+                }
                 return PartitionOutcome::Illegal(Box::new(Counterexample {
                     partition_index,
                     max_linearized_prefix: best_prefix,

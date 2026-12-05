@@ -45,7 +45,9 @@ use rk_client_api::{
     RkClient, UpdateOptions,
 };
 use rk_client_remote::{WirePreference, decode_kube_message, encode_kube_message};
-use rk_dst::k8s_driver::{DriverConfig, TargetConfig, WireMode, run_http_linearizability};
+use rk_dst::k8s_driver::{
+    DriverConfig, DriverErrorKind, TargetConfig, WireMode, run_http_linearizability,
+};
 use rk_dst::kv_model::{GetRvMode, KvInput, KvModel, KvOutput, LiveEntry};
 use rk_dst::porcupine::{CheckConfig, CheckResult, Operation, check_operations};
 use rk_dst::watch_validator::{
@@ -78,9 +80,17 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
+    bind_apiserver_with_bookmarks(store, Duration::from_millis(120)).await
+}
+
+async fn bind_apiserver_with_bookmarks<S>(store: S, bookmark_interval: Duration) -> ServerHandle
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let pipeline = Arc::new(ApiPipeline::new(store));
     ApiServer::new(pipeline)
-        .with_bookmark_interval(Duration::from_millis(120))
+        .with_bookmark_interval(bookmark_interval)
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("bind ApiServer")
@@ -382,7 +392,11 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
     // Every retry attempt gets a FRESH store + server (P1-2) and the accepted run
     // MUST actually exercise CommittedThenError (P2-7).
     rt().block_on(async {
-        let mut last_err: Option<String> = None;
+        // Why an attempt was not accepted, by class. Only two classes exist:
+        // an injected fault broke one of the driver's own setup/drain steps
+        // (so no checker verdict was produced), or the attempt passed without
+        // the fault this test must exercise. Anything else fails the test.
+        let mut retries: BTreeMap<String, usize> = BTreeMap::new();
         let mut accepted = None;
         for attempt in 0..16u64 {
             let plan = FaultPlan::none()
@@ -408,12 +422,12 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
 
             let res = run_http_linearizability(&cfg).await;
             let committed_then_err = faulty.worker_committed_then_error_count() as u64;
-            let total_faults = faulty.trace_count("transient_read")
-                + faulty.trace_count("write_not_committed")
-                + committed_then_err;
+            let transient_reads = faulty.trace_count("transient_read");
+            let total_faults =
+                transient_reads + faulty.trace_count("write_not_committed") + committed_then_err;
             server.shutdown().await;
 
-            match res {
+            let retry_class = match res {
                 Ok(r) => {
                     // EVERY completed attempt is a checker verdict on a
                     // fault-injected but correct server, so it must pass even
@@ -428,25 +442,56 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         "attempt {attempt}: watch validation failed under DST faults: {:?}",
                         r.watch_validation
                     );
-                    if committed_then_err > 0 {
-                        accepted = Some((r, committed_then_err, total_faults));
+                    if let Some(cleanup_err) = &r.cleanup_error {
+                        // Cleanup reads go through the same fault-injecting
+                        // store; the verdict above was still checked.
+                        assert!(
+                            transient_reads > 0,
+                            "attempt {attempt}: cleanup failed although no read fault was injected: {cleanup_err}"
+                        );
+                        "injected read fault broke cleanup (verdict passed)".to_owned()
+                    } else if committed_then_err > 0 {
+                        accepted = Some((r, committed_then_err, total_faults, attempt));
                         break;
+                    } else {
+                        "passed without firing committed_then_error".to_owned()
                     }
-                    last_err = Some(format!(
-                        "attempt {attempt} succeeded without firing committed_then_error"
-                    ));
                 }
                 Err(e) => {
-                    last_err = Some(format!("attempt {attempt}: {e}"));
+                    // The only driver failures an injected fault can cause:
+                    // a TransientRead hitting a request of one of the
+                    // driver's own setup/drain steps. Baseline corruption, a
+                    // worker rejection, a panic or a collision are never
+                    // retried.
+                    let injected_step = matches!(
+                        e.kind,
+                        DriverErrorKind::PreflightRead
+                            | DriverErrorKind::SeedWrite
+                            | DriverErrorKind::BaselineRead
+                            | DriverErrorKind::WatchStart
+                            | DriverErrorKind::SentinelWrite
+                            | DriverErrorKind::FinalRead
+                    );
+                    assert!(
+                        injected_step && transient_reads > 0,
+                        "attempt {attempt}: driver failed for a reason no injected fault explains ({:?}, transient_reads={transient_reads}): {e}",
+                        e.kind
+                    );
+                    format!("injected read fault broke driver step {:?}", e.kind)
                 }
-            }
-            // A skipped attempt is a driver-level outcome (an injected fault hit
-            // the seed/baseline/final step), never a checker verdict; log it so
-            // a stress run shows how often and why attempts are retried.
-            eprintln!("fault-injection retry: {last_err:?}");
+            };
+            // A skipped attempt is a driver-level outcome, never a checker
+            // verdict; log it so a stress run shows how often and why
+            // attempts are retried.
+            eprintln!("fault-injection retry: attempt {attempt}: {retry_class}");
+            *retries.entry(retry_class).or_default() += 1;
         }
-        let (report, committed_then_err, total_faults) = accepted
-            .unwrap_or_else(|| panic!("fault-injected run failed after retries: {last_err:?}"));
+        let (report, committed_then_err, total_faults, accepted_attempt) = accepted
+            .unwrap_or_else(|| panic!("no fault-injected attempt was accepted: {retries:?}"));
+        eprintln!(
+            "fault-injection summary: accepted_attempt={accepted_attempt} retried={} classes={retries:?}",
+            retries.values().sum::<usize>()
+        );
 
         assert!(
             committed_then_err > 0,
@@ -1023,7 +1068,12 @@ impl<W: WatchCursor> WatchCursor for FaultyWatch<W> {
                         self.buffered.push_back(first);
                         return Poll::Ready(Ok(ev));
                     }
-                    if self.seen_live == 2 && !self.bug_triggered.load(Ordering::SeqCst) {
+                    // Hold any live data event after the first until the
+                    // next one arrives. A non-data event (e.g. a DELETED)
+                    // releases the held event in order, so the hook stays
+                    // armed until two data events are actually adjacent
+                    // instead of depending on what follows the 2nd one.
+                    if self.seen_live >= 2 && !self.bug_triggered.load(Ordering::SeqCst) {
                         self.pending_swap = Some(ev);
                         continue;
                     }
@@ -1435,7 +1485,8 @@ fn negative_control_out_of_order_watch_rv_caught() {
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
         cfg.seed = 702;
         cfg.workers = 2;
-        cfg.ops_per_worker = 12;
+        // The swap needs two adjacent live data events after the first one.
+        cfg.ops_per_worker = 30;
         cfg.key_count = 3;
         cfg.watches = 1;
         cfg.wire_mode = WireMode::Json;
@@ -1622,10 +1673,12 @@ fn p1_1_isolated_nonces_collision_rejection_and_uid_guarded_cleanup() {
         let err = run_http_linearizability(&collide_cfg)
             .await
             .expect_err("pre-existing object collision MUST be rejected");
+        let (err_kind, err) = (err.kind, err.to_string());
         assert!(
             err.contains("pre-existing object collision"),
             "unexpected collision error: {err}"
         );
+        assert_eq!(err_kind, DriverErrorKind::Collision);
 
         server.shutdown().await;
     });
@@ -1716,7 +1769,9 @@ fn p1_2_cleanup_runs_even_when_final_list_fails() {
         let err = run_http_linearizability(&cfg)
             .await
             .expect_err("injected final list failure should return Err");
+        let (err_kind, err) = (err.kind, err.to_string());
         assert!(err.contains("final quorum list failed"), "{err}");
+        assert_eq!(err_kind, DriverErrorKind::FinalRead);
 
         // Seed AND drain ConfigMaps created prior to final list MUST be cleaned up!
         let remaining = store
@@ -1884,10 +1939,12 @@ fn p1_10_read_only_403_account_fails_cleanly() {
         let err = run_http_linearizability(&cfg)
             .await
             .expect_err("403 read-only account MUST fail cleanly, never pass");
+        let (err_kind, err) = (err.kind, err.to_string());
         assert!(
             err.contains("Forbidden") || err.contains("403") || err.contains("read-only"),
             "expected 403/Forbidden error, got: {err}"
         );
+        assert_eq!(err_kind, DriverErrorKind::SeedWrite);
         server.shutdown().await;
 
         // Case B: seed succeeds, worker writes denied with 403 -> hard error (never Unknown!).
@@ -1912,12 +1969,14 @@ fn p1_10_read_only_403_account_fails_cleanly() {
         let err = run_http_linearizability(&cfg)
             .await
             .expect_err("403 worker write MUST fail hard, never become Unknown");
+        let (err_kind, err) = (err.kind, err.to_string());
         assert!(
             err.contains("hard write rejection")
                 || err.contains("Forbidden")
                 || err.contains("403"),
             "expected hard write rejection error, got: {err}"
         );
+        assert_eq!(err_kind, DriverErrorKind::WorkerRejected);
         // Seed must also have been cleaned up on worker error!
         let remaining = store
             .list_page(b"/registry/configmaps/default/", None, 100, None)
@@ -2007,10 +2066,12 @@ fn p2_4_duplicate_list_items_rejected_instead_of_overwriting() {
         let err = run_http_linearizability(&cfg)
             .await
             .expect_err("duplicate ConfigMap in List response MUST be rejected");
+        let (err_kind, err) = (err.kind, err.to_string());
         assert!(
             err.contains("duplicate ConfigMap"),
             "expected duplicate ConfigMap error, got: {err}"
         );
+        assert_eq!(err_kind, DriverErrorKind::ProtocolViolation);
 
         server.shutdown().await;
     });
@@ -2055,6 +2116,11 @@ struct RaceSeedCollisionStore {
     /// `AlreadyExists`, so cleanup DOES run and must rely on the per-attempt
     /// marker to leave the winner's seed alone.
     loser_create_is_ambiguous: bool,
+    /// ConfigMap List calls reaching the store, and that count at the moment
+    /// the collision was injected. The driver stops at the failed seed, so
+    /// every later List is a cleanup List.
+    configmap_list_calls: AtomicUsize,
+    list_calls_at_injection: AtomicUsize,
 }
 
 impl KvStore for RaceSeedCollisionStore {
@@ -2086,6 +2152,9 @@ impl KvStore for RaceSeedCollisionStore {
         limit: usize,
         at: Option<Revision>,
     ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        if prefix.starts_with(b"/registry/configmaps/") {
+            self.configmap_list_calls.fetch_add(1, Ordering::SeqCst);
+        }
         let p = prefix.to_vec();
         let a = start_after.map(<[u8]>::to_vec);
         async move { self.inner.list_page(&p, a.as_deref(), limit, at).await }
@@ -2097,6 +2166,10 @@ impl KvStore for RaceSeedCollisionStore {
             && !self.winner_injected.swap(true, Ordering::SeqCst);
         async move {
             if inject {
+                self.list_calls_at_injection.store(
+                    self.configmap_list_calls.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
                 // Inject the winner's seed with the same run label/name but a
                 // distinct UID and distinct per-attempt marker BEFORE the loser's
                 // CREATE runs, so the loser hits definite `AlreadyExists`!
@@ -2160,6 +2233,8 @@ fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
                 winner_injected: AtomicBool::new(false),
                 winner_uid: Mutex::new(None),
                 loser_create_is_ambiguous: ambiguous,
+                configmap_list_calls: AtomicUsize::new(0),
+                list_calls_at_injection: AtomicUsize::new(0),
             });
             let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
             let url = format!("http://{}", server.local_addr());
@@ -2174,6 +2249,7 @@ fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
             let err = run_http_linearizability(&cfg)
                 .await
                 .expect_err("loser of a same-nonce seed collision MUST fail");
+            let (err_kind, err) = (err.kind, err.to_string());
             assert!(
                 err.contains("did not commit cleanly"),
                 "case {case}: expected seed commit failure, got: {err}"
@@ -2187,6 +2263,25 @@ fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
                 !err.contains("cleanup failed"),
                 "case {case}: cleanup must not fail: {err}"
             );
+            assert_eq!(err_kind, DriverErrorKind::SeedWrite);
+
+            // R4 finding 11: a definite `AlreadyExists` skips cleanup
+            // outright (no cleanup List reaches the store at all); the
+            // ambiguous outcome does run cleanup, which lists the winner's
+            // seed and still leaves it alone.
+            let cleanup_lists = store.configmap_list_calls.load(Ordering::SeqCst)
+                - store.list_calls_at_injection.load(Ordering::SeqCst);
+            if ambiguous {
+                assert!(
+                    cleanup_lists > 0,
+                    "case {case}: an ambiguous seed create must still run cleanup"
+                );
+            } else {
+                assert_eq!(
+                    cleanup_lists, 0,
+                    "case {case}: a definite AlreadyExists must skip cleanup entirely"
+                );
+            }
 
             // Winner's seed MUST still exist untouched in the store!
             let remaining = store
@@ -2322,6 +2417,7 @@ fn r3_p1_7_baseline_list_verifies_rv_floor_and_exact_seed_map() {
             let err = run_http_linearizability(&cfg)
                 .await
                 .expect_err("corrupted baseline List MUST be rejected immediately");
+            let (err_kind, err) = (err.kind, err.to_string());
             let want = match mode {
                 BaselineCorruption::StaleListRv => "initial baseline list returned stale",
                 BaselineCorruption::WrongSeedValue => "initial baseline list map mismatch",
@@ -2330,6 +2426,7 @@ fn r3_p1_7_baseline_list_verifies_rv_floor_and_exact_seed_map() {
                 err.contains(want),
                 "expected {want:?} rejection, got: {err}"
             );
+            assert_eq!(err_kind, DriverErrorKind::BaselineMismatch);
             // The driver's own seed was cleaned up again after the rejection.
             let remaining = store
                 .inner
@@ -2463,7 +2560,7 @@ fn r3_p2_1_cleanup_retries_transient_errors_and_propagates_persistent_failures()
         assert!(rem.entries.is_empty(), "all owned objects must be deleted");
         srv1.shutdown().await;
 
-        // Case B: persistent cleanup delete failures propagate as Err.
+        // Case B: persistent cleanup delete failures are propagated.
         let persistent_store = Arc::new(CleanupFaultStore {
             inner: MvccCacher::new(),
             drain_seen: AtomicBool::new(false),
@@ -2479,13 +2576,603 @@ fn r3_p2_1_cleanup_retries_transient_errors_and_propagates_persistent_failures()
         cfg2.watches = 0;
         cfg2.cleanup = true;
 
-        let err = run_http_linearizability(&cfg2)
+        // R4 finding 9: the failure is reported NEXT TO the completed
+        // verdict, not instead of it.
+        let rep = run_http_linearizability(&cfg2)
             .await
-            .expect_err("persistent cleanup failure MUST be propagated");
+            .expect("a completed run keeps its verdict when cleanup fails");
+        let cleanup_err = rep
+            .cleanup_error
+            .as_deref()
+            .expect("persistent cleanup failure MUST be propagated");
         assert!(
-            err.contains("cleanup failed"),
-            "expected cleanup failure propagation, got: {err}"
+            cleanup_err.contains("injected transient cleanup delete")
+                || cleanup_err.contains("failed"),
+            "unexpected cleanup error: {cleanup_err}"
         );
+        assert!(rep.verdict_passed(), "verdict must survive: {rep:?}");
+        assert!(!rep.passed(), "a failed cleanup is not a clean pass");
         srv2.shutdown().await;
+    });
+}
+
+// ============================================================================
+// 8. R4 Regression Tests (findings 1, 7, 8, 9)
+// ============================================================================
+
+const FOREIGN_UID: &str = "foreign-uid-4242";
+const FOREIGN_VALUE: &str = "foreign-value";
+const FOREIGN_MARKER: &str = "foreign-attempt-token";
+
+/// When another client's object appears under one of the run's worker names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForeignObject {
+    Never,
+    /// Created at `<prefix>k0` after the pre-flight check, before any worker.
+    AfterPreflight,
+    /// Created at `<prefix>k0` right after a worker's Delete of the run's
+    /// own `k0` commits (a same-named replacement).
+    ReplacesFirstDeletedKey,
+}
+
+/// Programmable store for the R4 driver regressions.
+struct R4Store {
+    inner: MvccCacher,
+    drain_seen: AtomicBool,
+    /// Delay of every ConfigMap List once the drain sentinel is written.
+    post_drain_list_delay: Duration,
+    /// Cleanup deletes to answer with a CAS conflict although the object is
+    /// unchanged (the server turns 16 of these into one HTTP 409).
+    conflict_cleanup_deletes: AtomicUsize,
+    /// Fail every cleanup delete.
+    fail_cleanup_deletes: bool,
+    foreign: ForeignObject,
+    /// `(store key, revision)` of the injected foreign object.
+    foreign_at: Mutex<Option<(Vec<u8>, Revision)>>,
+}
+
+impl R4Store {
+    fn new() -> Self {
+        Self {
+            inner: MvccCacher::new(),
+            drain_seen: AtomicBool::new(false),
+            post_drain_list_delay: Duration::ZERO,
+            conflict_cleanup_deletes: AtomicUsize::new(0),
+            fail_cleanup_deletes: false,
+            foreign: ForeignObject::Never,
+            foreign_at: Mutex::new(None),
+        }
+    }
+
+    /// Writes another client's ConfigMap at `key`, shaped after `template`
+    /// but with its own UID, value and attempt marker and WITHOUT the run
+    /// label (so it stays outside the run's scoped Lists and watches and is
+    /// reachable only by name, as a worker request would reach it).
+    async fn inject_foreign(&self, key: Vec<u8>, template: &[u8]) {
+        let (mut cm, fmt) = decode_stored_cm(template);
+        let name = String::from_utf8_lossy(&key)
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        cm.metadata.name = name;
+        cm.metadata.uid = FOREIGN_UID.to_owned();
+        cm.metadata.labels = None;
+        cm.metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert("rk-lincheck-attempt".to_owned(), FOREIGN_MARKER.to_owned());
+        cm.data
+            .get_or_insert_with(BTreeMap::new)
+            .insert("v".to_owned(), FOREIGN_VALUE.to_owned());
+        let out = self
+            .inner
+            .txn(TxnRequest::create(key.clone(), encode_stored_cm(&cm, fmt)))
+            .await
+            .expect("foreign create");
+        let TxnOutcome::Committed { rev, .. } = out else {
+            panic!("foreign object create must commit: {out:?}");
+        };
+        *self.foreign_at.lock().unwrap() = Some((key, rev));
+    }
+
+    fn take_cleanup_conflict(&self) -> bool {
+        let mut left = self.conflict_cleanup_deletes.load(Ordering::SeqCst);
+        while left > 0 {
+            match self.conflict_cleanup_deletes.compare_exchange(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+}
+
+impl KvStore for R4Store {
+    type Watch = <MvccCacher as KvStore>::Watch;
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        async move { self.inner.get(&k, at).await }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let delay = if self.drain_seen.load(Ordering::SeqCst)
+            && prefix.starts_with(b"/registry/configmaps/")
+        {
+            self.post_drain_list_delay
+        } else {
+            Duration::ZERO
+        };
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.inner.list_page(&p, a.as_deref(), limit, at).await
+        }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        let is_configmap = req.key.starts_with(b"/registry/configmaps/");
+        if is_configmap && req.key.ends_with(b"drain") {
+            self.drain_seen.store(true, Ordering::SeqCst);
+        }
+        let post_drain = self.drain_seen.load(Ordering::SeqCst);
+        let is_delete = matches!(req.op, WriteOp::Delete);
+        let is_cleanup_delete = is_configmap && post_drain && is_delete;
+        let not_yet_injected = self.foreign_at.lock().unwrap().is_none();
+        let seed_create =
+            is_configmap && req.key.ends_with(b"seed") && matches!(req.expect, ExpectRev::Absent);
+        let inject_before =
+            self.foreign == ForeignObject::AfterPreflight && not_yet_injected && seed_create;
+        let inject_after = self.foreign == ForeignObject::ReplacesFirstDeletedKey
+            && not_yet_injected
+            && is_configmap
+            && !post_drain
+            && is_delete
+            && req.key.ends_with(b"-k0");
+        async move {
+            if inject_before {
+                let template: Vec<u8> = match &req.op {
+                    WriteOp::Put { value, .. } => value.to_vec(),
+                    WriteOp::Delete | WriteOp::Check => panic!("seed create must be a Put"),
+                };
+                let mut key = req.key.to_vec();
+                key.truncate(key.len() - b"seed".len());
+                key.extend_from_slice(b"k0");
+                self.inject_foreign(key, &template).await;
+            }
+            if is_cleanup_delete {
+                if self.fail_cleanup_deletes {
+                    return Err(StoreError::Transient("injected cleanup delete failure"));
+                }
+                if self.take_cleanup_conflict() {
+                    let (current, rev) = self.inner.get(&req.key, None).await?;
+                    return Ok(TxnOutcome::Conflict { rev, current });
+                }
+            }
+            let key = req.key.to_vec();
+            // The run's own object is the template of its replacement.
+            let template = if inject_after {
+                self.inner.get(&key, None).await?.0
+            } else {
+                None
+            };
+            let out = self.inner.txn(req).await?;
+            if let (Some(template), TxnOutcome::Committed { .. }) = (template, &out) {
+                // Two worker Deletes can both reach this point; one injects.
+                if self.foreign_at.lock().unwrap().is_none() {
+                    self.inject_foreign(key, &template.value).await;
+                }
+            }
+            Ok(out)
+        }
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.inner.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+async fn stored_configmaps(store: &R4Store) -> Vec<KvEntry> {
+    store
+        .inner
+        .list_page(b"/registry/configmaps/default/", None, 1000, None)
+        .await
+        .unwrap()
+        .entries
+}
+
+// R4 finding 1: neither a worker mutation nor cleanup may touch an object
+// this attempt did not create, whether it appeared before the workers started
+// or replaced one of the run's own objects mid-run.
+#[test]
+fn r4_p0_1_workers_and_cleanup_never_touch_an_object_the_attempt_does_not_own() {
+    rt().block_on(async {
+        for foreign in [
+            ForeignObject::AfterPreflight,
+            ForeignObject::ReplacesFirstDeletedKey,
+        ] {
+            let store = Arc::new(R4Store {
+                foreign,
+                ..R4Store::new()
+            });
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let url = format!("http://{}", server.local_addr());
+
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+            cfg.seed = 7;
+            cfg.workers = 3;
+            cfg.ops_per_worker = 40;
+            cfg.key_count = 1;
+            cfg.watches = 1;
+            cfg.cleanup = true;
+
+            // The run is contaminated by design, so its verdict is not the
+            // subject here; it must complete without a driver error though.
+            let report = run_http_linearizability(&cfg)
+                .await
+                .unwrap_or_else(|e| panic!("{foreign:?}: driver error: {e}"));
+            assert!(
+                report.op_counts.update > 0 && report.op_counts.delete > 0,
+                "{foreign:?}: workload must issue updates and deletes: {:?}",
+                report.op_counts
+            );
+            assert_eq!(report.cleanup_error, None, "{foreign:?}");
+
+            let (foreign_key, foreign_rev) =
+                store.foreign_at.lock().unwrap().clone().unwrap_or_else(|| {
+                    panic!("{foreign:?}: the foreign object was never injected")
+                });
+            let remaining = stored_configmaps(&store).await;
+            assert_eq!(
+                remaining.len(),
+                1,
+                "{foreign:?}: exactly the foreign object must remain, got {} entries",
+                remaining.len()
+            );
+            let entry = &remaining[0];
+            assert_eq!(entry.key.as_ref(), foreign_key.as_slice(), "{foreign:?}");
+            assert_eq!(
+                entry.mod_rev, foreign_rev,
+                "{foreign:?}: the foreign object was rewritten"
+            );
+            let (cm, _) = decode_stored_cm(&entry.value);
+            assert_eq!(cm.metadata.uid, FOREIGN_UID, "{foreign:?}");
+            assert_eq!(
+                cm.data
+                    .as_ref()
+                    .and_then(|d| d.get("v"))
+                    .map(String::as_str),
+                Some(FOREIGN_VALUE),
+                "{foreign:?}"
+            );
+            assert_eq!(
+                cm.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get("rk-lincheck-attempt"))
+                    .map(String::as_str),
+                Some(FOREIGN_MARKER),
+                "{foreign:?}: the attempt marker was stamped on a foreign object"
+            );
+
+            server.shutdown().await;
+        }
+    });
+}
+
+// R4 finding 1 (model half): a UID-guarded Delete that finds the key held by
+// a later incarnation answers 409 on a correct server. The driver records
+// which Deletes were guarded, and a clean run with one hot key (so guards go
+// stale constantly) must still be accepted.
+#[test]
+fn r4_p0_1_uid_guarded_deletes_keep_a_clean_run_linearizable() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let url = format!("http://{}", server.local_addr());
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+        cfg.seed = 11;
+        cfg.workers = 4;
+        cfg.ops_per_worker = 60;
+        cfg.key_count = 1;
+        cfg.watches = 2;
+        cfg.wire_mode = WireMode::Mixed;
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(report.passed(), "{:?}", report.porcupine);
+        assert!(
+            !report.incarnation_guards.is_empty(),
+            "worker Deletes of owned keys must be UID-guarded"
+        );
+        // Taking preconditions only from owned observations must not starve
+        // the workload of successful conditional writes.
+        let count = |want: fn(&KvInput, &KvOutput) -> bool| {
+            report
+                .operations
+                .iter()
+                .filter(|op| want(&op.input, &op.output))
+                .count()
+        };
+        let updated = count(|i, o| {
+            matches!(i, KvInput::Update { .. }) && matches!(o, KvOutput::Updated { .. })
+        });
+        let deleted = count(|i, o| {
+            matches!(i, KvInput::Delete { .. }) && matches!(o, KvOutput::Deleted { .. })
+        });
+        assert!(
+            updated >= 5 && deleted >= 5,
+            "updated={updated} deleted={deleted}: {:?}",
+            report.op_counts
+        );
+        let guarded_conflicts = report
+            .operations
+            .iter()
+            .filter(|op| {
+                report.incarnation_guards.contains_key(&op.id)
+                    && matches!(
+                        (&op.input, &op.output),
+                        (
+                            KvInput::Delete {
+                                precondition_rv: None,
+                                ..
+                            },
+                            KvOutput::Conflict
+                        )
+                    )
+            })
+            .count();
+
+        // The recorded guards are what make those Conflicts explicable: the
+        // same history without them is rejected iff such a Conflict occurred.
+        let model = |with_guards: bool| {
+            let seed_key = report
+                .operations
+                .iter()
+                .find_map(|op| match &op.output {
+                    KvOutput::ListOk { items, .. } => {
+                        items.keys().find(|k| k.ends_with("seed")).cloned()
+                    }
+                    _ => None,
+                })
+                .expect("seed key in a List");
+            let seed_entry = report
+                .watches
+                .iter()
+                .find_map(|w| w.initial_state.as_ref()?.get(&seed_key).cloned())
+                .expect("seed entry in a watch baseline");
+            let mut initial = BTreeMap::new();
+            initial.insert(seed_key, seed_entry);
+            let guards = if with_guards {
+                report.incarnation_guards.clone()
+            } else {
+                BTreeMap::new()
+            };
+            KvModel::with_initial(report.initial_rv, initial)
+                .with_incarnation_guards(guards)
+                .with_history_hints(&report.operations, &report.watches)
+        };
+        let with_guards =
+            check_operations(&model(true), &report.operations, &CheckConfig::default());
+        assert!(with_guards.is_linearizable(), "{with_guards:?}");
+        let without = check_operations(&model(false), &report.operations, &CheckConfig::default());
+        assert_eq!(
+            without.is_illegal(),
+            guarded_conflicts > 0,
+            "guarded_conflicts={guarded_conflicts}: {without:?}"
+        );
+
+        server.shutdown().await;
+    });
+}
+
+// R4 finding 7: the drain fence is announced as soon as the sentinel RV is
+// known. A stream that already delivered the sentinel must not be left on its
+// idle timer while a slow final List runs.
+#[test]
+fn r4_p1_7_slow_final_list_does_not_expire_a_fully_covered_watch() {
+    rt().block_on(async {
+        let store = Arc::new(R4Store {
+            post_drain_list_delay: Duration::from_millis(2000),
+            ..R4Store::new()
+        });
+        // No periodic bookmarks: only data events reset a stream's idle timer.
+        let server = bind_apiserver_with_bookmarks(
+            SharedStore(Arc::clone(&store)),
+            Duration::from_secs(3600),
+        )
+        .await;
+        let url = format!("http://{}", server.local_addr());
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+        cfg.workers = 0;
+        cfg.ops_per_worker = 0;
+        cfg.watches = 2;
+        cfg.watch_idle_timeout = Duration::from_millis(750);
+        cfg.cleanup = false;
+
+        let started = Instant::now();
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(
+            started.elapsed() >= Duration::from_millis(2000),
+            "the final List must have been delayed past the idle timeout"
+        );
+        for w in &report.watches {
+            assert!(
+                w.completed_cleanly,
+                "watch {} covered the sentinel and must complete cleanly",
+                w.label
+            );
+        }
+        assert!(
+            report.watch_validation.is_ok(),
+            "{:?}",
+            report.watch_validation
+        );
+        assert!(report.passed());
+
+        server.shutdown().await;
+    });
+}
+
+// R4 finding 8: a cleanup 409 is proof of nothing by itself. The server also
+// answers 409 after exhausting its CAS retries while the very same UID is
+// still live; cleanup must look, retry with the same guard, and report
+// exhaustion.
+#[test]
+fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced() {
+    rt().block_on(async {
+        let run = |conflicts: usize| async move {
+            let store = Arc::new(R4Store {
+                conflict_cleanup_deletes: AtomicUsize::new(conflicts),
+                ..R4Store::new()
+            });
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+                "http://{}",
+                server.local_addr()
+            )));
+            cfg.workers = 0;
+            cfg.ops_per_worker = 0;
+            cfg.watches = 0;
+            cfg.cleanup = true;
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            let remaining = stored_configmaps(&store).await.len();
+            server.shutdown().await;
+            (report, remaining)
+        };
+
+        // 20 store-level conflicts: the first DELETE burns the server's 16
+        // internal retries and answers 409 with the object untouched.
+        let (report, remaining) = run(20).await;
+        assert_eq!(report.cleanup_error, None);
+        assert!(report.passed());
+        assert_eq!(
+            remaining, 0,
+            "a 409 with the same UID still live must be retried until the object is gone"
+        );
+
+        // Conflicts forever: cleanup gives up and says so; the verdict stays.
+        let (report, remaining) = run(usize::MAX).await;
+        let cleanup_err = report
+            .cleanup_error
+            .as_deref()
+            .expect("exhausted cleanup conflicts must be surfaced");
+        assert!(
+            cleanup_err.contains("409 Conflict while that UID is still live")
+                && cleanup_err.contains("gave up"),
+            "{cleanup_err}"
+        );
+        assert!(report.verdict_passed());
+        assert!(!report.passed());
+        assert_eq!(remaining, 2, "seed and drain sentinel are still stored");
+    });
+}
+
+// R4 finding 9: a completed checker FAILURE survives a cleanup failure.
+#[test]
+fn r4_p1_9_cleanup_failure_never_discards_a_checker_failure() {
+    rt().block_on(async {
+        // The foreign object under a worker name makes the history
+        // non-linearizable (the run observes a value nobody in it wrote).
+        let store = Arc::new(R4Store {
+            foreign: ForeignObject::AfterPreflight,
+            fail_cleanup_deletes: true,
+            ..R4Store::new()
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.seed = 7;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 30;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.cleanup = true;
+
+        let report = run_http_linearizability(&cfg)
+            .await
+            .expect("a completed run keeps its verdict when cleanup fails");
+        assert!(
+            report.porcupine.is_illegal(),
+            "expected the checker failure to be preserved: {:?}",
+            report.porcupine
+        );
+        let cleanup_err = report
+            .cleanup_error
+            .as_deref()
+            .expect("cleanup failure must be reported alongside the verdict");
+        assert!(
+            cleanup_err.contains("injected cleanup delete failure")
+                || cleanup_err.contains("failed"),
+            "{cleanup_err}"
+        );
+        assert!(!report.verdict_passed());
+        assert!(!report.passed());
+        server.shutdown().await;
+
+        // A run error keeps its kind and text; the cleanup failure is added.
+        let store = Arc::new(R4Store {
+            fail_cleanup_deletes: true,
+            ..R4Store::new()
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.workers = 0;
+        cfg.ops_per_worker = 0;
+        cfg.watches = 0;
+        let first = run_http_linearizability(&cfg).await.expect("first run");
+        assert!(first.cleanup_error.is_some());
+        // Same nonce again: the leftovers of the first run collide.
+        cfg.run_nonce_override = Some(first.run_nonce.clone());
+        let err = run_http_linearizability(&cfg)
+            .await
+            .expect_err("leftover objects must be reported as a collision");
+        assert_eq!(err.kind, DriverErrorKind::Collision);
+        assert!(err.message.contains("pre-existing object collision"));
+        server.shutdown().await;
     });
 }

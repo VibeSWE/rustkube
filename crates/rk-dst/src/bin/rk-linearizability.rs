@@ -175,14 +175,16 @@ where
 }
 
 /// Computes the CLI exit code with proven violations (exit 1) strictly taking
-/// precedence over inconclusive WGL `Unknown` (exit 2).
+/// precedence over inconclusive WGL `Unknown` and over a failed cleanup
+/// (both exit 2): a cleanup failure never hides or replaces a verdict.
 fn compute_exit_code(
     porcupine: &CheckResult<KvInput, KvOutput>,
     watch_validation: &Result<WatchReport, Vec<WatchViolation>>,
+    cleanup_failed: bool,
 ) -> i32 {
     if porcupine.is_illegal() || watch_validation.is_err() {
         1
-    } else if matches!(porcupine, CheckResult::Unknown { .. }) {
+    } else if matches!(porcupine, CheckResult::Unknown { .. }) || cleanup_failed {
         2
     } else {
         0
@@ -303,7 +305,15 @@ fn main() {
         }
     }
 
-    let exit_code = compute_exit_code(&report.porcupine, &report.watch_validation);
+    if let Some(cleanup_err) = &report.cleanup_error {
+        eprintln!("cleanup: FAILED — {cleanup_err}");
+    }
+
+    let exit_code = compute_exit_code(
+        &report.porcupine,
+        &report.watch_validation,
+        report.cleanup_error.is_some(),
+    );
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -391,9 +401,14 @@ mod tests {
             cache_hits: 0,
         };
 
-        assert_eq!(compute_exit_code(&lin, &ok_w), 0);
-        assert_eq!(compute_exit_code(&unk, &ok_w), 2);
-        assert_eq!(compute_exit_code(&lin, &err_w), 1);
-        assert_eq!(compute_exit_code(&unk, &err_w), 1);
+        assert_eq!(compute_exit_code(&lin, &ok_w, false), 0);
+        assert_eq!(compute_exit_code(&unk, &ok_w, false), 2);
+        assert_eq!(compute_exit_code(&lin, &err_w, false), 1);
+        assert_eq!(compute_exit_code(&unk, &err_w, false), 1);
+        // R4 finding 9: a cleanup failure is reported, but a proven
+        // violation still decides the exit code.
+        assert_eq!(compute_exit_code(&lin, &ok_w, true), 2);
+        assert_eq!(compute_exit_code(&lin, &err_w, true), 1);
+        assert_eq!(compute_exit_code(&unk, &err_w, true), 1);
     }
 }

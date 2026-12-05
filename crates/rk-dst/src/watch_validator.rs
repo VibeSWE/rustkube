@@ -361,6 +361,11 @@ pub struct WatchValidator {
     config: WatchValidatorConfig,
 }
 
+/// Result of matching a stream's live events to distinct mutations: the
+/// adjacency list (`(event position, candidate mutations)`) and the matching
+/// (`mutation -> adjacency index`).
+type EventMatching = (Vec<(usize, Vec<usize>)>, Vec<Option<usize>>);
+
 impl WatchValidator {
     /// Creates a [`WatchValidator`] with the given configuration.
     #[must_use]
@@ -481,6 +486,10 @@ impl WatchValidator {
             }
         }
         let mut per_key_last_kind: HashMap<String, WatchEventKind> = HashMap::new();
+        // Without a seeded initial state the stream is still its own witness:
+        // the value and RV it last reported for a key are what a later
+        // MODIFIED/DELETED of that key must build on.
+        let mut observed: BTreeMap<String, LiveEntry> = BTreeMap::new();
         let mut seen_key_rv: BTreeSet<(String, u64)> = BTreeSet::new();
         let mut live_events = Vec::new();
         let mut bookmark_floors = Vec::new();
@@ -711,7 +720,10 @@ impl WatchValidator {
             }
 
             // Capture predecessor entry before applying transition.
-            let prev_entry = live.as_ref().and_then(|m| m.get(&key).cloned());
+            let prev_entry = live
+                .as_ref()
+                .map_or_else(|| observed.get(&key), |m| m.get(&key))
+                .cloned();
 
             // State-machine transition check.
             Self::check_transition(
@@ -722,6 +734,7 @@ impl WatchValidator {
                 value.as_deref(),
                 ev.rv,
                 live.as_mut(),
+                &mut observed,
                 &per_key_last_kind,
                 violations,
             );
@@ -786,7 +799,7 @@ impl WatchValidator {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn check_transition(
         watch_id: usize,
         idx: usize,
@@ -795,6 +808,7 @@ impl WatchValidator {
         value: Option<&str>,
         rv: u64,
         live: Option<&mut BTreeMap<String, LiveEntry>>,
+        observed: &mut BTreeMap<String, LiveEntry>,
         per_key_last_kind: &HashMap<String, WatchEventKind>,
         violations: &mut Vec<WatchViolation>,
     ) {
@@ -920,6 +934,50 @@ impl WatchValidator {
                 });
             }
         }
+        // The stream's own earlier events fix the value a DELETED must carry,
+        // exactly as a seeded cache entry would.
+        match kind {
+            WatchEventKind::Added | WatchEventKind::Modified => {
+                if value.is_none() {
+                    violations.push(WatchViolation {
+                        kind: WatchViolationKind::IllegalStateTransition,
+                        watch_id,
+                        event_index: Some(idx),
+                        key: Some(key.to_owned()),
+                        rv: Some(rv),
+                        message: format!(
+                            "{kind} for {key:?} at rv={rv} missing payload field `data.v`"
+                        ),
+                    });
+                }
+                observed.insert(
+                    key.to_owned(),
+                    LiveEntry {
+                        value: value.unwrap_or_default().to_owned(),
+                        rv,
+                    },
+                );
+            }
+            WatchEventKind::Deleted => {
+                if let Some(prev) = observed.remove(key) {
+                    if value != Some(prev.value.as_str()) {
+                        violations.push(WatchViolation {
+                            kind: WatchViolationKind::IllegalStateTransition,
+                            watch_id,
+                            event_index: Some(idx),
+                            key: Some(key.to_owned()),
+                            rv: Some(rv),
+                            message: format!(
+                                "DELETED for {key:?} carried value={value:?}, expected value={:?} last reported by this stream at rv={}",
+                                Some(prev.value.as_str()),
+                                prev.rv
+                            ),
+                        });
+                    }
+                }
+            }
+            WatchEventKind::Bookmark | WatchEventKind::Error => {}
+        }
     }
 
     #[allow(
@@ -967,6 +1025,9 @@ impl WatchValidator {
         if final_rv > 0 {
             exact_list_snaps.insert(final_rv, final_live);
         }
+        // Earliest completion of a List that returned the final observation:
+        // a request invoked after it cannot have shaped that observation.
+        let mut final_list_return_ns: Option<u64> = None;
         for op in ops {
             match (&op.input, &op.output) {
                 (KvInput::Get { key, .. }, KvOutput::Found { value, rv })
@@ -984,6 +1045,10 @@ impl WatchValidator {
                 (KvInput::List { .. }, KvOutput::ListOk { list_rv, items }) => {
                     if *list_rv > 0 {
                         exact_list_snaps.entry(*list_rv).or_insert(items);
+                    }
+                    if final_rv > 0 && *list_rv == final_rv && items == final_live {
+                        final_list_return_ns =
+                            Some(final_list_return_ns.map_or(op.return_, |t| t.min(op.return_)));
                     }
                     for (k, e) in items {
                         read_confirmed_rvs
@@ -1359,7 +1424,12 @@ impl WatchValidator {
 
             // 4. Strict 1-to-1 live event matching (ADDED, MODIFIED, AND DELETED)
             //    to originating CRUD mutations with causality + global bookmark RV floor check.
-            self.validate_stream_live_event_matching(s, &mutations, &global_bm_floor, violations);
+            let (mut event_adj, mut matched_by_mut) = self.validate_stream_live_event_matching(
+                s,
+                &mutations,
+                &global_bm_floor,
+                violations,
+            );
 
             // 5. Final-state convergence at the scoped fence RV (`Exact(sentinel_rv)`)
             //    and/or `final_rv` without false failures when a late-committing write
@@ -1413,31 +1483,15 @@ impl WatchValidator {
                     // `Exact(sentinel_rv)` snapshot was included in `ops`: verify exact
                     // agreement for every key untouched after `s.max_rv`.
                     if let Some(reconstructed) = s.state_at_rv(s.max_rv) {
-                        let mut mismatch = false;
-                        for (k, fin_entry) in final_live {
-                            if fin_entry.rv <= s.max_rv && reconstructed.get(k) != Some(fin_entry) {
-                                mismatch = true;
-                                break;
-                            }
-                        }
-                        if !mismatch {
-                            for k in reconstructed.keys() {
-                                if !final_live.contains_key(k) {
-                                    // Only an ambiguous (`Unknown`) Delete can still
-                                    // commit after the fence; a definite Delete had
-                                    // returned by then, so its DELETED is in the prefix.
-                                    let has_possible_late_delete = mutations.iter().any(|m| {
-                                        m.kind == WatchEventKind::Deleted
-                                            && m.key == *k
-                                            && !m.definite
-                                    });
-                                    if !has_possible_late_delete {
-                                        mismatch = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        let mismatch = !Self::late_commits_explain_final_state(
+                            s.max_rv,
+                            &reconstructed,
+                            final_live,
+                            final_list_return_ns,
+                            &mutations,
+                            &mut event_adj,
+                            &mut matched_by_mut,
+                        );
                         if mismatch {
                             violations.push(WatchViolation {
                                 kind: WatchViolationKind::FinalStateMismatch,
@@ -1592,13 +1646,111 @@ impl WatchValidator {
         }
     }
 
+    /// Fallback final-state check for a stream that drained at `max_rv` below
+    /// the final List's RV when no `Exact` snapshot at the fence is available.
+    ///
+    /// Keys the final List last saw written at or below `max_rv` must agree
+    /// exactly. Every other difference must be the effect of a mutation that
+    /// can still have committed after `max_rv`: one that is not already the
+    /// origin of an event on this stream (the 1-to-1 matching in
+    /// `matched_by_mut` is extended, re-routing earlier assignments where
+    /// possible, never shared), that was invoked before the final List
+    /// returned, and whose own precondition is satisfiable by the state the
+    /// stream ended on:
+    ///
+    /// * a key live at `max_rv` but absent from the final List needs an
+    ///   ambiguous Delete that is unconditional, preconditioned on exactly the
+    ///   surviving RV, or preconditioned on an RV above `max_rv`;
+    /// * a key the final List holds at an RV above `max_rv` needs a
+    ///   Create/Update carrying that value whose known RV (if any) is that RV;
+    ///   an Update must expect the surviving RV or an RV above `max_rv`.
+    fn late_commits_explain_final_state(
+        max_rv: u64,
+        reconstructed: &BTreeMap<String, LiveEntry>,
+        final_live: &BTreeMap<String, LiveEntry>,
+        final_list_return_ns: Option<u64>,
+        mutations: &[CrudMutation],
+        event_adj: &mut Vec<(usize, Vec<usize>)>,
+        matched_by_mut: &mut [Option<usize>],
+    ) -> bool {
+        for (k, fin_entry) in final_live {
+            if fin_entry.rv <= max_rv && reconstructed.get(k) != Some(fin_entry) {
+                return false;
+            }
+        }
+        let invoked_in_time =
+            |m: &CrudMutation| final_list_return_ns.is_none_or(|t| m.call_ns <= t);
+        let builds_on = |m: &CrudMutation, survivor: Option<&LiveEntry>| match m.expected_prev_rv {
+            None => true,
+            Some(p) => p > max_rv || survivor.is_some_and(|e| e.rv == p),
+        };
+        let mut needs: Vec<Vec<usize>> = Vec::new();
+        for (k, survivor) in reconstructed {
+            if final_live.contains_key(k) {
+                continue;
+            }
+            needs.push(
+                mutations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        m.kind == WatchEventKind::Deleted
+                            && m.key == *k
+                            && !m.definite
+                            && invoked_in_time(m)
+                            && builds_on(m, Some(survivor))
+                    })
+                    .map(|(m_idx, _)| m_idx)
+                    .collect(),
+            );
+        }
+        for (k, fin_entry) in final_live {
+            if fin_entry.rv <= max_rv {
+                continue;
+            }
+            let survivor = reconstructed.get(k);
+            needs.push(
+                mutations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        m.key == *k
+                            && m.value.as_deref() == Some(fin_entry.value.as_str())
+                            && m.exact_rv.is_none_or(|rv| rv == fin_entry.rv)
+                            && invoked_in_time(m)
+                            && match m.kind {
+                                WatchEventKind::Added => true,
+                                WatchEventKind::Modified => builds_on(m, survivor),
+                                WatchEventKind::Deleted
+                                | WatchEventKind::Bookmark
+                                | WatchEventKind::Error => false,
+                            }
+                    })
+                    .map(|(m_idx, _)| m_idx)
+                    .collect(),
+            );
+        }
+        for candidates in needs {
+            event_adj.push((usize::MAX, candidates));
+            let mut seen = vec![false; matched_by_mut.len()];
+            if !augment_match(event_adj.len() - 1, event_adj, matched_by_mut, &mut seen) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Matches every live event of `s` to a distinct originating mutation and
+    /// returns the adjacency list (`(event position, candidate mutations)`)
+    /// together with the matching (`mutation -> adjacency index`) so later
+    /// checks can claim further mutations without reusing a matched one.
     fn validate_stream_live_event_matching(
         &self,
         s: &StreamSummary,
         mutations: &[CrudMutation],
         global_bm_floor: &[(u64, u64)],
         violations: &mut Vec<WatchViolation>,
-    ) {
+    ) -> EventMatching {
         let mut adj: Vec<(usize, Vec<usize>)> = Vec::with_capacity(s.live_events.len());
         for (ev_pos, ev) in s.live_events.iter().enumerate() {
             let mut structural_hits = Vec::new();
@@ -1687,6 +1839,7 @@ impl WatchValidator {
                 });
             }
         }
+        (adj, matched_by_mut)
     }
 
     fn validate_cross_watch(summaries: &[StreamSummary], violations: &mut Vec<WatchViolation>) {
@@ -2607,7 +2760,9 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn r3_p1_4_without_exact_snapshot_only_an_ambiguous_delete_excuses_a_vanished_key() {
-        let history = |with_ambiguous_delete: bool| {
+        // `ambiguous_delete`: `None` = no timed-out Delete at all, `Some(p)` =
+        // a timed-out Delete of `k` carrying resourceVersion precondition `p`.
+        let history = |ambiguous_delete: Option<Option<u64>>| {
             let mut ops = vec![
                 Operation {
                     id: 0,
@@ -2657,13 +2812,13 @@ mod tests {
                     return_: 19,
                 },
             ];
-            if with_ambiguous_delete {
+            if let Some(precondition_rv) = ambiguous_delete {
                 ops.push(Operation {
                     id: 4,
                     client_id: 1,
                     input: KvInput::Delete {
                         key: "k".to_owned(),
-                        precondition_rv: None,
+                        precondition_rv,
                     },
                     call: 16,
                     output: KvOutput::Unknown {
@@ -2712,7 +2867,7 @@ mod tests {
         let errs = WatchValidator::default()
             .validate_with_baseline(
                 std::slice::from_ref(&watch),
-                &history(false),
+                &history(None),
                 1,
                 &BTreeMap::new(),
                 6,
@@ -2725,18 +2880,390 @@ mod tests {
             "expected FinalStateMismatch, got {errs:?}"
         );
 
-        let ok = WatchValidator::default().validate_with_baseline(
-            std::slice::from_ref(&watch),
-            &history(true),
-            1,
-            &BTreeMap::new(),
-            6,
-            &final_live,
+        // An unconditional timed-out Delete, or one preconditioned on the
+        // surviving incarnation `k@4`, may still commit after the sentinel.
+        for precondition_rv in [None, Some(4)] {
+            let ok = WatchValidator::default().validate_with_baseline(
+                std::slice::from_ref(&watch),
+                &history(Some(precondition_rv)),
+                1,
+                &BTreeMap::new(),
+                6,
+                &final_live,
+            );
+            assert!(
+                ok.is_ok(),
+                "a timed-out Delete (precondition {precondition_rv:?}) may commit after the sentinel: {ok:?}"
+            );
+        }
+
+        // R4 finding 5: a timed-out Delete preconditioned on RV 2 can only
+        // remove the first incarnation, which the watch already saw deleted
+        // at RV 3; it cannot remove the surviving `k@4`.
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                std::slice::from_ref(&watch),
+                &history(Some(Some(2))),
+                1,
+                &BTreeMap::new(),
+                6,
+                &final_live,
+            )
+            .expect_err("a Delete preconditioned on k@2 cannot excuse the vanished k@4");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs:?}"
         );
+
+        // The excusing Delete must also be unused: when the watch's own
+        // DELETED(k)@3 can only have come from the timed-out Delete, that
+        // request is spent and cannot remove `k@4` as well.
+        let mut only_ambiguous = history(Some(None));
+        only_ambiguous.retain(|op| op.id != 1);
+        for op in &mut only_ambiguous {
+            if op.id == 4 {
+                op.call = 12;
+                op.return_ = 13;
+            }
+        }
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                std::slice::from_ref(&watch),
+                &only_ambiguous,
+                1,
+                &BTreeMap::new(),
+                6,
+                &final_live,
+            )
+            .expect_err("one timed-out Delete cannot remove both k@2 and k@4");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs:?}"
+        );
+    }
+
+    // R4 finding 5 (other direction of the same rule): a key that differs in
+    // the later final List needs an unused write that can have produced it.
+    #[test]
+    fn r4_p0_5_fallback_requires_an_unused_writer_for_a_key_changed_after_the_fence() {
+        let op = |id, input, call, output, return_| Operation {
+            id,
+            client_id: id,
+            input,
+            call,
+            output,
+            return_,
+        };
+        let history = |late_value: Option<&str>| {
+            let mut ops = vec![op(
+                0,
+                KvInput::Create {
+                    key: "drain".to_owned(),
+                    value: "d".to_owned(),
+                },
+                10,
+                KvOutput::Created { rv: 2 },
+                11,
+            )];
+            if let Some(value) = late_value {
+                ops.push(op(
+                    1,
+                    KvInput::Create {
+                        key: "k".to_owned(),
+                        value: value.to_owned(),
+                    },
+                    5,
+                    KvOutput::Unknown {
+                        detail: "timeout".to_owned(),
+                    },
+                    6,
+                ));
+            }
+            ops
+        };
+        let watch = WatchStreamRecord {
+            watch_id: 0,
+            label: "drained-at-sentinel".to_owned(),
+            start_rv: 1,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(BTreeMap::new()),
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Added,
+                key: Some("drain".to_owned()),
+                value: Some("d".to_owned()),
+                rv: 2,
+                initial_events_end: false,
+                recv_ns: 11,
+            }],
+            completed_cleanly: true,
+            required_fence_rv: Some(2),
+        };
+        let mut final_live = BTreeMap::new();
+        final_live.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 2,
+            },
+        );
+        final_live.insert(
+            "k".to_owned(),
+            LiveEntry {
+                value: "late".to_owned(),
+                rv: 3,
+            },
+        );
+        let run = |ops: &[Operation<KvInput, KvOutput>]| {
+            WatchValidator::default().validate_with_baseline(
+                std::slice::from_ref(&watch),
+                ops,
+                1,
+                &BTreeMap::new(),
+                4,
+                &final_live,
+            )
+        };
+
+        let ok = run(&history(Some("late")));
         assert!(
             ok.is_ok(),
-            "a timed-out Delete may commit after the sentinel: {ok:?}"
+            "a timed-out Create may commit after the sentinel: {ok:?}"
         );
+        for ops in [history(None), history(Some("other"))] {
+            let errs = run(&ops).expect_err("k=late@3 has no possible writer");
+            assert!(
+                errs.iter()
+                    .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+                "expected FinalStateMismatch, got {errs:?}"
+            );
+        }
+    }
+
+    // R4 finding 6: a stream without a seeded initial state still knows the
+    // value and RV of every key it has itself reported; a DELETED must carry
+    // exactly that value.
+    #[test]
+    fn r4_p0_6_unseeded_stream_checks_deleted_payload_against_its_own_events() {
+        let ops = vec![
+            Operation {
+                id: 0,
+                client_id: 0,
+                input: KvInput::Create {
+                    key: "x".to_owned(),
+                    value: "a".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Created { rv: 2 },
+                return_: 20,
+            },
+            // Status-only delete: the response carries no previous object.
+            Operation {
+                id: 1,
+                client_id: 0,
+                input: KvInput::Delete {
+                    key: "x".to_owned(),
+                    precondition_rv: None,
+                },
+                call: 30,
+                output: KvOutput::Deleted {
+                    prev_rv: None,
+                    prev_value: None,
+                },
+                return_: 40,
+            },
+        ];
+        let make_stream = |del_val: Option<&str>| WatchStreamRecord {
+            watch_id: 0,
+            label: format!("unseeded-del-{del_val:?}"),
+            start_rv: 1,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: None,
+            events: vec![
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Added,
+                    key: Some("x".to_owned()),
+                    value: Some("a".to_owned()),
+                    rv: 2,
+                    initial_events_end: false,
+                    recv_ns: 15,
+                },
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Deleted,
+                    key: Some("x".to_owned()),
+                    value: del_val.map(str::to_owned),
+                    rv: 3,
+                    initial_events_end: false,
+                    recv_ns: 35,
+                },
+            ],
+            completed_cleanly: true,
+            required_fence_rv: Some(3),
+        };
+        let run = |stream: &WatchStreamRecord| {
+            WatchValidator::default().validate_with_baseline(
+                std::slice::from_ref(stream),
+                &ops,
+                1,
+                &BTreeMap::new(),
+                3,
+                &BTreeMap::new(),
+            )
+        };
+
+        for bad_val in [None, Some(""), Some("b")] {
+            let errs = run(&make_stream(bad_val))
+                .expect_err("DELETED must carry the value the stream itself last reported");
+            assert!(
+                errs.iter()
+                    .any(|e| e.kind == WatchViolationKind::IllegalStateTransition
+                        && e.event_index == Some(1)),
+                "expected IllegalStateTransition for {bad_val:?}, got {errs:?}"
+            );
+        }
+        let ok = run(&make_stream(Some("a")));
+        assert!(ok.is_ok(), "exact DELETED payload must pass: {ok:?}");
+
+        // A DELETED for a key the unseeded stream never reported has nothing
+        // to be compared against and stays accepted.
+        let mut first_event_is_delete = make_stream(Some("a"));
+        first_event_is_delete.events.remove(0);
+        first_event_is_delete.start_rv = 2;
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "x".to_owned(),
+            LiveEntry {
+                value: "a".to_owned(),
+                rv: 2,
+            },
+        );
+        let ok = WatchValidator::default().validate_with_baseline(
+            std::slice::from_ref(&first_event_is_delete),
+            &ops[1..],
+            2,
+            &initial,
+            3,
+            &BTreeMap::new(),
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    // R4 finding 10: two successful status-only Deletes of successive
+    // incarnations need two distinct DELETED events, even when a single event
+    // arrives late enough to be causally compatible with both requests.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r4_p1_10_two_status_only_deletes_cannot_share_one_deleted_event() {
+        let op = |id, input, call, output, return_| Operation {
+            id,
+            client_id: id,
+            input,
+            call,
+            output,
+            return_,
+        };
+        let create = |value: &str| KvInput::Create {
+            key: "x".to_owned(),
+            value: value.to_owned(),
+        };
+        let unknown = || KvOutput::Unknown {
+            detail: "timeout".to_owned(),
+        };
+        let delete = || KvInput::Delete {
+            key: "x".to_owned(),
+            precondition_rv: None,
+        };
+        let status_only = || KvOutput::Deleted {
+            prev_rv: None,
+            prev_value: None,
+        };
+        let ops = vec![
+            op(0, create("a"), 1, unknown(), 2),
+            op(1, create("dup"), 3, KvOutput::AlreadyExists, 4),
+            op(2, delete(), 5, status_only(), 6),
+            op(3, create("b"), 7, unknown(), 8),
+            op(4, create("dup"), 9, KvOutput::AlreadyExists, 10),
+            op(5, delete(), 11, status_only(), 12),
+            op(
+                6,
+                KvInput::Create {
+                    key: "drain".to_owned(),
+                    value: "d".to_owned(),
+                },
+                20,
+                KvOutput::Created { rv: 6 },
+                21,
+            ),
+        ];
+        let event = |kind, key: &str, value: &str, rv, recv_ns| RecordedWatchEvent {
+            kind,
+            key: Some(key.to_owned()),
+            value: Some(value.to_owned()),
+            rv,
+            initial_events_end: false,
+            recv_ns,
+        };
+        let stream = |events: Vec<RecordedWatchEvent>| WatchStreamRecord {
+            watch_id: 0,
+            label: "status-only-deletes".to_owned(),
+            start_rv: 1,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(BTreeMap::new()),
+            events,
+            completed_cleanly: true,
+            required_fence_rv: Some(6),
+        };
+        let mut final_live = BTreeMap::new();
+        final_live.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 6,
+            },
+        );
+        let run = |s: &WatchStreamRecord| {
+            WatchValidator::default().validate_with_baseline(
+                std::slice::from_ref(s),
+                &ops,
+                1,
+                &BTreeMap::new(),
+                6,
+                &final_live,
+            )
+        };
+
+        // One DELETED, received after BOTH Delete calls were invoked.
+        let one_event = stream(vec![
+            event(WatchEventKind::Added, "x", "a", 2, 13),
+            event(WatchEventKind::Deleted, "x", "a", 3, 14),
+            event(WatchEventKind::Added, "drain", "d", 6, 21),
+        ]);
+        let errs = run(&one_event).expect_err("two committed Deletes need two DELETED events");
+        assert_eq!(
+            errs.iter()
+                .filter(|e| e.kind == WatchViolationKind::MissedEvent)
+                .count(),
+            1,
+            "exactly one Delete is left without a DELETED event: {errs:?}"
+        );
+
+        // Control: both incarnations' events delivered (equally late).
+        let two_events = stream(vec![
+            event(WatchEventKind::Added, "x", "a", 2, 13),
+            event(WatchEventKind::Deleted, "x", "a", 3, 14),
+            event(WatchEventKind::Added, "x", "b", 4, 15),
+            event(WatchEventKind::Deleted, "x", "b", 5, 16),
+            event(WatchEventKind::Added, "drain", "d", 6, 21),
+        ]);
+        let ok = run(&two_events);
+        assert!(ok.is_ok(), "two DELETED events must pass: {ok:?}");
     }
 
     // R3 P1-5 reproducer: pre-worker WatchList announces initial bookmark RV 3

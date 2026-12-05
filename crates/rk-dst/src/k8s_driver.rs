@@ -12,6 +12,17 @@
 //! * Independently allocated per-run unique nonce in object names AND selector
 //!   labels (independent of workload PRNG `seed`), pre-flight collision checks,
 //!   and UID-guarded cleanup (`preconditions.uid`) that runs even on error paths.
+//! * Ownership before mutation: a worker only mutates an object version this
+//!   attempt is known to own. Ownership of a key's object is established by
+//!   this attempt's own `Create` response, or by reading an object that
+//!   carries this attempt's marker (which only this attempt's creates and its
+//!   CAS updates of already-owned versions ever write). Every `Update` and
+//!   every resourceVersion-preconditioned `Delete` names a resourceVersion
+//!   taken from such an owned observation (resourceVersions are unique per
+//!   write, so the request cannot apply to any other object), and every
+//!   `Delete` without a resourceVersion precondition carries the owned
+//!   object's UID as `preconditions.uid`, so it cannot remove a same-named
+//!   replacement created by someone else.
 //! * Concurrent `Create`, `Get` (quorum + `resourceVersion=0`), `List` (quorum,
 //!   `resourceVersion=0`, `NotOlderThan`, and `Exact`), `Update` (optimistic
 //!   concurrency CAS on `resourceVersion`), and `Delete` (with and without
@@ -225,6 +236,9 @@ pub struct DriverConfig {
     pub cleanup: bool,
     /// Maximum duration to wait for watches to drain up to the final sentinel RV.
     pub watch_drain_timeout: Duration,
+    /// Longest silence tolerated on a watch stream before the drain fence is
+    /// known; a stream quiet for longer is recorded as not cleanly completed.
+    pub watch_idle_timeout: Duration,
     /// Porcupine checker budget configuration.
     pub check_config: CheckConfig,
     /// Watch validator configuration.
@@ -249,6 +263,7 @@ impl DriverConfig {
             wire_mode: WireMode::Mixed,
             cleanup: true,
             watch_drain_timeout: Duration::from_secs(5),
+            watch_idle_timeout: Duration::from_secs(30),
             check_config: CheckConfig::default(),
             watch_validator_config: WatchValidatorConfig::default(),
         }
@@ -321,14 +336,108 @@ pub struct LinearizabilityRunReport {
     pub operations: Vec<Operation<KvInput, KvOutput>>,
     /// All recorded watch streams.
     pub watches: Vec<WatchStreamRecord>,
+    /// `op.id -> guard_rv` for every recorded `Delete` that carried a UID
+    /// precondition: the resourceVersion at which this attempt had observed
+    /// the object whose UID it sent (see
+    /// [`KvModel::with_incarnation_guards`]). Needed to re-check
+    /// `operations` offline.
+    #[serde(default)]
+    pub incarnation_guards: BTreeMap<usize, u64>,
+    /// Set when post-run cleanup failed. The checker verdicts above were
+    /// computed before cleanup ran and are unaffected by it.
+    #[serde(default)]
+    pub cleanup_error: Option<String>,
 }
 
 impl LinearizabilityRunReport {
-    /// Returns `true` iff BOTH Porcupine linearizability AND `WatchValidator` passed.
+    /// Returns `true` iff BOTH Porcupine linearizability AND `WatchValidator`
+    /// passed (the checker verdict, independent of cleanup).
     #[must_use]
-    pub fn passed(&self) -> bool {
+    pub fn verdict_passed(&self) -> bool {
         self.porcupine.is_linearizable() && self.watch_validation.is_ok()
     }
+
+    /// Returns `true` iff the checker verdict passed AND cleanup left nothing
+    /// behind.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.verdict_passed() && self.cleanup_error.is_none()
+    }
+}
+
+/// The step at which a driver run stopped without a checker verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum DriverErrorKind {
+    /// A client for the configured target could not be built.
+    Setup,
+    /// The pre-flight collision List request failed.
+    PreflightRead,
+    /// Pre-existing objects collide with this run's names or label.
+    Collision,
+    /// The seed create did not commit cleanly.
+    SeedWrite,
+    /// The baseline quorum List request failed.
+    BaselineRead,
+    /// The baseline List succeeded but contradicts the seed just written.
+    BaselineMismatch,
+    /// A setup or final List response was malformed (e.g. it carried the
+    /// same object twice).
+    ProtocolViolation,
+    /// A watch stream could not be started.
+    WatchStart,
+    /// A worker stopped on a definite client, auth or validation rejection
+    /// (or failed to encode a request locally).
+    WorkerRejected,
+    /// A worker or watch task panicked or was cancelled, or driver state was
+    /// poisoned.
+    Internal,
+    /// The drain sentinel create did not commit cleanly.
+    SentinelWrite,
+    /// The final quorum List request failed (or the `Exact` List at the
+    /// sentinel was rejected outright).
+    FinalRead,
+}
+
+/// A driver run that stopped before producing a checker verdict.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DriverError {
+    /// The step that failed.
+    pub kind: DriverErrorKind,
+    /// What failed.
+    pub message: String,
+    /// Set when post-run cleanup failed as well.
+    pub cleanup_error: Option<String>,
+}
+
+impl DriverError {
+    fn new(kind: DriverErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            cleanup_error: None,
+        }
+    }
+}
+
+impl std::fmt::Display for DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)?;
+        if let Some(cleanup) = &self.cleanup_error {
+            write!(f, "; cleanup failed: {cleanup}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DriverError {}
+
+/// The latest version of a key's object this attempt is known to own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OwnedObject {
+    /// resourceVersion of the owned version that was observed.
+    rv: u64,
+    /// UID of the object (one incarnation of the key).
+    uid: String,
 }
 
 struct SharedState {
@@ -344,9 +453,17 @@ struct SharedState {
     next_op_id: AtomicUsize,
     ops: Mutex<Vec<Operation<KvInput, KvOutput>>>,
     known_rvs: Mutex<Vec<u64>>,
-    last_key_rv: Mutex<BTreeMap<String, u64>>,
+    /// Latest owned version observed per key: the ONLY source of
+    /// resourceVersion and UID preconditions for worker mutations.
+    owned: Mutex<BTreeMap<String, OwnedObject>>,
+    /// resourceVersion of this attempt's own seed write. No other object
+    /// version can carry it, so a CAS naming it on any other key can never
+    /// apply; used when a key has no owned observation yet.
+    seed_rv: AtomicU64,
     /// Recorded `object_name -> metadata.uid` for UID-guarded cleanup.
     owned_uids: Mutex<BTreeMap<String, String>>,
+    /// `op.id -> guard_rv` for every recorded UID-guarded `Delete`.
+    incarnation_guards: Mutex<BTreeMap<usize, u64>>,
     wire_json: AtomicUsize,
     wire_proto: AtomicUsize,
     secondary_quorum_reads_succeeded: AtomicUsize,
@@ -391,7 +508,40 @@ impl SharedState {
         }
     }
 
-    fn record_rv(&self, key: Option<&str>, rv: u64) {
+    /// Records that this attempt owns `key`'s object `uid` and observed it
+    /// at `rv`. Callers must have established ownership first: the object is
+    /// the response to this attempt's own `Create`, carries this attempt's
+    /// marker, or is the result of a CAS on a version already recorded here.
+    fn record_owned(&self, key: &str, uid: &str, rv: u64) {
+        if uid.is_empty() || rv == 0 {
+            return;
+        }
+        self.record_uid(key, uid);
+        if let Ok(mut m) = self.owned.lock() {
+            let newer = m.get(key).is_none_or(|cur| rv >= cur.rv);
+            if newer {
+                m.insert(
+                    key.to_owned(),
+                    OwnedObject {
+                        rv,
+                        uid: uid.to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn owned_object(&self, key: &str) -> Option<OwnedObject> {
+        self.owned.lock().ok()?.get(key).cloned()
+    }
+
+    /// A resourceVersion that belongs to this attempt but to no version of
+    /// any worker key.
+    fn unmatchable_rv(&self) -> u64 {
+        self.seed_rv.load(Ordering::SeqCst).max(1)
+    }
+
+    fn record_rv(&self, rv: u64) {
         if rv == 0 {
             return;
         }
@@ -409,14 +559,16 @@ impl SharedState {
                 }
             }
         }
-        if let Some(k) = key {
-            if let Ok(mut m) = self.last_key_rv.lock() {
-                m.insert(k.to_owned(), rv);
-            }
-        }
     }
 
-    fn push_op(&self, client_id: usize, input: KvInput, call: u64, output: KvOutput, return_: u64) {
+    fn push_op(
+        &self,
+        client_id: usize,
+        input: KvInput,
+        call: u64,
+        output: KvOutput,
+        return_: u64,
+    ) -> usize {
         let id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut ops) = self.ops.lock() {
             ops.push(Operation {
@@ -428,6 +580,7 @@ impl SharedState {
                 return_,
             });
         }
+        id
     }
 }
 
@@ -450,6 +603,15 @@ impl std::fmt::Display for ListScopedError {
     }
 }
 
+/// A List that came back malformed is a protocol violation by the server; one
+/// that failed in transit is the read failure `read_kind`.
+const fn list_error_kind(e: &ListScopedError, read_kind: DriverErrorKind) -> DriverErrorKind {
+    match e {
+        ListScopedError::DuplicateItem { .. } => DriverErrorKind::ProtocolViolation,
+        ListScopedError::Client(_) => read_kind,
+    }
+}
+
 /// Returns `true` for definite client/auth/validation rejections that NEVER
 /// commit a mutation on the server (so they must NOT become `KvOutput::Unknown`).
 fn is_hard_client_error(e: &ClientError) -> bool {
@@ -469,7 +631,7 @@ fn is_hard_client_error(e: &ClientError) -> bool {
 /// (Porcupine `KvModel`) and watch invariants (`WatchValidator`).
 pub async fn run_http_linearizability(
     config: &DriverConfig,
-) -> Result<LinearizabilityRunReport, String> {
+) -> Result<LinearizabilityRunReport, DriverError> {
     let run_nonce = config
         .run_nonce_override
         .clone()
@@ -485,7 +647,12 @@ pub async fn run_http_linearizability(
     let admin_client = config
         .target
         .build_client(config.wire_mode.preference_for(0))
-        .map_err(|e| format!("failed to build primary client: {e}"))?;
+        .map_err(|e| {
+            DriverError::new(
+                DriverErrorKind::Setup,
+                format!("failed to build primary client: {e}"),
+            )
+        })?;
 
     let attempt_token = format!("a-{}", allocate_run_nonce());
     let shared = Arc::new(SharedState {
@@ -496,8 +663,10 @@ pub async fn run_http_linearizability(
         next_op_id: AtomicUsize::new(0),
         ops: Mutex::new(Vec::new()),
         known_rvs: Mutex::new(Vec::new()),
-        last_key_rv: Mutex::new(BTreeMap::new()),
+        owned: Mutex::new(BTreeMap::new()),
+        seed_rv: AtomicU64::new(0),
         owned_uids: Mutex::new(BTreeMap::new()),
+        incarnation_guards: Mutex::new(BTreeMap::new()),
         wire_json: AtomicUsize::new(0),
         wire_proto: AtomicUsize::new(0),
         secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -514,7 +683,7 @@ pub async fn run_http_linearizability(
     )
     .await?;
 
-    let res = Box::pin(run_http_linearizability_inner(
+    let mut res = Box::pin(run_http_linearizability_inner(
         config,
         &admin_client,
         &collection,
@@ -528,9 +697,10 @@ pub async fn run_http_linearizability(
 
     // Cleanup runs whenever enabled unless the seed CREATE hit definite
     // `AlreadyExists` (never adopt or delete another run's seed!), guards every
-    // delete by THIS run's recorded UID (`preconditions.uid`), retries
-    // transient cleanup errors with the same UID guard, and propagates any
-    // persistent cleanup failure while preserving an original run error
+    // delete by THIS run's recorded UID (`preconditions.uid`), and retries
+    // transient cleanup errors with the same UID guard. A persistent cleanup
+    // failure is reported NEXT TO the run's outcome, never instead of it: a
+    // completed checker verdict (or the original run error) is kept intact
     // (P1-1 + P2-1).
     if config.cleanup && !shared.skip_cleanup.load(Ordering::SeqCst) {
         if let Err(cleanup_err) = Box::pin(cleanup_owned_objects(
@@ -539,15 +709,14 @@ pub async fn run_http_linearizability(
             &config.namespace,
             &scoped_prefix,
             &label_selector,
-            &run_label,
             &shared,
         ))
         .await
         {
-            return match res {
-                Ok(_) => Err(format!("cleanup failed: {cleanup_err}")),
-                Err(run_err) => Err(format!("{run_err}; cleanup failed: {cleanup_err}")),
-            };
+            match &mut res {
+                Ok(report) => report.cleanup_error = Some(cleanup_err),
+                Err(run_err) => run_err.cleanup_error = Some(cleanup_err),
+            }
         }
     }
 
@@ -568,13 +737,19 @@ async fn run_http_linearizability_inner(
     label_selector: &str,
     scoped_prefix: &str,
     shared: &Arc<SharedState>,
-) -> Result<LinearizabilityRunReport, String> {
+) -> Result<LinearizabilityRunReport, DriverError> {
+    let fail = |kind: DriverErrorKind, message: String| DriverError::new(kind, message);
     let mut worker_clients = Vec::with_capacity(config.workers.max(1));
     for w in 0..config.workers.max(1) {
         let c = config
             .target
             .build_client(config.wire_mode.preference_for(w))
-            .map_err(|e| format!("failed to build worker {w} client: {e}"))?;
+            .map_err(|e| {
+                fail(
+                    DriverErrorKind::Setup,
+                    format!("failed to build worker {w} client: {e}"),
+                )
+            })?;
         worker_clients.push(c);
     }
 
@@ -582,7 +757,12 @@ async fn run_http_linearizability_inner(
     for (i, t) in config.secondary_read_targets.iter().enumerate() {
         let c = t
             .build_client(config.wire_mode.preference_for(i + 1))
-            .map_err(|e| format!("failed to build secondary read client {i}: {e}"))?;
+            .map_err(|e| {
+                fail(
+                    DriverErrorKind::Setup,
+                    format!("failed to build secondary read client {i}: {e}"),
+                )
+            })?;
         secondary_clients.push(c);
     }
 
@@ -602,23 +782,31 @@ async fn run_http_linearizability_inner(
         shared,
     )
     .await
-    .map_err(|e| format!("seed ConfigMap creation failed: {e}"))?;
+    .map_err(|e| {
+        fail(
+            DriverErrorKind::SeedWrite,
+            format!("seed ConfigMap creation failed: {e}"),
+        )
+    })?;
     let seed_rv = match seed_out {
         KvOutput::Created { rv } if rv > 0 => rv,
         KvOutput::AlreadyExists => {
             // Definite seed collision with another run: skip cleanup completely
             // so we NEVER list, adopt, or delete the winner's seed (P1-1).
             shared.skip_cleanup.store(true, Ordering::SeqCst);
-            return Err(format!(
-                "seed ConfigMap {seed_key:?} did not commit cleanly: AlreadyExists"
+            return Err(fail(
+                DriverErrorKind::SeedWrite,
+                format!("seed ConfigMap {seed_key:?} did not commit cleanly: AlreadyExists"),
             ));
         }
         other => {
-            return Err(format!(
-                "seed ConfigMap {seed_key:?} did not commit cleanly: {other:?}"
+            return Err(fail(
+                DriverErrorKind::SeedWrite,
+                format!("seed ConfigMap {seed_key:?} did not commit cleanly: {other:?}"),
             ));
         }
     };
+    shared.seed_rv.store(seed_rv, Ordering::SeqCst);
 
     // 2. Initial baseline quorum List.
     let (initial_rv, initial_live, initial_uids) = list_scoped(
@@ -630,15 +818,23 @@ async fn run_http_linearizability_inner(
         shared,
     )
     .await
-    .map_err(|e| format!("initial baseline list failed: {e}"))?;
+    .map_err(|e| {
+        fail(
+            list_error_kind(&e, DriverErrorKind::BaselineRead),
+            format!("initial baseline list failed: {e}"),
+        )
+    })?;
     for (k, uid) in &initial_uids {
         shared.record_uid(k, uid);
     }
     // Verify BOTH `initial_rv >= seed_rv` AND exact scoped baseline map
     // `{ seed_key: (seed_rv, seed_val) }` (P1-7).
     if initial_rv < seed_rv {
-        return Err(format!(
-            "initial baseline list returned stale resourceVersion={initial_rv} < seed_rv={seed_rv}"
+        return Err(fail(
+            DriverErrorKind::BaselineMismatch,
+            format!(
+                "initial baseline list returned stale resourceVersion={initial_rv} < seed_rv={seed_rv}"
+            ),
         ));
     }
     let mut expected_baseline = BTreeMap::new();
@@ -650,15 +846,18 @@ async fn run_http_linearizability_inner(
         },
     );
     if initial_live != expected_baseline {
-        return Err(format!(
-            "initial baseline list map mismatch for seed {seed_key:?}@rv={seed_rv}: expected {expected_baseline:?}, got {initial_live:?}"
+        return Err(fail(
+            DriverErrorKind::BaselineMismatch,
+            format!(
+                "initial baseline list map mismatch for seed {seed_key:?}@rv={seed_rv}: expected {expected_baseline:?}, got {initial_live:?}"
+            ),
         ));
     }
 
     shared.set_min_epoch_rv(initial_rv);
-    shared.record_rv(None, initial_rv);
-    for (k, entry) in &initial_live {
-        shared.record_rv(Some(k), entry.rv);
+    shared.record_rv(initial_rv);
+    for entry in initial_live.values() {
+        shared.record_rv(entry.rv);
     }
 
     // Seed exact pre-baseline snapshot for `seed_rv` if cluster RV advanced
@@ -681,10 +880,12 @@ async fn run_http_linearizability_inner(
     let mut watch_handles: Vec<JoinHandle<WatchStreamRecord>> = Vec::new();
     for w_idx in 0..config.watches {
         let wire_pref = config.wire_mode.preference_for(w_idx);
-        let client = config
-            .target
-            .build_client(wire_pref)
-            .map_err(|e| format!("failed to build watch client {w_idx}: {e}"))?;
+        let client = config.target.build_client(wire_pref).map_err(|e| {
+            fail(
+                DriverErrorKind::Setup,
+                format!("failed to build watch client {w_idx}: {e}"),
+            )
+        })?;
         let use_watchlist = w_idx % 2 == 1;
         let opts = if use_watchlist {
             WatchOptions::watch_list()
@@ -720,8 +921,10 @@ async fn run_http_linearizability_inner(
             shared: Arc::clone(shared),
             drain_rx: drain_rx.clone(),
             drain_timeout: config.watch_drain_timeout,
+            idle_timeout: config.watch_idle_timeout,
         })
-        .await?;
+        .await
+        .map_err(|e| fail(DriverErrorKind::WatchStart, e))?;
         watch_handles.push(handle);
     }
 
@@ -766,18 +969,21 @@ async fn run_http_linearizability_inner(
         }));
     }
 
-    let mut worker_err: Option<String> = None;
+    let mut worker_err: Option<DriverError> = None;
     for h in worker_handles {
         match h.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 if worker_err.is_none() {
-                    worker_err = Some(e);
+                    worker_err = Some(fail(DriverErrorKind::WorkerRejected, e));
                 }
             }
             Err(e) => {
                 if worker_err.is_none() {
-                    worker_err = Some(format!("worker task panicked or cancelled: {e}"));
+                    worker_err = Some(fail(
+                        DriverErrorKind::Internal,
+                        format!("worker task panicked or cancelled: {e}"),
+                    ));
                 }
             }
         }
@@ -806,7 +1012,12 @@ async fn run_http_linearizability_inner(
         shared,
     )
     .await
-    .map_err(|e| format!("drain sentinel ConfigMap creation failed: {e}"))?;
+    .map_err(|e| {
+        fail(
+            DriverErrorKind::SentinelWrite,
+            format!("drain sentinel ConfigMap creation failed: {e}"),
+        )
+    })?;
     let sentinel_ret = shared.now_ns();
     let sentinel_rv = match &sentinel_out {
         KvOutput::Created { rv } if *rv > 0 => *rv,
@@ -815,11 +1026,20 @@ async fn run_http_linearizability_inner(
             for h in watch_handles {
                 h.abort();
             }
-            return Err(format!(
-                "drain sentinel ConfigMap {sentinel_key:?} did not commit cleanly: {other:?}"
+            return Err(fail(
+                DriverErrorKind::SentinelWrite,
+                format!(
+                    "drain sentinel ConfigMap {sentinel_key:?} did not commit cleanly: {other:?}"
+                ),
             ));
         }
     };
+    // Announce the drain fence the moment it is known. The scoped fence is
+    // `sentinel_rv` (it matches the watch label selector even on busy
+    // external clusters where unrelated controllers advance `final_rv`), and
+    // a stream that has reached it must not be left waiting on its idle
+    // timer while the final Lists below run.
+    let _sent = drain_tx.send(Some(sentinel_rv));
     shared.push_op(
         config.workers,
         KvInput::Create {
@@ -845,7 +1065,10 @@ async fn run_http_linearizability_inner(
         for h in &watch_handles {
             h.abort();
         }
-        format!("final quorum list failed: {e}")
+        fail(
+            list_error_kind(&e, DriverErrorKind::FinalRead),
+            format!("final quorum list failed: {e}"),
+        )
     })?;
     let final_ret = shared.now_ns();
     for (k, uid) in &final_uids {
@@ -901,8 +1124,9 @@ async fn run_http_linearizability_inner(
                 for h in &watch_handles {
                     h.abort();
                 }
-                return Err(format!(
-                    "hard read rejection on Exact({sentinel_rv}) list: {e}"
+                return Err(fail(
+                    DriverErrorKind::FinalRead,
+                    format!("hard read rejection on Exact({sentinel_rv}) list: {e}"),
                 ));
             }
             Err(ListScopedError::Client(e)) => KvOutput::ReadError {
@@ -921,16 +1145,14 @@ async fn run_http_linearizability_inner(
         );
     }
 
-    // Scoped drain fence is `sentinel_rv` (which is guaranteed to match the
-    // watch label selector even on busy external clusters where unrelated
-    // controllers advance `final_rv > sentinel_rv`).
-    let _sent = drain_tx.send(Some(sentinel_rv));
-
     let mut watches = Vec::with_capacity(watch_handles.len());
     for h in watch_handles {
-        let mut rec = h
-            .await
-            .map_err(|e| format!("watch task panicked or cancelled: {e}"))?;
+        let mut rec = h.await.map_err(|e| {
+            fail(
+                DriverErrorKind::Internal,
+                format!("watch task panicked or cancelled: {e}"),
+            )
+        })?;
         // Always stamp the known `sentinel_rv` onto EVERY joined watch stream
         // even if it exited early before drain announcement, so the independent
         // coverage check always runs (P2-5).
@@ -942,7 +1164,22 @@ async fn run_http_linearizability_inner(
     let operations = shared
         .ops
         .lock()
-        .map_err(|_poisoned| "operations mutex poisoned".to_owned())?
+        .map_err(|_poisoned| {
+            fail(
+                DriverErrorKind::Internal,
+                "operations mutex poisoned".to_owned(),
+            )
+        })?
+        .clone();
+    let incarnation_guards = shared
+        .incarnation_guards
+        .lock()
+        .map_err(|_poisoned| {
+            fail(
+                DriverErrorKind::Internal,
+                "incarnation guard mutex poisoned".to_owned(),
+            )
+        })?
         .clone();
 
     let mut op_counts = summarize_ops(&operations);
@@ -966,6 +1203,7 @@ async fn run_http_linearizability_inner(
 
     let model = KvModel::with_initial(initial_rv, initial_live)
         .with_pre_baseline_snapshots(pre_baseline_snapshots)
+        .with_incarnation_guards(incarnation_guards.clone())
         .with_history_hints(&operations, &watches);
     let porcupine = check_operations(&model, &operations, &config.check_config);
 
@@ -980,6 +1218,8 @@ async fn run_http_linearizability_inner(
         watch_validation,
         operations,
         watches,
+        incarnation_guards,
+        cleanup_error: None,
     })
 }
 
@@ -989,17 +1229,26 @@ async fn check_no_preflight_collisions(
     scoped_prefix: &str,
     run_label: &str,
     shared: &SharedState,
-) -> Result<(), String> {
+) -> Result<(), DriverError> {
     let ctx = RequestContext::default();
     let list = client
         .list(&ctx, collection, &ListOptions::default())
         .await
-        .map_err(|e| format!("pre-flight collision check list failed: {e}"))?;
+        .map_err(|e| {
+            DriverError::new(
+                DriverErrorKind::PreflightRead,
+                format!("pre-flight collision check list failed: {e}"),
+            )
+        })?;
     let mut collisions = Vec::new();
     for raw in list.items {
         shared.record_format(raw.body.format);
-        let cm: ConfigMap = decode_kube_message(&raw.body)
-            .map_err(|e| format!("pre-flight decode ConfigMap failed: {e}"))?;
+        let cm: ConfigMap = decode_kube_message(&raw.body).map_err(|e| {
+            DriverError::new(
+                DriverErrorKind::PreflightRead,
+                format!("pre-flight decode ConfigMap failed: {e}"),
+            )
+        })?;
         let name_hit = cm.metadata.name.starts_with(scoped_prefix);
         let label_hit = cm
             .metadata
@@ -1012,8 +1261,11 @@ async fn check_no_preflight_collisions(
         }
     }
     if !collisions.is_empty() {
-        return Err(format!(
-            "pre-existing object collision for prefix {scoped_prefix:?} / label {RUN_LABEL_KEY}={run_label}: {collisions:?}"
+        return Err(DriverError::new(
+            DriverErrorKind::Collision,
+            format!(
+                "pre-existing object collision for prefix {scoped_prefix:?} / label {RUN_LABEL_KEY}={run_label}: {collisions:?}"
+            ),
         ));
     }
     Ok(())
@@ -1027,7 +1279,6 @@ async fn cleanup_owned_objects(
     namespace: &str,
     scoped_prefix: &str,
     label_selector: &str,
-    run_label: &str,
     shared: &SharedState,
 ) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
@@ -1099,24 +1350,54 @@ async fn cleanup_owned_objects(
         };
         let mut del_err: Option<String> = None;
         for attempt in 0..CLEANUP_MAX_ATTEMPTS {
-            match admin_client.delete(&ctx, &target, &opts).await {
-                Ok(_) => {
+            let last_attempt = attempt + 1 >= CLEANUP_MAX_ATTEMPTS;
+            let failure = match admin_client.delete(&ctx, &target, &opts).await {
+                Ok(_) => None,
+                Err(e) if e.is_not_found() => None,
+                Err(e) if e.is_conflict() => {
+                    // A 409 is the UID precondition failing (our object is
+                    // gone and another holds the name) OR the server giving up
+                    // on a contended delete while our object is still live.
+                    // Only a read can tell the two apart.
+                    match live_object_uid(admin_client, &ctx, &target).await {
+                        Ok(None) => None,
+                        Ok(Some(cur_uid)) if cur_uid != uid => None,
+                        Ok(Some(_)) => Some((
+                            format!(
+                                "delete {key:?} (uid={uid}) answered 409 Conflict while that UID is still live: {e}"
+                            ),
+                            true,
+                        )),
+                        Err(read_err) => Some((
+                            format!(
+                                "delete {key:?} (uid={uid}) answered 409 Conflict and the follow-up read failed: {read_err}"
+                            ),
+                            !is_hard_client_error(&read_err),
+                        )),
+                    }
+                }
+                Err(e) => Some((
+                    format!("delete {key:?} (uid={uid}) failed: {e}"),
+                    !is_hard_client_error(&e),
+                )),
+            };
+            match failure {
+                None => {
                     del_err = None;
                     break;
                 }
-                Err(e) if e.is_not_found() || e.is_conflict() => {
-                    // 404 NotFound or 409 Conflict (UID precondition mismatch)
-                    // proves our specific UID is already gone.
-                    del_err = None;
-                    break;
-                }
-                Err(e) if !is_hard_client_error(&e) && attempt + 1 < CLEANUP_MAX_ATTEMPTS => {
-                    del_err = Some(format!("delete {key:?} (uid={uid}) failed: {e}"));
+                Some((msg, retryable)) => {
+                    if !retryable || last_attempt {
+                        del_err = Some(if retryable {
+                            format!("{msg} (gave up after {CLEANUP_MAX_ATTEMPTS} attempts)")
+                        } else {
+                            msg
+                        });
+                        break;
+                    }
+                    del_err = Some(msg);
+                    // Retry with the SAME UID guard.
                     tokio::time::sleep(Duration::from_millis(20 * (attempt as u64 + 1))).await;
-                }
-                Err(e) => {
-                    del_err = Some(format!("delete {key:?} (uid={uid}) failed: {e}"));
-                    break;
                 }
             }
         }
@@ -1124,12 +1405,24 @@ async fn cleanup_owned_objects(
             errors.push(err);
         }
     }
-    let _ = run_label;
 
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors.join("; "))
+    }
+}
+
+/// UID of the object currently stored at `target` (`None` when absent).
+async fn live_object_uid(
+    client: &RemoteClient,
+    ctx: &RequestContext,
+    target: &ObjectRef,
+) -> Result<Option<String>, ClientError> {
+    match client.get(ctx, target, &GetOptions::default()).await {
+        Ok(raw) => decode_kube_message::<ConfigMap>(&raw.body).map(|cm| Some(cm.metadata.uid)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -1146,6 +1439,7 @@ struct WatchTaskParams {
     shared: Arc<SharedState>,
     drain_rx: tokio_watch::Receiver<Option<u64>>,
     drain_timeout: Duration,
+    idle_timeout: Duration,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1233,7 +1527,7 @@ async fn spawn_watch_task(
                 completed_cleanly = false;
                 break;
             }
-            let wait_dur = remaining.unwrap_or(Duration::from_secs(30));
+            let wait_dur = remaining.unwrap_or(params.idle_timeout);
 
             tokio::select! {
                 ev_res = tokio::time::timeout(wait_dur, stream.next_event()) => {
@@ -1424,14 +1718,16 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 .await?;
                 let ret = p.shared.now_ns();
                 if let KvOutput::Created { rv } = &out {
-                    p.shared.record_rv(Some(&key), *rv);
+                    p.shared.record_rv(*rv);
                 }
                 p.shared
                     .push_op(p.worker_id, KvInput::Create { key, value }, call, out, ret);
             }
             22..=45 => {
-                // Optimistic CAS Update on resourceVersion
-                let expected_rv = pick_expected_rv(&p.shared, &key, &mut rng);
+                // Optimistic CAS Update on a resourceVersion this attempt owns
+                // (so it can only ever apply to this attempt's own object).
+                let owned = p.shared.owned_object(&key);
+                let expected_rv = pick_expected_rv(&p.shared, owned.as_ref(), &mut rng);
                 let value = format!("w{}-s{seq}-u", p.worker_id);
                 let call = p.shared.now_ns();
                 let out = update_configmap(
@@ -1439,6 +1735,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     &p.namespace,
                     &key,
                     expected_rv,
+                    owned.as_ref(),
                     &value,
                     &p.run_label,
                     &p.shared,
@@ -1446,7 +1743,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 .await?;
                 let ret = p.shared.now_ns();
                 if let KvOutput::Updated { rv } = &out {
-                    p.shared.record_rv(Some(&key), *rv);
+                    p.shared.record_rv(*rv);
                 }
                 p.shared.push_op(
                     p.worker_id,
@@ -1461,18 +1758,31 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 );
             }
             46..=58 => {
-                // Delete (half with preconditions.resourceVersion, half unconditional)
-                let precondition_rv = if rng.gen_bool() {
-                    Some(pick_expected_rv(&p.shared, &key, &mut rng))
+                // Delete (half with preconditions.resourceVersion, half
+                // without). Every Delete of a key this attempt has owned
+                // carries that object's UID, so it can never remove a
+                // same-named replacement. A key never seen as owned gets no
+                // UID to name, so its Delete always carries a resourceVersion
+                // precondition that no foreign object can satisfy.
+                let owned = p.shared.owned_object(&key);
+                let want_rv_precondition = rng.gen_bool();
+                let precondition_rv = if want_rv_precondition || owned.is_none() {
+                    Some(pick_expected_rv(&p.shared, owned.as_ref(), &mut rng))
                 } else {
                     None
                 };
                 let call = p.shared.now_ns();
-                let out =
-                    delete_configmap(&p.client, &p.namespace, &key, precondition_rv, &p.shared)
-                        .await?;
+                let out = delete_configmap(
+                    &p.client,
+                    &p.namespace,
+                    &key,
+                    precondition_rv,
+                    owned.as_ref().map(|o| o.uid.as_str()),
+                    &p.shared,
+                )
+                .await?;
                 let ret = p.shared.now_ns();
-                p.shared.push_op(
+                let op_id = p.shared.push_op(
                     p.worker_id,
                     KvInput::Delete {
                         key,
@@ -1482,6 +1792,11 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     out,
                     ret,
                 );
+                if let Some(owned) = owned {
+                    if let Ok(mut guards) = p.shared.incarnation_guards.lock() {
+                        guards.insert(op_id, owned.rv);
+                    }
+                }
             }
             59..=78 => {
                 // Get (mostly Quorum, some rv=0)
@@ -1512,17 +1827,19 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                         p.shared.record_format(raw.body.format);
                         match decode_kube_message::<ConfigMap>(&raw.body) {
                             Ok(cm) => {
-                                if p.shared.matches_attempt(&cm) {
-                                    p.shared.record_uid(&key, &cm.metadata.uid);
-                                }
                                 let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
+                                // Only an object carrying THIS attempt's marker
+                                // may feed later preconditions or cleanup.
+                                if p.shared.matches_attempt(&cm) {
+                                    p.shared.record_owned(&key, &cm.metadata.uid, rv);
+                                }
                                 let value = cm
                                     .data
                                     .as_ref()
                                     .and_then(|d| d.get(DATA_FIELD))
                                     .cloned()
                                     .unwrap_or_default();
-                                p.shared.record_rv(Some(&key), rv);
+                                p.shared.record_rv(rv);
                                 if used_secondary {
                                     p.shared
                                         .secondary_quorum_reads_succeeded
@@ -1581,12 +1898,16 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 .await
                 {
                     Ok((list_rv, items, uids)) => {
-                        p.shared.record_rv(None, list_rv);
+                        p.shared.record_rv(list_rv);
                         for (k, entry) in &items {
-                            p.shared.record_rv(Some(k), entry.rv);
-                        }
-                        for (k, uid) in &uids {
-                            p.shared.record_uid(k, uid);
+                            p.shared.record_rv(entry.rv);
+                            // `uids` holds only items carrying this attempt's
+                            // marker. A historical (`Exact` / `rv=0`) List may
+                            // be older than what is already recorded;
+                            // `record_owned` keeps the newest version.
+                            if let Some(uid) = uids.get(k) {
+                                p.shared.record_owned(k, uid, entry.rv);
+                            }
                         }
                         if used_secondary {
                             p.shared
@@ -1635,17 +1956,24 @@ fn pick_known_rv(shared: &SharedState, rng: &mut DstRng) -> Option<u64> {
     }
 }
 
-fn pick_expected_rv(shared: &SharedState, key: &str, rng: &mut DstRng) -> u64 {
-    if let Ok(m) = shared.last_key_rv.lock() {
-        if let Some(&rv) = m.get(key) {
-            // Occasionally inject a slightly stale RV to exercise 409 Conflict paths.
-            if rng.chance(1, 5) && rv > 1 {
-                return rv - 1;
+/// Picks the resourceVersion precondition for a worker mutation of a key.
+///
+/// With an owned observation it is that version's RV (occasionally one lower,
+/// to exercise 409 Conflict paths; no object other than the owned one can sit
+/// at either). Without one it is this attempt's seed RV, which no version of a
+/// worker key can ever carry, so the request exercises the NotFound/Conflict
+/// paths without being able to apply to an object this attempt does not own.
+fn pick_expected_rv(shared: &SharedState, owned: Option<&OwnedObject>, rng: &mut DstRng) -> u64 {
+    match owned {
+        Some(obj) => {
+            if rng.chance(1, 5) && obj.rv > 1 {
+                obj.rv - 1
+            } else {
+                obj.rv
             }
-            return rv;
         }
+        None => shared.unmatchable_rv(),
     }
-    pick_known_rv(shared, rng).unwrap_or(1)
 }
 
 fn build_configmap(
@@ -1705,12 +2033,15 @@ async fn create_configmap(
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
                 Ok(created) => {
-                    shared.record_uid(key, &created.metadata.uid);
                     let rv = created
                         .metadata
                         .resource_version
                         .parse::<u64>()
                         .unwrap_or(0);
+                    // The response to this attempt's own CREATE is the one
+                    // place ownership of a new UID originates.
+                    shared.record_uid(key, &created.metadata.uid);
+                    shared.record_owned(key, &created.metadata.uid, rv);
                     Ok(KvOutput::Created { rv })
                 }
                 Err(e) => Ok(KvOutput::Unknown {
@@ -1728,11 +2059,13 @@ async fn create_configmap(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn update_configmap(
     client: &RemoteClient,
     namespace: &str,
     key: &str,
     expected_rv: u64,
+    owned: Option<&OwnedObject>,
     value: &str,
     run_label: &str,
     shared: &SharedState,
@@ -1761,12 +2094,17 @@ async fn update_configmap(
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
                 Ok(updated) => {
-                    shared.record_uid(key, &updated.metadata.uid);
                     let rv = updated
                         .metadata
                         .resource_version
                         .parse::<u64>()
                         .unwrap_or(0);
+                    // An UPDATE response never establishes ownership by
+                    // itself: its UID is enrolled only when it is the UID
+                    // already owned for the version this CAS named.
+                    if owned.is_some_and(|o| o.uid == updated.metadata.uid) {
+                        shared.record_owned(key, &updated.metadata.uid, rv);
+                    }
                     Ok(KvOutput::Updated { rv })
                 }
                 Err(e) => Ok(KvOutput::Unknown {
@@ -1785,11 +2123,32 @@ async fn update_configmap(
     }
 }
 
+/// `DeleteOptions` for a worker Delete. At least one precondition is always
+/// present: a worker never sends a Delete that could apply to an arbitrary
+/// object holding the name.
+fn worker_delete_options(
+    precondition_rv: Option<u64>,
+    precondition_uid: Option<&str>,
+) -> DeleteOptions {
+    debug_assert!(
+        precondition_rv.is_some() || precondition_uid.is_some(),
+        "worker Delete without any precondition"
+    );
+    DeleteOptions {
+        preconditions: Some(Box::new(Preconditions {
+            uid: precondition_uid.map(str::to_owned),
+            resource_version: precondition_rv.map(|rv| rv.to_string()),
+        })),
+        ..DeleteOptions::default()
+    }
+}
+
 async fn delete_configmap(
     client: &RemoteClient,
     namespace: &str,
     key: &str,
     precondition_rv: Option<u64>,
+    precondition_uid: Option<&str>,
     shared: &SharedState,
 ) -> Result<KvOutput, String> {
     let target = ObjectRef::namespaced(
@@ -1797,15 +2156,7 @@ async fn delete_configmap(
         namespace.to_owned(),
         key.to_owned(),
     );
-    let opts = DeleteOptions {
-        preconditions: precondition_rv.map(|rv| {
-            Box::new(Preconditions {
-                resource_version: Some(rv.to_string()),
-                ..Preconditions::default()
-            })
-        }),
-        ..DeleteOptions::default()
-    };
+    let opts = worker_delete_options(precondition_rv, precondition_uid);
     let ctx = RequestContext::default();
     match client.delete(&ctx, &target, &opts).await {
         Ok(DeleteResult::Object(raw)) => {
@@ -2107,8 +2458,10 @@ mod tests {
             next_op_id: AtomicUsize::new(0),
             ops: Mutex::new(Vec::new()),
             known_rvs: Mutex::new(Vec::new()),
-            last_key_rv: Mutex::new(BTreeMap::new()),
+            owned: Mutex::new(BTreeMap::new()),
+            seed_rv: AtomicU64::new(0),
             owned_uids: Mutex::new(BTreeMap::new()),
+            incarnation_guards: Mutex::new(BTreeMap::new()),
             wire_json: AtomicUsize::new(0),
             wire_proto: AtomicUsize::new(0),
             secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -2157,5 +2510,61 @@ mod tests {
         assert!(shared.matches_attempt(&own));
         assert!(!shared.matches_attempt(&foreign));
         assert!(!shared.matches_attempt(&unmarked));
+    }
+
+    // R4 finding 1: preconditions for worker mutations come only from owned
+    // observations, and a Delete always names the owned UID or a
+    // resourceVersion no foreign object can hold.
+    #[test]
+    fn r4_p0_1_worker_preconditions_come_only_from_owned_observations() {
+        let shared = test_shared_state();
+        shared.seed_rv.store(5, Ordering::SeqCst);
+        let mut rng = DstRng::new(7);
+
+        // No owned observation: the seed RV, whatever other RVs were seen.
+        shared.record_rv(41);
+        shared.record_rv(57);
+        assert_eq!(shared.owned_object("p-k0"), None);
+        for _ in 0..64 {
+            assert_eq!(pick_expected_rv(&shared, None, &mut rng), 5);
+        }
+
+        // An owned observation: its RV, or one below it.
+        shared.record_owned("p-k0", "uid-own", 20);
+        let owned = shared.owned_object("p-k0").expect("owned");
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..256 {
+            seen.insert(pick_expected_rv(&shared, Some(&owned), &mut rng));
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![19, 20]);
+
+        // An older historical observation never replaces a newer one, and an
+        // observation without a UID or RV is not an ownership record.
+        shared.record_owned("p-k0", "uid-old", 9);
+        shared.record_owned("p-k1", "", 30);
+        shared.record_owned("p-k2", "uid-x", 0);
+        assert_eq!(
+            shared.owned_object("p-k0"),
+            Some(OwnedObject {
+                rv: 20,
+                uid: "uid-own".to_owned()
+            })
+        );
+        assert_eq!(shared.owned_object("p-k1"), None);
+        assert_eq!(shared.owned_object("p-k2"), None);
+
+        // Delete options always carry what the caller chose, never nothing.
+        let guarded = worker_delete_options(None, Some("uid-own"));
+        let pre = guarded.preconditions.expect("preconditions");
+        assert_eq!(pre.uid.as_deref(), Some("uid-own"));
+        assert_eq!(pre.resource_version, None);
+        let both = worker_delete_options(Some(20), Some("uid-own"));
+        let pre = both.preconditions.expect("preconditions");
+        assert_eq!(pre.uid.as_deref(), Some("uid-own"));
+        assert_eq!(pre.resource_version.as_deref(), Some("20"));
+        let unowned = worker_delete_options(Some(5), None);
+        let pre = unowned.preconditions.expect("preconditions");
+        assert_eq!(pre.uid, None);
+        assert_eq!(pre.resource_version.as_deref(), Some("5"));
     }
 }
