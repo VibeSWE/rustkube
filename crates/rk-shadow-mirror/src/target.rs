@@ -1100,11 +1100,23 @@ pub fn is_immutable_field_rejection_for(res: &DiscoveredResource, err: &ClientEr
 
 /// `true` iff `res` is a verified built-in Kubernetes resource (never a custom
 /// resource, even one registered inside a built-in API group; R11 P1-1).
+///
+/// R12 P1-3: the EXACT `(group, version, resource)` triple must be one the
+/// upstream `k8s.io/api` packages define (the triples generated into the
+/// `rk-api-*` crates). An aggregated extension API reusing a built-in group
+/// and plural at another version (e.g. `networking.k8s.io/v2` `ingresses`)
+/// is NOT built-in and never takes the built-in `422` fallback path.
 fn is_builtin_resource(res: &DiscoveredResource) -> bool {
+    let gvr = &res.gvr;
     matches!(
-        (res.gvr.group.as_str(), res.gvr.resource.as_str()),
+        (
+            gvr.group.as_str(),
+            gvr.version.as_str(),
+            gvr.resource.as_str()
+        ),
         (
             "",
+            "v1",
             "configmaps"
                 | "endpoints"
                 | "events"
@@ -1122,18 +1134,22 @@ fn is_builtin_resource(res: &DiscoveredResource) -> bool {
                 | "services"
         ) | (
             "apps",
+            "v1",
             "controllerrevisions" | "daemonsets" | "deployments" | "replicasets" | "statefulsets"
-        ) | ("batch", "cronjobs" | "jobs")
+        ) | ("batch", "v1", "cronjobs" | "jobs")
             | (
                 "rbac.authorization.k8s.io",
+                "v1",
                 "clusterrolebindings" | "clusterroles" | "rolebindings" | "roles"
             )
             | (
                 "networking.k8s.io",
+                "v1",
                 "ingressclasses" | "ingresses" | "ipaddresses" | "networkpolicies" | "servicecidrs"
             )
             | (
                 "storage.k8s.io",
+                "v1",
                 "csidrivers"
                     | "csinodes"
                     | "csistoragecapacities"
@@ -1141,29 +1157,37 @@ fn is_builtin_resource(res: &DiscoveredResource) -> bool {
                     | "volumeattachments"
                     | "volumeattributesclasses"
             )
-            | ("scheduling.k8s.io", "priorityclasses")
-            | ("policy", "poddisruptionbudgets")
-            | ("autoscaling", "horizontalpodautoscalers")
-            | ("coordination.k8s.io", "leasecandidates" | "leases")
-            | ("discovery.k8s.io", "endpointslices")
-            | ("node.k8s.io", "runtimeclasses")
-            | ("events.k8s.io", "events")
-            | ("apiextensions.k8s.io", "customresourcedefinitions")
-            | ("apiregistration.k8s.io", "apiservices")
+            | ("scheduling.k8s.io", "v1", "priorityclasses")
+            | ("policy", "v1", "poddisruptionbudgets")
+            | ("autoscaling", "v1" | "v2", "horizontalpodautoscalers")
+            | ("coordination.k8s.io", "v1", "leases")
+            | (
+                "coordination.k8s.io",
+                "v1beta1" | "v1alpha2",
+                "leasecandidates"
+            )
+            | ("discovery.k8s.io", "v1", "endpointslices")
+            | ("node.k8s.io", "v1", "runtimeclasses")
+            | ("events.k8s.io", "v1", "events")
+            | ("apiextensions.k8s.io", "v1", "customresourcedefinitions")
+            | ("apiregistration.k8s.io", "v1", "apiservices")
             | (
                 "admissionregistration.k8s.io",
+                "v1",
                 "mutatingwebhookconfigurations"
                     | "validatingadmissionpolicies"
                     | "validatingadmissionpolicybindings"
                     | "validatingwebhookconfigurations"
             )
-            | ("certificates.k8s.io", "certificatesigningrequests")
+            | ("certificates.k8s.io", "v1", "certificatesigningrequests")
             | (
                 "flowcontrol.apiserver.k8s.io",
+                "v1",
                 "flowschemas" | "prioritylevelconfigurations"
             )
             | (
                 "resource.k8s.io",
+                "v1" | "v1beta2" | "v1beta1",
                 "deviceclasses" | "resourceclaims" | "resourceclaimtemplates" | "resourceslices"
             )
     )
@@ -2348,6 +2372,170 @@ mod tests {
                     "built-in resource {} must continue matching {diag:?}",
                     builtin.gvr
                 );
+            }
+        }
+    }
+
+    /// Every verified built-in `(group, version, resources)` triple set
+    /// (R12 P1-3): the upstream `k8s.io/api` versions of each resource.
+    const BUILTIN_TRIPLES: &[(&str, &str, &[&str])] = &[
+        (
+            "",
+            "v1",
+            &[
+                "configmaps",
+                "endpoints",
+                "events",
+                "limitranges",
+                "namespaces",
+                "nodes",
+                "persistentvolumeclaims",
+                "persistentvolumes",
+                "pods",
+                "podtemplates",
+                "replicationcontrollers",
+                "resourcequotas",
+                "secrets",
+                "serviceaccounts",
+                "services",
+            ],
+        ),
+        (
+            "apps",
+            "v1",
+            &[
+                "controllerrevisions",
+                "daemonsets",
+                "deployments",
+                "replicasets",
+                "statefulsets",
+            ],
+        ),
+        ("batch", "v1", &["cronjobs", "jobs"]),
+        (
+            "rbac.authorization.k8s.io",
+            "v1",
+            &[
+                "clusterrolebindings",
+                "clusterroles",
+                "rolebindings",
+                "roles",
+            ],
+        ),
+        (
+            "networking.k8s.io",
+            "v1",
+            &[
+                "ingressclasses",
+                "ingresses",
+                "ipaddresses",
+                "networkpolicies",
+                "servicecidrs",
+            ],
+        ),
+        (
+            "storage.k8s.io",
+            "v1",
+            &[
+                "csidrivers",
+                "csinodes",
+                "csistoragecapacities",
+                "storageclasses",
+                "volumeattachments",
+                "volumeattributesclasses",
+            ],
+        ),
+        ("scheduling.k8s.io", "v1", &["priorityclasses"]),
+        ("policy", "v1", &["poddisruptionbudgets"]),
+        ("autoscaling", "v1", &["horizontalpodautoscalers"]),
+        ("autoscaling", "v2", &["horizontalpodautoscalers"]),
+        ("coordination.k8s.io", "v1", &["leases"]),
+        ("coordination.k8s.io", "v1beta1", &["leasecandidates"]),
+        ("coordination.k8s.io", "v1alpha2", &["leasecandidates"]),
+        ("discovery.k8s.io", "v1", &["endpointslices"]),
+        ("node.k8s.io", "v1", &["runtimeclasses"]),
+        ("events.k8s.io", "v1", &["events"]),
+        ("apiextensions.k8s.io", "v1", &["customresourcedefinitions"]),
+        ("apiregistration.k8s.io", "v1", &["apiservices"]),
+        (
+            "admissionregistration.k8s.io",
+            "v1",
+            &[
+                "mutatingwebhookconfigurations",
+                "validatingadmissionpolicies",
+                "validatingadmissionpolicybindings",
+                "validatingwebhookconfigurations",
+            ],
+        ),
+        ("certificates.k8s.io", "v1", &["certificatesigningrequests"]),
+        (
+            "flowcontrol.apiserver.k8s.io",
+            "v1",
+            &["flowschemas", "prioritylevelconfigurations"],
+        ),
+        ("resource.k8s.io", "v1", DRA_RESOURCES),
+        ("resource.k8s.io", "v1beta2", DRA_RESOURCES),
+        ("resource.k8s.io", "v1beta1", DRA_RESOURCES),
+    ];
+
+    const DRA_RESOURCES: &[&str] = &[
+        "deviceclasses",
+        "resourceclaims",
+        "resourceclaimtemplates",
+        "resourceslices",
+    ];
+
+    /// R12 P1-3: a built-in is an EXACT verified `(group, version, resource)`
+    /// triple. An aggregated extension API that reuses a built-in group and
+    /// plural at ANOTHER version is not built-in: it never takes the
+    /// built-in `422` fallback (delete + recreate) path.
+    #[test]
+    fn r12_p1_3_builtin_resource_requires_exact_group_version_resource() {
+        use crate::target::{IMMUTABLE_FIELD_DIAGNOSTICS, is_immutable_field_rejection_for};
+
+        let not_builtin = [
+            ("networking.k8s.io", "v2", "ingresses"),
+            ("", "v2", "pods"),
+            ("apps", "v2", "deployments"),
+            ("batch", "v2", "jobs"),
+            ("", "", "pods"),
+            ("apps", "", "deployments"),
+            ("autoscaling", "v3", "horizontalpodautoscalers"),
+            ("coordination.k8s.io", "v1", "leasecandidates"),
+            ("coordination.k8s.io", "v1beta1", "leases"),
+            ("resource.k8s.io", "v2", "resourceclaims"),
+            ("apiextensions.k8s.io", "v2", "customresourcedefinitions"),
+        ];
+        for diag in IMMUTABLE_FIELD_DIAGNOSTICS {
+            let msg = format!("Invalid value: \"x\": {diag}");
+            let err = invalid_with_fields(
+                "obj",
+                "Object \"obj\" is invalid",
+                &[("FieldValueInvalid", "spec.field", &msg)],
+            );
+            for (group, version, resource) in not_builtin {
+                let res = test_resource(group, version, resource, "Kind");
+                assert!(
+                    !super::is_builtin_resource(&res),
+                    "{group:?}/{version:?}/{resource} is NOT a verified built-in triple"
+                );
+                assert!(
+                    !is_immutable_field_rejection_for(&res, &err),
+                    "{group:?}/{version:?}/{resource} must never take the built-in 422 fallback ({diag:?})"
+                );
+            }
+            for &(group, version, resources) in BUILTIN_TRIPLES {
+                for resource in resources {
+                    let res = test_resource(group, version, resource, "Kind");
+                    assert!(
+                        super::is_builtin_resource(&res),
+                        "{group:?}/{version}/{resource} is a verified built-in triple"
+                    );
+                    assert!(
+                        is_immutable_field_rejection_for(&res, &err),
+                        "built-in {group:?}/{version}/{resource} must keep matching {diag:?}"
+                    );
+                }
             }
         }
     }

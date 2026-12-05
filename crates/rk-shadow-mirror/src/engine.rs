@@ -1559,10 +1559,6 @@ async fn apply_crd_with_provenance(
                 ))
                 .await?;
                 match torn {
-                    TornDown::Replaced => {
-                        // R6 P1-4: restart provenance validation from the top.
-                        continue;
-                    }
                     TornDown::SourcePresent(ref src)
                         if !src_uid.is_empty() && object_uid(src) != src_uid =>
                     {
@@ -1570,7 +1566,18 @@ async fn apply_crd_with_provenance(
                         // source incarnation than `crd`.
                         return Ok(None);
                     }
-                    TornDown::Deleted | TornDown::NotDeleted | TornDown::SourcePresent(_) => {}
+                    // The stale incarnation was already missing and the
+                    // source `GET` issued AFTER its watcher join still
+                    // returned `crd`: nothing was awaited since.
+                    TornDown::SourcePresent(_) => {}
+                    // R6 P1-4 (`Replaced`) and R12 P1-1 (`Deleted` /
+                    // `NotDeleted`): the teardown awaited the watcher join
+                    // and the instance drain, so `crd` may have been deleted
+                    // or replaced on source meanwhile. Restart the bounded
+                    // loop: the next iteration re-verifies the source uid
+                    // via `GET` and re-reads target BEFORE creating — the
+                    // pre-teardown `crd` is never applied unchecked.
+                    TornDown::Replaced | TornDown::Deleted | TornDown::NotDeleted => continue,
                 }
             } else {
                 expected = Some((
@@ -1693,8 +1700,12 @@ enum CrdMirrored {
     Created,
 }
 
-/// Bounded provenance restarts of [`mirror_crd`] (R5 P1-1).
-const MAX_CRD_PROVENANCE_ATTEMPTS: usize = 4;
+/// Bounded provenance restarts of [`mirror_crd`] (R5 P1-1): four validations
+/// plus the two restarts that are pure progress — evicting a vanished
+/// retained incarnation (R11 P1-3) and re-verifying the source after a
+/// completed teardown (R12 P1-1) — so a normal `evict -> teardown -> apply`
+/// replacement never exhausts the budget.
+const MAX_CRD_PROVENANCE_ATTEMPTS: usize = 6;
 
 /// Applies a CRD (no termination replay) under a concurrency permit,
 /// pinned to the provenance-verified target incarnation (R5 P1-1).
@@ -1893,6 +1904,10 @@ enum TornDown {
 /// REPLACED by a different incarnation during the drain is evicted without
 /// touching the replacement ([`TornDown::Replaced`], R6 P1-4).
 ///
+/// R12 P1-2: when the pinned incarnation is NOT the retained
+/// [`CrdIdentity`] of `name`, that retained incarnation is evicted
+/// ([`evict_vanished_retained_crd`]) before step 2, on every caller's path.
+///
 /// Any error leaves the CRD in place so teardown is retried.
 async fn teardown_target_crd(
     ctx: &MirrorContext,
@@ -1930,6 +1945,18 @@ async fn teardown_target_crd(
             );
         }
     };
+    // R12 P1-2: EVERY deletion path (relist, `--once` repair, live
+    // `DELETED`) lands here before pruning. A retained incarnation A whose
+    // target uid is not the pinned one is proven gone (e.g. A vanished from
+    // both clusters and an unannotated B took its name): evict A FIRST —
+    // stop + join its watcher, evict its CRD & collection mappings, route
+    // dependent repairs, clear its retained identity — because pruning B
+    // only forgets B's uid.
+    if let Some(retained) = ctx.crd_idents.get(name) {
+        if retained.target_uid != object_uid(&crd) {
+            evict_vanished_retained_crd(ctx, crd_res, name, &retained).await;
+        }
+    }
     let pinned_uid = object_uid(&crd).to_owned();
     let pinned_src = source_uid_annotation(&crd).or(match pin {
         CrdPin::TargetUid { source_uid, .. } => source_uid,
@@ -3678,6 +3705,10 @@ mod r10_tests;
 #[cfg(test)]
 #[path = "engine_r11_tests.rs"]
 mod r11_tests;
+
+#[cfg(test)]
+#[path = "engine_r12_tests.rs"]
+mod r12_tests;
 
 #[cfg(test)]
 mod tests {
