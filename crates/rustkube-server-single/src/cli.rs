@@ -5,8 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use crate::config::{
-    DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, Ipv4Cidr, ManagedRuntime, RuntimeMode, ServerConfig,
-    StorageMode, WalSync,
+    AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, Ipv4Cidr, ManagedRuntime, RuntimeMode,
+    ServerConfig, StorageMode, WalSync,
 };
 use crate::error::{ServerError, err_config};
 
@@ -54,6 +54,10 @@ Options:
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
+  --bootstrap-token <ID.SECRET>
+                               Admit remote `rustkube agent` workers that TLS-bootstrap
+                               with this token (repeatable; enables multi-node join)
+  --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   -h, --help                   Show this help message
   -V, --version                Show version
@@ -65,6 +69,7 @@ struct ParseState {
     fake_runtime: bool,
     runtime_socket: PathBuf,
     cni_bin_dirs: Vec<PathBuf>,
+    kubelet_cert_ttl: Option<std::time::Duration>,
 }
 
 fn managed(state: &mut ParseState) -> &mut ManagedRuntime {
@@ -118,6 +123,22 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .checked_shl(20)
                 .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
         }
+        "--bootstrap-token" => {
+            rk_authn::BootstrapToken::parse(&value)
+                .map_err(|e| err_config(format!("invalid --bootstrap-token: {e}")))?;
+            state
+                .cfg
+                .agent_join
+                .get_or_insert_with(AgentJoin::default)
+                .bootstrap_tokens
+                .push(value);
+        }
+        "--kubelet-cert-ttl-secs" => {
+            let secs: u64 = value.parse().map_err(|e| {
+                err_config(format!("invalid --kubelet-cert-ttl-secs {value:?}: {e}"))
+            })?;
+            state.kubelet_cert_ttl = Some(std::time::Duration::from_secs(secs));
+        }
         "--wal-slots" => {
             state.cfg.wal.slots = value
                 .parse::<u32>()
@@ -170,6 +191,7 @@ where
         fake_runtime: false,
         runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
         cni_bin_dirs: Vec::new(),
+        kubelet_cert_ttl: None,
     };
     let mut spawn_runtime = false;
     let mut no_metrics = false;
@@ -243,6 +265,14 @@ where
     if spawn_runtime {
         let _managed = managed(&mut state);
     }
+    if let Some(ttl) = state.kubelet_cert_ttl {
+        let Some(join) = state.cfg.agent_join.as_mut() else {
+            return Err(err_config(
+                "--kubelet-cert-ttl-secs requires --bootstrap-token",
+            ));
+        };
+        join.kubelet_cert_ttl = ttl;
+    }
     state.cfg.runtime = if state.fake_runtime {
         RuntimeMode::Fake
     } else {
@@ -257,6 +287,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_agent_join_flags() {
+        let base = ["server", "--single-node", "--fake-runtime", "--ephemeral"];
+        let cmd = parse_args(base.into_iter().chain([
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
+            "--bootstrap-token=ghijkl.0123456789abcdef",
+            "--kubelet-cert-ttl-secs",
+            "7200",
+        ]))
+        .unwrap();
+        let Command::RunSingleNode(cfg) = cmd else {
+            panic!("expected RunSingleNode");
+        };
+        let join = cfg.agent_join.as_ref().unwrap();
+        assert_eq!(join.bootstrap_tokens.len(), 2);
+        assert_eq!(join.kubelet_cert_ttl, std::time::Duration::from_secs(7200));
+        assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+        // Default: single-node only (no join).
+        let Command::RunSingleNode(plain) = parse_args(base).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(plain.agent_join.is_none());
+        for bad in [
+            &["--bootstrap-token", "not-a-token"][..],
+            &["--kubelet-cert-ttl-secs", "7200"],
+            &[
+                "--bootstrap-token",
+                "abcdef.0123456789abcdef",
+                "--kubelet-cert-ttl-secs",
+                "60",
+            ],
+        ] {
+            assert!(
+                parse_args(base.iter().copied().chain(bad.iter().copied())).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn parses_single_node_flags() {

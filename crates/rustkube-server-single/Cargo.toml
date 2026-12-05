@@ -27,6 +27,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 rk-admission.workspace = true
+rk-api-certificates.workspace = true
 rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-meta.workspace = true
@@ -36,6 +37,7 @@ rk-authn.workspace = true
 rk-authz.workspace = true
 rk-client-api.workspace = true
 rk-cni.workspace = true
+rk-controller-manager.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
 rk-metrics.workspace = true

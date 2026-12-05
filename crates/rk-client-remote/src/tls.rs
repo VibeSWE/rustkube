@@ -223,10 +223,20 @@ pub(crate) fn load_client_cert_sync(
 }
 
 /// Asynchronously reads client cert and key files from disk for live rotation checks.
+///
+/// When `cert_path == key_path` (one combined `CERTIFICATE` + `PRIVATE KEY`
+/// PEM, as written by an atomically-renaming certificate rotator) the file
+/// is read ONCE, so a rotation between two reads can never pair a new
+/// certificate with an old key.
 pub(crate) async fn read_client_cert_files_async(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ClientError> {
+    if cert_path == key_path {
+        let raw = read_file_bounded_async(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")
+            .await?;
+        return Ok((raw.to_vec(), raw));
+    }
     let cert_raw =
         read_file_bounded_async(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")
             .await?

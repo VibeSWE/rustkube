@@ -1,4 +1,4 @@
-//! Built-in Phase-1 resource registry (35 resources over 10 API groups).
+//! Built-in resource registry (36 resources over 11 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -21,6 +21,8 @@ pub const SUB_BINDING: u8 = 1 << 2;
 pub const SUB_EVICTION: u8 = 1 << 3;
 /// `namespaces/finalize`.
 pub const SUB_FINALIZE: u8 = 1 << 4;
+/// `certificatesigningrequests/approval`.
+pub const SUB_APPROVAL: u8 = 1 << 5;
 
 /// Stable identifier of every registered resource (static dispatch key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +63,7 @@ pub enum ResourceId {
     PodDisruptionBudgets,
     HorizontalPodAutoscalers,
     PriorityClasses,
+    CertificateSigningRequests,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -129,6 +132,7 @@ impl ResourceDef {
             ("policy", _) => "policy/v1",
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
+            ("certificates.k8s.io", _) => "certificates.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             _ => "",
         }
@@ -383,6 +387,14 @@ def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclass
     prefix = "/registry/priorityclasses/", sub = 0, gen = false, ret = false, cou = false,
     uu = true, ttl = 0, short = ["pc"], fields = []);
 
+// ---- certificates.k8s.io/v1 --------------------------------------------------
+def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.io", "v1",
+    "certificatesigningrequests", "certificatesigningrequest", "CertificateSigningRequest",
+    "CertificateSigningRequestList", ns = false,
+    prefix = "/registry/certificatesigningrequests/", sub = SUB_STATUS | SUB_APPROVAL,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["csr"],
+    fields = ["spec.signerName"]);
+
 // ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
 def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
     "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
@@ -391,7 +403,7 @@ def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io
     gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["crd", "crds"], fields = []);
 
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 35] = [
+pub static ALL: [&ResourceDef; 36] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -427,15 +439,17 @@ pub static ALL: [&ResourceDef; 35] = [
     &PODDISRUPTIONBUDGETS,
     &HORIZONTALPODAUTOSCALERS,
     &PRIORITYCLASSES,
+    &CERTIFICATESIGNINGREQUESTS,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 10] = [
+pub static GROUPS: [(&str, &str); 11] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
     ("autoscaling", "v1"),
     ("policy", "v1"),
     ("rbac.authorization.k8s.io", "v1"),
+    ("certificates.k8s.io", "v1"),
     ("networking.k8s.io", "v1"),
     ("coordination.k8s.io", "v1"),
     ("discovery.k8s.io", "v1"),
@@ -624,6 +638,10 @@ macro_rules! with_kind {
             }
             __Rid::PriorityClasses => {
                 type $K = $crate::kind::types::PriorityClass;
+                $body
+            }
+            __Rid::CertificateSigningRequests => {
+                type $K = $crate::kind::types::CertificateSigningRequest;
                 $body
             }
             __Rid::CustomResourceDefinitions => {

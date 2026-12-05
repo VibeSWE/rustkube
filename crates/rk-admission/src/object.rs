@@ -10,6 +10,7 @@ use rk_api_authorization::{
     LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview, SubjectAccessReview,
 };
 use rk_api_autoscaling::Scale;
+use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     Binding, ConfigMap, Namespace, Node, NodeProxyOptions, PersistentVolumeClaim, Pod,
@@ -385,6 +386,8 @@ pub enum AdmissionObject {
     Eviction(Box<Eviction>),
     /// `scheduling.k8s.io/v1` `PriorityClass`.
     PriorityClass(Box<PriorityClass>),
+    /// `certificates.k8s.io/v1` `CertificateSigningRequest`.
+    CertificateSigningRequest(Box<CertificateSigningRequest>),
     /// `apps/v1` `Deployment`.
     Deployment(Box<Deployment>),
     /// `apps/v1` `ReplicaSet`.
@@ -629,6 +632,7 @@ impl AdmissionObject {
             Self::Lease(o) => &o.metadata,
             Self::Eviction(o) => &o.metadata,
             Self::PriorityClass(o) => &o.metadata,
+            Self::CertificateSigningRequest(o) => &o.metadata,
             Self::Deployment(o) => &o.metadata,
             Self::ReplicaSet(o) => &o.metadata,
             Self::DaemonSet(o) => &o.metadata,
@@ -663,6 +667,7 @@ impl AdmissionObject {
             Self::Lease(o) => &mut o.metadata,
             Self::Eviction(o) => &mut o.metadata,
             Self::PriorityClass(o) => &mut o.metadata,
+            Self::CertificateSigningRequest(o) => &mut o.metadata,
             Self::Deployment(o) => &mut o.metadata,
             Self::ReplicaSet(o) => &mut o.metadata,
             Self::DaemonSet(o) => &mut o.metadata,
@@ -883,6 +888,16 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&CertificateSigningRequest)` for a CSR.
+    #[inline]
+    #[must_use]
+    pub fn as_certificate_signing_request(&self) -> Option<&CertificateSigningRequest> {
+        match self {
+            Self::CertificateSigningRequest(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&ConnectOptions)` for a `CONNECT` object.
     #[inline]
     #[must_use]
@@ -912,6 +927,7 @@ impl AdmissionObject {
             Self::Namespace(_)
                 | Self::Node(_)
                 | Self::PriorityClass(_)
+                | Self::CertificateSigningRequest(_)
                 | Self::SelfSubjectReview(_)
                 | Self::TokenReview(_)
                 | Self::SelfSubjectAccessReview(_)

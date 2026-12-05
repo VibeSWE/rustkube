@@ -316,6 +316,7 @@ rustkube-rt = { path = "crates/rustkube-rt" }
 rk-kubelet = { path = "crates/rk-kubelet" }
 rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
 rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
+rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
 # External crates — keep this list short. Every addition needs a reason.

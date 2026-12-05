@@ -139,6 +139,9 @@ pub enum UpdateMode {
     Status,
     /// `namespaces/{name}/finalize` (status preserved, `spec.finalizers` writable).
     Finalize,
+    /// `certificatesigningrequests/{name}/approval` (only the approval
+    /// conditions of `status.conditions` are writable).
+    Approval,
     /// `/scale`: the main strategy; admission already ran on the `Scale`
     /// objects (sub-resource `scale`), so the kind admission is skipped.
     Scale,
@@ -152,6 +155,7 @@ impl UpdateMode {
             Self::Main => "",
             Self::Status => "status",
             Self::Finalize => "finalize",
+            Self::Approval => "approval",
             Self::Scale => "scale",
         }
     }
@@ -1053,6 +1057,7 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<K> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
+        obj.stamp_requester(w.identity);
         let requested = obj.service().is_some().then(|| obj.clone());
         let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
         let (mut renames, mut reallocs) = (0, 0);
@@ -2447,6 +2452,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
             n
         }
         UpdateMode::Status => status_base(old, new),
+        UpdateMode::Approval => approval_base(old, new),
         UpdateMode::Finalize => {
             let mut n = new;
             n.meta_mut().generation = old.meta().generation;
@@ -2459,11 +2465,22 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
         UpdateMode::Main | UpdateMode::Scale => new.validate_update(old),
         UpdateMode::Status => new.validate_status_update(old),
         UpdateMode::Finalize => new.validate_finalize_update(old),
+        UpdateMode::Approval => new.validate_approval_update(old),
     };
     if !errs.is_empty() {
         return Err(invalid::<K>(&new.meta().name, &errs));
     }
     Ok(new)
+}
+
+/// The object an `/approval` write stores: `old` with the request's
+/// approval conditions (upstream `csrApprovalStrategy.PrepareForUpdate`).
+fn approval_base<K: ApiKind>(old: &K, mut new: K) -> K {
+    let rv = core::mem::take(&mut new.meta_mut().resource_version);
+    let mut base = old.clone();
+    base.adopt_approval(&new);
+    base.meta_mut().resource_version = rv;
+    base
 }
 
 /// The object a `/status` write stores: `old` with the request's status

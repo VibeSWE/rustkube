@@ -390,6 +390,7 @@ async fn reconcile_node<C: RkClient>(
     node_name: &str,
     local_node_name: &str,
     pod_cidr: Ipv4Cidr,
+    agent_join: bool,
 ) -> bool {
     let cidr_str = pod_cidr.to_string();
     for _ in 0..5 {
@@ -406,13 +407,16 @@ async fn reconcile_node<C: RkClient>(
         };
 
         let is_local = node_name == local_node_name;
+        // Agent-join mode: every Node is a live cluster member (a joined
+        // `rustkube agent` reports its own Ready condition and podCIDR).
+        let is_member = is_local || agent_join;
         let mut changed = false;
         if is_local && node.0.spec.pod_cidr.is_empty() {
             node.0.spec.pod_cidr = cidr_str.clone();
             node.0.spec.pod_cidrs = vec![cidr_str.clone()];
             changed = true;
         }
-        if is_local && node_is_ready(&node.0) {
+        if is_member && node_is_ready(&node.0) {
             let before = node.0.spec.taints.len();
             node.0.spec.taints.retain(|t| {
                 !((t.key == TAINT_NOT_READY || t.key == TAINT_UNREACHABLE)
@@ -439,7 +443,7 @@ async fn reconcile_node<C: RkClient>(
             .metadata
             .annotations
             .get_or_insert_with(BTreeMap::new);
-        if !is_local && !node.0.spec.unschedulable {
+        if !is_member && !node.0.spec.unschedulable {
             // Cordon abandoned former Nodes so API consumers observe
             // `NotReady,SchedulingDisabled` (the single-node scheduler itself
             // never admits any Node other than `local_node_name` as a binding
@@ -448,7 +452,7 @@ async fn reconcile_node<C: RkClient>(
             node.0.spec.unschedulable = true;
             annotations.insert(ANNOTATION_ABANDONED_CORDON.to_owned(), "true".to_owned());
             changed = true;
-        } else if is_local
+        } else if is_member
             && annotations
                 .get(ANNOTATION_ABANDONED_CORDON)
                 .map(String::as_str)
@@ -497,13 +501,39 @@ pub async fn run_node_controller<C>(
     run_node_controller_with_ready(client, local_node_name, pod_cidr, None, shutdown).await;
 }
 
-/// Same as [`run_node_controller`], signaling `initial_reconcile_tx` with `true`
-/// once the initial pass over all persisted Nodes (including tainting every
-/// abandoned Node with `name != local_node_name`) has completed cleanly.
+/// [`run_node_controller_with_join`] for a single-node server.
 pub async fn run_node_controller_with_ready<C>(
     client: C,
     local_node_name: String,
     pod_cidr: Ipv4Cidr,
+    initial_reconcile_tx: Option<oneshot::Sender<bool>>,
+    shutdown: ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    run_node_controller_with_join(
+        client,
+        local_node_name,
+        pod_cidr,
+        false,
+        initial_reconcile_tx,
+        shutdown,
+    )
+    .await;
+}
+
+/// Same as [`run_node_controller`], signaling `initial_reconcile_tx` with `true`
+/// once the initial pass over all persisted Nodes (including tainting every
+/// abandoned Node with `name != local_node_name`) has completed cleanly.
+///
+/// With `agent_join`, Nodes other than `local_node_name` are joined agents
+/// (never cordoned as abandoned; `not-ready` taint follows their Ready
+/// condition).
+pub async fn run_node_controller_with_join<C>(
+    client: C,
+    local_node_name: String,
+    pod_cidr: Ipv4Cidr,
+    agent_join: bool,
     mut initial_reconcile_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
 ) where
@@ -556,6 +586,7 @@ pub async fn run_node_controller_with_ready<C>(
             &node.0.metadata.name,
             &local_node_name,
             pod_cidr,
+            agent_join,
         )
         .await
         {
@@ -581,7 +612,8 @@ pub async fn run_node_controller_with_ready<C>(
             else => break,
         };
         if let Some(name) = name {
-            let _ok = reconcile_node(&client, &ctx, &name, &local_node_name, pod_cidr).await;
+            let _ok =
+                reconcile_node(&client, &ctx, &name, &local_node_name, pod_cidr, agent_join).await;
         }
     }
     handle.shutdown_and_join().await;

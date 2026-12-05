@@ -274,6 +274,42 @@ pub struct ServerConfig {
     /// owned subtree's identity-verified root fd): offline teardown opens
     /// `pod-<uid>` relative to it, never through the pathname.
     pub rt_pod_cgroup_root: Option<rustkube_kubelet_rt::PinnedDir>,
+    /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
+    pub agent_join: Option<AgentJoin>,
+}
+
+/// Default lifetime of kubelet client certificates issued to joined agents.
+pub const DEFAULT_KUBELET_CERT_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Remote `rustkube agent` join settings: kubelet TLS bootstrap tokens
+/// (`<id>.<secret>`, group `system:bootstrappers`), the in-process
+/// `certificates.k8s.io/v1` approver + signer, the multi-node Node
+/// authorizer, and an unpinned scheduler.
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgentJoin {
+    /// Accepted bootstrap tokens (secret: never printed by `Debug`).
+    pub bootstrap_tokens: Vec<String>,
+    /// Upper bound of issued kubelet certificate lifetimes (a CSR's
+    /// `expirationSeconds` may only shorten it, never below 10 minutes).
+    pub kubelet_cert_ttl: Duration,
+}
+
+impl Default for AgentJoin {
+    fn default() -> Self {
+        Self {
+            bootstrap_tokens: Vec::new(),
+            kubelet_cert_ttl: DEFAULT_KUBELET_CERT_TTL,
+        }
+    }
+}
+
+impl core::fmt::Debug for AgentJoin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AgentJoin")
+            .field("bootstrap_tokens", &self.bootstrap_tokens.len())
+            .field("kubelet_cert_ttl", &self.kubelet_cert_ttl)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -310,6 +346,7 @@ impl ServerConfig {
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
             rt_pod_cgroup_root: None,
+            agent_join: None,
         }
     }
 
@@ -422,6 +459,16 @@ impl ServerConfig {
             return Err(err_config(format!(
                 "--insecure-registry {bad:?} must be a bare host[:port]"
             )));
+        }
+        if let Some(join) = &self.agent_join {
+            if join.bootstrap_tokens.is_empty() {
+                return Err(err_config(
+                    "agent join needs at least one --bootstrap-token",
+                ));
+            }
+            if join.kubelet_cert_ttl < Duration::from_secs(600) {
+                return Err(err_config("--kubelet-cert-ttl-secs must be >= 600"));
+            }
         }
         if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
             return Err(err_config(

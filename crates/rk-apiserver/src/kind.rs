@@ -34,6 +34,7 @@ pub mod types {
     pub use rk_api_apiextensions::CustomResourceDefinition;
     pub use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
     pub use rk_api_autoscaling::HorizontalPodAutoscaler;
+    pub use rk_api_certificates::CertificateSigningRequest;
     pub use rk_api_coordination::Lease;
     pub use rk_api_core::{
         ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
@@ -183,6 +184,20 @@ pub trait ApiKind:
 
     /// `namespaces/finalize` `ValidateUpdate`.
     fn validate_finalize_update(&self, old: &Self) -> ErrorList {
+        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+    }
+
+    /// `PrepareForCreate` steps that need the authenticated requester
+    /// (`certificatesigningrequests` record `spec.username` / `uid` /
+    /// `groups` / `extra` from the caller, never from the request body).
+    fn stamp_requester(&mut self, _identity: &rk_client_api::Identity) {}
+
+    /// `/approval` `PrepareForUpdate`: `self` is a copy of the stored
+    /// object; adopt the approval conditions of `new`.
+    fn adopt_approval(&mut self, _new: &Self) {}
+
+    /// `/approval` `ValidateUpdate`.
+    fn validate_approval_update(&self, old: &Self) -> ErrorList {
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
@@ -1261,6 +1276,266 @@ api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
 
 api_kind!(ControllerRevision, rk_api_apps::ControllerRevisionList, CONTROLLERREVISIONS {
     printer_table!();
+});
+
+// ---------------------------------------------------------------------------
+// certificates.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+/// `certificates.k8s.io/v1` CSR condition types.
+const CSR_APPROVED: &str = "Approved";
+const CSR_DENIED: &str = "Denied";
+const CSR_FAILED: &str = "Failed";
+/// Every upstream `KeyUsage` value (`k8s.io/api/certificates/v1`).
+const CSR_KEY_USAGES: &[&str] = &[
+    "signing",
+    "digital signature",
+    "content commitment",
+    "key encipherment",
+    "key agreement",
+    "data encipherment",
+    "cert sign",
+    "crl sign",
+    "encipher only",
+    "decipher only",
+    "any",
+    "server auth",
+    "client auth",
+    "code signing",
+    "email protection",
+    "s/mime",
+    "ipsec end system",
+    "ipsec tunnel",
+    "ipsec user",
+    "timestamping",
+    "ocsp signing",
+    "microsoft sgc",
+    "netscape sgc",
+];
+
+fn csr_conditions_of<'a>(
+    csr: &'a CertificateSigningRequest,
+    type_: &'a str,
+) -> impl Iterator<Item = &'a rk_api_certificates::CertificateSigningRequestCondition> + 'a {
+    csr.status
+        .conditions
+        .iter()
+        .filter(move |c| c.type_ == type_)
+}
+
+/// Keeps every `type_` condition of `old` and drops any `type_` condition of
+/// `new` (upstream `preserveConditionInstances`).
+fn csr_preserve_conditions(
+    new: &mut CertificateSigningRequest,
+    old: &CertificateSigningRequest,
+    type_: &str,
+) {
+    new.status.conditions.retain(|c| c.type_ != type_);
+    new.status
+        .conditions
+        .extend(csr_conditions_of(old, type_).cloned());
+}
+
+/// Upstream `validateConditions` (+ `validateCertificateSigningRequestOptions`
+/// status checks shared by create, `/status` and `/approval`).
+fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
+    let mut errs = ErrorList::default();
+    let path = FieldPath::new("status").child("conditions");
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, c) in csr.status.conditions.iter().enumerate() {
+        let p = path.index(i);
+        if c.type_.is_empty() {
+            errs.push(FieldError::required(&p.child("type"), ""));
+        }
+        if !matches!(c.status.as_str(), "True" | "False" | "Unknown") {
+            errs.push(FieldError::not_supported(
+                &p.child("status"),
+                c.status.as_str(),
+                &["False", "True", "Unknown"],
+            ));
+        }
+        if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED | CSR_FAILED) {
+            if seen.contains(&c.type_.as_str()) {
+                errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
+            }
+            seen.push(c.type_.as_str());
+            if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED) && c.status != "True" {
+                errs.push(FieldError::not_supported(
+                    &p.child("status"),
+                    c.status.as_str(),
+                    &["True"],
+                ));
+            }
+        }
+    }
+    if seen.contains(&CSR_APPROVED) && seen.contains(&CSR_DENIED) {
+        errs.push(FieldError::invalid(
+            &path,
+            "",
+            "Approved and Denied conditions are mutually exclusive",
+        ));
+    }
+    errs
+}
+
+/// Upstream `ValidateCertificateSigningRequestCreate`.
+fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
+    let mut errs = validate_meta::<CertificateSigningRequest>(&csr.metadata);
+    let spec = FieldPath::new("spec");
+    match csr.spec.request.as_deref() {
+        None | Some([]) => errs.push(FieldError::required(&spec.child("request"), "")),
+        Some(req) => {
+            let ok = core::str::from_utf8(req).ok().is_some_and(|t| {
+                rk_authn::decode_pem_all(t, "CERTIFICATE REQUEST").is_ok_and(|b| b.len() == 1)
+            });
+            if !ok {
+                errs.push(FieldError::invalid(
+                    &spec.child("request"),
+                    "",
+                    "must be a single PEM-encoded CERTIFICATE REQUEST",
+                ));
+            }
+        }
+    }
+    let signer = csr.spec.signer_name.as_str();
+    if signer.is_empty() {
+        errs.push(FieldError::required(&spec.child("signerName"), ""));
+    } else if signer
+        .split_once('/')
+        .is_none_or(|(domain, path)| domain.is_empty() || path.is_empty() || !domain.contains('.'))
+    {
+        errs.push(FieldError::invalid(
+            &spec.child("signerName"),
+            signer,
+            "must be a fully qualified domain and path of the form 'example.com/signer-name'",
+        ));
+    }
+    if csr.spec.usages.is_empty() {
+        errs.push(FieldError::required(&spec.child("usages"), ""));
+    }
+    for (i, u) in csr.spec.usages.iter().enumerate() {
+        if !CSR_KEY_USAGES.contains(&u.as_str()) {
+            errs.push(FieldError::not_supported(
+                &spec.child("usages").index(i),
+                u.as_str(),
+                CSR_KEY_USAGES,
+            ));
+        }
+    }
+    if let Some(secs) = csr.spec.expiration_seconds {
+        if secs < 600 {
+            errs.push(FieldError::invalid(
+                &spec.child("expirationSeconds"),
+                secs.to_string(),
+                "may not specify a duration less than 600 seconds (10 minutes)",
+            ));
+        }
+    }
+    errs.append(validate_csr_conditions(csr));
+    errs
+}
+
+/// Upstream `ValidateCertificateSigningRequestUpdate` core: metadata update
+/// rules, an immutable spec, valid conditions, an immutable certificate once
+/// issued and Approved / Denied conditions that can never be removed.
+fn validate_csr_update(
+    new: &CertificateSigningRequest,
+    old: &CertificateSigningRequest,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if new.spec != old.spec {
+        errs.push(FieldError::invalid(
+            &FieldPath::new("spec"),
+            "",
+            "field is immutable",
+        ));
+    }
+    errs.append(validate_csr_conditions(new));
+    if old
+        .status
+        .certificate
+        .as_deref()
+        .is_some_and(|c| !c.is_empty())
+        && new.status.certificate != old.status.certificate
+    {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("status").child("certificate"),
+            "updates may not modify existing certificate content",
+        ));
+    }
+    for t in [CSR_APPROVED, CSR_DENIED] {
+        if csr_conditions_of(old, t).next().is_some() && csr_conditions_of(new, t).next().is_none()
+        {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("status").child("conditions"),
+                format!("updates may not remove a condition of type {t:?}"),
+            ));
+        }
+    }
+    errs
+}
+
+api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequestList, CERTIFICATESIGNINGREQUESTS {
+    validators!(validate_csr, validate_csr_update);
+    default_table!();
+    admission_variant!(CertificateSigningRequest);
+
+    /// `csrStrategy.PrepareForCreate`: status is cleared.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    /// `csrStrategy.PrepareForUpdate`: the main endpoint never changes status.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+    }
+
+    /// `csrStatusStrategy.PrepareForUpdate`: everything but `status` is kept;
+    /// the Approved / Denied conditions can only change through `/approval`.
+    fn adopt_status(&mut self, new: &Self) {
+        let old = self.clone();
+        self.status.clone_from(&new.status);
+        csr_preserve_conditions(self, &old, CSR_APPROVED);
+        csr_preserve_conditions(self, &old, CSR_DENIED);
+    }
+
+    /// `csrApprovalStrategy.PrepareForUpdate`: only the conditions change
+    /// (the certificate and the `Failed` condition are kept).
+    fn adopt_approval(&mut self, new: &Self) {
+        let old = self.clone();
+        self.status.conditions.clone_from(&new.status.conditions);
+        csr_preserve_conditions(self, &old, CSR_FAILED);
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_csr_update(self, old)
+    }
+
+    fn validate_approval_update(&self, old: &Self) -> ErrorList {
+        validate_csr_update(self, old)
+    }
+
+    fn stamp_requester(&mut self, identity: &rk_client_api::Identity) {
+        let spec = &mut self.spec;
+        spec.username.clone_from(&identity.username);
+        spec.uid.clone_from(&identity.uid);
+        spec.groups.clone_from(&identity.groups);
+        spec.extra = (!identity.extra.is_empty()).then(|| {
+            identity
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                .collect()
+        });
+    }
+
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        match label {
+            "spec.signerName" => Some(Cow::Borrowed(self.spec.signer_name.as_str())),
+            _ => None,
+        }
+    }
 });
 
 // ---------------------------------------------------------------------------

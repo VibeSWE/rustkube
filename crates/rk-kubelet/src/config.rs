@@ -150,6 +150,9 @@ pub struct KubeletConfig {
     pub delete_terminated_pods: bool,
     /// Mutable-volume rematerialisation period ([`defaults::VOLUME_REFRESH`]).
     pub volume_refresh_interval: Duration,
+    /// `spec.podCIDR` written at registration (a joined `rustkube agent`
+    /// owns its pod range; `None` leaves allocation to the control plane).
+    pub pod_cidr: Option<String>,
 }
 
 impl KubeletConfig {
@@ -185,6 +188,7 @@ impl KubeletConfig {
             pod_resync: defaults::POD_RESYNC,
             delete_terminated_pods: true,
             volume_refresh_interval: defaults::VOLUME_REFRESH,
+            pod_cidr: None,
         }
     }
 

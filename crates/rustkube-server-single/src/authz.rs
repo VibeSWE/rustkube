@@ -33,8 +33,8 @@ use rk_api_rbac::{
 use rk_apiserver::{Authorizer as ApiserverAuthorizer, AuthzAttributes, Decision as ApiDecision};
 use rk_authz::{
     Attributes, Authorizer as RbacTraitAuthorizer, AuthorizerChain, AuthorizerResult, AuthzRequest,
-    Decision as RbacDecision, RbacAuthorizer, RbacObjectCache, ResourceAttrs, SnapshotStore,
-    Target, UserInfo, bootstrap as rbac_bootstrap,
+    Decision as RbacDecision, NodeAuthorizer, NodeGraph, NodeScope, RbacAuthorizer,
+    RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_NODES, Identity, NODE_USER_PREFIX};
 use rk_raft_store::RaftStore;
@@ -608,6 +608,9 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
 struct NodeScopedAuthorizer {
     store: RaftStore,
     local_node_name: String,
+    /// `true` in agent-join mode: every `system:node:<name>` identity is a
+    /// cluster member (not only `local_node_name`).
+    any_node: bool,
 }
 
 fn poll_ready_sync<F: Future>(fut: F) -> Option<F::Output> {
@@ -789,7 +792,7 @@ impl NodeScopedAuthorizer {
             return false;
         };
         if node_name.is_empty()
-            || node_name != self.local_node_name
+            || (!self.any_node && node_name != self.local_node_name)
             || !attrs
                 .request
                 .user
@@ -816,7 +819,7 @@ impl NodeScopedAuthorizer {
                 let prefix = format!("{PREFIX_PODS}{}/", attrs.request.namespace);
                 let pods: Vec<Pod> = list_all_sync(&self.store, prefix.as_bytes());
                 pods.iter().any(|pod| {
-                    pod.spec.node_name == self.local_node_name
+                    pod.spec.node_name == node_name
                         && (!require_non_terminal || !pod_is_terminal(pod))
                         && match res.resource {
                             "secrets" => pod_references_secret(pod, res.name),
@@ -830,7 +833,7 @@ impl NodeScopedAuthorizer {
                 let pods: Vec<Pod> = list_all_sync(&self.store, PREFIX_PODS.as_bytes());
                 let mut claims: BTreeSet<(String, String)> = BTreeSet::new();
                 for pod in &pods {
-                    if pod.spec.node_name != self.local_node_name {
+                    if pod.spec.node_name != node_name {
                         continue;
                     }
                     for v in &pod.spec.volumes {
@@ -891,6 +894,144 @@ impl RbacTraitAuthorizer for NodeScopedAuthorizer {
         // authorizer as an incomplete `RuleResolver`; it contributes no static
         // rules to `SelfSubjectRulesReview` and does not mark RBAC resolution
         // incomplete.
+        rk_authz::RuleResolution::default()
+    }
+}
+
+/// The graph-backed Node authorizer ([`rk_authz::NodeAuthorizer`] over the
+/// store-fed [`NodeGraph`], see [`crate::node_graph`]) with an authoritative
+/// fallback: while the graph has not yet applied the store's latest revision
+/// a graph miss on a graph-scoped object is re-checked by scanning the
+/// store ([`NodeScopedAuthorizer`]), so a freshly bound Pod's kubelet never
+/// sees a spurious `403` for its own Secret during graph lag.
+struct GraphNodeAuthorizer {
+    node: NodeAuthorizer,
+    fallback: NodeScopedAuthorizer,
+}
+
+impl GraphNodeAuthorizer {
+    fn lagging(&self) -> bool {
+        self.node.graph().revision() < self.fallback.store.current_revision().0
+    }
+
+    fn evaluate(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        let res = RbacTraitAuthorizer::explain(&self.node, attrs);
+        if res.decision == RbacDecision::Allow {
+            return AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by node authorizer".to_owned(),
+                error: String::new(),
+            };
+        }
+        if self.lagging() && self.fallback.check(attrs) {
+            return AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by node resource graph authorizer".to_owned(),
+                error: String::new(),
+            };
+        }
+        res
+    }
+}
+
+impl RbacTraitAuthorizer for GraphNodeAuthorizer {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if RbacTraitAuthorizer::decide(&self.node, attrs) == RbacDecision::Allow
+            || (self.lagging() && self.fallback.check(attrs))
+        {
+            RbacDecision::Allow
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        self.evaluate(attrs)
+    }
+
+    fn rules_for(
+        &self,
+        _user: &rk_authz::Subject<'_>,
+        _namespace: &str,
+    ) -> rk_authz::RuleResolution {
+        // Upstream never registers the Node authorizer as a `RuleResolver`.
+        rk_authz::RuleResolution::default()
+    }
+}
+
+/// Username of the in-process CSR approver/signer.
+pub use rk_controller_manager::csr::CSR_CONTROLLER_USER;
+
+/// Code-defined (never persisted, so never admin-deletable) grants of
+/// agent-join mode, mirroring upstream's `system:node-bootstrapper` and
+/// `system:controller:certificate-controller` bootstrap roles:
+/// * group `system:bootstrappers` may `create`/`get`/`list`/`watch`
+///   `certificatesigningrequests` (the kubelet TLS bootstrap);
+/// * `system:controller:certificate-controller` may read CSRs, update their
+///   `approval` and `status` subresources, and `approve`/`sign` the kubelet
+///   signers.
+struct AgentJoinAuthorizer;
+
+impl AgentJoinAuthorizer {
+    fn allowed(attrs: &Attributes<'_>) -> bool {
+        let Target::Resource(res) = attrs.request.target else {
+            return false;
+        };
+        let user = &attrs.request.user;
+        let verb = attrs.request.verb;
+        match (res.group, res.resource, res.subresource) {
+            ("certificates.k8s.io", "certificatesigningrequests", "") => {
+                (user
+                    .groups
+                    .iter()
+                    .any(|g| g == rk_authn::GROUP_SYSTEM_BOOTSTRAPPERS)
+                    && matches!(verb, "create" | "get" | "list" | "watch"))
+                    || (user.name == CSR_CONTROLLER_USER
+                        && matches!(verb, "get" | "list" | "watch"))
+            }
+            ("certificates.k8s.io", "certificatesigningrequests", "approval" | "status") => {
+                user.name == CSR_CONTROLLER_USER && matches!(verb, "get" | "update" | "patch")
+            }
+            ("certificates.k8s.io", "signers", "") => {
+                user.name == CSR_CONTROLLER_USER
+                    && matches!(verb, "approve" | "sign")
+                    && matches!(
+                        res.name,
+                        rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                            | rk_authn::SIGNER_KUBELET_SERVING
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
+impl RbacTraitAuthorizer for AgentJoinAuthorizer {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if Self::allowed(attrs) {
+            RbacDecision::Allow
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if Self::allowed(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by agent-join authorizer".to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult::bare(RbacDecision::NoOpinion)
+        }
+    }
+
+    fn rules_for(
+        &self,
+        _user: &rk_authz::Subject<'_>,
+        _namespace: &str,
+    ) -> rk_authz::RuleResolution {
         rk_authz::RuleResolution::default()
     }
 }
@@ -1257,6 +1398,9 @@ pub struct AuthorizerSet {
     /// `system:masters` -> startup-only bootstrap -> node-scoped -> live
     /// gated RBAC. Used ONLY by the internal bootstrap `Loopback`.
     pub internal_bootstrap: ChainAuthorizerAdapter,
+    /// The Node authorizer's graph, fed by
+    /// [`crate::node_graph::run_node_graph_feeder`].
+    pub node_graph: Arc<NodeGraph>,
 }
 
 /// Builds the [`AuthorizerSet`]: the [`SnapshotStore`] (starting **empty**,
@@ -1275,6 +1419,34 @@ pub fn build_authorizer(
     rbac_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
 ) -> Result<AuthorizerSet, ServerError> {
+    build_authorizer_with(
+        store,
+        local_node_name,
+        rbac_healthy,
+        bootstrap_reconciled,
+        false,
+    )
+}
+
+/// [`build_authorizer`] with agent-join mode selectable.
+///
+/// * `agent_join == false` (single node): the Node authorizer serves ONLY
+///   `system:node:<local_node_name>` and decides ONLY graph-scoped objects
+///   (`NodeRules()` stay with the admin-editable RBAC binding).
+/// * `agent_join == true`: it serves EVERY `system:node:<name>` identity with
+///   the full upstream `NodeRules()` + own-Node/Lease/CSINode scoping, and a
+///   code-defined [`AgentJoinAuthorizer`] grants the TLS-bootstrap and
+///   certificate-controller permissions.
+///
+/// # Errors
+/// [`ServerError`] if authorizer chain construction fails.
+pub fn build_authorizer_with(
+    store: RaftStore,
+    local_node_name: String,
+    rbac_healthy: Arc<AtomicBool>,
+    bootstrap_reconciled: Arc<AtomicBool>,
+    agent_join: bool,
+) -> Result<AuthorizerSet, ServerError> {
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
     let bootstrap_gate = BootstrapPhaseGate::new();
@@ -1282,9 +1454,21 @@ pub fn build_authorizer(
     let bootstrap_authz = Arc::new(BootstrapPhaseAuthorizer {
         gate: bootstrap_gate.clone(),
     });
-    let node_authz = Arc::new(NodeScopedAuthorizer {
-        store,
-        local_node_name,
+    let node_graph = Arc::new(NodeGraph::new());
+    let scope = if agent_join {
+        NodeScope::AnyNode
+    } else {
+        NodeScope::Only(vec![local_node_name.clone()])
+    };
+    let node_authz = Arc::new(GraphNodeAuthorizer {
+        node: NodeAuthorizer::new(Arc::clone(&node_graph))
+            .with_scope(scope)
+            .graph_only(!agent_join),
+        fallback: NodeScopedAuthorizer {
+            store,
+            local_node_name,
+            any_node: agent_join,
+        },
     });
     let rbac_authz = Arc::new(HealthGatedRbacAuthorizer {
         inner: RbacAuthorizer::new(Arc::clone(&snapshot_store)),
@@ -1292,17 +1476,23 @@ pub fn build_authorizer(
         reconciled: bootstrap_reconciled,
     });
 
-    let external = AuthorizerChain::with_privileged_group(vec![
-        ("node".to_owned(), Arc::clone(&node_authz) as _),
-        ("rbac".to_owned(), Arc::clone(&rbac_authz) as _),
-    ])
-    .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
-    let internal_bootstrap = AuthorizerChain::with_privileged_group(vec![
+    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> =
+        vec![("node".to_owned(), Arc::clone(&node_authz) as _)];
+    let mut internal: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
         ("bootstrap".to_owned(), bootstrap_authz as _),
         ("node".to_owned(), node_authz as _),
-        ("rbac".to_owned(), rbac_authz as _),
-    ])
-    .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
+    ];
+    if agent_join {
+        let join: Arc<dyn RbacTraitAuthorizer> = Arc::new(AgentJoinAuthorizer);
+        external.push(("agent-join".to_owned(), Arc::clone(&join)));
+        internal.push(("agent-join".to_owned(), join));
+    }
+    external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+    internal.push(("rbac".to_owned(), rbac_authz as _));
+    let external = AuthorizerChain::with_privileged_group(external)
+        .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
+    let internal_bootstrap = AuthorizerChain::with_privileged_group(internal)
+        .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
 
     Ok(AuthorizerSet {
         snapshot_store,
@@ -1311,6 +1501,7 @@ pub fn build_authorizer(
         internal_bootstrap: ChainAuthorizerAdapter {
             chain: internal_bootstrap,
         },
+        node_graph,
     })
 }
 

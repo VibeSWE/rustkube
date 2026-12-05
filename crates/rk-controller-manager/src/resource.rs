@@ -11,6 +11,7 @@ use core::ops::{Deref, DerefMut};
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_autoscaling::Scale;
 use rk_api_batch::Job;
+use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
@@ -86,6 +87,15 @@ macro_rules! api_kind {
 }
 
 api_kind!(Pod, "", "v1", "v1", "Pod", "pods", true);
+api_kind!(
+    CertificateSigningRequest,
+    "certificates.k8s.io",
+    "v1",
+    "certificates.k8s.io/v1",
+    "CertificateSigningRequest",
+    "certificatesigningrequests",
+    false
+);
 api_kind!(
     Lease,
     "coordination.k8s.io",
