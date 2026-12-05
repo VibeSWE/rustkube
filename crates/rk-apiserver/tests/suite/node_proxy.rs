@@ -2068,29 +2068,72 @@ async fn pod_service_and_node_proxy_strip_credentials() {
     let pod_ip = host_ip.unwrap_or(Ipv4Addr::LOCALHOST);
     rig.add_pod_at("webapp", Some(NODE), &[("app", &[("http", port)])], pod_ip)
         .await;
-    // Service `websvc` (port 80 → named port "http") + EndpointSlice.
+    // Service `websvc` (port 80 → named port "http") + single-port named `websvc-named`
+    // ("web") + single-port unnamed `websvc-unnamed` ("") + their EndpointSlices.
     if let Some(ip) = host_ip {
         rig.admin_json(
-        "POST",
-        "/api/v1/namespaces/default/services",
-        &json!({"metadata": {"name": "websvc"}, "spec": {"ports": [{"name": "http", "port": 80, "targetPort": port}]}}),
-    )
-    .await;
+            "POST",
+            "/api/v1/namespaces/default/services",
+            &json!({"metadata": {"name": "websvc"}, "spec": {"ports": [{"name": "http", "port": 80, "targetPort": port}]}}),
+        )
+        .await;
         rig.admin_json(
-        "POST",
-        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
-        &json!({
-            "metadata": {"name": "websvc-abc", "labels": {"kubernetes.io/service-name": "websvc"}},
-            "addressType": "IPv4",
-            "endpoints": [{
-                "addresses": [ip.to_string()],
-                "conditions": {"ready": true},
-                "targetRef": {"kind": "Pod", "namespace": "default", "name": "webapp"},
-            }],
-            "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
-        }),
-    )
-    .await;
+            "POST",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            &json!({
+                "metadata": {"name": "websvc-abc", "labels": {"kubernetes.io/service-name": "websvc"}},
+                "addressType": "IPv4",
+                "endpoints": [{
+                    "addresses": [ip.to_string()],
+                    "conditions": {"ready": true},
+                    "targetRef": {"kind": "Pod", "namespace": "default", "name": "webapp"},
+                }],
+                "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
+            }),
+        )
+        .await;
+        rig.admin_json(
+            "POST",
+            "/api/v1/namespaces/default/services",
+            &json!({"metadata": {"name": "websvc-named"}, "spec": {"ports": [{"name": "web", "port": 80, "targetPort": port}]}}),
+        )
+        .await;
+        rig.admin_json(
+            "POST",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            &json!({
+                "metadata": {"name": "websvc-named-abc", "labels": {"kubernetes.io/service-name": "websvc-named"}},
+                "addressType": "IPv4",
+                "endpoints": [{
+                    "addresses": [ip.to_string()],
+                    "conditions": {"ready": true},
+                    "targetRef": {"kind": "Pod", "namespace": "default", "name": "webapp"},
+                }],
+                "ports": [{"name": "web", "port": port, "protocol": "TCP"}],
+            }),
+        )
+        .await;
+        rig.admin_json(
+            "POST",
+            "/api/v1/namespaces/default/services",
+            &json!({"metadata": {"name": "websvc-unnamed"}, "spec": {"ports": [{"port": 80, "targetPort": port}]}}),
+        )
+        .await;
+        rig.admin_json(
+            "POST",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            &json!({
+                "metadata": {"name": "websvc-unnamed-abc", "labels": {"kubernetes.io/service-name": "websvc-unnamed"}},
+                "addressType": "IPv4",
+                "endpoints": [{
+                    "addresses": [ip.to_string()],
+                    "conditions": {"ready": true},
+                    "targetRef": {"kind": "Pod", "namespace": "default", "name": "webapp"},
+                }],
+                "ports": [{"name": "", "port": port, "protocol": "TCP"}],
+            }),
+        )
+        .await;
     } else {
         eprintln!("no routable IPv4 address: skipping services/proxy endpoints");
     }
@@ -2138,6 +2181,18 @@ async fn pod_service_and_node_proxy_strip_credentials() {
             (
                 "/api/v1/namespaces/default/services/websvc:http/proxy".to_owned(),
                 "/",
+            ),
+            // services/proxy: explicit named port on single-port named Service → 200.
+            (
+                "/api/v1/namespaces/default/services/websvc-named:web/proxy/explicit-named"
+                    .to_owned(),
+                "/explicit-named",
+            ),
+            // services/proxy: omitted port on single-port unnamed Service (name: "") → 200.
+            (
+                "/api/v1/namespaces/default/services/websvc-unnamed/proxy/default-unnamed"
+                    .to_owned(),
+                "/default-unnamed",
             ),
         ]);
     }
@@ -2295,6 +2350,16 @@ async fn pod_service_and_node_proxy_strip_credentials() {
         ("/api/v1/namespaces/default/services/nosvc/proxy/", 404),
         (
             "/api/v1/namespaces/default/services/websvc:81/proxy/",
+            if host_ip.is_some() { 503 } else { 404 },
+        ),
+        // Upstream ResourceLocation passes omitted :port through as ""; it does
+        // not match a named EndpointSlice port ("http" / "web") → 503.
+        (
+            "/api/v1/namespaces/default/services/websvc/proxy/default-port",
+            if host_ip.is_some() { 503 } else { 404 },
+        ),
+        (
+            "/api/v1/namespaces/default/services/websvc-named/proxy/omitted-named",
             if host_ip.is_some() { 503 } else { 404 },
         ),
         ("/api/v1/nodes/ghost-node/proxy/", 404),

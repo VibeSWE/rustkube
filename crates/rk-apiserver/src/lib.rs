@@ -85,7 +85,8 @@ pub use pipeline::{
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut};
 pub use server::{
-    ApiServer, ObservedImpersonation, ObservedRequest, RequestObserver, ServerHandle, TlsConfig,
+    ApiServer, ObservedImpersonation, ObservedRequest, ObservedUpgrade, RequestObserver,
+    ServerHandle, TlsConfig,
 };
 pub use ssa::{Tracking, manager_or_user_agent};
 pub use watch::{KindWatch, WatchItem, WatchParams};

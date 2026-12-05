@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
@@ -34,8 +34,8 @@ use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
     ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision,
     KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig,
-    ObservedImpersonation, ObservedRequest, PipelineConfig, ResourceInfo, TlsConfig, UpdateMode,
-    VersionInfo, WriteOpts,
+    ObservedImpersonation, ObservedRequest, ObservedUpgrade, PipelineConfig, ResourceInfo,
+    TlsConfig, UpdateMode, VersionInfo, WriteOpts,
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AuthenticatorChain, BootstrapToken,
@@ -66,7 +66,7 @@ const BOOTSTRAP_ID: &str = "rktest";
 const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
 const SA_TOKEN_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 const MAX_OBSERVED_REQUESTS: usize = 512;
-const MAX_OBSERVED_BYTES: usize = 256 * 1024;
+const MAX_OBSERVED_BYTES: usize = 384 * 1024;
 const MAX_RING_SLOT_BYTES: usize = MAX_OBSERVED_REQUESTS * core::mem::size_of::<ObservedRequest>();
 const _: () = assert!(MAX_RING_SLOT_BYTES <= MAX_OBSERVED_BYTES / 2);
 const DEMO_GROUP: &str = "discovery-demo.rustkube.dev";
@@ -111,6 +111,12 @@ impl RequestRing {
                 + imp.groups.capacity() * core::mem::size_of::<String>()
                 + imp.groups.iter().map(String::capacity).sum::<usize>()
         });
+        let upg_bytes = rec.upgrade.as_ref().map_or(0, |upg| {
+            core::mem::size_of::<ObservedUpgrade>()
+                + upg.request_upgrade.capacity()
+                + upg.response_upgrade.capacity()
+                + upg.protocol.capacity()
+        });
         rec.method.capacity()
             + rec.target.capacity()
             + rec.accept.capacity()
@@ -122,6 +128,7 @@ impl RequestRing {
             + rec.content_encoding.capacity()
             + rec.cache_control.capacity()
             + imp_bytes
+            + upg_bytes
     }
 
     fn push(&mut self, rec: ObservedRequest) {
@@ -219,6 +226,7 @@ struct Args {
     kubelet_log_dir: Option<PathBuf>,
     kubelet_node_name: String,
     kubelet_log_poll_ms: u64,
+    pod_backend_ports: BTreeMap<u16, u16>,
     bookmark_interval_ms: u64,
     watch_queue_capacity: usize,
     ring_max_events: usize,
@@ -234,6 +242,7 @@ fn parse_args() -> Result<Args, String> {
     let mut kubelet_log_dir: Option<PathBuf> = None;
     let mut kubelet_node_name = "worker-1".to_owned();
     let mut kubelet_log_poll_ms: u64 = 20;
+    let mut pod_backend_ports: BTreeMap<u16, u16> = BTreeMap::new();
     let mut bookmark_interval_ms: u64 = 500;
     let mut watch_queue_capacity: usize = 16_384;
     let mut ring_max_events: usize = 65_536;
@@ -266,6 +275,22 @@ fn parse_args() -> Result<Args, String> {
                 kubelet_log_poll_ms = next_val("--kubelet-log-poll-ms", &mut it)?
                     .parse()
                     .map_err(|e| format!("invalid --kubelet-log-poll-ms: {e}"))?;
+            }
+            "--pod-backend-port" => {
+                enable_node_proxy = true;
+                let spec = next_val("--pod-backend-port", &mut it)?;
+                let (pod_s, host_s) = spec.split_once('=').ok_or_else(|| {
+                    format!("invalid --pod-backend-port {spec:?}: expected <pod_port>=<host_port>")
+                })?;
+                let pod_port: u16 =
+                    pod_s.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
+                        format!("invalid pod port in --pod-backend-port {spec:?}")
+                    })?;
+                let host_port: u16 =
+                    host_s.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
+                        format!("invalid host port in --pod-backend-port {spec:?}")
+                    })?;
+                pod_backend_ports.insert(pod_port, host_port);
             }
             "--bookmark-interval-ms" => {
                 bookmark_interval_ms = next_val("--bookmark-interval-ms", &mut it)?
@@ -303,6 +328,7 @@ fn parse_args() -> Result<Args, String> {
         kubelet_log_dir,
         kubelet_node_name,
         kubelet_log_poll_ms,
+        pod_backend_ports,
         bookmark_interval_ms,
         watch_queue_capacity,
         ring_max_events,
@@ -310,10 +336,12 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// CRI log-serving [`StreamingBackend`] reading real confined CRI log files
-/// under `log_root` (`<log_root>/<ns>_<pod>_<uid>/<container>/<attempt>.log`).
+/// Kubelet [`StreamingBackend`] serving confined CRI log files under `log_root`
+/// (`<log_root>/<ns>_<pod>_<uid>/<container>/<attempt>.log`) and port-forwarding
+/// configured pod ports to local loopback TCP listeners.
 struct CriLogBackend {
     log_root: PathBuf,
+    port_map: Arc<BTreeMap<u16, u16>>,
 }
 
 impl StreamingBackend for CriLogBackend {
@@ -343,13 +371,31 @@ impl StreamingBackend for CriLogBackend {
 
     fn dial<'a>(
         &'a self,
-        _pod: &'a PodRef,
-        _port: u16,
+        pod: &'a PodRef,
+        port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
-        Box::pin(async {
-            Err(BackendError::bad_request(
-                "portforward not configured in log harness",
-            ))
+        let host_port = self.port_map.get(&port).copied();
+        let ns = pod.namespace.clone();
+        let name = pod.name.clone();
+        Box::pin(async move {
+            let Some(host_port) = host_port else {
+                return Err(BackendError::from(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("connection refused: pod {ns}/{name} port {port} is not listening"),
+                )));
+            };
+            let stream = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, host_port)))
+                .await
+                .map_err(|e| {
+                    BackendError::from(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "dial loopback 127.0.0.1:{host_port} for pod {ns}/{name} port {port}: {e}"
+                        ),
+                    ))
+                })?;
+            let std_stream = stream.into_std().map_err(BackendError::from)?;
+            Ok(OwnedFd::from(std_stream))
         })
     }
 
@@ -676,6 +722,9 @@ fn requests_snapshot_json(requests: &RequestLog) -> String {
                 "impersonate_user": r.impersonation.as_deref().map_or("", |i| i.user.as_str()),
                 "impersonate_uid": r.impersonation.as_deref().map_or("", |i| i.uid.as_str()),
                 "impersonate_groups": r.impersonation.as_deref().map_or(&[][..], |i| i.groups.as_slice()),
+                "request_upgrade": r.upgrade.as_deref().map_or("", |u| u.request_upgrade.as_str()),
+                "response_upgrade": r.upgrade.as_deref().map_or("", |u| u.response_upgrade.as_str()),
+                "upgrade_protocol": r.upgrade.as_deref().map_or("", |u| u.protocol.as_str()),
             })
         })
         .collect();
@@ -844,6 +893,7 @@ async fn start_kubelet_node_proxy(
     ]))));
     let backend = Arc::new(CriLogBackend {
         log_root: log_root.clone(),
+        port_map: Arc::new(args.pod_backend_ports.clone()),
     });
     let handle = KubeletServer::new(
         args.kubelet_node_name.clone(),
@@ -1023,6 +1073,9 @@ async fn run_harness(
         ready_obj["kubelet_url"] = serde_json::json!(rig.kubelet_url);
         ready_obj["kubelet_node"] = serde_json::json!(args.kubelet_node_name);
         ready_obj["kubelet_log_dir"] = serde_json::json!(rig.log_root.display().to_string());
+        if !args.pod_backend_ports.is_empty() {
+            ready_obj["pod_backend_ports"] = serde_json::json!(args.pod_backend_ports);
+        }
     }
     let mut out = io::stdout().lock();
     writeln!(out, "READY {ready_obj}").map_err(|e| format!("write stdout: {e}"))?;
