@@ -81,6 +81,6 @@ pub use source::{
 };
 pub use target::{
     Applied, ApplyOutcome, DeletePin, IMMUTABLE_FIELD_DIAGNOSTICS, TargetClient,
-    crd_is_established, is_immutable_field_rejection,
+    crd_is_established, is_immutable_field_rejection, is_immutable_field_rejection_for,
 };
 pub use verify::{ObjectDiff, ObjectDiffKind, VerifyReport, verify_mirror};

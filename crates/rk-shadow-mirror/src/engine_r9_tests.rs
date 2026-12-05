@@ -27,7 +27,7 @@ fn ns_gvr() -> GroupVersionResource {
     GroupVersionResource::core_v1("namespaces")
 }
 
-fn cm_res() -> DiscoveredResource {
+pub(super) fn cm_res() -> DiscoveredResource {
     DiscoveredResource {
         gvr: GroupVersionResource::core_v1("configmaps"),
         kind: "ConfigMap".to_owned(),
@@ -37,7 +37,7 @@ fn cm_res() -> DiscoveredResource {
     }
 }
 
-async fn create_default_ns(cluster: &Cluster) {
+pub(super) async fn create_default_ns(cluster: &Cluster) {
     let _ = create(
         &cluster.admin,
         ns_gvr(),
@@ -47,7 +47,7 @@ async fn create_default_ns(cluster: &Cluster) {
     .await;
 }
 
-fn widget(name: &str) -> Value {
+pub(super) fn widget(name: &str) -> Value {
     json!({
         "apiVersion": "w.example.io/v1",
         "kind": "Widget",
@@ -74,7 +74,7 @@ fn owned_cm(name: &str, owner_name: &str, owner_uid: &str) -> Value {
     })
 }
 
-fn cm_owner_uids(cm: &Value) -> Vec<String> {
+pub(super) fn cm_owner_uids(cm: &Value) -> Vec<String> {
     cm.pointer("/metadata/ownerReferences")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -85,7 +85,7 @@ fn cm_owner_uids(cm: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn seed_crd_widget_and_owned_cm(
+pub(super) async fn seed_crd_widget_and_owned_cm(
     source: &Cluster,
     target: &Cluster,
     ctx: &super::MirrorContext,

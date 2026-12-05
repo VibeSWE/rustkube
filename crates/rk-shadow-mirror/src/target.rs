@@ -314,7 +314,13 @@ impl TargetClient {
 
         let (mut outcome, current) = match pin {
             ApplyPin::Unpinned { prefer_update } => {
-                let existing = if prefer_update {
+                // R10 P1-4: Pod CREATE rejects non-empty
+                // `spec.ephemeralContainers` with `422` before checking `409
+                // AlreadyExists`, so force GET-first reconciliation even on
+                // bootstrap / full relist (`prefer_update == false`).
+                let get_first =
+                    prefer_update || (is_core_pod(res) && has_ephemeral_containers(desired));
+                let existing = if get_first {
                     self.get_json_optional(&obj_ref).await?
                 } else {
                     None
@@ -464,10 +470,15 @@ impl TargetClient {
             }
             // Fallback for target objects without incarnation tracking: ONLY
             // a `422 Invalid` that explicitly reports an immutable-field
-            // violation means source replaced the object (R2 P1-7). Any
-            // other validation error is returned WITHOUT touching the
-            // existing target object.
-            Err(err) if legacy && err.client_error().is_some_and(is_immutable_field_rejection) => {
+            // violation for `res` means source replaced the object (R2 P1-7,
+            // R10 P1-5). Any other validation error is returned WITHOUT
+            // touching the existing target object.
+            Err(err)
+                if legacy
+                    && err
+                        .client_error()
+                        .is_some_and(|e| is_immutable_field_rejection_for(res, e)) =>
+            {
                 if res.is_crd() {
                     // R4 P1-2: a legacy CRD is NEVER replaced here (that
                     // would skip stopping its CR watcher and draining its
@@ -1002,6 +1013,26 @@ fn is_core_pod(res: &DiscoveredResource) -> bool {
     res.gvr.group.is_empty() && res.gvr.resource == "pods"
 }
 
+/// `true` for the core `v1` `nodes` collection.
+fn is_core_node(res: &DiscoveredResource) -> bool {
+    res.gvr.group.is_empty() && res.gvr.resource == "nodes"
+}
+
+/// `true` for the core `v1` `persistentvolumeclaims` collection.
+fn is_core_pvc(res: &DiscoveredResource) -> bool {
+    res.gvr.group.is_empty() && res.gvr.resource == "persistentvolumeclaims"
+}
+
+/// `true` for the core `v1` `services` collection.
+fn is_core_service(res: &DiscoveredResource) -> bool {
+    res.gvr.group.is_empty() && res.gvr.resource == "services"
+}
+
+/// `true` for the `scheduling.k8s.io` `priorityclasses` collection.
+fn is_priority_class(res: &DiscoveredResource) -> bool {
+    res.gvr.group == "scheduling.k8s.io" && res.gvr.resource == "priorityclasses"
+}
+
 /// `true` when a Pod body carries a non-empty `spec.ephemeralContainers`.
 fn has_ephemeral_containers(pod: &Value) -> bool {
     pod.pointer("/spec/ephemeralContainers")
@@ -1022,14 +1053,19 @@ fn ephemeral_pod_not_recreatable(obj_ref: &ObjectRef, err: Option<&MirrorError>)
     ))
 }
 
-/// `true` only for a `422 Invalid` whose STRUCTURED Status reports an
-/// immutable-field violation (R3 P1-8, R4 P1-7, R5 P1-2, R6 P1-1):
-/// `details.causes[]` must be NON-EMPTY and EVERY cause must have reason
-/// `FieldValueInvalid` or `FieldValueForbidden` and a message whose
-/// diagnostic — after stripping ONLY the standard Kubernetes validation
-/// prefixes (a leading object-name prefix, a field path, and the
+/// `true` only for a `422 Invalid` whose STRUCTURED Status reports a generic
+/// (resource-independent) immutable-field violation (R3 P1-8, R4 P1-7, R5
+/// P1-2, R6 P1-1, R10 P1-5): `details.causes[]` must be NON-EMPTY and EVERY
+/// cause must have reason `FieldValueInvalid` or `FieldValueForbidden` and a
+/// message whose diagnostic — after stripping ONLY the standard Kubernetes
+/// validation prefixes (a leading object-name prefix, a field path, and the
 /// `Forbidden: ` / `Invalid value: <value>: ` error-type prefix) — is
 /// EXACTLY one of [`IMMUTABLE_FIELD_DIAGNOSTICS`].
+///
+/// Resource-specific diagnostics (Pod, Node, PriorityClass, PVC, Service) are
+/// NOT matched here; use [`is_immutable_field_rejection_for`] with the target
+/// [`DiscoveredResource`] so custom-resource CEL transition rules with generic
+/// wording can never trigger delete-and-recreate (R10 P1-5).
 ///
 /// * There is no substring matching (R6 P1-1): an arbitrary CEL /
 ///   validation message that merely mentions `immutable` (e.g. `replicas
@@ -1047,6 +1083,20 @@ fn ephemeral_pod_not_recreatable(obj_ref: &ObjectRef, err: Option<&MirrorError>)
 /// object named `a` must not corrupt `field is immutable`).
 #[must_use]
 pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
+    is_immutable_field_rejection_inner(None, err)
+}
+
+/// [`is_immutable_field_rejection`] scoped to `res` (R10 P1-5): in addition
+/// to the generic diagnostics in [`IMMUTABLE_FIELD_DIAGNOSTICS`], accepts
+/// resource-specific update-immutability diagnostics (Pod, Node,
+/// PriorityClass, PVC, Service) ONLY when `res` is that exact built-in
+/// resource AND the cause's field path matches the validator's expected field.
+#[must_use]
+pub fn is_immutable_field_rejection_for(res: &DiscoveredResource, err: &ClientError) -> bool {
+    is_immutable_field_rejection_inner(Some(res), err)
+}
+
+fn is_immutable_field_rejection_inner(res: Option<&DiscoveredResource>, err: &ClientError) -> bool {
     if !err.is_invalid() {
         return false;
     }
@@ -1064,25 +1114,147 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
             matches!(
                 c.reason.as_str(),
                 "FieldValueInvalid" | "FieldValueForbidden"
-            ) && cause_is_immutable(&c.message, object_name)
+            ) && cause_is_immutable(res, c, object_name)
         })
 }
 
-/// One cause message reports a known immutable-field diagnostic: its
+/// One cause reports a known immutable-field diagnostic: its
 /// [`cause_diagnostic`] detail is EXACTLY one of
-/// [`IMMUTABLE_FIELD_DIAGNOSTICS`] (or the parameterized scheduling-gate
-/// diagnostic, [`is_added_scheduling_gate`]). An `Invalid value: ` cause
-/// whose value was OMITTED (`field.Invalid(path, omitValue, detail)`, e.g.
-/// node-affinity mutations of a gated Pod) carries the detail directly
-/// after the prefix, so that exact text is checked too (R9 P1-5).
-fn cause_is_immutable(message: &str, object_name: &str) -> bool {
-    let known = |d: &str| IMMUTABLE_FIELD_DIAGNOSTICS.contains(&d) || is_added_scheduling_gate(d);
-    if cause_diagnostic(message, object_name).is_some_and(known) {
+/// [`IMMUTABLE_FIELD_DIAGNOSTICS`] or a resource-and-field-scoped diagnostic
+/// for `res` (R10 P1-5). An `Invalid value: ` cause whose value was OMITTED
+/// (`field.Invalid(path, omitValue, detail)`, e.g. node-affinity mutations of
+/// a gated Pod) carries the detail directly after the prefix, so that exact
+/// text is checked too (R9 P1-5).
+fn cause_is_immutable(
+    res: Option<&DiscoveredResource>,
+    cause: &rk_api_meta::StatusCause,
+    object_name: &str,
+) -> bool {
+    let field = cause_field(cause, object_name);
+    let known = |d: &str| {
+        IMMUTABLE_FIELD_DIAGNOSTICS.contains(&d)
+            || res.is_some_and(|r| resource_specific_immutable_diagnostic(r, field, d))
+    };
+    if cause_diagnostic(&cause.message, object_name).is_some_and(known) {
         return true;
     }
-    let text = strip_field_path(strip_name_prefix(message.trim(), object_name).trim());
+    let text = strip_field_path(strip_name_prefix(cause.message.trim(), object_name).trim());
     text.strip_prefix("Invalid value: ")
         .is_some_and(|omitted| known(omitted.trim()))
+}
+
+/// Extracts the cause's field path: `cause.field` when populated (real
+/// Kubernetes / `rk-apiserver` `StatusCause`), otherwise a leading
+/// `<field>: ` prefix parsed from `cause.message` if present.
+fn cause_field<'a>(cause: &'a rk_api_meta::StatusCause, object_name: &str) -> &'a str {
+    let f = cause.field.trim();
+    if !f.is_empty() {
+        return f;
+    }
+    let text = strip_name_prefix(cause.message.trim(), object_name).trim();
+    if let Some((head, _rest)) = text.split_once(": ") {
+        if is_field_path(head) {
+            return head;
+        }
+    }
+    ""
+}
+
+/// Resource- and field-scoped immutable-field diagnostics (R8 P1-5, R9 P1-5,
+/// R10 P1-5). Scoping every resource-specific message to its exact built-in
+/// resource and validator field path ensures a custom-resource CEL transition
+/// rule with generic wording (e.g. `must be less than or equal to previous
+/// value`, `may not be updated`) can never trigger delete-and-recreate.
+fn resource_specific_immutable_diagnostic(
+    res: &DiscoveredResource,
+    field: &str,
+    detail: &str,
+) -> bool {
+    if is_core_pod(res) {
+        return pod_immutable_diagnostic(field, detail);
+    }
+    if is_core_node(res) {
+        return node_immutable_diagnostic(field, detail);
+    }
+    if is_core_pvc(res) {
+        return field == "spec"
+            && detail
+                == "spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims";
+    }
+    if is_core_service(res) {
+        return service_immutable_diagnostic(field, detail);
+    }
+    if is_priority_class(res) {
+        return field == "value" && detail == "may not be changed in an update.";
+    }
+    false
+}
+
+/// Pod-only update-immutability diagnostics (`ValidatePodUpdate`, R9 P1-5,
+/// R10 P1-5), each restricted to its validator field path.
+const POD_UPDATE_SPEC_DIAGNOSTIC: &str = "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)";
+
+fn pod_immutable_diagnostic(field: &str, detail: &str) -> bool {
+    match detail {
+        POD_UPDATE_SPEC_DIAGNOSTIC => field == "spec",
+        "pod updates may not add or remove containers" => {
+            matches!(field, "spec.containers" | "spec.initContainers")
+        }
+        "must be less than or equal to previous value"
+        | "must not update from a positive integer to nil value" => {
+            field == "spec.activeDeadlineSeconds"
+        }
+        "existing toleration can not be modified except its tolerationSeconds" => {
+            field == "spec.tolerations"
+        }
+        "only additions to spec.nodeSelector are allowed (no mutations or deletions)" => {
+            field == "spec.nodeSelector"
+        }
+        "no additions/deletions to non-empty NodeSelectorTerms list are allowed"
+        | "only additions are allowed (no mutations or deletions)" => {
+            field.starts_with("spec.affinity.")
+        }
+        "may not remove or update AppArmor annotations"
+        | "may not add AppArmor annotations"
+        | "may not remove or update mirror pod annotation"
+        | "may not add mirror pod annotation" => {
+            field == "metadata.annotations" || field.starts_with("metadata.annotations[")
+        }
+        _ => {
+            is_added_scheduling_gate(detail)
+                && (field == "spec.schedulingGates" || field.starts_with("spec.schedulingGates["))
+        }
+    }
+}
+
+/// Node-only update-immutability diagnostics (`ValidateNodeUpdate`, R8 P1-5,
+/// R10 P1-5).
+fn node_immutable_diagnostic(field: &str, detail: &str) -> bool {
+    match detail {
+        "node updates may not change podCIDR except from \"\" to valid" => {
+            matches!(field, "spec.podCIDRs" | "spec.podCIDR")
+        }
+        "field cannot be modified once set" | "field cannot be cleared once set" => {
+            field == "spec.providerID"
+        }
+        "may not be updated" => field == "spec.externalID",
+        _ => false,
+    }
+}
+
+/// Service-only set-once primary IP / IP-family diagnostics (R8 P1-5, R10 P1-5).
+fn service_immutable_diagnostic(field: &str, detail: &str) -> bool {
+    match detail {
+        "primary clusterIP can not be unset" => {
+            field == "spec.clusterIP"
+                || field == "spec.clusterIPs"
+                || field.starts_with("spec.clusterIPs[")
+        }
+        "primary ipFamily can not be unset" => {
+            field == "spec.ipFamilies" || field.starts_with("spec.ipFamilies[")
+        }
+        _ => false,
+    }
 }
 
 /// R9 P1-5: `validateOnlyDeletedSchedulingGates` — `only deletion is
@@ -1096,25 +1268,12 @@ fn is_added_scheduling_gate(detail: &str) -> bool {
         .is_some_and(|gate| !gate.is_empty() && !gate.contains('\''))
 }
 
-/// The complete, known Kubernetes immutable-field diagnostics (the detail
-/// text of a `field.Invalid` / `field.Forbidden` error), compared by EXACT
-/// equality after prefix stripping and trimming (R6 P1-1).
-///
-/// R8 P1-5: audited against every RustKube validator `rk-apiserver` serves
-/// (`crates/rk-apiserver/src`, `rk-api-core`, `rk-api-scheduling`,
-/// `rk-api-rbac`, `rk-api-events`, `rk-api-meta`): each set-once /
-/// immutable-after-creation diagnostic they emit is listed here, so a
-/// legacy target object diverging in such a field converges (delete +
-/// recreate) instead of looping on `422`.
-///
-/// R9 P1-5: every `forbidden` / `invalid` branch of `rk-api-core`'s
-/// `validate_pod_update` (container count, `activeDeadlineSeconds`,
-/// tolerations, scheduling gates, gated `nodeSelector` / node affinity,
-/// mirror-pod / AppArmor annotations) is listed — the parameterized
-/// scheduling-gate diagnostic is matched by [`is_added_scheduling_gate`].
-/// A desired Pod carrying `spec.ephemeralContainers` is never replaced
-/// (CREATE rejects them, R9 P1-4).
-pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 27] = [
+/// Generic (resource-independent) Kubernetes immutable-field diagnostics
+/// compared by EXACT equality after prefix stripping and trimming (R6 P1-1,
+/// R10 P1-5). Resource-specific diagnostics (Pod, Node, PriorityClass, PVC,
+/// Service) are scoped to their exact built-in resource and field path in
+/// [`is_immutable_field_rejection_for`].
+pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 7] = [
     // apimachinery `validation.FieldImmutableErrorMsg`.
     "field is immutable",
     // Immutable ConfigMaps / Secrets.
@@ -1126,33 +1285,6 @@ pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 27] = [
     "may not be changed once set",
     "cannot be changed",
     "may not be changed",
-    // R8 P1-5: PersistentVolumeClaim (`rk-apiserver` `kind.rs`
-    // `ValidatePersistentVolumeClaimUpdate`).
-    "spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims",
-    // Pod spec (`ValidatePodUpdate`) and its tolerations.
-    "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)",
-    "existing toleration can not be modified except its tolerationSeconds",
-    // R9 P1-5: the rest of `validate_pod_update` (`ValidatePodUpdate`).
-    "pod updates may not add or remove containers",
-    "must be less than or equal to previous value",
-    "must not update from a positive integer to nil value",
-    "only additions to spec.nodeSelector are allowed (no mutations or deletions)",
-    "no additions/deletions to non-empty NodeSelectorTerms list are allowed",
-    "only additions are allowed (no mutations or deletions)",
-    "may not remove or update AppArmor annotations",
-    "may not add AppArmor annotations",
-    "may not remove or update mirror pod annotation",
-    "may not add mirror pod annotation",
-    // PriorityClass `value`.
-    "may not be changed in an update.",
-    // Node `podCIDRs` / `providerID` / `externalID`.
-    "node updates may not change podCIDR except from \"\" to valid",
-    "field cannot be modified once set",
-    "field cannot be cleared once set",
-    "may not be updated",
-    // Service primary `clusterIP` / `ipFamily` (set-once).
-    "primary clusterIP can not be unset",
-    "primary ipFamily can not be unset",
 ];
 
 /// The diagnostic detail of one cause `message`: strips (in order) a
@@ -1618,60 +1750,157 @@ mod tests {
         }
     }
 
-    /// R8 P1-5: every set-once / immutable diagnostic RustKube's own
-    /// validators emit (rendered with their real field paths and error-type
-    /// prefixes) is an immutable-field rejection.
+    fn test_resource(
+        group: &str,
+        version: &str,
+        resource: &str,
+        kind: &str,
+    ) -> crate::discovery::DiscoveredResource {
+        crate::discovery::DiscoveredResource {
+            gvr: rk_client_api::GroupVersionResource::new(group, version, resource),
+            kind: kind.to_owned(),
+            namespaced: true,
+            has_status: false,
+            has_finalize: false,
+        }
+    }
+
+    fn invalid_with_fields(
+        name: &str,
+        message: &str,
+        causes: &[(&str, &str, &str)],
+    ) -> ClientError {
+        let details = StatusDetails {
+            name: name.to_owned(),
+            causes: causes
+                .iter()
+                .map(|(reason, field, msg)| StatusCause {
+                    reason: (*reason).to_owned(),
+                    message: (*msg).to_owned(),
+                    field: (*field).to_owned(),
+                })
+                .collect(),
+            ..StatusDetails::default()
+        };
+        ClientError::from_status(Status {
+            status: "Failure".to_owned(),
+            reason: "Invalid".to_owned(),
+            code: 422,
+            message: message.to_owned(),
+            details: Some(Box::new(details)),
+            ..Status::default()
+        })
+    }
+
+    /// R8 P1-5 & R10 P1-5: every set-once / immutable diagnostic RustKube's
+    /// own validators emit is classified ONLY for its exact built-in resource
+    /// AND expected field path — never on a custom resource, never without a
+    /// resource, and never on an unrelated field path.
     #[test]
     fn r8_p1_5_rustkube_immutable_diagnostics_are_classified() {
-        for (reason, message) in [
+        use crate::target::is_immutable_field_rejection_for;
+
+        let pvc = test_resource("", "v1", "persistentvolumeclaims", "PersistentVolumeClaim");
+        let pod = test_resource("", "v1", "pods", "Pod");
+        let pc = test_resource(
+            "scheduling.k8s.io",
+            "v1",
+            "priorityclasses",
+            "PriorityClass",
+        );
+        let node = test_resource("", "v1", "nodes", "Node");
+        let svc = test_resource("", "v1", "services", "Service");
+        let cr = test_resource("example.io", "v1", "widgets", "Widget");
+
+        for (res, reason, field, message) in [
             (
+                &pvc,
                 "FieldValueForbidden",
-                "spec: Forbidden: spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims",
+                "spec",
+                "Forbidden: spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims",
             ),
             (
+                &pod,
                 "FieldValueForbidden",
-                "spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)",
+                "spec",
+                "Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)",
             ),
             (
+                &pod,
                 "FieldValueForbidden",
-                "spec.tolerations: Forbidden: existing toleration can not be modified except its tolerationSeconds",
+                "spec.tolerations",
+                "Forbidden: existing toleration can not be modified except its tolerationSeconds",
             ),
             (
+                &pc,
                 "FieldValueForbidden",
-                "value: Forbidden: may not be changed in an update.",
+                "value",
+                "Forbidden: may not be changed in an update.",
             ),
             (
+                &node,
                 "FieldValueForbidden",
-                "spec.podCIDRs: Forbidden: node updates may not change podCIDR except from \"\" to valid",
+                "spec.podCIDRs",
+                "Forbidden: node updates may not change podCIDR except from \"\" to valid",
             ),
             (
+                &node,
                 "FieldValueInvalid",
-                "spec.providerID: Invalid value: null: field cannot be modified once set",
+                "spec.providerID",
+                "Invalid value: null: field cannot be modified once set",
             ),
             (
+                &node,
                 "FieldValueInvalid",
-                "spec.providerID: Invalid value: null: field cannot be cleared once set",
+                "spec.providerID",
+                "Invalid value: null: field cannot be cleared once set",
             ),
             (
+                &node,
                 "FieldValueForbidden",
-                "spec.externalID: Forbidden: may not be updated",
+                "spec.externalID",
+                "Forbidden: may not be updated",
             ),
             (
+                &svc,
                 "FieldValueInvalid",
-                "spec.clusterIPs[0]: Invalid value: []string{}: primary clusterIP can not be unset",
+                "spec.clusterIPs[0]",
+                "Invalid value: []string{}: primary clusterIP can not be unset",
             ),
             (
+                &svc,
                 "FieldValueInvalid",
-                "spec.ipFamilies[0]: Invalid value: []string{}: primary ipFamily can not be unset",
+                "spec.ipFamilies[0]",
+                "Invalid value: []string{}: primary ipFamily can not be unset",
             ),
         ] {
+            let err = invalid_with_fields(
+                "cfg",
+                "Object \"cfg\" is invalid",
+                &[(reason, field, message)],
+            );
             assert!(
-                is_immutable_field_rejection(&invalid(
-                    "cfg",
-                    "Widget \"cfg\" is invalid",
-                    &[(reason, message)],
-                )),
-                "{reason}: {message}"
+                is_immutable_field_rejection_for(res, &err),
+                "{} {field}: {message}",
+                res.gvr
+            );
+            assert!(
+                !is_immutable_field_rejection(&err),
+                "resource-specific diagnostic must not match resource-agnostic check: {field}: {message}"
+            );
+            assert!(
+                !is_immutable_field_rejection_for(&cr, &err),
+                "resource-specific diagnostic must never match a CRD: {field}: {message}"
+            );
+            let wrong_field = invalid_with_fields(
+                "cfg",
+                "Object \"cfg\" is invalid",
+                &[(reason, "spec.unrelatedField", message)],
+            );
+            assert!(
+                !is_immutable_field_rejection_for(res, &wrong_field),
+                "wrong field must not match for {}: {message}",
+                res.gvr
             );
         }
     }
@@ -1744,6 +1973,11 @@ mod tests {
         use rk_api_meta::GroupResource;
         use rk_client_api::ClientError;
 
+        use crate::target::is_immutable_field_rejection_for;
+
+        let pod_res = test_resource("", "v1", "pods", "Pod");
+        let cr_res = test_resource("example.io", "v1", "widgets", "Widget");
+
         for (want, mut old, mut new) in cases {
             apply_defaults_pod(&mut old);
             apply_defaults_pod(&mut new);
@@ -1761,16 +1995,25 @@ mod tests {
             );
             let err = ClientError::from_status(status);
             assert!(
-                is_immutable_field_rejection(&err),
-                "{want}: real 422 not classified: {errs:?}"
+                is_immutable_field_rejection_for(&pod_res, &err),
+                "{want}: real Pod 422 not classified: {errs:?}"
+            );
+            assert!(
+                !is_immutable_field_rejection(&err),
+                "{want}: Pod-only diagnostic must not match resource-agnostic check"
+            );
+            assert!(
+                !is_immutable_field_rejection_for(&cr_res, &err),
+                "{want}: Pod-only diagnostic must never match a custom resource"
             );
         }
     }
 
-    /// R9 P1-5: EVERY update-only `forbidden` / `invalid` branch of the real
-    /// `rk-api-core` `validate_pod_update` — driven through the validator
-    /// itself and rendered into the `422` Status `rk-apiserver` returns —
-    /// is classified as an immutable-field rejection.
+    /// R9 P1-5 & R10 P1-5: EVERY update-only `forbidden` / `invalid` branch of
+    /// the real `rk-api-core` `validate_pod_update` — driven through the
+    /// validator itself and rendered into the `422` Status `rk-apiserver`
+    /// returns — is classified for core Pods ONLY (never for custom resources)
+    /// and ONLY on its expected field path.
     #[test]
     fn r9_p1_5_every_pod_update_immutability_diagnostic_is_classified() {
         use std::collections::BTreeMap;
@@ -1880,14 +2123,62 @@ mod tests {
         ));
         let mut node_new = test_pod_base();
         node_new.spec.node_name = "node-2".to_owned();
-        let generic = super::IMMUTABLE_FIELD_DIAGNOSTICS
-            .iter()
-            .copied()
-            .find(|d| d.starts_with("pod updates may not change fields"))
-            .expect("generic Pod spec diagnostic listed");
-        cases.push((generic, test_pod_base(), node_new));
+        cases.push((super::POD_UPDATE_SPEC_DIAGNOSTIC, test_pod_base(), node_new));
 
         assert_pod_update_classified(cases);
+    }
+
+    /// R10 P1-5: even on a core Pod, every Pod-specific diagnostic is rejected
+    /// when reported on an unexpected field path.
+    #[test]
+    fn r10_p1_5_pod_diagnostics_require_expected_field_paths() {
+        use crate::target::is_immutable_field_rejection_for;
+
+        let pod_res = test_resource("", "v1", "pods", "Pod");
+        for (reason, bad_field, message) in [
+            (
+                "FieldValueInvalid",
+                "spec.terminationGracePeriodSeconds",
+                "Invalid value: 20: must be less than or equal to previous value",
+            ),
+            (
+                "FieldValueInvalid",
+                "spec.terminationGracePeriodSeconds",
+                "Invalid value: null: must not update from a positive integer to nil value",
+            ),
+            (
+                "FieldValueInvalid",
+                "spec.volumes",
+                "Invalid value: only additions are allowed (no mutations or deletions)",
+            ),
+            (
+                "FieldValueInvalid",
+                "metadata.labels",
+                "Invalid value: {}: only additions to spec.nodeSelector are allowed (no mutations or deletions)",
+            ),
+            (
+                "FieldValueForbidden",
+                "spec.volumes[0].name",
+                "Forbidden: only deletion is allowed, but found new scheduling gate 'example.com/g'",
+            ),
+            (
+                "FieldValueForbidden",
+                "metadata.labels[a]",
+                "Forbidden: may not add AppArmor annotations",
+            ),
+            (
+                "FieldValueForbidden",
+                "spec.ephemeralContainers",
+                "Forbidden: pod updates may not add or remove containers",
+            ),
+        ] {
+            let err =
+                invalid_with_fields("p", "Pod \"p\" is invalid", &[(reason, bad_field, message)]);
+            assert!(
+                !is_immutable_field_rejection_for(&pod_res, &err),
+                "unexpected field {bad_field} must not match: {message}"
+            );
+        }
     }
 
     /// The parameterized scheduling-gate diagnostic is matched exactly:

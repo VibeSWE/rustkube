@@ -62,6 +62,7 @@ use tokio::time::Instant;
 
 struct TestCluster {
     _server: ServerHandle,
+    pipeline: Arc<ApiPipeline<MvccCacher>>,
     url: String,
     admin: RemoteClient,
 }
@@ -86,7 +87,7 @@ impl TestCluster {
     async fn start_bare() -> Self {
         let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()).with_crds());
         let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
-        let server = ApiServer::new(pipeline)
+        let server = ApiServer::new(Arc::clone(&pipeline))
             .with_bookmark_interval(Duration::from_millis(250))
             .bind(addr)
             .await
@@ -98,9 +99,72 @@ impl TestCluster {
         let admin = RemoteClient::from_config(cfg).expect("admin client");
         Self {
             _server: server,
+            pipeline,
             url,
             admin,
         }
+    }
+
+    /// Seeds a real Pod carrying non-empty `spec.ephemeralContainers` directly
+    /// into storage (simulating an ephemeral container added via the
+    /// `/ephemeralcontainers` subresource, since Pod `CREATE` rejects them).
+    async fn seed_pod_with_ephemeral_container(
+        &self,
+        name: &str,
+        uid: &str,
+        restart_policy: &str,
+        source_uid: Option<&str>,
+        eph_name: &str,
+    ) -> Value {
+        {
+            let mut pod = rk_api_core::Pod::default();
+            pod.metadata.name = name.to_owned();
+            pod.metadata.namespace = "default".to_owned();
+            pod.metadata.uid = uid.to_owned();
+            if let Some(src) = source_uid {
+                pod.metadata.annotations = Some(std::collections::BTreeMap::from([(
+                    rk_shadow_mirror::SOURCE_UID_ANNOTATION.to_owned(),
+                    src.to_owned(),
+                )]));
+            }
+            pod.spec.restart_policy = restart_policy.to_owned();
+            pod.spec.containers = Some(vec![rk_api_core::core_v1::Container {
+                name: "c1".to_owned(),
+                image: "busybox:1.36".to_owned(),
+                ..rk_api_core::core_v1::Container::default()
+            }]);
+            pod.spec.ephemeral_containers = vec![rk_api_core::core_v1::EphemeralContainer {
+                ephemeral_container_common: rk_api_core::core_v1::EphemeralContainerCommon {
+                    name: eph_name.to_owned(),
+                    image: "busybox:1.36".to_owned(),
+                    ..rk_api_core::core_v1::EphemeralContainerCommon::default()
+                },
+                target_container_name: String::new(),
+            }];
+            rk_api_core::defaults::apply_defaults_pod(&mut pod);
+            <rk_api_core::Pod as rk_apiserver::ApiKind>::stamp_type_meta(&mut pod);
+            let mut buf = Vec::new();
+            <rk_api_core::Pod as rk_apiserver::ApiKind>::encode_for_storage(&mut pod, &mut buf)
+                .expect("encode pod for storage");
+            let key = <rk_api_core::Pod as rk_apiserver::ApiKind>::DEF.key("default", name);
+            let _ = self
+                .pipeline
+                .store()
+                .txn_sync(rk_store_api::TxnRequest {
+                    key: Bytes::from(key),
+                    expect: rk_store_api::ExpectRev::Any,
+                    op: rk_store_api::WriteOp::Put {
+                        value: Bytes::from(buf),
+                        ttl_secs: None,
+                        rv_offset: None,
+                    },
+                    return_flags: rk_store_api::TxnReturnFlags::default(),
+                })
+                .expect("seed pod in store");
+        }
+        self.get_json(GroupVersionResource::core_v1("pods"), Some("default"), name)
+            .await
+            .expect("seeded pod readable via API")
     }
 
     async fn create_json(
@@ -7108,8 +7172,15 @@ async fn r8_p1_5_legacy_pvc_access_modes_change_converges_by_replacement() {
         .await
         .expect_err("accessModes are immutable");
     assert!(err.is_invalid(), "{err}");
+    let pvc_res = rk_shadow_mirror::DiscoveredResource {
+        gvr: pvc_gvr.clone(),
+        kind: "PersistentVolumeClaim".to_owned(),
+        namespaced: true,
+        has_status: true,
+        has_finalize: false,
+    };
     assert!(
-        rk_shadow_mirror::is_immutable_field_rejection(&err),
+        rk_shadow_mirror::is_immutable_field_rejection_for(&pvc_res, &err),
         "rk-apiserver's PVC immutable diagnostic must be classified: {err}"
     );
 
@@ -7467,7 +7538,7 @@ async fn r9_p1_4_ephemeral_containers_pod_preserves_existing_target_pod() {
         .expect_err("real rk-apiserver rejects immutable Pod update");
     assert!(probe_err.is_invalid(), "{probe_err}");
     assert!(
-        rk_shadow_mirror::is_immutable_field_rejection(&probe_err),
+        rk_shadow_mirror::is_immutable_field_rejection_for(&pod_res, &probe_err),
         "real Pod 422 is classified as immutable: {probe_err}"
     );
 
@@ -7635,8 +7706,15 @@ async fn r9_p1_5_legacy_pod_container_count_change_converges_by_replacement() {
             .contains("pod updates may not add or remove containers"),
         "expected container-count diagnostic, got: {err}"
     );
+    let pod_res = rk_shadow_mirror::DiscoveredResource {
+        gvr: pod_gvr.clone(),
+        kind: "Pod".to_owned(),
+        namespaced: true,
+        has_status: true,
+        has_finalize: false,
+    };
     assert!(
-        rk_shadow_mirror::is_immutable_field_rejection(&err),
+        rk_shadow_mirror::is_immutable_field_rejection_for(&pod_res, &err),
         "container-count 422 must be classified as immutable: {err}"
     );
 
@@ -7675,4 +7753,470 @@ async fn r9_p1_5_legacy_pod_container_count_change_converges_by_replacement() {
     .await;
     assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
     proxy.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Astra R9 regression tests fixed in R10 (P1-1, P1-3, P1-4, P1-5; P1-2 and
+// P1-3 relist-restart white-box tests live in `engine_r10_tests.rs`, and
+// P1-5's resource+field diagnostic matrix in `target.rs`)
+// ---------------------------------------------------------------------------
+
+// R10 P1-1 ------------------------------------------------------------------
+
+/// Source CRD `LIST` misses replacement CRD B while target CRD `LIST` finds
+/// predecessor CRD A (with stale instance `a-inst`), and the subsequent source
+/// `GET` returns B (with instance `b-inst`). `reconcile_crds_pass` must return
+/// `Ok(None)` (triggering the bounded relist) instead of `continue`, so CRD B
+/// is mirrored FIRST (tearing down A and draining `a-inst`) before B's
+/// instances are synced — never writing `b-inst` under predecessor A!
+#[tokio::test]
+async fn r10_p1_1_source_list_misses_b_target_has_a_relists_and_replaces_a() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_ns(&target, "default").await;
+
+    let def = simple_crd("r10p11.example.io", "relists", "relist", "Relist");
+    let crd_name = "relists.r10p11.example.io";
+    let gvr = GroupVersionResource::new("r10p11.example.io", "v1", "relists");
+
+    // Target holds predecessor CRD A (annotated with old source UID) + a-inst.
+    let crd_a = target
+        .create_json(
+            crd_gvr_t(),
+            None,
+            &with_source_uid(build_crd_json(&def), "src-predecessor-a"),
+        )
+        .await;
+    let _ = wait_crd_established_on(&target, crd_name).await;
+    let _ = create_eventually(
+        &target,
+        gvr.clone(),
+        Some("default"),
+        &cr_body("r10p11.example.io", "Relist", "a-inst", &json!({})),
+    )
+    .await;
+
+    // Right AFTER the first source CRD LIST returns (empty, missing B), create
+    // source CRD B + `b-inst` BEFORE `reconcile_crds_pass`'s source GET runs.
+    let src_admin = source.admin.clone();
+    let crd_b_body = build_crd_json(&def);
+    let gvr_h = gvr.clone();
+    let src_b_uid = Arc::new(Mutex::new(None::<String>));
+    let src_b_uid_w = Arc::clone(&src_b_uid);
+    let hook: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            let created = admin_create_eventually(&src_admin, crd_gvr_t(), None, &crd_b_body).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if admin_get(&src_admin, crd_gvr_t(), None, crd_name)
+                    .await
+                    .is_some_and(|c| crd_established(&c))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "source CRD B never established");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let _ = admin_create_eventually(
+                &src_admin,
+                gvr_h,
+                Some("default"),
+                &cr_body("r10p11.example.io", "Relist", "b-inst", &json!({})),
+            )
+            .await;
+            *lock(&src_b_uid_w) = Some(uid_of(&created));
+        })
+    });
+    proxy.after_next(Method::GET, CRD_LIST_PATH, hook);
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("--once relists when source GET observes B over target predecessor A");
+
+    assert_eq!(proxy.hooks_fired(), 1, "source CRD LIST hook fired");
+    let src_b_uid = lock(&src_b_uid).clone().expect("source CRD B created");
+    let tgt_now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD B present");
+    assert_ne!(
+        uid_of(&tgt_now),
+        uid_of(&crd_a),
+        "predecessor CRD A must have been replaced by B, never left in place"
+    );
+    assert_eq!(
+        source_uid_tag(&tgt_now).as_deref(),
+        Some(src_b_uid.as_str()),
+        "target CRD must be mirrored from B"
+    );
+    assert!(
+        try_get(&target, gvr.clone(), Some("default"), "b-inst")
+            .await
+            .is_some(),
+        "B's instance b-inst mirrored under B"
+    );
+    assert!(
+        try_get(&target, gvr, Some("default"), "a-inst")
+            .await
+            .is_none(),
+        "predecessor A's instance a-inst drained"
+    );
+    assert_verify_equal(&src, &tgt, "after R10 P1-1 CRD relist").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+}
+
+// R10 P1-3 ------------------------------------------------------------------
+
+/// Live continuous mode: after a CRD, a CR instance, and a ConfigMap owned by
+/// that CR instance are mirrored, the CRD watch is blacked out (`410 Gone`)
+/// while BOTH source and target CRDs finalize. When the `410 Gone` relist runs,
+/// `reconcile_crds_pass` evicts the vanished retained CRD via
+/// `forget_vanished_crd` and routes the dependent repair so the target
+/// ConfigMap drops the dead target CR UID without waiting for periodic
+/// reconcile or manual intervention.
+#[tokio::test]
+async fn r10_p1_3_410_gone_crd_relist_evicts_both_vanished_crd_and_repairs_dependent() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+
+    let def = simple_crd("r10p13.example.io", "vanishes", "vanish", "Vanish");
+    let crd_name = "vanishes.r10p13.example.io";
+    let gvr = GroupVersionResource::new("r10p13.example.io", "v1", "vanishes");
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&def))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let src_cr = create_eventually(
+        &source,
+        gvr.clone(),
+        Some("default"),
+        &cr_body("r10p13.example.io", "Vanish", "v1", &json!({})),
+    )
+    .await;
+    let _ = source
+        .create_json(
+            cm_gvr.clone(),
+            Some("default"),
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "cm-dep",
+                    "namespace": "default",
+                    "ownerReferences": [{
+                        "apiVersion": "r10p13.example.io/v1",
+                        "kind": "Vanish",
+                        "name": "v1",
+                        "uid": uid_of(&src_cr),
+                    }]
+                },
+                "data": {"k": "v"}
+            }),
+        )
+        .await;
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let cfg = MirrorConfig {
+        reconcile_interval: None,
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start mirror");
+
+    // Wait until CR + dependent ConfigMap are mirrored with translated target UID.
+    wait_until(Duration::from_secs(10), || async {
+        let Some(tgt_cr) = try_get(&target, gvr.clone(), Some("default"), "v1").await else {
+            return false;
+        };
+        let Some(tgt_cm) = target
+            .get_json(cm_gvr.clone(), Some("default"), "cm-dep")
+            .await
+        else {
+            return false;
+        };
+        tgt_cm.pointer("/metadata/ownerReferences/0/uid") == Some(&json!(uid_of(&tgt_cr)))
+    })
+    .await;
+
+    // Cut the CRD watch with 410 Gone, then finalize the CRD on BOTH clusters.
+    proxy.set_blackout(CRD_LIST_PATH);
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    target.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+    })
+    .await;
+    proxy.clear_blackout();
+
+    // The 410 Gone CRD relist must evict the vanished CRD's collection
+    // mappings and route a repair to the configmaps watcher so `cm-dep`
+    // strips the dead target CR UID.
+    wait_until(Duration::from_secs(15), || async {
+        target
+            .get_json(cm_gvr.clone(), Some("default"), "cm-dep")
+            .await
+            .is_some_and(|cm| {
+                cm.pointer("/metadata/ownerReferences")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            })
+    })
+    .await;
+
+    assert_verify_equal(&src, &tgt, "after 410 Gone CRD relist eviction").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R10 P1-4 ------------------------------------------------------------------
+
+/// Against real `rk-apiserver` clusters on the default `prefer_update = false`
+/// bootstrap / full-relist path:
+/// 1. When an identical target Pod carrying non-empty `spec.ephemeralContainers`
+///    already exists, `apply_object(..., prefer_update = false, ...)` AND
+///    `MirrorEngine::sync_once()` force GET-first and converge cleanly
+///    (`Unchanged`) without issuing a failing `POST` (`422`) or blocking relist.
+/// 2. When an existing target Pod differs and desired carries non-empty
+///    `spec.ephemeralContainers`, `prefer_update = false` still forces GET-first,
+///    runs `reconcile_existing`, preserves the existing Pod (zero `DELETE` /
+///    `POST`), and returns `MirrorErrorKind::Incomplete` (not `TargetApi` `422`).
+#[tokio::test]
+async fn r10_p1_4_ephemeral_containers_pod_get_first_on_default_prefer_update_false() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_ns(&target, "default").await;
+
+    let pod_gvr = GroupVersionResource::core_v1("pods");
+    let pod_res = rk_shadow_mirror::DiscoveredResource {
+        gvr: pod_gvr.clone(),
+        kind: "Pod".to_owned(),
+        namespaced: true,
+        has_status: true,
+        has_finalize: false,
+    };
+    let tgt = target_client(&tgt_proxy.url);
+    let metrics = Arc::new(rk_shadow_mirror::MirrorMetrics::default());
+
+    // Case 1: identical target Pod already exists with ephemeralContainers.
+    let src_same = source
+        .seed_pod_with_ephemeral_container("eph-same", "src-eph-same", "Always", None, "dbg")
+        .await;
+    let tgt_same = target
+        .seed_pod_with_ephemeral_container(
+            "eph-same",
+            "tgt-eph-same",
+            "Always",
+            Some("src-eph-same"),
+            "dbg",
+        )
+        .await;
+
+    let desired_same = with_source_uid(src_same.clone(), "src-eph-same");
+    let applied = tgt
+        .apply_object(&pod_res, &desired_same, false, &metrics)
+        .await
+        .expect(
+            "prefer_update=false on identical ephemeralContainers Pod must converge via GET-first",
+        );
+    assert_eq!(applied.outcome, rk_shadow_mirror::ApplyOutcome::Unchanged);
+    assert_eq!(applied.target_uid(), uid_of(&tgt_same));
+
+    // Full `--once` bootstrap (default `prefer_update = false`) converges cleanly!
+    let _ = MirrorEngine::new(ro_source(&proxy.url), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("--once bootstrap must not fail 422 on identical ephemeralContainers Pod");
+
+    // Case 2: existing target Pod differs (immutable `restartPolicy` + legacy);
+    // `prefer_update = false` must force GET-first, preserve the Pod (no POST,
+    // no DELETE), and return `MirrorErrorKind::Incomplete`.
+    let tgt_diff = target
+        .seed_pod_with_ephemeral_container("eph-diff", "tgt-eph-diff", "Always", None, "dbg")
+        .await;
+    let mut desired_diff = with_source_uid(src_same, "src-eph-diff");
+    set_nested(&mut desired_diff, "metadata", "name", json!("eph-diff"));
+    set_nested(&mut desired_diff, "spec", "restartPolicy", json!("Never"));
+
+    let err = tgt
+        .apply_object(&pod_res, &desired_diff, false, &metrics)
+        .await
+        .expect_err("divergent ephemeralContainers Pod must return Incomplete");
+    assert_eq!(
+        err.kind(),
+        rk_shadow_mirror::MirrorErrorKind::Incomplete,
+        "must return Incomplete from reconcile_existing, not TargetApi 422 from POST: {err}"
+    );
+    assert!(
+        target_deletes(&tgt_proxy, "/pods/eph-diff").is_empty(),
+        "existing Pod must never be deleted: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+    let preserved = target
+        .get_json(pod_gvr, Some("default"), "eph-diff")
+        .await
+        .expect("divergent target Pod preserved");
+    assert_eq!(uid_of(&preserved), uid_of(&tgt_diff));
+    assert_eq!(
+        preserved.pointer("/metadata/resourceVersion"),
+        tgt_diff.pointer("/metadata/resourceVersion")
+    );
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R10 P1-5 ------------------------------------------------------------------
+
+/// Against a real `rk-apiserver`: a CRD with a CEL transition rule emitting
+/// `"must be less than or equal to previous value"` (even on a field named
+/// `spec.activeDeadlineSeconds`!) MUST NEVER be misclassified as a Pod
+/// immutable-field rejection or trigger delete-and-recreate of a legacy
+/// (unannotated) custom resource.
+#[tokio::test]
+async fn r10_p1_5_crd_cel_transition_rule_never_deletes_legacy_cr() {
+    let target = TestCluster::start().await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&target, "default").await;
+
+    let crd_name = "budgets.r10p15.example.io";
+    let gvr = GroupVersionResource::new("r10p15.example.io", "v1", "budgets");
+    let cr_res = rk_shadow_mirror::DiscoveredResource {
+        gvr: gvr.clone(),
+        kind: "Budget".to_owned(),
+        namespaced: true,
+        has_status: false,
+        has_finalize: false,
+    };
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": crd_name},
+        "spec": {
+            "group": "r10p15.example.io",
+            "scope": "Namespaced",
+            "names": {"plural": "budgets", "singular": "budget", "kind": "Budget"},
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {
+                    "openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {
+                            "spec": {
+                                "type": "object",
+                                "properties": {
+                                    "activeDeadlineSeconds": {
+                                        "type": "integer",
+                                        "x-kubernetes-validations": [{
+                                            "rule": "self <= oldSelf",
+                                            "message": "must be less than or equal to previous value"
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    let _ = target.create_json(crd_gvr_t(), None, &crd).await;
+    let _ = wait_crd_established_on(&target, crd_name).await;
+
+    // Legacy (unannotated) CR on target with activeDeadlineSeconds = 10.
+    let legacy = create_eventually(
+        &target,
+        gvr.clone(),
+        Some("default"),
+        &json!({
+            "apiVersion": "r10p15.example.io/v1",
+            "kind": "Budget",
+            "metadata": {"name": "b1", "namespace": "default"},
+            "spec": {"activeDeadlineSeconds": 10}
+        }),
+    )
+    .await;
+    assert_eq!(source_uid_tag(&legacy), None, "legacy CR");
+
+    // Verify directly that real rk-apiserver rejects raising 10 -> 20 with a
+    // structured 422 carrying `"must be less than or equal to previous value"`.
+    let mut raised = legacy.clone();
+    set_nested(&mut raised, "spec", "activeDeadlineSeconds", json!(20));
+    let probe_err = target
+        .admin
+        .update(
+            &RequestContext::default(),
+            &obj_ref(gvr.clone(), Some("default"), "b1"),
+            EncodedBody::new(
+                ContentFormat::Json,
+                serde_json::to_vec(&raised).expect("enc"),
+            ),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect_err("CEL transition rule rejects raising activeDeadlineSeconds");
+    assert!(probe_err.is_invalid(), "{probe_err}");
+    assert!(
+        probe_err
+            .to_string()
+            .contains("must be less than or equal to previous value"),
+        "expected CEL message, got: {probe_err}"
+    );
+
+    // Apply desired CR with activeDeadlineSeconds = 20: MUST fail with 422
+    // without deleting or recreating the legacy CR!
+    let tgt = target_client(&tgt_proxy.url);
+    let metrics = Arc::new(rk_shadow_mirror::MirrorMetrics::default());
+    let desired = with_source_uid(
+        json!({
+            "apiVersion": "r10p15.example.io/v1",
+            "kind": "Budget",
+            "metadata": {"name": "b1", "namespace": "default"},
+            "spec": {"activeDeadlineSeconds": 20}
+        }),
+        "src-budget-1",
+    );
+    let err = tgt
+        .apply_object(&cr_res, &desired, true, &metrics)
+        .await
+        .expect_err("CRD CEL transition rule must NOT trigger delete-and-recreate");
+    assert!(
+        err.client_error()
+            .is_some_and(rk_client_api::ClientError::is_invalid),
+        "expected 422 TargetApi error, got: {err}"
+    );
+    assert!(
+        target_deletes(&tgt_proxy, "/budgets/b1").is_empty(),
+        "legacy CR must NEVER be deleted: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+    let still = target
+        .get_json(gvr, Some("default"), "b1")
+        .await
+        .expect("legacy CR preserved intact");
+    assert_eq!(uid_of(&still), uid_of(&legacy));
+    assert_eq!(
+        still.pointer("/spec/activeDeadlineSeconds"),
+        Some(&json!(10))
+    );
+    tgt_proxy.shutdown().await;
 }

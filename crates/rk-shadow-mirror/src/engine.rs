@@ -295,6 +295,14 @@ impl CrdIdentities {
         }
     }
 
+    fn get(&self, name: &str) -> Option<CrdIdentity> {
+        self.lock().get(name).cloned()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.lock().keys().cloned().collect()
+    }
+
     fn take(&self, name: &str) -> Option<CrdIdentity> {
         self.lock().remove(name)
     }
@@ -1335,15 +1343,21 @@ async fn reconcile_crds_pass(
             ctx.config.max_objects_per_gvr,
         )
         .await?;
+    let mut tgt_names = BTreeSet::new();
     for tgt_crd in &tgt_listed.items {
         let id = extract_identity(tgt_crd, false)?;
+        tgt_names.insert(id.name.clone());
         if present_names.contains(&id.name) {
             continue;
         }
         let src_ref = id.object_ref(crd_res.gvr.clone());
         if ctx.source.get_json_optional(&src_ref).await?.is_some() {
-            // Still present on source (live or terminating): never force.
-            continue;
+            // R10 P1-1: source LIST missed a live/terminating CRD under this
+            // name while target holds an un-reconciled incarnation (e.g.
+            // predecessor A): restart the bounded relist pass so the current
+            // source CRD is mirrored first rather than writing its instances
+            // under A.
+            return Ok(None);
         }
         match Box::pin(teardown_target_crd(
             ctx,
@@ -1359,6 +1373,23 @@ async fn reconcile_crds_pass(
             // validation from a fresh CRD list pass. R9 P1-2: so does a
             // replacement SOURCE CRD observed after the target vanished.
             TornDown::Replaced | TornDown::SourcePresent(_) => return Ok(None),
+        }
+    }
+
+    // R10 P1-3: any retained CRD incarnation absent from BOTH source and
+    // target lists was finalized on both clusters (e.g. across a `410 Gone`
+    // relist): evict its watcher, CRD + collection mappings, and route
+    // dependent repairs. Restart the relist pass if its source recheck
+    // observes a replacement.
+    for name in ctx.crd_idents.names() {
+        if present_names.contains(&name) || tgt_names.contains(&name) {
+            continue;
+        }
+        if Box::pin(forget_vanished_crd(ctx, crd_res, &name))
+            .await?
+            .is_some()
+        {
+            return Ok(None);
         }
     }
 
@@ -1470,7 +1501,20 @@ async fn apply_crd_with_provenance(
         }
         // The provenance-verified target uid and its source uid annotation.
         let mut expected: Option<(String, Option<String>)> = None;
-        if let Some(existing) = ctx.target.get_json_optional(crd_ref).await? {
+        let existing = ctx.target.get_json_optional(crd_ref).await?;
+        if let Some(retained) = ctx.crd_idents.get(&id.name) {
+            let still_present = existing
+                .as_ref()
+                .is_some_and(|cur| object_uid(cur) == retained.target_uid);
+            if !still_present {
+                // R10 P1-2: the retained target CRD incarnation is proven gone
+                // (404 or different target UID): stop + join its watcher,
+                // evict its CRD & CR collection mappings, and route dependent
+                // repairs BEFORE creating/recording the replacement.
+                evict_vanished_retained_crd(ctx, crd_res, &id.name, &retained).await;
+            }
+        }
+        if let Some(existing) = existing {
             let annotated = source_uid_annotation(&existing);
             let foreign = !src_uid.is_empty() && annotated.is_some_and(|have| have != src_uid);
             let dead = object_is_deleting(&existing) && !id.is_deleting;
@@ -1546,6 +1590,36 @@ async fn apply_crd_with_provenance(
         "target CRD {:?} kept changing during {MAX_CRD_PROVENANCE_ATTEMPTS} provenance validations; apply pending",
         id.name
     )))
+}
+
+/// R10 P1-2: a retained target CRD incarnation is proven gone from target
+/// (target 404 or different target UID): stop + join its collection watcher,
+/// evict its CRD & CR collection mappings from `OwnerTracker`, and route
+/// dependent repairs BEFORE creating/recording a replacement CRD.
+async fn evict_vanished_retained_crd(
+    ctx: &MirrorContext,
+    crd_res: &DiscoveredResource,
+    name: &str,
+    retained: &CrdIdentity,
+) {
+    let gr = retained
+        .cr
+        .as_ref()
+        .map(group_resource)
+        .or_else(|| gr_from_crd_name(name));
+    if let Some(gr) = gr.as_ref() {
+        stop_watcher(ctx, gr).await;
+        ctx.set_cr_terminating(gr, false);
+    }
+    ctx.owners.forget_mapping(&retained.source_uid);
+    forget_removed_crd(
+        ctx,
+        crd_res,
+        name,
+        &retained.target_uid,
+        Some(retained.source_uid.as_str()),
+        gr.as_ref(),
+    );
 }
 
 /// Completes mirroring a terminating source CRD whose target incarnation is
@@ -3565,6 +3639,10 @@ mod r8_tests;
 #[cfg(test)]
 #[path = "engine_r9_tests.rs"]
 mod r9_tests;
+
+#[cfg(test)]
+#[path = "engine_r10_tests.rs"]
+mod r10_tests;
 
 #[cfg(test)]
 mod tests {
