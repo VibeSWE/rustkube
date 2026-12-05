@@ -636,29 +636,46 @@ fn format_hpa_targets(hpa: &HorizontalPodAutoscaler) -> String {
     }
 }
 
+fn fill_hpa_row(hpa: &HorizontalPodAutoscaler, now: i64, row: &mut Row) {
+    let reference = format!(
+        "{}/{}",
+        hpa.spec.scale_target_ref.kind, hpa.spec.scale_target_ref.name
+    );
+    let targets = format_hpa_targets(hpa);
+    let min_pods = hpa
+        .spec
+        .min_replicas
+        .map_or_else(|| "<unset>".to_owned(), |n| n.to_string());
+    row.push_str(&hpa.metadata.name);
+    row.push_str(&reference);
+    row.push_str(&targets);
+    row.push_str(&min_pods);
+    row.push_int(i64::from(hpa.spec.max_replicas));
+    row.push_int(i64::from(hpa.status.current_replicas));
+    row.push_str(&since(&hpa.metadata.creation_timestamp, now));
+}
+
 /// Server-side `Table` for `autoscaling/v1` `HorizontalPodAutoscaler`.
 pub(crate) fn horizontal_pod_autoscaler(
     items: &[HorizontalPodAutoscaler],
     list: Option<&ListMeta>,
     opts: &TableOptions,
 ) -> Result<Table, WireError> {
+    dispatch(items, list, HPA_COLUMNS, opts, fill_hpa_row)
+}
+
+/// Server-side `Table` for `autoscaling/v2` `HorizontalPodAutoscaler`:
+/// renders cells through the `v1` target formatter while retaining the `v2`
+/// object itself in `includeObject=Object` (and clean `v2` metadata in
+/// `includeObject=Metadata`).
+pub(crate) fn horizontal_pod_autoscaler_v2(
+    items: &[crate::kind::types::HorizontalPodAutoscalerV2],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
     dispatch(items, list, HPA_COLUMNS, opts, |hpa, now, row| {
-        let reference = format!(
-            "{}/{}",
-            hpa.spec.scale_target_ref.kind, hpa.spec.scale_target_ref.name
-        );
-        let targets = format_hpa_targets(hpa);
-        let min_pods = hpa
-            .spec
-            .min_replicas
-            .map_or_else(|| "<unset>".to_owned(), |n| n.to_string());
-        row.push_str(&hpa.metadata.name);
-        row.push_str(&reference);
-        row.push_str(&targets);
-        row.push_str(&min_pods);
-        row.push_int(i64::from(hpa.spec.max_replicas));
-        row.push_int(i64::from(hpa.status.current_replicas));
-        row.push_str(&since(&hpa.metadata.creation_timestamp, now));
+        let v1 = crate::hpa::v2_to_v1(hpa);
+        fill_hpa_row(&v1, now, row);
     })
 }
 

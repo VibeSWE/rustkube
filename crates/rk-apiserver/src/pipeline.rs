@@ -139,6 +139,9 @@ pub enum UpdateMode {
     Status,
     /// `namespaces/{name}/finalize` (status preserved, `spec.finalizers` writable).
     Finalize,
+    /// `certificatesigningrequests/{name}/approval` (spec and
+    /// `status.certificate` preserved; `Approved`/`Denied` conditions writable).
+    Approval,
     /// `/scale`: the main strategy; admission already ran on the `Scale`
     /// objects (sub-resource `scale`), so the kind admission is skipped.
     Scale,
@@ -152,6 +155,7 @@ impl UpdateMode {
             Self::Main => "",
             Self::Status => "status",
             Self::Finalize => "finalize",
+            Self::Approval => "approval",
             Self::Scale => "scale",
         }
     }
@@ -389,6 +393,23 @@ pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
     obj.stamp_type_meta();
     let mut out = Vec::with_capacity(512);
     let r = obj.encode_for_storage(&mut out);
+    obj.meta_mut().resource_version = rv;
+    r.map_err(|e| ApiError::internal(format!("encode {}: {e}", K::DEF.resource)))?;
+    Ok(Bytes::from(out))
+}
+
+/// Encodes an updated `obj` for storage given the previous raw stored bytes
+/// `old_raw` and update `mode` (allows cohabiting views like `autoscaling/v1`
+/// HPA to preserve the exact stored `v2` `spec` or `status`).
+pub(crate) fn encode_stored_update<K: ApiKind>(
+    obj: &mut K,
+    old_raw: &[u8],
+    mode: UpdateMode,
+) -> ApiResult<Bytes> {
+    let rv = core::mem::take(&mut obj.meta_mut().resource_version);
+    obj.stamp_type_meta();
+    let mut out = Vec::with_capacity(512);
+    let r = obj.encode_update_for_storage(old_raw, mode, &mut out);
     obj.meta_mut().resource_version = rv;
     r.map_err(|e| ApiError::internal(format!("encode {}: {e}", K::DEF.resource)))?;
     Ok(Bytes::from(out))
@@ -1048,7 +1069,11 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.create_allocated(&a, obj, w)).await
+        let out = Box::pin(self.create_allocated(&a, obj, w)).await?;
+        if !w.dry_run && K::DEF.id.is_admission_config() {
+            Box::pin(self.sync_admission_resource(K::DEF.id)).await?;
+        }
+        Ok(out)
     }
 
     /// CREATE after mutating admission: `BeforeCreate` identity (`uid`,
@@ -1063,11 +1088,14 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
     ) -> ApiResult<K> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
-        self.prepare_create(&mut obj, w.tracking.is_on());
+        self.prepare_create_base(&mut obj, w.identity, w.tracking.is_on());
+        let pre_identity = generated.then(|| obj.clone());
+        self.apply_create_identity(&mut obj);
         let requested = obj.service().is_some().then(|| obj.clone());
         let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
         let (mut renames, mut reallocs) = (0, 0);
         loop {
+            let mut renamed = false;
             match self.store_create(&mut obj, w.dry_run, &plan).await {
                 Ok(Some(out)) => return Ok(out),
                 Ok(None) => {
@@ -1082,14 +1110,21 @@ impl<S: KvStore> ApiPipeline<S> {
                         && renames + 1 < GENERATE_NAME_ATTEMPTS =>
                 {
                     renames += 1;
-                    let base = obj.meta().generate_name.clone();
-                    obj.meta_mut().name = self.generate_name(&base);
+                    renamed = true;
+                    if let Some(base_obj) = &pre_identity {
+                        obj = base_obj.clone();
+                    }
+                    self.apply_create_identity(&mut obj);
                 }
                 Err(e) => return Err(e),
             }
-            // A Service re-allocates from the requested values under its
-            // current name (a new name may change legacy ownership).
-            if let Some(req) = &requested {
+            if renamed {
+                // Re-allocate (Services) and re-validate against the new
+                // generated name and any name-dependent labels (Jobs).
+                plan = self.allocate_and_validate(a, &mut obj, w).await?;
+            } else if let Some(req) = &requested {
+                // A Service re-allocates from the requested values under its
+                // current name (a new name may change legacy ownership).
                 let name = core::mem::take(&mut obj.meta_mut().name);
                 obj = req.clone();
                 obj.meta_mut().name = name;
@@ -1122,11 +1157,10 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(plan)
     }
 
-    /// `rest.BeforeCreate` up to validation: `PrepareForCreate`, system
-    /// fields and the `generateName` name (see [`validate_create`]). The
-    /// managed fields the field manager computed survive (`tracked`); an
-    /// untracked internal create stores none.
-    pub(crate) fn prepare_create<K: ApiKind>(&self, obj: &mut K, tracked: bool) {
+    /// `rest.BeforeCreate` up to name generation: `PrepareForCreate`,
+    /// server-stamped identity fields, system timestamps, `uid` and initial
+    /// `generation`.
+    fn prepare_create_base<K: ApiKind>(&self, obj: &mut K, identity: &Identity, tracked: bool) {
         {
             let m = obj.meta_mut();
             m.deletion_timestamp = None;
@@ -1136,7 +1170,7 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             m.self_link.clear();
         }
-        obj.prepare_for_create();
+        obj.prepare_for_create_with_identity(identity);
         let now = self.now();
         obj.stamp_create_time(now);
         let uid = self.new_uid();
@@ -1146,6 +1180,13 @@ impl<S: KvStore> ApiPipeline<S> {
         if K::DEF.tracks_generation {
             m.generation = 1;
         }
+    }
+
+    /// Generates `metadata.name` (when `generateName` is set) and runs
+    /// [`ApiKind::finish_create_identity`] (name- and uid-dependent labels /
+    /// selectors, e.g. Job `job-name` / `controller-uid`).
+    fn apply_create_identity<K: ApiKind>(&self, obj: &mut K) {
+        let m = obj.meta_mut();
         if m.name.is_empty() && !m.generate_name.is_empty() {
             let base = m.generate_name.clone();
             obj.meta_mut().name = self.generate_name(&base);
@@ -1244,7 +1285,12 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.update_locked(ns, name, obj, mode, w, want, alloc)).await
+        let (out, created) =
+            Box::pin(self.update_locked(ns, name, obj, mode, w, want, alloc)).await?;
+        if !w.dry_run && !created && K::DEF.id.is_admission_config() {
+            Box::pin(self.sync_admission_resource(K::DEF.id)).await?;
+        }
+        Ok((out, created))
     }
 
     /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
@@ -1337,7 +1383,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 Err(e) => return Err(e),
             };
             match self
-                .commit_update(ns, name, &key, &entry_key, &entry, &old, &mut new, w, &plan)
+                .commit_update(
+                    ns, name, &key, &entry_key, &entry, &old, &mut new, mode, w, &plan,
+                )
                 .await?
             {
                 Commit::Done(out) => return Ok((out, false)),
@@ -1413,8 +1461,10 @@ impl<S: KvStore> ApiPipeline<S> {
         // stored one (reset by the strategy), so every reservation it still
         // owns is released in the same atomic batch as the delete — exactly
         // the plan of an immediate DELETE.
-        let finalizing = matches!(mode, UpdateMode::Status | UpdateMode::Finalize)
-            && !w.dry_run
+        let finalizing = matches!(
+            mode,
+            UpdateMode::Status | UpdateMode::Finalize | UpdateMode::Approval
+        ) && !w.dry_run
             && should_delete_during_update(&new, old);
         if let Some(svc) = old.service().filter(|_| finalizing) {
             plan = self.release_plan(svc).await?;
@@ -1462,6 +1512,7 @@ impl<S: KvStore> ApiPipeline<S> {
         entry: &KvEntry,
         old: &K,
         new: &mut K,
+        mode: UpdateMode,
         w: &WriteOpts<'_>,
         plan: &SvcPlan,
     ) -> ApiResult<Commit<K>> {
@@ -1482,7 +1533,7 @@ impl<S: KvStore> ApiPipeline<S> {
             out.stamp_type_meta();
             return Ok(Commit::Done(out));
         }
-        let value = encode_stored(new)?;
+        let value = encode_stored_update(new, &entry.value, mode)?;
         let migrating = entry_key != key;
         let noop = !migrating
             && self.cfg.elide_noop_updates
@@ -1572,6 +1623,23 @@ impl<S: KvStore> ApiPipeline<S> {
     /// DELETE; `admit = false` skips DELETE admission (callers that already
     /// ran their own, e.g. `pods/eviction`).
     pub(crate) async fn delete_with<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+        admit: bool,
+    ) -> ApiResult<DeleteOutcome<K>> {
+        let out = self
+            .delete_with_inner::<K>(ns, name, opts, w, admit)
+            .await?;
+        if !w.dry_run && K::DEF.id.is_admission_config() {
+            Box::pin(self.sync_admission_resource(K::DEF.id)).await?;
+        }
+        Ok(out)
+    }
+
+    async fn delete_with_inner<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
@@ -2459,7 +2527,8 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
             }
             n
         }
-        UpdateMode::Status => status_base(old, new),
+        UpdateMode::Status => K::prepare_status_update(old, new),
+        UpdateMode::Approval => K::prepare_approval_update(old, new),
         UpdateMode::Finalize => {
             let mut n = new;
             n.meta_mut().generation = old.meta().generation;
@@ -2471,6 +2540,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
     let errs = match mode {
         UpdateMode::Main | UpdateMode::Scale => new.validate_update(old),
         UpdateMode::Status => new.validate_status_update(old),
+        UpdateMode::Approval => new.validate_approval_update(old),
         UpdateMode::Finalize => new.validate_finalize_update(old),
     };
     if !errs.is_empty() {
@@ -2482,7 +2552,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
 /// The object a `/status` write stores: `old` with the request's status
 /// (and, under a [`ApiKind::STATUS_RESET`] strategy, the request's metadata
 /// minus the reset paths).
-fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
+pub(crate) fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let mut base = old.clone();
     base.adopt_status(&new);
@@ -2495,7 +2565,7 @@ fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
 
 /// The status strategy keeps only `spec` (and the listed metadata paths):
 /// metadata comes from the request.
-fn status_reset_meta(
+pub(crate) fn status_reset_meta(
     mut meta: rk_api_meta::ObjectMeta,
     old: &rk_api_meta::ObjectMeta,
     reset: &[&[&str]],

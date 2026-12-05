@@ -708,7 +708,15 @@ impl SingleNodeServer {
             return Err(e);
         }
 
-        // 11. All startup gates succeeded: flip `/readyz` from 503 -> 200 ok!
+        // 11. Reload any persisted admissionregistration.k8s.io/v1 configs and
+        //     flip `/readyz` from 503 -> 200 ok!
+        if let Err(e) = Box::pin(pipeline.sync_admission_from_store()).await {
+            let _stopped = kubelet.stop(owns_runtime).await;
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(crate::error::err_bootstrap(format!(
+                "sync admission configs: {e}"
+            )));
+        }
         drop(bootstrap_loopback);
         pipeline.mark_ready();
 
@@ -1255,7 +1263,7 @@ async fn degraded_bringup(
             &mut cancel,
         ))
         .await;
-        if waited.is_ok() {
+        if waited.is_ok() && Box::pin(pipeline.sync_admission_from_store()).await.is_ok() {
             // `NOT_READY -> READY` only: a no-op once shutdown began.
             pipeline.mark_ready();
             break;

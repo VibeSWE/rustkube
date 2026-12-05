@@ -2,6 +2,14 @@ package ksm
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/pem"
+	"math/big"
 	"testing"
 	"time"
 
@@ -16,8 +24,10 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 )
@@ -26,6 +36,103 @@ import (
 // objects are named `ksm-*`. The metric filter (`keepSample`) keys on both,
 // so the same comparison works against a reference cluster.
 const SeedNamespace = "ksm-e2e"
+
+// SeedPrefix is the default cluster-scoped name prefix for the golden snapshot.
+const SeedPrefix = "ksm-"
+
+// SeedConfig parameterizes the namespace and cluster-scoped object prefix used
+// by SeedObjectsWithConfig so reference-cluster runs can use run-unique names
+// and never collide with or touch pre-existing cluster objects.
+type SeedConfig struct {
+	Namespace string
+	Prefix    string
+}
+
+// DefaultSeedConfig returns the deterministic names used for the golden snapshot.
+func DefaultSeedConfig() SeedConfig {
+	return SeedConfig{Namespace: SeedNamespace, Prefix: SeedPrefix}
+}
+
+// UniqueSeedConfig returns a run-unique namespace and cluster-object prefix.
+func UniqueSeedConfig(t *testing.T) SeedConfig {
+	t.Helper()
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("random seed tag: %v", err)
+	}
+	tag := hex.EncodeToString(b[:])
+	return SeedConfig{
+		Namespace: "ksm-ref-" + tag,
+		Prefix:    "ksm-ref-" + tag + "-",
+	}
+}
+
+// registerUIDCleanup registers a UID-preconditioned DELETE in t.Cleanup ONLY
+// after a CREATE has already succeeded, ensuring pre-existing cluster objects
+// can never be deleted even on partial seed failure or name reuse.
+func registerUIDCleanup(t *testing.T, what string, uid types.UID, del func(context.Context, metav1.DeleteOptions) error) {
+	t.Helper()
+	u := uid
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err := del(cleanCtx, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &u},
+		})
+		if err != nil && !apierrors.IsNotFound(err) {
+			t.Logf("cleanup %s (uid=%s): %v", what, u, err)
+		}
+	})
+}
+
+// generateValidCSRAndCert produces a genuine ECDSA P-256 key, a valid PEM
+// PKCS#10 CSR, and a valid self-signed PEM X.509 certificate with a
+// deterministic signature length (71-byte ASN.1 DER ECDSA signature) so the
+// certificate PEM byte length (`kube_certificatesigningrequest_cert_length`)
+// is identical across runs.
+func generateValidCSRAndCert(t *testing.T) (csrPEM, certPEM []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ECDSA key: %v", err)
+	}
+	subj := pkix.Name{CommonName: "ksm-test-client"}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: subj,
+	}, priv)
+	if err != nil {
+		t.Fatalf("create PKCS#10 CSR: %v", err)
+	}
+	csrPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               subj,
+		NotBefore:             seedTime.Time,
+		NotAfter:              seedTime.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	for range 128 {
+		certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatalf("create X.509 certificate: %v", err)
+		}
+		parsed, err := x509.ParseCertificate(certDER)
+		if err != nil {
+			t.Fatalf("parse generated X.509 certificate: %v", err)
+		}
+		// Pick a standard 71-byte ECDSA ASN.1 signature (~50% probability per
+		// draw) so len(certPEM) is strictly deterministic across runs.
+		if len(parsed.Signature) == 71 {
+			certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+			return csrPEM, certPEM
+		}
+	}
+	t.Fatalf("could not generate deterministic-length ECDSA X.509 certificate")
+	return nil, nil
+}
 
 // seedTime is the fixed timestamp of every status time field we write, so
 // the derived metric values (`*_start_time`, `*_ready_time`, ...) are
@@ -61,23 +168,62 @@ func podTemplate() corev1.PodTemplateSpec {
 }
 
 // SeedObjects creates one (or two) objects of every kube-state-metrics
-// default resource family, with explicit status where KSM reports it.
+// default resource family using the default golden names.
 func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 	t.Helper()
-	ns := SeedNamespace
+	SeedObjectsWithConfig(ctx, t, cs, DefaultSeedConfig(), false)
+}
+
+// SeedObjectsWithConfig creates the full seeded object set using `cfg`. When
+// `cleanup` is true, each created top-level object registers a
+// UID-preconditioned DELETE in t.Cleanup ONLY after its CREATE succeeds.
+func SeedObjectsWithConfig(ctx context.Context, t *testing.T, cs kubernetes.Interface, cfg SeedConfig, cleanup bool) {
+	t.Helper()
+	ns := cfg.Namespace
+	pfx := cfg.Prefix
+	nodeName := pfx + "node-1"
+	scName := pfx + "fast"
+	pvName := pfx + "pv-1"
+	vaName := pfx + "va-1"
+	csrName := pfx + "csr-1"
+	vwcName := pfx + "vwc"
+	mwcName := pfx + "mwc"
+	vapName := pfx + "vap"
+	vapbName := pfx + "vapb"
+	mapName := pfx + "map"
+	mapbName := pfx + "mapb"
+	ingressClass := pfx + "nginx"
 	core := cs.CoreV1()
 
-	_, err := core.Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+	nsObj, err := core.Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name: ns, Labels: map[string]string{"team": "ksm"},
 	}}, metav1.CreateOptions{})
 	must(t, "namespace", err)
+	if cleanup {
+		registerUIDCleanup(t, "namespace/"+ns, nsObj.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return core.Namespaces().Delete(c, ns, o)
+		})
+	}
+	// Create the `default` ServiceAccount so Pod creation passes upstream's
+	// built-in ServiceAccount admission plugin even when no controller-manager
+	// is running (ignore AlreadyExists when a controller already created it).
+	if _, err := core.ServiceAccounts(ns).Create(ctx, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+	}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		must(t, "default serviceaccount", err)
+	}
 
 	// --- Node (cluster-scoped) + status.
 	node, err := core.Nodes().Create(ctx, &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-node-1", Labels: map[string]string{"kubernetes.io/os": "linux"}},
-		Spec:       corev1.NodeSpec{PodCIDR: "10.244.1.0/24", ProviderID: "rustkube://ksm-node-1"},
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName, Labels: map[string]string{"kubernetes.io/os": "linux"}},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.1.0/24", PodCIDRs: []string{"10.244.1.0/24"}, ProviderID: "rustkube://" + nodeName},
 	}, metav1.CreateOptions{})
 	must(t, "node", err)
+	if cleanup {
+		registerUIDCleanup(t, "node/"+nodeName, node.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return core.Nodes().Delete(c, nodeName, o)
+		})
+	}
 	node.Status = corev1.NodeStatus{
 		Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi"), corev1.ResourcePods: resource.MustParse("110")},
 		Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3800m"), corev1.ResourceMemory: resource.MustParse("7Gi"), corev1.ResourcePods: resource.MustParse("110")},
@@ -100,7 +246,8 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 		ObjectMeta: metav1.ObjectMeta{Name: "web-0", Labels: webLabels},
 		Spec: func() corev1.PodSpec {
 			s := podTemplate().Spec
-			s.NodeName = "ksm-node-1"
+			s.NodeName = nodeName
+			s.ServiceAccountName = "default"
 			return s
 		}(),
 	}, metav1.CreateOptions{})
@@ -261,7 +408,7 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 		Endpoints: []discoveryv1.Endpoint{{
 			Addresses:  []string{"10.244.1.5"},
 			Conditions: discoveryv1.EndpointConditions{Ready: boolp(true), Serving: boolp(true), Terminating: boolp(false)},
-			NodeName:   strp("ksm-node-1"),
+			NodeName:   strp(nodeName),
 			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: ns, Name: "web-0"},
 		}},
 		Ports: []discoveryv1.EndpointPort{{Name: strp("http"), Port: i32(8080), Protocol: func() *corev1.Protocol { p := corev1.ProtocolTCP; return &p }()}},
@@ -272,7 +419,7 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 	_, err = cs.NetworkingV1().Ingresses(ns).Create(ctx, &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Name: "web"},
 		Spec: networkingv1.IngressSpec{
-			IngressClassName: strp("ksm-nginx"),
+			IngressClassName: strp(ingressClass),
 			TLS:              []networkingv1.IngressTLS{{Hosts: []string{"web.example.com"}, SecretName: "web-tls"}},
 			Rules: []networkingv1.IngressRule{{Host: "web.example.com", IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
 				Paths: []networkingv1.HTTPIngressPath{{Path: "/", PathType: &pathType, Backend: networkingv1.IngressBackend{
@@ -304,24 +451,34 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 	must(t, "secret", err)
 
 	// --- Storage.
-	_, err = cs.StorageV1().StorageClasses().Create(ctx, &storagev1.StorageClass{
-		ObjectMeta:  metav1.ObjectMeta{Name: "ksm-fast"},
+	sc, err := cs.StorageV1().StorageClasses().Create(ctx, &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: scName},
 		Provisioner: "local.csi.rustkube.io",
 	}, metav1.CreateOptions{})
 	must(t, "storageclass", err)
+	if cleanup {
+		registerUIDCleanup(t, "storageclass/"+scName, sc.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.StorageV1().StorageClasses().Delete(c, scName, o)
+		})
+	}
 
 	pv, err := core.PersistentVolumes().Create(ctx, &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-pv-1"},
+		ObjectMeta: metav1.ObjectMeta{Name: pvName},
 		Spec: corev1.PersistentVolumeSpec{
 			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 			AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
-			StorageClassName:              "ksm-fast",
-			PersistentVolumeSource:        corev1.PersistentVolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/srv/ksm-pv-1"}},
+			StorageClassName:              scName,
+			PersistentVolumeSource:        corev1.PersistentVolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/srv/" + pvName}},
 			ClaimRef:                      &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: ns, Name: "data"},
 		},
 	}, metav1.CreateOptions{})
 	must(t, "persistentvolume", err)
+	if cleanup {
+		registerUIDCleanup(t, "pv/"+pvName, pv.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return core.PersistentVolumes().Delete(c, pvName, o)
+		})
+	}
 	pv.Status = corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound, LastPhaseTransitionTime: &seedTime}
 	_, err = core.PersistentVolumes().UpdateStatus(ctx, pv, metav1.UpdateOptions{})
 	must(t, "persistentvolume status", err)
@@ -330,8 +487,8 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 		ObjectMeta: metav1.ObjectMeta{Name: "data"},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			StorageClassName: strp("ksm-fast"),
-			VolumeName:       "ksm-pv-1",
+			StorageClassName: strp(scName),
+			VolumeName:       pvName,
 			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
 		},
 	}, metav1.CreateOptions{})
@@ -344,13 +501,18 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 	must(t, "persistentvolumeclaim status", err)
 
 	va, err := cs.StorageV1().VolumeAttachments().Create(ctx, &storagev1.VolumeAttachment{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-va-1"},
+		ObjectMeta: metav1.ObjectMeta{Name: vaName},
 		Spec: storagev1.VolumeAttachmentSpec{
-			Attacher: "local.csi.rustkube.io", NodeName: "ksm-node-1",
-			Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: strp("ksm-pv-1")},
+			Attacher: "local.csi.rustkube.io", NodeName: nodeName,
+			Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: strp(pvName)},
 		},
 	}, metav1.CreateOptions{})
 	must(t, "volumeattachment", err)
+	if cleanup {
+		registerUIDCleanup(t, "volumeattachment/"+vaName, va.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.StorageV1().VolumeAttachments().Delete(c, vaName, o)
+		})
+	}
 	va.Status = storagev1.VolumeAttachmentStatus{Attached: true, AttachmentMetadata: map[string]string{"devicePath": "/dev/ksm0"}}
 	_, err = cs.StorageV1().VolumeAttachments().UpdateStatus(ctx, va, metav1.UpdateOptions{})
 	must(t, "volumeattachment status", err)
@@ -423,28 +585,34 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 	}, metav1.CreateOptions{})
 	must(t, "lease", err)
 
-	// --- certificates.k8s.io/v1.
+	// --- certificates.k8s.io/v1 (real ECDSA PKCS#10 CSR + /approval + real PEM X.509 cert onto /status).
+	csrPEM, certPEM := generateValidCSRAndCert(t)
 	csr, err := cs.CertificatesV1().CertificateSigningRequests().Create(ctx, &certificatesv1.CertificateSigningRequest{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-csr-1"},
+		ObjectMeta: metav1.ObjectMeta{Name: csrName},
 		Spec: certificatesv1.CertificateSigningRequestSpec{
-			Request:    []byte("-----BEGIN CERTIFICATE REQUEST-----\nTUlJQmtzZWVk\n-----END CERTIFICATE REQUEST-----\n"),
-			SignerName: "kubernetes.io/kube-apiserver-client",
+			Request:    csrPEM,
+			SignerName: "example.com/ksm-test",
 			Usages:     []certificatesv1.KeyUsage{certificatesv1.UsageClientAuth},
 		},
 	}, metav1.CreateOptions{})
 	must(t, "certificatesigningrequest", err)
-	csr.Status = certificatesv1.CertificateSigningRequestStatus{
-		Conditions: []certificatesv1.CertificateSigningRequestCondition{{
-			Type: certificatesv1.CertificateApproved, Status: corev1.ConditionTrue, Reason: "KSMTest", LastUpdateTime: seedTime, LastTransitionTime: seedTime,
-		}},
-		Certificate: []byte("-----BEGIN CERTIFICATE-----\nTUlJQ2tzbQ==\n-----END CERTIFICATE-----\n"),
+	if cleanup {
+		registerUIDCleanup(t, "csr/"+csrName, csr.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.CertificatesV1().CertificateSigningRequests().Delete(c, csrName, o)
+		})
 	}
+	csr.Status.Conditions = []certificatesv1.CertificateSigningRequestCondition{{
+		Type: certificatesv1.CertificateApproved, Status: corev1.ConditionTrue, Reason: "KSMTest", LastUpdateTime: seedTime, LastTransitionTime: seedTime,
+	}}
+	csr, err = cs.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, csr.Name, csr, metav1.UpdateOptions{})
+	must(t, "certificatesigningrequest approval", err)
+	csr.Status.Certificate = certPEM
 	_, err = cs.CertificatesV1().CertificateSigningRequests().UpdateStatus(ctx, csr, metav1.UpdateOptions{})
 	must(t, "certificatesigningrequest status", err)
 
-	// --- admissionregistration.k8s.io/v1 (storage only: nothing points at
-	// a live webhook endpoint and every policy binding targets a
-	// non-existent resource, so admission is unaffected).
+	// --- admissionregistration.k8s.io/v1 (every webhook and policy targets a
+	// non-existent `ksm.example.com/v1/gadgets` resource so live admission of
+	// standard resources is unaffected).
 	sideEffects := admissionregistrationv1.SideEffectClassNone
 	webhookRules := []admissionregistrationv1.RuleWithOperations{{
 		Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
@@ -453,43 +621,63 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 	svcRef := func() admissionregistrationv1.WebhookClientConfig {
 		return admissionregistrationv1.WebhookClientConfig{Service: &admissionregistrationv1.ServiceReference{Namespace: ns, Name: "web", Path: strp("/validate")}}
 	}
-	_, err = cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Create(ctx, &admissionregistrationv1.ValidatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-vwc"},
+	vwc, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Create(ctx, &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: vwcName},
 		Webhooks: []admissionregistrationv1.ValidatingWebhook{{
 			Name: "vgadget.ksm.example.com", ClientConfig: svcRef(), Rules: webhookRules,
 			SideEffects: &sideEffects, AdmissionReviewVersions: []string{"v1"},
 		}},
 	}, metav1.CreateOptions{})
 	must(t, "validatingwebhookconfiguration", err)
-	_, err = cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx, &admissionregistrationv1.MutatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-mwc"},
+	if cleanup {
+		registerUIDCleanup(t, "vwc/"+vwcName, vwc.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(c, vwcName, o)
+		})
+	}
+	mwc, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx, &admissionregistrationv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: mwcName},
 		Webhooks: []admissionregistrationv1.MutatingWebhook{{
 			Name: "mgadget.ksm.example.com", ClientConfig: svcRef(), Rules: webhookRules,
 			SideEffects: &sideEffects, AdmissionReviewVersions: []string{"v1"},
 		}},
 	}, metav1.CreateOptions{})
 	must(t, "mutatingwebhookconfiguration", err)
+	if cleanup {
+		registerUIDCleanup(t, "mwc/"+mwcName, mwc.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(c, mwcName, o)
+		})
+	}
 
 	match := &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
 		RuleWithOperations: webhookRules[0],
 	}}}
-	_, err = cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-vap"},
+	vap, err := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: vapName},
 		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
 			MatchConstraints: match,
 			Validations:      []admissionregistrationv1.Validation{{Expression: "object.metadata.name != 'forbidden'"}},
 		},
 	}, metav1.CreateOptions{})
 	must(t, "validatingadmissionpolicy", err)
-	_, err = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-vapb"},
+	if cleanup {
+		registerUIDCleanup(t, "vap/"+vapName, vap.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(c, vapName, o)
+		})
+	}
+	vapb, err := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: vapbName},
 		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
-			PolicyName: "ksm-vap", ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+			PolicyName: vapName, ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
 		},
 	}, metav1.CreateOptions{})
 	must(t, "validatingadmissionpolicybinding", err)
-	_, err = cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.MutatingAdmissionPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-map"},
+	if cleanup {
+		registerUIDCleanup(t, "vapb/"+vapbName, vapb.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(c, vapbName, o)
+		})
+	}
+	mapObj, err := cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: mapName},
 		Spec: admissionregistrationv1.MutatingAdmissionPolicySpec{
 			MatchConstraints:   match,
 			ReinvocationPolicy: admissionregistrationv1.NeverReinvocationPolicy,
@@ -502,9 +690,19 @@ func SeedObjects(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
 		},
 	}, metav1.CreateOptions{})
 	must(t, "mutatingadmissionpolicy", err)
-	_, err = cs.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Create(ctx, &admissionregistrationv1.MutatingAdmissionPolicyBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "ksm-mapb"},
-		Spec:       admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{PolicyName: "ksm-map"},
+	if cleanup {
+		registerUIDCleanup(t, "map/"+mapName, mapObj.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Delete(c, mapName, o)
+		})
+	}
+	mapb, err := cs.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Create(ctx, &admissionregistrationv1.MutatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: mapbName},
+		Spec:       admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{PolicyName: mapName},
 	}, metav1.CreateOptions{})
 	must(t, "mutatingadmissionpolicybinding", err)
+	if cleanup {
+		registerUIDCleanup(t, "mapb/"+mapbName, mapb.UID, func(c context.Context, o metav1.DeleteOptions) error {
+			return cs.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Delete(c, mapbName, o)
+		})
+	}
 }

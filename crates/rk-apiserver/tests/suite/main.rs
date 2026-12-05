@@ -106,6 +106,7 @@ mod crd_r5;
 mod crd_r6;
 mod discovery_openapi;
 mod http;
+mod ksm_r2;
 mod loopback;
 mod node_proxy;
 mod r3;

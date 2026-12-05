@@ -146,8 +146,10 @@ pub(crate) fn check_patch_options(
 /// `ResetFieldsStrategy` of kind `K` for subresource `sub`.
 fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     const STATUS: &[&str] = &["status"];
+    const APPROVAL_RESET: &[&[&str]] = &[&["spec"], &["status", "certificate"]];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "approval" => FieldScope::Reset(APPROVAL_RESET),
         "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
         _ => FieldScope::All,
     }

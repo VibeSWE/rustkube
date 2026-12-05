@@ -54,6 +54,7 @@ pub(crate) use dispatch::collect_warnings;
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::ApiPipeline;
+use crate::registry::ResourceId;
 
 /// Maps the resolved webhook address before dialing (tests / development
 /// clusters whose Service ClusterIPs are not routable from the server).
@@ -402,6 +403,112 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| config_error("MutatingAdmissionPolicyBinding", &e))?;
         let set = MutatingPolicySet::new(&compiled, bindings);
         self.hooks.publish(|s| s.mutating_policies = set);
+        Ok(())
+    }
+
+    /// Synchronizes one `admissionregistration.k8s.io/v1` resource category
+    /// from storage into the live [`AdmissionHooks`]. Invoked automatically
+    /// after every non-dry-run REST write (create, update, patch, delete) of
+    /// an admission configuration resource.
+    pub(crate) async fn sync_admission_resource(&self, id: ResourceId) -> ApiResult<()> {
+        match id {
+            ResourceId::MutatingWebhookConfigurations => {
+                let cfgs = self.list_all::<MutatingWebhookConfiguration>("").await?;
+                let mut hooks = Vec::new();
+                for c in sorted_by_name(&cfgs, |c| c.metadata.name.as_str()) {
+                    if let Ok(compiled) = webhook::compile_mutating(c) {
+                        hooks.extend(compiled.into_iter().map(Arc::new));
+                    }
+                }
+                self.hooks.publish(|s| s.mutating_webhooks = hooks);
+            }
+            ResourceId::ValidatingWebhookConfigurations => {
+                let cfgs = self.list_all::<ValidatingWebhookConfiguration>("").await?;
+                let mut hooks = Vec::new();
+                for c in sorted_by_name(&cfgs, |c| c.metadata.name.as_str()) {
+                    if let Ok(compiled) = webhook::compile_validating(c) {
+                        hooks.extend(compiled.into_iter().map(Arc::new));
+                    }
+                }
+                self.hooks.publish(|s| s.validating_webhooks = hooks);
+            }
+            ResourceId::ValidatingAdmissionPolicies
+            | ResourceId::ValidatingAdmissionPolicyBindings => {
+                let policies = self.list_all::<ValidatingAdmissionPolicy>("").await?;
+                let bindings = self
+                    .list_all::<ValidatingAdmissionPolicyBinding>("")
+                    .await?;
+                let compiled = {
+                    let mut cache = self
+                        .hooks
+                        .vap_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let out: Vec<_> = policies
+                        .iter()
+                        .map(|p| {
+                            let fp = fingerprint(&p.metadata, &p.spec);
+                            cache.get_or_compile(&p.metadata.name, &fp, || {
+                                validating::compile_policy(p)
+                            })
+                        })
+                        .collect();
+                    cache.retain(|n| policies.iter().any(|p| p.metadata.name == n));
+                    out
+                };
+                let compiled_bindings: Vec<_> = bindings
+                    .iter()
+                    .filter_map(|b| validating::compile_binding(b).ok())
+                    .collect();
+                let set = ValidatingPolicySet::new(compiled, compiled_bindings);
+                self.hooks.publish(|s| s.validating_policies = set);
+            }
+            ResourceId::MutatingAdmissionPolicies | ResourceId::MutatingAdmissionPolicyBindings => {
+                let policies = self.list_all::<MutatingAdmissionPolicy>("").await?;
+                let bindings = self.list_all::<MutatingAdmissionPolicyBinding>("").await?;
+                let compiled = {
+                    let mut cache = self
+                        .hooks
+                        .map_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let out: Vec<_> = policies
+                        .iter()
+                        .map(|p| {
+                            let fp = fingerprint(&p.metadata, &p.spec);
+                            cache.get_or_compile(&p.metadata.name, &fp, || {
+                                mutating::compile_policy(p)
+                            })
+                        })
+                        .collect();
+                    cache.retain(|n| policies.iter().any(|p| p.metadata.name == n));
+                    out
+                };
+                let compiled_bindings: Vec<_> = bindings
+                    .iter()
+                    .filter_map(|b| mutating::compile_binding(b).ok())
+                    .collect();
+                let set = MutatingPolicySet::new(&compiled, compiled_bindings);
+                self.hooks.publish(|s| s.mutating_policies = set);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Loads all persisted `admissionregistration.k8s.io/v1` configurations
+    /// from storage into the live [`AdmissionHooks`] (called at server
+    /// startup so persisted policies and webhooks enforce immediately across
+    /// restarts).
+    pub async fn sync_admission_from_store(&self) -> ApiResult<()> {
+        self.sync_admission_resource(ResourceId::MutatingWebhookConfigurations)
+            .await?;
+        self.sync_admission_resource(ResourceId::ValidatingWebhookConfigurations)
+            .await?;
+        self.sync_admission_resource(ResourceId::ValidatingAdmissionPolicies)
+            .await?;
+        self.sync_admission_resource(ResourceId::MutatingAdmissionPolicies)
+            .await?;
         Ok(())
     }
 

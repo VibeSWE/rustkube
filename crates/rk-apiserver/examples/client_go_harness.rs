@@ -119,6 +119,9 @@ fn end_watches() -> bool {
 struct RequestRing {
     entries: VecDeque<ObservedRequest>,
     retained_payload_bytes: usize,
+    /// Terminal watch `Status.code` events (e.g. `410`) keyed by request target.
+    watch_errors: std::collections::HashMap<String, VecDeque<u16>>,
+    watch_error_count: usize,
 }
 
 impl RequestRing {
@@ -134,6 +137,8 @@ impl RequestRing {
         Self {
             entries,
             retained_payload_bytes: 0,
+            watch_errors: std::collections::HashMap::new(),
+            watch_error_count: 0,
         }
     }
 
@@ -202,8 +207,28 @@ impl RequestRing {
         );
     }
 
-    fn snapshot(&self) -> Vec<ObservedRequest> {
-        self.entries.iter().cloned().collect()
+    fn push_watch_error(&mut self, target: &str, code: u16) {
+        if self.watch_error_count >= MAX_OBSERVED_REQUESTS {
+            self.watch_errors.clear();
+            self.watch_error_count = 0;
+        }
+        self.watch_errors
+            .entry(target.to_owned())
+            .or_default()
+            .push_back(code);
+        self.watch_error_count += 1;
+    }
+
+    fn snapshot_with_watch_errors(
+        &self,
+    ) -> (
+        Vec<ObservedRequest>,
+        std::collections::HashMap<String, VecDeque<u16>>,
+    ) {
+        (
+            self.entries.iter().cloned().collect(),
+            self.watch_errors.clone(),
+        )
     }
 
     fn clear(&mut self) -> usize {
@@ -213,6 +238,8 @@ impl RequestRing {
             self.entries = VecDeque::with_capacity(MAX_OBSERVED_REQUESTS);
         }
         self.retained_payload_bytes = 0;
+        self.watch_errors.clear();
+        self.watch_error_count = 0;
         n
     }
 }
@@ -3179,15 +3206,23 @@ async fn seed_bootstrap_rbac(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), S
 }
 
 fn requests_snapshot_json(requests: &RequestLog) -> String {
-    let snapshot = {
+    let (snapshot, mut watch_errors) = {
         let guard = requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.snapshot()
+        guard.snapshot_with_watch_errors()
     };
     let entries: Vec<serde_json::Value> = snapshot
         .iter()
         .map(|r| {
+            let watch_error_code = if r.target.contains("watch=") {
+                watch_errors
+                    .get_mut(&r.target)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             serde_json::json!({
                 "method": r.method,
                 "target": r.target,
@@ -3197,6 +3232,7 @@ fn requests_snapshot_json(requests: &RequestLog) -> String {
                 "request_content_type": r.request_content_type,
                 "dry_run": r.dry_run,
                 "status": r.status,
+                "watch_error_code": watch_error_code,
                 "content_type": r.content_type,
                 "etag": r.etag,
                 "content_encoding": r.content_encoding,
@@ -4033,6 +4069,7 @@ async fn run_harness(
 
     let requests: RequestLog = Arc::new(Mutex::new(RequestRing::new()));
     let obs_log = Arc::clone(&requests);
+    let watch_err_log = Arc::clone(&requests);
     let mut api_builder = ApiServer::new(Arc::clone(&pipeline))
         .with_authenticator(authn)
         .with_tls(material.tls)
@@ -4043,6 +4080,12 @@ async fn run_harness(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.push(rec.clone());
+        })
+        .with_watch_error_observer(move |target, code| {
+            let mut guard = watch_err_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push_watch_error(target, code);
         });
     if let Some(rig) = &kubelet_rig {
         api_builder = api_builder.with_node_proxy(Arc::clone(&rig.node_proxy));
