@@ -24,29 +24,41 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rk_admission::AdmissionChain;
-use rk_api_core::{Namespace, ServiceAccount};
+use rk_api_core::{
+    DaemonEndpoint, Namespace, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints,
+    ServiceAccount,
+};
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
     ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision,
-    ObservedImpersonation, ObservedRequest, PipelineConfig, ResourceInfo, TlsConfig, VersionInfo,
-    WriteOpts,
+    KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig,
+    ObservedImpersonation, ObservedRequest, PipelineConfig, ResourceInfo, TlsConfig, UpdateMode,
+    VersionInfo, WriteOpts,
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AuthenticatorChain, BootstrapToken,
-    BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec,
-    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, SystemClock, X509Authenticator,
+    BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle, ClusterCa, InMemoryBoundObjectStore,
+    LeafCertSpec, ServiceAccountTokenAuthenticator, SignedCertificate, SigningKey, SigningKeyRing,
+    SystemClock, X509Authenticator,
 };
 use rk_authz::{
     Attributes, Authorizer as _, AuthorizerChain, AuthorizerResult, AuthzRequest,
-    Decision as RbacDecision, RbacAuthorizer, RbacObjectCache, ResourceAttrs, RuleResolution,
-    SnapshotStore, Subject, Target, UserInfo, bootstrap,
+    Decision as RbacDecision, PrivilegedGroups, RbacAuthorizer, RbacObjectCache, ResourceAttrs,
+    RuleResolution, SnapshotStore, Subject, Target, UserInfo, bootstrap,
 };
 use rk_client_api::Identity;
+use rk_kubelet_streaming::auth::{AuthzAdapter, ChainAuthenticator as KubeletAuthn};
+use rk_kubelet_streaming::backend::{BoxFuture, locate_cri_log_confined};
+use rk_kubelet_streaming::{
+    BackendError, ConfinedLogTarget, ContainerRef, KubeletServer, PodRef, ProcessIo, ServerLimits,
+    StreamRequest, StreamingBackend, TlsMaterial,
+};
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
 use rk_store_api::KvStore as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::os::fd::OwnedFd;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -203,6 +215,10 @@ struct Args {
     readonly_kubeconfig: Option<PathBuf>,
     enable_rbac: bool,
     enable_admission: bool,
+    enable_node_proxy: bool,
+    kubelet_log_dir: Option<PathBuf>,
+    kubelet_node_name: String,
+    kubelet_log_poll_ms: u64,
     bookmark_interval_ms: u64,
     watch_queue_capacity: usize,
     ring_max_events: usize,
@@ -214,6 +230,10 @@ fn parse_args() -> Result<Args, String> {
     let mut readonly_kubeconfig: Option<PathBuf> = None;
     let mut enable_rbac = false;
     let mut enable_admission = false;
+    let mut enable_node_proxy = false;
+    let mut kubelet_log_dir: Option<PathBuf> = None;
+    let mut kubelet_node_name = "worker-1".to_owned();
+    let mut kubelet_log_poll_ms: u64 = 20;
     let mut bookmark_interval_ms: u64 = 500;
     let mut watch_queue_capacity: usize = 16_384;
     let mut ring_max_events: usize = 65_536;
@@ -234,6 +254,19 @@ fn parse_args() -> Result<Args, String> {
             }
             "--enable-rbac" => enable_rbac = true,
             "--enable-admission" => enable_admission = true,
+            "--enable-node-proxy" => enable_node_proxy = true,
+            "--kubelet-log-dir" => {
+                enable_node_proxy = true;
+                kubelet_log_dir = Some(PathBuf::from(next_val("--kubelet-log-dir", &mut it)?));
+            }
+            "--kubelet-node-name" => {
+                kubelet_node_name = next_val("--kubelet-node-name", &mut it)?;
+            }
+            "--kubelet-log-poll-ms" => {
+                kubelet_log_poll_ms = next_val("--kubelet-log-poll-ms", &mut it)?
+                    .parse()
+                    .map_err(|e| format!("invalid --kubelet-log-poll-ms: {e}"))?;
+            }
             "--bookmark-interval-ms" => {
                 bookmark_interval_ms = next_val("--bookmark-interval-ms", &mut it)?
                     .parse()
@@ -266,11 +299,67 @@ fn parse_args() -> Result<Args, String> {
         readonly_kubeconfig,
         enable_rbac,
         enable_admission,
+        enable_node_proxy,
+        kubelet_log_dir,
+        kubelet_node_name,
+        kubelet_log_poll_ms,
         bookmark_interval_ms,
         watch_queue_capacity,
         ring_max_events,
         ring_max_bytes,
     })
+}
+
+/// CRI log-serving [`StreamingBackend`] reading real confined CRI log files
+/// under `log_root` (`<log_root>/<ns>_<pod>_<uid>/<container>/<attempt>.log`).
+struct CriLogBackend {
+    log_root: PathBuf,
+}
+
+impl StreamingBackend for CriLogBackend {
+    fn exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::bad_request(
+                "exec not configured in log harness",
+            ))
+        })
+    }
+
+    fn attach<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::bad_request(
+                "attach not configured in log harness",
+            ))
+        })
+    }
+
+    fn dial<'a>(
+        &'a self,
+        _pod: &'a PodRef,
+        _port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::bad_request(
+                "portforward not configured in log harness",
+            ))
+        })
+    }
+
+    fn log_target(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        locate_cri_log_confined(&self.log_root, target, previous, None)
+    }
 }
 
 struct RbacChainAdapter {
@@ -329,6 +418,8 @@ impl Authorizer for RbacChainAdapter {
 struct PreparedMaterial {
     tls: TlsConfig,
     ca_der: Vec<u8>,
+    kubelet_serving: Option<SignedCertificate>,
+    kubelet_client: Option<SignedCertificate>,
     bootstrap_token: BootstrapToken,
     server_url: String,
     admin_url: String,
@@ -339,6 +430,7 @@ fn prepare_tls_and_kubeconfig(
     admin_addr: SocketAddr,
     kubeconfig_path: &std::path::Path,
     readonly_kubeconfig_path: Option<&std::path::Path>,
+    kubelet_node_name: Option<&str>,
 ) -> Result<PreparedMaterial, String> {
     let clock = SystemClock;
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock)
@@ -378,6 +470,31 @@ fn prepare_tls_and_kubeconfig(
             .map_err(|e| format!("write readonly kubeconfig: {e}"))?;
     }
 
+    let (kubelet_serving, kubelet_client) = if let Some(node_name) = kubelet_node_name {
+        let serving = ca
+            .sign_leaf(
+                &LeafCertSpec::server(
+                    node_name,
+                    vec![node_name.to_owned(), "localhost".to_owned()],
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ),
+                &clock,
+            )
+            .map_err(|e| format!("sign kubelet server cert: {e}"))?;
+        let client = ca
+            .sign_leaf(
+                &LeafCertSpec::client(
+                    "system:apiserver-kubelet-client",
+                    vec!["system:masters".to_owned()],
+                ),
+                &clock,
+            )
+            .map_err(|e| format!("sign kubelet client cert: {e}"))?;
+        (Some(serving), Some(client))
+    } else {
+        (None, None)
+    };
+
     let ca_der = ca.cert_der().to_vec();
     let tls = TlsConfig {
         cert_chain: vec![CertificateDer::from(server_cert.cert_der)],
@@ -390,10 +507,56 @@ fn prepare_tls_and_kubeconfig(
     Ok(PreparedMaterial {
         tls,
         ca_der,
+        kubelet_serving,
+        kubelet_client,
         bootstrap_token,
         server_url,
         admin_url,
     })
+}
+
+async fn seed_kubelet_node(
+    pipeline: &ApiPipeline<MvccCacher>,
+    node_name: &str,
+    kubelet_port: u16,
+) -> Result<(), String> {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts::new(&admin, false);
+    let node = Node {
+        metadata: ObjectMeta {
+            name: node_name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Node::default()
+    };
+    let mut created = Box::pin(pipeline.create::<Node>("", node, &opts))
+        .await
+        .map_err(|e| format!("seed Node {node_name}: {e}"))?;
+    created.status.addresses = vec![
+        NodeAddress {
+            type_: "InternalIP".to_owned(),
+            address: "127.0.0.1".to_owned(),
+        },
+        NodeAddress {
+            type_: "Hostname".to_owned(),
+            address: node_name.to_owned(),
+        },
+    ];
+    created.status.daemon_endpoints = NodeDaemonEndpoints {
+        kubelet_endpoint: DaemonEndpoint {
+            port: i32::from(kubelet_port),
+        },
+    };
+    created.status.declared_features = vec![KUBELET_WEBSOCKETS_FEATURE.to_owned()];
+    created.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        ..NodeCondition::default()
+    }];
+    Box::pin(pipeline.update::<Node>("", node_name, created, UpdateMode::Status, &opts))
+        .await
+        .map_err(|e| format!("update Node {node_name} status: {e}"))?;
+    Ok(())
 }
 
 fn bind_ephemeral() -> Result<StdTcpListener, String> {
@@ -638,7 +801,246 @@ async fn handle_admin_conn(
     should_shutdown
 }
 
+struct KubeletRig {
+    _temp_log_dir: Option<tempfile::TempDir>,
+    handle: rk_kubelet_streaming::ServerHandle,
+    node_proxy: Arc<NodeProxy>,
+    kubelet_url: String,
+    log_root: PathBuf,
+}
+
+async fn start_kubelet_node_proxy(
+    args: &Args,
+    pipeline: &ApiPipeline<MvccCacher>,
+    ca_der: &[u8],
+    kubelet_serving: Option<SignedCertificate>,
+    kubelet_client: Option<SignedCertificate>,
+) -> Result<KubeletRig, String> {
+    let (temp_log_dir, log_root) = match &args.kubelet_log_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("create kubelet log dir {}: {e}", dir.display()))?;
+            (None, dir.clone())
+        }
+        None => {
+            let td =
+                tempfile::tempdir().map_err(|e| format!("create temp kubelet log dir: {e}"))?;
+            let path = td.path().to_path_buf();
+            (Some(td), path)
+        }
+    };
+    let kubelet_serving =
+        kubelet_serving.ok_or_else(|| "missing kubelet serving cert".to_owned())?;
+    let kubelet_client = kubelet_client.ok_or_else(|| "missing kubelet client cert".to_owned())?;
+    let kubelet_ca_bundle =
+        CaBundle::from_single_der(ca_der).map_err(|e| format!("kubelet CA bundle: {e}"))?;
+    let kubelet_chain =
+        AuthenticatorChain::new().with_x509(Arc::new(X509Authenticator::new(kubelet_ca_bundle)));
+    let kubelet_lookup: Arc<dyn rk_authn::BoundObjectLookup> =
+        Arc::new(InMemoryBoundObjectStore::new());
+    let kauthn = Arc::new(KubeletAuthn::new(Arc::new(kubelet_chain), kubelet_lookup));
+    let kauthz = Arc::new(AuthzAdapter::new(Arc::new(PrivilegedGroups::new(vec![
+        "system:masters".to_owned(),
+    ]))));
+    let backend = Arc::new(CriLogBackend {
+        log_root: log_root.clone(),
+    });
+    let handle = KubeletServer::new(
+        args.kubelet_node_name.clone(),
+        TlsMaterial {
+            cert_chain: vec![CertificateDer::from(kubelet_serving.cert_der)],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                kubelet_serving.key_pkcs8_der.to_vec(),
+            )),
+            client_ca: vec![CertificateDer::from(ca_der.to_vec())],
+        },
+        kauthn,
+        kauthz,
+        backend,
+    )
+    .map_err(|e| format!("build KubeletServer: {e}"))?
+    .with_limits(ServerLimits {
+        log_poll_interval: Duration::from_millis(args.kubelet_log_poll_ms.max(1)),
+        ..ServerLimits::default()
+    })
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .map_err(|e| format!("bind KubeletServer: {e}"))?;
+    let kubelet_port = handle.local_addr().port();
+    Box::pin(seed_kubelet_node(
+        pipeline,
+        &args.kubelet_node_name,
+        kubelet_port,
+    ))
+    .await?;
+    let node_proxy = Arc::new(
+        NodeProxy::new(NodeProxyConfig {
+            kubelet: KubeletClientConfig {
+                ca: vec![CertificateDer::from(ca_der.to_vec())],
+                client_cert_chain: vec![CertificateDer::from(kubelet_client.cert_der)],
+                client_key: Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    kubelet_client.key_pkcs8_der.to_vec(),
+                ))),
+                default_port: kubelet_port,
+                preferred_address_types: vec!["InternalIP".to_owned(), "Hostname".to_owned()],
+            },
+            allow_non_global_unicast: true,
+            ..NodeProxyConfig::default()
+        })
+        .map_err(|e| format!("build NodeProxy: {e}"))?,
+    );
+    Ok(KubeletRig {
+        _temp_log_dir: temp_log_dir,
+        handle,
+        node_proxy,
+        kubelet_url: format!("https://127.0.0.1:{kubelet_port}"),
+        log_root,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
+async fn run_harness(
+    args: Args,
+    api_std: StdTcpListener,
+    admin_std: StdTcpListener,
+    material: PreparedMaterial,
+) -> Result<(), String> {
+    let cfg = MvccConfig {
+        ring_max_events: args.ring_max_events,
+        ring_max_bytes: args.ring_max_bytes,
+        watch_queue_capacity: args.watch_queue_capacity,
+        ..MvccConfig::default()
+    };
+    let mut raw_pipeline = ApiPipeline::new(MvccCacher::with_config(cfg));
+    if args.enable_admission {
+        raw_pipeline = raw_pipeline.with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(AdmissionChain::new()),
+        });
+    }
+    let (rbac_store, sa_issuer) = if args.enable_rbac {
+        let store = Arc::new(SnapshotStore::new(
+            RbacObjectCache::with_bootstrap_policy().compile(),
+        ));
+        let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));
+        let chain = AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)])
+            .map_err(|e| format!("build RBAC AuthorizerChain: {e}"))?;
+        let signing_key =
+            SigningKey::generate().map_err(|e| format!("generate SA JWT signing key: {e}"))?;
+        let key_ring = Arc::new(SigningKeyRing::new(signing_key));
+        let issuer = Arc::new(
+            ServiceAccountTokenAuthenticator::new(SA_TOKEN_ISSUER, key_ring)
+                .map_err(|e| format!("build SA token issuer: {e}"))?,
+        );
+        raw_pipeline = raw_pipeline
+            .with_authorizer(RbacChainAdapter { chain })
+            .with_rbac_snapshot_store(Arc::clone(&store))
+            .with_token_issuer(Arc::clone(&issuer));
+        (Some(store), Some(issuer))
+    } else {
+        (None, None)
+    };
+    let pipeline = Arc::new(raw_pipeline);
+    seed_namespaces(
+        &pipeline,
+        args.enable_admission || args.enable_rbac,
+        args.enable_admission,
+    )
+    .await?;
+    if rbac_store.is_some() {
+        Box::pin(seed_bootstrap_rbac(&pipeline)).await?;
+        pipeline
+            .refresh_rbac_snapshot()
+            .await
+            .map_err(|e| format!("refresh RBAC snapshot: {e}"))?;
+    }
+
+    let ca_bundle =
+        CaBundle::from_single_der(&material.ca_der).map_err(|e| format!("CA bundle: {e}"))?;
+    let token_str = material.bootstrap_token.as_token_str().to_owned();
+    let mut chain = AuthenticatorChain::new()
+        .with_x509(Arc::new(X509Authenticator::new(ca_bundle)))
+        .with_bootstrap(Arc::new(BootstrapTokenAuthenticator::new(vec![
+            material.bootstrap_token,
+        ])));
+    if let Some(issuer) = &sa_issuer {
+        chain = chain.with_service_account(Arc::clone(issuer));
+    }
+    let bound_pipeline = Arc::clone(&pipeline);
+    let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> = bound_pipeline;
+    let authn = ChainAuthenticator::new(chain, bound_source);
+
+    let api_listener =
+        TcpListener::from_std(api_std).map_err(|e| format!("tokio api listener: {e}"))?;
+    let admin_listener =
+        TcpListener::from_std(admin_std).map_err(|e| format!("tokio admin listener: {e}"))?;
+
+    let kubelet_rig = if args.enable_node_proxy {
+        Some(
+            Box::pin(start_kubelet_node_proxy(
+                &args,
+                &pipeline,
+                &material.ca_der,
+                material.kubelet_serving,
+                material.kubelet_client,
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let requests: RequestLog = Arc::new(Mutex::new(RequestRing::new()));
+    let obs_log = Arc::clone(&requests);
+    let mut api_builder = ApiServer::new(Arc::clone(&pipeline))
+        .with_authenticator(authn)
+        .with_tls(material.tls)
+        .map_err(|e| format!("configure TLS: {e}"))?
+        .with_bookmark_interval(Duration::from_millis(args.bookmark_interval_ms))
+        .with_request_observer(move |rec| {
+            let mut guard = obs_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(rec.clone());
+        });
+    if let Some(rig) = &kubelet_rig {
+        api_builder = api_builder.with_node_proxy(Arc::clone(&rig.node_proxy));
+    }
+    let server = api_builder
+        .serve(api_listener)
+        .map_err(|e| format!("serve API server: {e}"))?;
+
+    let mut ready_obj = serde_json::json!({
+        "url": material.server_url,
+        "admin_url": material.admin_url,
+        "kubeconfig": args.kubeconfig.display().to_string(),
+        "bootstrap_token": token_str,
+    });
+    if let Some(ro_path) = &args.readonly_kubeconfig {
+        ready_obj["readonly_kubeconfig"] = serde_json::json!(ro_path.display().to_string());
+    }
+    if let Some(rig) = &kubelet_rig {
+        ready_obj["kubelet_url"] = serde_json::json!(rig.kubelet_url);
+        ready_obj["kubelet_node"] = serde_json::json!(args.kubelet_node_name);
+        ready_obj["kubelet_log_dir"] = serde_json::json!(rig.log_root.display().to_string());
+    }
+    let mut out = io::stdout().lock();
+    writeln!(out, "READY {ready_obj}").map_err(|e| format!("write stdout: {e}"))?;
+    out.flush().map_err(|e| format!("flush stdout: {e}"))?;
+    drop(out);
+
+    while let Ok((stream, _)) = admin_listener.accept().await {
+        if handle_admin_conn(stream, &pipeline, &requests, rbac_store.as_deref()).await {
+            break;
+        }
+    }
+
+    server.shutdown().await;
+    if let Some(rig) = kubelet_rig {
+        rig.handle.shutdown().await;
+    }
+    Ok(())
+}
 fn main() -> Result<(), String> {
     let args = parse_args()?;
     let api_std = bind_ephemeral()?;
@@ -653,6 +1055,8 @@ fn main() -> Result<(), String> {
         admin_addr,
         &args.kubeconfig,
         args.readonly_kubeconfig.as_deref(),
+        args.enable_node_proxy
+            .then_some(args.kubelet_node_name.as_str()),
     )?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -662,116 +1066,7 @@ fn main() -> Result<(), String> {
         .build()
         .map_err(|e| format!("build tokio runtime: {e}"))?;
 
-    rt.block_on(async move {
-        let cfg = MvccConfig {
-            ring_max_events: args.ring_max_events,
-            ring_max_bytes: args.ring_max_bytes,
-            watch_queue_capacity: args.watch_queue_capacity,
-            ..MvccConfig::default()
-        };
-        let mut raw_pipeline = ApiPipeline::new(MvccCacher::with_config(cfg));
-        if args.enable_admission {
-            raw_pipeline = raw_pipeline.with_config(PipelineConfig {
-                elide_noop_updates: true,
-                admission: Some(AdmissionChain::new()),
-            });
-        }
-        let (rbac_store, sa_issuer) = if args.enable_rbac {
-            let store = Arc::new(SnapshotStore::new(
-                RbacObjectCache::with_bootstrap_policy().compile(),
-            ));
-            let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));
-            let chain = AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)])
-                .map_err(|e| format!("build RBAC AuthorizerChain: {e}"))?;
-            let signing_key =
-                SigningKey::generate().map_err(|e| format!("generate SA JWT signing key: {e}"))?;
-            let key_ring = Arc::new(SigningKeyRing::new(signing_key));
-            let issuer = Arc::new(
-                ServiceAccountTokenAuthenticator::new(SA_TOKEN_ISSUER, key_ring)
-                    .map_err(|e| format!("build SA token issuer: {e}"))?,
-            );
-            raw_pipeline = raw_pipeline
-                .with_authorizer(RbacChainAdapter { chain })
-                .with_rbac_snapshot_store(Arc::clone(&store))
-                .with_token_issuer(Arc::clone(&issuer));
-            (Some(store), Some(issuer))
-        } else {
-            (None, None)
-        };
-        let pipeline = Arc::new(raw_pipeline);
-        seed_namespaces(
-            &pipeline,
-            args.enable_admission || args.enable_rbac,
-            args.enable_admission,
-        )
-        .await?;
-        if rbac_store.is_some() {
-            Box::pin(seed_bootstrap_rbac(&pipeline)).await?;
-            pipeline
-                .refresh_rbac_snapshot()
-                .await
-                .map_err(|e| format!("refresh RBAC snapshot: {e}"))?;
-        }
-
-        let ca_bundle =
-            CaBundle::from_single_der(&material.ca_der).map_err(|e| format!("CA bundle: {e}"))?;
-        let token_str = material.bootstrap_token.as_token_str().to_owned();
-        let mut chain = AuthenticatorChain::new()
-            .with_x509(Arc::new(X509Authenticator::new(ca_bundle)))
-            .with_bootstrap(Arc::new(BootstrapTokenAuthenticator::new(vec![
-                material.bootstrap_token,
-            ])));
-        if let Some(issuer) = &sa_issuer {
-            chain = chain.with_service_account(Arc::clone(issuer));
-        }
-        let bound_pipeline = Arc::clone(&pipeline);
-        let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> = bound_pipeline;
-        let authn = ChainAuthenticator::new(chain, bound_source);
-
-        let api_listener =
-            TcpListener::from_std(api_std).map_err(|e| format!("tokio api listener: {e}"))?;
-        let admin_listener =
-            TcpListener::from_std(admin_std).map_err(|e| format!("tokio admin listener: {e}"))?;
-
-        let requests: RequestLog = Arc::new(Mutex::new(RequestRing::new()));
-        let obs_log = Arc::clone(&requests);
-        let server = ApiServer::new(Arc::clone(&pipeline))
-            .with_authenticator(authn)
-            .with_tls(material.tls)
-            .map_err(|e| format!("configure TLS: {e}"))?
-            .with_bookmark_interval(Duration::from_millis(args.bookmark_interval_ms))
-            .with_request_observer(move |rec| {
-                let mut guard = obs_log
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.push(rec.clone());
-            })
-            .serve(api_listener)
-            .map_err(|e| format!("serve API server: {e}"))?;
-
-        let mut ready_obj = serde_json::json!({
-            "url": material.server_url,
-            "admin_url": material.admin_url,
-            "kubeconfig": args.kubeconfig.display().to_string(),
-            "bootstrap_token": token_str,
-        });
-        if let Some(ro_path) = &args.readonly_kubeconfig {
-            ready_obj["readonly_kubeconfig"] = serde_json::json!(ro_path.display().to_string());
-        }
-        let mut out = io::stdout().lock();
-        writeln!(out, "READY {ready_obj}").map_err(|e| format!("write stdout: {e}"))?;
-        out.flush().map_err(|e| format!("flush stdout: {e}"))?;
-        drop(out);
-
-        while let Ok((stream, _)) = admin_listener.accept().await {
-            if handle_admin_conn(stream, &pipeline, &requests, rbac_store.as_deref()).await {
-                break;
-            }
-        }
-
-        server.shutdown().await;
-        Ok(())
-    })
+    rt.block_on(run_harness(args, api_std, admin_std, material))
 }
 
 #[cfg(test)]
