@@ -1,5 +1,7 @@
 //! `rk-apiserver` integration suite (one test binary).
 //!
+//! * [`admission_policy_webhooks`] — admission / conversion webhooks over
+//!   real mTLS mock servers and `Validating` / `MutatingAdmissionPolicy`.
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
@@ -87,6 +89,7 @@
     missing_docs
 )]
 
+mod admission_policy_webhooks;
 mod aggregation;
 mod common;
 mod compat;

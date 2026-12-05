@@ -9,7 +9,16 @@ publish.workspace = true
 
 # Tier 1 leaf engine (`TIER1_EXACT` in `xtask dep-lint`):
 # zero async runtime, zero HTTP/TLS crates, zero `rk-store-*` dependencies.
+# `policy` (ValidatingAdmissionPolicy / MutatingAdmissionPolicy CEL engines,
+# webhook matching and the AdmissionReview codec) adds the Tier-0 CEL kernel,
+# the admissionregistration types and JSON; the transport lives in
+# `rk-apiserver`.
 [dependencies]
+rk-api-admissionregistration = { workspace = true }
+rk-cel = { workspace = true }
+rk-dyndoc = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
 rk-api-meta = { workspace = true }
 rk-api-core = { workspace = true }
 rk-api-apps = { workspace = true }

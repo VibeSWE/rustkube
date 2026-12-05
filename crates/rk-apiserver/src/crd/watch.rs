@@ -54,6 +54,7 @@ use rk_wire::url::IncludeObject;
 use rk_wire::{EventType, WireFormat};
 use serde_json::{Map, Value};
 
+use super::convert_ctx::{ConversionCache, MAX_ROUNDS, Resolving, resolve_owned, run_sync};
 use super::object::decode_storage;
 use super::rest::{CrRef, CrSelectors, partial};
 use crate::error::{ApiError, ApiResult};
@@ -447,9 +448,44 @@ pub(crate) struct CrWatch<W> {
     pending_error: Option<Box<Status>>,
     last_rev: Revision,
     target: WatchTarget,
+    /// An event of a `strategy: Webhook` CRD waiting for its conversion
+    /// webhook call (driven by `poll_out`, on the watch's own task;
+    /// dropping the watch cancels it): the event, the round and the call.
+    converting: Option<(WatchEvent, usize, Resolving)>,
 }
 
 impl<W: WatchCursor> CrWatch<W> {
+    /// [`Self::map_event`] of a `strategy: Webhook` CRD: run under a
+    /// conversion context; when it needs conversions the event is parked in
+    /// [`Self::converting`] until the webhook answered (`None` meanwhile).
+    ///
+    /// A parked event is NOT delivered: `last_rev` stays at the last
+    /// delivered event (the run's advance is rolled back), so no progress
+    /// bookmark ever claims a revision whose event the client has not
+    /// received; it advances only when the converted event is emitted.
+    fn map_converted(
+        &mut self,
+        ev: WatchEvent,
+        cache: ConversionCache,
+        round: usize,
+    ) -> Option<Item> {
+        let delivered = self.last_rev;
+        let (item, cache, misses) = run_sync(cache, || self.map_event(ev.clone()));
+        if misses.is_empty() {
+            return item;
+        }
+        self.last_rev = delivered;
+        if round >= MAX_ROUNDS {
+            self.cursor = None;
+            let e = ApiError::internal(
+                "conversion webhook failed: custom resource conversion did not settle",
+            );
+            return Some(Item::Error(Box::new(e.into_status())));
+        }
+        self.converting = Some((ev, round, resolve_owned(cache, misses)));
+        None
+    }
+
     fn decode_at(&mut self, e: &KvEntry, rev: Revision) -> Result<Value, Item> {
         decode_storage(&e.value, &self.r.crd, &self.r.ver, &rv_string(rev)).map_err(|err| {
             self.cursor = None;
@@ -637,6 +673,25 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                 self.cursor = None;
                 return Poll::Ready(Some(self.encode(Item::Error(e))));
             }
+            if let Some((_, _, call)) = self.converting.as_mut() {
+                let Poll::Ready(done) = call.as_mut().poll(cx) else {
+                    return Poll::Pending;
+                };
+                let Some((ev, round, _)) = self.converting.take() else {
+                    continue;
+                };
+                let item = match done {
+                    Ok(cache) => self.map_converted(ev, cache, round + 1),
+                    Err(e) => {
+                        self.cursor = None;
+                        Some(Item::Error(Box::new(e.into_status())))
+                    }
+                };
+                if let Some(item) = item {
+                    return Poll::Ready(Some(self.encode(item)));
+                }
+                continue;
+            }
             if self.cursor.is_some() {
                 match self.binding.poll_state(cx) {
                     Bound::Serving => {}
@@ -664,7 +719,12 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
-                    if let Some(item) = self.map_event(ev) {
+                    let item = if self.r.crd.conversion.is_some() {
+                        self.map_converted(ev, ConversionCache::default(), 0)
+                    } else {
+                        self.map_event(ev)
+                    };
+                    if let Some(item) = item {
                         return Poll::Ready(Some(self.encode(item)));
                     }
                 }
@@ -676,10 +736,16 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
         if !(self.allow_bookmarks && self.initial_done) || self.cursor.is_none() {
             return None;
         }
-        Some(self.encode(Item::Bookmark {
-            rev: self.last_rev,
-            end: false,
-        }))
+        // `last_rev` never advances for an event still parked for
+        // conversion ([`Self::map_converted`]); and when an earlier event of
+        // the parked event's own (multi-key) revision was delivered, the
+        // bookmark stays just below that revision: it promises only events
+        // already delivered.
+        let rev = match &self.converting {
+            Some((ev, _, _)) => self.last_rev.min(Revision(ev.rev().0.saturating_sub(1))),
+            None => self.last_rev,
+        };
+        Some(self.encode(Item::Bookmark { rev, end: false }))
     }
 
     fn initial_events_done(&self) -> bool {
@@ -790,6 +856,7 @@ where
             pending_error,
             last_rev,
             target,
+            converting: None,
         })
     }
 }

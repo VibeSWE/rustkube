@@ -1,0 +1,937 @@
+//! Astra 6.2 R2 regressions of dynamic admission and CRD conversion
+//! (a child of [`super`], sharing its mTLS mock webhooks and helpers):
+//!
+//! * P1-3 — `TokenRequest` and custom resource `/scale` admission run every
+//!   mutating hook BEFORE static validation (a webhook-mutated invalid
+//!   value is caught),
+//! * P1-4 — `matchPolicy: Equivalent` on a custom resource's `/scale`, and
+//!   an `Exact` `MutatingAdmissionPolicyBinding` paired with an
+//!   `Equivalent` policy,
+//! * P1-6 — a cross-version `/status` write with genuinely different
+//!   version schemas never sends a relabelled placeholder to the webhook,
+//! * P1-7 — a watch never bookmarks past an event parked for conversion,
+//! * P1-8 — an unpaginated cross-version LIST whose converted output
+//!   exceeds the webhook response limit converts in bounded batches;
+//!
+//! and the Astra 6.2 R3 regressions:
+//!
+//! * P1-3 — a built-in `/scale` carries a typed `Scale` through mutation
+//!   and static validation (`as_scale()` sees the post-mutation replicas),
+//! * P1-4 — a custom resource `/scale`'s `Equivalent` candidates are only
+//!   the served versions exposing `/scale`.
+
+use core::future::poll_fn;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
+
+use rk_admission::{AdmissionAttributes, AdmissionError, AdmissionObject};
+use rk_api_meta::GroupResource;
+use rk_apiserver::AdmissionPlugin;
+use rk_authn::{ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing};
+
+use super::*;
+
+/// A static validating plugin: rejects a `TokenRequest` audience
+/// `INVALID` and a custom resource `/scale` of 13 replicas, recording what
+/// it validated.
+#[derive(Default)]
+struct StaticValidation {
+    seen: Mutex<Vec<String>>,
+}
+
+impl AdmissionPlugin for StaticValidation {
+    fn validate(
+        &self,
+        attrs: &AdmissionAttributes,
+        obj: &AdmissionObject,
+        _old: Option<&AdmissionObject>,
+    ) -> Result<(), AdmissionError> {
+        let refuse = |resource: &'static str, msg: &str| -> Result<(), AdmissionError> {
+            Err(AdmissionError::forbidden(
+                "StaticValidation",
+                GroupResource {
+                    group: "",
+                    resource,
+                },
+                &attrs.name,
+                msg,
+            ))
+        };
+        if let Some(tr) = obj.as_token_request() {
+            let auds = tr.spec.audiences.clone().unwrap_or_default();
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("token:{}", auds.join(",")));
+            if auds.iter().any(|a| a == "INVALID") {
+                return refuse("serviceaccounts", "invalid audience");
+            }
+        }
+        if let Some(s) = obj.as_scale() {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("scale:{}", s.spec.replicas));
+            if s.spec.replicas == 13 {
+                return refuse("widgets", "unlucky replicas");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// P1-3: a mutating webhook rewriting a `TokenRequest`'s audience to an
+/// invalid value is caught by static validation — which runs on the
+/// post-mutation object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_request_static_validation_sees_mutated_audience() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            if review["request"]["object"]["spec"]["audiences"][0] == "mutate-me" {
+                ok(patch(
+                    review,
+                    &json!([{"op": "replace", "path": "/spec/audiences", "value": ["INVALID"]}]),
+                ))
+            } else {
+                ok(allow(review))
+            }
+        }),
+    )
+    .await;
+    let ring = SigningKeyRing::new(SigningKey::generate().unwrap());
+    let issuer = Arc::new(
+        ServiceAccountTokenAuthenticator::new("https://kubernetes.default.svc", Arc::new(ring))
+            .unwrap(),
+    );
+    let plugin = Arc::new(StaticValidation::default());
+    let api = pipeline(&p, mock.port, true)
+        .with_token_issuer(issuer)
+        .with_admission_plugin(plugin.clone());
+    let sa = json!({"apiVersion": "v1", "kind": "ServiceAccount",
+                    "metadata": {"name": "sa", "namespace": "default"}});
+    let r = req(
+        &api,
+        Method::Post,
+        "/api/v1/namespaces/default/serviceaccounts",
+        &sa,
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "aud",
+        vec![webhook(
+            "aud.example.com",
+            url_client(&mock, "/aud", &ca_b64(&p)),
+            &json!({"rules": [{"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"],
+                               "resources": ["serviceaccounts/token"]}]}),
+        )],
+    )])
+    .unwrap();
+    let token = "/api/v1/namespaces/default/serviceaccounts/sa/token";
+    let tr = |aud: &str| {
+        json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+               "spec": {"audiences": [aud]}})
+    };
+    let r = req(&api, Method::Post, token, &tr("mutate-me")).await;
+    assert_eq!(r.code, 403, "the mutated audience is validated: {}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid audience"),
+        "{}",
+        r.body
+    );
+    assert_eq!(mock.count("/aud"), 1);
+    let r = req(&api, Method::Post, token, &tr("api")).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let seen = plugin.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec!["token:INVALID".to_owned(), "token:api".to_owned()],
+        "static validation only ever saw post-mutation TokenRequests"
+    );
+}
+
+/// A two-version (`v1` storage, `v2`) `strategy: None` CRD with `/status`
+/// and `/scale` on both versions.
+fn scalable_crd(group: &str) -> Value {
+    let schema = json!({"openAPIV3Schema": {"type": "object", "properties": {
+        "spec": {"type": "object", "properties": {"replicas": {"type": "integer"}}},
+        "status": {"type": "object", "properties": {"replicas": {"type": "integer"}}}}}});
+    let sub = json!({"status": {}, "scale": {"specReplicasPath": ".spec.replicas",
+                                              "statusReplicasPath": ".status.replicas"}});
+    json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": format!("widgets.{group}")},
+        "spec": {
+            "group": group, "scope": "Namespaced",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "versions": [
+                {"name": "v1", "served": true, "storage": true, "schema": schema,
+                 "subresources": sub},
+                {"name": "v2", "served": true, "storage": false, "schema": schema,
+                 "subresources": sub}
+            ]
+        }
+    })
+}
+
+async fn create_widget(api: &ApiPipeline<MvccCacher>, group: &str, replicas: i64) {
+    let r = req(api, Method::Post, CRDS, &scalable_crd(group)).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let w = json!({"apiVersion": format!("{group}/v1"), "kind": "Widget",
+                   "metadata": {"name": "w", "namespace": "default"},
+                   "spec": {"replicas": replicas}});
+    let r = req(
+        api,
+        Method::Post,
+        &format!("/apis/{group}/v1/namespaces/default/widgets"),
+        &w,
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+}
+
+fn scale_body(n: i64) -> Value {
+    json!({"apiVersion": "autoscaling/v1", "kind": "Scale",
+           "metadata": {"name": "w", "namespace": "default"}, "spec": {"replicas": n}})
+}
+
+/// P1-3: a mutating webhook rewriting a custom resource `/scale` to an
+/// invalid replica count is caught by static validation of the
+/// post-mutation `Scale`; nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cr_scale_static_validation_sees_mutated_replicas() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            if review["request"]["object"]["spec"]["replicas"] == 4 {
+                ok(patch(
+                    review,
+                    &json!([{"op": "replace", "path": "/spec/replicas", "value": 13}]),
+                ))
+            } else {
+                ok(allow(review))
+            }
+        }),
+    )
+    .await;
+    let plugin = Arc::new(StaticValidation::default());
+    let api = pipeline(&p, mock.port, true).with_admission_plugin(plugin.clone());
+    create_widget(&api, "scale.example.com", 1).await;
+    api.set_mutating_webhook_configurations(&[mutating(
+        "rescale",
+        vec![webhook(
+            "rescale.example.com",
+            url_client(&mock, "/rescale", &ca_b64(&p)),
+            &json!({"rules": [{"operations": ["UPDATE"], "apiGroups": ["scale.example.com"],
+                               "apiVersions": ["v1"], "resources": ["widgets/scale"]}]}),
+        )],
+    )])
+    .unwrap();
+    let w = "/apis/scale.example.com/v1/namespaces/default/widgets/w";
+    let r = req(&api, Method::Put, &format!("{w}/scale"), &scale_body(4)).await;
+    assert_eq!(r.code, 403, "the mutated Scale is validated: {}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("unlucky replicas"),
+        "{}",
+        r.body
+    );
+    let r = req(&api, Method::Get, w, &Value::Null).await;
+    assert_eq!(r.body["spec"]["replicas"], 1, "nothing written: {}", r.body);
+    let r = req(&api, Method::Put, &format!("{w}/scale"), &scale_body(3)).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.body["spec"]["replicas"], 3);
+    let seen = plugin.seen.lock().unwrap().clone();
+    assert!(seen.contains(&"scale:13".to_owned()), "{seen:?}");
+    assert!(!seen.contains(&"scale:4".to_owned()), "{seen:?}");
+}
+
+/// P1-4: a custom resource `/scale` request carries the CRD's served
+/// versions, so a webhook / policy naming ANOTHER served version's `/scale`
+/// matches under `matchPolicy: Equivalent` (never under `Exact`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cr_scale_matches_equivalent_served_versions() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            if review["request"]["object"]["spec"]["replicas"].as_i64() == Some(7) {
+                ok(deny(review, 422, "seven is denied at v2"))
+            } else {
+                ok(allow(review))
+            }
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+    let group = "eqscale.example.com";
+    create_widget(&api, group, 1).await;
+    let install = |policy: &str| {
+        api.set_validating_webhook_configurations(&[validating(
+            "v2scale",
+            vec![webhook(
+                "v2scale.example.com",
+                url_client(&mock, "/v2scale", &ca_b64(&p)),
+                &json!({"matchPolicy": policy,
+                        "rules": [{"operations": ["UPDATE"], "apiGroups": [group],
+                                   "apiVersions": ["v2"], "resources": ["widgets/scale"]}]}),
+            )],
+        )])
+        .unwrap();
+    };
+    let scale = format!("/apis/{group}/v1/namespaces/default/widgets/w/scale");
+    install("Exact");
+    let r = req(&api, Method::Put, &scale, &scale_body(7)).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(mock.count("/v2scale"), 0, "Exact never matches v1 /scale");
+
+    install("Equivalent");
+    let r = req(&api, Method::Put, &scale, &scale_body(7)).await;
+    assert_eq!(r.code, 422, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("seven is denied at v2"),
+        "{}",
+        r.body
+    );
+    let (_, review) = mock.calls().pop().unwrap();
+    let rq = &review["request"];
+    assert_eq!(rq["resource"]["version"], "v2", "{review}");
+    assert_eq!(rq["requestResource"]["version"], "v1", "{review}");
+    assert_eq!(rq["subResource"], "scale");
+    assert_eq!(
+        rq["kind"],
+        json!({"group": "autoscaling", "version": "v1", "kind": "Scale"})
+    );
+    api.set_validating_webhook_configurations(&[]).unwrap();
+
+    // A ValidatingAdmissionPolicy naming v2 `/scale` evaluates a v1
+    // `/scale` request under Equivalent too.
+    let policy: ValidatingAdmissionPolicy = decode(&json!({
+        "metadata": {"name": "max-scale"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "matchPolicy": "Equivalent",
+                "resourceRules": [{"operations": ["UPDATE"], "apiGroups": [group],
+                                   "apiVersions": ["v2"], "resources": ["widgets/scale"]}]
+            },
+            "validations": [{"expression": "request.resource.version == 'v2' && object.spec.replicas < 100",
+                             "message": "too many"}]
+        }
+    }));
+    let binding: ValidatingAdmissionPolicyBinding = decode(&json!({
+        "metadata": {"name": "max-scale-binding"},
+        "spec": {"policyName": "max-scale", "validationActions": ["Deny"]}}));
+    api.set_validating_admission_policies(&[policy], &[binding])
+        .unwrap();
+    let r = req(&api, Method::Put, &scale, &scale_body(150)).await;
+    assert_eq!(r.code, 422, "{}", r.body);
+    assert!(
+        r.body["message"].as_str().unwrap().contains("too many"),
+        "{}",
+        r.body
+    );
+    let r = req(&api, Method::Put, &scale, &scale_body(5)).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+}
+
+/// P1-4: an `Exact` binding on the INCOMING version paired with an
+/// `Equivalent` `MutatingAdmissionPolicy` naming another served version
+/// still mutates: the binding is matched against the original request,
+/// never re-matched against the converted one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_binding_with_equivalent_mutating_policy_mutates() {
+    let p = pki();
+    let mock = serve(&p, Arc::new(|_, review| ok(allow(review)))).await;
+    let api = pipeline(&p, mock.port, true);
+    let r = req(
+        &api,
+        Method::Post,
+        CRDS,
+        &crd_two_versions(("map.example.com", "widgets"), "Widget", &json!({})),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let map: MutatingAdmissionPolicy = decode(&json!({
+        "metadata": {"name": "label-at-v2"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "matchPolicy": "Equivalent",
+                "resourceRules": [{"operations": ["CREATE"], "apiGroups": ["map.example.com"],
+                                   "apiVersions": ["v2"], "resources": ["widgets"]}]
+            },
+            "mutations": [{"patchType": "ApplyConfiguration", "applyConfiguration": {
+                "expression": "Object{metadata: Object.metadata{labels: {'seen': object.apiVersion == 'map.example.com/v2' ? 'v2' : 'other'}}}"}}]
+        }
+    }));
+    let mb: MutatingAdmissionPolicyBinding = decode(&json!({
+        "metadata": {"name": "label-at-v2-binding"},
+        "spec": {"policyName": "label-at-v2", "matchResources": {
+            "matchPolicy": "Exact",
+            "resourceRules": [{"operations": ["CREATE"], "apiGroups": ["map.example.com"],
+                               "apiVersions": ["v1"], "resources": ["widgets"]}]}}}));
+    api.set_mutating_admission_policies(&[map], &[mb]).unwrap();
+    let w = json!({"apiVersion": "map.example.com/v1", "kind": "Widget",
+                   "metadata": {"name": "w", "namespace": "default"}, "spec": {"size": 1}});
+    let r = req(
+        &api,
+        Method::Post,
+        "/apis/map.example.com/v1/namespaces/default/widgets",
+        &w,
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(r.body["apiVersion"], "map.example.com/v1");
+    assert_eq!(
+        labels(&r),
+        json!({"seen": "v2"}),
+        "the policy mutated the v2 view and the result was converted back"
+    );
+    // The Exact binding still excludes requests at other versions.
+    let mut w2 = w.clone();
+    w2["apiVersion"] = json!("map.example.com/v2");
+    w2["metadata"]["name"] = json!("w2");
+    let r = req(
+        &api,
+        Method::Post,
+        "/apis/map.example.com/v2/namespaces/default/widgets",
+        &w2,
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert!(labels(&r).is_null(), "{}", r.body);
+}
+
+/// Strictly validating conversion between genuinely different schemas:
+/// `v1` `spec.hostPort` ("host:port") ⇄ `v2` `spec.host` + `spec.port`.
+/// An input that is not a valid object of its own version (a relabelled
+/// placeholder) fails the review and is counted.
+fn host_port_convert(review: &Value, invalid: &AtomicUsize) -> Value {
+    let desired = review["request"]["desiredAPIVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let uid = review["request"]["uid"].clone();
+    let fail = |msg: String| {
+        invalid.fetch_add(1, Ordering::SeqCst);
+        json!({"apiVersion": "apiextensions.k8s.io/v1", "kind": "ConversionReview",
+               "response": {"uid": uid, "result": {"status": "Failure", "message": msg}}})
+    };
+    let mut out = Vec::new();
+    for o in review["request"]["objects"].as_array().unwrap() {
+        let mut o = o.clone();
+        let spec = o["spec"].clone();
+        let (host, port) = match o["apiVersion"].as_str() {
+            Some("hp.example.com/v1") => {
+                let hp = spec["hostPort"].as_str().unwrap_or("");
+                if !spec["host"].is_null() || !spec["port"].is_null() {
+                    return fail(format!("v1 input carries v2 fields: {o}"));
+                }
+                let Some((h, p)) = hp.split_once(':') else {
+                    return fail(format!("v1 input lacks spec.hostPort: {o}"));
+                };
+                (h.to_owned(), p.parse::<i64>().unwrap_or(0))
+            }
+            Some("hp.example.com/v2") => {
+                if !spec["hostPort"].is_null() {
+                    return fail(format!("v2 input carries spec.hostPort: {o}"));
+                }
+                match (spec["host"].as_str(), spec["port"].as_i64()) {
+                    (Some(h), Some(p)) => (h.to_owned(), p),
+                    _ => return fail(format!("v2 input lacks spec.host/port: {o}")),
+                }
+            }
+            other => return fail(format!("unexpected apiVersion {other:?}")),
+        };
+        o["spec"] = if desired.ends_with("/v1") {
+            json!({"hostPort": format!("{host}:{port}")})
+        } else {
+            json!({"host": host, "port": port})
+        };
+        o["apiVersion"] = json!(desired);
+        out.push(o);
+    }
+    json!({"apiVersion": "apiextensions.k8s.io/v1", "kind": "ConversionReview",
+           "response": {"uid": uid, "result": {"status": "Success"}, "convertedObjects": out}})
+}
+
+/// P1-6: a cross-version `/status` write of a `strategy: Webhook` CRD whose
+/// versions have genuinely different `spec` schemas: the forward conversion
+/// is awaited first, the status spliced onto the REAL request-version
+/// object, then converted back — the webhook never receives a relabelled
+/// placeholder (it would reject it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_version_status_write_converts_in_two_phases() {
+    let p = pki();
+    let invalid = Arc::new(AtomicUsize::new(0));
+    let inv = Arc::clone(&invalid);
+    let mock = serve(
+        &p,
+        Arc::new(move |_, review| ok(host_port_convert(review, &inv))),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+    let status = json!({"type": "object", "properties": {"state": {"type": "string"}}});
+    let v1 = json!({"openAPIV3Schema": {"type": "object", "properties": {
+        "spec": {"type": "object", "required": ["hostPort"],
+                 "properties": {"hostPort": {"type": "string"}}},
+        "status": status}}});
+    let v2 = json!({"openAPIV3Schema": {"type": "object", "properties": {
+        "spec": {"type": "object", "required": ["host", "port"],
+                 "properties": {"host": {"type": "string"}, "port": {"type": "integer"}}},
+        "status": status}}});
+    let mut crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "endpoints.hp.example.com"},
+        "spec": {
+            "group": "hp.example.com", "scope": "Namespaced",
+            "names": {"plural": "endpoints", "singular": "endpoint", "kind": "Endpoint"},
+            "versions": [
+                {"name": "v1", "served": true, "storage": true, "schema": v1,
+                 "subresources": {"status": {}}},
+                {"name": "v2", "served": true, "storage": false, "schema": v2,
+                 "subresources": {"status": {}}}
+            ]
+        }
+    });
+    crd["spec"]["conversion"] = conversion_spec(&mock, &ca_b64(&p))["conversion"].clone();
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let at1 = "/apis/hp.example.com/v1/namespaces/default/endpoints";
+    let at2 = "/apis/hp.example.com/v2/namespaces/default/endpoints";
+    let e = json!({"apiVersion": "hp.example.com/v1", "kind": "Endpoint",
+                   "metadata": {"name": "db", "namespace": "default"},
+                   "spec": {"hostPort": "db:5432"}});
+    let r = req(&api, Method::Post, at1, &e).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let r = req(&api, Method::Get, &format!("{at2}/db"), &Value::Null).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.body["spec"], json!({"host": "db", "port": 5432}));
+    let mut obj = r.body;
+    obj["status"] = json!({"state": "ready"});
+    let before = mock.calls().len();
+    let r = req(&api, Method::Put, &format!("{at2}/db/status"), &obj).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.body["apiVersion"], "hp.example.com/v2");
+    assert_eq!(r.body["spec"], json!({"host": "db", "port": 5432}));
+    assert_eq!(r.body["status"]["state"], "ready");
+    assert!(mock.calls().len() > before, "the write converted");
+    assert_eq!(
+        invalid.load(Ordering::SeqCst),
+        0,
+        "no relabelled placeholder ever reached the webhook: {:?}",
+        mock.calls()
+    );
+    let r = req(&api, Method::Get, &format!("{at1}/db"), &Value::Null).await;
+    assert_eq!(r.body["spec"], json!({"hostPort": "db:5432"}), "{}", r.body);
+    assert_eq!(r.body["status"]["state"], "ready", "{}", r.body);
+}
+
+fn rv_of(v: &Value) -> u64 {
+    v["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// P1-7: while an event waits for a slow conversion webhook, a progress
+/// bookmark never claims its revision; it does once the converted event is
+/// delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_never_bookmarks_past_a_parked_event() {
+    let p = pki();
+    let slow = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (s, g) = (Arc::clone(&slow), Arc::clone(&gate));
+    let handler: AsyncHandler = Arc::new(move |_path, review| {
+        let (s, g) = (Arc::clone(&s), Arc::clone(&g));
+        Box::pin(async move {
+            if s.load(Ordering::SeqCst) {
+                g.notified().await;
+            }
+            ok(converting(&review))
+        })
+    });
+    let mock = serve_async(&p, handler).await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+    let crd = crd_two_versions(
+        ("example.com", "gadgets"),
+        "Gadget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let v1 = "/apis/example.com/v1/namespaces/default/gadgets";
+    let g = |name: &str| {
+        json!({"apiVersion": "example.com/v1", "kind": "Gadget",
+               "metadata": {"name": name, "namespace": "default"}, "spec": {"size": 1}})
+    };
+    let r = req(&api, Method::Post, v1, &g("first")).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let rv1 = rv_of(&r.body);
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let target = format!(
+        "/apis/example.com/v2/namespaces/default/gadgets?watch=true&allowWatchBookmarks=true&resourceVersion={rv1}"
+    );
+    let reply = api
+        .handle(&RestRequest {
+            method: Method::Get,
+            target: &target,
+            accept: "application/json",
+            content_type: "",
+            body: &[],
+            identity: &id,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+    let RestReply::Watch(mut w) = reply else {
+        panic!("not a watch");
+    };
+    slow.store(true, Ordering::SeqCst);
+    let calls_before = mock.calls().len();
+    let r = req(&api, Method::Post, v1, &g("second")).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let rv2 = rv_of(&r.body);
+    assert!(rv2 > rv1);
+    // The event is parked: its conversion is in flight.
+    let parked = tokio::time::timeout(
+        Duration::from_millis(500),
+        poll_fn(|cx| w.stream.poll_out(cx)),
+    )
+    .await;
+    assert!(parked.is_err(), "the slow conversion is still in flight");
+    assert_eq!(
+        mock.calls().len(),
+        calls_before + 1,
+        "the parked event's conversion reached the webhook"
+    );
+    let b = w.stream.progress_bookmark().expect("a progress bookmark");
+    let at: u64 = b.resource_version.parse().unwrap();
+    assert!(
+        at < rv2,
+        "bookmark {at} claims the undelivered event at {rv2}"
+    );
+    // Released: the converted event is delivered, then bookmarks advance.
+    gate.notify_one();
+    let ev = tokio::time::timeout(Duration::from_secs(10), poll_fn(|cx| w.stream.poll_out(cx)))
+        .await
+        .expect("converted event delivered")
+        .expect("stream open");
+    let body: Value = serde_json::from_slice(&ev.body).unwrap();
+    assert_eq!(body["metadata"]["name"], "second", "{body}");
+    assert_eq!(body["apiVersion"], "example.com/v2", "{body}");
+    assert_eq!(ev.resource_version, rv2.to_string());
+    let b = w.stream.progress_bookmark().expect("a progress bookmark");
+    assert_eq!(b.resource_version, rv2.to_string());
+}
+
+/// P1-8: an unpaginated cross-version LIST whose converted output exceeds
+/// the webhook response limit (3 MiB) converts completely, in several
+/// bounded `ConversionReview`s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn huge_cross_version_list_converts_in_bounded_batches() {
+    let p = pki();
+    let mock = serve(&p, Arc::new(|_, review| ok(converting(review)))).await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+    let schema = json!({"openAPIV3Schema": {"type": "object", "properties": {
+        "spec": {"type": "object", "properties": {"blob": {"type": "string"}}}}}});
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "blobs.example.com"},
+        "spec": {
+            "group": "example.com", "scope": "Namespaced",
+            "names": {"plural": "blobs", "singular": "blob", "kind": "Blob"},
+            "versions": [
+                {"name": "v1", "served": true, "storage": true, "schema": schema},
+                {"name": "v2", "served": true, "storage": false, "schema": schema}
+            ],
+            "conversion": conversion_spec(&mock, &ca_b64(&p))["conversion"]
+        }
+    });
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let v1 = "/apis/example.com/v1/namespaces/default/blobs";
+    let blob = "x".repeat(100 * 1024);
+    let n = 40;
+    for i in 0..n {
+        let b = json!({"apiVersion": "example.com/v1", "kind": "Blob",
+                       "metadata": {"name": format!("b{i:02}"), "namespace": "default"},
+                       "spec": {"blob": blob}});
+        let r = req(&api, Method::Post, v1, &b).await;
+        assert_eq!(r.code, 201, "{}", r.body);
+    }
+    let before = mock.calls().len();
+    let r = req(
+        &api,
+        Method::Get,
+        "/apis/example.com/v2/namespaces/default/blobs",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    let items = r.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), n);
+    assert!(
+        items
+            .iter()
+            .all(|i| i["apiVersion"] == "example.com/v2" && i["spec"]["blob"] == json!(blob))
+    );
+    let reviews: Vec<Value> = mock
+        .calls()
+        .into_iter()
+        .skip(before)
+        .map(|(_, r)| r)
+        .collect();
+    assert!(
+        reviews.len() > 1,
+        "several bounded reviews: {}",
+        reviews.len()
+    );
+    let total: usize = reviews
+        .iter()
+        .map(|r| r["request"]["objects"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(total, n, "every object converted exactly once");
+    for r in &reviews {
+        let bytes = serde_json::to_vec(&r["request"]["objects"]).unwrap().len();
+        assert!(bytes <= 768 * 1024, "a review stays bounded: {bytes} bytes");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Astra 6.2 R3 regressions
+// ---------------------------------------------------------------------------
+
+/// R3 P1-3: a built-in `/scale` (`apps/v1 deployments/scale`) carries a
+/// typed `Scale` through admission: a mutating webhook rewriting
+/// `spec.replicas` is caught by a static validating plugin reading
+/// `as_scale()` on the post-mutation `Scale`; nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builtin_scale_static_validation_sees_mutated_typed_scale() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            if review["request"]["object"]["spec"]["replicas"] == 4 {
+                ok(patch(
+                    review,
+                    &json!([{"op": "replace", "path": "/spec/replicas", "value": 13}]),
+                ))
+            } else {
+                ok(allow(review))
+            }
+        }),
+    )
+    .await;
+    let plugin = Arc::new(StaticValidation::default());
+    let api = pipeline(&p, mock.port, true).with_admission_plugin(plugin.clone());
+    let deps = "/apis/apps/v1/namespaces/default/deployments";
+    let r = req(&api, Method::Post, deps, &super::deployment("web")).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "rescale",
+        vec![webhook(
+            "rescale.example.com",
+            url_client(&mock, "/rescale", &ca_b64(&p)),
+            &json!({"rules": [{"operations": ["UPDATE"], "apiGroups": ["apps"],
+                               "apiVersions": ["v1"], "resources": ["deployments/scale"]}]}),
+        )],
+    )])
+    .unwrap();
+    let scale = |n: i64| {
+        json!({"apiVersion": "autoscaling/v1", "kind": "Scale",
+               "metadata": {"name": "web", "namespace": "default"}, "spec": {"replicas": n}})
+    };
+    let url = format!("{deps}/web/scale");
+    let r = req(&api, Method::Put, &url, &scale(4)).await;
+    assert_eq!(r.code, 403, "the mutated Scale is validated: {}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("unlucky replicas"),
+        "{}",
+        r.body
+    );
+    assert_eq!(mock.count("/rescale"), 1);
+    let r = req(&api, Method::Get, &format!("{deps}/web"), &Value::Null).await;
+    assert_eq!(r.body["spec"]["replicas"], 1, "nothing written: {}", r.body);
+    let r = req(&api, Method::Put, &url, &scale(3)).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.body["spec"]["replicas"], 3);
+    let seen = plugin.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec!["scale:13".to_owned(), "scale:3".to_owned()],
+        "static validation saw typed post-mutation Scales only"
+    );
+}
+
+/// R3 P1-4: a custom resource `/scale` request's `Equivalent` candidates
+/// are only the served versions exposing `/scale`: with `/scale` on `v1`
+/// only, a policy exclusion naming `v2` `widgets/scale` never suppresses
+/// enforcement on `v1` `/scale` (an exclusion naming `v1` still does).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cr_scale_exclusion_on_version_without_scale_never_suppresses() {
+    let p = pki();
+    let mock = serve(&p, Arc::new(|_, review| ok(allow(review)))).await;
+    let api = pipeline(&p, mock.port, true);
+    let group = "noscale.example.com";
+    let mut crd = scalable_crd(group);
+    crd["spec"]["versions"][1]["subresources"] = json!({"status": {}});
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let w = json!({"apiVersion": format!("{group}/v1"), "kind": "Widget",
+                   "metadata": {"name": "w", "namespace": "default"},
+                   "spec": {"replicas": 1}});
+    let r = req(
+        &api,
+        Method::Post,
+        &format!("/apis/{group}/v1/namespaces/default/widgets"),
+        &w,
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let scale = format!("/apis/{group}/v1/namespaces/default/widgets/w/scale");
+    let r = req(
+        &api,
+        Method::Get,
+        &format!("/apis/{group}/v2/namespaces/default/widgets/w/scale"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r.code, 404, "v2 has no /scale: {}", r.body);
+
+    let install = |excluded: &str| {
+        let policy: ValidatingAdmissionPolicy = decode(&json!({
+            "metadata": {"name": "max-scale"},
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {
+                    "matchPolicy": "Equivalent",
+                    "resourceRules": [{"operations": ["UPDATE"], "apiGroups": [group],
+                                       "apiVersions": ["v1"], "resources": ["widgets/scale"]}],
+                    "excludeResourceRules": [{"operations": ["UPDATE"], "apiGroups": [group],
+                                              "apiVersions": [excluded],
+                                              "resources": ["widgets/scale"]}]
+                },
+                "validations": [{"expression": "object.spec.replicas < 100",
+                                 "message": "too many"}]
+            }
+        }));
+        let binding: ValidatingAdmissionPolicyBinding = decode(&json!({
+            "metadata": {"name": "max-scale-binding"},
+            "spec": {"policyName": "max-scale", "validationActions": ["Deny"]}}));
+        api.set_validating_admission_policies(&[policy], &[binding])
+            .unwrap();
+    };
+    install("v2");
+    let r = req(&api, Method::Put, &scale, &scale_body(150)).await;
+    assert_eq!(
+        r.code, 422,
+        "an exclusion naming v2 (no /scale) never suppresses v1 /scale: {}",
+        r.body
+    );
+    assert!(
+        r.body["message"].as_str().unwrap().contains("too many"),
+        "{}",
+        r.body
+    );
+    let r = req(&api, Method::Put, &scale, &scale_body(5)).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+
+    install("v1");
+    let r = req(&api, Method::Put, &scale, &scale_body(150)).await;
+    assert_eq!(
+        r.code, 200,
+        "an exclusion naming v1 /scale applies: {}",
+        r.body
+    );
+}
+
+/// Astra 6.2 R4 P1-1: an `ApplyConfiguration` adding a keyless item to an
+/// ABSENT list-map field fails the mutation (never cloned around the key
+/// check); under `failurePolicy: Ignore` the object is left uncorrupted
+/// and a later policy's valid item lands alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignored_keyless_item_on_absent_list_map_does_not_corrupt() {
+    let p = pki();
+    let mock = serve(&p, Arc::new(|_, review| ok(allow(review)))).await;
+    let api = pipeline(&p, mock.port, true);
+    let schema = json!({"openAPIV3Schema": {"type": "object", "properties": {
+        "spec": {"type": "object", "properties": {
+            "size": {"type": "integer"},
+            "l": {"type": "array", "x-kubernetes-list-type": "map",
+                  "x-kubernetes-list-map-keys": ["name"],
+                  "items": {"type": "object", "required": ["name"], "properties": {
+                      "name": {"type": "string"}, "v": {"type": "integer"}}}}}}}}});
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "lists.lm.example.com"},
+        "spec": {
+            "group": "lm.example.com", "scope": "Namespaced",
+            "names": {"plural": "lists", "singular": "list", "kind": "List"},
+            "versions": [{"name": "v1", "served": true, "storage": true, "schema": schema}]
+        }
+    });
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let policy = |name: &str, failure: &str, item: &str| -> MutatingAdmissionPolicy {
+        decode(&json!({
+            "metadata": {"name": name},
+            "spec": {
+                "failurePolicy": failure,
+                "matchConstraints": {"resourceRules": [{"operations": ["CREATE"],
+                    "apiGroups": ["lm.example.com"], "apiVersions": ["v1"],
+                    "resources": ["lists"]}]},
+                "mutations": [{"patchType": "ApplyConfiguration", "applyConfiguration": {
+                    "expression": format!("Object{{spec: Object.spec{{l: [Object.spec.l{{{item}}}]}}}}")}}]
+            }
+        }))
+    };
+    let binding = |name: &str| -> MutatingAdmissionPolicyBinding {
+        decode(&json!({"metadata": {"name": format!("{name}-binding")},
+                       "spec": {"policyName": name}}))
+    };
+    // Bindings run in name order: the keyless item first, then a valid one.
+    api.set_mutating_admission_policies(
+        &[
+            policy("a-keyless", "Ignore", "v: 1"),
+            policy("b-named", "Fail", "name: 'ok', v: 2"),
+        ],
+        &[binding("a-keyless"), binding("b-named")],
+    )
+    .unwrap();
+    let r = req(
+        &api,
+        Method::Post,
+        "/apis/lm.example.com/v1/namespaces/default/lists",
+        &json!({"apiVersion": "lm.example.com/v1", "kind": "List",
+                "metadata": {"name": "x", "namespace": "default"}, "spec": {"size": 1}}),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(
+        r.body["spec"],
+        json!({"size": 1, "l": [{"name": "ok", "v": 2}]}),
+        "the ignored keyless item never reached the object"
+    );
+}

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::compile::{CompiledCrd, CompiledVersion};
+use crate::conversion::{ConversionTransport, WebhookConverter};
 
 /// One immutable view of every compiled CRD.
 #[derive(Debug, Default, Clone)]
@@ -129,6 +130,9 @@ impl TypeRegistry {
 #[derive(Debug, Default)]
 pub struct CrdRegistry {
     snap: RwLock<Arc<TypeRegistry>>,
+    /// The server's conversion webhook transport, attached to every
+    /// `strategy: Webhook` CRD on its way into a snapshot.
+    transport: RwLock<Option<Arc<dyn ConversionTransport>>>,
 }
 
 impl CrdRegistry {
@@ -166,8 +170,56 @@ impl CrdRegistry {
         }
     }
 
+    /// Installs the conversion webhook transport and attaches it to every
+    /// `strategy: Webhook` CRD already published (and every later one).
+    pub fn set_conversion_transport(&self, transport: Arc<dyn ConversionTransport>) {
+        *self
+            .transport
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(transport);
+        let cur = self.load();
+        if cur.iter().any(|c| c.conversion.is_some()) {
+            self.update(|r| {
+                let crds: Vec<Arc<CompiledCrd>> = r.by_name.values().cloned().collect();
+                for c in crds {
+                    if c.conversion.is_some() {
+                        let mut next = CompiledCrd::clone(&c);
+                        self.attach_conversion(&mut next);
+                        r.insert(Arc::new(next));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Attaches the installed transport to `crd`'s webhook converter (a
+    /// no-op for `strategy: None`). Without a transport the converter stays
+    /// detached and every conversion through it fails closed.
+    pub fn attach_conversion(&self, crd: &mut CompiledCrd) {
+        let Some(conv) = crd.conversion.as_ref() else {
+            return;
+        };
+        let transport = self
+            .transport
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let same = match (&conv.transport, &transport) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            crd.conversion = Some(Arc::new(WebhookConverter {
+                transport,
+                ..WebhookConverter::clone(conv)
+            }));
+        }
+    }
+
     /// Inserts or replaces a compiled CRD; returns the new snapshot.
-    pub fn upsert(&self, crd: CompiledCrd) -> Arc<TypeRegistry> {
+    pub fn upsert(&self, mut crd: CompiledCrd) -> Arc<TypeRegistry> {
+        self.attach_conversion(&mut crd);
         let crd = Arc::new(crd);
         self.update(|r| r.insert(Arc::clone(&crd)))
     }
@@ -191,7 +243,13 @@ impl CrdRegistry {
         if upserts.is_empty() && removes.is_empty() {
             return self.load();
         }
-        let upserts: Vec<Arc<CompiledCrd>> = upserts.into_iter().map(Arc::new).collect();
+        let upserts: Vec<Arc<CompiledCrd>> = upserts
+            .into_iter()
+            .map(|mut c| {
+                self.attach_conversion(&mut c);
+                Arc::new(c)
+            })
+            .collect();
         self.update(|r| {
             for n in removes {
                 r.remove(n);
@@ -227,6 +285,7 @@ mod tests {
             storage_version: "v1".to_owned(),
             established,
             terminating: false,
+            conversion: None,
         }
     }
 

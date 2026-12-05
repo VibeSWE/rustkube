@@ -4,13 +4,18 @@
 //! `ServiceAccount`, `DefaultTolerationSeconds`, `TaintNodesByCondition`,
 //! `Priority`, `LimitRanger`, `NodeRestriction`, `BuiltinDefaulting`),
 //! 2-phase chain ordering, HTTP `Status` error fidelity, and `proptest`
-//! idempotence / panic-freedom invariants.
+//! idempotence / panic-freedom invariants, plus [`policy`]: dynamic
+//! admission (ValidatingAdmissionPolicy / MutatingAdmissionPolicy engines,
+//! webhook configuration validation and the AdmissionReview codec).
 
 #![allow(
     clippy::unwrap_used,
     clippy::too_many_lines,
     clippy::cognitive_complexity
 )]
+
+#[path = "suite/policy.rs"]
+mod policy;
 
 use std::collections::BTreeMap;
 

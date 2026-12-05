@@ -3,6 +3,15 @@
 //! position), and `CONNECT` admission of the connect subresources
 //! ([`ApiPipeline::admit_connect`]).
 //!
+//! Dynamic admission ([`crate::webhook`]: admission webhooks and
+//! `Mutating` / `ValidatingAdmissionPolicy`) runs after the built-in chain
+//! and plugins of each phase for typed objects and custom resources
+//! (`CREATE` / `UPDATE`; `DELETE` through mutating webhooks — veto only —
+//! and the validating hooks), `/scale` writes (`autoscaling/v1 Scale`),
+//! `serviceaccounts/token` (`TokenRequest`) and `CONNECT` options
+//! (`PodExecOptions`, …). `pods/binding` / `pods/eviction` payloads and
+//! review objects are admitted by the built-in chain and plugins only.
+//!
 //! The chain is synchronous; the cluster state it consults (namespace
 //! phase, the pod's ServiceAccount, namespace LimitRanges for Pods **and**
 //! PersistentVolumeClaims, PriorityClasses) is prefetched asynchronously
@@ -22,10 +31,13 @@ use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
 use rk_store_api::KvStore;
 
+use serde_json::Value;
+
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
 use crate::registry::{self, ResourceDef};
+use crate::webhook::dispatch::{from_value, to_value};
 
 /// An admission plugin configured on an [`ApiPipeline`]
 /// ([`ApiPipeline::with_admission_plugin`]). Plugins run, in registration
@@ -163,8 +175,14 @@ fn subresource(sub: &str) -> Option<Subresource> {
 }
 
 impl<S: KvStore> ApiPipeline<S> {
-    /// Whether any admission (built-in chain or plugin) is configured.
+    /// Whether any admission (built-in chain, plugin or dynamic hook) is
+    /// configured.
     pub(crate) fn admits(&self) -> bool {
+        self.static_admits() || self.hooks.active()
+    }
+
+    /// Whether the built-in chain or a plugin is configured.
+    pub(crate) fn static_admits(&self) -> bool {
         self.cfg.admission.is_some() || !self.admission_plugins.is_empty()
     }
 
@@ -245,7 +263,7 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if !self.admits() {
+        if !self.static_admits() {
             return Ok(());
         }
         let attrs = Self::attributes(gvr, a, w);
@@ -284,7 +302,7 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if !self.admits() {
+        if !self.static_admits() {
             return Ok(());
         }
         let attrs = Self::attributes(gvr, a, w);
@@ -308,14 +326,16 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&K>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if !self.admits() {
-            return Ok(());
+        if self.static_admits() {
+            let mut ao = obj.to_admission();
+            let old = old.map(ApiKind::to_admission);
+            self.admit_mutate_raw(K::DEF, a, &mut ao, old.as_ref(), w)
+                .await?;
+            obj.adopt_admission(ao);
         }
-        let mut ao = obj.to_admission();
-        let old = old.map(ApiKind::to_admission);
-        self.admit_mutate_raw(K::DEF, a, &mut ao, old.as_ref(), w)
-            .await?;
-        obj.adopt_admission(ao);
+        if self.hooks.active() {
+            Box::pin(self.hooks_mutate_typed(a, obj, old, w)).await?;
+        }
         Ok(())
     }
 
@@ -327,13 +347,16 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&K>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if !self.admits() {
-            return Ok(());
+        if self.static_admits() {
+            let ao = obj.to_admission();
+            let old = old.map(ApiKind::to_admission);
+            self.admit_validate_raw(K::DEF, a, &ao, old.as_ref(), w)
+                .await?;
         }
-        let ao = obj.to_admission();
-        let old = old.map(ApiKind::to_admission);
-        self.admit_validate_raw(K::DEF, a, &ao, old.as_ref(), w)
-            .await
+        if self.hooks.active() {
+            Box::pin(self.hooks_validate_typed(a, obj, old, w)).await?;
+        }
+        Ok(())
     }
 
     /// DELETE admission (mutate + validate) for the stored object `obj`.
@@ -353,12 +376,18 @@ impl<S: KvStore> ApiPipeline<S> {
             name,
             sub: "",
         };
-        let old = obj.to_admission();
-        let mut cur = old.clone();
-        self.admit_mutate_raw(K::DEF, &a, &mut cur, Some(&old), w)
-            .await?;
-        self.admit_validate_raw(K::DEF, &a, &old, Some(&old), w)
-            .await
+        if self.static_admits() {
+            let old = obj.to_admission();
+            let mut cur = old.clone();
+            self.admit_mutate_raw(K::DEF, &a, &mut cur, Some(&old), w)
+                .await?;
+            self.admit_validate_raw(K::DEF, &a, &old, Some(&old), w)
+                .await?;
+        }
+        if self.hooks.active() {
+            Box::pin(self.hooks_delete_typed::<K>(&a, obj, w)).await?;
+        }
+        Ok(())
     }
 
     /// CREATE admission of a `pods/<sub>` payload (`binding`, `eviction`).
@@ -370,7 +399,7 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: AdmissionObject,
         w: &WriteOpts<'_>,
     ) -> ApiResult<AdmissionObject> {
-        if !self.admits() {
+        if !self.static_admits() {
             return Ok(obj);
         }
         let a = Admit {
@@ -388,7 +417,11 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// CREATE admission (mutating + validating) of a `serviceaccounts/token`
-    /// (`TokenRequest`) subresource request.
+    /// (`TokenRequest`) subresource request, in upstream order: every
+    /// mutating phase (the built-in chain, then dynamic mutating webhooks /
+    /// `MutatingAdmissionPolicy`) runs **before** any validation, so static
+    /// validation and the dynamic validating hooks both see the final,
+    /// post-mutation `TokenRequest`.
     pub(crate) async fn admit_sa_token_request(
         &self,
         ns: &str,
@@ -405,17 +438,42 @@ impl<S: KvStore> ApiPipeline<S> {
             name,
             sub: "token",
         };
-        let mut obj = AdmissionObject::token_request(tr);
-        self.admit_mutate_raw(&registry::SERVICEACCOUNTS, &a, &mut obj, None, w)
-            .await?;
-        self.admit_validate_raw(&registry::SERVICEACCOUNTS, &a, &obj, None, w)
-            .await?;
-        match obj {
-            AdmissionObject::TokenRequest(tr) => Ok(*tr),
-            _ => Err(ApiError::internal(
-                "serviceaccounts/token admission replaced the TokenRequest object",
-            )),
+        let def = &registry::SERVICEACCOUNTS;
+        let mut tr = tr;
+        if self.static_admits() {
+            let mut obj = AdmissionObject::token_request(tr);
+            Box::pin(self.admit_mutate_raw(def, &a, &mut obj, None, w)).await?;
+            tr = token_request_of(obj)?;
         }
+        let hooks = self.hooks.active().then(|| {
+            let mut req = self.hook_request(
+                (def.group, def.version, def.resource),
+                "TokenRequest",
+                &a,
+                w,
+            );
+            req.kind_gv = Some(("authentication.k8s.io".to_owned(), "v1".to_owned()));
+            req
+        });
+        if let Some(req) = &hooks {
+            let mut v = token_request_value(&tr)?;
+            Box::pin(self.hooks_mutate(req, &mut v, None, None)).await?;
+            tr = from_value(&v).map_err(|e| {
+                ApiError::internal(format!(
+                    "mutating admission produced an invalid TokenRequest: {e}"
+                ))
+            })?;
+        }
+        if self.static_admits() {
+            let obj = AdmissionObject::token_request(tr);
+            Box::pin(self.admit_validate_raw(def, &a, &obj, None, w)).await?;
+            tr = token_request_of(obj)?;
+        }
+        if let Some(req) = &hooks {
+            let v = token_request_value(&tr)?;
+            Box::pin(self.hooks_validate(req, Some(&v), None, None)).await?;
+        }
+        Ok(tr)
     }
 
     /// CREATE admission (mutating + validating) of a virtual auth/authz review
@@ -431,7 +489,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mut obj: AdmissionObject,
         w: &WriteOpts<'_>,
     ) -> ApiResult<AdmissionObject> {
-        if !self.admits() {
+        if !self.static_admits() {
             return Ok(obj);
         }
         let gvr = GroupVersionResource::new(group, "v1", resource);
@@ -503,11 +561,30 @@ impl<S: KvStore> ApiPipeline<S> {
             ..ObjectMeta::default()
         };
         let mut obj = AdmissionObject::connect(meta, options);
-        self.admit_mutate_raw(def, &a, &mut obj, None, &w).await?;
+        if self.static_admits() {
+            self.admit_mutate_raw(def, &a, &mut obj, None, &w).await?;
+        }
+        if self.hooks.active() {
+            let req = self.hook_request((def.group, def.version, def.resource), kind, &a, &w);
+            if let Some(o) = obj.as_connect_mut() {
+                let v = connect_value(o)?;
+                let out = Box::pin(self.hooks_mutate_payload(&req, v)).await?;
+                *o = connect_from(o, &out)?;
+            }
+        }
         if let Some(o) = obj.as_connect_mut() {
             canonicalize(o)?;
         }
-        self.admit_validate_raw(def, &a, &obj, None, &w).await?;
+        if self.static_admits() {
+            self.admit_validate_raw(def, &a, &obj, None, &w).await?;
+        }
+        if self.hooks.active() {
+            let req = self.hook_request((def.group, def.version, def.resource), kind, &a, &w);
+            if let Some(o) = obj.as_connect_mut() {
+                let v = connect_value(o)?;
+                Box::pin(self.hooks_validate(&req, Some(&v), None, None)).await?;
+            }
+        }
         match obj {
             AdmissionObject::Connect(c) if c.options.kind() == kind => Ok(c.options),
             _ => Err(ApiError::internal(format!(
@@ -515,4 +592,80 @@ impl<S: KvStore> ApiPipeline<S> {
             ))),
         }
     }
+
+    /// Mutating hooks over a request payload (the mutated payload).
+    async fn hooks_mutate_payload(
+        &self,
+        req: &rk_admission::policy::RequestAttrs,
+        v: Value,
+    ) -> ApiResult<Value> {
+        let mut v = v;
+        Box::pin(self.hooks_mutate(req, &mut v, None, None)).await?;
+        Ok(v)
+    }
+}
+
+/// The `TokenRequest` an admission phase left behind.
+fn token_request_of(obj: AdmissionObject) -> ApiResult<TokenRequest> {
+    match obj {
+        AdmissionObject::TokenRequest(tr) => Ok(*tr),
+        _ => Err(ApiError::internal(
+            "serviceaccounts/token admission replaced the TokenRequest object",
+        )),
+    }
+}
+
+/// A `TokenRequest` as the admission JSON object
+/// (`authentication.k8s.io/v1`).
+fn token_request_value(tr: &TokenRequest) -> ApiResult<Value> {
+    let mut v = to_value(tr).map_err(ApiError::internal)?;
+    if let Some(m) = v.as_object_mut() {
+        m.insert(
+            "apiVersion".to_owned(),
+            Value::from("authentication.k8s.io/v1"),
+        );
+        m.insert("kind".to_owned(), Value::from("TokenRequest"));
+    }
+    Ok(v)
+}
+
+/// `CONNECT` options as the admission JSON object (`v1` `<Kind>Options`).
+fn connect_value(o: &ConnectOptions) -> ApiResult<Value> {
+    let v = match o {
+        ConnectOptions::PodExec(x) => to_value(x),
+        ConnectOptions::PodAttach(x) => to_value(x),
+        ConnectOptions::PodPortForward(x) => to_value(x),
+        ConnectOptions::PodProxy(x) => to_value(x),
+        ConnectOptions::ServiceProxy(x) => to_value(x),
+        ConnectOptions::NodeProxy(x) => to_value(x),
+    };
+    let mut v = v.map_err(ApiError::internal)?;
+    if let Some(m) = v.as_object_mut() {
+        m.insert("apiVersion".to_owned(), Value::from("v1"));
+        m.insert("kind".to_owned(), Value::from(o.kind()));
+    }
+    Ok(v)
+}
+
+/// The `CONNECT` options of the same kind as `cur` decoded from `v` (a
+/// mutating hook's result).
+fn connect_from(cur: &ConnectOptions, v: &Value) -> ApiResult<ConnectOptions> {
+    let bad = |e: String| {
+        ApiError::internal(format!(
+            "mutating admission produced invalid {}: {e}",
+            cur.kind()
+        ))
+    };
+    Ok(match cur {
+        ConnectOptions::PodExec(_) => ConnectOptions::PodExec(from_value(v).map_err(bad)?),
+        ConnectOptions::PodAttach(_) => ConnectOptions::PodAttach(from_value(v).map_err(bad)?),
+        ConnectOptions::PodPortForward(_) => {
+            ConnectOptions::PodPortForward(from_value(v).map_err(bad)?)
+        }
+        ConnectOptions::PodProxy(_) => ConnectOptions::PodProxy(from_value(v).map_err(bad)?),
+        ConnectOptions::ServiceProxy(_) => {
+            ConnectOptions::ServiceProxy(from_value(v).map_err(bad)?)
+        }
+        ConnectOptions::NodeProxy(_) => ConnectOptions::NodeProxy(from_value(v).map_err(bad)?),
+    })
 }

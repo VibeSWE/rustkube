@@ -118,6 +118,9 @@ pub struct CompiledCrd {
     pub established: bool,
     /// Being deleted (`deletionTimestamp` or `Terminating=True`).
     pub terminating: bool,
+    /// The `strategy: Webhook` converter (`None` for `strategy: None`, whose
+    /// conversion path stays a zero-overhead `apiVersion` rewrite).
+    pub conversion: Option<Arc<crate::conversion::WebhookConverter>>,
 }
 
 impl CompiledCrd {
@@ -628,6 +631,10 @@ pub fn compile_crd(crd: &CustomResourceDefinition) -> Result<CompiledCrd, ErrorL
         established,
         terminating: crd.metadata.deletion_timestamp.is_some()
             || condition_true(crd, condition::TERMINATING),
+        conversion: crd.spec.conversion.as_deref().and_then(|c| {
+            crate::conversion::converter_of(&crd.metadata.name, &c.strategy, c.webhook.as_deref())
+                .map(Arc::new)
+        }),
     })
 }
 

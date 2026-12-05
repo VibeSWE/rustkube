@@ -24,6 +24,8 @@
 //!   `Arc` and never block writers' compilation.
 //! * [`status`] — naming / establishing controller logic (`NamesAccepted`,
 //!   `Established`, `Terminating`, `status.acceptedNames`).
+//! * [`conversion`] — `strategy: Webhook` `ConversionReview` codec and strict
+//!   response verification over a server-supplied [`ConversionTransport`].
 //! * [`table`] — server-side `meta.k8s.io/v1` `Table`s of custom resources
 //!   from `additionalPrinterColumns`.
 //!
@@ -43,6 +45,7 @@
 
 pub mod cel;
 pub mod compile;
+pub mod conversion;
 pub mod registry;
 pub mod reserved;
 pub mod status;
@@ -50,6 +53,7 @@ pub mod table;
 pub mod validation;
 
 pub use compile::{CompiledCrd, CompiledVersion, PrinterColumn, ScalePaths, compile_crd};
+pub use conversion::{ConversionFuture, ConversionTransport, WebhookConverter};
 pub use registry::{CrdRegistry, TypeRegistry};
 pub use reserved::BuiltinNames;
 pub use status::{NamesOutcome, accepted_names, set_condition};

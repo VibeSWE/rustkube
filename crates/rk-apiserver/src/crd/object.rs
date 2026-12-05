@@ -197,7 +197,27 @@ pub(crate) fn set_rv(obj: &mut Value, rv: &str) {
 /// rewritten, then the object is pruned to and defaulted by `to`'s
 /// structural schema (upstream `schemaCoercingConverter` +
 /// `unstructuredDefaulter`).
+///
+/// For `strategy: Webhook` CRDs an object whose `apiVersion` differs from
+/// `to` is first converted by the conversion webhook (strictly verified,
+/// failing closed; made asynchronously through the caller's conversion
+/// context, [`super::convert_ctx::with_conversions`]); `strategy: None`
+/// never takes that branch (one `Option` check).
 pub(crate) fn convert(mut obj: Value, crd: &CompiledCrd, to: &CompiledVersion) -> ApiResult<Value> {
+    if let Some(conv) = crd.conversion.as_ref() {
+        let desired = crd.api_version(&to.name);
+        if obj.get("apiVersion").and_then(Value::as_str) != Some(desired.as_str()) {
+            obj = super::convert_ctx::webhook_convert(conv, &obj, &desired)?;
+        }
+    }
+    coerce(obj, crd, to)
+}
+
+/// The schema half of [`convert`]: `apiVersion` / `kind` set to `to`, then
+/// pruned to and defaulted by `to`'s structural schema. Never calls a
+/// conversion webhook (also used on bare `{"status": …}` fragments, which
+/// are never sent to one).
+fn coerce(mut obj: Value, crd: &CompiledCrd, to: &CompiledVersion) -> ApiResult<Value> {
     if let Some(o) = obj.as_object_mut() {
         o.insert(
             "apiVersion".to_owned(),
@@ -249,13 +269,14 @@ fn status_only(s: Option<&Value>) -> Value {
     Value::Object(only)
 }
 
-/// `status` of `s` pruned and defaulted by version `ver`'s schema.
+/// `status` of `s` pruned and defaulted by version `ver`'s schema (schema
+/// only: a bare status fragment is never sent to a conversion webhook).
 fn status_at(
     s: Option<&Value>,
     crd: &CompiledCrd,
     ver: &CompiledVersion,
 ) -> ApiResult<Option<Value>> {
-    Ok(convert(status_only(s), crd, ver)?.get("status").cloned())
+    Ok(coerce(status_only(s), crd, ver)?.get("status").cloned())
 }
 
 /// `status` of `s` pruned by version `ver`'s schema WITHOUT applying its
@@ -396,6 +417,30 @@ pub(crate) fn splice_storage(
     let mut stored: Value =
         serde_json::from_slice(raw).map_err(|e| internal("failed to decode stored object", e))?;
     match part {
+        // A `strategy: Webhook` CRD written through a non-storage version:
+        // the status shapes may differ, so the FULL stored object is
+        // converted to the request version, the status spliced there, and
+        // the full candidate converted back (a webhook only ever sees
+        // complete objects). Through the storage version no conversion is
+        // made at all.
+        //
+        // Two phases, each awaited before the next: the forward conversion
+        // must have produced the REAL request-version object (every field
+        // of that version intact) before the status is spliced onto it, and
+        // the reverse conversion must have completed before its result is
+        // used ([`super::convert_ctx::settled`]) — a relabelled cache-miss
+        // placeholder is never spliced, converted back or sent to the
+        // webhook.
+        Splice::Status if crd.conversion.is_some() && ver.name != storage.name => {
+            let mut at_req = convert(stored.clone(), crd, ver)?;
+            super::convert_ctx::settled()?;
+            let merged = splice_status(at_req.get("status"), obj, crd, (seen, ver))?;
+            let merged = default_status_at(merged, crd, ver)?;
+            put_status(&mut at_req, merged);
+            let back = convert(at_req, crd, storage)?;
+            super::convert_ctx::settled()?;
+            put_status(&mut stored, back.get("status").cloned());
+        }
         Splice::Status => {
             let merged = splice_status(stored.get("status"), obj, crd, (seen, ver))?;
             // Default by the live request version (keeping storage-only

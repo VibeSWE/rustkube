@@ -245,6 +245,118 @@ impl ExprArena {
         self.map_entries.get(s..e).unwrap_or(&[])
     }
 
+    /// Distinct field names selected directly on the top-level identifier `ident`
+    /// (`ident.f`, `has(ident.f)`, `ident.?f`, `ident['f']`, `ident[?'f']`), in first-occurrence
+    /// (left-to-right) order. Comprehension bodies whose iteration variable shadows `ident` are
+    /// skipped (the iteration range is still visited).
+    pub(crate) fn selected_fields(&self, ident: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_selected_fields(self.root, ident, 0, &mut out);
+        out
+    }
+
+    fn is_ident(&self, id: ExprId, ident: &str) -> bool {
+        matches!(self.node(id), Some(Expr::Ident(idx)) if self.str_at(idx) == ident)
+    }
+
+    fn collect_selected_fields(
+        &self,
+        id: ExprId,
+        ident: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        // The parser bounds AST depth; this guard only protects against malformed arenas.
+        const MAX_WALK_DEPTH: usize = 1024;
+        if depth > MAX_WALK_DEPTH {
+            return;
+        }
+        let Some(expr) = self.node(id) else {
+            return;
+        };
+        let d = depth + 1;
+        match expr {
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Uint(_)
+            | Expr::Double(_)
+            | Expr::StringLit(_)
+            | Expr::BytesLit(_)
+            | Expr::Ident(_) => {}
+            Expr::Select { operand, field, .. } => {
+                if self.is_ident(operand, ident) {
+                    push_unique(out, self.str_at(field));
+                } else {
+                    self.collect_selected_fields(operand, ident, d, out);
+                }
+            }
+            Expr::Index { operand, index, .. } => {
+                if self.is_ident(operand, ident) {
+                    if let Some(Expr::StringLit(s)) = self.node(index) {
+                        push_unique(out, self.str_at(s));
+                    }
+                } else {
+                    self.collect_selected_fields(operand, ident, d, out);
+                }
+                self.collect_selected_fields(index, ident, d, out);
+            }
+            Expr::List { start, len } => {
+                for &e in self.arg_slice(start, len) {
+                    self.collect_selected_fields(e, ident, d, out);
+                }
+            }
+            Expr::Map { start, len } => {
+                for e in self.map_slice(start, len) {
+                    self.collect_selected_fields(e.key, ident, d, out);
+                    self.collect_selected_fields(e.value, ident, d, out);
+                }
+            }
+            Expr::Unary { operand, .. } => self.collect_selected_fields(operand, ident, d, out),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.collect_selected_fields(lhs, ident, d, out);
+                self.collect_selected_fields(rhs, ident, d, out);
+            }
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.collect_selected_fields(cond, ident, d, out);
+                self.collect_selected_fields(then_br, ident, d, out);
+                self.collect_selected_fields(else_br, ident, d, out);
+            }
+            Expr::Call {
+                target,
+                args_start,
+                args_len,
+                ..
+            } => {
+                if target.is_present() {
+                    self.collect_selected_fields(target, ident, d, out);
+                }
+                for &a in self.arg_slice(args_start, args_len) {
+                    self.collect_selected_fields(a, ident, d, out);
+                }
+            }
+            Expr::Comprehension {
+                iter_range,
+                iter_var,
+                filter,
+                body,
+                ..
+            } => {
+                self.collect_selected_fields(iter_range, ident, d, out);
+                if self.str_at(iter_var) != ident {
+                    if filter.is_present() {
+                        self.collect_selected_fields(filter, ident, d, out);
+                    }
+                    self.collect_selected_fields(body, ident, d, out);
+                }
+            }
+        }
+    }
+
     /// Collects every statically reachable string literal key when `id` is a string literal or a
     /// tree of ternaries whose branches are all string literals. Returns `None` if any branch is
     /// not a string literal or nesting exceeds `max_depth`.
@@ -285,5 +397,11 @@ impl ExprArena {
             }
             _ => None,
         }
+    }
+}
+
+fn push_unique(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|f| f == name) {
+        out.push(name.to_owned());
     }
 }

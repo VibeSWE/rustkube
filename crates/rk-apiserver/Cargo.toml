@@ -26,6 +26,8 @@ rk-api-networking.workspace = true
 rk-api-policy.workspace = true
 rk-api-rbac.workspace = true
 rk-api-scheduling.workspace = true
+# Dynamic admission configuration types (webhooks, admission policies).
+rk-api-admissionregistration.workspace = true
 # Opt-in `apiextensions.k8s.io/v1` CRDs + the dynamic custom-resource engine.
 rk-api-apiextensions.workspace = true
 rk-crd.workspace = true
@@ -36,6 +38,8 @@ rk-schema.workspace = true
 rk-wire.workspace = true
 rk-client-api.workspace = true
 rk-admission.workspace = true
+# The `authorizer` CEL library hook of admission policies / match conditions.
+rk-cel.workspace = true
 rk-authn.workspace = true
 # RBAC `escalate` / `bind` storage checks + schema-driven PATCH engines.
 rk-authz.workspace = true
@@ -67,7 +71,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rk-dst.workspace = true
 # Every generated built-in API table, for the CRD name-reservation drift test
 # (`tests/suite/crd_r3.rs`).
-rk-api-admissionregistration.workspace = true
 rk-api-authentication.workspace = true
 rk-api-authorization.workspace = true
 rk-api-batch.workspace = true

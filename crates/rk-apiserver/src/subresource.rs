@@ -41,6 +41,14 @@ use crate::registry;
 /// `MaxDisruptedPodSize` of the eviction REST.
 const MAX_DISRUPTED_PODS: usize = 2000;
 
+/// The `Scale` an admission phase left behind (a plugin replacing it with
+/// another kind of object is an internal error).
+pub(crate) fn scale_of_admission(ao: &AdmissionObject) -> ApiResult<Scale> {
+    ao.as_scale().cloned().ok_or_else(|| {
+        ApiError::internal("mutating admission replaced the Scale with another kind of object")
+    })
+}
+
 /// `autoscaling/v1.Scale` view of `obj`.
 pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
     let view = obj.scale().ok_or_else(ApiError::route_not_found)?;
@@ -153,6 +161,16 @@ fn pdb_selects(pdb: &PodDisruptionBudget, pod: &Pod) -> bool {
         .is_ok_and(|parsed| parsed.matches_with(label_lookup(&pod.metadata)))
 }
 
+/// `s` as the `autoscaling/v1 Scale` admission JSON.
+pub(crate) fn scale_value(s: &Scale) -> ApiResult<serde_json::Value> {
+    let mut v = crate::webhook::dispatch::to_value(s).map_err(ApiError::internal)?;
+    if let Some(m) = v.as_object_mut() {
+        m.insert("apiVersion".to_owned(), "autoscaling/v1".into());
+        m.insert("kind".to_owned(), "Scale".into());
+    }
+    Ok(v)
+}
+
 /// `podutil.IsPodReady`.
 fn is_pod_ready(pod: &Pod) -> bool {
     pod.status
@@ -203,8 +221,8 @@ impl<S: KvStore> ApiPipeline<S> {
             if !rv.is_empty() && crate::rest::parse_rv_u64(rv) != Some(entry.mod_rev.get()) {
                 return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
             }
-            self.admit_scale(&obj, scale, ns, name, w).await?;
-            if !obj.set_replicas(scale.spec.replicas) {
+            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
+            if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
             obj.meta_mut().resource_version = rv_string(entry.mod_rev);
@@ -244,8 +262,8 @@ impl<S: KvStore> ApiPipeline<S> {
             let read_rv = rv_string(entry.mod_rev);
             let pinned =
                 crate::rest::check_apply_rv(qr::<K>(), name, out.pinned.as_deref(), entry.mod_rev)?;
-            self.admit_scale(&obj, scale, ns, name, w).await?;
-            if !obj.set_replicas(scale.spec.replicas) {
+            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
+            if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
             obj.meta_mut().managed_fields = out.obj.parent_managed;
@@ -260,7 +278,14 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// Admission of a `/scale` write on the `Scale` objects (sub-resource
-    /// `scale`) instead of the parent kind.
+    /// `scale`) instead of the parent kind (`autoscaling/v1 Scale` of e.g.
+    /// `apps/v1 deployments/scale`), in upstream order: the built-in
+    /// mutating chain and plugins, then the dynamic mutating hooks, and only
+    /// then static validation and the dynamic validating hooks. Every phase
+    /// sees a typed [`AdmissionObject::Scale`]: static validation inspects
+    /// the exact post-mutation `Scale` (replicas and metadata) that will be
+    /// written. Returns the admitted `Scale` (its `spec.replicas` is what
+    /// gets written).
     async fn admit_scale<K: ApiKind>(
         &self,
         obj: &K,
@@ -268,7 +293,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         name: &str,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Scale> {
         let old_scale = scale_of(obj)?;
         let a = Admit {
             op: AdmissionOperation::Update,
@@ -276,12 +301,44 @@ impl<S: KvStore> ApiPipeline<S> {
             name,
             sub: "scale",
         };
-        let old_ao = AdmissionObject::other(old_scale.metadata.clone());
-        let mut ao = AdmissionObject::other(scale.metadata.clone());
-        self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
-            .await?;
-        self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
-            .await
+        let old_ao = AdmissionObject::scale(old_scale.clone());
+        let mut out = scale.clone();
+        if self.static_admits() {
+            let mut ao = AdmissionObject::scale(out);
+            self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
+                .await?;
+            out = scale_of_admission(&ao)?;
+        }
+        let hooks = self.hooks.active().then(|| {
+            let d = K::DEF;
+            let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            req
+        });
+        let old = match &hooks {
+            Some(_) => Some(scale_value(&old_scale)?),
+            None => None,
+        };
+        if let Some(req) = &hooks {
+            let mut v = scale_value(&out)?;
+            Box::pin(self.hooks_mutate(req, &mut v, old.as_ref(), None)).await?;
+            out = crate::webhook::dispatch::from_value(&v).map_err(|e| {
+                ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
+            })?;
+        }
+        if self.static_admits() {
+            // The post-mutation `Scale` (built-in chain, then every dynamic
+            // mutating hook): what static validation approves is written.
+            let ao = AdmissionObject::scale(out);
+            self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
+                .await?;
+            out = scale_of_admission(&ao)?;
+        }
+        if let Some(req) = &hooks {
+            let v = scale_value(&out)?;
+            Box::pin(self.hooks_validate(req, Some(&v), old.as_ref(), None)).await?;
+        }
+        Ok(out)
     }
 
     /// POST `pods/{name}/binding`.

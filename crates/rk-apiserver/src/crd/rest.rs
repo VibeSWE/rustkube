@@ -41,6 +41,7 @@ use rk_wire::{
 };
 use serde_json::{Map, Value};
 
+use super::convert_ctx::with_conversions;
 use super::object::{
     Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage, field_of,
     get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
@@ -68,6 +69,7 @@ use crate::ssa::{
     cr_track, manager_or_user_agent,
 };
 use crate::watch::WatchParams;
+use crate::webhook::dispatch::CrVersions;
 
 const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
     return_prev: false,
@@ -371,6 +373,19 @@ fn scale_destination_kept(r: &CrRef, crd: &CompiledCrd, ver: &CompiledVersion) -
     path(ver).is_some() && path(ver) == path(&r.ver) && dest(crd, ver) == dest(&r.crd, &r.ver)
 }
 
+/// The dynamic-admission view of a custom resource request: every served
+/// version of the CRD is a candidate for `matchPolicy: Equivalent`.
+fn cr_hook_request<S: KvStore>(
+    p: &ApiPipeline<S>,
+    r: &CrRef,
+    a: &Admit<'_>,
+    w: &WriteOpts<'_>,
+) -> rk_admission::policy::RequestAttrs {
+    let mut req = p.hook_request(gvr(r), &r.crd.names.kind, a, w);
+    req.served_versions = CrVersions { crd: &r.crd }.served();
+    req
+}
+
 /// `(group, version, resource)` of `r` for the admission attributes.
 fn gvr(r: &CrRef) -> Gvr<'_> {
     (&r.crd.group, &r.ver.name, &r.crd.names.plural)
@@ -391,6 +406,21 @@ fn custom_admission(r: &CrRef, obj: &Value, meta: &ObjectMeta) -> ApiResult<Admi
         metadata: meta.clone(),
         content_json,
     }))
+}
+
+/// The complete JSON object (`apiVersion`, `kind`, `metadata`) handed to
+/// admission webhooks and policies.
+fn full_object(r: &CrRef, obj: &Value, meta: &ObjectMeta) -> ApiResult<Value> {
+    let mut full = obj.clone();
+    if let Some(o) = full.as_object_mut() {
+        o.insert(
+            "apiVersion".to_owned(),
+            Value::from(r.crd.api_version(&r.ver.name)),
+        );
+        o.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+    }
+    set_meta(&mut full, meta)?;
+    Ok(full)
 }
 
 /// The object a mutating admission plugin produced, pruned and defaulted
@@ -787,7 +817,8 @@ where
             .cr_entry(r, &r.key(ns, name), name)
             .await?
             .ok_or_else(|| ApiError::not_found(r.gr(), name))?;
-        let obj = decode_storage(&entry.value, &r.crd, &r.ver, &rv_string(entry.mod_rev))?;
+        let rv = rv_string(entry.mod_rev);
+        let obj = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
         Ok((entry, obj))
     }
 
@@ -834,8 +865,8 @@ where
         let mut redone: Option<Redone> = None;
         for _ in 0..FENCE_RETRIES {
             let op = match (enc, &redone) {
-                (Some(_), Some(d)) => Self::put(d.bytes(&crd)?),
-                (Some(e), None) => Self::put(e.bytes(&crd, &ver)?),
+                (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
+                (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
             let ops = vec![
@@ -880,11 +911,14 @@ where
                 .ok_or_else(ApiError::route_not_found)?;
             redone = match enc {
                 Some(Encode::Full(o)) => Some(Redone {
-                    obj: revalidate(&crd, &ver, o, old, expect)?,
+                    obj: with_conversions(|| revalidate(&crd, &ver, o, old, expect)).await?,
                     bytes: None,
                 }),
                 Some(Encode::Splice { raw, obj, part }) if part != Splice::Metadata => Some(
-                    revalidate_splice(r, name, &crd, &ver, (raw, obj, part), expect)?,
+                    with_conversions(|| {
+                        revalidate_splice(r, name, &crd, &ver, (raw, obj, part), expect)
+                    })
+                    .await?,
                 ),
                 // Metadata-only bookkeeping is never schema-validated.
                 Some(Encode::Splice { .. }) | None => None,
@@ -923,12 +957,18 @@ where
         };
         let fresh = match super::refresh_compiled(stale, &stored) {
             Some(c) => c,
-            None => super::compile_served(&stored).map_err(|e| {
-                ApiError::internal(format!(
-                    "failed to compile custom resource definition {}: {e:?}",
-                    stale.name
-                ))
-            })?,
+            None => {
+                let mut c = super::compile_served(&stored).map_err(|e| {
+                    ApiError::internal(format!(
+                        "failed to compile custom resource definition {}: {e:?}",
+                        stale.name
+                    ))
+                })?;
+                if let Some(st) = &self.crds {
+                    st.registry.attach_conversion(&mut c);
+                }
+                c
+            }
         };
         if mode == Fence::Create {
             Self::check_not_terminating(&fresh, "create")?;
@@ -983,18 +1023,33 @@ where
         let Some(id) = w.identity.filter(|_| self.admits()) else {
             return Ok(());
         };
-        let mut ao = custom_admission(r, obj, meta)?;
-        let before = ao.clone();
-        let old_ao = match old {
-            Some((o, m)) => Some(custom_admission(r, o, m)?),
-            None => None,
-        };
-        self.admit_mutate_gvr(gvr(r), a, &mut ao, old_ao.as_ref(), &w.opts(id))
-            .await?;
-        if ao != before {
-            let (o, m) = from_custom_admission(r, &ao)?;
-            *obj = o;
-            *meta = m;
+        if self.static_admits() {
+            let mut ao = custom_admission(r, obj, meta)?;
+            let before = ao.clone();
+            let old_ao = match old {
+                Some((o, m)) => Some(custom_admission(r, o, m)?),
+                None => None,
+            };
+            self.admit_mutate_gvr(gvr(r), a, &mut ao, old_ao.as_ref(), &w.opts(id))
+                .await?;
+            if ao != before {
+                let (o, m) = from_custom_admission(r, &ao)?;
+                *obj = o;
+                *meta = m;
+            }
+        }
+        if self.hooks.active() {
+            let req = cr_hook_request(self, r, a, &w.opts(id));
+            let mut full = full_object(r, obj, meta)?;
+            let old_full = old.map(|(o, m)| full_object(r, o, m)).transpose()?;
+            let versions = Some(CrVersions { crd: &r.crd });
+            if Box::pin(self.hooks_mutate(&req, &mut full, old_full.as_ref(), versions)).await? {
+                let m = stored_meta(&full)?;
+                let mut o = with_conversions(|| convert(full.clone(), &r.crd, &r.ver)).await?;
+                set_meta(&mut o, &m)?;
+                *obj = o;
+                *meta = m;
+            }
         }
         Ok(())
     }
@@ -1012,13 +1067,23 @@ where
         let Some(id) = w.identity.filter(|_| self.admits()) else {
             return Ok(());
         };
-        let ao = custom_admission(r, obj, meta)?;
-        let old_ao = match old {
-            Some((o, m)) => Some(custom_admission(r, o, m)?),
-            None => None,
-        };
-        self.admit_validate_gvr(gvr(r), a, &ao, old_ao.as_ref(), &w.opts(id))
-            .await
+        if self.static_admits() {
+            let ao = custom_admission(r, obj, meta)?;
+            let old_ao = match old {
+                Some((o, m)) => Some(custom_admission(r, o, m)?),
+                None => None,
+            };
+            self.admit_validate_gvr(gvr(r), a, &ao, old_ao.as_ref(), &w.opts(id))
+                .await?;
+        }
+        if self.hooks.active() {
+            let req = cr_hook_request(self, r, a, &w.opts(id));
+            let full = full_object(r, obj, meta)?;
+            let old_full = old.map(|(o, m)| full_object(r, o, m)).transpose()?;
+            let versions = Some(CrVersions { crd: &r.crd });
+            Box::pin(self.hooks_validate(&req, Some(&full), old_full.as_ref(), versions)).await?;
+        }
+        Ok(())
     }
 
     /// DELETE admission (mutate + validate) of the stored object.
@@ -1039,20 +1104,34 @@ where
             name,
             sub: "",
         };
-        let old = custom_admission(r, obj, meta)?;
-        let mut cur = old.clone();
         let opts = w.opts(id);
-        self.admit_mutate_gvr(gvr(r), &a, &mut cur, Some(&old), &opts)
-            .await?;
-        self.admit_validate_gvr(gvr(r), &a, &old, Some(&old), &opts)
-            .await
+        if self.static_admits() {
+            let old = custom_admission(r, obj, meta)?;
+            let mut cur = old.clone();
+            self.admit_mutate_gvr(gvr(r), &a, &mut cur, Some(&old), &opts)
+                .await?;
+            self.admit_validate_gvr(gvr(r), &a, &old, Some(&old), &opts)
+                .await?;
+        }
+        if self.hooks.active() {
+            let req = cr_hook_request(self, r, &a, &opts);
+            let old_full = full_object(r, obj, meta)?;
+            let versions = Some(CrVersions { crd: &r.crd });
+            Box::pin(self.hooks_delete(&req, &old_full, versions)).await?;
+        }
+        Ok(())
     }
 
     /// Admission of a `/scale` write on the full `Scale` objects (old and
     /// proposed: `spec.replicas`, `status.replicas`, `status.selector`;
-    /// subresource `scale`), like the built-in scalable kinds. Returns the
-    /// `Scale` after mutating admission (its `spec.replicas` is what gets
-    /// written).
+    /// subresource `scale`), like the built-in scalable kinds, in upstream
+    /// order: the built-in mutating chain, then the dynamic mutating hooks,
+    /// and only then static validation and the dynamic validating hooks (on
+    /// the final, post-mutation `Scale`). The hooks see every served
+    /// version of the CRD that exposes `/scale` (`matchPolicy: Equivalent`
+    /// on another such version's `/scale`; a version without `/scale` can
+    /// neither match nor, through an exclusion, suppress enforcement). Returns the admitted `Scale` (its
+    /// `spec.replicas` is what gets written).
     async fn cr_admit_scale(
         &self,
         r: &CrRef,
@@ -1072,18 +1151,52 @@ where
             sub: "scale",
         };
         let old_ao = AdmissionObject::scale(old.clone());
-        let mut ao = AdmissionObject::scale(new.clone());
         let opts = w.opts(id);
-        self.admit_mutate_gvr(gvr(r), &a, &mut ao, Some(&old_ao), &opts)
-            .await?;
-        self.admit_validate_gvr(gvr(r), &a, &ao, Some(&old_ao), &opts)
-            .await?;
-        match ao.as_scale() {
-            Some(s) => Ok(s.clone()),
-            None => Err(ApiError::internal(
-                "mutating admission replaced the Scale with another kind of object",
-            )),
+        let mut scale = new.clone();
+        if self.static_admits() {
+            let mut ao = AdmissionObject::scale(scale);
+            self.admit_mutate_gvr(gvr(r), &a, &mut ao, Some(&old_ao), &opts)
+                .await?;
+            scale = crate::subresource::scale_of_admission(&ao)?;
         }
+        let hooks = self.hooks.active().then(|| {
+            let mut req = cr_hook_request(self, r, &a, &opts);
+            // `Equivalent` candidates: only served versions exposing
+            // `/scale` (a rule or exclusion naming a version WITHOUT
+            // `/scale` can neither match nor suppress this request).
+            req.served_versions = r
+                .crd
+                .served_versions()
+                .into_iter()
+                .filter(|v| v.scale.is_some())
+                .map(|v| v.name.clone())
+                .collect();
+            "Scale".clone_into(&mut req.kind);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            req
+        });
+        let ov = match &hooks {
+            Some(_) => Some(crate::subresource::scale_value(old)?),
+            None => None,
+        };
+        if let Some(req) = &hooks {
+            let mut v = crate::subresource::scale_value(&scale)?;
+            Box::pin(self.hooks_mutate(req, &mut v, ov.as_ref(), None)).await?;
+            scale = crate::webhook::dispatch::from_value(&v).map_err(|e| {
+                ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
+            })?;
+        }
+        if self.static_admits() {
+            let ao = AdmissionObject::scale(scale);
+            self.admit_validate_gvr(gvr(r), &a, &ao, Some(&old_ao), &opts)
+                .await?;
+            scale = crate::subresource::scale_of_admission(&ao)?;
+        }
+        if let Some(req) = &hooks {
+            let v = crate::subresource::scale_value(&scale)?;
+            Box::pin(self.hooks_validate(req, Some(&v), ov.as_ref(), None)).await?;
+        }
+        Ok(scale)
     }
 
     // -----------------------------------------------------------------------
@@ -1238,8 +1351,16 @@ where
             pinned = Some(page.rev);
             let mut last_key: Option<Bytes> = None;
             let n = page.entries.len();
-            for (i, e) in page.entries.iter().enumerate() {
-                let obj = decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev))?;
+            // One conversion pass per page: a cross-version page of a
+            // `strategy: Webhook` CRD is ONE ConversionReview.
+            let objs = with_conversions(|| {
+                page.entries
+                    .iter()
+                    .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
+                    .collect::<ApiResult<Vec<_>>>()
+            })
+            .await?;
+            for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
                 last_key = Some(e.key.clone());
                 if sel.matches(&r.ver, &obj) {
                     items.push(obj);
@@ -1515,7 +1636,8 @@ where
         if entry.mod_rev != want {
             return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
         }
-        let old = decode_storage(&entry.value, &r.crd, &r.ver, &rv_string(entry.mod_rev))?;
+        let rv = rv_string(entry.mod_rev);
+        let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
         let ometa = stored_meta(&old)?;
         let a = Admit {
             op: AdmissionOperation::Update,
@@ -1626,7 +1748,7 @@ where
             },
             _ => Encode::Full(&obj),
         };
-        if enc.bytes(&r.crd, &r.ver)? == entry.value.as_ref() {
+        if with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref() {
             return Ok(old);
         }
         let Some(put) = self
@@ -1723,10 +1845,12 @@ where
         for _ in 0..MAX_RETRIES {
             let key = r.key(ns, name);
             let live = match self.cr_entry(r, &key, name).await? {
-                Some(e) => Some((
-                    e.mod_rev,
-                    decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev))?,
-                )),
+                Some(e) => {
+                    let rv = rv_string(e.mod_rev);
+                    let v =
+                        with_conversions(|| decode_storage(&e.value, &r.crd, &r.ver, &rv)).await?;
+                    Some((e.mod_rev, v))
+                }
                 None => None,
             };
             if live.is_none() && !sub.is_empty() {
@@ -1763,7 +1887,7 @@ where
             };
             let obj: Value = serde_json::from_slice(&applied.json)
                 .map_err(|e| ApiError::internal(format!("failed to decode applied object: {e}")))?;
-            let mut obj = convert(obj, &r.crd, &r.ver)?;
+            let mut obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
             check_gvk(&obj, &r.crd, &r.ver)?;
             let mut meta = stored_meta(&obj)?;
             meta.managed_fields = applied.managed;
@@ -2154,7 +2278,9 @@ where
             .map_err(|e| ApiError::store(r.gr(), "", &e))?;
         let opts = DeleteOptions::default();
         for e in entries {
-            let mut obj = decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev))?;
+            let rv = rv_string(e.mod_rev);
+            let mut obj =
+                with_conversions(|| decode_storage(&e.value, &r.crd, &r.ver, &rv)).await?;
             let mut m = stored_meta(&obj)?;
             if m.deletion_timestamp.is_some() && !m.finalizers.is_empty() {
                 out.remaining += 1;

@@ -311,32 +311,56 @@ impl CompiledProgram {
         Ok(val.into_owned_with_scratch(&scratch.bytes_buf))
     }
 
+    /// Effective runtime budget: the context override, else the compile-time default.
+    const fn effective_budget(&self, ctx: &EvalContext<'_>) -> u64 {
+        if ctx.runtime_cost_budget > 0 {
+            ctx.runtime_cost_budget
+        } else {
+            self.config.runtime_cost_budget
+        }
+    }
+
     /// Evaluates with full [`EvalContext`] and reusable [`EvalScratch`], returning [`EvalOutcome`].
     pub fn eval_with_context(
         &self,
         ctx: &EvalContext<'_>,
         scratch: &mut EvalScratch,
     ) -> Result<EvalOutcome, CelError> {
-        let budget = if ctx.runtime_cost_budget > 0 {
-            ctx.runtime_cost_budget
-        } else {
-            self.config.runtime_cost_budget
-        };
+        let (res, cost_used) = self.eval_with_context_charged(ctx, scratch);
+        res.map(|value| EvalOutcome { value, cost_used })
+    }
+
+    /// Like `eval_with_context`, but always reports the runtime cost consumed, also when
+    /// evaluation fails.
+    ///
+    /// The reported cost is the runtime cost counter at the point of success or failure; for a
+    /// [`CelErrorKind::CostBudgetExceeded`] error it is at least the effective budget (also
+    /// when the 3 MiB input-size guard rejects the inputs before any step is charged).
+    pub fn eval_with_context_charged(
+        &self,
+        ctx: &EvalContext<'_>,
+        scratch: &mut EvalScratch,
+    ) -> (Result<EvalValue, CelError>, u64) {
+        let budget = self.effective_budget(ctx);
         let mut cost = CostTracker::new(budget);
-        let val = evaluate_with_cost(
-            &self.arena,
-            &self.node_types,
-            &self.compiled_regexes,
-            self.is_optional_old_self(),
-            self.uses_input_byte_conservation(),
-            ctx,
-            &mut cost,
-            scratch,
-        )?;
-        Ok(EvalOutcome {
-            value: val.into_owned_with_scratch(&scratch.bytes_buf),
-            cost_used: cost.used(),
-        })
+        let res = self.eval_with_tracker(ctx, &mut cost, scratch);
+        let used = match &res {
+            Err(e) if e.kind() == CelErrorKind::CostBudgetExceeded => cost.used().max(budget),
+            _ => cost.used(),
+        };
+        (res, used)
+    }
+
+    /// Distinct field names `f` selected directly on the top-level identifier `ident`
+    /// anywhere in the program (`ident.f`, `has(ident.f)`, `ident.?f`, and `ident['f']` with a
+    /// string literal index), in first-occurrence order.
+    ///
+    /// Purely syntactic over the parsed AST: whitespace (`ident . f`) is handled, string
+    /// literals are never mistaken for references, and references inside a comprehension
+    /// whose iteration variable shadows `ident` are skipped.
+    #[must_use]
+    pub fn selected_fields(&self, ident: &str) -> Vec<String> {
+        self.arena.selected_fields(ident)
     }
 }
 

@@ -1390,7 +1390,9 @@ dependencies = [
 name = "rk-admission"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "proptest",
+ "rk-api-admissionregistration",
  "rk-api-apps",
  "rk-api-authentication",
  "rk-api-authorization",
@@ -1399,7 +1401,10 @@ dependencies = [
  "rk-api-core",
  "rk-api-meta",
  "rk-api-policy",
+ "rk-cel",
  "rk-client-api",
+ "rk-dyndoc",
+ "serde_json",
 ]
 
 [[package]]
@@ -1666,6 +1671,7 @@ dependencies = [
  "rk-authn",
  "rk-authz",
  "rk-authz-eval",
+ "rk-cel",
  "rk-client-api",
  "rk-controller-manager",
  "rk-crd",

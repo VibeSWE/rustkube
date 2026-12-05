@@ -324,6 +324,9 @@ pub struct ApiPipeline<S: KvStore> {
     /// `apiregistration.k8s.io/v1` APIServices + the aggregation layer
     /// ([`Self::with_aggregation`]).
     pub(crate) aggregation: Option<Arc<crate::aggregation::AggregationState>>,
+    /// Dynamic admission: webhooks and admission policies
+    /// ([`crate::webhook`]).
+    pub(crate) hooks: Arc<crate::webhook::AdmissionHooks>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -444,6 +447,7 @@ impl<S: KvStore> ApiPipeline<S> {
             rbac_sync: Arc::new(crate::rbac::RbacSyncState::default()),
             crds: None,
             aggregation: None,
+            hooks: Arc::new(crate::webhook::AdmissionHooks::default()),
         }
     }
 

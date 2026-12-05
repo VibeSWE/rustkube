@@ -43,6 +43,7 @@
 //! * [`ApiPipeline::load_crds`] (also run lazily before the first request)
 //!   reloads persisted CRDs and resumes interrupted finalizations.
 
+pub(crate) mod convert_ctx;
 pub(crate) mod object;
 pub(crate) mod rest;
 pub(crate) mod watch;

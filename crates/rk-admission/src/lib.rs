@@ -54,6 +54,7 @@ pub mod error;
 pub mod lookup;
 pub mod object;
 pub mod plugins;
+pub mod policy;
 
 pub use chain::{AdmissionChain, AdmissionConfig, AdmissionOutcome, BuiltinPlugin};
 pub use defaults::apply_object_defaults;

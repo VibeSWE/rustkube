@@ -1005,7 +1005,13 @@ where
                         Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
                     }
                 }
-                self.dispatch(&info, req).await
+                if self.hooks.active() {
+                    let (r, warnings) =
+                        Box::pin(crate::webhook::collect_warnings(self.dispatch(&info, req))).await;
+                    with_warnings(r, warnings)
+                } else {
+                    self.dispatch(&info, req).await
+                }
             }
             Err(e) => Err(ApiError::wire(&e)),
         };

@@ -165,7 +165,11 @@ fn validate_spec(crd: &CustomResourceDefinition, errs: &mut ErrorList) {
                     ));
                 }
             }
-            "Webhook" => errs.push(FieldError::not_supported(&cp, "Webhook", &["None"])),
+            "Webhook" => crate::conversion::validate_webhook(
+                c.webhook.as_deref(),
+                &path.child("conversion"),
+                errs,
+            ),
             s => errs.push(FieldError::not_supported(&cp, s, &["None", "Webhook"])),
         }
     }

@@ -152,6 +152,34 @@ impl AdmissionError {
         }))
     }
 
+    /// Wraps an arbitrary upstream [`Status`] (dynamic admission: webhook
+    /// denials and `ValidatingAdmissionPolicy` decisions). The kind follows
+    /// `status.code`; codes below `400` are raised to `400` and the status
+    /// is always a `Failure`.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn from_status(plugin: &'static str, mut status: Status) -> Self {
+        if status.code < 400 {
+            status.code = 400;
+        }
+        if status.status.is_empty() || status.status == "Success" {
+            "Failure".clone_into(&mut status.status);
+        }
+        let kind = match status.code {
+            403 => AdmissionErrorKind::Forbidden,
+            404 => AdmissionErrorKind::NotFound,
+            422 => AdmissionErrorKind::Invalid,
+            c if c >= 500 => AdmissionErrorKind::Internal,
+            _ => AdmissionErrorKind::BadRequest,
+        };
+        Self(Box::new(AdmissionErrorInner {
+            plugin,
+            kind,
+            status,
+        }))
+    }
+
     /// Name of the admission plugin that rejected the request.
     #[inline]
     #[must_use]

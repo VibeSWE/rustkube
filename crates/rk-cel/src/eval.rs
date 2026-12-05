@@ -16,6 +16,9 @@ use rk_dyndoc::{DynNode, ValueRef};
 use crate::ast::{
     BinaryOp, CompKind, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY, UnaryOp,
 };
+use crate::authz::{
+    AUTHORIZER_IDENT, CelAuthorizer, authz_root, authz_stage, err_no_authorizer, eval_authz_method,
+};
 use crate::cost::{CostTracker, MAX_K8S_OBJECT_BYTES};
 use crate::error::{CelError, CelErrorKind, err_cold, err_cost_budget, err_depth_limit, err_msg1};
 use crate::regex_nfa::{NfaRegex, NfaScratch};
@@ -83,9 +86,11 @@ pub struct EvalContext<'a> {
     pub extra_vars: &'a [ExtraVar<'a>],
     /// Runtime cost budget override (`0` means use program's default runtime budget).
     pub runtime_cost_budget: u64,
+    /// Host authorizer backing the Kubernetes CEL `authorizer` library (`None` = unavailable).
+    pub authorizer: Option<&'a dyn CelAuthorizer>,
 }
 
-const _: () = assert!(core::mem::size_of::<EvalContext<'_>>() <= 64);
+const _: () = assert!(core::mem::size_of::<EvalContext<'_>>() <= 80);
 
 impl<'a> EvalContext<'a> {
     /// Creates an evaluation context with `self` and optional `oldSelf`.
@@ -96,6 +101,7 @@ impl<'a> EvalContext<'a> {
             old_self,
             extra_vars: &[],
             runtime_cost_budget: 0,
+            authorizer: None,
         }
     }
 
@@ -110,6 +116,17 @@ impl<'a> EvalContext<'a> {
     #[must_use]
     pub const fn with_cost_budget(mut self, budget: u64) -> Self {
         self.runtime_cost_budget = budget;
+        self
+    }
+
+    /// Binds the host authorizer (without one, `.check()` fails with an evaluation error
+    /// "authorizer is not available in this context").
+    ///
+    /// When the identifier `authorizer` is not bound as a local or extra variable, it
+    /// evaluates to the Kubernetes CEL authorizer object backed by `authz`.
+    #[must_use]
+    pub const fn with_authorizer(mut self, authz: &'a dyn CelAuthorizer) -> Self {
+        self.authorizer = Some(authz);
         self
     }
 }
@@ -468,6 +485,13 @@ impl<'a> Evaluator<'a, '_, '_> {
                     &mut self.scratch.bytes_buf,
                 );
             }
+        }
+        if name == AUTHORIZER_IDENT {
+            return if self.ctx.authorizer.is_some() {
+                Ok(authz_root())
+            } else {
+                Err(err_no_authorizer())
+            };
         }
         if let Some(tk) = CelTypeKind::from_ident(name) {
             return Ok(CelValue::TypeVal(tk));
@@ -1119,6 +1143,12 @@ impl<'a> Evaluator<'a, '_, '_> {
                 }
             }
             let recv = self.eval(target)?;
+            if let Some(stage) = authz_stage(&recv) {
+                let authz = self.ctx.authorizer;
+                return self.with_eval_args(arg_ids, |args, cost, _scratch| {
+                    eval_authz_method(stage, &recv, func, args, authz, cost)
+                });
+            }
             // Short-circuit `opt.orValue(expr)` and `opt.or(expr)` when `opt` has a value!
             if let CelValue::Optional(Some(inner)) = &recv {
                 if func == "orValue" {
