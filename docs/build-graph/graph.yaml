@@ -2218,7 +2218,7 @@
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
   phase: 2
   track: '06'
-  status: todo
+  status: done
   depends_on:
   - rk-controllers-core
   - rk-api-groups-rest
@@ -2234,8 +2234,8 @@
   - fable
   - neon
   - astra
-  notes: Pulled forward from roadmap Phase 3; CSI node plugins and sonobuoy are DaemonSets, Tailscale operator proxies are StatefulSets, Helm
-    hooks are Jobs.
+  owner: opus-5.5 (wave-5)
+  notes: "Landed in 6536c6d (DaemonSet, StatefulSet with ordered/parallel + PVC templates + ControllerRevision history, Job with indexed completion/pod-failure-policy/backoffLimitPerIndex/shared 500-removal FinalizerBudget/deferred-release requeue/per-write release expectations, Disruption/PDB, and NodeLifecycle with live-GET Lease verification; 74/74 workloads tests, Astra 6.2 R8 APPROVED, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-controllers-storage
   kind: crate
   title: PV/PVC binder, attach-detach, rk-volume-binding scheduler plugin
