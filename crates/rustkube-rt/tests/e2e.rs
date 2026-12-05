@@ -1250,6 +1250,71 @@ fn orphan_pod_cgroup_and_legacy_leaf() {
     println!("RK e2e orphan ok ghost_removed=1 legacy_leaf_removed=1");
 }
 
+/// In-place resize against a real cgroup v2 leaf: `memory.max` / `cpu.max` of the
+/// running container are rewritten, the process is the same one afterwards, a limit
+/// below the current usage is refused without touching anything, and sibling leaves
+/// are never written.
+fn resize_in_place() {
+    let mut s = stack("resize", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p9", "resize-host");
+    let script = "trap 'exit 0' TERM; sleep 60 & wait";
+    let a = s.run_sh(&mut c, &pod, "a", script, |sp| sp.memory_max = 64 << 20);
+    let b = s.run_sh(&mut c, &pod, "b", script, |sp| sp.memory_max = 32 << 20);
+    let read = |id: &str, f: &str| {
+        std::fs::read_to_string(leaf(&s, "p9", id).join(f))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(read("a", "memory.max"), (64u64 << 20).to_string());
+    let pid = c.container_status(a).unwrap().pid;
+    let pids_max = read("a", "pids.max");
+    let has_cpu = leaf(&s, "p9", "a").join("cpu.max").exists();
+
+    let quota = if has_cpu { 20_000 } else { 0 };
+    c.update_container_resources(a, 128 << 20, quota, 100_000)
+        .unwrap();
+    assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
+    if has_cpu {
+        assert_eq!(read("a", "cpu.max"), "20000 100000");
+    } else {
+        println!("RK e2e resize_in_place cpu=skipped (cpu controller not delegated)");
+        let e = c
+            .update_container_resources(a, 128 << 20, 20_000, 100_000)
+            .unwrap_err();
+        assert!(e.to_string().contains("cpu controller"), "{e}");
+    }
+    // Same process, still running, nothing else in the leaf or its sibling changed.
+    let st = c.container_status(a).unwrap();
+    assert_eq!((st.state, st.pid), (ContainerState::Running, pid));
+    assert_eq!(read("a", "pids.max"), pids_max);
+    assert_eq!(read("b", "memory.max"), (32u64 << 20).to_string());
+
+    // Below current usage: refused, nothing written, container untouched.
+    let e = c.update_container_resources(a, 4096, 0, 0).unwrap_err();
+    assert!(e.to_string().contains("below current usage"), "{e}");
+    assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
+    assert_eq!(c.container_status(a).unwrap().pid, pid);
+
+    // Unlimited again.
+    c.update_container_resources(a, 0, 0, 0).unwrap();
+    assert_eq!(read("a", "memory.max"), "max");
+    if has_cpu {
+        assert_eq!(read("a", "cpu.max"), "max 100000");
+    }
+    for id in [a, b] {
+        c.stop_container(id, 2000).unwrap();
+        wait_exit(&mut ev, id, Duration::from_secs(10));
+    }
+    // An exited container is never resized.
+    let e = c.update_container_resources(a, 1 << 30, 0, 0).unwrap_err();
+    assert!(e.to_string().contains("container is not running"), "{e}");
+    println!("RK e2e resize_in_place ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1285,5 +1350,6 @@ fn main() -> ExitCode {
             "orphan_pod_cgroup_and_legacy_leaf",
             orphan_pod_cgroup_and_legacy_leaf,
         ),
+        ("resize_in_place", resize_in_place),
     ])
 }

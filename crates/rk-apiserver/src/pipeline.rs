@@ -145,6 +145,12 @@ pub enum UpdateMode {
     /// `/scale`: the main strategy; admission already ran on the `Scale`
     /// objects (sub-resource `scale`), so the kind admission is skipped.
     Scale,
+    /// `pods/{name}/ephemeralcontainers` (`podEphemeralContainersStrategy`):
+    /// only `spec.ephemeralContainers` is writable.
+    EphemeralContainers,
+    /// `pods/{name}/resize` (`podResizeStrategy`, KEP-1287): only container
+    /// `resources` / `resizePolicy` are writable.
+    Resize,
 }
 
 impl UpdateMode {
@@ -157,6 +163,8 @@ impl UpdateMode {
             Self::Finalize => "finalize",
             Self::Approval => "approval",
             Self::Scale => "scale",
+            Self::EphemeralContainers => "ephemeralcontainers",
+            Self::Resize => "resize",
         }
     }
 }
@@ -2495,6 +2503,20 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
             n
         }
         UpdateMode::Status => status_base(old, new),
+        UpdateMode::EphemeralContainers | UpdateMode::Resize => {
+            // `podEphemeralContainersStrategy` / `podResizeStrategy`
+            // `PrepareForUpdate`: drop every other change, then
+            // `updatePodGeneration`.
+            let mut n = new;
+            n.prepare_spec_subresource(old, mode);
+            let generation = old.meta().generation;
+            n.meta_mut().generation = if K::DEF.tracks_generation && !n.spec_eq(old) {
+                generation + 1
+            } else {
+                generation
+            };
+            n
+        }
         UpdateMode::Approval => approval_base(old, new),
         UpdateMode::Finalize => {
             let mut n = new;
@@ -2507,6 +2529,9 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
     let errs = match mode {
         UpdateMode::Main | UpdateMode::Scale => new.validate_update(old),
         UpdateMode::Status => new.validate_status_update(old),
+        UpdateMode::EphemeralContainers | UpdateMode::Resize => {
+            new.validate_spec_subresource(old, mode)
+        }
         UpdateMode::Finalize => new.validate_finalize_update(old),
         UpdateMode::Approval => new.validate_approval_update(old),
     };

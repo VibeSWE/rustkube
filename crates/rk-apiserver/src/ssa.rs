@@ -146,9 +146,13 @@ pub(crate) fn check_patch_options(
 /// `ResetFieldsStrategy` of kind `K` for subresource `sub`.
 fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     const STATUS: &[&str] = &["status"];
+    // `podEphemeralContainersStrategy` / `podResizeStrategy`
+    // `GetResetFieldsFilter`: only (parts of) `spec` are owned through them.
+    const SPEC: &[&str] = &["spec"];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
         "approval" => FieldScope::Only(STATUS),
+        "ephemeralcontainers" | "resize" => FieldScope::Only(SPEC),
         "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
         _ => FieldScope::All,
     }

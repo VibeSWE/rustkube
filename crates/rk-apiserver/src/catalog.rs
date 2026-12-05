@@ -32,8 +32,8 @@ use crate::error::ApiError;
 use crate::httpcache::Artifact;
 use crate::openapi::{OpenApiBundle, OpenApiDocs, tables};
 use crate::registry::{
-    self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE,
-    SUB_SCALE, SUB_STATUS,
+    self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EPHEMERAL, SUB_EVICTION,
+    SUB_FINALIZE, SUB_RESIZE, SUB_SCALE, SUB_STATUS,
 };
 
 /// One served subresource (`pods/status`, `deployments/scale`).
@@ -345,11 +345,23 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     if d.has(SUB_BINDING) {
         subresources.push(sub("binding", "", "", "Binding", &["create"]));
     }
+    if d.has(SUB_EPHEMERAL) {
+        subresources.push(sub(
+            "ephemeralcontainers",
+            "",
+            "",
+            d.kind,
+            &["get", "patch", "update"],
+        ));
+    }
     if d.has(SUB_EVICTION) {
         subresources.push(sub("eviction", "policy", "v1", "Eviction", &["create"]));
     }
     if d.has(SUB_FINALIZE) {
         subresources.push(sub("finalize", "", "", d.kind, &["update"]));
+    }
+    if d.has(SUB_RESIZE) {
+        subresources.push(sub("resize", "", "", d.kind, &["get", "patch", "update"]));
     }
     if d.has(SUB_SCALE) {
         subresources.push(sub(
@@ -1078,11 +1090,13 @@ mod tests {
             [
                 "attach",
                 "binding",
+                "ephemeralcontainers",
                 "eviction",
                 "exec",
                 "log",
                 "portforward",
                 "proxy",
+                "resize",
                 "status"
             ]
         );
@@ -1090,7 +1104,16 @@ mod tests {
         assert_eq!(subs(&c, "nodes"), ["proxy", "status"]);
         assert!(!c.set_connect_subresources(true));
         assert!(c.set_connect_subresources(false));
-        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "status"]);
+        assert_eq!(
+            subs(&c, "pods"),
+            [
+                "binding",
+                "ephemeralcontainers",
+                "eviction",
+                "resize",
+                "status"
+            ]
+        );
         assert!(is_connect_subresource("", "v1", "pods", "exec"));
         assert!(!is_connect_subresource("", "v1", "pods", "status"));
         assert!(!is_connect_subresource("apps", "v1", "pods", "exec"));

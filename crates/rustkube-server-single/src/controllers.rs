@@ -55,6 +55,48 @@ use crate::error::ServerError;
 
 const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
+/// Upstream node-lifecycle `TaintNodesByCondition`: pressure condition →
+/// `NoSchedule` taint key.
+const PRESSURE_TAINTS: [(&str, &str); 3] = [
+    ("MemoryPressure", "node.kubernetes.io/memory-pressure"),
+    ("DiskPressure", "node.kubernetes.io/disk-pressure"),
+    ("PIDPressure", "node.kubernetes.io/pid-pressure"),
+];
+
+/// Mirrors the pressure conditions the kubelet reports as `NoSchedule`
+/// taints (added while a condition is `True`, lifted once it is not — i.e.
+/// after the kubelet's eviction pressure transition period). `true` if the
+/// taints changed.
+pub fn reconcile_pressure_taints(node: &mut Node) -> bool {
+    let mut changed = false;
+    for (cond, key) in PRESSURE_TAINTS {
+        let under = node
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == cond && c.status == "True");
+        let has = node
+            .spec
+            .taints
+            .iter()
+            .any(|t| t.key == key && t.effect == EFFECT_NO_SCHEDULE);
+        if under && !has {
+            node.spec.taints.push(Taint {
+                key: key.to_owned(),
+                value: String::new(),
+                effect: EFFECT_NO_SCHEDULE.to_owned(),
+                time_added: None,
+            });
+            changed = true;
+        } else if !under && has {
+            node.spec
+                .taints
+                .retain(|t| !(t.key == key && t.effect == EFFECT_NO_SCHEDULE));
+            changed = true;
+        }
+    }
+    changed
+}
 const EFFECT_NO_SCHEDULE: &str = "NoSchedule";
 /// Marks a `spec.unschedulable` cordon applied by the node controller to an
 /// abandoned former Node (lifted automatically if that Node becomes active again).
@@ -587,6 +629,9 @@ async fn reconcile_node_spec<C: RkClient>(
             });
             changed = true;
         }
+        if is_member && reconcile_pressure_taints(&mut node.0) {
+            changed = true;
+        }
         if is_local && node.0.spec.pod_cidr.is_empty() {
             node.0.spec.pod_cidr = cidr_str.clone();
             node.0.spec.pod_cidrs = vec![cidr_str.clone()];
@@ -964,5 +1009,62 @@ async fn try_ensure_default_sa<C: RkClient>(
                 (Instant::now() + next_backoff, next_backoff),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pressure_taint_tests {
+    use super::*;
+    use rk_api_core::core_v1::NodeCondition;
+
+    fn keys(node: &Node) -> Vec<&str> {
+        node.spec.taints.iter().map(|t| t.key.as_str()).collect()
+    }
+
+    /// Upstream `TaintNodesByCondition`: taints follow the conditions both
+    /// ways and never touch unrelated taints.
+    #[test]
+    fn pressure_conditions_are_mirrored_as_no_schedule_taints() {
+        let mut node = Node::default();
+        node.spec.taints.push(Taint {
+            key: "example.com/dedicated".to_owned(),
+            value: String::new(),
+            effect: EFFECT_NO_SCHEDULE.to_owned(),
+            time_added: None,
+        });
+        let set = |node: &mut Node, ty: &str, status: &str| {
+            node.status.conditions.retain(|c| c.type_ != ty);
+            node.status.conditions.push(NodeCondition {
+                type_: ty.to_owned(),
+                status: status.to_owned(),
+                ..NodeCondition::default()
+            });
+        };
+        set(&mut node, "MemoryPressure", "False");
+        assert!(!reconcile_pressure_taints(&mut node));
+        set(&mut node, "MemoryPressure", "True");
+        set(&mut node, "PIDPressure", "True");
+        assert!(reconcile_pressure_taints(&mut node));
+        assert_eq!(
+            keys(&node),
+            [
+                "example.com/dedicated",
+                "node.kubernetes.io/memory-pressure",
+                "node.kubernetes.io/pid-pressure"
+            ]
+        );
+        assert!(
+            node.spec
+                .taints
+                .iter()
+                .all(|t| t.effect == EFFECT_NO_SCHEDULE)
+        );
+        // Idempotent while the condition holds.
+        assert!(!reconcile_pressure_taints(&mut node));
+        // Lifted when the condition clears (or turns Unknown).
+        set(&mut node, "MemoryPressure", "False");
+        set(&mut node, "PIDPressure", "Unknown");
+        assert!(reconcile_pressure_taints(&mut node));
+        assert_eq!(keys(&node), ["example.com/dedicated"]);
     }
 }

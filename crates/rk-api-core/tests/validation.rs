@@ -2052,3 +2052,877 @@ fn pod_template_spec_deletion_cost_update_compat() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// `pods/resize`, `pods/ephemeralcontainers` and `hostUsers`: cases ported by
+// name from upstream v1.37.3 `TestValidatePodResize`,
+// `TestValidateEphemeralContainers`,
+// `TestValidatePodEphemeralContainersUpdate` and `TestValidateHostUsers`
+// (`pkg/apis/core/validation/validation_test.go`).
+// ---------------------------------------------------------------------------
+
+mod pod_subresources {
+    use super::{T, assert_only, assert_valid, first_container, fixtures};
+    use rk_api_core::core_v1::{
+        Container, ContainerPort, ContainerResizePolicy, ContainerState, ContainerStatus,
+        EphemeralContainer, EphemeralContainerCommon, Lifecycle, Pod, PodOS, PodSpec,
+        ResourceRequirements, VolumeDevice, VolumeMount,
+    };
+    use rk_api_core::validation::{
+        ErrorList, MIRROR_POD_ANNOTATION_KEY, PodValidationOptions,
+        drop_non_ephemeral_container_updates, drop_non_resize_updates, validate_host_users,
+        validate_pod_ephemeral_containers_update, validate_pod_resize,
+    };
+    use rk_api_meta::validation::FieldPath;
+
+    type Kv<'a> = &'a [(&'a str, &'a str)];
+
+    fn res(limits: Kv<'_>, requests: Kv<'_>) -> ResourceRequirements {
+        ResourceRequirements {
+            limits: (!limits.is_empty()).then(|| fixtures::resources(limits)),
+            requests: (!requests.is_empty()).then(|| fixtures::resources(requests)),
+            claims: Vec::new(),
+        }
+    }
+
+    /// The fixture pod whose only container has exactly these resources.
+    fn sized(limits: Kv<'_>, requests: Kv<'_>) -> Pod {
+        let mut pod = fixtures::pod();
+        first_container(&mut pod).resources = res(limits, requests);
+        pod
+    }
+
+    fn init_container(name: &str, sidecar: bool, r: ResourceRequirements) -> Container {
+        Container {
+            name: name.to_owned(),
+            image: "registry.example.com/init:1".to_owned(),
+            termination_message_policy: "File".to_owned(),
+            image_pull_policy: "IfNotPresent".to_owned(),
+            restart_policy: sidecar.then(|| "Always".to_owned()),
+            resources: r,
+            ..Container::default()
+        }
+    }
+
+    /// [`sized`] burstable pod plus one init container with these resources.
+    fn with_init(sidecar: bool, limits: Kv<'_>, requests: Kv<'_>) -> Pod {
+        let mut pod = sized(&[("cpu", "1"), ("memory", "1Gi")], &[("cpu", "500m")]);
+        pod.spec.init_containers = vec![init_container("init", sidecar, res(limits, requests))];
+        pod
+    }
+
+    fn policy(resource: &str, restart: &str) -> ContainerResizePolicy {
+        ContainerResizePolicy {
+            resource_name: resource.to_owned(),
+            restart_policy: restart.to_owned(),
+        }
+    }
+
+    /// `errs` holds a `ty` error at `field` whose text contains `detail`.
+    #[track_caller]
+    fn assert_has(errs: &ErrorList, ty: T, field: &str, detail: &str) {
+        assert!(
+            errs.contains(ty, field),
+            "missing {ty:?} {field:?} in {errs}"
+        );
+        let text = errs.to_string();
+        assert!(text.contains(detail), "missing {detail:?} in {text}");
+    }
+
+    /// `field.NewPath("")` renders as `[]`.
+    const ROOT: &str = "[]";
+    const ONLY_CPU_MEM: &str = "only cpu and memory resources are mutable";
+    const QOS: &str = "Pod QOS Class may not change as a result of resizing";
+
+    #[test]
+    fn resize_accepts_cpu_and_memory_changes() {
+        let c100 = [("cpu", "100m")];
+        let m100 = [("memory", "100Mi")];
+        let both = [("cpu", "100m"), ("memory", "100Mi")];
+        let both2 = [("cpu", "200m"), ("memory", "200Mi")];
+        // (upstream case name, old, new)
+        let cases: Vec<(&str, Pod, Pod)> = vec![
+            (
+                "cpu limit change",
+                sized(&c100, &[]),
+                sized(&[("cpu", "200m")], &[]),
+            ),
+            (
+                "memory limit increase",
+                sized(&m100, &[]),
+                sized(&[("memory", "200Mi")], &[]),
+            ),
+            (
+                "no restart policy: memory limit decrease",
+                sized(&[("memory", "200Mi")], &[]),
+                sized(&m100, &[]),
+            ),
+            (
+                "cpu request change",
+                sized(&[], &c100),
+                sized(&[], &[("cpu", "200m")]),
+            ),
+            (
+                "memory request change",
+                sized(&[], &m100),
+                sized(&[], &[("memory", "200Mi")]),
+            ),
+            (
+                "Pod QoS unchanged, guaranteed -> guaranteed",
+                sized(&both, &both),
+                sized(&both2, &both2),
+            ),
+            (
+                "Pod QoS unchanged, burstable -> burstable",
+                sized(&both2, &c100),
+                sized(&both2, &[("cpu", "150m")]),
+            ),
+            (
+                "Pod QoS unchanged, burstable -> burstable, add limits",
+                sized(&[], &both),
+                sized(&[("cpu", "200m")], &both),
+            ),
+            (
+                "Pod QoS unchanged, burstable -> burstable, add requests",
+                sized(&both2, &[]),
+                sized(&both2, &c100),
+            ),
+        ];
+        for (name, old, new) in &cases {
+            let errs = validate_pod_resize(new, old);
+            assert!(errs.is_empty(), "{name}: {errs}");
+        }
+    }
+
+    #[test]
+    fn resize_restart_policies_and_their_immutability() {
+        // "restart NotRequired: memory limit decrease" and
+        // "RestartContainer: memory limit decrease".
+        for restart in ["NotRequired", "RestartContainer"] {
+            let mut old = sized(&[("memory", "200Mi")], &[]);
+            first_container(&mut old).resize_policy = vec![policy("memory", restart)];
+            let mut new = old.clone();
+            first_container(&mut new).resources = res(&[("memory", "100Mi")], &[]);
+            assert_valid(&validate_pod_resize(&new, &old));
+        }
+        // "change resize restart policy".
+        let mut old = sized(&[("cpu", "100m")], &[]);
+        first_container(&mut old).resize_policy = vec![policy("cpu", "NotRequired")];
+        let mut new = old.clone();
+        first_container(&mut new).resize_policy = vec![policy("cpu", "RestartContainer")];
+        assert_has(
+            &validate_pod_resize(&new, &old),
+            T::Forbidden,
+            "spec",
+            ONLY_CPU_MEM,
+        );
+        // "change sidecar container resize restart policy": the upstream
+        // case tweaks the *regular* container of a pod that has a sidecar
+        // (same error as above); changing the sidecar's own policy is
+        // reported on the init container.
+        let mut old = with_init(true, &[("cpu", "100m")], &[]);
+        first_container(&mut old).resize_policy = vec![policy("memory", "RestartContainer")];
+        let mut new = old.clone();
+        first_container(&mut new).resize_policy = vec![policy("memory", "NotRequired")];
+        assert_has(
+            &validate_pod_resize(&new, &old),
+            T::Forbidden,
+            "spec",
+            ONLY_CPU_MEM,
+        );
+        let mut old = with_init(true, &[("cpu", "100m")], &[]);
+        old.spec.init_containers[0].resize_policy = vec![policy("cpu", "NotRequired")];
+        let mut new = old.clone();
+        new.spec.init_containers[0].resize_policy = vec![policy("cpu", "RestartContainer")];
+        assert_has(
+            &validate_pod_resize(&new, &old),
+            T::Forbidden,
+            "spec.initContainers[0]",
+            "only cpu and memory resources for init or sidecar containers are mutable",
+        );
+    }
+
+    #[test]
+    fn resize_rejects_other_resources() {
+        let with_storage = |limit: bool, size: &str| {
+            let kv = [
+                ("cpu", "100m"),
+                ("memory", "100Mi"),
+                ("ephemeral-storage", size),
+            ];
+            if limit {
+                sized(&kv, &[])
+            } else {
+                sized(&[], &kv)
+            }
+        };
+        // "storage limit change", "storage request change".
+        for limit in [true, false] {
+            let errs =
+                validate_pod_resize(&with_storage(limit, "1Gi"), &with_storage(limit, "2Gi"));
+            assert_has(&errs, T::Forbidden, "spec", ONLY_CPU_MEM);
+        }
+        // "invalid: adding non-resizable resources to a container without
+        // resources" (best-effort -> burstable also trips the QoS rule).
+        let errs = validate_pod_resize(&with_storage(true, "1Gi"), &sized(&[], &[]));
+        assert_has(&errs, T::Forbidden, "spec", ONLY_CPU_MEM);
+        // "storage limit change for sidecar containers", "storage request
+        // change for sidecar containers".
+        const SIDECAR: &str =
+            "only cpu and memory resources for init or sidecar containers are mutable";
+        let old = with_init(true, &[("ephemeral-storage", "2Gi")], &[]);
+        let new = with_init(true, &[("ephemeral-storage", "1Gi")], &[]);
+        let errs = validate_pod_resize(&new, &old);
+        assert_has(&errs, T::Forbidden, "spec.initContainers[0]", SIDECAR);
+        let old = with_init(true, &[], &[("ephemeral-storage", "2Gi")]);
+        let new = with_init(true, &[], &[("ephemeral-storage", "1Gi")]);
+        let errs = validate_pod_resize(&new, &old);
+        assert_has(&errs, T::Forbidden, "spec.initContainers[0]", SIDECAR);
+    }
+
+    #[test]
+    fn resize_may_not_change_the_qos_class() {
+        let both = [("cpu", "200m"), ("memory", "200Mi")];
+        let half = [("cpu", "100m"), ("memory", "100Mi")];
+        let cases: Vec<(&str, Pod, Pod)> = vec![
+            (
+                "Pod QoS change, guaranteed -> burstable",
+                sized(&both, &both),
+                sized(&both, &half),
+            ),
+            (
+                "Pod QoS change, burstable -> guaranteed",
+                sized(&both, &half),
+                sized(&both, &both),
+            ),
+            (
+                "Pod QoS change, besteffort -> burstable",
+                sized(&[], &[]),
+                sized(&both, &half),
+            ),
+            (
+                "Pod QoS change, burstable -> besteffort",
+                sized(&both, &half),
+                sized(&[], &[]),
+            ),
+        ];
+        for (name, old, new) in &cases {
+            let errs = validate_pod_resize(new, old);
+            assert!(errs.contains(T::Invalid, "spec"), "{name}: {errs}");
+            assert!(errs.to_string().contains(QOS), "{name}: {errs}");
+        }
+        // `qos.GetPodQOS` trusts the recorded class of the stored pod.
+        let mut old = sized(&both, &half);
+        old.status.qos_class = "Guaranteed".to_owned();
+        let new = sized(&both, &[("cpu", "150m"), ("memory", "100Mi")]);
+        assert_has(&validate_pod_resize(&new, &old), T::Invalid, "spec", QOS);
+    }
+
+    #[test]
+    fn resize_never_removes_requests_or_limits() {
+        let lim = [("cpu", "200m"), ("memory", "200Mi")];
+        let req = [("cpu", "100m"), ("memory", "100Mi")];
+        const LIMITS: &str = "resource limits cannot be removed";
+        const REQUESTS: &str = "resource requests cannot be removed";
+        // (case suffix, new limits, new requests, field suffix, detail)
+        let cases: [(&str, Kv<'_>, Kv<'_>, &str, &str); 6] = [
+            (
+                "remove cpu limit",
+                &[("memory", "200Mi")],
+                &req,
+                "limits",
+                LIMITS,
+            ),
+            (
+                "remove memory limit",
+                &[("cpu", "200m")],
+                &req,
+                "limits",
+                LIMITS,
+            ),
+            (
+                "remove cpu request",
+                &lim,
+                &[("memory", "100Mi")],
+                "requests",
+                REQUESTS,
+            ),
+            (
+                "remove memory request",
+                &lim,
+                &[("cpu", "100m")],
+                "requests",
+                REQUESTS,
+            ),
+            ("remove cpu and memory limits", &[], &req, "limits", LIMITS),
+            (
+                "remove cpu and memory requests",
+                &lim,
+                &[],
+                "requests",
+                REQUESTS,
+            ),
+        ];
+        for (name, new_lim, new_req, field, detail) in cases {
+            // "Pod QoS unchanged, burstable -> burstable, <name>".
+            let errs = validate_pod_resize(&sized(new_lim, new_req), &sized(&lim, &req));
+            let path = format!("spec.containers[0].resources.{field}");
+            assert!(errs.contains(T::Forbidden, &path), "{name}: {errs}");
+            assert!(errs.to_string().contains(detail), "{name}: {errs}");
+            // The same six cases on a sidecar, and "... from non-sidecar
+            // initContainer".
+            for sidecar in [true, false] {
+                let old = with_init(sidecar, &lim, &req);
+                let new = with_init(sidecar, new_lim, new_req);
+                let errs = validate_pod_resize(&new, &old);
+                let path = format!("spec.initContainers[0].resources.{field}");
+                assert!(
+                    errs.contains(T::Forbidden, &path),
+                    "{name}/{sidecar}: {errs}"
+                );
+                assert!(
+                    errs.to_string().contains(detail),
+                    "{name}/{sidecar}: {errs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resize_of_init_and_sidecar_containers() {
+        let lim = [("cpu", "200m"), ("memory", "200Mi")];
+        let lim2 = [("cpu", "300m"), ("memory", "100Mi")];
+        // "cpu limit change for sidecar containers", "memory limit decrease
+        // for sidecar containers", "cpu request change for sidecar
+        // containers", "memory request change for sidecar containers".
+        let (old, new) = (with_init(true, &lim, &[]), with_init(true, &lim2, &[]));
+        assert_valid(&validate_pod_resize(&new, &old));
+        let (old, new) = (with_init(true, &[], &lim), with_init(true, &[], &lim2));
+        assert_valid(&validate_pod_resize(&new, &old));
+        // "memory limit decrease for sidecar containers, resize policy
+        // RestartContainer".
+        let mut old = with_init(true, &lim, &[]);
+        old.spec.init_containers[0].resize_policy = vec![policy("memory", "RestartContainer")];
+        let mut new = old.clone();
+        new.spec.init_containers[0].resources = res(&lim2, &[]);
+        assert_valid(&validate_pod_resize(&new, &old));
+        // "attempt to resize non-sidecar initContainer without resize
+        // policy" / "... with NotRequired resize policy".
+        let (old, new) = (with_init(false, &lim, &[]), with_init(false, &lim2, &[]));
+        assert_valid(&validate_pod_resize(&new, &old));
+        let mut old = with_init(false, &lim, &[]);
+        old.spec.init_containers[0].resize_policy = vec![policy("cpu", "NotRequired")];
+        let mut new = old.clone();
+        new.spec.init_containers[0].resources = res(&lim2, &[]);
+        assert_valid(&validate_pod_resize(&new, &old));
+        // "attempt to resize non-sidecar initContainer with RestartContainer
+        // resize policy": only a stored pod can still carry that policy.
+        let mut old = with_init(false, &lim, &[]);
+        old.spec.init_containers[0].resize_policy = vec![policy("cpu", "RestartContainer")];
+        let mut new = old.clone();
+        new.spec.init_containers[0].resources = res(&lim2, &[]);
+        assert_has(
+            &validate_pod_resize(&new, &old),
+            T::Forbidden,
+            "spec.initContainers[0]",
+            "non-sidecar init containers with a resize policy of RestartContainer cannot be resized",
+        );
+    }
+
+    #[test]
+    fn resize_needs_a_node_that_reports_container_resources() {
+        const UNSUPPORTED: &str = "Pod running on node without support for resize";
+        let old = sized(&[("cpu", "100m")], &[]);
+        let new = sized(&[("cpu", "200m")], &[]);
+        let status = |running: bool, resources: bool| ContainerStatus {
+            name: "web".to_owned(),
+            state: ContainerState {
+                running: running.then(Box::default),
+                waiting: (!running).then(Box::default),
+                terminated: None,
+            },
+            resources: resources.then(Box::default),
+            ..ContainerStatus::default()
+        };
+        // "Pod with nil Resource field in Status".
+        let mut stored = old.clone();
+        stored.status.container_statuses = vec![status(true, false)];
+        assert_has(
+            &validate_pod_resize(&new, &stored),
+            T::Forbidden,
+            "spec",
+            UNSUPPORTED,
+        );
+        // "Pod with non-nil Resources field in Status".
+        stored.status.container_statuses = vec![status(true, true)];
+        assert_valid(&validate_pod_resize(&new, &stored));
+        // "Pod without running containers".
+        assert_valid(&validate_pod_resize(&new, &old));
+        // "Pod with containers which are not running yet".
+        stored.status.container_statuses = vec![status(false, false)];
+        assert_valid(&validate_pod_resize(&new, &stored));
+    }
+
+    #[test]
+    fn resize_keeps_the_container_list_and_volumes() {
+        const ADDED: &str = "containers may not be added or removed on resize";
+        const RENAMED: &str = "containers may not be renamed or reordered on resize";
+        let two = || {
+            let mut pod = sized(&[("cpu", "100m")], &[]);
+            let mut second = init_container("side", false, res(&[("cpu", "100m")], &[]));
+            second.restart_policy = None;
+            pod.spec
+                .containers
+                .as_mut()
+                .expect("containers")
+                .push(second);
+            pod
+        };
+        // "pod container addition" / "pod container removal".
+        let one = sized(&[("cpu", "100m")], &[]);
+        assert_has(
+            &validate_pod_resize(&two(), &one),
+            T::Forbidden,
+            "spec.containers",
+            ADDED,
+        );
+        assert_has(
+            &validate_pod_resize(&one, &two()),
+            T::Forbidden,
+            "spec.containers",
+            ADDED,
+        );
+        // "pod container reorder".
+        let mut swapped = two();
+        swapped
+            .spec
+            .containers
+            .as_mut()
+            .expect("containers")
+            .reverse();
+        let errs = validate_pod_resize(&swapped, &two());
+        assert_has(&errs, T::Forbidden, "spec.containers[0].name", RENAMED);
+        assert_has(&errs, T::Forbidden, "spec.containers[1].name", RENAMED);
+        // "pod container rename".
+        let mut renamed = one.clone();
+        first_container(&mut renamed).name = "other".to_owned();
+        let errs = validate_pod_resize(&renamed, &one);
+        assert_has(&errs, T::Forbidden, "spec.containers[0].name", RENAMED);
+        // "volumes immutable on resize when FG disabled".
+        let mut new = sized(&[("cpu", "200m")], &[]);
+        new.spec.volumes.clear();
+        first_container(&mut new).volume_mounts.clear();
+        let mut old = one.clone();
+        first_container(&mut old).volume_mounts.clear();
+        assert_has(
+            &validate_pod_resize(&new, &old),
+            T::Forbidden,
+            "spec.volumes",
+            "volumes are immutable on resize when InPlacePodVerticalScalingMemoryBackedVolumes feature gate is disabled",
+        );
+    }
+
+    #[test]
+    fn resize_is_refused_for_static_windows_and_pod_level_resource_pods() {
+        let old = sized(&[("cpu", "100m")], &[]);
+        let new = sized(&[("cpu", "200m")], &[]);
+        // "windows pod, no resource change" / "windows pod, resource change".
+        let mut windows = old.clone();
+        windows.spec.os = Some(Box::new(PodOS {
+            name: "windows".to_owned(),
+        }));
+        for request in [&windows, &new] {
+            let errs = validate_pod_resize(request, &windows);
+            assert_eq!(errs.len(), 1, "{errs}");
+            assert_has(&errs, T::Forbidden, ROOT, "windows pods cannot be resized");
+        }
+        // Static pods (`ValidatePodResize`: "static pods cannot be resized").
+        let mut mirror = old.clone();
+        mirror
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(MIRROR_POD_ANNOTATION_KEY.to_owned(), "hash".to_owned());
+        let errs = validate_pod_resize(&new, &mirror);
+        assert_eq!(errs.len(), 1, "{errs}");
+        assert_has(&errs, T::Forbidden, ROOT, "static pods cannot be resized");
+        // Deviation from upstream ("pod-level resources ..." cases succeed
+        // there): pod-level resources are not enforced by this kubelet, so
+        // such pods are not resizable.
+        let mut pod_level = old.clone();
+        pod_level.spec.resources = Some(Box::new(res(&[("cpu", "1"), ("memory", "1Gi")], &[])));
+        let mut request = pod_level.clone();
+        first_container(&mut request).resources = res(&[("cpu", "200m")], &[]);
+        assert_has(
+            &validate_pod_resize(&request, &pod_level),
+            T::Forbidden,
+            ROOT,
+            "resize of pods with pod-level resources is forbidden",
+        );
+    }
+
+    /// `dropNonResizeUpdates`: a `/resize` request only ever changes
+    /// `resources` / `resizePolicy`; every other field is the stored one.
+    #[test]
+    fn resize_requests_only_carry_resources() {
+        let old = sized(&[("cpu", "100m")], &[]);
+        let mut request = sized(&[("cpu", "200m")], &[]);
+        first_container(&mut request).image = "registry.example.com/other:2".to_owned();
+        request.spec.node_name = "elsewhere".to_owned();
+        request
+            .metadata
+            .labels
+            .get_or_insert_with(Default::default)
+            .insert("extra".to_owned(), "label".to_owned());
+        request.status.phase = "Failed".to_owned();
+        drop_non_resize_updates(&mut request, &old);
+        assert_eq!(request, sized(&[("cpu", "200m")], &[]));
+        assert_valid(&validate_pod_resize(&request, &old));
+        // Added / renamed containers survive so that validation reports them.
+        let mut renamed = old.clone();
+        first_container(&mut renamed).name = "other".to_owned();
+        let before = renamed.spec.containers.clone();
+        drop_non_resize_updates(&mut renamed, &old);
+        assert_eq!(renamed.spec.containers, before);
+    }
+
+    fn debug(name: &str) -> EphemeralContainer {
+        EphemeralContainer {
+            ephemeral_container_common: EphemeralContainerCommon {
+                name: name.to_owned(),
+                image: "image".to_owned(),
+                image_pull_policy: "IfNotPresent".to_owned(),
+                termination_message_policy: "File".to_owned(),
+                ..EphemeralContainerCommon::default()
+            },
+            target_container_name: String::new(),
+        }
+    }
+
+    /// The fixture pod (container `web`) with init container `ictr`.
+    fn debuggable() -> Pod {
+        let mut pod = fixtures::pod();
+        pod.spec.init_containers = vec![init_container("ictr", false, res(&[], &[]))];
+        pod
+    }
+
+    /// Validation of `/ephemeralcontainers` set to `ecs` on [`debuggable`].
+    fn ephemeral_errs(ecs: Vec<EphemeralContainer>) -> ErrorList {
+        let old = debuggable();
+        let mut new = old.clone();
+        new.spec.ephemeral_containers = ecs;
+        validate_pod_ephemeral_containers_update(&new, &old)
+    }
+
+    fn debug_with(f: impl FnOnce(&mut EphemeralContainerCommon)) -> ErrorList {
+        let mut ec = debug("debug");
+        f(&mut ec.ephemeral_container_common);
+        ephemeral_errs(vec![ec])
+    }
+
+    #[test]
+    fn ephemeral_containers_success_cases() {
+        // "Empty Ephemeral Containers", "Single Container", "Multiple
+        // Containers", "Single Container with Target".
+        assert_valid(&ephemeral_errs(Vec::new()));
+        assert_valid(&ephemeral_errs(vec![debug("debug")]));
+        assert_valid(&ephemeral_errs(vec![debug("debug1"), debug("debug2")]));
+        for target in ["web", "ictr"] {
+            let mut ec = debug("debug");
+            ec.target_container_name = target.to_owned();
+            assert_valid(&ephemeral_errs(vec![ec]));
+        }
+        // "All allowed fields" (the subset this fixture can express).
+        assert_valid(&debug_with(|c| {
+            c.command = vec!["bash".to_owned()];
+            c.args = vec!["-c".to_owned()];
+            c.working_dir = "/".to_owned();
+            c.volume_mounts = vec![VolumeMount {
+                name: "config".to_owned(),
+                mount_path: "/cfg".to_owned(),
+                ..VolumeMount::default()
+            }];
+            c.stdin = true;
+            c.tty = true;
+            c.security_context = Some(Box::default());
+        }));
+    }
+
+    #[test]
+    fn ephemeral_container_names_and_targets() {
+        const E0: &str = "spec.ephemeralContainers[0]";
+        // "Name Collision with Container.Containers" / "...InitContainers" /
+        // "Name Collision with EphemeralContainers".
+        for name in ["web", "ictr"] {
+            let errs = ephemeral_errs(vec![debug(name)]);
+            assert_only(&errs, T::Duplicate, &format!("{E0}.name"));
+        }
+        let errs = ephemeral_errs(vec![debug("debug1"), debug("debug1")]);
+        assert_only(&errs, T::Duplicate, "spec.ephemeralContainers[1].name");
+        // "empty Container".
+        let errs = ephemeral_errs(vec![EphemeralContainer::default()]);
+        for field in [
+            "name",
+            "image",
+            "terminationMessagePolicy",
+            "imagePullPolicy",
+        ] {
+            assert!(
+                errs.contains(T::Required, &format!("{E0}.{field}")),
+                "{errs}"
+            );
+        }
+        assert_eq!(errs.len(), 4, "{errs}");
+        // "empty Container Name".
+        assert_only(
+            &debug_with(|c| c.name.clear()),
+            T::Required,
+            &format!("{E0}.name"),
+        );
+        // "whitespace padded image name".
+        let errs = debug_with(|c| c.image = "  image".to_owned());
+        assert_only(&errs, T::Invalid, &format!("{E0}.image"));
+        // "invalid image pull policy".
+        let errs = debug_with(|c| c.image_pull_policy = "PullThreeTimes".to_owned());
+        assert_only(&errs, T::NotSupported, &format!("{E0}.imagePullPolicy"));
+        // "TargetContainerName doesn't exist".
+        let mut ec = debug("debug");
+        ec.target_container_name = "bogus".to_owned();
+        let errs = ephemeral_errs(vec![ec]);
+        assert_only(&errs, T::NotFound, &format!("{E0}.targetContainerName"));
+        // "Targets an ephemeral container".
+        let mut second = debug("debugception");
+        second.target_container_name = "debug".to_owned();
+        let errs = ephemeral_errs(vec![debug("debug"), second]);
+        assert_only(
+            &errs,
+            T::NotFound,
+            "spec.ephemeralContainers[1].targetContainerName",
+        );
+    }
+
+    #[test]
+    fn ephemeral_containers_take_only_allow_listed_fields() {
+        const E0: &str = "spec.ephemeralContainers[0]";
+        let forbidden = |errs: &ErrorList, field: &str| {
+            assert_only(errs, T::Forbidden, &format!("{E0}.{field}"));
+            assert_eq!(errs.len(), 1, "{errs}");
+        };
+        // "Container uses disallowed field: Lifecycle" and "Disallowed field
+        // with other errors should only return a single Forbidden" (the
+        // handler below is itself invalid).
+        let errs = debug_with(|c| {
+            c.lifecycle = Some(Box::new(Lifecycle {
+                pre_stop: Some(Box::default()),
+                ..Lifecycle::default()
+            }));
+        });
+        forbidden(&errs, "lifecycle");
+        // "... LivenessProbe" / "ReadinessProbe" / "StartupProbe".
+        forbidden(
+            &debug_with(|c| c.liveness_probe = Some(Box::default())),
+            "livenessProbe",
+        );
+        forbidden(
+            &debug_with(|c| c.readiness_probe = Some(Box::default())),
+            "readinessProbe",
+        );
+        forbidden(
+            &debug_with(|c| c.startup_probe = Some(Box::default())),
+            "startupProbe",
+        );
+        // "... Ports".
+        let errs = debug_with(|c| {
+            c.ports = vec![ContainerPort {
+                container_port: 80,
+                protocol: "TCP".to_owned(),
+                ..ContainerPort::default()
+            }];
+        });
+        forbidden(&errs, "ports");
+        // "... Resources".
+        let errs = debug_with(|c| c.resources = res(&[("cpu", "100m")], &[]));
+        forbidden(&errs, "resources");
+        // "... ResizePolicy".
+        let errs = debug_with(|c| c.resize_policy = vec![policy("cpu", "NotRequired")]);
+        forbidden(&errs, "resizePolicy");
+        // "Forbidden RestartPolicy: Always" / "OnFailure" / "Never" /
+        // "invalid" / "empty".
+        for value in ["Always", "OnFailure", "Never", "invalid", ""] {
+            let errs = debug_with(|c| c.restart_policy = Some(value.to_owned()));
+            assert!(
+                errs.contains(T::Forbidden, &format!("{E0}.restartPolicy")),
+                "{value}: {errs}"
+            );
+        }
+        // "... VolumeMount.SubPath" / "VolumeMount.SubPathExpr".
+        for expr in [false, true] {
+            let errs = debug_with(|c| {
+                let mount = |path: &str| VolumeMount {
+                    name: "config".to_owned(),
+                    mount_path: path.to_owned(),
+                    ..VolumeMount::default()
+                };
+                let mut sub = mount("/sub");
+                if expr {
+                    sub.sub_path_expr = "$(POD_NAME)".to_owned();
+                } else {
+                    sub.sub_path = "dir".to_owned();
+                }
+                c.volume_mounts = vec![mount("/cfg"), sub];
+            });
+            let field = if expr { "subPathExpr" } else { "subPath" };
+            forbidden(&errs, &format!("volumeMounts[1].{field}"));
+        }
+    }
+
+    #[test]
+    fn ephemeral_containers_are_append_only() {
+        let sp = "spec.ephemeralContainers";
+        let with = |ecs: Vec<EphemeralContainer>| {
+            let mut pod = debuggable();
+            pod.spec.ephemeral_containers = ecs;
+            pod
+        };
+        let update = |new: Vec<EphemeralContainer>, old: Vec<EphemeralContainer>| {
+            validate_pod_ephemeral_containers_update(&with(new), &with(old))
+        };
+        let (d1, d2) = (debug("debugger"), debug("debugger2"));
+        // "no ephemeral containers", "No change in Ephemeral Containers",
+        // "Ephemeral Container list order changes".
+        assert_valid(&update(Vec::new(), Vec::new()));
+        assert_valid(&update(
+            vec![d1.clone(), d2.clone()],
+            vec![d1.clone(), d2.clone()],
+        ));
+        assert_valid(&update(
+            vec![d2.clone(), d1.clone()],
+            vec![d1.clone(), d2.clone()],
+        ));
+        // "Add an Ephemeral Container", "Add two Ephemeral Containers", "Add
+        // to an existing Ephemeral Containers" (+ ", list order changes").
+        assert_valid(&update(vec![d1.clone()], Vec::new()));
+        assert_valid(&update(vec![d1.clone(), d2.clone()], Vec::new()));
+        assert_valid(&update(vec![d1.clone(), d2.clone()], vec![d1.clone()]));
+        assert_valid(&update(vec![d2.clone(), d1.clone()], vec![d1.clone()]));
+        // "Remove an Ephemeral Container" / "Replace an Ephemeral Container".
+        let errs = update(Vec::new(), vec![d1.clone()]);
+        assert_has(&errs, T::Forbidden, sp, "may not be removed");
+        let errs = update(vec![d2.clone()], vec![d1.clone()]);
+        assert_has(&errs, T::Forbidden, sp, "may not be removed");
+        // "Change an Ephemeral Containers".
+        let mut changed = d1.clone();
+        changed.ephemeral_container_common.image = "busybox".to_owned();
+        let errs = update(vec![changed], vec![d1.clone()]);
+        assert_has(&errs, T::Forbidden, sp, "may not be changed");
+        // "Add ephemeral container to static pod".
+        let mut mirror = with(Vec::new());
+        mirror
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(MIRROR_POD_ANNOTATION_KEY.to_owned(), "hash".to_owned());
+        let mut request = mirror.clone();
+        request.spec.ephemeral_containers = vec![d1.clone()];
+        let errs = validate_pod_ephemeral_containers_update(&request, &mirror);
+        assert_eq!(errs.len(), 1, "{errs}");
+        assert_has(
+            &errs,
+            T::Forbidden,
+            ROOT,
+            "static pods do not support ephemeral containers",
+        );
+        // `dropNonEphemeralContainerUpdates`: nothing else is taken from the
+        // request.
+        let old = with(Vec::new());
+        let mut request = with(vec![d1]);
+        first_container(&mut request).image = "registry.example.com/other:2".to_owned();
+        request.status.phase = "Failed".to_owned();
+        drop_non_ephemeral_container_updates(&mut request, &old);
+        assert_eq!(request, with(vec![debug("debugger")]));
+    }
+
+    #[test]
+    fn host_users_false_excludes_host_namespaces_and_block_devices() {
+        let path = FieldPath::new("spec");
+        let check = |spec: &PodSpec, opts| validate_host_users(spec, opts, &path);
+        let strict = PodValidationOptions::POD;
+        let device = || {
+            vec![VolumeDevice {
+                name: "test-volume".to_owned(),
+                device_path: "/dev/test-device".to_owned(),
+            }]
+        };
+        let userns = || PodSpec {
+            host_users: Some(false),
+            ..PodSpec::default()
+        };
+        // "hostUsers unset", "hostUsers=false", "hostUsers=true".
+        for host_users in [None, Some(false), Some(true)] {
+            let spec = PodSpec {
+                host_users,
+                ..PodSpec::default()
+            };
+            assert_valid(&check(&spec, strict));
+        }
+        // "hostUsers=false & volumes": an ordinary pod with a configMap
+        // volume is valid in its own user namespace.
+        let mut pod = fixtures::pod();
+        pod.spec.host_users = Some(false);
+        assert_valid(&rk_api_core::validation::validate_pod(&pod));
+        // "hostUsers=false & HostNetwork" / "HostPID" / "HostIPC"; the same
+        // fields are fine with host users.
+        let mut spec = userns();
+        spec.host_network = true;
+        assert_only(&check(&spec, strict), T::Forbidden, "spec.hostNetwork");
+        let mut spec = userns();
+        spec.host_pid = true;
+        assert_only(&check(&spec, strict), T::Forbidden, "spec.HostPID");
+        let mut spec = userns();
+        spec.host_ipc = true;
+        assert_only(&check(&spec, strict), T::Forbidden, "spec.HostIPC");
+        let shared = PodSpec {
+            host_users: Some(true),
+            host_network: true,
+            host_pid: true,
+            host_ipc: true,
+            ..PodSpec::default()
+        };
+        assert_valid(&check(&shared, strict));
+        // "hostUsers=false & container volumeDevice" / "initContainer
+        // volumeDevice" / "ephemeralContainer volumeDevice", then the three
+        // "opts: Allow... &" twins.
+        let mut in_container = userns();
+        let mut c = fixtures::container("test-container");
+        c.volume_devices = device();
+        in_container.containers = Some(vec![c.clone()]);
+        let mut in_init = userns();
+        in_init.init_containers = vec![c];
+        let mut in_ephemeral = userns();
+        let mut ec = debug("test-container");
+        ec.ephemeral_container_common.volume_devices = device();
+        in_ephemeral.ephemeral_containers = vec![ec];
+        let cases = [
+            (&in_container, "spec.containers[0].volumeDevices"),
+            (&in_init, "spec.initContainers[0].volumeDevices"),
+            (&in_ephemeral, "spec.ephemeralContainers[0].volumeDevices"),
+        ];
+        for (spec, field) in cases {
+            assert_only(&check(spec, strict), T::Forbidden, field);
+            let relaxed = PodValidationOptions {
+                allow_user_namespaces_with_volume_devices: true,
+                ..strict
+            };
+            assert_valid(&check(spec, relaxed));
+            // `hasUserNamespacesWithVolumeDevices`: only a stored pod that
+            // already combines the two relaxes the rule on update.
+            let mut stored = fixtures::pod();
+            stored.spec = (*spec).clone();
+            let opts = PodValidationOptions::for_pod_update(&stored);
+            assert!(opts.allow_user_namespaces_with_volume_devices, "{field}");
+            stored.spec.host_users = None;
+            let opts = PodValidationOptions::for_pod_update(&stored);
+            assert!(!opts.allow_user_namespaces_with_volume_devices, "{field}");
+        }
+    }
+}

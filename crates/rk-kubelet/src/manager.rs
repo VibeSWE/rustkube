@@ -118,6 +118,81 @@ fn dispatch<E: KubeletEnv>(sh: &Arc<Shared<E>>, ev: &InformerEvent<PodObj>) {
     }
 }
 
+/// Upstream `ActivePodsFunc`: admitted pods that have not terminated.
+fn active_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
+    lock(&sh.senders)
+        .iter()
+        .filter(|(uid, _)| sh.registry.stage(uid) == Some(WorkerStage::Syncing))
+        .map(|(_, tx)| Arc::clone(&tx.borrow().pod))
+        .filter(|p| !crate::status::is_terminal_phase(&p.status.phase))
+        .collect()
+}
+
+/// Node-pressure eviction housekeeping (upstream `eviction.Manager.Start`):
+/// every monitoring interval one [`EvictionManager::synchronize`] pass over
+/// a fresh stats sample. The pressure conditions feed the node status; at
+/// most one pod is evicted per pass, and the loop waits (bounded) for that
+/// pod's teardown before sampling again, so one pod's memory is released
+/// before a second victim is considered.
+///
+/// [`EvictionManager::synchronize`]: crate::eviction::EvictionManager::synchronize
+async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth>) {
+    use crate::eviction::{POD_CLEANUP_TIMEOUT, Pressure};
+    let mut shutdown = sh.shutdown.clone();
+    let interval = sh.eviction.config().monitoring_interval;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {}
+            _ = shutdown.changed() => return,
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        let Some(provider) = sh.eviction.provider() else {
+            continue;
+        };
+        let active = active_pods(&sh);
+        let sampled = active.clone();
+        let job = move || crate::eviction::sample(&*provider, &sampled);
+        let Ok(Ok(summary)) = tokio::task::spawn_blocking(job).await else {
+            continue;
+        };
+        let request = sh
+            .eviction
+            .synchronize(sh.deps.clock.now(), &summary, &active);
+        let conds = sh.eviction.conditions();
+        health.set_memory_pressure(conds.contains(&Pressure::Memory));
+        health.set_disk_pressure(conds.contains(&Pressure::Disk));
+        health.set_pid_pressure(conds.contains(&Pressure::Pid));
+        let Some(req) = request else {
+            continue;
+        };
+        let node = &sh.config.node_name;
+        let msg = format!("Attempting to reclaim {}", req.signal.resource());
+        sh.recorder
+            .record(
+                &EventTarget::node(node, node),
+                EventType::Warning,
+                "EvictionThresholdMet",
+                &msg,
+            )
+            .await;
+        if let Some(w) = sh.registry.waker(&req.uid) {
+            w.notify_one();
+        }
+        // Upstream `waitForPodsCleanup`.
+        let deadline = tokio::time::Instant::now() + POD_CLEANUP_TIMEOUT;
+        while tokio::time::Instant::now() < deadline
+            && sh.registry.stage(&req.uid) == Some(WorkerStage::Syncing)
+        {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => return,
+            }
+        }
+    }
+}
+
 fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) {
     let uid = pod.metadata.uid.clone();
     if uid.is_empty() {
@@ -168,6 +243,10 @@ impl<E: KubeletEnv> Kubelet<E> {
             config.node_lease_duration_seconds,
             Arc::clone(&deps.clock),
         ));
+        let checkpoints = config
+            .checkpoints
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::checkpoint::CheckpointDir::in_memory()));
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -186,6 +265,12 @@ impl<E: KubeletEnv> Kubelet<E> {
                 config.backoff_reset,
             ),
             registry: PodRegistry::default(),
+            alloc: crate::allocation::AllocationManager::new(
+                &config.resources,
+                Arc::clone(&checkpoints),
+            ),
+            eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
+            userns: crate::userns::UserNsManager::new(config.resources.pods, checkpoints)?,
             shutdown: shutdown_rx,
             reaping: Mutex::new(HashSet::new()),
             reaped: tokio::sync::Notify::new(),
@@ -207,6 +292,25 @@ impl<E: KubeletEnv> Kubelet<E> {
             orphans_pending: Arc::new(AtomicBool::new(false)),
             published_ready: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// The node-pressure eviction manager (install a stats source with
+    /// [`crate::eviction::EvictionManager::set_provider`] to activate it).
+    #[must_use]
+    pub fn eviction(&self) -> &crate::eviction::EvictionManager {
+        &self.shared.eviction
+    }
+
+    /// The resource allocation manager (admission, in-place resize).
+    #[must_use]
+    pub fn allocation(&self) -> &crate::allocation::AllocationManager {
+        &self.shared.alloc
+    }
+
+    /// The `hostUsers: false` ID range allocator.
+    #[must_use]
+    pub fn userns(&self) -> &crate::userns::UserNsManager {
+        &self.shared.userns
     }
 
     /// Node health inputs (runtime / network readiness, pressure).
@@ -331,6 +435,8 @@ impl<E: KubeletEnv> Kubelet<E> {
             Arc::clone(&self.stats),
             Arc::clone(&self.published_ready),
         ));
+
+        self.spawn(eviction_loop(Arc::clone(sh), Arc::clone(&self.health)));
 
         if let Some(events) = sh.deps.runtime.take_events() {
             self.spawn(runtime_pump(Arc::clone(sh), events));
@@ -756,6 +862,17 @@ async fn sweep_orphans<E: KubeletEnv>(
         .map(|p| p.metadata.uid.clone())
         .collect();
     candidates.retain(|u, _| !known.contains(u));
+    // Upstream `RemoveOrphanedPods` / `CleanupOrphanedPodUsernsAllocations`:
+    // checkpointed allocations and ID ranges of pods that no longer exist
+    // are released. A pod with a live worker, or with leftovers still to be
+    // torn down below, keeps its range until that teardown finished.
+    {
+        let mut keep = known.clone();
+        keep.extend(sh.registry.stages().into_keys());
+        keep.extend(candidates.keys().cloned());
+        sh.alloc.retain(&keep);
+        sh.userns.retain(&keep);
+    }
     let mut cleaned = 0usize;
     let mut released_any = false;
     for (uid, named) in &candidates {

@@ -1,0 +1,1101 @@
+//! Build-graph node `rk-kubelet-advanced`: native sidecar termination
+//! ordering, in-place pod resize, node-pressure eviction, ephemeral
+//! containers and user namespaces — the kubelet against fakes on paused
+//! tokio time. Upstream test names are quoted where a case is a port.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::Quantity;
+use rk_kubelet::WorkerStage;
+use rk_kubelet::checkpoint::CheckpointDir;
+use rk_kubelet::error::Result;
+use rk_kubelet::eviction::{
+    EvictionConfig, Observation, PodUsage, Signal, Summary, SummaryProvider, parse_thresholds,
+};
+use rk_kubelet::fake::ContainerScript;
+
+use crate::harness::{
+    Harness, NS, condition, config, container, exec_handler, exec_probe, pod, status_of, wait_until,
+};
+
+const MI: i64 = 1 << 20;
+const GI: i64 = 1 << 30;
+
+fn q(s: &str) -> Quantity {
+    Quantity::parse(s).expect("quantity")
+}
+
+fn list(cpu: &str, mem: &str) -> Option<BTreeMap<String, Quantity>> {
+    let mut m = BTreeMap::new();
+    if !cpu.is_empty() {
+        m.insert("cpu".to_owned(), q(cpu));
+    }
+    if !mem.is_empty() {
+        m.insert("memory".to_owned(), q(mem));
+    }
+    (!m.is_empty()).then_some(m)
+}
+
+/// Container with `requests == limits`.
+fn sized(name: &str, cpu: &str, mem: &str) -> v1::Container {
+    let mut c = container(name);
+    c.resources.requests = list(cpu, mem);
+    c.resources.limits = list(cpu, mem);
+    c
+}
+
+fn sidecar(name: &str) -> v1::Container {
+    v1::Container {
+        restart_policy: Some("Always".to_owned()),
+        ..container(name)
+    }
+}
+
+fn with_pre_stop(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(cmd),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    c
+}
+
+async fn ready(h: &Harness, name: &str) {
+    wait_until("Ready", Duration::from_secs(60), || {
+        h.pod(name)
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+}
+
+fn op_at(h: &Harness, prefix: &str) -> tokio::time::Instant {
+    let ops = h.ops_matching(prefix);
+    assert_eq!(
+        ops.len(),
+        1,
+        "exactly one {prefix:?} op: {:?}",
+        h.rt.op_names()
+    );
+    ops.first().expect("one op").at
+}
+
+fn cond(p: &v1::Pod, ty: &str) -> Option<v1::PodCondition> {
+    p.status.conditions.iter().find(|c| c.type_ == ty).cloned()
+}
+
+/// Applies `f` to the pod's spec like an API write would (new generation).
+fn update_spec(h: &Harness, name: &str, f: impl FnOnce(&mut v1::PodSpec)) -> v1::Pod {
+    let mut p = h.pod(name).expect("pod");
+    f(&mut p.spec);
+    p.metadata.generation += 1;
+    h.api.force_update(&p).expect("update")
+}
+
+fn resize(h: &Harness, name: &str, container: &str, cpu: &str, mem: &str) -> v1::Pod {
+    update_spec(h, name, |spec| {
+        for c in spec.containers.iter_mut().flatten() {
+            if c.name == container {
+                c.resources.requests = list(cpu, mem);
+                c.resources.limits = list(cpu, mem);
+            }
+        }
+    })
+}
+
+fn limits_of(p: &v1::Pod, name: &str) -> Option<(String, String)> {
+    let r = status_of(p, name)?.resources.as_deref()?;
+    let l = r.limits.as_ref()?;
+    Some((
+        l.get("cpu")?.as_str().to_owned(),
+        l.get("memory")?.as_str().to_owned(),
+    ))
+}
+
+fn allocated_cpu(p: &v1::Pod, name: &str) -> Option<String> {
+    let a = status_of(p, name)?.allocated_resources.as_ref()?;
+    Some(a.get("cpu")?.as_str().to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Native sidecars: start ordering and restarts
+// ---------------------------------------------------------------------------
+
+/// Upstream e2e_node `container_lifecycle_test.go`: "should launch
+/// restartable init containers serially considering the startup probe".
+#[tokio::test(start_paused = true)]
+async fn sidecars_start_serially_once_their_startup_probe_succeeded() {
+    let h = Harness::start().await;
+    for name in ["proxy", "agent"] {
+        let calls = AtomicU32::new(0);
+        h.rt.script(
+            name,
+            ContainerScript::default().with_exec(move |cmd| {
+                if cmd.first().map(String::as_str) == Some("startup") {
+                    // The first two startup probes fail.
+                    let n = calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    return (Duration::ZERO, i32::from(n < 2), String::new());
+                }
+                (Duration::ZERO, 0, String::new())
+            }),
+        );
+    }
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.init_containers = ["proxy", "agent"]
+        .into_iter()
+        .map(|name| {
+            let mut c = sidecar(name);
+            c.startup_probe = Some(exec_probe(&["startup"], 1, 10));
+            c
+        })
+        .collect();
+    h.create_pod(&p);
+    ready(&h, "web").await;
+
+    let names = h.rt.op_names();
+    let started = |name: &str| {
+        let probe = format!("exec {name} startup");
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.starts_with(&probe))
+            .nth(2)
+            .map(|(i, _)| i)
+            .expect("third startup probe (the first success)")
+    };
+    let start = |name: &str| {
+        let op = format!("start {name}#0");
+        names
+            .iter()
+            .position(|o| o.starts_with(&op))
+            .expect("container started")
+    };
+    assert!(start("proxy") < started("proxy"), "{names:?}");
+    assert!(started("proxy") < start("agent"), "{names:?}");
+    assert!(started("agent") < start("app"), "{names:?}");
+    let p = h.pod("web").expect("pod");
+    for name in ["proxy", "agent"] {
+        let st = status_of(&p, name).expect("sidecar status");
+        assert_eq!(st.started, Some(true));
+        assert!(st.state.running.is_some() && st.ready);
+        assert_eq!(st.restart_count, 0);
+    }
+    assert_eq!(condition(&p, "Initialized").as_deref(), Some("True"));
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream e2e_node (pod `restartPolicy: Never`, "a restartable init
+/// container starts and exits with exit code 1 continuously"): "should
+/// restart a restartable init container after the regular container
+/// started" and "should start a regular container".
+#[tokio::test(start_paused = true)]
+async fn a_crashing_sidecar_is_restarted_while_the_pod_runs_under_restart_policy_never() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "proxy",
+        ContainerScript::exits_after(Duration::from_secs(5), 1),
+    );
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    p.spec.init_containers = vec![sidecar("proxy")];
+    h.create_pod(&p);
+    wait_until("sidecar restarted twice", Duration::from_secs(300), || {
+        h.pod("web").is_some_and(|p| {
+            status_of(&p, "proxy").is_some_and(|s| s.restart_count >= 2)
+                && status_of(&p, "app").is_some_and(|s| s.state.running.is_some())
+        })
+    })
+    .await;
+
+    let p = h.pod("web").expect("pod");
+    assert_eq!(p.status.phase, "Running");
+    assert_eq!(status_of(&p, "app").map(|s| s.restart_count), Some(0));
+    let names = h.rt.op_names();
+    let starts = |name: &str| {
+        let op = format!("start {name}#");
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.starts_with(&op))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let (proxy, app) = (starts("proxy"), starts("app"));
+    assert_eq!(app.len(), 1, "the app is never restarted: {names:?}");
+    assert!(proxy.len() >= 3, "{names:?}");
+    assert!(proxy.first() < app.first(), "{names:?}");
+    assert!(proxy.last() > app.first(), "{names:?}");
+    h.kubelet.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Native sidecars: termination ordering
+// ---------------------------------------------------------------------------
+
+/// Upstream e2e_node `container_lifecycle_test.go`: "should terminate
+/// sidecars in reverse order after all main containers have exited".
+#[tokio::test(start_paused = true)]
+async fn sidecars_terminate_in_reverse_order_after_all_main_containers_exited() {
+    let h = Harness::start().await;
+    let slow = |secs| ContainerScript {
+        sigterm_exit_after: Some(Duration::from_secs(secs)),
+        ..ContainerScript::default()
+    };
+    h.rt.script("app", slow(3));
+    h.rt.script("app2", slow(5));
+    for s in ["s1", "s2", "s3"] {
+        h.rt.script(s, slow(1));
+    }
+    let mut p = pod("web", vec![container("app"), container("app2")]);
+    p.spec.init_containers = vec![sidecar("s1"), sidecar("s2"), sidecar("s3")];
+    p.spec.termination_grace_period_seconds = Some(60);
+    h.create_pod(&p);
+    ready(&h, "web").await;
+
+    h.api.delete::<v1::Pod>(NS, "web", None).expect("delete");
+    wait_until("deleted", Duration::from_secs(120), || {
+        h.pod("web").is_none()
+    })
+    .await;
+
+    // Main containers are signalled together, at once.
+    let t0 = op_at(&h, "stop app#0");
+    assert_eq!(op_at(&h, "stop app2#0"), t0);
+    // Sidecars: only after *every* main container exited, last one first,
+    // each waiting for the sidecar declared after it.
+    let main_gone = op_at(&h, "exited app2#0");
+    assert_eq!(main_gone - t0, Duration::from_secs(5));
+    assert_eq!(op_at(&h, "stop s3#0"), main_gone);
+    assert_eq!(op_at(&h, "stop s2#0"), op_at(&h, "exited s3#0"));
+    assert_eq!(op_at(&h, "stop s1#0"), op_at(&h, "exited s2#0"));
+    assert_eq!(op_at(&h, "exited s1#0") - t0, Duration::from_secs(8));
+    // The sidecars get what is left of the pod's grace period.
+    assert!(
+        h.op_index("stop s3#0 grace=55s").is_some(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(
+        h.op_index("stop s1#0 grace=53s").is_some(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream e2e_node: "should call sidecar container PreStop hook
+/// simultaneously" — every preStop hook (main and sidecar) starts as soon
+/// as termination begins; only the sidecar's SIGTERM waits for its turn.
+#[tokio::test(start_paused = true)]
+async fn sidecar_pre_stop_hooks_run_at_once_but_the_stop_waits_for_main() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript {
+            sigterm_exit_after: Some(Duration::from_secs(4)),
+            ..ContainerScript::default()
+        },
+    );
+    h.rt.script(
+        "proxy",
+        ContainerScript::default().with_exec(|_| (Duration::from_secs(1), 0, String::new())),
+    );
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.init_containers = vec![with_pre_stop(sidecar("proxy"), &["/bin/drain"])];
+    h.create_pod(&p);
+    ready(&h, "web").await;
+
+    h.api.delete::<v1::Pod>(NS, "web", None).expect("delete");
+    wait_until("deleted", Duration::from_secs(120), || {
+        h.pod("web").is_none()
+    })
+    .await;
+
+    let t0 = op_at(&h, "stop app#0");
+    assert_eq!(
+        op_at(&h, "exec proxy /bin/drain"),
+        t0,
+        "hook starts immediately"
+    );
+    assert_eq!(
+        op_at(&h, "stop proxy#0") - t0,
+        Duration::from_secs(4),
+        "stop waits for app"
+    );
+    assert!(h.has_event("Killing", "Stopping container proxy"));
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream e2e_node: "should terminate sidecars simultaneously if prestop
+/// doesn't exit" / `TestTerminationOrderingObeysGrace`: a main container
+/// that outlives the grace period never blocks the sidecars past it.
+#[tokio::test(start_paused = true)]
+async fn sidecars_are_stopped_when_the_grace_period_expires() {
+    let h = Harness::start().await;
+    h.rt.script("app", ContainerScript::default().ignoring_sigterm());
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.init_containers = vec![sidecar("s1"), sidecar("s2")];
+    p.spec.termination_grace_period_seconds = Some(10);
+    h.create_pod(&p);
+    ready(&h, "web").await;
+
+    h.api.delete::<v1::Pod>(NS, "web", None).expect("delete");
+    wait_until("deleted", Duration::from_secs(120), || {
+        h.pod("web").is_none()
+    })
+    .await;
+
+    let t0 = op_at(&h, "stop app#0");
+    // Both sidecars give up waiting at the deadline and get the minimal 2 s.
+    for s in ["stop s1#0 grace=2s", "stop s2#0 grace=2s"] {
+        assert_eq!(op_at(&h, s) - t0, Duration::from_secs(10));
+    }
+    h.kubelet.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// In-place pod resize
+// ---------------------------------------------------------------------------
+
+/// Upstream e2e `pod_resize.go`: "Guaranteed QoS pod, one container -
+/// increase CPU & memory" — the container is resized without a restart.
+#[tokio::test(start_paused = true)]
+async fn in_place_resize_updates_the_running_container_without_restart() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![sized("c1", "100m", "100Mi")]));
+    let uid = created.metadata.uid.clone();
+    ready(&h, "web").await;
+    let before = h.pod("web").unwrap();
+    assert_eq!(
+        limits_of(&before, "c1"),
+        Some(("100m".into(), "100Mi".into()))
+    );
+    assert_eq!(allocated_cpu(&before, "c1").as_deref(), Some("100m"));
+    let id = status_of(&before, "c1").unwrap().container_id.clone();
+
+    let updated = resize(&h, "web", "c1", "200m", "200Mi");
+    wait_until("actuated", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| limits_of(&p, "c1") == Some(("200m".into(), "200Mi".into())))
+    })
+    .await;
+    let p = h.pod("web").unwrap();
+    // The cgroup was rewritten in place: same container, never restarted.
+    assert_eq!(
+        h.ops_matching("update c1#0")
+            .first()
+            .map(|o| o.op.clone())
+            .as_deref(),
+        Some("update c1#0 memory=209715200 cpu=20000/100000")
+    );
+    let st = status_of(&p, "c1").unwrap();
+    assert_eq!(st.container_id, id);
+    assert_eq!(st.restart_count, 0);
+    assert_eq!(h.containers_named(&uid, "c1").len(), 1);
+    assert!(h.op_index("stop c1#0").is_none());
+    assert_eq!(allocated_cpu(&p, "c1").as_deref(), Some("200m"));
+    assert_eq!(p.status.qos_class, "Guaranteed");
+    // No resize condition is left, and the status observed the new generation.
+    assert_eq!(cond(&p, "PodResizePending"), None);
+    assert_eq!(cond(&p, "PodResizeInProgress"), None);
+    assert_eq!(p.status.observed_generation, updated.metadata.generation);
+    let started = format!(
+        "Pod resize started: {{\"containers\":[{{\"name\":\"c1\",\"resources\":{{\"limits\":\
+         {{\"cpu\":\"200m\",\"memory\":\"200Mi\"}},\"requests\":{{\"cpu\":\"200m\",\"memory\":\
+         \"200Mi\"}}}}}}],\"generation\":{}}}",
+        updated.metadata.generation
+    );
+    assert!(h.has_event("ResizeStarted", &started), "{:?}", h.events());
+    assert!(h.has_event("ResizeCompleted", "Pod resize completed: {"));
+    // The allocation manager accounts the new requests.
+    assert_eq!(h.kubelet.allocation().admitted_total(), (200, 200 * MI));
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream e2e: "Burstable QoS pod, one container with cpu & memory
+/// requests + limits - decrease memory limit, RestartContainer policy" and
+/// `TestComputePodActionsForPodResize` "Update container memory resources
+/// with Restart policy for memory" / "…CPU (NotRequired)".
+#[tokio::test(start_paused = true)]
+async fn resize_policy_restart_container_restarts_only_for_that_resource() {
+    let h = Harness::start().await;
+    let mut c = sized("c1", "100m", "100Mi");
+    c.resize_policy = vec![
+        v1::ContainerResizePolicy {
+            resource_name: "cpu".to_owned(),
+            restart_policy: "NotRequired".to_owned(),
+        },
+        v1::ContainerResizePolicy {
+            resource_name: "memory".to_owned(),
+            restart_policy: "RestartContainer".to_owned(),
+        },
+    ];
+    h.create_pod(&pod("web", vec![c, sized("c2", "100m", "100Mi")]));
+    ready(&h, "web").await;
+
+    // CPU only: in place.
+    resize(&h, "web", "c1", "300m", "100Mi");
+    wait_until("cpu actuated", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| limits_of(&p, "c1") == Some(("300m".into(), "100Mi".into())))
+    })
+    .await;
+    assert!(
+        h.op_index("stop c1#0").is_none(),
+        "cpu resize must not restart"
+    );
+
+    // Memory: the policy demands a restart — of c1 only.
+    resize(&h, "web", "c1", "300m", "256Mi");
+    wait_until("restarted", Duration::from_secs(60), || {
+        h.pod("web").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+                && limits_of(&p, "c1") == Some(("300m".into(), "256Mi".into()))
+        })
+    })
+    .await;
+    assert!(h.has_event("Killing", "Container c1 resize requires restart"));
+    let p = h.pod("web").unwrap();
+    assert_eq!(status_of(&p, "c2").unwrap().restart_count, 0);
+    assert!(h.op_index("stop c2#0").is_none());
+    // The new incarnation was created with the new limits (no in-place
+    // update of memory was ever attempted).
+    assert!(
+        h.rt.op_names()
+            .iter()
+            .all(|o| !o.contains("memory=268435456"))
+    );
+    wait_until("no condition", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| cond(&p, "PodResizeInProgress").is_none())
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `TestHandlePodResourcesResize` "Request CPU increase beyond
+/// current capacity - expect Deferred" + the e2e "pod-resize-deferred" flow:
+/// the pod keeps running with its allocation, and the resize is admitted as
+/// soon as the node has room.
+#[tokio::test(start_paused = true)]
+async fn resize_that_does_not_fit_is_deferred_until_the_node_has_room() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("a", vec![sized("c1", "500m", "100Mi")]));
+    h.create_pod(&pod("b", vec![sized("c1", "1000m", "100Mi")]));
+    ready(&h, "a").await;
+    ready(&h, "b").await;
+
+    resize(&h, "a", "c1", "1500m", "100Mi");
+    wait_until("pending", Duration::from_secs(30), || {
+        h.pod("a")
+            .is_some_and(|p| cond(&p, "PodResizePending").is_some())
+    })
+    .await;
+    let p = h.pod("a").unwrap();
+    let c = cond(&p, "PodResizePending").unwrap();
+    assert_eq!((c.status.as_str(), c.reason.as_str()), ("True", "Deferred"));
+    assert_eq!(
+        c.message,
+        "Node didn't have enough resource: cpu, requested: 1500, used: 1000, capacity: 2000"
+    );
+    assert_eq!(c.observed_generation, p.metadata.generation);
+    // Nothing was actuated: the container still runs with its allocation.
+    assert_eq!(allocated_cpu(&p, "c1").as_deref(), Some("500m"));
+    assert_eq!(limits_of(&p, "c1"), Some(("500m".into(), "100Mi".into())));
+    assert!(h.ops_matching("update c1#0").is_empty());
+    assert!(h.has_event("ResizeDeferred", "Pod resize Deferred: {"));
+    assert_eq!(h.kubelet.allocation().admitted_total().0, 1500);
+
+    // Room appears: the deferred resize is retried and goes through.
+    h.api.delete::<v1::Pod>(NS, "b", Some(0)).expect("delete");
+    wait_until("resized", Duration::from_secs(60), || {
+        h.pod("a").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("1500m".into(), "100Mi".into()))
+                && cond(&p, "PodResizePending").is_none()
+        })
+    })
+    .await;
+    assert_eq!(
+        status_of(&h.pod("a").unwrap(), "c1").unwrap().restart_count,
+        0
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// A runtime that cannot update cgroups in place: no `resources` in the
+/// container status (the API server then rejects `pods/resize`), and a
+/// resize that still arrives is `Infeasible` (upstream
+/// `IsInPlacePodVerticalScalingAllowed`), never applied by a restart.
+#[tokio::test(start_paused = true)]
+async fn resize_is_infeasible_without_runtime_support() {
+    let h = Harness::start().await;
+    h.rt.set_resource_update(false);
+    h.create_pod(&pod("web", vec![sized("c1", "100m", "100Mi")]));
+    ready(&h, "web").await;
+    assert!(
+        status_of(&h.pod("web").unwrap(), "c1")
+            .unwrap()
+            .resources
+            .is_none()
+    );
+
+    resize(&h, "web", "c1", "200m", "100Mi");
+    wait_until("pending", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| cond(&p, "PodResizePending").is_some())
+    })
+    .await;
+    let c = cond(&h.pod("web").unwrap(), "PodResizePending").unwrap();
+    assert_eq!(c.reason, "Infeasible");
+    assert_eq!(
+        c.message,
+        "In-place pod resize is not supported on this node"
+    );
+    assert!(h.has_event("ResizeInfeasible", "Pod resize Infeasible: {"));
+    assert!(h.op_index("stop c1#0").is_none());
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `doPodResizeAction` error path: a failed cgroup update is
+/// reported as `PodResizeInProgress` / `Error` and retried.
+#[tokio::test(start_paused = true)]
+async fn failed_actuation_is_reported_and_retried() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("web", vec![sized("c1", "100m", "200Mi")]));
+    ready(&h, "web").await;
+    h.rt.fail_updates("c1", u32::MAX);
+    resize(&h, "web", "c1", "100m", "100Mi");
+    wait_until("error", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| cond(&p, "PodResizeInProgress").is_some_and(|c| c.reason == "Error"))
+    })
+    .await;
+    let p = h.pod("web").unwrap();
+    assert!(
+        cond(&p, "PodResizeInProgress")
+            .unwrap()
+            .message
+            .contains("below current usage"),
+        "{:?}",
+        cond(&p, "PodResizeInProgress")
+    );
+    // Allocated, but not actuated yet.
+    assert_eq!(limits_of(&p, "c1"), Some(("100m".into(), "200Mi".into())));
+    assert!(h.has_event("ResizeError", "Pod resize error: {"));
+    assert_eq!(
+        status_of(&p, "c1").unwrap().restart_count,
+        0,
+        "never applied by a restart"
+    );
+    // The cause goes away (usage dropped): the next retry actuates.
+    h.rt.fail_updates("c1", 0);
+    wait_until("retried", Duration::from_secs(60), || {
+        h.pod("web").is_some_and(|p| {
+            cond(&p, "PodResizeInProgress").is_none()
+                && limits_of(&p, "c1") == Some(("100m".into(), "100Mi".into()))
+        })
+    })
+    .await;
+    assert_eq!(
+        status_of(&h.pod("web").unwrap(), "c1")
+            .unwrap()
+            .restart_count,
+        0
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Behaviour across a kubelet restart: the checkpointed allocation is the
+/// source of truth (upstream `AddPod`), running containers are adopted
+/// untouched, and a deferred resize is still deferred afterwards.
+#[tokio::test(start_paused = true)]
+async fn allocations_and_pending_resizes_survive_a_kubelet_restart() {
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    let mut h = Harness::start_with(cfg).await;
+    h.create_pod(&pod("a", vec![sized("c1", "500m", "100Mi")]));
+    h.create_pod(&pod("b", vec![sized("c1", "1000m", "100Mi")]));
+    ready(&h, "a").await;
+    ready(&h, "b").await;
+    resize(&h, "a", "c1", "600m", "100Mi");
+    wait_until("actuated", Duration::from_secs(30), || {
+        h.pod("a")
+            .is_some_and(|p| limits_of(&p, "c1") == Some(("600m".into(), "100Mi".into())))
+    })
+    .await;
+    resize(&h, "a", "c1", "1500m", "100Mi");
+    wait_until("pending", Duration::from_secs(30), || {
+        h.pod("a")
+            .is_some_and(|p| cond(&p, "PodResizePending").is_some())
+    })
+    .await;
+    let updates = h.ops_matching("update c1#0").len();
+
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let p = h.pod("a").unwrap();
+    assert_eq!(
+        status_of(&p, "c1").unwrap().restart_count,
+        0,
+        "adopted, not restarted"
+    );
+    assert_eq!(allocated_cpu(&p, "c1").as_deref(), Some("600m"));
+    assert_eq!(limits_of(&p, "c1"), Some(("600m".into(), "100Mi".into())));
+    assert_eq!(cond(&p, "PodResizePending").unwrap().reason, "Deferred");
+    assert_eq!(
+        h.ops_matching("update c1#0").len(),
+        updates,
+        "nothing re-actuated"
+    );
+    assert_eq!(h.kubelet.allocation().admitted_total().0, 1600);
+    assert_eq!(h.kubelet.allocation().persist_failures(), 0);
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `canAdmitPod` / `rejectPod`: a pod bound to the node that does
+/// not fit allocatable never starts and fails with `OutOfcpu`.
+#[tokio::test(start_paused = true)]
+async fn pods_that_do_not_fit_node_allocatable_are_rejected() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("big", vec![sized("c1", "1500m", "1Gi")]));
+    ready(&h, "big").await;
+    let created = h.create_pod(&pod("late", vec![sized("c1", "1000m", "1Gi")]));
+    wait_until("rejected", Duration::from_secs(30), || {
+        h.pod("late").is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    let p = h.pod("late").unwrap();
+    assert_eq!(p.status.reason, "OutOfcpu");
+    assert_eq!(
+        p.status.message,
+        "Pod was rejected: Node didn't have enough resource: cpu, requested: 1000, used: 1500, \
+         capacity: 2000"
+    );
+    assert!(h.has_event("OutOfcpu", "Node didn't have enough resource: cpu"));
+    let uid = &created.metadata.uid;
+    assert!(!h.rt.op_names().contains(&format!("create_sandbox {uid}")));
+    // The rejected pod never counted against the node.
+    assert_eq!(h.kubelet.allocation().admitted_total(), (1500, GI));
+    h.kubelet.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Node-pressure eviction
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeStats(Mutex<Summary>);
+
+impl SummaryProvider for FakeStats {
+    fn summary(&self) -> Result<Summary> {
+        Ok(self.0.lock().expect("stats lock").clone())
+    }
+}
+
+impl FakeStats {
+    fn set_memory_available(&self, bytes: i64) {
+        self.0.lock().expect("stats lock").observations.insert(
+            Signal::MemoryAvailable,
+            Observation {
+                available: bytes,
+                capacity: 4 * GI,
+                time: None,
+            },
+        );
+    }
+
+    fn set_usage(&self, pod: &str, mem: i64) {
+        let mem = u64::try_from(mem).expect("non-negative");
+        self.0.lock().expect("stats lock").pods.insert(
+            format!("{NS}/{pod}"),
+            PodUsage {
+                memory_working_set: mem,
+                containers: vec![("app".to_owned(), mem)],
+                ..PodUsage::default()
+            },
+        );
+    }
+}
+
+fn eviction_config() -> rk_kubelet::KubeletConfig {
+    let mut cfg = config();
+    cfg.eviction = EvictionConfig {
+        thresholds: parse_thresholds("memory.available<500Mi", "", "", "").expect("thresholds"),
+        pressure_transition_period: Duration::from_secs(30),
+        max_pod_grace_period: 0,
+        monitoring_interval: Duration::from_secs(10),
+    };
+    cfg
+}
+
+fn mem_pod(name: &str, request: &str, limit: &str) -> v1::Pod {
+    let mut c = container("app");
+    c.resources.requests = list(if request.is_empty() { "" } else { "100m" }, request);
+    c.resources.limits = list(if limit.is_empty() { "" } else { "100m" }, limit);
+    pod(name, vec![c])
+}
+
+fn evicted(h: &Harness) -> Vec<String> {
+    let mut v: Vec<(v1::Pod, tokio::time::Instant)> = Vec::new();
+    for name in ["best-effort", "burstable", "guaranteed"] {
+        if let Some(p) = h.pod(name).filter(|p| p.status.reason == "Evicted") {
+            let uid = p.metadata.uid.clone();
+            let at =
+                h.rt.ops()
+                    .into_iter()
+                    .find(|o| o.op == format!("remove_sandbox {uid}"))
+                    .map_or_else(tokio::time::Instant::now, |o| o.at);
+            v.push((p, at));
+        }
+    }
+    v.sort_by_key(|(_, at)| *at);
+    v.into_iter().map(|(p, _)| p.metadata.name).collect()
+}
+
+/// Exit criterion "node-pressure eviction ordering by QoS": upstream e2e_node
+/// `eviction_test.go` "PriorityMemoryEvictionOrdering" /
+/// `TestMemoryPressure` — under a hard `memory.available` threshold the
+/// kubelet evicts one pod per interval, BestEffort first, then the Burstable
+/// pod over its request, and the Guaranteed pod last (never while the
+/// others can still be reclaimed).
+#[tokio::test(start_paused = true)]
+async fn memory_pressure_evicts_one_pod_per_interval_in_qos_order() {
+    let h = Harness::start_with(eviction_config()).await;
+    let stats = Arc::new(FakeStats::default());
+    stats.set_memory_available(2 * GI);
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+    h.create_pod(&mem_pod("guaranteed", "1Gi", "1Gi"));
+    h.create_pod(&mem_pod("burstable", "100Mi", "1Gi"));
+    h.create_pod(&mem_pod("best-effort", "", ""));
+    for (name, used) in [
+        ("guaranteed", 900),
+        ("burstable", 300),
+        ("best-effort", 500),
+    ] {
+        ready(&h, name).await;
+        stats.set_usage(name, used * MI);
+    }
+    // No pressure: several housekeeping passes evict nothing.
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert!(evicted(&h).is_empty());
+    assert!(!h.kubelet.health().snapshot().memory_pressure);
+
+    stats.set_memory_available(200 * MI);
+    wait_until("first eviction", Duration::from_secs(30), || {
+        !evicted(&h).is_empty()
+    })
+    .await;
+    assert_eq!(evicted(&h), ["best-effort"], "exactly one pod per interval");
+    assert!(h.kubelet.health().snapshot().memory_pressure);
+
+    let p = h.pod("best-effort").unwrap();
+    assert_eq!(p.status.phase, "Failed");
+    assert_eq!(
+        p.status.message,
+        "The node was low on resource: memory. Threshold quantity: 500Mi, available: 200Mi. \
+         Container app was using 500Mi, request is 0, has larger consumption of memory. "
+    );
+    let d = cond(&p, "DisruptionTarget").expect("DisruptionTarget");
+    assert_eq!(
+        (d.status.as_str(), d.reason.as_str()),
+        ("True", "TerminationByKubelet")
+    );
+    assert_eq!(d.message, p.status.message);
+    assert!(h.has_event("Evicted", "The node was low on resource: memory."));
+    assert!(h.has_event("EvictionThresholdMet", "Attempting to reclaim memory"));
+    // Hard threshold: 1 s grace override, raised to the 2 s minimum.
+    assert!(
+        h.op_index("stop app#0 grace=2s").is_some(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    // The evicted pod stays in the API (Failed), its sandbox is gone.
+    assert!(!h.rt.sandbox_uids().contains(&p.metadata.uid));
+
+    // Pressure persists: the Burstable pod over its request goes next.
+    wait_until("second eviction", Duration::from_secs(30), || {
+        evicted(&h).len() == 2
+    })
+    .await;
+    assert_eq!(evicted(&h), ["best-effort", "burstable"]);
+    assert_eq!(h.pod("guaranteed").unwrap().status.phase, "Running");
+
+    // Pressure relieved: the Guaranteed pod survives; the node condition
+    // only clears after the transition period.
+    stats.set_memory_available(2 * GI);
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(
+        h.kubelet.health().snapshot().memory_pressure,
+        "transition period"
+    );
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert!(!h.kubelet.health().snapshot().memory_pressure);
+    assert_eq!(evicted(&h).len(), 2);
+    assert_eq!(h.pod("guaranteed").unwrap().status.phase, "Running");
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `TestAdmitUnderNodeConditions` through the kubelet: while
+/// `MemoryPressure` is reported, a new BestEffort pod is rejected
+/// (`Evicted`), a Burstable one is admitted.
+#[tokio::test(start_paused = true)]
+async fn pods_are_rejected_while_the_node_is_under_pressure() {
+    let h = Harness::start_with(eviction_config()).await;
+    let stats = Arc::new(FakeStats::default());
+    stats.set_memory_available(100 * MI);
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+    wait_until("pressure", Duration::from_secs(30), || {
+        h.kubelet.health().snapshot().memory_pressure
+    })
+    .await;
+    h.create_pod(&mem_pod("best-effort", "", ""));
+    wait_until("rejected", Duration::from_secs(30), || {
+        h.pod("best-effort")
+            .is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    let p = h.pod("best-effort").unwrap();
+    assert_eq!(p.status.reason, "Evicted");
+    assert_eq!(
+        p.status.message,
+        "Pod was rejected: The node had condition: [MemoryPressure]. "
+    );
+    assert!(
+        h.rt.sandbox_uids().is_empty(),
+        "a rejected pod never starts"
+    );
+
+    stats.set_memory_available(2 * GI);
+    h.create_pod(&mem_pod("burstable", "100Mi", "1Gi"));
+    ready(&h, "burstable").await;
+    h.kubelet.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral containers
+// ---------------------------------------------------------------------------
+
+fn add_debugger(h: &Harness, target: &str) -> v1::Pod {
+    update_spec(h, "web", |spec| {
+        spec.ephemeral_containers.push(v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "debugger".to_owned(),
+                image: "registry.local/debug:1.0".to_owned(),
+                stdin: true,
+                tty: true,
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: target.to_owned(),
+        });
+    })
+}
+
+fn eph_status(p: &v1::Pod) -> Option<&v1::ContainerStatus> {
+    p.status
+        .ephemeral_container_statuses
+        .iter()
+        .find(|s| s.name == "debugger")
+}
+
+/// Upstream e2e `ephemeral_containers.go` "will start an ephemeral
+/// container in an existing pod" + `TestComputePodActions` "ephemeral
+/// containers are never restarted".
+#[tokio::test(start_paused = true)]
+async fn ephemeral_container_starts_once_in_the_running_pod() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    ready(&h, "web").await;
+    let app_id = h.containers_named(&uid, "app").first().unwrap().id.clone();
+
+    add_debugger(&h, "app");
+    wait_until("debugger running", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| eph_status(&p).is_some_and(|s| s.state.running.is_some()))
+    })
+    .await;
+    let dbg = h.containers_named(&uid, "debugger");
+    let dbg = dbg.first().unwrap();
+    // Same pod (sandbox), joined to the target's process namespace.
+    assert_eq!(dbg.pod_uid, uid);
+    let cfg = h.rt.container_config(&dbg.id).unwrap();
+    assert_eq!(cfg.pid_target.as_deref(), Some(app_id.as_str()));
+    assert!(cfg.tty);
+    let p = h.pod("web").unwrap();
+    let st = eph_status(&p).unwrap();
+    assert!(!st.ready && st.restart_count == 0);
+    assert_eq!(st.image, "registry.local/debug:1.0");
+    assert!(st.container_id.ends_with(&dbg.id));
+    assert!(h.has_event("Started", "Started container debugger"));
+    // The app was not touched and the pod stays Ready.
+    assert_eq!(status_of(&p, "app").unwrap().restart_count, 0);
+    assert_eq!(condition(&p, "Ready").as_deref(), Some("True"));
+
+    // It exits: reported terminated, never restarted — whatever the pod's
+    // restartPolicy (Always here).
+    h.rt.crash(&dbg.id, 1);
+    wait_until("terminated", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| eph_status(&p).is_some_and(|s| s.state.terminated.is_some()))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(h.containers_named(&uid, "debugger").len(), 1);
+    assert_eq!(h.ops_matching("start debugger").len(), 1);
+    let p = h.pod("web").unwrap();
+    assert_eq!(
+        eph_status(&p)
+            .unwrap()
+            .state
+            .terminated
+            .as_ref()
+            .unwrap()
+            .exit_code,
+        1
+    );
+    assert_eq!(p.status.phase, "Running");
+    h.kubelet.shutdown().await;
+}
+
+/// A runtime that cannot join another container's pid namespace still runs
+/// the debugger in the pod (network / volumes), says so, and a running
+/// ephemeral container is stopped with the pod.
+#[tokio::test(start_paused = true)]
+async fn ephemeral_container_without_target_support_warns_and_dies_with_the_pod() {
+    let h = Harness::start().await;
+    h.rt.set_pid_target(false);
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    ready(&h, "web").await;
+    add_debugger(&h, "app");
+    wait_until("debugger running", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| eph_status(&p).is_some_and(|s| s.state.running.is_some()))
+    })
+    .await;
+    let dbg = h.containers_named(&uid, "debugger");
+    assert_eq!(
+        h.rt.container_config(&dbg.first().unwrap().id)
+            .unwrap()
+            .pid_target,
+        None
+    );
+    assert!(h.has_event(
+        "TargetContainerUnsupported",
+        "runs in its own process namespace"
+    ));
+
+    h.api.delete::<v1::Pod>(NS, "web", None).expect("delete");
+    wait_until("deleted", Duration::from_secs(60), || {
+        h.pod("web").is_none()
+    })
+    .await;
+    assert!(h.op_index("stop debugger#0").is_some());
+    assert!(h.rt.containers().is_empty());
+    h.kubelet.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// User namespaces
+// ---------------------------------------------------------------------------
+
+fn userns_pod(name: &str) -> v1::Pod {
+    let mut p = pod(name, vec![container("app")]);
+    p.spec.host_users = Some(false);
+    p
+}
+
+/// `hostUsers: false` on a runtime without user namespaces fails closed:
+/// the pod is never started on host IDs, and an event says why.
+#[tokio::test(start_paused = true)]
+async fn host_users_false_fails_closed_without_runtime_support() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&userns_pod("web"));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let p = h.pod("web").unwrap();
+    assert_eq!(p.status.phase, "Pending");
+    assert!(
+        h.rt.op_names()
+            .iter()
+            .all(|o| !o.starts_with("create_sandbox"))
+    );
+    assert!(h.rt.containers().is_empty());
+    let needle = "user namespaces are not supported by the container runtime";
+    assert!(
+        h.has_event("FailedCreatePodSandBox", needle),
+        "{:?}",
+        h.events()
+    );
+    assert_eq!(h.kubelet.userns().allocated(), 0);
+    // It is still cleaned up normally.
+    h.api.delete::<v1::Pod>(NS, "web", Some(0)).expect("delete");
+    wait_until("deleted", Duration::from_secs(60), || {
+        h.pod("web").is_none()
+    })
+    .await;
+    wait_until("torn down", Duration::from_secs(60), || {
+        h.kubelet
+            .stage(&created.metadata.uid)
+            .is_none_or(|s| s == WorkerStage::Terminated)
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `userns_manager_test.go` through the kubelet: each pod gets its
+/// own 65536-ID range, keeps it across a kubelet restart, and the range is
+/// released once the pod is torn down.
+#[tokio::test(start_paused = true)]
+async fn host_users_false_pods_get_a_persistent_id_range() {
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.set_user_namespaces(true);
+    let a = h.create_pod(&userns_pod("a")).metadata.uid;
+    ready(&h, "a").await;
+    let b = h.create_pod(&userns_pod("b")).metadata.uid;
+    ready(&h, "b").await;
+    let host = h
+        .create_pod(&pod("host", vec![container("app")]))
+        .metadata
+        .uid;
+    ready(&h, "host").await;
+
+    let map_a = h.rt.sandbox_config(&a).unwrap().user_ns.expect("mapping");
+    let map_b = h.rt.sandbox_config(&b).unwrap().user_ns.expect("mapping");
+    assert_eq!((map_a.host_start, map_a.length), (65_536, 65_536));
+    assert_eq!((map_b.host_start, map_b.length), (131_072, 65_536));
+    assert_eq!(h.rt.sandbox_config(&host).unwrap().user_ns, None);
+
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(h.kubelet.userns().get(&a), Some(map_a));
+    assert_eq!(h.kubelet.userns().get(&b), Some(map_b));
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        3,
+        "adopted, not recreated"
+    );
+
+    h.api.delete::<v1::Pod>(NS, "a", Some(0)).expect("delete");
+    wait_until("deleted", Duration::from_secs(60), || h.pod("a").is_none()).await;
+    wait_until("released", Duration::from_secs(30), || {
+        h.kubelet.userns().get(&a).is_none()
+    })
+    .await;
+    assert_eq!(h.kubelet.userns().get(&b), Some(map_b));
+    // The freed range is what the next user-namespaced pod gets.
+    let c = h.create_pod(&userns_pod("c")).metadata.uid;
+    ready(&h, "c").await;
+    assert_eq!(h.rt.sandbox_config(&c).unwrap().user_ns, Some(map_a));
+    h.kubelet.shutdown().await;
+}

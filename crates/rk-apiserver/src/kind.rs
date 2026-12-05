@@ -182,6 +182,27 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// `PrepareForUpdate` of a spec-writing subresource
+    /// ([`crate::pipeline::UpdateMode::EphemeralContainers`] /
+    /// [`crate::pipeline::UpdateMode::Resize`]): every change the
+    /// subresource does not own is replaced by `old`'s value. The default
+    /// (no such subresource) keeps nothing of the request.
+    fn prepare_spec_subresource(&mut self, old: &Self, _mode: crate::pipeline::UpdateMode) {
+        let rv = core::mem::take(&mut self.meta_mut().resource_version);
+        *self = old.clone();
+        self.meta_mut().resource_version = rv;
+    }
+
+    /// `ValidateUpdate` of a spec-writing subresource (see
+    /// [`Self::prepare_spec_subresource`]).
+    fn validate_spec_subresource(
+        &self,
+        old: &Self,
+        _mode: crate::pipeline::UpdateMode,
+    ) -> ErrorList {
+        self.validate_update(old)
+    }
+
     /// `/status` `ValidateUpdate` (`ValidateObjectMetaUpdate` plus the
     /// kind's status rules, e.g. non-negative replica counts).
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -548,6 +569,29 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
         self.status.clone_from(&new.status);
         if self.status.qos_class.is_empty() {
             self.status.qos_class = pod_qos(&self.spec).to_owned();
+        }
+    }
+
+    /// `podEphemeralContainersStrategy` / `podResizeStrategy`
+    /// `PrepareForUpdate`.
+    fn prepare_spec_subresource(&mut self, old: &Self, mode: crate::pipeline::UpdateMode) {
+        if mode == crate::pipeline::UpdateMode::Resize {
+            rk_api_core::validation::drop_non_resize_updates(self, old);
+        } else {
+            rk_api_core::validation::drop_non_ephemeral_container_updates(self, old);
+        }
+    }
+
+    /// `ValidatePodEphemeralContainersUpdate` / `ValidatePodResize`.
+    fn validate_spec_subresource(
+        &self,
+        old: &Self,
+        mode: crate::pipeline::UpdateMode,
+    ) -> ErrorList {
+        if mode == crate::pipeline::UpdateMode::Resize {
+            rk_api_core::validation::validate_pod_resize(self, old)
+        } else {
+            rk_api_core::validation::validate_pod_ephemeral_containers_update(self, old)
         }
     }
 

@@ -38,6 +38,9 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::allocation::{
+    ContainerAlloc, PodAlloc, REASON_INFEASIBLE, ResizeDecision, update_pod_from_allocation,
+};
 use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
@@ -45,6 +48,7 @@ use crate::dns::{read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_re
 use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
+use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
     backoff_key, container_argv, kubernetes_service_env, log_path, pod_grace, probe_kill_grace,
     pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
@@ -60,6 +64,7 @@ use crate::status::{
     ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
     regular_containers_done, restart_policy,
 };
+use crate::termination_order::TerminationOrdering;
 use crate::volumes::{
     PodVolumes, VolumeManager, VolumeSources, container_mounts, fetch_volume_sources_with,
     forced_read_only, plan_volumes,
@@ -183,6 +188,106 @@ fn find_spec<'a>(pod: &'a v1::Pod, name: &str) -> Option<(&'a v1::Container, boo
         })
 }
 
+/// Event `fieldPath` of ephemeral container `name`, if `pod` has one.
+fn ephemeral_field_path(pod: &v1::Pod, name: &str) -> Option<String> {
+    pod.spec
+        .ephemeral_containers
+        .iter()
+        .any(|e| e.ephemeral_container_common.name == name)
+        .then(|| format!("spec.ephemeralContainers{{{name}}}"))
+}
+
+fn json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => {
+                let piece = format!("\\u{:04x}", u32::from(c));
+                out.push_str(&piece);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_resources(out: &mut String, r: &v1::ResourceRequirements) {
+    out.push('{');
+    let mut first = true;
+    for (key, list) in [("limits", &r.limits), ("requests", &r.requests)] {
+        let Some(list) = list.as_ref().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        {
+            let piece = format!("\"{key}\":{{");
+            out.push_str(&piece);
+        }
+        for (i, (k, v)) in list.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_str(out, k);
+            out.push(':');
+            json_str(
+                out,
+                if v.as_str().is_empty() {
+                    "0"
+                } else {
+                    v.as_str()
+                },
+            );
+        }
+        out.push('}');
+    }
+    out.push('}');
+}
+
+/// Upstream `events.podResizeMessage`: `<prefix>: <json summary>` of the
+/// pod's container resources, generation and (optional) error.
+pub(crate) fn resize_message(prefix: &str, pod: &v1::Pod, error: &str) -> String {
+    let mut out = format!("{prefix}: {{");
+    let groups = [
+        ("initContainers", pod.spec.init_containers.as_slice()),
+        ("containers", app_containers(pod)),
+    ];
+    for (key, list) in groups {
+        if list.is_empty() {
+            continue;
+        }
+        {
+            let piece = format!("\"{key}\":[");
+            out.push_str(&piece);
+        }
+        for (i, c) in list.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            json_str(&mut out, &c.name);
+            out.push_str(",\"resources\":");
+            json_resources(&mut out, &c.resources);
+            out.push('}');
+        }
+        out.push_str("],");
+    }
+    {
+        let piece = format!("\"generation\":{}", pod.metadata.generation);
+        out.push_str(&piece);
+    }
+    if !error.is_empty() {
+        out.push_str(",\"error\":");
+        json_str(&mut out, error);
+    }
+    out.push('}');
+    out
+}
+
 #[derive(Debug, Default)]
 struct PodState {
     start_time: Option<Time>,
@@ -225,6 +330,21 @@ struct PodState {
     spec_changed: HashSet<String>,
     /// Image each running container id was created from.
     started_image: HashMap<String, String>,
+    /// Resources this pod was admitted with (upstream "allocated"): what
+    /// its containers are created from, whatever a newer spec asks for.
+    alloc: Option<PodAlloc>,
+    /// `PodResizePending` (the desired resources are not allocated yet).
+    resize_pending: Option<v1::PodCondition>,
+    /// `PodResizeInProgress` (allocated resources not yet actuated).
+    resize_in_progress: Option<v1::PodCondition>,
+    /// The eviction manager evicted this pod.
+    evicted: Option<EvictionRequest>,
+    /// Ephemeral container name → container id whose pid namespace it joins.
+    pid_targets: HashMap<String, String>,
+    /// Ephemeral containers already warned about an unsupported target.
+    target_warned: HashSet<String>,
+    /// The fail-closed `hostUsers: false` event was recorded.
+    userns_warned: bool,
 }
 
 enum Outcome {
@@ -249,7 +369,11 @@ pub(crate) struct Worker<E: KubeletEnv> {
     rx: watch::Receiver<PodUpdate>,
     wake: Arc<Notify>,
     shutdown: watch::Receiver<bool>,
+    /// The pod with its **allocated** resources (upstream: what `SyncPod`
+    /// works from): identical to [`Self::api_pod`] unless a resize is pending.
     pod: Arc<PodObj>,
+    /// Latest pod object from the API (the desired state).
+    api_pod: Arc<PodObj>,
     removed: bool,
     st: PodState,
 }
@@ -269,6 +393,7 @@ pub(crate) async fn run_worker<E: KubeletEnv>(
         rx,
         wake,
         shutdown,
+        api_pod: Arc::clone(&pod),
         pod,
         removed: false,
         st: PodState::default(),
@@ -288,8 +413,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// it only cleans up and keeps the recorded status.
     fn refresh(&mut self) {
         let u = self.rx.borrow_and_update().clone();
-        if u.pod.metadata.uid == self.uid {
-            self.pod = u.pod;
+        if u.pod.metadata.uid == self.uid && !Arc::ptr_eq(&u.pod, &self.api_pod) {
+            self.api_pod = u.pod;
+            self.reproject();
         }
         if u.removed {
             self.removed = true;
@@ -298,6 +424,59 @@ impl<E: KubeletEnv> Worker<E> {
             self.st.terminal = true;
             self.st.recorded_terminal = true;
         }
+    }
+
+    /// Recomputes [`Self::pod`] from the API pod and the allocation.
+    fn reproject(&mut self) {
+        self.pod = match &self.st.alloc {
+            Some(a) => update_pod_from_allocation(&self.api_pod, a),
+            None => Arc::clone(&self.api_pod),
+        };
+    }
+
+    /// Kubelet admission (upstream `HandlePodAdditions` → `canAdmitPod`):
+    /// the eviction manager's pressure check, then the fit against node
+    /// allocatable. A rejected pod never starts anything and is reported
+    /// `Failed` with the rejection reason (upstream `rejectPod`).
+    async fn admit(&mut self) {
+        if self.should_terminate() {
+            return;
+        }
+        let verdict = match self.sh.eviction.admit(&self.api_pod) {
+            Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
+            Err(r) => Err(r),
+        };
+        match verdict {
+            Ok(alloc) => {
+                self.st.alloc = Some(alloc);
+                self.reproject();
+            }
+            Err(r) => {
+                self.record("", EventType::Warning, &r.reason, &r.message)
+                    .await;
+                self.st.failed = Some((r.reason, format!("Pod was rejected: {}", r.message)));
+            }
+        }
+    }
+
+    /// Picks up an eviction decided by the eviction manager: the pod fails
+    /// with `reason: Evicted` and is torn down with the eviction's grace.
+    async fn check_eviction(&mut self) {
+        if self.st.evicted.is_some() || self.st.terminal {
+            return;
+        }
+        let Some(req) = self.sh.eviction.take_request(&self.uid) else {
+            return;
+        };
+        self.record(
+            "",
+            EventType::Warning,
+            crate::eviction::REASON,
+            &req.message,
+        )
+        .await;
+        self.st.failed = Some((crate::eviction::REASON.to_owned(), req.message.clone()));
+        self.st.evicted = Some(req);
     }
 
     fn should_terminate(&self) -> bool {
@@ -362,10 +541,12 @@ impl<E: KubeletEnv> Worker<E> {
         // `Succeeded` / `Failed` (or been deleted) while it waited, and the
         // copy taken at spawn time is stale.
         self.refresh();
+        self.admit().await;
         self.sh.registry.set_stage(&self.uid, WorkerStage::Syncing);
         let resync = self.sh.config.pod_resync;
         loop {
             self.refresh();
+            self.check_eviction().await;
             if self.should_terminate() {
                 break;
             }
@@ -529,9 +710,13 @@ impl<E: KubeletEnv> Worker<E> {
         if !self.st.adopted {
             self.adopt(&groups);
         }
-        if Box::pin(self.kill_for_restart(&groups)).await {
+        let resized = Box::pin(self.sync_resize(&groups)).await;
+        if Box::pin(self.kill_for_restart(&groups)).await || resized {
             groups = self.containers().await?;
         }
+        // Upstream `SyncPod` step 5: ephemeral containers are started before
+        // the init containers, so a pod stuck in init can still be debugged.
+        Box::pin(self.sync_ephemeral(&groups)).await?;
         if Box::pin(self.sync_init(&groups)).await? {
             Box::pin(self.sync_app(&groups)).await?;
         }
@@ -847,6 +1032,37 @@ impl<E: KubeletEnv> Worker<E> {
     /// runtime reports it `Ready`; a not-ready leftover is removed first. A
     /// freshly created sandbox always gets a fresh CNI attachment (any
     /// cached / journaled attachment of a previous sandbox is torn down).
+    /// KEP-127 (`hostUsers: false`): the pod's own ID range, `Some(None)`
+    /// for a host-users pod, or `None` when the pod must not be started —
+    /// the runtime has no user namespaces, or no range could be allocated
+    /// and checkpointed (an event says why, once).
+    async fn sandbox_user_ns(&mut self) -> Option<Option<crate::runtime::UserNsMapping>> {
+        if self.pod.spec.host_users != Some(false) {
+            return Some(None);
+        }
+        let mapping = if self.sh.deps.runtime.supports_user_namespaces() {
+            self.sh.userns.get_or_create(&self.uid)
+        } else {
+            Err(err(
+                ErrorKind::Runtime,
+                "user namespaces are not supported by the container runtime \
+                 (pod has hostUsers: false)",
+            ))
+        };
+        match mapping {
+            Ok(m) => Some(Some(m)),
+            Err(e) => {
+                if !self.st.userns_warned {
+                    self.st.userns_warned = true;
+                    let msg = format!("Failed to create pod sandbox: {e}");
+                    self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                        .await;
+                }
+                None
+            }
+        }
+    }
+
     async fn ensure_sandbox(&mut self) -> Result<bool> {
         if let Some(at) = self.st.sandbox_retry_at {
             let now = Instant::now();
@@ -897,6 +1113,14 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
+            // KEP-127 (`hostUsers: false`): the pod gets its own ID range,
+            // or — on a runtime without user namespaces — is never started
+            // (running it on host IDs would silently drop the isolation it
+            // asked for). Upstream fails sandbox creation the same way.
+            let Some(user_ns) = self.sandbox_user_ns().await else {
+                self.retry_sandbox();
+                return Ok(false);
+            };
             let cfg = SandboxConfig {
                 pod_uid: self.uid.clone(),
                 name: pod.metadata.name.clone(),
@@ -908,6 +1132,7 @@ impl<E: KubeletEnv> Worker<E> {
                 },
                 host_network: pod.spec.host_network,
                 share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+                user_ns,
             };
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
@@ -1036,9 +1261,25 @@ impl<E: KubeletEnv> Worker<E> {
             let Some(cur) = inc.current.as_ref() else {
                 continue;
             };
+            if cur.is_running() && ephemeral_field_path(&pod, &cur.name).is_some() {
+                self.st.post_started.insert(cur.id.clone());
+                continue;
+            }
             let Some((spec, init)) = find_spec(&pod, &cur.name) else {
                 continue;
             };
+            // A running container without an actuated record (a kubelet
+            // without checkpoints, or one that predates them) runs with the
+            // resources it last reported, else with its allocation: it is
+            // never restarted or rewritten just because the record is gone.
+            if cur.is_running() && self.sh.alloc.actuated(&self.uid, &cur.name).is_none() {
+                let full_id = format!("{}{}", crate::status::CONTAINER_ID_PREFIX, cur.id);
+                let seed = reported
+                    .get(full_id.as_str())
+                    .and_then(|s| s.resources.as_deref())
+                    .map_or_else(|| ContainerAlloc::of(&spec.resources), ContainerAlloc::of);
+                self.sh.alloc.set_actuated(&self.uid, &cur.name, seed);
+            }
             let full_id = format!("{}{}", crate::status::CONTAINER_ID_PREFIX, cur.id);
             let prev = reported.get(full_id.as_str());
             if let Some(s) = prev.filter(|s| !s.image.is_empty()) {
@@ -1136,15 +1377,257 @@ impl<E: KubeletEnv> Worker<E> {
                 &self.sh,
                 &pod,
                 cur,
-                Instant::now() + grace,
                 &msg,
                 &host,
-                true,
+                Kill {
+                    deadline: Instant::now() + grace,
+                    hooks: true,
+                    ordering: None,
+                },
             )
             .await;
             killed = true;
         }
         killed
+    }
+
+    fn resize_condition(
+        &self,
+        ty: &str,
+        prev: Option<&v1::PodCondition>,
+        why: &str,
+        msg: &str,
+    ) -> v1::PodCondition {
+        // Upstream `updatedPodResizeCondition`: the transition time only
+        // moves when the reason changes.
+        let prev = prev.or_else(|| {
+            self.api_pod
+                .status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == ty)
+        });
+        let now = to_time(self.sh.deps.clock.now());
+        let (probe, transition) = prev
+            .filter(|p| p.reason == why)
+            .map_or((now, now), |p| (p.last_probe_time, p.last_transition_time));
+        v1::PodCondition {
+            type_: ty.to_owned(),
+            status: "True".to_owned(),
+            observed_generation: self.api_pod.metadata.generation,
+            last_probe_time: probe,
+            last_transition_time: transition,
+            reason: why.to_owned(),
+            message: msg.to_owned(),
+        }
+    }
+
+    /// Step 1 of [`Self::sync_resize`]: asks the allocation manager whether
+    /// the desired (API) resources may replace the allocation and records
+    /// the outcome (`PodResizePending` / `PodResizeInProgress`, events).
+    async fn allocate_resize(&mut self, supported: bool) {
+        match self.sh.alloc.resize(&self.api_pod, supported) {
+            ResizeDecision::Unchanged => self.st.resize_pending = None,
+            ResizeDecision::Accepted => {
+                self.st.resize_pending = None;
+                self.st.alloc = self.sh.alloc.allocated(&self.uid);
+                self.reproject();
+                self.st.resize_in_progress =
+                    Some(self.resize_condition("PodResizeInProgress", None, "", ""));
+                let msg = resize_message("Pod resize started", &self.pod, "");
+                self.record("", EventType::Normal, "ResizeStarted", &msg)
+                    .await;
+            }
+            ResizeDecision::Pending { reason, message } => {
+                let prev = self.st.resize_pending.take();
+                let cond =
+                    self.resize_condition("PodResizePending", prev.as_ref(), reason, &message);
+                let changed = prev.as_ref().is_none_or(|p| {
+                    p.reason != cond.reason || p.observed_generation != cond.observed_generation
+                });
+                self.st.resize_pending = Some(cond);
+                if changed {
+                    let ev = if reason == REASON_INFEASIBLE {
+                        "ResizeInfeasible"
+                    } else {
+                        "ResizeDeferred"
+                    };
+                    let msg =
+                        resize_message(&format!("Pod resize {reason}"), &self.api_pod, &message);
+                    self.record("", EventType::Warning, ev, &msg).await;
+                }
+            }
+        }
+    }
+
+    /// In-place pod resize (KEP-1287), upstream `handlePodResourcesResize`
+    /// + `computePodResizeAction` / `doPodResizeAction`:
+    ///
+    /// 1. **allocate** — if the desired (API) resources differ from the
+    ///    allocation, ask the allocation manager; a resize that does not fit
+    ///    is `PodResizePending` (`Deferred` / `Infeasible`) and the pod keeps
+    ///    running with what it has;
+    /// 2. **actuate** — every running container whose actuated resources
+    ///    differ from its allocation is either updated in place (cgroup
+    ///    rewrite, no restart) or, when its `resizePolicy` says
+    ///    `RestartContainer` for a changed resource, killed and recreated.
+    ///
+    /// `true` if a container was killed (the caller re-lists).
+    async fn sync_resize(&mut self, groups: &HashMap<String, Incarnations>) -> bool {
+        if self.st.alloc.is_none() {
+            return false;
+        }
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        self.allocate_resize(rt.supports_resource_update()).await;
+
+        let pod = Arc::clone(&self.pod);
+        let host = self.probe_host();
+        let (mut killed, mut in_progress, mut error) = (false, false, None);
+        let containers = pod.spec.init_containers.iter().chain(app_containers(&pod));
+        for c in containers {
+            let Some(cur) = groups
+                .get(&c.name)
+                .and_then(|g| g.current.as_ref())
+                .filter(|x| x.is_running())
+            else {
+                continue;
+            };
+            let desired = ContainerAlloc::of(&c.resources);
+            let actuated = self
+                .sh
+                .alloc
+                .actuated(&self.uid, &c.name)
+                .unwrap_or_default();
+            if desired.same(&actuated) {
+                continue;
+            }
+            in_progress = true;
+            let restart = |res: &str| {
+                c.resize_policy
+                    .iter()
+                    .any(|p| p.resource_name == res && p.restart_policy == "RestartContainer")
+            };
+            if (!desired.same_cpu(&actuated) && restart("cpu"))
+                || (!desired.same_memory(&actuated) && restart("memory"))
+            {
+                self.st.spec_changed.insert(cur.id.clone());
+                self.sh.probes.stop(&cur.id);
+                let msg = format!("Container {} resize requires restart", c.name);
+                let how = Kill {
+                    deadline: Instant::now() + pod_grace(&pod),
+                    hooks: true,
+                    ordering: None,
+                };
+                let _stopped = kill_container(&self.sh, &pod, cur, &msg, &host, how).await;
+                killed = true;
+                continue;
+            }
+            match rt
+                .update_container_resources(&cur.id, &resource_limits(c))
+                .await
+            {
+                Ok(()) => self.sh.alloc.set_actuated(&self.uid, &c.name, desired),
+                Err(e) => error = Some(e.detail().to_owned()),
+            }
+        }
+        if let Some(e) = error {
+            let prev = self.st.resize_in_progress.take();
+            let cond = self.resize_condition("PodResizeInProgress", prev.as_ref(), "Error", &e);
+            if prev.as_ref().is_none_or(|p| p.message != e) {
+                let msg = resize_message("Pod resize error", &pod, &e);
+                self.record("", EventType::Warning, "ResizeError", &msg)
+                    .await;
+            }
+            self.st.resize_in_progress = Some(cond);
+        } else if killed {
+            // The restarted container is created from its allocation.
+        } else if in_progress {
+            // Everything was just actuated: the resize is complete.
+            if self.st.resize_in_progress.take().is_some() {
+                let msg = resize_message("Pod resize completed", &pod, "");
+                self.record("", EventType::Normal, "ResizeCompleted", &msg)
+                    .await;
+            }
+        } else if self
+            .st
+            .resize_in_progress
+            .as_ref()
+            .is_some_and(|c| c.reason.is_empty())
+            && self.all_actuated(groups)
+        {
+            self.st.resize_in_progress = None;
+            let msg = resize_message("Pod resize completed", &pod, "");
+            self.record("", EventType::Normal, "ResizeCompleted", &msg)
+                .await;
+        }
+        killed
+    }
+
+    /// Upstream `IsPodResizeInProgress` (negated): every running container
+    /// runs with its allocated resources.
+    fn all_actuated(&self, groups: &HashMap<String, Incarnations>) -> bool {
+        let pod = &self.pod;
+        let containers = pod.spec.init_containers.iter().chain(app_containers(pod));
+        containers
+            .filter(|c| {
+                groups
+                    .get(&c.name)
+                    .and_then(|g| g.current.as_ref())
+                    .is_some_and(ContainerInfo::is_running)
+            })
+            .all(|c| {
+                self.sh
+                    .alloc
+                    .actuated(&self.uid, &c.name)
+                    .is_some_and(|a| a.same(&ContainerAlloc::of(&c.resources)))
+            })
+    }
+
+    /// Ephemeral containers (`kubectl debug`): each one is started **once**
+    /// in the pod's sandbox (network / IPC / UTS namespaces, the pod's
+    /// cgroup and volumes) and is never restarted, whatever it exits with.
+    /// With `targetContainerName` it joins the process namespace of the
+    /// target's running incarnation when the runtime supports that.
+    async fn sync_ephemeral(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
+        let pod = Arc::clone(&self.pod);
+        for ec in &pod.spec.ephemeral_containers {
+            let common = &ec.ephemeral_container_common;
+            if groups.contains_key(&common.name) {
+                continue;
+            }
+            let c = rk_api_core::validation::ephemeral_as_container(common);
+            if !ec.target_container_name.is_empty() {
+                let target = groups
+                    .get(&ec.target_container_name)
+                    .and_then(|g| g.current.as_ref())
+                    .filter(|x| x.is_running());
+                if !self.sh.deps.runtime.supports_pid_target() {
+                    if self.st.target_warned.insert(common.name.clone()) {
+                        let msg = format!(
+                            "container runtime cannot join the process namespace of container                              {}: ephemeral container {} runs in its own process namespace",
+                            ec.target_container_name, common.name
+                        );
+                        let fp = format!("spec.ephemeralContainers{{{}}}", common.name);
+                        self.record(&fp, EventType::Warning, "TargetContainerUnsupported", &msg)
+                            .await;
+                    }
+                } else if let Some(t) = target {
+                    self.st
+                        .pid_targets
+                        .insert(common.name.clone(), t.id.clone());
+                } else {
+                    // Upstream: the target must be running to be joined.
+                    let msg = format!(
+                        "target container {} is not running",
+                        ec.target_container_name
+                    );
+                    self.set_waiting(&c, "CreateContainerConfigError", msg);
+                    continue;
+                }
+            }
+            Box::pin(self.start(&c, 0, false)).await?;
+        }
+        Ok(())
     }
 
     /// `true` if an exited container must be restarted: `restartPolicy`, or
@@ -1496,6 +1979,7 @@ impl<E: KubeletEnv> Worker<E> {
             resources: resource_limits(c),
             log_path: log_path(&self.sh.config.log_root, pod, &c.name, attempt),
             tty: c.tty,
+            pid_target: self.st.pid_targets.get(&c.name).cloned(),
         })
     }
 
@@ -1513,7 +1997,9 @@ impl<E: KubeletEnv> Worker<E> {
         if self.aborted() {
             return Ok(false);
         }
-        let fp = field_path(c, init);
+        let ephemeral = ephemeral_field_path(&self.pod, &c.name);
+        let is_ephemeral = ephemeral.is_some();
+        let fp = ephemeral.unwrap_or_else(|| field_path(c, init));
         let image = match Box::pin(self.ensure_image(c, &fp)).await? {
             ImageOutcome::Ready(i) => i,
             ImageOutcome::Waiting(why, msg) => {
@@ -1592,6 +2078,12 @@ impl<E: KubeletEnv> Worker<E> {
         self.st
             .started_image
             .insert(cfg.id.clone(), c.image.clone());
+        if !is_ephemeral {
+            // The container runs with the resources it was created from.
+            self.sh
+                .alloc
+                .set_actuated(&self.uid, &c.name, ContainerAlloc::of(&c.resources));
+        }
         self.record(
             &fp,
             EventType::Normal,
@@ -1690,7 +2182,27 @@ impl<E: KubeletEnv> Worker<E> {
             .current
             .as_ref()
             .and_then(|x| self.st.started_image.get(&x.id).cloned());
+        // `resources` is only reported by a runtime that can resize in place
+        // (the API server treats its absence as "node without resize
+        // support" and rejects `pods/resize`).
+        let resources = (running.is_some() && self.sh.deps.runtime.supports_resource_update())
+            .then(|| {
+                let mut r = c.resources.clone();
+                if let Some(a) = self.sh.alloc.actuated(&self.uid, &c.name) {
+                    a.apply(&mut r);
+                }
+                r.claims.clear();
+                r
+            });
+        let allocated = self
+            .st
+            .alloc
+            .as_ref()
+            .filter(|a| a.contains_key(&c.name))
+            .and_then(|_| c.resources.requests.clone());
         ContainerView {
+            resources,
+            allocated,
             spec: c.clone(),
             sidecar: is_sidecar(c),
             started_image,
@@ -1727,6 +2239,31 @@ impl<E: KubeletEnv> Worker<E> {
         for c in app_containers(&pod) {
             let v = self.view(c, &groups, terminating).await;
             input.app.push(v);
+        }
+        for ec in &pod.spec.ephemeral_containers {
+            let c = rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
+            let mut v = self.view(&c, &groups, terminating).await;
+            // Ephemeral containers have no probes and are never `ready`.
+            v.ready = false;
+            v.resources = None;
+            v.allocated = None;
+            input.ephemeral.push(v);
+        }
+        input
+            .owned_conditions
+            .extend(self.st.resize_pending.iter().cloned());
+        input
+            .owned_conditions
+            .extend(self.st.resize_in_progress.iter().cloned());
+        if let Some(ev) = &self.st.evicted {
+            // Upstream `evictPod`: `DisruptionTarget` / `TerminationByKubelet`.
+            input.owned_conditions.push(v1::PodCondition {
+                type_: "DisruptionTarget".to_owned(),
+                status: "True".to_owned(),
+                reason: "TerminationByKubelet".to_owned(),
+                message: ev.message.clone(),
+                ..v1::PodCondition::default()
+            });
         }
         let mut status = compute_pod_status(&pod, &input, self.sh.deps.clock.now());
         if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
@@ -1771,6 +2308,12 @@ impl<E: KubeletEnv> Worker<E> {
             }
             delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
         }
+        // Upstream `RemovePod` / userns `Release`: the pod's containers are
+        // gone, so its requests no longer count against node allocatable
+        // and its ID range may be reused. A failed release keeps the range
+        // allocated (never handed to another pod); the orphan sweep retries.
+        self.sh.alloc.remove_pod(&self.uid);
+        let _kept = self.sh.userns.release(&self.uid).is_err();
         self.sh
             .registry
             .set_stage(&self.uid, WorkerStage::Terminated);
@@ -1784,10 +2327,11 @@ impl<E: KubeletEnv> Worker<E> {
     async fn cleanup(&mut self, first: bool) -> bool {
         let pod = Arc::clone(&self.pod);
         let mut ok = true;
-        let grace = if first {
-            pod_grace(&pod)
-        } else {
-            defaults::MIN_SIDECAR_GRACE
+        let grace = match (&self.st.evicted, first) {
+            // Upstream `evictPod`: the eviction's grace period override.
+            (Some(ev), true) => ev.grace,
+            (None, true) => pod_grace(&pod),
+            (_, false) => defaults::MIN_SIDECAR_GRACE,
         };
         // A container still running after the stop timeout keeps its
         // network and volumes: tearing down the netns / projected files
@@ -1947,21 +2491,40 @@ impl<E: KubeletEnv> Worker<E> {
     }
 }
 
-/// Stops one container: `Killing` event, `preStop` (if `hooks`) bounded by
-/// `deadline`, then `SIGTERM` → `SIGKILL` after the remaining grace (≥ 2 s).
-/// `true` once the runtime confirmed the stop.
+/// How [`kill_container`] stops a container.
+#[derive(Clone, Copy)]
+struct Kill<'a> {
+    /// End of the grace period.
+    deadline: Instant,
+    /// Run the `preStop` hook.
+    hooks: bool,
+    /// Pod termination ordering (`None`: a single container is killed).
+    ordering: Option<&'a TerminationOrdering>,
+}
+
+/// Stops one container (upstream `killContainer`): `Killing` event,
+/// `preStop` (if `hooks`) bounded by `deadline`, then — with an `ordering`
+/// — the wait for this container's turn, bounded by the same deadline, then
+/// `SIGTERM` → `SIGKILL` after the remaining grace (≥ 2 s). `true` once the
+/// runtime confirmed the stop (only then is `ordering` told the container
+/// terminated).
 async fn kill_container<E: KubeletEnv>(
     sh: &Shared<E>,
     pod: &v1::Pod,
     info: &ContainerInfo,
-    deadline: Instant,
     message: &str,
     host: &str,
-    hooks: bool,
+    how: Kill<'_>,
 ) -> bool {
+    let Kill {
+        deadline,
+        hooks,
+        ordering,
+    } = how;
     let spec = find_spec(pod, &info.name);
     let fp = spec
         .map(|(c, init)| field_path(c, init))
+        .or_else(|| ephemeral_field_path(pod, &info.name))
         .unwrap_or_default();
     let target = EventTarget::pod(pod, fp);
     sh.recorder
@@ -1989,11 +2552,19 @@ async fn kill_container<E: KubeletEnv>(
             }
         }
     }
+    if let Some(o) = ordering {
+        o.wait_for_turn(&info.name, deadline).await;
+    }
     let grace = deadline
         .saturating_duration_since(Instant::now())
         .max(defaults::MIN_SIDECAR_GRACE);
     let stopped = match rt.stop_container(&info.id, grace).await {
-        Ok(()) => true,
+        Ok(()) => {
+            if let Some(o) = ordering {
+                o.container_terminated(&info.name);
+            }
+            true
+        }
         Err(e) => {
             let msg = format!("error killing container {}: {e}", info.name);
             sh.recorder
@@ -2006,9 +2577,6 @@ async fn kill_container<E: KubeletEnv>(
     stopped
 }
 
-/// Graceful pod kill: app (and regular init) containers in parallel, then
-/// KEP-753 sidecars sequentially in reverse spec order. `true` when every
-/// running container was stopped.
 /// Before the first observation of the pod's containers (kubelet restart:
 /// not adopted yet, no sandbox attempted — e.g. volume setup failed on the
 /// first sync), the computed container statuses carry no container ids.
@@ -2035,6 +2603,12 @@ fn preserve_unobserved_container_statuses(saved: &v1::PodStatus, next: &mut v1::
     }
 }
 
+/// Graceful pod kill (upstream `killContainersWithSyncResult`): every
+/// running container is killed concurrently — `Killing` event and `preStop`
+/// at once — and KEP-753 sidecars are only *stopped* after every main
+/// container and every later sidecar terminated, or when `grace` expired
+/// ([`TerminationOrdering`]). `true` when every running container was
+/// stopped.
 async fn kill_pod<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     pod: &Arc<PodObj>,
@@ -2047,37 +2621,30 @@ async fn kill_pod<E: KubeletEnv>(
         return false;
     };
     let deadline = Instant::now() + grace;
-    let sidecar_order: Vec<&str> = pod
-        .spec
-        .init_containers
-        .iter()
-        .filter(|c| is_sidecar(c))
-        .map(|c| c.name.as_str())
-        .collect();
-    let (mut sidecars, others): (Vec<ContainerInfo>, Vec<ContainerInfo>) = list
-        .into_iter()
-        .filter(ContainerInfo::is_running)
-        .partition(|c| sidecar_order.contains(&c.name.as_str()));
+    let running: Vec<ContainerInfo> = list.into_iter().filter(ContainerInfo::is_running).collect();
+    let ordering = pod.spec.init_containers.iter().any(is_sidecar).then(|| {
+        let names: Vec<&str> = running.iter().map(|c| c.name.as_str()).collect();
+        Arc::new(TerminationOrdering::new(pod, &names))
+    });
     let mut ok = true;
     let mut set = JoinSet::new();
-    for info in others {
+    for info in running {
         let sh = Arc::clone(sh);
         let pod = Arc::clone(pod);
         let host = host.to_owned();
+        let ordering = ordering.clone();
         set.spawn(async move {
             let msg = format!("Stopping container {}", info.name);
-            kill_container(&sh, &pod, &info, deadline, &msg, &host, hooks).await
+            let how = Kill {
+                deadline,
+                hooks,
+                ordering: ordering.as_deref(),
+            };
+            kill_container(&sh, &pod, &info, &msg, &host, how).await
         });
     }
     while let Some(r) = set.join_next().await {
         ok &= r.unwrap_or(false);
-    }
-    sidecars.sort_by_key(|c| {
-        core::cmp::Reverse(sidecar_order.iter().position(|n| *n == c.name).unwrap_or(0))
-    });
-    for info in &sidecars {
-        let msg = format!("Stopping container {}", info.name);
-        ok &= kill_container(sh, pod, info, deadline, &msg, host, hooks).await;
     }
     ok
 }

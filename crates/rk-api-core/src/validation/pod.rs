@@ -65,6 +65,16 @@ pub struct PodValidationOptions {
     /// invalid deletion-cost annotation (`pkg/api/pod/util.go:498`, see
     /// [`Self::for_pod_update`]).
     pub allow_invalid_pod_deletion_cost: bool,
+    /// `opts.AllowExistingRestartContainerForNonSidecarInitContainer`: keep
+    /// accepting a `RestartContainer` resize policy on a non-sidecar init
+    /// container. Only ever `true` on update, when the *old* pod already
+    /// carried one (see [`Self::for_pod_update`]).
+    pub allow_restart_container_non_sidecar_init: bool,
+    /// `opts.AllowUserNamespacesWithVolumeDevices`: keep accepting raw
+    /// block `volumeDevices` in a `hostUsers: false` pod. Only ever `true`
+    /// on update, when the *old* spec already combined the two
+    /// (`hasUserNamespacesWithVolumeDevices`).
+    pub allow_user_namespaces_with_volume_devices: bool,
 }
 
 impl PodValidationOptions {
@@ -74,6 +84,8 @@ impl PodValidationOptions {
         allow_invalid_label_value_in_required_node_affinity: false,
         allow_indivisible_hugepages: false,
         allow_invalid_pod_deletion_cost: false,
+        allow_restart_container_non_sidecar_init: false,
+        allow_user_namespaces_with_volume_devices: false,
     };
     /// Options for an embedded `PodTemplateSpec` (Deployment, ReplicaSet,
     /// DaemonSet, StatefulSet, Job, PodTemplate, ...).
@@ -82,6 +94,8 @@ impl PodValidationOptions {
         allow_invalid_label_value_in_required_node_affinity: false,
         allow_indivisible_hugepages: false,
         allow_invalid_pod_deletion_cost: false,
+        allow_restart_container_non_sidecar_init: false,
+        allow_user_namespaces_with_volume_devices: false,
     };
 
     /// `GetValidationOptionsFromPodSpecAndMeta(new, old, ...)` for
@@ -98,6 +112,10 @@ impl PodValidationOptions {
             allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
                 old.metadata.annotations.as_ref(),
             ),
+            allow_restart_container_non_sidecar_init:
+                super::pod_subresource::has_restart_container_non_sidecar_init(&old.spec),
+            allow_user_namespaces_with_volume_devices:
+                super::pod_subresource::has_user_namespaces_with_volume_devices(&old.spec),
             ..Self::POD
         }
     }
@@ -116,6 +134,10 @@ impl PodValidationOptions {
             allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
                 old.metadata.annotations.as_ref(),
             ),
+            allow_restart_container_non_sidecar_init:
+                super::pod_subresource::has_restart_container_non_sidecar_init(&old.spec),
+            allow_user_namespaces_with_volume_devices:
+                super::pod_subresource::has_user_namespaces_with_volume_devices(&old.spec),
             ..Self::TEMPLATE
         }
     }
@@ -1343,12 +1365,14 @@ fn validate_security_context(
 // Containers.
 // ---------------------------------------------------------------------------
 
-/// `validateContainerCommon`.
-fn validate_container_common(
+/// `validateContainerCommon` (`pod_restart_policy` is the pod's
+/// `spec.restartPolicy`, which constrains `resizePolicy`).
+pub(super) fn validate_container_common(
     c: &Container,
     vols: &ValidVolumes,
     host_users: bool,
     opts: PodValidationOptions,
+    pod_restart_policy: &str,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -1397,6 +1421,11 @@ fn validate_container_common(
         validate_container_resource_name,
         opts,
         &path.child("resources"),
+    ));
+    errs.append(super::pod_subresource::validate_resize_policy(
+        &c.resize_policy,
+        pod_restart_policy,
+        &path.child("resizePolicy"),
     ));
     errs.append(validate_security_context(
         c.security_context.as_deref(),
@@ -1514,7 +1543,14 @@ pub fn validate_containers(
     vols: &ValidVolumes,
     path: &FieldPath,
 ) -> ErrorList {
-    validate_containers_impl(containers, vols, true, PodValidationOptions::POD, path)
+    validate_containers_impl(
+        containers,
+        vols,
+        true,
+        PodValidationOptions::POD,
+        "Always",
+        path,
+    )
 }
 
 fn validate_containers_impl(
@@ -1522,6 +1558,7 @@ fn validate_containers_impl(
     vols: &ValidVolumes,
     host_users: bool,
     opts: PodValidationOptions,
+    pod_restart_policy: &str,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -1532,7 +1569,14 @@ fn validate_containers_impl(
     let mut names = BTreeSet::new();
     for (i, c) in containers.iter().enumerate() {
         let ip = path.index(i);
-        errs.append(validate_container_common(c, vols, host_users, opts, &ip));
+        errs.append(validate_container_common(
+            c,
+            vols,
+            host_users,
+            opts,
+            pod_restart_policy,
+            &ip,
+        ));
         if !names.insert(c.name.as_str()) {
             errs.push(FieldError::duplicate(&ip.child("name"), &c.name));
         }
@@ -1560,13 +1604,26 @@ fn validate_init_containers(
     vols: &ValidVolumes,
     host_users: bool,
     opts: PodValidationOptions,
+    pod_restart_policy: &str,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
     let mut names: BTreeSet<&str> = regular.iter().map(|c| c.name.as_str()).collect();
     for (i, c) in inits.iter().enumerate() {
         let ip = path.index(i);
-        errs.append(validate_container_common(c, vols, host_users, opts, &ip));
+        errs.append(validate_container_common(
+            c,
+            vols,
+            host_users,
+            opts,
+            pod_restart_policy,
+            &ip,
+        ));
+        errs.append(super::pod_subresource::validate_init_resize_policy(
+            c,
+            opts.allow_restart_container_non_sidecar_init,
+            &ip,
+        ));
         let rp = c.restart_policy.as_deref();
         match rp {
             None if !c.restart_policy_rules.is_empty() => errs.push(FieldError::required(
@@ -2908,6 +2965,7 @@ pub fn validate_pod_spec_with_options(
         &vols,
         host_users,
         opts,
+        &spec.restart_policy,
         &path.child("containers"),
     ));
     errs.append(validate_init_containers(
@@ -2916,7 +2974,18 @@ pub fn validate_pod_spec_with_options(
         &vols,
         host_users,
         opts,
+        &spec.restart_policy,
         &path.child("initContainers"),
+    ));
+    errs.append(super::pod_subresource::validate_ephemeral_containers(
+        spec,
+        &vols,
+        host_users,
+        opts,
+        &path.child("ephemeralContainers"),
+    ));
+    errs.append(super::pod_subresource::validate_host_users(
+        spec, opts, path,
     ));
     errs.append(validate_pod_resources(spec, opts, path));
     errs.append(validate_host_network(spec, opts, path));
@@ -3129,7 +3198,7 @@ fn validate_images_trimmed(containers: &[Container], path: &FieldPath) -> ErrorL
 }
 
 /// `validatePodMetadataAndSpec`.
-fn validate_pod_metadata_and_spec(pod: &Pod, opts: PodValidationOptions) -> ErrorList {
+pub(super) fn validate_pod_metadata_and_spec(pod: &Pod, opts: PodValidationOptions) -> ErrorList {
     let mp = FieldPath::new("metadata");
     let sp = FieldPath::new("spec");
     let mut errs = validate_object_meta(&pod.metadata, true, name_is_dns_subdomain, &mp);

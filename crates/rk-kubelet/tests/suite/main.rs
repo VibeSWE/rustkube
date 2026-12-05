@@ -12,6 +12,8 @@
 
 mod harness;
 
+mod advanced;
+
 mod containers;
 mod lifecycle;
 mod network;

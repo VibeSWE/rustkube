@@ -54,6 +54,20 @@ Options:
   --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
+                               memory.available<100Mi,nodefs.available<10%,
+                               nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
+  --eviction-soft <EXPR>       Soft eviction thresholds (need a grace period each)
+  --eviction-soft-grace-period <EXPR>
+                               Grace periods of the soft thresholds (memory.available=1m30s)
+  --eviction-minimum-reclaim <EXPR>
+                               Minimum reclaim per signal (memory.available=100Mi)
+  --eviction-pressure-transition-period <DURATION>
+                               How long a pressure condition outlives its threshold (default: 5m)
+  --eviction-max-pod-grace-period <SECS>
+                               Max pod grace period for soft-threshold evictions (default: 0)
+  --eviction-monitoring-period <DURATION>
+                               Eviction housekeeping interval (default: 10s)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
@@ -82,6 +96,7 @@ struct ParseState {
     runtime_socket: PathBuf,
     cni_bin_dirs: Vec<PathBuf>,
     kubelet_cert_ttl: Option<std::time::Duration>,
+    eviction: rk_kubelet::eviction::EvictionFlags,
 }
 
 fn managed(state: &mut ParseState) -> &mut ManagedRuntime {
@@ -129,6 +144,24 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--cni-conf-dir" => state.cfg.cni.conf_dir = PathBuf::from(value),
         "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
         "--insecure-registry" => state.cfg.insecure_registries.push(value),
+        "--eviction-hard" => state.eviction.hard = Some(value),
+        "--eviction-soft" => state.eviction.soft = value,
+        "--eviction-soft-grace-period" => state.eviction.soft_grace_period = value,
+        "--eviction-minimum-reclaim" => state.eviction.minimum_reclaim = value,
+        "--eviction-pressure-transition-period" => {
+            state.eviction.pressure_transition_period = Some(value);
+        }
+        "--eviction-max-pod-grace-period" => {
+            let secs = value
+                .parse::<i64>()
+                .ok()
+                .filter(|s| *s >= 0)
+                .ok_or_else(|| {
+                    err_config(format!("invalid --eviction-max-pod-grace-period {value:?}"))
+                })?;
+            state.eviction.max_pod_grace_period = Some(secs);
+        }
+        "--eviction-monitoring-period" => state.eviction.monitoring_interval = Some(value),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
         "--audit-capacity" => {
             state.cfg.audit_capacity = value
@@ -221,6 +254,7 @@ where
         runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
         cni_bin_dirs: Vec::new(),
         kubelet_cert_ttl: None,
+        eviction: rk_kubelet::eviction::EvictionFlags::default(),
     };
     let mut spawn_runtime = false;
     let mut no_metrics = false;
@@ -289,6 +323,15 @@ where
         i += 1;
     }
 
+    finish_parse(state, spawn_runtime, no_metrics)
+}
+
+/// Cross-flag checks and defaults applied once every argument is consumed.
+fn finish_parse(
+    mut state: ParseState,
+    spawn_runtime: bool,
+    no_metrics: bool,
+) -> Result<Command, ServerError> {
     if no_metrics {
         state.cfg.metrics_bind_addr = None;
     }
@@ -323,6 +366,10 @@ where
             socket: state.runtime_socket,
         }
     };
+    state.cfg.eviction = state
+        .eviction
+        .build()
+        .map_err(|e| err_config(format!("invalid --eviction-* flags: {e}")))?;
     state.cfg.validate()?;
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
 }
@@ -607,6 +654,47 @@ mod tests {
         assert!(
             parse_args(["server", "--single-node", "--insecure-registry", "http://x"]).is_err()
         );
+    }
+
+    #[test]
+    fn eviction_flags_are_parsed_in_kubelet_syntax() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(cfg) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.eviction,
+            rk_kubelet::eviction::EvictionConfig::default()
+        );
+        let Command::RunSingleNode(cfg) = parse(&[
+            "--eviction-hard=memory.available<1Gi",
+            "--eviction-soft",
+            "memory.available<2Gi",
+            "--eviction-soft-grace-period=memory.available=30s",
+            "--eviction-pressure-transition-period=20s",
+            "--eviction-max-pod-grace-period=5",
+            "--eviction-monitoring-period=2s",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.eviction.thresholds.len(), 2);
+        assert_eq!(
+            cfg.eviction.pressure_transition_period,
+            std::time::Duration::from_secs(20)
+        );
+        assert_eq!(cfg.eviction.max_pod_grace_period, 5);
+        assert_eq!(
+            cfg.eviction.monitoring_interval,
+            std::time::Duration::from_secs(2)
+        );
+        assert!(parse(&["--eviction-hard=memory.bogus<1Gi"]).is_err());
+        assert!(parse(&["--eviction-soft=memory.available<1Gi"]).is_err());
+        assert!(parse(&["--eviction-max-pod-grace-period=-1"]).is_err());
     }
 
     #[test]

@@ -1387,6 +1387,10 @@ impl AgentKubelet {
                     event_buffer: 1024,
                     pod_cgroup_parent: None,
                     pod_cgroup_root: None,
+                    // The agent does not manage the rt it talks to and does
+                    // not know its isolation mode: in-place resize is
+                    // reported `Infeasible` rather than assumed.
+                    resource_update: false,
                 }));
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())

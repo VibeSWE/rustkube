@@ -35,6 +35,20 @@ pub struct SandboxConfig {
     pub host_network: bool,
     /// `spec.shareProcessNamespace`.
     pub share_pid: bool,
+    /// `spec.hostUsers: false`: the pod runs in its own user namespace with
+    /// this ID mapping (KEP-127). `None` = the host user namespace.
+    pub user_ns: Option<UserNsMapping>,
+}
+
+/// One pod's user-namespace ID mapping: container IDs `0..length` map to
+/// host IDs `host_start..host_start + length` (uids and gids alike, like
+/// upstream's single `idsPerPod` range).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct UserNsMapping {
+    /// First host uid / gid of the range.
+    pub host_start: u32,
+    /// Number of IDs (upstream: 65536 per pod).
+    pub length: u32,
 }
 
 /// Sandbox as listed by the runtime.
@@ -332,6 +346,10 @@ pub struct ContainerConfig {
     pub log_path: String,
     /// `tty`.
     pub tty: bool,
+    /// Ephemeral container with `targetContainerName`: the id of the
+    /// running container whose **process namespace** this one joins
+    /// (upstream `NamespaceMode_TARGET`). `None` = its own / the pod's.
+    pub pid_target: Option<String>,
 }
 
 /// `ExecSync` result.
@@ -453,6 +471,37 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn stop_container(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Removes an exited container (`NotFound` is success).
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    /// `true` if [`Self::update_container_resources`] is implemented: the
+    /// kubelet then reports `containerStatuses[].resources` and admits
+    /// in-place resizes; otherwise every resize is `Infeasible`.
+    fn supports_resource_update(&self) -> bool {
+        false
+    }
+    /// CRI `UpdateContainerResources`: rewrites the cgroup limits of a
+    /// **running** container without restarting it. Must be idempotent, must
+    /// only touch that container's own cgroup, and must fail (leaving the
+    /// previous limits) rather than set a memory limit below current usage.
+    fn update_container_resources(
+        &self,
+        id: &str,
+        limits: &ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (id, limits);
+        core::future::ready(Err(err(
+            ErrorKind::Runtime,
+            "runtime does not support in-place resource updates",
+        )))
+    }
+    /// `true` if a pod can run in its own user namespace
+    /// ([`SandboxConfig::user_ns`]). When `false` the kubelet fails a
+    /// `hostUsers: false` pod closed instead of running it on host IDs.
+    fn supports_user_namespaces(&self) -> bool {
+        false
+    }
+    /// `true` if [`ContainerConfig::pid_target`] is honoured.
+    fn supports_pid_target(&self) -> bool {
+        false
+    }
     /// Lists containers (all pods when `pod_uid` is `None`).
     fn list_containers(
         &self,

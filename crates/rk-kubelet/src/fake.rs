@@ -1196,6 +1196,14 @@ struct RtState {
     /// Remaining injected `list_leaked_pod_uids` failures (unreadable
     /// rootfs owner marker).
     fail_leaked_listing: u32,
+    /// `supports_resource_update` (default `true`).
+    resource_update: bool,
+    /// `supports_user_namespaces` (default `false`).
+    user_namespaces: bool,
+    /// `supports_pid_target` (default `true`).
+    pid_target: bool,
+    /// Remaining injected `update_container_resources` failures per name.
+    fail_updates: HashMap<String, u32>,
     /// Leaked rootfs whose owner marker is unreadable (owner unknown):
     /// reported as [`LeakedRootfsInventory::unreadable_markers`], never
     /// released by any `remove_sandbox`.
@@ -1316,6 +1324,10 @@ impl FakeRuntime {
                     fail_stops: HashMap::new(),
                     list_calls: 0,
                     fail_leaked_listing: 0,
+                    resource_update: true,
+                    user_namespaces: false,
+                    pid_target: true,
+                    fail_updates: HashMap::new(),
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
@@ -1323,6 +1335,38 @@ impl FakeRuntime {
                 clock,
             }),
         }
+    }
+
+    /// Whether the runtime can update container resources in place.
+    pub fn set_resource_update(&self, v: bool) {
+        lock(&self.inner.state).resource_update = v;
+    }
+
+    /// Whether the runtime supports `hostUsers: false` pods.
+    pub fn set_user_namespaces(&self, v: bool) {
+        lock(&self.inner.state).user_namespaces = v;
+    }
+
+    /// Whether the runtime honours `ContainerConfig::pid_target`.
+    pub fn set_pid_target(&self, v: bool) {
+        lock(&self.inner.state).pid_target = v;
+    }
+
+    /// The next `n` `update_container_resources` of containers named
+    /// `name` fail (e.g. a memory limit below current usage).
+    pub fn fail_updates(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_updates
+            .insert(name.to_owned(), n);
+    }
+
+    /// The sandbox config pod `pod_uid` was created with.
+    #[must_use]
+    pub fn sandbox_config(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .map(|(cfg, _, _)| cfg.clone())
     }
 
     /// Scripts every container named `name`.
@@ -1802,6 +1846,57 @@ impl PodRuntime for FakeRuntime {
             }
             Ok(())
         }
+    }
+
+    fn supports_resource_update(&self) -> bool {
+        lock(&self.inner.state).resource_update
+    }
+
+    fn supports_user_namespaces(&self) -> bool {
+        lock(&self.inner.state).user_namespaces
+    }
+
+    fn supports_pid_target(&self) -> bool {
+        lock(&self.inner.state).pid_target
+    }
+
+    fn update_container_resources(
+        &self,
+        id: &str,
+        limits: &crate::runtime::ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        let out = match st
+            .containers
+            .get(id)
+            .map(|c| (c.info.clone(), c.info.is_running()))
+        {
+            None => Err(rt_err(format!("container {id} not found"))),
+            Some((_, false)) => Err(rt_err(format!("container {id} is not running"))),
+            Some((info, true)) => {
+                let (name, attempt) = (info.name, info.attempt);
+                RtInner::op(
+                    &mut st,
+                    format!(
+                        "update {name}#{attempt} memory={} cpu={}/{}",
+                        limits.memory_max, limits.cpu_quota_us, limits.cpu_period_us
+                    ),
+                );
+                if let Some(n) = st.fail_updates.get_mut(&name).filter(|n| **n > 0) {
+                    *n -= 1;
+                    Err(rt_err(format!(
+                        "attempting to set container {name} memory limit below current usage"
+                    )))
+                } else {
+                    if let Some(c) = st.containers.get_mut(id) {
+                        c.cfg.resources = *limits;
+                    }
+                    Ok(())
+                }
+            }
+        };
+        drop(st);
+        core::future::ready(out)
     }
 
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {

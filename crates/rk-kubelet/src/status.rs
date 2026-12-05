@@ -38,6 +38,10 @@ pub const KUBELET_CONDITIONS: [&str; 4] = [
     "Ready",
 ];
 
+/// Conditions owned by the kubelet's resize logic: never copied from the
+/// previous status (absent from the input = cleared).
+pub const RESIZE_CONDITIONS: [&str; 2] = ["PodResizePending", "PodResizeInProgress"];
+
 /// Everything the status generator knows about one container.
 #[derive(Clone, Debug, Default)]
 pub struct ContainerView {
@@ -70,6 +74,13 @@ pub struct ContainerView {
     /// final exit, whatever `restartPolicy` says (no premature
     /// `Succeeded` / `Failed`).
     pub restart_pending: bool,
+    /// Resources the running container was last actuated with
+    /// (`containerStatuses[].resources`); `None` when the runtime cannot
+    /// update resources in place (upstream: no `resources` = node without
+    /// resize support).
+    pub resources: Option<v1::ResourceRequirements>,
+    /// Allocated requests (`containerStatuses[].allocatedResources`).
+    pub allocated: Option<std::collections::BTreeMap<String, rk_api_meta::Quantity>>,
 }
 
 impl ContainerView {
@@ -100,6 +111,12 @@ pub struct PodStatusInput {
     pub failed: Option<(String, String)>,
     /// Message for `status.message` / `reason` when not failed.
     pub message: Option<(String, String)>,
+    /// Ephemeral containers (`ephemeralContainerStatuses`).
+    pub ephemeral: Vec<ContainerView>,
+    /// Kubelet-owned extra conditions (`PodResizePending`,
+    /// `PodResizeInProgress`, `DisruptionTarget`): they replace any
+    /// same-typed condition of the previous status.
+    pub owned_conditions: Vec<v1::PodCondition>,
 }
 
 /// Effective pod `restartPolicy` (`""` → `Always`).
@@ -344,6 +361,7 @@ fn waiting_state(reason: &str, message: &str) -> v1::ContainerState {
 
 fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
     let mut st = v1::ContainerStatus {
+        allocated_resources: v.allocated.clone(),
         name: v.spec.name.clone(),
         image: v
             .started_image
@@ -382,6 +400,7 @@ fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerSt
                     };
                     st.started = Some(v.started);
                     st.ready = v.ready;
+                    st.resources = v.resources.clone().map(Box::new);
                 }
                 ContainerRunState::Exited => {
                     if let Some((r, m)) = &v.waiting {
@@ -557,14 +576,38 @@ fn pod_conditions(
     }
     // Keep conditions owned by others (scheduler, readiness gates, disruption).
     for c in &pod.status.conditions {
-        if !KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+        let ty = c.type_.as_str();
+        if !KUBELET_CONDITIONS.contains(&ty)
+            && !RESIZE_CONDITIONS.contains(&ty)
+            && !input.owned_conditions.iter().any(|o| o.type_ == ty)
+        {
             conds.push(c.clone());
         }
+    }
+    for o in &input.owned_conditions {
+        let mut c = o.clone();
+        if c.last_transition_time.is_zero() {
+            c.last_transition_time = pod
+                .status
+                .conditions
+                .iter()
+                .find(|p| p.type_ == c.type_ && p.status == c.status)
+                .map_or(t, |p| p.last_transition_time);
+        }
+        conds.push(c);
     }
     if !conds.iter().any(|c| c.type_ == "PodScheduled") {
         let mut c = condition("PodScheduled", true, "", "");
         c.last_transition_time = input.start_time.unwrap_or(t);
         conds.push(c);
+    }
+    // Upstream `PodObservedGenerationTracking`: every condition the kubelet
+    // computes reflects the generation it was computed from.
+    for c in &mut conds {
+        let ty = c.type_.as_str();
+        if KUBELET_CONDITIONS.contains(&ty) || ty == "DisruptionTarget" {
+            c.observed_generation = pod.metadata.generation;
+        }
     }
     conds
 }
@@ -599,6 +642,12 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
         .map(|v| container_status(v, app_default))
         .collect();
 
+    let ephemeral_statuses: Vec<v1::ContainerStatus> = input
+        .ephemeral
+        .iter()
+        .map(|v| container_status(v, "PodInitializing"))
+        .collect();
+
     let conds = pod_conditions(pod, input, terminal, init_done, now);
 
     let (reason, message) = input
@@ -628,6 +677,8 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
         start_time: input.start_time,
         init_container_statuses: init_statuses,
         container_statuses: app_statuses,
+        ephemeral_container_statuses: ephemeral_statuses,
+        observed_generation: pod.metadata.generation,
         qos_class: qos_class(pod).to_owned(),
         nominated_node_name: pod.status.nominated_node_name.clone(),
         ..v1::PodStatus::default()
@@ -746,11 +797,22 @@ impl<C: RkClient> StatusManager<C> {
                 return Ok(StatusWrite::Gone);
             }
             let mut next = status.clone();
-            // Scheduler-owned / foreign conditions come from the live object.
-            next.conditions
-                .retain(|c| KUBELET_CONDITIONS.contains(&c.type_.as_str()));
+            // Upstream `mergePodStatus`: conditions the kubelet owns come
+            // from the computed status (absent = cleared); `DisruptionTarget`
+            // is shared — the kubelet's wins when it set one; everything
+            // else (scheduler-owned / foreign) comes from the live object.
+            let shared = status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "DisruptionTarget");
+            let owned = |ty: &str| {
+                KUBELET_CONDITIONS.contains(&ty)
+                    || RESIZE_CONDITIONS.contains(&ty)
+                    || (shared && ty == "DisruptionTarget")
+            };
+            next.conditions.retain(|c| owned(c.type_.as_str()));
             for c in &fresh.status.conditions {
-                if !KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+                if !owned(c.type_.as_str()) {
                     next.conditions.push(c.clone());
                 }
             }

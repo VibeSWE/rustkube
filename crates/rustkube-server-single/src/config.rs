@@ -287,6 +287,8 @@ pub struct ServerConfig {
     /// Registry `host[:port]` entries pulled over plaintext HTTP
     /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
     pub insecure_registries: Vec<String>,
+    /// Node-pressure eviction thresholds and timing (`--eviction-*`).
+    pub eviction: rk_kubelet::eviction::EvictionConfig,
     /// `Some` when the server supervises its own `rustkube-anchor` +
     /// `rustkube-rt` (`--spawn-runtime`; [`RuntimeMode::Rt`] only).
     pub managed_runtime: Option<ManagedRuntime>,
@@ -411,6 +413,7 @@ impl ServerConfig {
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             cni: CniSettings::default(),
             insecure_registries: Vec::new(),
+            eviction: rk_kubelet::eviction::EvictionConfig::default(),
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
             rt_pod_cgroup_root: None,

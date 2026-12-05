@@ -166,6 +166,97 @@ pub fn apply_limits(leaf: &Path, l: &LeafLimits) -> io::Result<u32> {
     Ok(f)
 }
 
+/// A resize was refused because the container already uses more memory than the new
+/// limit (the kernel would otherwise reclaim and OOM-kill it — i.e. restart it).
+#[cold]
+#[inline(never)]
+fn below_usage(limit: u64, usage: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("attempting to set memory limit ({limit}) below current usage ({usage})"),
+    )
+}
+
+fn write_at(dir: &std::fs::File, name: &str, value: &str) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write as _;
+    // `O_TRUNC` like a shell redirect into cgroupfs (kernfs ignores it).
+    let flags = OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+    std::fs::File::from(fd).write_all(value.as_bytes())
+}
+
+fn read_at(dir: &std::fs::File, name: &str) -> io::Result<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+    let mut s = String::new();
+    std::fs::File::from(fd).read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// In-place resize of one container leaf (`Request::UpdateContainerResources`):
+/// rewrites `memory.max` and `cpu.max` of the **live** leaf `leaf`, `0` = unlimited
+/// (`max`). `pids.max` is never touched.
+///
+/// Invariants:
+///
+/// * the leaf directory is opened once (`O_DIRECTORY | O_NOFOLLOW`) and both files are
+///   written relative to that descriptor (`openat(.., O_NOFOLLOW)`), so nothing outside
+///   the container's own cgroup can be written, whatever happens to the path meanwhile;
+/// * a memory limit below the leaf's current usage is refused **before** anything is
+///   written (upstream kubelet `validateMemoryResizeAction`): lowering `memory.max`
+///   under the usage would make the kernel reclaim and then OOM-kill the container,
+///   which is a restart, not a resize;
+/// * memory is written before CPU and a failed write leaves the earlier one applied;
+///   the call is idempotent, so the caller simply retries with the same values;
+/// * no `cpu` controller in the leaf: an unlimited CPU request is a no-op, a quota is
+///   [`no_cpu_controller`] (never silently ignored).
+///
+/// # Errors
+/// The leaf is gone, the memory limit is below current usage, or a write failed.
+pub fn update_limits(leaf: &Path, l: &LeafLimits) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::try_from(flags.bits()).unwrap_or(0))
+        .open(leaf)?;
+    if l.memory_max > 0 {
+        let usage = read_at(&dir, "memory.current")?
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        if usage > l.memory_max {
+            return Err(below_usage(l.memory_max, usage));
+        }
+        write_at(&dir, "memory.max", &l.memory_max.to_string())?;
+    } else {
+        write_at(&dir, "memory.max", "max")?;
+    }
+    let period = if l.cpu_period_us == 0 {
+        100_000
+    } else {
+        l.cpu_period_us
+    };
+    let cpu = if l.cpu_quota_us > 0 {
+        format!("{} {period}", l.cpu_quota_us)
+    } else {
+        format!("max {period}")
+    };
+    match write_at(&dir, "cpu.max", &cpu) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if l.cpu_quota_us > 0 {
+                Err(no_cpu_controller())
+            } else {
+                Ok(())
+            }
+        }
+        r => r,
+    }
+}
+
 /// `cpu.max` requested but the host did not delegate the `cpu` controller.
 #[cold]
 #[inline(never)]
@@ -285,6 +376,96 @@ mod tests {
         assert!(!has_controller("cpuset io memory pids", "cpu"));
         assert!(!has_controller("", "cpu"));
         assert_eq!(no_cpu_controller().kind(), io::ErrorKind::Unsupported);
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rk-cg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        d
+    }
+
+    /// `update_limits` against a directory standing in for a cgroup leaf: the
+    /// interface files are plain files here, which is exactly what the function
+    /// reads and writes (descriptor-relative).
+    #[test]
+    fn update_limits_rewrites_only_the_leaf_files() {
+        let d = scratch("rewrite");
+        let leaf = d.join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        let read = |n: &str| std::fs::read_to_string(leaf.join(n)).unwrap();
+        for (n, v) in [
+            ("memory.current", "1000\n"),
+            ("memory.max", "max\n"),
+            ("cpu.max", "max 100000\n"),
+            ("pids.max", "64\n"),
+        ] {
+            std::fs::write(leaf.join(n), v).unwrap();
+        }
+        let l = |memory_max, cpu_quota_us| LeafLimits {
+            memory_max,
+            cpu_quota_us,
+            ..LeafLimits::default()
+        };
+        update_limits(&leaf, &l(4096, 20_000)).unwrap();
+        assert_eq!(read("memory.max"), "4096");
+        assert_eq!(read("cpu.max"), "20000 100000");
+        // Idempotent.
+        update_limits(&leaf, &l(4096, 20_000)).unwrap();
+        assert_eq!(read("memory.max"), "4096");
+        // Below current usage: refused before anything is written.
+        let e = update_limits(&leaf, &l(999, 50_000)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("below current usage (1000)"), "{e}");
+        assert_eq!(read("memory.max"), "4096");
+        assert_eq!(read("cpu.max"), "20000 100000");
+        // 0 = unlimited; pids.max is never touched.
+        update_limits(&leaf, &l(0, 0)).unwrap();
+        assert_eq!(read("memory.max"), "max");
+        assert_eq!(read("cpu.max"), "max 100000");
+        assert_eq!(read("pids.max"), "64\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn update_limits_fails_closed() {
+        let d = scratch("closed");
+        let leaf = d.join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::write(leaf.join("memory.current"), "0\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        let quota = LeafLimits {
+            cpu_quota_us: 1000,
+            ..LeafLimits::default()
+        };
+        // No cpu controller: a quota is an error, "unlimited" is a no-op.
+        assert_eq!(
+            update_limits(&leaf, &quota).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        update_limits(&leaf, &LeafLimits::default()).unwrap();
+        // A symlinked leaf, or a symlinked interface file, is never followed.
+        let outside = d.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("memory.max"), "untouched").unwrap();
+        let link = d.join("ctr-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(update_limits(&link, &LeafLimits::default()).is_err());
+        std::fs::remove_file(leaf.join("memory.max")).unwrap();
+        std::os::unix::fs::symlink(outside.join("memory.max"), leaf.join("memory.max")).unwrap();
+        assert!(update_limits(&leaf, &LeafLimits::default()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("memory.max")).unwrap(),
+            "untouched"
+        );
+        // A leaf that is gone.
+        assert_eq!(
+            update_limits(&d.join("nope"), &LeafLimits::default())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

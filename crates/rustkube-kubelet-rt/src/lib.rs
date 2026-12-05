@@ -62,8 +62,8 @@ use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, DEFAULT_RUN_DIR, ExecResult,
-    LeakedRootfsInventory, PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
-    TeardownHold, parse_attempt,
+    LeakedRootfsInventory, PodRuntime, ResourceLimits, RuntimeEvent, RuntimeEventKind,
+    SandboxConfig, SandboxInfo, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -169,6 +169,80 @@ fn open_dir_at(parent: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn read_at(dir: BorrowedFd<'_>, name: &str) -> Option<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty()).ok()?;
+    let mut s = String::new();
+    std::fs::File::from(fd).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+/// cAdvisor's working set of one cgroup: `memory.current` minus
+/// `inactive_file` of `memory.stat` (never below zero).
+fn working_set(dir: BorrowedFd<'_>) -> Option<u64> {
+    let current: u64 = read_at(dir, "memory.current")?.trim().parse().ok()?;
+    let inactive = read_at(dir, "memory.stat")
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("inactive_file "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    Some(current.saturating_sub(inactive))
+}
+
+/// Memory / process usage of pod `uid` for the kubelet's eviction manager,
+/// read from the pod's own cgroup below the PINNED runtime cgroup root:
+/// `pod-<uid>/memory.current`, `memory.stat`, `pids.current`, and for each
+/// of `containers` (container names) the leaf of its latest attempt.
+///
+/// Every open is `openat(.., O_NOFOLLOW)` relative to the pinned root /
+/// the pod directory fd — no pathname is resolved, nothing is written.
+/// `None` when the pod has no cgroup (not started yet, already removed) or
+/// the memory controller files are unreadable.
+#[must_use]
+pub fn pod_cgroup_usage(
+    root: &PinnedDir,
+    uid: &str,
+    containers: &[&str],
+) -> Option<rk_kubelet::eviction::PodUsage> {
+    let name = pod_cgroup_name(&pod_uid(uid).ok()?).ok()?;
+    let pod = open_dir_at(root.fd(), &name).ok()??;
+    let memory_working_set = working_set(pod.as_fd())?;
+    let processes = read_at(pod.as_fd(), "pids.current")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let leaves = subdir_names(&pod).unwrap_or_default();
+    let mut per_container = Vec::new();
+    for c in containers {
+        // `ctr-k<hash>-<attempt>`: the newest attempt that still has a leaf.
+        let id0 = rk_kubelet::runtime::container_id(uid, c, 0);
+        let Some(prefix) = id0.strip_suffix('0').map(|p| format!("ctr-{p}")) else {
+            continue;
+        };
+        let newest = leaves
+            .iter()
+            .filter_map(|l| Some((l.strip_prefix(&prefix)?.parse::<u32>().ok()?, l)))
+            .max_by_key(|(attempt, _)| *attempt);
+        let Some((_, leaf)) = newest else { continue };
+        if let Some(used) = open_dir_at(pod.as_fd(), leaf)
+            .ok()
+            .flatten()
+            .and_then(|fd| working_set(fd.as_fd()))
+        {
+            per_container.push(((*c).to_owned(), used));
+        }
+    }
+    Some(rk_kubelet::eviction::PodUsage {
+        memory_working_set,
+        processes,
+        containers: per_container,
+        ..rk_kubelet::eviction::PodUsage::default()
+    })
 }
 
 /// Names of the subdirectories of the pinned `dir` (`.` / `..` skipped).
@@ -353,6 +427,11 @@ pub struct RtRuntimeConfig {
     /// the pathname, so a tree that replaced the root at its path is never
     /// killed or removed.
     pub pod_cgroup_root: Option<PinnedDir>,
+    /// `rustkube-rt` runs containers in cgroup leaves it can rewrite
+    /// (`--isolation full`): in-place pod resize is offered to the kubelet
+    /// ([`PodRuntime::supports_resource_update`]). `false` (the default)
+    /// makes every resize `Infeasible` instead of pretending.
+    pub resource_update: bool,
 }
 
 impl Default for RtRuntimeConfig {
@@ -363,6 +442,7 @@ impl Default for RtRuntimeConfig {
             run_dir,
             state_dir: PathBuf::from("/var/lib/rustkube/kubelet-rt"),
             event_buffer: 1024,
+            resource_update: false,
             pod_cgroup_parent: None,
             pod_cgroup_root: None,
         }
@@ -457,6 +537,16 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
             "rustkube-rt sandboxes always own a network namespace",
         ));
     }
+    if cfg.user_ns.is_some() {
+        // Fail closed: this runtime cannot map the pod onto its own ID
+        // range, and starting it on host IDs would silently drop the
+        // isolation `hostUsers: false` asked for.
+        return Err(err(
+            ErrorKind::Unsupported,
+            "hostUsers: false",
+            "rustkube-rt does not support user namespaces",
+        ));
+    }
     Ok(SandboxSpec {
         pod_uid: pod_uid(&cfg.pod_uid)?,
         name: cfg.name.clone(),
@@ -528,6 +618,16 @@ pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
 /// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
 /// [`ErrorKind::Invalid`] for unusable ids or non-UTF-8 mount paths.
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
+    if cfg.pid_target.is_some() {
+        // Never start a debug container in the wrong process namespace
+        // while claiming it targets one (`supports_pid_target` is false, so
+        // the kubelet does not ask for this).
+        return Err(err(
+            ErrorKind::Unsupported,
+            "targetContainerName",
+            "rustkube-rt cannot join another container's process namespace",
+        ));
+    }
     let mut mounts = Vec::with_capacity(cfg.mounts.len());
     for m in &cfg.mounts {
         mounts.push(mount_spec(m)?);
@@ -1537,6 +1637,25 @@ impl PodRuntime for RtPodRuntime {
         self.blocking(move |i| i.remove_container(id)).await
     }
 
+    fn supports_resource_update(&self) -> bool {
+        self.inner.cfg.resource_update
+    }
+
+    /// In-place resize: `memory.max` / `cpu.max` of the container's own
+    /// cgroup leaf, rewritten by `rustkube-rt` (the adapter never touches a
+    /// cgroup path itself). `pids.max` is not part of a resize.
+    async fn update_container_resources(&self, id: &str, limits: &ResourceLimits) -> Result<()> {
+        let id = cid(id)?;
+        let l = *limits;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| {
+                c.update_container_resources(id, l.memory_max, l.cpu_quota_us, l.cpu_period_us)
+            })
+            .map_err(|e| rt_err("update container resources", &e))
+        })
+        .await
+    }
+
     async fn list_containers(&self, pod: Option<&str>) -> Result<Vec<ContainerInfo>> {
         let pod = pod.map(pod_uid).transpose()?;
         self.blocking(move |i| {
@@ -1664,6 +1783,98 @@ mod tests {
             log_path: "/var/log/pods/app/3.log".to_owned(),
             ..ContainerConfig::default()
         }
+    }
+
+    /// Features `rustkube-rt` does not implement are refused, never
+    /// silently downgraded (the kubelet does not request them:
+    /// `supports_user_namespaces` / `supports_pid_target` are `false`).
+    #[test]
+    fn user_namespaces_and_pid_targets_fail_closed() {
+        let mut sb = SandboxConfig {
+            pod_uid: "0a1b2c3d-0000-4000-8000-000000000001".to_owned(),
+            name: "p".to_owned(),
+            namespace: "default".to_owned(),
+            ..SandboxConfig::default()
+        };
+        sandbox_spec(&sb).expect("plain sandbox");
+        sb.user_ns = Some(rk_kubelet::runtime::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        });
+        let e = sandbox_spec(&sb).expect_err("userns");
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(
+            e.detail().contains("does not support user namespaces"),
+            "{}",
+            e.detail()
+        );
+
+        let mut cfg = container_cfg();
+        cfg.pid_target = Some("other".to_owned());
+        let e = container_spec(&cfg).expect_err("pid target");
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+
+        let rt = RtPodRuntime::new(RtRuntimeConfig::default());
+        assert!(!rt.supports_user_namespaces() && !rt.supports_pid_target());
+        assert!(
+            !rt.supports_resource_update(),
+            "off unless the host said so"
+        );
+    }
+
+    /// `pod_cgroup_usage` over a directory tree standing in for cgroupfs.
+    #[test]
+    fn pod_cgroup_usage_reads_only_below_the_pinned_root() {
+        use rk_kubelet::runtime::container_id;
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-cg-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let uid = "0a1b2c3d-0000-4000-8000-000000000001";
+        let pod = dir.join(format!("pod-{uid}"));
+        let write = |d: &Path, cur: &str, inactive: &str| {
+            std::fs::create_dir_all(d).expect("mkdir");
+            std::fs::write(d.join("memory.current"), cur).expect("w");
+            std::fs::write(
+                d.join("memory.stat"),
+                format!("anon 1\ninactive_file {inactive}\n"),
+            )
+            .expect("w");
+        };
+        write(&pod, "5000\n", "1000");
+        std::fs::write(pod.join("pids.current"), "7\n").expect("w");
+        // Two attempts of `app`: the newest leaf is the one reported.
+        write(
+            &pod.join(format!("ctr-{}", container_id(uid, "app", 0))),
+            "100\n",
+            "0",
+        );
+        write(
+            &pod.join(format!("ctr-{}", container_id(uid, "app", 11))),
+            "3000\n",
+            "500",
+        );
+        write(
+            &pod.join(format!("ctr-{}", container_id(uid, "side", 2))),
+            "900\n",
+            "0",
+        );
+        let root = PinnedDir::new(
+            rustix::fs::open(&dir, pinned_dir_flags(), rustix::fs::Mode::empty())
+                .expect("open root"),
+        );
+        let u = pod_cgroup_usage(&root, uid, &["app", "side", "never-started"]).expect("usage");
+        assert_eq!((u.memory_working_set, u.processes), (4000, 7));
+        assert_eq!(
+            u.containers,
+            [("app".to_owned(), 2500), ("side".to_owned(), 900)]
+        );
+        // No cgroup, or a UID that is not a single safe component: nothing.
+        assert!(pod_cgroup_usage(&root, "0a1b2c3d-0000-4000-8000-00000000000f", &[]).is_none());
+        assert!(pod_cgroup_usage(&root, "../etc", &[]).is_none());
+        // A symlinked pod directory is never followed.
+        let other = "0a1b2c3d-0000-4000-8000-000000000002";
+        std::os::unix::fs::symlink(&pod, dir.join(format!("pod-{other}"))).expect("ln");
+        assert!(pod_cgroup_usage(&root, other, &[]).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

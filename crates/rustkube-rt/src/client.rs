@@ -295,6 +295,26 @@ impl Client {
         self.call_ok(Request::RemoveContainer(id))
     }
 
+    /// `UpdateContainerResources` (in-place resize of a running container;
+    /// `0` = unlimited).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn update_container_resources(
+        &mut self,
+        id: ContainerId,
+        memory_max: u64,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
+    ) -> io::Result<()> {
+        self.call_ok(Request::UpdateContainerResources {
+            id,
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+        })
+    }
+
     /// `ContainerStatus`.
     ///
     /// # Errors

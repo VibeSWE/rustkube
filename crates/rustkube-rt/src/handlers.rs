@@ -399,6 +399,23 @@ impl Rt {
                 Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
+            Request::UpdateContainerResources {
+                id,
+                memory_max,
+                cpu_quota_us,
+                cpu_period_us,
+            } => {
+                let limits = crate::cgroup::LeafLimits {
+                    memory_max,
+                    pids_max: 0,
+                    cpu_quota_us,
+                    cpu_period_us,
+                };
+                let r = self
+                    .update_container_resources(&id, &limits)
+                    .map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
             Request::SubscribeEvents { from_seq } => self.subscribe(i, req_id, from_seq),
             Request::Snapshot => self.snapshot(i, req_id),
             Request::Reexec => {
@@ -596,6 +613,53 @@ impl Rt {
             req_id,
             what: WaitFor::Exit(id),
         });
+    }
+
+    /// `UpdateContainerResources`: rewrites the limits of container `id`'s own leaf.
+    ///
+    /// Only a container that is `Running` **and** supervised by this rt (a live slot
+    /// that has not exited) is touched, and only through the leaf rt itself recorded
+    /// for that slot — never a path derived from the request. The journalled
+    /// [`ContainerSpec`] keeps its creation-time limits: the cgroup files are the
+    /// source of truth for a running container, and a restart creates a new record.
+    fn update_container_resources(
+        &mut self,
+        id: &ContainerId,
+        limits: &crate::cgroup::LeafLimits,
+    ) -> Result<(), ApiErr> {
+        let Some(rec) = self.journal.state().containers.get(id) else {
+            return Err(api_err(ErrorCode::NotFound, "no such container"));
+        };
+        let live = self
+            .live(id)
+            .filter(|l| l.phase != crate::supervise::Phase::Done);
+        let (ContainerState::Running, Some(live)) = (rec.state, live) else {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "container is not running",
+            ));
+        };
+        let Some(leaf) = live.leaf.clone() else {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                "container has no cgroup leaf (isolation none)",
+            ));
+        };
+        crate::cgroup::update_limits(&leaf, limits).map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
+                std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
+                _ => ErrorCode::Internal,
+            };
+            api_err(code, format!("update container resources: {e}"))
+        })?;
+        emit!(
+            "RK rt resources_updated id={id} memory_max={} cpu_quota_us={} cpu_period_us={}",
+            limits.memory_max,
+            limits.cpu_quota_us,
+            limits.cpu_period_us
+        );
+        Ok(())
     }
 
     /// Removes an exited (or never-started) container's record and leaf.

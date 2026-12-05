@@ -23,6 +23,10 @@ pub const SUB_EVICTION: u8 = 1 << 3;
 pub const SUB_FINALIZE: u8 = 1 << 4;
 /// `certificatesigningrequests/approval`.
 pub const SUB_APPROVAL: u8 = 1 << 5;
+/// `pods/ephemeralcontainers` (`podEphemeralContainersStrategy`).
+pub const SUB_EPHEMERAL: u8 = 1 << 6;
+/// `pods/resize` (KEP-1287, `podResizeStrategy`).
+pub const SUB_RESIZE: u8 = 1 << 7;
 
 /// Stable identifier of every registered resource (static dispatch key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -255,7 +259,7 @@ macro_rules! def {
 
 // ---- core/v1 ---------------------------------------------------------------
 def!(PODS, Pods, "", "v1", "pods", "pod", "Pod", "PodList", ns = true, prefix = "/registry/pods/",
-    sub = SUB_STATUS | SUB_BINDING | SUB_EVICTION, gen = true, ret = true, cou = false, uu = true, ttl = 0,
+    sub = SUB_STATUS | SUB_BINDING | SUB_EVICTION | SUB_EPHEMERAL | SUB_RESIZE, gen = true, ret = true, cou = false, uu = true, ttl = 0,
     short = ["po"], fields = ["spec.nodeName", "spec.restartPolicy", "spec.schedulerName",
     "spec.serviceAccountName", "spec.hostNetwork", "status.phase", "status.podIP",
     "status.nominatedNodeName"]);

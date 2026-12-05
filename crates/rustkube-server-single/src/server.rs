@@ -1458,7 +1458,78 @@ fn build_kubelet_config(config: &ServerConfig) -> KubeletConfig {
     kcfg.resolv_conf_path.clone_from(&config.resolv_conf);
     kcfg.kubernetes_service_host = Some(config.kubernetes_service_ip().to_string());
     kcfg.kubernetes_service_port = Some(443);
+    kcfg.eviction = config.eviction.clone();
     kcfg
+}
+
+/// Annotation carrying a pod's memory working set (a quantity) for the
+/// **fake** runtime only: it has no cgroups to read, so hermetic gates
+/// state the usage the eviction ranking should see.
+pub const FAKE_MEMORY_USAGE_ANNOTATION: &str = "fake.rustkube.io/memory-working-set";
+
+/// Per-pod usage for the eviction manager.
+fn eviction_pod_usage(
+    cgroup_root: Option<&rustkube_kubelet_rt::PinnedDir>,
+    pod: &rk_api_core::core_v1::Pod,
+) -> Option<rk_kubelet::eviction::PodUsage> {
+    let names = || {
+        let spec = &pod.spec;
+        spec.containers
+            .iter()
+            .flatten()
+            .chain(&spec.init_containers)
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    if let Some(root) = cgroup_root {
+        return rustkube_kubelet_rt::pod_cgroup_usage(root, &pod.metadata.uid, &names());
+    }
+    let raw = pod
+        .metadata
+        .annotations
+        .as_ref()?
+        .get(FAKE_MEMORY_USAGE_ANNOTATION)?;
+    let used = rk_api_meta::Quantity::parse(raw).ok()?.as_bytes_i64()?;
+    let used = u64::try_from(used).ok()?;
+    Some(rk_kubelet::eviction::PodUsage {
+        memory_working_set: used,
+        containers: names().into_iter().map(|n| (n.to_owned(), used)).collect(),
+        ..rk_kubelet::eviction::PodUsage::default()
+    })
+}
+
+/// Installs the host stats source of the eviction manager: `/proc`, the
+/// kubelet root (`nodefs`) and, when it lives on another filesystem, the
+/// image store (`imagefs`); per-pod usage from the pods' own cgroups.
+fn install_eviction_provider(
+    config: &ServerConfig,
+    eviction: &rk_kubelet::eviction::EvictionManager,
+    fake: bool,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+    let node_fs = config.data_dir.join("kubelet");
+    let images = config.data_dir.join("images");
+    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    let image_fs = match (dev(&node_fs), dev(&images)) {
+        (Some(a), Some(b)) if a != b => Some(images),
+        _ => None,
+    };
+    let root = if fake {
+        None
+    } else {
+        config.rt_pod_cgroup_root.clone()
+    };
+    // Without a cgroup root (an externally managed rt) there is no per-pod
+    // usage: pods are then ranked by priority alone, like upstream does
+    // for pods without stats.
+    let annotations = fake;
+    let provider = rk_kubelet::eviction::HostSummaryProvider::new(node_fs, image_fs, move |pod| {
+        if root.is_none() && !annotations {
+            return None;
+        }
+        eviction_pod_usage(root.as_ref(), pod)
+    });
+    eviction.set_provider(Arc::new(provider));
 }
 
 fn build_kubelet(
@@ -1484,6 +1555,7 @@ fn build_kubelet(
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init fake kubelet: {e}")))?;
+            install_eviction_provider(config, kubelet.eviction(), true);
             Ok(KubeletInstance::Fake(
                 kubelet,
                 FakeKubeletHandles {
@@ -1495,6 +1567,13 @@ fn build_kubelet(
             ))
         }
         RuntimeMode::Rt { socket } => {
+            // Allocations, actuated resources and user-namespace ranges
+            // survive a kubelet restart (containers keep running under rt).
+            let checkpoints =
+                rk_kubelet::checkpoint::CheckpointDir::open(&kcfg.root_dir.join("checkpoints"))
+                    .map_err(|e| err_kubelet(format!("open kubelet checkpoint directory: {e}")))?;
+            let mut kcfg = kcfg;
+            kcfg.checkpoints = Some(Arc::new(checkpoints));
             let run_dir = socket
                 .parent()
                 .map_or_else(|| PathBuf::from(DEFAULT_RUN_DIR), Path::to_path_buf);
@@ -1505,6 +1584,9 @@ fn build_kubelet(
                 event_buffer: 1024,
                 pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
                 pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
+                // The managed rt always runs `--isolation full` in the
+                // instance-owned cgroup subtree: leaves can be resized.
+                resource_update: true,
             };
             let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
             let registry = RegistryConfig {
@@ -1534,6 +1616,7 @@ fn build_kubelet(
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init rt kubelet: {e}")))?;
+            install_eviction_provider(config, kubelet.eviction(), false);
             Ok(KubeletInstance::Rt(kubelet))
         }
     }

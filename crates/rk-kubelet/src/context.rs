@@ -230,6 +230,12 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) probes: ProbeManager,
     pub(crate) backoff: Backoff,
     pub(crate) registry: PodRegistry,
+    /// Admission against node allocatable + in-place resize allocations.
+    pub(crate) alloc: crate::allocation::AllocationManager,
+    /// Node-pressure eviction.
+    pub(crate) eviction: crate::eviction::EvictionManager,
+    /// `hostUsers: false` ID ranges.
+    pub(crate) userns: crate::userns::UserNsManager,
     pub(crate) shutdown: watch::Receiver<bool>,
     /// UIDs whose orphaned runtime / volume state is being torn down right
     /// now: a worker for such a UID waits until the reap finished.

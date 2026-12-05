@@ -429,6 +429,20 @@ pub enum Request {
     /// read end]` carrying the raw stdout+stderr bytes from now on (a reader that falls
     /// behind by more than the pipe buffer is detached, never blocking rt).
     Attach(ContainerId),
+    /// In-place resize: rewrite `memory.max` / `cpu.max` of a **running** container's
+    /// own cgroup leaf without restarting it (`0` = unlimited). Nothing outside that
+    /// leaf is touched and `pids.max` is left alone; see
+    /// [`crate::cgroup::update_limits`].
+    UpdateContainerResources {
+        /// Id.
+        id: ContainerId,
+        /// `memory.max` bytes (0 = unlimited).
+        memory_max: u64,
+        /// `cpu.max` quota µs (0 = unlimited).
+        cpu_quota_us: u32,
+        /// `cpu.max` period µs (0 = 100000).
+        cpu_period_us: u32,
+    },
 }
 
 /// rt response.
@@ -818,6 +832,18 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
         Request::Attach(id) => {
             w.u8(16);
             enc_id(w, id);
+        }
+        Request::UpdateContainerResources {
+            id,
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+        } => {
+            w.u8(17);
+            enc_id(w, id);
+            w.u64(*memory_max);
+            w.u32(*cpu_quota_us);
+            w.u32(*cpu_period_us);
         }
     }
 }
@@ -1251,6 +1277,12 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
         14 => Request::Snapshot,
         15 => Request::Reexec,
         16 => Request::Attach(dec_id(r)?),
+        17 => Request::UpdateContainerResources {
+            id: dec_id(r)?,
+            memory_max: r.u64()?,
+            cpu_quota_us: r.u32()?,
+            cpu_period_us: r.u32()?,
+        },
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -1456,6 +1488,14 @@ pub(crate) mod strategies {
             proptest::option::of(pod()).prop_map(Request::ListContainers),
             id().prop_map(Request::ContainerStatus),
             id().prop_map(Request::Attach),
+            (id(), any::<u64>(), any::<u32>(), any::<u32>()).prop_map(|(id, m, q, p)| {
+                Request::UpdateContainerResources {
+                    id,
+                    memory_max: m,
+                    cpu_quota_us: q,
+                    cpu_period_us: p,
+                }
+            }),
             (
                 id(),
                 proptest::collection::vec(".{0,6}", 0..3),

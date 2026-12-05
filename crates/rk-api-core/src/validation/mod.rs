@@ -33,6 +33,7 @@
 
 mod misc;
 mod pod;
+mod pod_subresource;
 mod service;
 
 pub use rk_api_meta::validation::*;
@@ -51,6 +52,12 @@ pub use self::pod::{
     validate_pod_specific_annotations, validate_pod_specific_annotations_with_options,
     validate_pod_template_spec, validate_pod_template_spec_with_options, validate_pod_update,
     validate_probe, validate_resource_requirements, validate_volume_devices, validate_volumes,
+};
+pub use self::pod_subresource::{
+    RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, compute_pod_qos,
+    drop_non_ephemeral_container_updates, drop_non_resize_updates, ephemeral_as_container,
+    get_pod_qos, validate_ephemeral_containers, validate_host_users,
+    validate_pod_ephemeral_containers_update, validate_pod_resize, validate_resize_policy,
 };
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
