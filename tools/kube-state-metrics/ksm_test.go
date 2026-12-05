@@ -142,8 +142,12 @@ func StartKSM(t *testing.T, kubeconfig string) *KSM {
 			mu.Unlock()
 		}
 	}()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	var waitErr error
+	done := make(chan struct{})
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
 	k := &KSM{
 		MetricsURL:   fmt.Sprintf("http://127.0.0.1:%d", port),
 		TelemetryURL: fmt.Sprintf("http://127.0.0.1:%d", tport),
@@ -164,8 +168,9 @@ func StartKSM(t *testing.T, kubeconfig string) *KSM {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		select {
-		case err := <-done:
-			t.Fatalf("kube-state-metrics exited early: %v\nstderr:\n%s", err, k.stderr())
+		case <-done:
+			<-drained
+			t.Fatalf("kube-state-metrics exited early: %v\nstderr:\n%s", waitErr, k.stderr())
 		default:
 		}
 		if code, _ := httpGet(k.MetricsURL + "/healthz"); code == http.StatusOK {
@@ -222,11 +227,16 @@ func (k *KSM) ErrorLines() []string {
 	return out
 }
 
-// missingFamilies lists default collectors with no seeded sample.
+// missingFamilies lists default collectors with no seeded sample for DefaultSeedConfig.
 func missingFamilies(e *Exposition) []string {
+	return missingFamiliesFor(e, DefaultSeedConfig())
+}
+
+// missingFamiliesFor lists default collectors with no seeded sample for `cfg`.
+func missingFamiliesFor(e *Exposition, cfg SeedConfig) []string {
 	have := map[string]bool{}
 	for _, s := range e.Samples {
-		if IsSeeded(s) {
+		if IsSeededFor(s, cfg) {
 			have[e.Family(s)] = true
 		}
 	}
@@ -584,6 +594,9 @@ func TestKubeStateMetrics(t *testing.T) {
 			}
 			continue
 		}
+		if c[0].WatchErrorCode != http.StatusGone && c[0].Status != http.StatusGone {
+			t.Errorf("410-relist: %s expired re-watch did not receive terminal 410 Gone (http=%d, watch_error_code=%d): %+v", r.Name, c[0].Status, c[0].WatchErrorCode, c)
+		}
 		if ok != 1 || failed != 0 {
 			t.Errorf("410-relist: %s: want exactly one clean relist after 410, got %d ok / %d failed: %+v", r.Name, ok, failed, c)
 		}
@@ -616,12 +629,11 @@ func TestKubeStateMetrics(t *testing.T) {
 
 // TestReferenceComparison is the optional comparison hook: with
 // RK_KSM_REFERENCE_KUBECONFIG pointing at a reference (upstream) cluster,
-// the same object set is seeded there (namespace `ksm-e2e` and cluster
-// objects `ksm-*`, removed afterwards; the run refuses to start if they
-// already exist) and the seeded metric families / label-name sets reported
-// by the same kube-state-metrics binary must match the RustKube golden
-// snapshot. Values are not compared: reference-cluster controllers mutate
-// status.
+// the same object set is seeded under a run-unique namespace and cluster
+// prefix (with UID-preconditioned cleanup registered ONLY after each
+// successful CREATE), and the canonical metric values + deterministic label
+// values reported by the same kube-state-metrics binary must match the
+// RustKube golden snapshot.
 func TestReferenceComparison(t *testing.T) {
 	kc := os.Getenv("RK_KSM_REFERENCE_KUBECONFIG")
 	if kc == "" {
@@ -638,25 +650,37 @@ func TestReferenceComparison(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	cs := referenceClientset(t, kc)
-	if _, err := cs.CoreV1().Namespaces().Get(ctx, SeedNamespace, metav1.GetOptions{}); err == nil {
-		t.Fatalf("reference cluster already has namespace %s; refusing to touch it", SeedNamespace)
+	sv, err := cs.Discovery().ServerVersion()
+	if err != nil {
+		t.Fatalf("reference server version: %v", err)
 	}
-	t.Cleanup(func() { CleanupSeed(context.Background(), t, cs) })
-	SeedObjects(ctx, t, cs)
+	t.Logf("reference server: %s (%s)", sv.GitVersion, sv.Platform)
+	if pin := os.Getenv("RK_KSM_REFERENCE_VERSION"); pin != "" && sv.GitVersion != pin {
+		t.Fatalf("reference server is %s, want the pinned %s", sv.GitVersion, pin)
+	}
+	cfg := UniqueSeedConfig(t)
+	if _, err := cs.CoreV1().Namespaces().Get(ctx, cfg.Namespace, metav1.GetOptions{}); err == nil {
+		t.Fatalf("reference cluster already has namespace %s; refusing to touch it", cfg.Namespace)
+	}
+	SeedObjectsWithConfig(ctx, t, cs, cfg, true)
 	k := StartKSM(t, kc)
 	deadline := time.Now().Add(90 * time.Second)
 	var e *Exposition
 	for {
 		e = k.scrape(t, k.MetricsURL)
-		if len(missingFamilies(e)) == 0 || time.Now().After(deadline) {
+		if len(missingFamiliesFor(e, cfg)) == 0 || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(time.Second)
 	}
-	if d := DiffShapes(Shape(ge), Shape(e)); len(d) != 0 {
-		sort.Strings(d)
-		t.Errorf("RustKube vs reference family / label-set differences:\n%s", strings.Join(d, "\n"))
+	if m := missingFamiliesFor(e, cfg); len(m) != 0 {
+		t.Fatalf("reference cluster missing seeded families for collectors %v", m)
 	}
+	if d := CompareReference(ge, e, cfg); len(d) != 0 {
+		sort.Strings(d)
+		t.Errorf("RustKube vs reference canonical metric differences (%d):\n%s", len(d), strings.Join(d, "\n"))
+	}
+	t.Logf("reference comparison passed (%d collectors, run namespace=%s, prefix=%s)", len(DefaultResources), cfg.Namespace, cfg.Prefix)
 }
 
 func referenceClientset(t *testing.T, kubeconfig string) *kubernetes.Clientset {
@@ -670,29 +694,4 @@ func referenceClientset(t *testing.T, kubeconfig string) *kubernetes.Clientset {
 		t.Fatalf("reference clientset: %v", err)
 	}
 	return cs
-}
-
-// CleanupSeed deletes everything SeedObjects created (best effort).
-func CleanupSeed(ctx context.Context, t *testing.T, cs kubernetes.Interface) {
-	t.Helper()
-	del := metav1.DeleteOptions{}
-	errs := []error{
-		cs.CoreV1().Namespaces().Delete(ctx, SeedNamespace, del),
-		cs.CoreV1().Nodes().Delete(ctx, "ksm-node-1", del),
-		cs.CoreV1().PersistentVolumes().Delete(ctx, "ksm-pv-1", del),
-		cs.StorageV1().StorageClasses().Delete(ctx, "ksm-fast", del),
-		cs.StorageV1().VolumeAttachments().Delete(ctx, "ksm-va-1", del),
-		cs.CertificatesV1().CertificateSigningRequests().Delete(ctx, "ksm-csr-1", del),
-		cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, "ksm-vwc", del),
-		cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, "ksm-mwc", del),
-		cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, "ksm-vapb", del),
-		cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, "ksm-vap", del),
-		cs.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Delete(ctx, "ksm-mapb", del),
-		cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Delete(ctx, "ksm-map", del),
-	}
-	for _, err := range errs {
-		if err != nil {
-			t.Logf("cleanup: %v", err)
-		}
-	}
 }

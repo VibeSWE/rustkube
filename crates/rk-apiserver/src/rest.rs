@@ -125,6 +125,8 @@ pub struct WatchOut {
     pub resource_version: String,
     /// `k8s.io/initial-events-end` bookmark.
     pub initial_events_end: bool,
+    /// Terminal `Status.code` when `event == EventType::Error` (`0` otherwise).
+    pub error_code: u16,
 }
 
 /// Type-erased, encoded watch stream (one allocation per watch).
@@ -606,6 +608,7 @@ fn encode_event<M: Message>(
                 body,
                 resource_version: rv,
                 initial_events_end: end,
+                error_code: 0,
             }
         }
         Err(e) => WatchOut {
@@ -613,6 +616,7 @@ fn encode_event<M: Message>(
             body: encode_msg(e.status(), WireFormat::Json, false).unwrap_or_default(),
             resource_version: String::new(),
             initial_events_end: false,
+            error_code: e.code(),
         },
     }
 }
@@ -623,6 +627,7 @@ pub(crate) fn error_out(e: &ApiError) -> WatchOut {
         body: encode_msg(e.status(), WireFormat::Json, false).unwrap_or_default(),
         resource_version: String::new(),
         initial_events_end: false,
+        error_code: e.code(),
     }
 }
 
@@ -675,6 +680,7 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                     body,
                     resource_version: rv,
                     initial_events_end: end,
+                    error_code: 0,
                 }
             }
         }
@@ -693,7 +699,10 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                 self.encode_obj(EventType::Bookmark, &b, true, initial_events_end)
             }
             WatchItem::Error(s) => {
-                encode_event(EventType::Error, &*s, String::new(), false, self.format)
+                let mut out =
+                    encode_event(EventType::Error, &*s, String::new(), false, self.format);
+                out.error_code = u16::try_from(s.code).unwrap_or(0);
+                out
             }
         }
     }
@@ -727,6 +736,9 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
             Poll::Ready(None) => return None,
             Poll::Pending => {}
         }
+        if !self.inner.bookmarks_allowed() {
+            return None;
+        }
         self.inner.observe_progress(progress);
         self.progress_bookmark()
     }
@@ -741,6 +753,7 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
     let sub_ok = match info.subresource {
         "" => true,
         "status" => def.has(registry::SUB_STATUS),
+        "approval" => def.has(registry::SUB_APPROVAL),
         "scale" => def.has(registry::SUB_SCALE),
         "binding" => def.has(registry::SUB_BINDING),
         "eviction" => def.has(registry::SUB_EVICTION),
@@ -1354,7 +1367,7 @@ where
     async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
         let ns = scope_ns::<K>(c.ns);
         match (c.verb, c.info.subresource) {
-            (Verb::Get, "" | "status") => self.get_reply::<K>(c, ns).await,
+            (Verb::Get, "" | "status" | "approval") => self.get_reply::<K>(c, ns).await,
             (Verb::Get, "scale") => self.get_scale_reply::<K>(c, ns).await,
             (Verb::List, "") => self.list_reply::<K>(c, ns).await,
             (Verb::Watch, "") => self.watch_reply::<K>(c, ns),
@@ -1363,11 +1376,11 @@ where
             (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
                 Box::pin(self.sa_token_reply(c, ns)).await
             }
-            (Verb::Update, "" | "status" | "finalize") => {
+            (Verb::Update, "" | "status" | "finalize" | "approval") => {
                 Box::pin(self.update_reply::<K>(c, ns)).await
             }
             (Verb::Update, "scale") => Box::pin(self.put_scale_reply::<K>(c, ns)).await,
-            (Verb::Patch, "" | "status") => self.patch_reply::<K>(c, ns).await,
+            (Verb::Patch, "" | "status" | "approval") => self.patch_reply::<K>(c, ns).await,
             (Verb::Patch, "scale") => Box::pin(self.patch_scale_reply::<K>(c, ns)).await,
             (Verb::Delete, "") => Box::pin(self.delete_reply::<K>(c, ns)).await,
             (Verb::DeleteCollection, "") => {
@@ -1691,6 +1704,7 @@ where
         let mode = match c.info.subresource {
             "status" => UpdateMode::Status,
             "finalize" => UpdateMode::Finalize,
+            "approval" => UpdateMode::Approval,
             _ => UpdateMode::Main,
         };
         let (out, created) = self
@@ -1704,10 +1718,10 @@ where
         Self::validate_table_opts(c, n)?;
         let kind = patch_kind(c.req.content_type)?;
         check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
-        let mode = if c.info.subresource == "status" {
-            UpdateMode::Status
-        } else {
-            UpdateMode::Main
+        let mode = match c.info.subresource {
+            "status" => UpdateMode::Status,
+            "approval" => UpdateMode::Approval,
+            _ => UpdateMode::Main,
         };
         match kind {
             Some(kind) => Box::pin(self.merge_patch_reply::<K>(c, ns, n, kind, mode)).await,

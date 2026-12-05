@@ -390,6 +390,19 @@ impl SingleNodeServer {
             }
         }
 
+        // 4c. Install every persisted `admissionregistration.k8s.io/v1`
+        //     configuration (webhooks, validating / mutating admission
+        //     policies and bindings) into the external pipeline BEFORE any
+        //     HTTPS accept, so a stored policy is enforced from the very
+        //     first request after a restart. Fail closed: a server that
+        //     cannot read its admission configuration does not start.
+        if let Err(e) = Box::pin(pipeline.sync_admission_from_store()).await {
+            shutdown_store(store).await;
+            return Err(crate::error::err_storage(format!(
+                "load persisted admission configurations: {e}"
+            )));
+        }
+
         // 5. Reserve TCP listener sockets to discover ephemeral ports WITHOUT accepting yet.
         let (api_listener, actual_addr) = match bind_tcp_listener(config.bind_addr).await {
             Ok(v) => v,

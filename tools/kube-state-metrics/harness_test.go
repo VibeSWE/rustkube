@@ -166,7 +166,8 @@ func StartHarness(t *testing.T, bookmarkMs int) *HarnessServer {
 		done:       done,
 	}
 	t.Cleanup(func() {
-		resp, err := http.Post(srv.AdminURL+"/shutdown", "application/json", nil)
+		shutdownClient := &http.Client{Timeout: 5 * time.Second}
+		resp, err := shutdownClient.Post(srv.AdminURL+"/shutdown", "application/json", nil)
 		if err != nil {
 			t.Errorf("harness POST /shutdown failed: %v", err)
 		} else {
@@ -217,7 +218,8 @@ func (s *HarnessServer) admin(t *testing.T, method, path string, out any) {
 	if err != nil {
 		t.Fatalf("build %s %s: %v", method, path, err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)
 	}
@@ -247,9 +249,10 @@ func (s *HarnessServer) CompactAndEndWatches(t *testing.T) AdminResult {
 
 // ObservedRequest mirrors one entry of `GET <admin_url>/requests`.
 type ObservedRequest struct {
-	Method string `json:"method"`
-	Target string `json:"target"`
-	Status int    `json:"status"`
+	Method         string `json:"method"`
+	Target         string `json:"target"`
+	Status         int    `json:"status"`
+	WatchErrorCode int    `json:"watch_error_code"`
 }
 
 // Requests returns the apiserver request log snapshot.
@@ -280,6 +283,9 @@ type CollectionCall struct {
 	// ResourceVersion is the `resourceVersion` query parameter.
 	ResourceVersion string
 	Status          int
+	// WatchErrorCode is the terminal in-stream `Status.code` (e.g. 410) when
+	// a watch ended with an ERROR event (`0` otherwise).
+	WatchErrorCode int
 }
 
 // ClassifyRequest returns the collection call `r` represents, if any.
@@ -310,6 +316,7 @@ func ClassifyRequest(r ObservedRequest) (CollectionCall, bool) {
 		SendInitialEvents: q.Get("sendInitialEvents") == "true",
 		ResourceVersion:   q.Get("resourceVersion"),
 		Status:            r.Status,
+		WatchErrorCode:    r.WatchErrorCode,
 	}, true
 }
 

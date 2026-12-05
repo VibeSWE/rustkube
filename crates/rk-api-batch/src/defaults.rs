@@ -35,8 +35,23 @@ fn apply_defaults_pod_failure_policy(p: &mut PodFailurePolicy) {
     }
 }
 
-/// `SetDefaults_Job` on a `JobSpec` (shared by `Job` and the CronJob
-/// `jobTemplate`), then the pod-template defaults.
+/// Nested `JobSpec` defaults shared by standalone `Job`s and `CronJob`
+/// `spec.jobTemplate.spec`: `PodFailurePolicyOnPodConditionsPattern.status`
+/// and the pod-template defaults.
+///
+/// Standalone Job fields (`completions`, `parallelism`, `backoffLimit`,
+/// `manualSelector`, `completionMode`, `suspend`, `podReplacementPolicy`)
+/// belong strictly to `SetDefaults_Job` (`root: Job`), NOT `CronJob`
+/// `jobTemplate`.
+pub fn apply_defaults_job_template_spec(spec: &mut JobSpec) {
+    if let Some(p) = spec.pod_failure_policy.as_deref_mut() {
+        apply_defaults_pod_failure_policy(p);
+    }
+    apply_defaults_pod_template_spec(&mut spec.template);
+}
+
+/// `SetDefaults_Job` on a standalone `Job`'s `JobSpec`, then the nested
+/// failure-policy and pod-template defaults.
 pub fn apply_defaults_job_spec(spec: &mut JobSpec) {
     // A non-parallel job may leave both unset: both default to 1.
     if spec.completions.is_none() && spec.parallelism.is_none() {
@@ -51,11 +66,9 @@ pub fn apply_defaults_job_spec(spec: &mut JobSpec) {
             DEFAULT_BACKOFF_LIMIT
         });
     }
+    set_if_none(&mut spec.manual_selector, false);
     set_if_none(&mut spec.completion_mode, "NonIndexed".to_owned());
     set_if_none(&mut spec.suspend, false);
-    if let Some(p) = spec.pod_failure_policy.as_deref_mut() {
-        apply_defaults_pod_failure_policy(p);
-    }
     if spec.pod_replacement_policy.is_none() {
         let policy = if spec.pod_failure_policy.is_some() {
             "Failed"
@@ -64,13 +77,13 @@ pub fn apply_defaults_job_spec(spec: &mut JobSpec) {
         };
         spec.pod_replacement_policy = Some(policy.to_owned());
     }
-    apply_defaults_pod_template_spec(&mut spec.template);
+    apply_defaults_job_template_spec(spec);
 }
 
 /// `SetDefaults_Job`: completions / parallelism, `backoffLimit`,
-/// `completionMode: NonIndexed`, `suspend: false`, `podReplacementPolicy`,
-/// object labels copied from the pod template when the Job has none; then
-/// the pod-template defaults.
+/// `manualSelector: false`, `completionMode: NonIndexed`, `suspend: false`,
+/// `podReplacementPolicy`, object labels copied from the pod template when
+/// the Job has none; then the nested failure-policy and pod-template defaults.
 pub fn apply_defaults_job(job: &mut Job) {
     let template_labels = job.spec.template.metadata.labels.as_ref();
     if job
@@ -87,7 +100,9 @@ pub fn apply_defaults_job(job: &mut Job) {
 }
 
 /// `SetDefaults_CronJob`: `concurrencyPolicy: Allow`, `suspend: false`,
-/// history limits `3` / `1`; then the `jobTemplate` Job defaults.
+/// history limits `3` / `1`; then only nested failure-policy and pod-template
+/// defaults on `spec.jobTemplate.spec` (standalone Job defaults are applied
+/// when the CronJob controller creates a Job).
 pub fn apply_defaults_cron_job(cj: &mut CronJob) {
     let spec = &mut cj.spec;
     if spec.concurrency_policy.is_empty() {
@@ -102,7 +117,7 @@ pub fn apply_defaults_cron_job(cj: &mut CronJob) {
         &mut spec.failed_jobs_history_limit,
         DEFAULT_FAILED_JOBS_HISTORY_LIMIT,
     );
-    apply_defaults_job_spec(&mut spec.job_template.spec);
+    apply_defaults_job_template_spec(&mut spec.job_template.spec);
 }
 
 #[cfg(test)]
@@ -118,6 +133,7 @@ mod tests {
         let s = &job.spec;
         assert_eq!((s.completions, s.parallelism), (Some(1), Some(1)));
         assert_eq!(s.backoff_limit, Some(DEFAULT_BACKOFF_LIMIT));
+        assert_eq!(s.manual_selector, Some(false));
         assert_eq!(s.completion_mode.as_deref(), Some("NonIndexed"));
         assert_eq!(s.suspend, Some(false));
         assert_eq!(
@@ -149,6 +165,7 @@ mod tests {
         let s = &job.spec;
         assert_eq!((s.completions, s.parallelism), (Some(5), Some(1)));
         assert_eq!(s.backoff_limit, Some(i32::MAX));
+        assert_eq!(s.manual_selector, Some(false));
         assert_eq!(s.pod_replacement_policy.as_deref(), Some("Failed"));
         let status = s
             .pod_failure_policy
@@ -163,13 +180,41 @@ mod tests {
     #[test]
     fn cron_job_defaults_match_upstream() {
         let mut cj = CronJob::default();
+        cj.spec.job_template.spec.pod_failure_policy = Some(Box::new(PodFailurePolicy {
+            rules: Some(vec![PodFailurePolicyRule {
+                action: "FailJob".to_owned(),
+                on_pod_conditions: vec![PodFailurePolicyOnPodConditionsPattern {
+                    type_: "DisruptionTarget".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }]),
+        }));
         apply_defaults_cron_job(&mut cj);
         let s = &cj.spec;
         assert_eq!(s.concurrency_policy, "Allow");
         assert_eq!(s.suspend, Some(false));
         assert_eq!(s.successful_jobs_history_limit, Some(3));
         assert_eq!(s.failed_jobs_history_limit, Some(1));
-        assert_eq!(s.job_template.spec.backoff_limit, Some(6));
+        // Standalone Job defaults must NOT be injected into CronJob jobTemplate.
+        let jt = &s.job_template.spec;
+        assert_eq!(jt.completions, None);
+        assert_eq!(jt.parallelism, None);
+        assert_eq!(jt.backoff_limit, None);
+        assert_eq!(jt.manual_selector, None);
+        assert_eq!(jt.completion_mode, None);
+        assert_eq!(jt.suspend, None);
+        assert_eq!(jt.pod_replacement_policy, None);
+        // Nested pod failure policy & pod template defaults ARE applied.
+        let status = jt
+            .pod_failure_policy
+            .as_ref()
+            .and_then(|p| p.rules.as_ref())
+            .and_then(|r| r.first())
+            .and_then(|r| r.on_pod_conditions.first())
+            .map(|p| p.status.as_str());
+        assert_eq!(status, Some("True"));
+        assert_eq!(jt.template.spec.dns_policy, "ClusterFirst");
         let once = cj.clone();
         apply_defaults_cron_job(&mut cj);
         assert_eq!(cj, once, "idempotent");

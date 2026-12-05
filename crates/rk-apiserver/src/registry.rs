@@ -21,6 +21,8 @@ pub const SUB_BINDING: u8 = 1 << 2;
 pub const SUB_EVICTION: u8 = 1 << 3;
 /// `namespaces/finalize`.
 pub const SUB_FINALIZE: u8 = 1 << 4;
+/// `certificatesigningrequests/approval`.
+pub const SUB_APPROVAL: u8 = 1 << 5;
 
 /// Stable identifier of every registered resource (static dispatch key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +87,24 @@ pub enum ResourceId {
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
+
+impl ResourceId {
+    /// Whether this resource is one of the six `admissionregistration.k8s.io/v1`
+    /// dynamic admission configuration resources whose REST writes synchronize
+    /// into [`crate::webhook::AdmissionHooks`].
+    #[must_use]
+    pub const fn is_admission_config(self) -> bool {
+        matches!(
+            self,
+            Self::MutatingWebhookConfigurations
+                | Self::ValidatingWebhookConfigurations
+                | Self::ValidatingAdmissionPolicies
+                | Self::ValidatingAdmissionPolicyBindings
+                | Self::MutatingAdmissionPolicies
+                | Self::MutatingAdmissionPolicyBindings
+        )
+    }
+}
 
 /// Static description of one served resource.
 #[derive(Debug)]
@@ -398,7 +418,7 @@ def!(PODDISRUPTIONBUDGETS, PodDisruptionBudgets, "policy", "v1", "poddisruptionb
 def!(HORIZONTALPODAUTOSCALERS, HorizontalPodAutoscalers, "autoscaling", "v1",
     "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
     "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+    sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
 
 // ---- scheduling.k8s.io/v1 ----------------------------------------------------
 def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclasses",
@@ -418,15 +438,15 @@ def!(CRONJOBS, CronJobs, "batch", "v1", "cronjobs", "cronjob", "CronJob", "CronJ
 def!(HORIZONTALPODAUTOSCALERS_V2, HorizontalPodAutoscalersV2, "autoscaling", "v2",
     "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
     "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"],
+    sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"],
     fields = []);
 
 // ---- certificates.k8s.io/v1 --------------------------------------------------
 def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.io", "v1",
     "certificatesigningrequests", "certificatesigningrequest", "CertificateSigningRequest",
     "CertificateSigningRequestList", ns = false,
-    prefix = "/registry/certificatesigningrequests/", sub = SUB_STATUS, gen = false, ret = false,
-    cou = false, uu = true, ttl = 0, short = ["csr"], fields = ["spec.signerName"]);
+    prefix = "/registry/certificatesigningrequests/", sub = SUB_STATUS | SUB_APPROVAL, gen = false,
+    ret = false, cou = false, uu = true, ttl = 0, short = ["csr"], fields = ["spec.signerName"]);
 
 // ---- storage.k8s.io/v1 -------------------------------------------------------
 def!(STORAGECLASSES, StorageClasses, "storage.k8s.io", "v1", "storageclasses", "storageclass",
@@ -438,9 +458,8 @@ def!(VOLUMEATTACHMENTS, VolumeAttachments, "storage.k8s.io", "v1", "volumeattach
     cou = false, uu = true, ttl = 0, short = [], fields = []);
 
 // ---- admissionregistration.k8s.io/v1 -------------------------------------------
-// REST storage only: enforcement still comes from the configurations
-// installed programmatically (`ApiPipeline::set_*_configurations`, see
-// `crate::webhook`).
+// REST storage synchronized automatically into live dynamic admission hooks
+// (`crate::webhook::AdmissionHooks`) on every non-dry-run mutation.
 def!(MUTATINGWEBHOOKCONFIGURATIONS, MutatingWebhookConfigurations,
     "admissionregistration.k8s.io", "v1", "mutatingwebhookconfigurations",
     "mutatingwebhookconfiguration", "MutatingWebhookConfiguration",

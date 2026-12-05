@@ -254,6 +254,11 @@ pub struct ObservedRequest {
 /// [`ApiServer`].
 pub type RequestObserver = Arc<dyn Fn(&ObservedRequest) + Send + Sync>;
 
+/// Callback invoked when a watch stream emits a terminal `ERROR` event
+/// carrying a non-zero Kubernetes `Status.code` (e.g. `410` on watch
+/// compaction expiry). Receives `(request_target, status_code)`.
+pub type WatchErrorObserver = Arc<dyn Fn(&str, u16) + Send + Sync>;
+
 struct Shared<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
@@ -261,6 +266,7 @@ struct Shared<S: KvStore> {
     node_proxy: Option<Arc<NodeProxy>>,
     bookmark_interval: Duration,
     observer: Option<RequestObserver>,
+    watch_error_observer: Option<WatchErrorObserver>,
     body_read_timeout: Duration,
     /// `Some(drain deadline)` once shutdown started.
     stop: watch::Receiver<Option<Instant>>,
@@ -277,6 +283,7 @@ pub struct ApiServer<S: KvStore> {
     tls: Option<Arc<rustls::ServerConfig>>,
     bookmark_interval: Duration,
     observer: Option<RequestObserver>,
+    watch_error_observer: Option<WatchErrorObserver>,
     body_read_timeout: Duration,
 }
 
@@ -366,6 +373,7 @@ where
             tls: None,
             bookmark_interval: BOOKMARK_INTERVAL,
             observer: None,
+            watch_error_observer: None,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         }
     }
@@ -425,6 +433,17 @@ where
         self
     }
 
+    /// Installs an optional observer called whenever a watch stream emits a
+    /// terminal `ERROR` event carrying a Kubernetes `Status.code` (e.g. `410`).
+    #[must_use]
+    pub fn with_watch_error_observer(
+        mut self,
+        observer: impl Fn(&str, u16) + Send + Sync + 'static,
+    ) -> Self {
+        self.watch_error_observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Request body read timeout (`408 Request Timeout`).
     #[must_use]
     pub const fn with_body_read_timeout(mut self, d: Duration) -> Self {
@@ -456,6 +475,7 @@ where
             node_proxy: self.node_proxy,
             bookmark_interval: self.bookmark_interval,
             observer: self.observer,
+            watch_error_observer: self.watch_error_observer,
             body_read_timeout: self.body_read_timeout,
             stop: stop_rx,
             watch_epoch: epoch_rx,
@@ -1032,7 +1052,7 @@ where
             permit.write_http_headers(resp.headers_mut());
             resp
         }
-        RestReply::Watch(w) => stream_watch(w, shared, permit),
+        RestReply::Watch(w) => stream_watch(w, shared, permit, meta.target),
     };
     (resp, dry_run)
 }
@@ -1098,6 +1118,7 @@ fn stream_watch<S: KvStore>(
     w: WatchResponse,
     shared: &Shared<S>,
     permit: Permit,
+    target: &str,
 ) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let mut resp = watch_headers(w.content_type, &w.warnings, ResBody::Stream(rx));
@@ -1109,14 +1130,24 @@ fn stream_watch<S: KvStore>(
         Some(permit)
     };
     let pipeline = Arc::clone(&shared.pipeline);
+    // Mark the current `WatchCloser` epoch synchronously BEFORE spawning `pump`
+    // so an `end_watches()` call racing between `stream_watch` returning and
+    // the spawned task's first poll is never missed.
+    let mut watch_epoch = shared.watch_epoch.clone();
+    watch_epoch.borrow_and_update();
+    let watch_err_obs = shared
+        .watch_error_observer
+        .as_ref()
+        .map(|obs| (Arc::clone(obs), target.to_owned()));
     tokio::spawn(pump(
         w,
         tx,
         move || pipeline.store().watch_progress_revision(),
         shared.bookmark_interval,
         shared.stop.clone(),
-        shared.watch_epoch.clone(),
+        watch_epoch,
         init_permit,
+        watch_err_obs,
     ));
     resp
 }
@@ -1167,6 +1198,7 @@ enum Step {
 /// finishes, checked before every live frame's send so a stalled live event
 /// never keeps the seat) and is released automatically if the stream
 /// terminates early.
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
@@ -1175,9 +1207,8 @@ async fn pump(
     mut stop: watch::Receiver<Option<Instant>>,
     mut epoch: watch::Receiver<u64>,
     mut init_permit: Option<Permit>,
+    watch_err_obs: Option<(WatchErrorObserver, String)>,
 ) {
-    // Only epochs bumped after this watch started end it.
-    epoch.borrow_and_update();
     let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
@@ -1211,6 +1242,11 @@ async fn pump(
             Step::Event(None) | Step::Stop => break,
         };
         let terminal = ev.event == EventType::Error;
+        if terminal && ev.error_code != 0 {
+            if let Some((obs, target)) = &watch_err_obs {
+                obs(target, ev.error_code);
+            }
+        }
         let initial_end = ev.initial_events_end;
         // R5 P1-2: a single poll may consume a *hidden* initial-events-end
         // bookmark and return the first live event; the snapshot is then
@@ -1231,6 +1267,7 @@ async fn pump(
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
             () = &mut deadline => false,
             _ = stopped(&mut stop) => false,
+            Ok(()) = epoch.changed() => false,
         };
         if !sent || terminal {
             break;

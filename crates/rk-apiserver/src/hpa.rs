@@ -399,6 +399,105 @@ fn status_from_v1(m: &Value) -> Value {
     obj([("type", Some(&s(ty))), (key, Some(&body))])
 }
 
+// ---- behavior JSON conversion (v2 camelCase <-> upstream internal PascalCase)
+
+fn policy_to_v1(p: &Value) -> Value {
+    obj([
+        ("Type", p.get("type")),
+        ("Value", p.get("value")),
+        ("PeriodSeconds", p.get("periodSeconds")),
+    ])
+}
+
+fn rules_to_v1(r: &Value) -> Value {
+    let policies = r
+        .get("policies")
+        .and_then(Value::as_array)
+        .map(|arr| Value::Array(arr.iter().map(policy_to_v1).collect()));
+    obj([
+        (
+            "StabilizationWindowSeconds",
+            r.get("stabilizationWindowSeconds"),
+        ),
+        ("SelectPolicy", r.get("selectPolicy")),
+        ("Policies", policies.as_ref()),
+        ("Tolerance", r.get("tolerance")),
+    ])
+}
+
+/// Converts `autoscaling/v2` `HorizontalPodAutoscalerBehavior` JSON into the
+/// upstream internal Go PascalCase JSON written to [`BEHAVIOR_ANNOTATION`].
+fn behavior_to_v1(b: &Value) -> Value {
+    let up = b.get("scaleUp").filter(|v| !v.is_null()).map(rules_to_v1);
+    let down = b.get("scaleDown").filter(|v| !v.is_null()).map(rules_to_v1);
+    obj([("ScaleUp", up.as_ref()), ("ScaleDown", down.as_ref())])
+}
+
+fn either<'a>(v: &'a Value, pascal: &str, camel: &str) -> Option<&'a Value> {
+    v.get(pascal).or_else(|| v.get(camel))
+}
+
+fn policy_from_v1(p: &Value) -> Option<Value> {
+    if !p.is_object() {
+        return None;
+    }
+    Some(obj([
+        ("type", either(p, "Type", "type")),
+        ("value", either(p, "Value", "value")),
+        ("periodSeconds", either(p, "PeriodSeconds", "periodSeconds")),
+    ]))
+}
+
+fn rules_from_v1(r: &Value) -> Option<Value> {
+    if !r.is_object() {
+        return None;
+    }
+    let policies = match either(r, "Policies", "policies").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let arr = v.as_array()?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(policy_from_v1(item)?);
+            }
+            Some(Value::Array(out))
+        }
+        None => None,
+    };
+    Some(obj([
+        (
+            "stabilizationWindowSeconds",
+            either(
+                r,
+                "StabilizationWindowSeconds",
+                "stabilizationWindowSeconds",
+            ),
+        ),
+        ("selectPolicy", either(r, "SelectPolicy", "selectPolicy")),
+        ("policies", policies.as_ref()),
+        ("tolerance", either(r, "Tolerance", "tolerance")),
+    ]))
+}
+
+/// Normalizes [`BEHAVIOR_ANNOTATION`] JSON from upstream internal Go
+/// PascalCase (or v2 camelCase) into `autoscaling/v2` camelCase JSON.
+fn behavior_from_v1(v: &Value) -> Option<Value> {
+    if !v.is_object() {
+        return None;
+    }
+    let up = match either(v, "ScaleUp", "scaleUp").filter(|x| !x.is_null()) {
+        Some(r) => Some(rules_from_v1(r)?),
+        None => None,
+    };
+    let down = match either(v, "ScaleDown", "scaleDown").filter(|x| !x.is_null()) {
+        Some(r) => Some(rules_from_v1(r)?),
+        None => None,
+    };
+    Some(obj([
+        ("scaleUp", up.as_ref()),
+        ("scaleDown", down.as_ref()),
+    ]))
+}
+
 // ---- object conversion ------------------------------------------------------
 
 fn put_json(ann: &mut BTreeMap<String, String>, key: &str, v: &Value) {
@@ -414,17 +513,17 @@ pub fn v2_to_v1(hpa: &HpaV2) -> HpaV1 {
     let mut metadata = hpa.metadata.clone();
     let mut ann = metadata.annotations.take().unwrap_or_default();
     let spec = &hpa.spec;
-    let target_cpu = spec
-        .metrics
-        .iter()
-        .find(|m| m.type_ == "Resource" && m.resource.as_deref().is_some_and(|r| r.name == "cpu"))
+    let cpu_idx = spec.metrics.iter().position(is_cpu_utilization);
+    let target_cpu = cpu_idx
+        .and_then(|i| spec.metrics.get(i))
         .and_then(|m| m.resource.as_deref())
         .and_then(|r| r.target.average_utilization);
     let other: Vec<Value> = spec
         .metrics
         .iter()
-        .filter(|m| !is_cpu_utilization(m))
-        .filter_map(to_value)
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != cpu_idx)
+        .filter_map(|(_, m)| to_value(m))
         .map(|v| spec_to_v1(&v))
         .collect();
     if !other.is_empty() {
@@ -440,22 +539,10 @@ pub fn v2_to_v1(hpa: &HpaV2) -> HpaV1 {
         put_json(&mut ann, METRIC_STATUSES_ANNOTATION, &Value::Array(all));
     }
     if let Some(b) = spec.behavior.as_deref().and_then(to_value) {
-        put_json(&mut ann, BEHAVIOR_ANNOTATION, &b);
+        put_json(&mut ann, BEHAVIOR_ANNOTATION, &behavior_to_v1(&b));
     }
     if !hpa.status.conditions.is_empty() {
-        let conds: Vec<Value> = hpa
-            .status
-            .conditions
-            .iter()
-            .filter_map(to_value)
-            .map(|mut c| {
-                // `autoscaling/v1` conditions have no `observedGeneration`.
-                if let Some(m) = c.as_object_mut() {
-                    m.remove("observedGeneration");
-                }
-                c
-            })
-            .collect();
+        let conds: Vec<Value> = hpa.status.conditions.iter().filter_map(to_value).collect();
         put_json(&mut ann, CONDITIONS_ANNOTATION, &Value::Array(conds));
     }
     metadata.annotations = (!ann.is_empty()).then_some(ann);
@@ -463,8 +550,8 @@ pub fn v2_to_v1(hpa: &HpaV2) -> HpaV1 {
         .iter()
         .filter(|m| m.type_ == "Resource")
         .filter_map(|m| m.resource.as_deref())
-        .find(|r| r.name == "cpu")
-        .and_then(|r| r.current.average_utilization);
+        .filter(|r| r.name == "cpu")
+        .find_map(|r| r.current.average_utilization);
     HpaV1 {
         type_meta: TypeMeta::new(rk_api_autoscaling::API_VERSION, "HorizontalPodAutoscaler"),
         metadata,
@@ -557,6 +644,7 @@ pub fn v1_to_v2(hpa: &HpaV1) -> HpaV2 {
     let behavior = ann
         .get(BEHAVIOR_ANNOTATION)
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| behavior_from_v1(&v))
         .and_then(|v| from_value::<v2::HorizontalPodAutoscalerBehavior>(&v));
     if behavior.is_some() {
         ann.remove(BEHAVIOR_ANNOTATION);
@@ -800,5 +888,141 @@ mod tests {
         let mut raw2 = Vec::new();
         rk_wire::encode_protobuf(&v2, &mut raw2).unwrap();
         assert_eq!(decode_v2(&raw2, &opts).unwrap(), v2);
+    }
+
+    #[test]
+    fn condition_observed_generation_survives_v1_round_trip() {
+        let mut v2 = rich_v2();
+        v2.status.conditions[0].observed_generation = Some(7);
+        let v1 = v2_to_v1(&v2);
+        let ann = v1.metadata.annotations.as_ref().unwrap();
+        let conds: Value = serde_json::from_str(&ann[CONDITIONS_ANNOTATION]).unwrap();
+        assert_eq!(conds[0]["observedGeneration"], 7);
+        let back = v1_to_v2(&v1);
+        assert_eq!(back.status.conditions[0].observed_generation, Some(7));
+    }
+
+    #[test]
+    fn cpu_average_value_before_average_utilization_preserves_both() {
+        let mut v2 = rich_v2();
+        v2.spec.metrics = vec![
+            MetricSpec {
+                type_: "Resource".to_owned(),
+                resource: Some(Box::new(v2::ResourceMetricSource {
+                    name: "cpu".to_owned(),
+                    target: v2::MetricTarget {
+                        type_: "AverageValue".to_owned(),
+                        average_value: Some(q("500m")),
+                        ..v2::MetricTarget::default()
+                    },
+                })),
+                ..MetricSpec::default()
+            },
+            cpu_metric_spec(75),
+        ];
+        v2.status.current_metrics = Some(vec![
+            MetricStatus {
+                type_: "Resource".to_owned(),
+                resource: Some(Box::new(v2::ResourceMetricStatus {
+                    name: "cpu".to_owned(),
+                    current: v2::MetricValueStatus {
+                        average_value: Some(q("250m")),
+                        ..v2::MetricValueStatus::default()
+                    },
+                })),
+                ..MetricStatus::default()
+            },
+            cpu_metric_status(62),
+        ]);
+        let v1 = v2_to_v1(&v2);
+        assert_eq!(v1.spec.target_cpu_utilization_percentage, Some(75));
+        assert_eq!(v1.status.current_cpu_utilization_percentage, Some(62));
+        let back = v1_to_v2(&v1);
+        assert_eq!(back.spec.metrics, v2.spec.metrics);
+        assert_eq!(back.status.current_metrics, v2.status.current_metrics);
+    }
+
+    #[test]
+    fn behavior_annotation_accepts_upstream_pascal_case_and_camel_case() {
+        let v2 = rich_v2();
+        let v1 = v2_to_v1(&v2);
+        let ann = v1.metadata.annotations.as_ref().unwrap();
+        let wire: Value = serde_json::from_str(&ann[BEHAVIOR_ANNOTATION]).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "ScaleDown": {
+                    "StabilizationWindowSeconds": 120,
+                    "SelectPolicy": "Min",
+                    "Policies": [{"Type": "Pods", "Value": 1, "PeriodSeconds": 60}]
+                }
+            })
+        );
+        // Round-trip upstream PascalCase (including ScaleUp + ScaleDown).
+        let mut v1_pascal = HpaV1::default();
+        v1_pascal.spec.max_replicas = 5;
+        v1_pascal.metadata.annotations = Some(
+            [(
+                BEHAVIOR_ANNOTATION.to_owned(),
+                serde_json::json!({
+                    "ScaleUp": {
+                        "StabilizationWindowSeconds": 30,
+                        "SelectPolicy": "Max",
+                        "Policies": [{"Type": "Percent", "Value": 100, "PeriodSeconds": 15}]
+                    },
+                    "ScaleDown": {
+                        "StabilizationWindowSeconds": 120,
+                        "SelectPolicy": "Min",
+                        "Policies": [{"Type": "Pods", "Value": 2, "PeriodSeconds": 60}]
+                    }
+                })
+                .to_string(),
+            )]
+            .into(),
+        );
+        let decoded = v1_to_v2(&v1_pascal);
+        let b = decoded.spec.behavior.as_deref().expect("behavior decoded");
+        let up = b.scale_up.as_deref().expect("scaleUp");
+        assert_eq!(up.stabilization_window_seconds, Some(30));
+        assert_eq!(up.select_policy.as_deref(), Some("Max"));
+        assert_eq!(up.policies.len(), 1);
+        assert_eq!(up.policies[0].type_, "Percent");
+        assert_eq!(up.policies[0].value, 100);
+        assert_eq!(up.policies[0].period_seconds, 15);
+        let down = b.scale_down.as_deref().expect("scaleDown");
+        assert_eq!(down.stabilization_window_seconds, Some(120));
+        assert_eq!(down.select_policy.as_deref(), Some("Min"));
+        assert_eq!(down.policies[0].type_, "Pods");
+        assert_eq!(down.policies[0].value, 2);
+        assert_eq!(down.policies[0].period_seconds, 60);
+        assert!(decoded.metadata.annotations.is_none());
+
+        // CamelCase is also accepted.
+        let mut v1_camel = HpaV1::default();
+        v1_camel.spec.max_replicas = 5;
+        v1_camel.metadata.annotations = Some(
+            [(
+                BEHAVIOR_ANNOTATION.to_owned(),
+                serde_json::json!({
+                    "scaleDown": {
+                        "stabilizationWindowSeconds": 90,
+                        "selectPolicy": "Disabled",
+                        "policies": [{"type": "Pods", "value": 1, "periodSeconds": 30}]
+                    }
+                })
+                .to_string(),
+            )]
+            .into(),
+        );
+        let decoded_camel = v1_to_v2(&v1_camel);
+        let down_c = decoded_camel
+            .spec
+            .behavior
+            .as_deref()
+            .and_then(|b| b.scale_down.as_deref())
+            .expect("camelCase scaleDown");
+        assert_eq!(down_c.stabilization_window_seconds, Some(90));
+        assert_eq!(down_c.select_policy.as_deref(), Some("Disabled"));
+        assert_eq!(down_c.policies[0].period_seconds, 30);
     }
 }

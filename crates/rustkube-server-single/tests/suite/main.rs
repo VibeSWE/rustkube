@@ -6689,3 +6689,88 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
         "external ApiPipeline must be completely dropped after SingleNodeServer shutdown"
     );
 }
+
+/// KSM R2 P1-6: `admissionregistration.k8s.io/v1` objects written over HTTPS
+/// are live at once (no programmatic install), and persisted ones are
+/// installed before the listener accepts, so they are enforced from the very
+/// first external request after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ksm_r2_p1_6_stored_admission_policy_enforced_live_and_from_first_request_after_restart() {
+    const ADM: &str = "/apis/admissionregistration.k8s.io/v1";
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    fn cm(name: &str) -> String {
+        format!(r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"{name}"}}}}"#)
+    }
+    let dir = TempDir::new().unwrap();
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+    let addr = handle1.local_addr();
+    let ca_pem = handle1.pki().ca_cert_pem().to_owned();
+    let admin = handle1
+        .pki()
+        .issue_client_cert("ksm-r2-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let creds = (admin.cert_pem.clone(), admin.key_pem.to_string());
+    let creds = Some((creds.0.as_str(), creds.1.as_str()));
+
+    let (c, body) = raw_https_post_json(
+        addr,
+        &format!("{ADM}/validatingadmissionpolicies"),
+        &ca_pem,
+        creds,
+        r#"{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicy",
+            "metadata":{"name":"ksm-r2-deny"},
+            "spec":{"failurePolicy":"Fail",
+              "matchConstraints":{"resourceRules":[{"operations":["CREATE"],"apiGroups":[""],
+                "apiVersions":["v1"],"resources":["configmaps"]}]},
+              "validations":[{"expression":"object.metadata.name != 'ksm-r2-forbidden'",
+                "message":"denied by the stored ksm-r2 policy"}]}}"#,
+    )
+    .await;
+    assert_eq!(c, 201, "{body}");
+    // The policy alone (no binding) enforces nothing.
+    let (c, body) = raw_https_post_json(addr, CMS, &ca_pem, creds, &cm("ksm-r2-unbound")).await;
+    assert_eq!(c, 201, "{body}");
+    let (c, body) = raw_https_post_json(
+        addr,
+        &format!("{ADM}/validatingadmissionpolicybindings"),
+        &ca_pem,
+        creds,
+        r#"{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyBinding",
+            "metadata":{"name":"ksm-r2-deny"},
+            "spec":{"policyName":"ksm-r2-deny","validationActions":["Deny"]}}"#,
+    )
+    .await;
+    assert_eq!(c, 201, "{body}");
+
+    // Live: the very next write is checked against the stored policy.
+    let (c, body) = raw_https_post_json(addr, CMS, &ca_pem, creds, &cm("ksm-r2-forbidden")).await;
+    assert_eq!(c, 422, "{body}");
+    assert!(
+        body.contains("denied by the stored ksm-r2 policy"),
+        "{body}"
+    );
+    let (c, body) = raw_https_post_json(addr, CMS, &ca_pem, creds, &cm("ksm-r2-allowed")).await;
+    assert_eq!(c, 201, "{body}");
+
+    handle1.shutdown().await.unwrap();
+
+    // Restart on the same data dir: the FIRST external request is denied.
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    cfg2.bind_addr = addr;
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let (c, body) = raw_https_post_json(addr, CMS, &ca_pem, creds, &cm("ksm-r2-forbidden")).await;
+    assert_eq!(
+        c, 422,
+        "persisted policy not enforced after restart: {body}"
+    );
+    assert!(
+        body.contains("denied by the stored ksm-r2 policy"),
+        "{body}"
+    );
+    let (c, body) = raw_https_post_json(addr, CMS, &ca_pem, creds, &cm("ksm-r2-after")).await;
+    assert_eq!(c, 201, "{body}");
+    handle2.shutdown().await.unwrap();
+}

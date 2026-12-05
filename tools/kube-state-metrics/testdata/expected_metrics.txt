@@ -1,11 +1,11 @@
 # TYPE kube_certificatesigningrequest_cert_length gauge
-kube_certificatesigningrequest_cert_length{certificatesigningrequest="ksm-csr-1",signer_name="kubernetes.io/kube-apiserver-client"} 67
+kube_certificatesigningrequest_cert_length{certificatesigningrequest="ksm-csr-1",signer_name="example.com/ksm-test"} 526
 # TYPE kube_certificatesigningrequest_condition gauge
-kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="approved",signer_name="kubernetes.io/kube-apiserver-client"} 1
-kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="denied",signer_name="kubernetes.io/kube-apiserver-client"} 0
-kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="failed",signer_name="kubernetes.io/kube-apiserver-client"} 0
+kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="approved",signer_name="example.com/ksm-test"} 1
+kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="denied",signer_name="example.com/ksm-test"} 0
+kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="failed",signer_name="example.com/ksm-test"} 0
 # TYPE kube_certificatesigningrequest_created gauge
-kube_certificatesigningrequest_created{certificatesigningrequest="ksm-csr-1",signer_name="kubernetes.io/kube-apiserver-client"} <normalized>
+kube_certificatesigningrequest_created{certificatesigningrequest="ksm-csr-1",signer_name="example.com/ksm-test"} <normalized>
 # TYPE kube_configmap_created gauge
 kube_configmap_created{configmap="app-config",namespace="ksm-e2e"} <normalized>
 # TYPE kube_configmap_info gauge
@@ -95,7 +95,7 @@ kube_horizontalpodautoscaler_created{horizontalpodautoscaler="web",namespace="ks
 # TYPE kube_horizontalpodautoscaler_info gauge
 kube_horizontalpodautoscaler_info{horizontalpodautoscaler="web",namespace="ksm-e2e",scaletargetref_api_version="apps/v1",scaletargetref_kind="Deployment",scaletargetref_name="web"} 1
 # TYPE kube_horizontalpodautoscaler_metadata_generation gauge
-kube_horizontalpodautoscaler_metadata_generation{horizontalpodautoscaler="web",namespace="ksm-e2e"} 0
+kube_horizontalpodautoscaler_metadata_generation{horizontalpodautoscaler="web",namespace="ksm-e2e"} 1
 # TYPE kube_horizontalpodautoscaler_spec_max_replicas gauge
 kube_horizontalpodautoscaler_spec_max_replicas{horizontalpodautoscaler="web",namespace="ksm-e2e"} 6
 # TYPE kube_horizontalpodautoscaler_spec_min_replicas gauge
@@ -190,6 +190,8 @@ kube_networkpolicy_spec_ingress_rules{namespace="ksm-e2e",networkpolicy="deny-al
 kube_node_created{node="ksm-node-1"} <normalized>
 # TYPE kube_node_info gauge
 kube_node_info{container_runtime_version="rustkube://0.0.1",internal_ip="192.0.2.10",kernel_version="6.8.0",kubelet_version="v1.37.3",kubeproxy_version="deprecated",node="ksm-node-1",os_image="RustKube Test OS",pod_cidr="10.244.1.0/24",provider_id="rustkube://ksm-node-1",system_uuid="<uid>"} 1
+# TYPE kube_node_spec_pod_cidrs gauge
+kube_node_spec_pod_cidrs{node="ksm-node-1",pod_cidr="10.244.1.0/24"} 1
 # TYPE kube_node_spec_unschedulable gauge
 kube_node_spec_unschedulable{node="ksm-node-1"} 0
 # TYPE kube_node_status_addresses gauge
@@ -275,7 +277,7 @@ kube_pod_restart_policy{namespace="ksm-e2e",pod="web-0",type="Always",uid="<uid>
 # TYPE kube_pod_scheduler gauge
 kube_pod_scheduler{name="default-scheduler",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
 # TYPE kube_pod_service_account gauge
-kube_pod_service_account{namespace="ksm-e2e",pod="web-0",service_account="",uid="<uid>"} 1
+kube_pod_service_account{namespace="ksm-e2e",pod="web-0",service_account="default",uid="<uid>"} 1
 # TYPE kube_pod_start_time gauge
 kube_pod_start_time{namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
 # TYPE kube_pod_status_container_ready_time gauge

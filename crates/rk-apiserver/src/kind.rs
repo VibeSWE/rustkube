@@ -177,6 +177,12 @@ pub trait ApiKind:
     /// adopt the status of `new`.
     fn adopt_status(&mut self, _new: &Self) {}
 
+    /// Builds the `/status` update object from stored `old` and incoming `new`.
+    /// Defaults to [`crate::pipeline::status_base`].
+    fn prepare_status_update(old: &Self, new: Self) -> Self {
+        crate::pipeline::status_base(old, new)
+    }
+
     /// Extra `ShouldDeleteDuringUpdate` gate (namespaces also require empty
     /// `spec.finalizers`).
     fn deletable_on_update(&self) -> bool {
@@ -206,6 +212,20 @@ pub trait ApiKind:
 
     /// `namespaces/finalize` `ValidateUpdate`.
     fn validate_finalize_update(&self, old: &Self) -> ErrorList {
+        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+    }
+
+    /// `PrepareForCreate` steps that need the authenticated requester
+    /// (`certificatesigningrequests` record `spec.username` / `uid` /
+    /// `groups` / `extra` from the caller, never from the request body).
+    fn stamp_requester(&mut self, _identity: &rk_client_api::Identity) {}
+
+    /// `/approval` `PrepareForUpdate`: `self` is a copy of the stored
+    /// object; adopt the approval conditions of `new`.
+    fn adopt_approval(&mut self, _new: &Self) {}
+
+    /// `/approval` `ValidateUpdate`.
+    fn validate_approval_update(&self, old: &Self) -> ErrorList {
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
@@ -282,6 +302,17 @@ pub trait ApiKind:
     /// `events.k8s.io/v1` `Event` convert to the storage version `core/v1`).
     fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
         rk_wire::encode_protobuf(self, out)
+    }
+
+    /// Encodes an updated `self` into storage given the previous raw stored
+    /// bytes and `mode`. Defaults to [`Self::encode_for_storage`].
+    fn encode_update_for_storage(
+        &mut self,
+        _old_raw: &[u8],
+        _mode: crate::pipeline::UpdateMode,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        self.encode_for_storage(out)
     }
 
     /// Decodes a stored protobuf entry into `Self` (defaults to `Self`'s own
@@ -1727,14 +1758,81 @@ api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerLi
     ) -> Result<Table, WireError> {
         crate::table::horizontal_pod_autoscaler(items, list, opts)
     }
-    status_kind!(reset);
+
+    /// Convert to `autoscaling/v2` before clearing status so incoming status
+    /// annotations (`current-metrics`, `conditions`) are also dropped.
+    fn prepare_for_create(&mut self) {
+        let mut v2 = crate::hpa::v1_to_v2(self);
+        v2.status = Default::default();
+        *self = crate::hpa::v2_to_v1(&v2);
+    }
+
+    /// Main-resource update: convert both `self` and `old` to `autoscaling/v2`
+    /// and preserve the entire stored `status` (including `currentMetrics` and
+    /// `conditions` encoded as v1 annotations) so a v1 main write can never
+    /// alter status.
+    fn prepare_for_update(&mut self, old: &Self) {
+        let old_v2 = crate::hpa::v1_to_v2(old);
+        let mut new_v2 = crate::hpa::v1_to_v2(self);
+        new_v2.status = old_v2.status;
+        *self = crate::hpa::v2_to_v1(&new_v2);
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    /// `/status` update: convert incoming v1 to `autoscaling/v2` BEFORE
+    /// preserving the stored `spec`, so omitting synthesized metric/behavior
+    /// annotations on a v1 `/status` write can never alter `spec`.
+    fn prepare_status_update(old: &Self, new: Self) -> Self {
+        let rv = new.metadata.resource_version.clone();
+        let old_v2 = crate::hpa::v1_to_v2(old);
+        let mut new_v2 = crate::hpa::v1_to_v2(&new);
+        new_v2.spec = old_v2.spec;
+        new_v2.metadata.generation = old_v2.metadata.generation;
+        let mut out = crate::hpa::v2_to_v1(&new_v2);
+        out.metadata.resource_version = rv;
+        out
+    }
 
     /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
+    fn spec_eq(&self, old: &Self) -> bool {
+        crate::hpa::v1_to_v2(self).spec == crate::hpa::v1_to_v2(old).spec
+    }
+
     /// Stored as `autoscaling/v2` (the storage version, see [`crate::hpa`]).
     fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
         let v2 = crate::hpa::v1_to_v2(self);
+        rk_wire::encode_protobuf(&v2, out)
+    }
+
+    /// Preserves the exact stored `autoscaling/v2` `spec` (on `/status`) or
+    /// `status` (on main writes) directly from `old_raw`, avoiding any
+    /// v2→v1→v2 metric reordering on the untouched half.
+    fn encode_update_for_storage(
+        &mut self,
+        old_raw: &[u8],
+        mode: crate::pipeline::UpdateMode,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        let decode_opts = rk_wire::DecodeOptions {
+            validation: rk_wire::FieldValidation::Ignore,
+            max_len: usize::MAX,
+            ..rk_wire::DecodeOptions::default()
+        };
+        let mut v2 = crate::hpa::v1_to_v2(self);
+        if let Ok(old_v2) = crate::hpa::decode_v2(old_raw, &decode_opts) {
+            match mode {
+                crate::pipeline::UpdateMode::Status => v2.spec = old_v2.spec,
+                crate::pipeline::UpdateMode::Main
+                | crate::pipeline::UpdateMode::Scale
+                | crate::pipeline::UpdateMode::Finalize
+                | crate::pipeline::UpdateMode::Approval => v2.status = old_v2.status,
+            }
+        }
         rk_wire::encode_protobuf(&v2, out)
     }
 
@@ -1757,17 +1855,17 @@ api_kind!(
     rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscalerList,
     HORIZONTALPODAUTOSCALERS_V2 {
     defaults!(rk_api_autoscaling::defaults::v2::apply_defaults_horizontal_pod_autoscaler);
-    /// Printed through the `autoscaling/v1` view (whose `TARGETS` column
-    /// already renders every metric from the conversion annotations).
+    /// Renders cells with the shared HPA formatter while embedding the real
+    /// `autoscaling/v2` object in `includeObject=Object` rows.
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
         opts: &TableOptions,
     ) -> Result<Table, WireError> {
-        let v1: Vec<HorizontalPodAutoscaler> = items.iter().map(crate::hpa::v2_to_v1).collect();
-        crate::table::horizontal_pod_autoscaler(&v1, list, opts)
+        crate::table::horizontal_pod_autoscaler_v2(items, list, opts)
     }
     status_kind!(reset);
+    spec_eq!();
 
     /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
@@ -1791,8 +1889,9 @@ const JOB_UID_LABELS: [&str; 2] = ["controller-uid", "batch.kubernetes.io/contro
 
 /// `generateSelector` (`pkg/registry/batch/job/strategy.go`): unless
 /// `spec.manualSelector`, label the pod template with the job name / uid and
-/// select on `batch.kubernetes.io/controller-uid`. User-set labels are kept
-/// (a conflicting selector then fails validation, like upstream).
+/// select on `batch.kubernetes.io/controller-uid`. User-set labels and
+/// selector terms are kept (a conflicting value or an extra selector term
+/// then fails [`validate_job`], like upstream `ValidateGeneratedSelector`).
 fn generate_job_selector(job: &mut Job) {
     if job.spec.manual_selector == Some(true) {
         return;
@@ -1819,8 +1918,101 @@ fn generate_job_selector(job: &mut Job) {
         .or_insert(uid);
 }
 
+fn validate_job(job: &Job) -> ErrorList {
+    let mut errs = validate_meta::<Job>(&job.metadata);
+    let sel_path = FieldPath::new("spec").child("selector");
+    let tpl_labels_path = FieldPath::new("spec")
+        .child("template")
+        .child("metadata")
+        .child("labels");
+    let Some(sel) = job.spec.selector.as_deref() else {
+        errs.push(FieldError::required(&sel_path, ""));
+        return errs;
+    };
+    let manual = job.spec.manual_selector == Some(true);
+    let match_labels_empty = sel.match_labels.as_ref().is_none_or(BTreeMap::is_empty);
+    if match_labels_empty && sel.match_expressions.is_empty() {
+        errs.push(FieldError::invalid(
+            &sel_path,
+            "",
+            "empty selector is invalid for job",
+        ));
+        return errs;
+    }
+    if !manual {
+        let auto_ok = sel.match_expressions.is_empty()
+            && sel.match_labels.as_ref().is_some_and(|m| {
+                m.len() == 1
+                    && m.get(JOB_UID_LABELS[1]).map(String::as_str)
+                        == Some(job.metadata.uid.as_str())
+            });
+        if !auto_ok {
+            errs.push(FieldError::invalid(
+                &sel_path,
+                "",
+                "`selector` not auto-generated",
+            ));
+        }
+        let tpl = job.spec.template.metadata.labels.as_ref();
+        for key in JOB_NAME_LABELS {
+            if tpl.and_then(|m| m.get(key)).map(String::as_str) != Some(job.metadata.name.as_str())
+            {
+                errs.push(FieldError::invalid(
+                    &tpl_labels_path.key(key),
+                    tpl.and_then(|m| m.get(key)).map_or("", String::as_str),
+                    "must match job name",
+                ));
+            }
+        }
+        for key in JOB_UID_LABELS {
+            if tpl.and_then(|m| m.get(key)).map(String::as_str) != Some(job.metadata.uid.as_str()) {
+                errs.push(FieldError::invalid(
+                    &tpl_labels_path.key(key),
+                    tpl.and_then(|m| m.get(key)).map_or("", String::as_str),
+                    "must match job uid",
+                ));
+            }
+        }
+    }
+    if let Some(rendered) = rk_wire::table::selector_string(Some(sel)) {
+        match rk_meta_soa::LabelSelector::parse(&rendered) {
+            Ok(parsed) => {
+                if !parsed.matches_with(label_lookup(&job.spec.template.metadata)) {
+                    errs.push(FieldError::invalid(
+                        &tpl_labels_path,
+                        "",
+                        "`selector` does not match template `labels`",
+                    ));
+                }
+            }
+            Err(_) => {
+                errs.push(FieldError::invalid(
+                    &sel_path,
+                    &rendered,
+                    "invalid selector",
+                ));
+            }
+        }
+    }
+    errs
+}
+
+fn validate_job_update(new: &Job, old: &Job) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if new.spec.selector != old.spec.selector {
+        errs.push(FieldError::invalid(
+            &FieldPath::new("spec").child("selector"),
+            "",
+            "field is immutable",
+        ));
+    }
+    errs
+}
+
 api_kind!(Job, rk_api_batch::JobList, JOBS {
     defaults!(rk_api_batch::defaults::apply_defaults_job);
+    validators!(validate_job, validate_job_update);
     default_table!();
     status_kind!(reset);
     spec_eq!();
@@ -1852,15 +2044,364 @@ api_kind!(CronJob, rk_api_batch::CronJobList, CRONJOBS {
 // certificates.k8s.io/v1 + storage.k8s.io/v1
 // ---------------------------------------------------------------------------
 
+/// `certificates.k8s.io/v1` CSR condition types.
+const CSR_APPROVED: &str = "Approved";
+const CSR_DENIED: &str = "Denied";
+const CSR_FAILED: &str = "Failed";
+/// Every upstream `KeyUsage` value (`k8s.io/api/certificates/v1`).
+const CSR_KEY_USAGES: &[&str] = &[
+    "signing",
+    "digital signature",
+    "content commitment",
+    "key encipherment",
+    "key agreement",
+    "data encipherment",
+    "cert sign",
+    "crl sign",
+    "encipher only",
+    "decipher only",
+    "any",
+    "server auth",
+    "client auth",
+    "code signing",
+    "email protection",
+    "s/mime",
+    "ipsec end system",
+    "ipsec tunnel",
+    "ipsec user",
+    "timestamping",
+    "ocsp signing",
+    "microsoft sgc",
+    "netscape sgc",
+];
+
+/// Reads one definite-length DER TLV: `(tag, contents, rest)`.
+fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, mut rest) = rest.split_first()?;
+    let len = if first & 0x80 == 0 {
+        usize::from(first)
+    } else {
+        let (len_bytes, tail) = rest.split_at_checked(usize::from(first & 0x7f))?;
+        if len_bytes.is_empty() || len_bytes.len() > 4 || len_bytes.first() == Some(&0) {
+            return None;
+        }
+        rest = tail;
+        len_bytes
+            .iter()
+            .fold(0usize, |acc, &b| (acc << 8) | usize::from(b))
+    };
+    let (contents, rest) = rest.split_at_checked(len)?;
+    Some((tag, contents, rest))
+}
+
+/// Upstream `ParseCSR` (`x509.ParseCertificateRequest` + `CheckSignature`)
+/// on a DER RFC 2986 `CertificationRequest`: the structure and the
+/// self-signature (proof of possession) for the key types the `ring` stack
+/// verifies (ECDSA P-256 / P-384, RSA PKCS#1 v1.5 2048..8192, Ed25519).
+fn verify_pkcs10_der(der: &[u8]) -> Option<()> {
+    use ring::signature as sig;
+    const EC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+    const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    const ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+    const RSA_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    const RSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+    const RSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+    const RSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+    const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+    // CertificationRequest ::= SEQUENCE { info, signatureAlgorithm, signature }
+    let (0x30, body, []) = der_tlv(der)? else {
+        return None;
+    };
+    let (0x30, info, after_info) = der_tlv(body)? else {
+        return None;
+    };
+    let signed = body.get(..body.len().checked_sub(after_info.len())?)?;
+    // CertificationRequestInfo ::= SEQUENCE { version(0), subject, spki, [0] attributes }
+    let (0x02, [0], info) = der_tlv(info)? else {
+        return None;
+    };
+    let (0x30, _subject, info) = der_tlv(info)? else {
+        return None;
+    };
+    let (0x30, spki, info) = der_tlv(info)? else {
+        return None;
+    };
+    let (0xa0, _attributes, []) = der_tlv(info)? else {
+        return None;
+    };
+    let (0x30, key_alg, key_bits) = der_tlv(spki)? else {
+        return None;
+    };
+    let (0x06, key_oid, key_params) = der_tlv(key_alg)? else {
+        return None;
+    };
+    let (0x03, [0, key @ ..], []) = der_tlv(key_bits)? else {
+        return None;
+    };
+    let (0x30, sig_alg, sig_bits) = der_tlv(after_info)? else {
+        return None;
+    };
+    let (0x06, sig_oid, _) = der_tlv(sig_alg)? else {
+        return None;
+    };
+    let (0x03, [0, signature @ ..], []) = der_tlv(sig_bits)? else {
+        return None;
+    };
+    let curve = der_tlv(key_params).and_then(|(tag, oid, _)| (tag == 0x06).then_some(oid));
+    let alg: &'static dyn sig::VerificationAlgorithm = match (key_oid, curve, sig_oid) {
+        (EC_KEY, Some(P256), ECDSA_SHA256) => &sig::ECDSA_P256_SHA256_ASN1,
+        (EC_KEY, Some(P256), ECDSA_SHA384) => &sig::ECDSA_P256_SHA384_ASN1,
+        (EC_KEY, Some(P384), ECDSA_SHA256) => &sig::ECDSA_P384_SHA256_ASN1,
+        (EC_KEY, Some(P384), ECDSA_SHA384) => &sig::ECDSA_P384_SHA384_ASN1,
+        (RSA_KEY, _, RSA_SHA256) => &sig::RSA_PKCS1_2048_8192_SHA256,
+        (RSA_KEY, _, RSA_SHA384) => &sig::RSA_PKCS1_2048_8192_SHA384,
+        (RSA_KEY, _, RSA_SHA512) => &sig::RSA_PKCS1_2048_8192_SHA512,
+        (ED25519, _, ED25519) => &sig::ED25519,
+        _ => return None,
+    };
+    sig::UnparsedPublicKey::new(alg, key)
+        .verify(signed, signature)
+        .ok()
+}
+
+/// `spec.request`: exactly one PEM `CERTIFICATE REQUEST` block holding a
+/// well-formed, correctly self-signed PKCS#10 request.
+fn verify_pkcs10_pem(pem: &[u8]) -> Result<(), &'static str> {
+    let Ok(text) = core::str::from_utf8(pem) else {
+        return Err("not PEM text");
+    };
+    let Ok(blocks) = rk_authn::decode_pem_all(text, "CERTIFICATE REQUEST") else {
+        return Err("no PEM CERTIFICATE REQUEST block");
+    };
+    let [der] = blocks.as_slice() else {
+        return Err("more than one PEM block");
+    };
+    verify_pkcs10_der(der).ok_or("malformed PKCS#10 request or invalid signature")
+}
+
+fn csr_conditions_of<'a>(
+    csr: &'a CertificateSigningRequest,
+    type_: &'a str,
+) -> impl Iterator<Item = &'a rk_api_certificates::CertificateSigningRequestCondition> + 'a {
+    csr.status
+        .conditions
+        .iter()
+        .filter(move |c| c.type_ == type_)
+}
+
+/// Keeps every `type_` condition of `old` and drops any `type_` condition of
+/// `new` (upstream `preserveConditionInstances`).
+fn csr_preserve_conditions(
+    new: &mut CertificateSigningRequest,
+    old: &CertificateSigningRequest,
+    type_: &str,
+) {
+    new.status.conditions.retain(|c| c.type_ != type_);
+    new.status
+        .conditions
+        .extend(csr_conditions_of(old, type_).cloned());
+}
+
+/// Upstream `validateConditions` (+ `validateCertificateSigningRequestOptions`
+/// status checks shared by create, `/status` and `/approval`).
+fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
+    let mut errs = ErrorList::default();
+    let path = FieldPath::new("status").child("conditions");
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, c) in csr.status.conditions.iter().enumerate() {
+        let p = path.index(i);
+        if c.type_.is_empty() {
+            errs.push(FieldError::required(&p.child("type"), ""));
+        }
+        if !matches!(c.status.as_str(), "True" | "False" | "Unknown") {
+            errs.push(FieldError::not_supported(
+                &p.child("status"),
+                c.status.as_str(),
+                &["False", "True", "Unknown"],
+            ));
+        }
+        if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED | CSR_FAILED) {
+            if seen.contains(&c.type_.as_str()) {
+                errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
+            }
+            seen.push(c.type_.as_str());
+            if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED) && c.status != "True" {
+                errs.push(FieldError::not_supported(
+                    &p.child("status"),
+                    c.status.as_str(),
+                    &["True"],
+                ));
+            }
+        }
+    }
+    if seen.contains(&CSR_APPROVED) && seen.contains(&CSR_DENIED) {
+        errs.push(FieldError::invalid(
+            &path,
+            "",
+            "Approved and Denied conditions are mutually exclusive",
+        ));
+    }
+    errs
+}
+
+/// Upstream `ValidateCertificateSigningRequestCreate`.
+fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
+    let mut errs = validate_meta::<CertificateSigningRequest>(&csr.metadata);
+    let spec = FieldPath::new("spec");
+    match csr.spec.request.as_deref() {
+        None | Some([]) => errs.push(FieldError::required(&spec.child("request"), "")),
+        Some(req) => {
+            // Upstream `x509.ParseCertificateRequest` + `CheckSignature`:
+            // structure AND proof of possession, for every signer.
+            if let Err(e) = verify_pkcs10_pem(req) {
+                errs.push(FieldError::invalid(
+                    &spec.child("request"),
+                    "",
+                    format!("must be a single valid PEM-encoded CERTIFICATE REQUEST: {e}"),
+                ));
+            }
+        }
+    }
+    let signer = csr.spec.signer_name.as_str();
+    if signer.is_empty() {
+        errs.push(FieldError::required(&spec.child("signerName"), ""));
+    } else if signer
+        .split_once('/')
+        .is_none_or(|(domain, path)| domain.is_empty() || path.is_empty() || !domain.contains('.'))
+    {
+        errs.push(FieldError::invalid(
+            &spec.child("signerName"),
+            signer,
+            "must be a fully qualified domain and path of the form 'example.com/signer-name'",
+        ));
+    }
+    if csr.spec.usages.is_empty() {
+        errs.push(FieldError::required(&spec.child("usages"), ""));
+    }
+    for (i, u) in csr.spec.usages.iter().enumerate() {
+        if !CSR_KEY_USAGES.contains(&u.as_str()) {
+            errs.push(FieldError::not_supported(
+                &spec.child("usages").index(i),
+                u.as_str(),
+                CSR_KEY_USAGES,
+            ));
+        }
+    }
+    if let Some(secs) = csr.spec.expiration_seconds {
+        if secs < 600 {
+            errs.push(FieldError::invalid(
+                &spec.child("expirationSeconds"),
+                secs.to_string(),
+                "may not specify a duration less than 600 seconds (10 minutes)",
+            ));
+        }
+    }
+    errs.append(validate_csr_conditions(csr));
+    errs
+}
+
+/// Upstream `ValidateCertificateSigningRequestUpdate` core: metadata update
+/// rules, an immutable spec, valid conditions, an immutable certificate once
+/// issued and Approved / Denied conditions that can never be removed.
+fn validate_csr_update(
+    new: &CertificateSigningRequest,
+    old: &CertificateSigningRequest,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if new.spec != old.spec {
+        errs.push(FieldError::invalid(
+            &FieldPath::new("spec"),
+            "",
+            "field is immutable",
+        ));
+    }
+    errs.append(validate_csr_conditions(new));
+    if old
+        .status
+        .certificate
+        .as_deref()
+        .is_some_and(|c| !c.is_empty())
+        && new.status.certificate != old.status.certificate
+    {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("status").child("certificate"),
+            "updates may not modify existing certificate content",
+        ));
+    }
+    for t in [CSR_APPROVED, CSR_DENIED] {
+        if csr_conditions_of(old, t).next().is_some() && csr_conditions_of(new, t).next().is_none()
+        {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("status").child("conditions"),
+                format!("updates may not remove a condition of type {t:?}"),
+            ));
+        }
+    }
+    errs
+}
+
 api_kind!(
     CertificateSigningRequest,
     rk_api_certificates::CertificateSigningRequestList,
     CERTIFICATESIGNINGREQUESTS {
+    validators!(validate_csr, validate_csr_update);
     default_table!();
-    status_kind!(reset);
 
     /// `csrStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    /// `csrStrategy.PrepareForCreate`: status is cleared.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    /// `csrStrategy.PrepareForUpdate`: the main endpoint never changes status.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+    }
+
+    /// `csrStatusStrategy.PrepareForUpdate`: everything but `status` is kept;
+    /// the Approved / Denied conditions can only change through `/approval`.
+    fn adopt_status(&mut self, new: &Self) {
+        let old = self.clone();
+        self.status.clone_from(&new.status);
+        csr_preserve_conditions(self, &old, CSR_APPROVED);
+        csr_preserve_conditions(self, &old, CSR_DENIED);
+    }
+
+    /// `csrApprovalStrategy.PrepareForUpdate`: only the conditions change
+    /// (the certificate and the `Failed` condition are kept).
+    fn adopt_approval(&mut self, new: &Self) {
+        let old = self.clone();
+        self.status.conditions.clone_from(&new.status.conditions);
+        csr_preserve_conditions(self, &old, CSR_FAILED);
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_csr_update(self, old)
+    }
+
+    fn validate_approval_update(&self, old: &Self) -> ErrorList {
+        validate_csr_update(self, old)
+    }
+
+    fn stamp_requester(&mut self, identity: &rk_client_api::Identity) {
+        let spec = &mut self.spec;
+        spec.username.clone_from(&identity.username);
+        spec.uid.clone_from(&identity.uid);
+        spec.groups.clone_from(&identity.groups);
+        spec.extra = (!identity.extra.is_empty()).then(|| {
+            identity
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                .collect()
+        });
+    }
 
     fn field(&self, label: &str) -> Option<Cow<'_, str>> {
         (label == "spec.signerName").then_some(Cow::Borrowed(self.spec.signer_name.as_str()))
@@ -1881,15 +2422,96 @@ api_kind!(VolumeAttachment, rk_api_storage::VolumeAttachmentList, VOLUMEATTACHME
 });
 
 // ---------------------------------------------------------------------------
-// admissionregistration.k8s.io/v1 (REST storage; enforcement is installed
-// programmatically, see `crate::webhook`)
+// admissionregistration.k8s.io/v1 (REST storage synchronized automatically into
+// `crate::webhook::AdmissionHooks` on every non-dry-run write)
 // ---------------------------------------------------------------------------
+
+fn validate_mwc(cfg: &MutatingWebhookConfiguration) -> ErrorList {
+    let mut errs = validate_meta::<MutatingWebhookConfiguration>(&cfg.metadata);
+    if let Err(msg) = rk_admission::policy::webhook::compile_mutating(cfg) {
+        errs.push(FieldError::invalid(&FieldPath::new("webhooks"), "", &msg));
+    }
+    errs
+}
+
+fn validate_mwc_update(
+    new: &MutatingWebhookConfiguration,
+    old: &MutatingWebhookConfiguration,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if let Err(msg) = rk_admission::policy::webhook::compile_mutating(new) {
+        errs.push(FieldError::invalid(&FieldPath::new("webhooks"), "", &msg));
+    }
+    errs
+}
+
+fn validate_vwc(cfg: &ValidatingWebhookConfiguration) -> ErrorList {
+    let mut errs = validate_meta::<ValidatingWebhookConfiguration>(&cfg.metadata);
+    if let Err(msg) = rk_admission::policy::webhook::compile_validating(cfg) {
+        errs.push(FieldError::invalid(&FieldPath::new("webhooks"), "", &msg));
+    }
+    errs
+}
+
+fn validate_vwc_update(
+    new: &ValidatingWebhookConfiguration,
+    old: &ValidatingWebhookConfiguration,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if let Err(msg) = rk_admission::policy::webhook::compile_validating(new) {
+        errs.push(FieldError::invalid(&FieldPath::new("webhooks"), "", &msg));
+    }
+    errs
+}
+
+fn validate_vapb(b: &ValidatingAdmissionPolicyBinding) -> ErrorList {
+    let mut errs = validate_meta::<ValidatingAdmissionPolicyBinding>(&b.metadata);
+    if let Err(msg) = rk_admission::policy::validating::compile_binding(b) {
+        errs.push(FieldError::invalid(&FieldPath::new("spec"), "", &msg));
+    }
+    errs
+}
+
+fn validate_vapb_update(
+    new: &ValidatingAdmissionPolicyBinding,
+    old: &ValidatingAdmissionPolicyBinding,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if let Err(msg) = rk_admission::policy::validating::compile_binding(new) {
+        errs.push(FieldError::invalid(&FieldPath::new("spec"), "", &msg));
+    }
+    errs
+}
+
+fn validate_mapb(b: &MutatingAdmissionPolicyBinding) -> ErrorList {
+    let mut errs = validate_meta::<MutatingAdmissionPolicyBinding>(&b.metadata);
+    if let Err(msg) = rk_admission::policy::mutating::compile_binding(b) {
+        errs.push(FieldError::invalid(&FieldPath::new("spec"), "", &msg));
+    }
+    errs
+}
+
+fn validate_mapb_update(
+    new: &MutatingAdmissionPolicyBinding,
+    old: &MutatingAdmissionPolicyBinding,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if let Err(msg) = rk_admission::policy::mutating::compile_binding(new) {
+        errs.push(FieldError::invalid(&FieldPath::new("spec"), "", &msg));
+    }
+    errs
+}
 
 api_kind!(
     MutatingWebhookConfiguration,
     rk_api_admissionregistration::MutatingWebhookConfigurationList,
     MUTATINGWEBHOOKCONFIGURATIONS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_webhook_configuration);
+    validators!(validate_mwc, validate_mwc_update);
     default_table!();
 
     fn spec_eq(&self, old: &Self) -> bool {
@@ -1902,6 +2524,7 @@ api_kind!(
     rk_api_admissionregistration::ValidatingWebhookConfigurationList,
     VALIDATINGWEBHOOKCONFIGURATIONS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_webhook_configuration);
+    validators!(validate_vwc, validate_vwc_update);
     default_table!();
 
     fn spec_eq(&self, old: &Self) -> bool {
@@ -1927,6 +2550,7 @@ api_kind!(
     rk_api_admissionregistration::ValidatingAdmissionPolicyBindingList,
     VALIDATINGADMISSIONPOLICYBINDINGS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_admission_policy_binding);
+    validators!(validate_vapb, validate_vapb_update);
     default_table!();
     spec_eq!();
 });
@@ -1945,6 +2569,7 @@ api_kind!(
     rk_api_admissionregistration::MutatingAdmissionPolicyBindingList,
     MUTATINGADMISSIONPOLICYBINDINGS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_admission_policy_binding);
+    validators!(validate_mapb, validate_mapb_update);
     default_table!();
     spec_eq!();
 });

@@ -654,10 +654,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     }
 
     /// Whether a periodic progress bookmark may be sent now: requested, the
-    /// initial snapshot (if any) fully delivered, and no revision partially
-    /// delivered.
+    /// initial snapshot (if any) fully delivered, no revision partially
+    /// delivered, and the underlying cursor neither mid-revision nor closed.
     pub fn bookmarks_allowed(&self) -> bool {
-        self.allow_bookmarks && self.initial_done && !self.rev_open
+        self.allow_bookmarks
+            && self.initial_done
+            && !self.rev_open
+            && !self
+                .cursor
+                .as_ref()
+                .is_some_and(|c| c.rev_has_more() || c.is_closed())
     }
 
     /// The initial snapshot (if any) has been delivered.
@@ -695,7 +701,8 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
-                    if let Some(item) = self.map_event(ev) {
+                    let rev_has_more = cursor.rev_has_more();
+                    if let Some(item) = self.map_event(ev, rev_has_more) {
                         return Poll::Ready(Some(item));
                     }
                 }
@@ -763,13 +770,14 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    fn map_event(&mut self, ev: WatchEvent) -> Option<WatchItem<K>> {
+    fn map_event(&mut self, ev: WatchEvent, rev_has_more: bool) -> Option<WatchItem<K>> {
         let rev = ev.rev();
         let item = match ev {
             WatchEvent::Bookmark {
                 rev,
                 initial_events_end,
             } => {
+                self.rev_open = false;
                 let show = if initial_events_end {
                     self.initial_done = true;
                     !self.hide_initial_end
@@ -788,11 +796,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
         };
-        // Every consumed (delivered or filtered) event advances progress,
-        // but only after the snapshot: snapshot events are not ordered by
-        // revision.
+        // Every consumed (delivered or filtered) event advances progress only
+        // after the snapshot (snapshot events are not ordered by revision) and
+        // only once its revision has no remaining events (`!rev_has_more`).
         if self.initial_done {
-            self.last_rev = self.last_rev.max(rev);
+            if rev_has_more {
+                self.rev_open = true;
+            } else {
+                self.rev_open = false;
+                self.last_rev = self.last_rev.max(rev);
+            }
         }
         item
     }

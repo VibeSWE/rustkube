@@ -615,6 +615,7 @@ impl<W: WatchCursor> CrWatch<W> {
                 body,
                 resource_version: rv,
                 initial_events_end: end,
+                error_code: 0,
             },
             Err(e) => error_out(&ApiError::internal(format!("failed to encode event: {e}"))),
         }
@@ -632,6 +633,7 @@ impl<W: WatchCursor> CrWatch<W> {
                 body: encode_msg(&*s, WireFormat::Json, false).unwrap_or_default(),
                 resource_version: String::new(),
                 initial_events_end: false,
+                error_code: u16::try_from(s.code).unwrap_or(0),
             },
         }
     }

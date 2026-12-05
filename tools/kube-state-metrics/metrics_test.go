@@ -17,11 +17,15 @@ package ksm
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Sample is one parsed exposition sample.
@@ -161,21 +165,34 @@ var (
 	volatileFams = regexp.MustCompile(`(_created|_metadata_resource_version|^kube_cronjob_next_schedule_time)$`)
 )
 
-// IsSeeded reports whether the sample describes a seeded object.
+// IsSeeded reports whether the sample describes a seeded object under the
+// default SeedConfig.
 func IsSeeded(s Sample) bool {
+	return IsSeededFor(s, DefaultSeedConfig())
+}
+
+// IsSeededFor reports whether the sample describes a seeded object belonging
+// to `cfg`.
+func IsSeededFor(s Sample, cfg SeedConfig) bool {
 	for _, l := range s.Labels {
-		if l.Value == SeedNamespace || strings.HasPrefix(l.Value, "ksm-") {
+		if l.Value == cfg.Namespace || strings.HasPrefix(l.Value, cfg.Prefix) {
 			return true
 		}
 	}
 	return false
 }
 
-func normalizeLabel(l Label) Label {
+func normalizeLabelFor(l Label, cfg SeedConfig) Label {
 	if l.Name == "uid" || strings.HasSuffix(l.Name, "_uid") || uuidRe.MatchString(l.Value) {
 		if l.Value != "" {
 			l.Value = "<uid>"
 		}
+	}
+	if cfg.Namespace != SeedNamespace && l.Value == cfg.Namespace {
+		l.Value = SeedNamespace
+	}
+	if cfg.Prefix != SeedPrefix && strings.Contains(l.Value, cfg.Prefix) {
+		l.Value = strings.ReplaceAll(l.Value, cfg.Prefix, SeedPrefix)
 	}
 	return l
 }
@@ -184,11 +201,17 @@ func escapeLabelValue(v string) string {
 	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(v)
 }
 
-// CanonicalLine renders a normalized sample.
+// CanonicalLine renders a normalized sample for the default SeedConfig.
 func CanonicalLine(s Sample) string {
+	return CanonicalLineFor(s, DefaultSeedConfig())
+}
+
+// CanonicalLineFor renders a normalized sample, mapping run-unique reference
+// names back to the canonical golden names.
+func CanonicalLineFor(s Sample, cfg SeedConfig) string {
 	ls := make([]Label, 0, len(s.Labels))
 	for _, l := range s.Labels {
-		ls = append(ls, normalizeLabel(l))
+		ls = append(ls, normalizeLabelFor(l, cfg))
 	}
 	sort.Slice(ls, func(i, j int) bool { return ls[i].Name < ls[j].Name })
 	var b strings.Builder
@@ -214,13 +237,19 @@ func CanonicalLine(s Sample) string {
 
 // Canonical renders the seeded subset of `e` in canonical snapshot form.
 func Canonical(e *Exposition) string {
+	return CanonicalFor(e, DefaultSeedConfig())
+}
+
+// CanonicalFor renders the seeded subset of `e` matching `cfg` in canonical
+// snapshot form (with run-unique names mapped back to golden names).
+func CanonicalFor(e *Exposition, cfg SeedConfig) string {
 	byFamily := map[string][]string{}
 	for _, s := range e.Samples {
-		if !IsSeeded(s) {
+		if !IsSeededFor(s, cfg) {
 			continue
 		}
 		f := e.Family(s)
-		byFamily[f] = append(byFamily[f], CanonicalLine(s))
+		byFamily[f] = append(byFamily[f], CanonicalLineFor(s, cfg))
 	}
 	fams := make([]string, 0, len(byFamily))
 	for f := range byFamily {
@@ -244,13 +273,76 @@ func Canonical(e *Exposition) string {
 	return b.String()
 }
 
+// referenceControllerMutatedFamilies lists the explicit metric families
+// mutated by upstream admission plugins / controllers (not present in the
+// admission-free `client_go_harness` golden):
+//   - `kube_node_spec_taint`: upstream `TaintNodesByCondition` admission adds
+//     `node.kubernetes.io/not-ready:NoSchedule` on Node create.
+//   - `kube_pod_tolerations`: upstream `DefaultTolerationSeconds` admission
+//     adds `not-ready` / `unreachable` 300s tolerations on Pod create.
+//   - `kube_pod_status_scheduled_time`: wall-clock timestamp when controllers
+//     schedule a Pod.
+var referenceControllerMutatedFamilies = map[string]bool{
+	"kube_node_spec_taint":           true,
+	"kube_pod_tolerations":           true,
+	"kube_pod_status_scheduled_time": true,
+}
+
+// CompareReference compares the RustKube golden exposition against a live
+// reference-cluster exposition (`refCfg`) across BOTH family/label-set shapes
+// AND exact canonical metric values + deterministic label values.
+// Only volatile timestamps/RVs/UIDs (handled by CanonicalFor) and explicit
+// `referenceControllerMutatedFamilies` are excluded from comparison.
+func CompareReference(golden, ref *Exposition, refCfg SeedConfig) []string {
+	shapeOf := func(e *Exposition, cfg SeedConfig) map[string][]string {
+		s := ShapeFor(e, cfg)
+		for f := range referenceControllerMutatedFamilies {
+			delete(s, f)
+		}
+		return s
+	}
+	diffs := DiffShapes(shapeOf(golden, DefaultSeedConfig()), shapeOf(ref, refCfg))
+	filter := func(e *Exposition, cfg SeedConfig) map[string]bool {
+		out := map[string]bool{}
+		for _, s := range e.Samples {
+			if !IsSeededFor(s, cfg) {
+				continue
+			}
+			f := e.Family(s)
+			if referenceControllerMutatedFamilies[f] {
+				continue
+			}
+			out[CanonicalLineFor(s, cfg)] = true
+		}
+		return out
+	}
+	wantLines := filter(golden, DefaultSeedConfig())
+	gotLines := filter(ref, refCfg)
+	for l := range wantLines {
+		if !gotLines[l] {
+			diffs = append(diffs, "- golden: "+l)
+		}
+	}
+	for l := range gotLines {
+		if !wantLines[l] {
+			diffs = append(diffs, "+ reference: "+l)
+		}
+	}
+	sort.Strings(diffs)
+	return diffs
+}
+
 // Shape maps every seeded family to the sorted, de-duplicated set of label
-// name lists its samples carry (used for reference-cluster comparison,
-// where values legitimately differ).
+// name lists its samples carry.
 func Shape(e *Exposition) map[string][]string {
+	return ShapeFor(e, DefaultSeedConfig())
+}
+
+// ShapeFor maps every seeded family matching `cfg` to its sorted label-name sets.
+func ShapeFor(e *Exposition, cfg SeedConfig) map[string][]string {
 	sets := map[string]map[string]bool{}
 	for _, s := range e.Samples {
-		if !IsSeeded(s) {
+		if !IsSeededFor(s, cfg) {
 			continue
 		}
 		names := make([]string, 0, len(s.Labels))
@@ -382,5 +474,69 @@ func TestClassifyRequest(t *testing.T) {
 	}
 	if (CollectionCall{Watch: true}).IsRelist() || !(CollectionCall{}).IsRelist() || !(CollectionCall{Watch: true, SendInitialEvents: true}).IsRelist() {
 		t.Fatal("IsRelist classification")
+	}
+}
+
+func TestCompareReferenceChecksValuesAndLabelValues(t *testing.T) {
+	golden, err := ParseExposition(`# TYPE kube_deployment_spec_replicas gauge
+kube_deployment_spec_replicas{deployment="web",namespace="ksm-e2e"} 2
+# TYPE kube_node_info gauge
+kube_node_info{node="ksm-node-1",os_image="RustKube Test OS"} 1
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refCfg := SeedConfig{Namespace: "ksm-ref-deadbeef", Prefix: "ksm-ref-deadbeef-"}
+	// Exact match after remapping run-unique namespace/prefix.
+	same, err := ParseExposition(`# TYPE kube_deployment_spec_replicas gauge
+kube_deployment_spec_replicas{deployment="web",namespace="ksm-ref-deadbeef"} 2
+# TYPE kube_node_info gauge
+kube_node_info{node="ksm-ref-deadbeef-node-1",os_image="RustKube Test OS"} 1
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := CompareReference(golden, same, refCfg); len(d) != 0 {
+		t.Fatalf("expected clean match, got %v", d)
+	}
+	// Metric value mismatch must fail even though shape is identical.
+	badVal, err := ParseExposition(`# TYPE kube_deployment_spec_replicas gauge
+kube_deployment_spec_replicas{deployment="web",namespace="ksm-ref-deadbeef"} 99
+# TYPE kube_node_info gauge
+kube_node_info{node="ksm-ref-deadbeef-node-1",os_image="RustKube Test OS"} 1
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := CompareReference(golden, badVal, refCfg); len(d) == 0 {
+		t.Fatal("expected value mismatch diff, got none")
+	}
+	// Label value mismatch must fail even though shape is identical.
+	badLabel, err := ParseExposition(`# TYPE kube_deployment_spec_replicas gauge
+kube_deployment_spec_replicas{deployment="web",namespace="ksm-ref-deadbeef"} 2
+# TYPE kube_node_info gauge
+kube_node_info{node="ksm-ref-deadbeef-node-1",os_image="Different OS"} 1
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := CompareReference(golden, badLabel, refCfg); len(d) == 0 {
+		t.Fatal("expected label-value mismatch diff, got none")
+	}
+}
+
+func TestRegisterUIDCleanupPreconditions(t *testing.T) {
+	var gotOpts []metav1.DeleteOptions
+	t.Run("sub", func(st *testing.T) {
+		registerUIDCleanup(st, "ns/test", types.UID("uid-123"), func(_ context.Context, o metav1.DeleteOptions) error {
+			gotOpts = append(gotOpts, o)
+			return nil
+		})
+	})
+	if len(gotOpts) != 1 {
+		t.Fatalf("expected 1 cleanup delete, got %d", len(gotOpts))
+	}
+	if gotOpts[0].Preconditions == nil || gotOpts[0].Preconditions.UID == nil || *gotOpts[0].Preconditions.UID != types.UID("uid-123") {
+		t.Fatalf("expected UID precondition uid-123, got %+v", gotOpts[0].Preconditions)
 	}
 }

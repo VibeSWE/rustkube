@@ -32,7 +32,8 @@ use crate::error::ApiError;
 use crate::httpcache::Artifact;
 use crate::openapi::{OpenApiBundle, OpenApiDocs, tables};
 use crate::registry::{
-    self, ResourceDef, ResourceId, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE, SUB_SCALE, SUB_STATUS,
+    self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE,
+    SUB_SCALE, SUB_STATUS,
 };
 
 /// One served subresource (`pods/status`, `deployments/scale`).
@@ -331,13 +332,18 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
             )
         })
         .unwrap_or_default();
-    // `events.k8s.io/v1` events cohabit with (and are stored as) core/v1.
-    let (sg, sv, sk) = if d.id == ResourceId::EventsV1 {
-        ("", "v1", "Event")
-    } else {
-        (d.group, d.version, d.kind)
+    // Cohabiting versions hash their shared storage GVK:
+    // - `events.k8s.io/v1` events are stored as core/v1 `Event`.
+    // - `autoscaling/v1` HPAs are stored as `autoscaling/v2` `HorizontalPodAutoscaler`.
+    let (sg, sv, sk) = match d.id {
+        ResourceId::EventsV1 => ("", "v1", "Event"),
+        ResourceId::HorizontalPodAutoscalers => ("autoscaling", "v2", "HorizontalPodAutoscaler"),
+        _ => (d.group, d.version, d.kind),
     };
     let mut subresources = Vec::new();
+    if d.has(SUB_APPROVAL) {
+        subresources.push(sub("approval", "", "", d.kind, &["get", "patch", "update"]));
+    }
     if d.has(SUB_BINDING) {
         subresources.push(sub("binding", "", "", "Binding", &["create"]));
     }

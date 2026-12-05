@@ -54,6 +54,7 @@ pub(crate) use dispatch::collect_warnings;
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::ApiPipeline;
+use crate::registry::ResourceId;
 
 /// Maps the resolved webhook address before dialing (tests / development
 /// clusters whose Service ClusterIPs are not routable from the server).
@@ -140,6 +141,11 @@ pub struct AdmissionHooks {
     set: RwLock<Arc<HookSet>>,
     /// Serializes installs (read-modify-publish of [`Self::set`]).
     install: Mutex<()>,
+    /// Serializes store-driven reloads ([`ApiPipeline::sync_admission_resource`]):
+    /// each reload lists and publishes under this lock, so the reload that
+    /// lists last (and therefore sees every committed write) also publishes
+    /// last. Without it a slower, older listing could overwrite a newer one.
+    sync: tokio::sync::Mutex<()>,
     pub(crate) client: Arc<WebhookClient>,
     pub(crate) dial: Option<DialOverride>,
     vap_cache: Mutex<PolicyCache<CompiledValidatingPolicy>>,
@@ -170,6 +176,7 @@ impl AdmissionHooks {
             active: AtomicBool::new(false),
             set: RwLock::new(Arc::new(HookSet::default())),
             install: Mutex::new(()),
+            sync: tokio::sync::Mutex::new(()),
             client: Arc::new(WebhookClient::new(
                 opts.client_identity,
                 opts.allow_loopback_for_tests,
@@ -402,6 +409,126 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| config_error("MutatingAdmissionPolicyBinding", &e))?;
         let set = MutatingPolicySet::new(&compiled, bindings);
         self.hooks.publish(|s| s.mutating_policies = set);
+        Ok(())
+    }
+
+    /// Synchronizes one `admissionregistration.k8s.io/v1` resource category
+    /// from storage into the live [`AdmissionHooks`] (replacing that
+    /// category's installed set, like the `set_*` installers). Invoked after
+    /// every committed, non-dry-run pipeline write (create, update, patch,
+    /// apply, delete, delete-collection) of an admission configuration
+    /// resource, before the write returns, so a stored configuration is
+    /// enforced by the time its writer sees the response.
+    ///
+    /// Stored objects already passed create / update validation; one that
+    /// no longer compiles (e.g. written by an older build) is skipped rather
+    /// than blocking every other configuration. Policy expression errors
+    /// keep surfacing per request under the policy's `failurePolicy`.
+    ///
+    /// # Errors
+    /// A storage or decode failure while listing: the write that triggered
+    /// the reload is already committed, the installed set is left unchanged
+    /// and the next write (or restart) reloads it.
+    pub(crate) async fn sync_admission_resource(&self, id: ResourceId) -> ApiResult<()> {
+        let _serialized = self.hooks.sync.lock().await;
+        match id {
+            ResourceId::MutatingWebhookConfigurations => {
+                let cfgs = self.list_all::<MutatingWebhookConfiguration>("").await?;
+                let mut hooks = Vec::new();
+                for c in sorted_by_name(&cfgs, |c| c.metadata.name.as_str()) {
+                    if let Ok(compiled) = webhook::compile_mutating(c) {
+                        hooks.extend(compiled.into_iter().map(Arc::new));
+                    }
+                }
+                self.hooks.publish(|s| s.mutating_webhooks = hooks);
+            }
+            ResourceId::ValidatingWebhookConfigurations => {
+                let cfgs = self.list_all::<ValidatingWebhookConfiguration>("").await?;
+                let mut hooks = Vec::new();
+                for c in sorted_by_name(&cfgs, |c| c.metadata.name.as_str()) {
+                    if let Ok(compiled) = webhook::compile_validating(c) {
+                        hooks.extend(compiled.into_iter().map(Arc::new));
+                    }
+                }
+                self.hooks.publish(|s| s.validating_webhooks = hooks);
+            }
+            ResourceId::ValidatingAdmissionPolicies
+            | ResourceId::ValidatingAdmissionPolicyBindings => {
+                let policies = self.list_all::<ValidatingAdmissionPolicy>("").await?;
+                let bindings = self
+                    .list_all::<ValidatingAdmissionPolicyBinding>("")
+                    .await?;
+                let compiled = {
+                    let mut cache = self
+                        .hooks
+                        .vap_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let out: Vec<_> = policies
+                        .iter()
+                        .map(|p| {
+                            let fp = fingerprint(&p.metadata, &p.spec);
+                            cache.get_or_compile(&p.metadata.name, &fp, || {
+                                validating::compile_policy(p)
+                            })
+                        })
+                        .collect();
+                    cache.retain(|n| policies.iter().any(|p| p.metadata.name == n));
+                    out
+                };
+                let compiled_bindings: Vec<_> = bindings
+                    .iter()
+                    .filter_map(|b| validating::compile_binding(b).ok())
+                    .collect();
+                let set = ValidatingPolicySet::new(compiled, compiled_bindings);
+                self.hooks.publish(|s| s.validating_policies = set);
+            }
+            ResourceId::MutatingAdmissionPolicies | ResourceId::MutatingAdmissionPolicyBindings => {
+                let policies = self.list_all::<MutatingAdmissionPolicy>("").await?;
+                let bindings = self.list_all::<MutatingAdmissionPolicyBinding>("").await?;
+                let compiled = {
+                    let mut cache = self
+                        .hooks
+                        .map_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let out: Vec<_> = policies
+                        .iter()
+                        .map(|p| {
+                            let fp = fingerprint(&p.metadata, &p.spec);
+                            cache.get_or_compile(&p.metadata.name, &fp, || {
+                                mutating::compile_policy(p)
+                            })
+                        })
+                        .collect();
+                    cache.retain(|n| policies.iter().any(|p| p.metadata.name == n));
+                    out
+                };
+                let compiled_bindings: Vec<_> = bindings
+                    .iter()
+                    .filter_map(|b| mutating::compile_binding(b).ok())
+                    .collect();
+                let set = MutatingPolicySet::new(&compiled, compiled_bindings);
+                self.hooks.publish(|s| s.mutating_policies = set);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Loads all persisted `admissionregistration.k8s.io/v1` configurations
+    /// from storage into the live [`AdmissionHooks`] (called at server
+    /// startup so persisted policies and webhooks enforce immediately across
+    /// restarts).
+    pub async fn sync_admission_from_store(&self) -> ApiResult<()> {
+        self.sync_admission_resource(ResourceId::MutatingWebhookConfigurations)
+            .await?;
+        self.sync_admission_resource(ResourceId::ValidatingWebhookConfigurations)
+            .await?;
+        self.sync_admission_resource(ResourceId::ValidatingAdmissionPolicies)
+            .await?;
+        self.sync_admission_resource(ResourceId::MutatingAdmissionPolicies)
+            .await?;
         Ok(())
     }
 
