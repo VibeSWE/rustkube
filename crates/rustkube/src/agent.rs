@@ -125,6 +125,10 @@ pub const CLIENT_CERT_FILE: &str = "kubelet-client-current.pem";
 /// installed) enrollment: CSR name, request and private key
 /// ([`PendingEnrollment`]).
 pub const PENDING_ENROLLMENT_FILE: &str = "kubelet-client-pending.pem";
+/// Lock file (`0600`, `O_NOFOLLOW`) inside `<data-dir>/pki` whose exclusive
+/// `flock` serializes every enrollment / rotation of that data dir across
+/// processes ([`EnrollLock`]).
+pub const ENROLL_LOCK_FILE: &str = ".enroll.lock";
 /// How long a CSR may stay un-issued before bootstrap/rotation gives up.
 pub const CSR_ISSUE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Interval of `GET` polls while waiting for issuance.
@@ -927,15 +931,76 @@ pub async fn request_node_client_certificate<C: RkClient>(
         .map_err(EnrollFailure::into_error)
 }
 
-/// First half of [`enroll_client_certificate`]: resumes the persisted
-/// [`PendingEnrollment`] of `<data_dir>/pki` (or generates one and
-/// persists it BEFORE submitting), then makes sure its CSR exists
-/// ([`ensure_submitted`]). A definitively rejected pending enrollment is
-/// discarded.
+/// An exclusive cross-process `flock` (`LOCK_EX`) on
+/// `<data-dir>/pki/`[`ENROLL_LOCK_FILE`]: held from BEFORE the pending
+/// enrollment is read straight through certificate installation (or
+/// rejection cleanup), so two overlapping agent starts / rotations sharing
+/// a data dir never both generate a key and overwrite each other's pending
+/// enrollment. Released when dropped (the descriptor is closed).
+#[derive(Debug)]
+pub struct EnrollLock {
+    _fd: rustix::fd::OwnedFd,
+}
+
+impl EnrollLock {
+    /// Blocks until the lock of `data_dir` is held. The lock file is opened
+    /// `O_NOFOLLOW` (never through a symlink) relative to the
+    /// `O_NOFOLLOW`-opened `pki` directory and created `0600`.
+    ///
+    /// # Errors
+    /// Filesystem failures.
+    pub fn acquire(data_dir: &Path) -> Result<Self, AgentError> {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+
+        let (dir, pki_dir) = open_pki_dir(data_dir)?;
+        let fd = rustix::fs::openat(
+            &dir,
+            ENROLL_LOCK_FILE,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| {
+            agent_err(format!(
+                "open {}/{ENROLL_LOCK_FILE} (must not be a symlink): {e}",
+                pki_dir.display()
+            ))
+        })?;
+        rustix::fs::flock(&fd, FlockOperation::LockExclusive).map_err(|e| {
+            agent_err(format!(
+                "lock {}/{ENROLL_LOCK_FILE}: {e}",
+                pki_dir.display()
+            ))
+        })?;
+        Ok(Self { _fd: fd })
+    }
+}
+
+/// [`EnrollLock::acquire`] off the async workers.
+async fn enroll_lock(data_dir: &Path) -> Result<EnrollLock, AgentError> {
+    let dir = data_dir.to_path_buf();
+    blocking(move || EnrollLock::acquire(&dir)).await
+}
+
+/// First half of [`enroll_client_certificate`]: under the [`EnrollLock`],
+/// resumes the persisted [`PendingEnrollment`] of `<data_dir>/pki` (or
+/// generates one and persists it BEFORE submitting), then makes sure its
+/// CSR exists ([`ensure_submitted`]). A definitively rejected pending
+/// enrollment is discarded.
 ///
 /// # Errors
 /// Filesystem or API failures.
 pub async fn submit_enrollment<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<PendingEnrollment, AgentError> {
+    let _lock = enroll_lock(data_dir).await?;
+    Box::pin(submit_enrollment_locked(client, data_dir, node, expiration)).await
+}
+
+/// [`submit_enrollment`] with the [`EnrollLock`] already held.
+async fn submit_enrollment_locked<C: RkClient>(
     client: &C,
     data_dir: &Path,
     node: &str,
@@ -965,14 +1030,14 @@ pub async fn submit_enrollment<C: RkClient>(
     }
 }
 
-/// Obtains and INSTALLS a node client certificate crash-safely: resume or
-/// persist + submit the pending enrollment ([`submit_enrollment`]), wait
-/// for issuance, verify the certificate against the pending key, install
-/// certificate + key atomically ([`CLIENT_CERT_FILE`]), and only THEN
-/// remove the pending enrollment. A `Denied` / `Failed` request (or an
-/// unusable certificate) discards the pending enrollment so the next
-/// attempt rotates the key; any other failure keeps it for the next
-/// attempt to resume.
+/// Obtains and INSTALLS a node client certificate crash-safely, holding
+/// the [`EnrollLock`] throughout: resume or persist + submit the pending
+/// enrollment ([`submit_enrollment`]), wait for issuance, verify the
+/// certificate against the pending key, install certificate + key
+/// atomically ([`CLIENT_CERT_FILE`]), and only THEN remove the pending
+/// enrollment. A `Denied` / `Failed` request (or an unusable certificate)
+/// discards the pending enrollment so the next attempt rotates the key;
+/// any other failure keeps it for the next attempt to resume.
 ///
 /// # Errors
 /// See [`submit_enrollment`]; `Denied` / `Failed` requests, no issuance
@@ -983,7 +1048,43 @@ pub async fn enroll_client_certificate<C: RkClient>(
     node: &str,
     expiration: Option<Duration>,
 ) -> Result<CertInfo, AgentError> {
-    let pending = Box::pin(submit_enrollment(client, data_dir, node, expiration)).await?;
+    let _lock = enroll_lock(data_dir).await?;
+    Box::pin(enroll_locked(client, data_dir, node, expiration)).await
+}
+
+/// Bootstrap enrollment (no usable certificate at startup): under the
+/// [`EnrollLock`], a still-valid certificate for `node` that a concurrent
+/// agent start installed meanwhile is reused as is; otherwise the pending
+/// enrollment is resumed (or created) and installed exactly like
+/// [`enroll_client_certificate`].
+///
+/// # Errors
+/// See [`enroll_client_certificate`].
+pub async fn bootstrap_client_certificate<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<CertInfo, AgentError> {
+    let _lock = enroll_lock(data_dir).await?;
+    let installed = {
+        let (dir, n) = (data_dir.to_path_buf(), node.to_owned());
+        blocking(move || load_existing_cert(&dir, &n)).await?
+    };
+    if let Some(info) = installed {
+        return Ok(info);
+    }
+    Box::pin(enroll_locked(client, data_dir, node, expiration)).await
+}
+
+/// [`enroll_client_certificate`] with the [`EnrollLock`] already held.
+async fn enroll_locked<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<CertInfo, AgentError> {
+    let pending = Box::pin(submit_enrollment_locked(client, data_dir, node, expiration)).await?;
     let issued = match await_issued(client, &pending, node).await {
         Ok(issued) => issued,
         Err(EnrollFailure::Retry(e)) => return Err(e),
@@ -1418,20 +1519,83 @@ fn renew_immediately(c: &CertInfo, now: i64) -> bool {
     c.not_after.saturating_sub(now) <= RENEW_IMMEDIATELY_WITHIN_SECS
 }
 
-/// Creates `<data-dir>/pki` (`0700`) and opens it `O_NOFOLLOW |
-/// O_DIRECTORY`, so a symlinked `pki` is refused instead of chmod-ed or
-/// written through. Every credential file is then accessed relative to
-/// this descriptor.
+/// `fsync`s the directory `dir`.
+fn fsync_dir(dir: &Path) -> Result<(), AgentError> {
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| agent_err(format!("open {} for fsync: {e}", dir.display())))?;
+    rustix::fs::fsync(&fd).map_err(|e| agent_err(format!("fsync {}: {e}", dir.display())))
+}
+
+/// Creates `path` (mode `mode`) and every missing ancestor (`0755`), then
+/// makes each of them durable with `sync`: every directory that did not
+/// exist before this call AND its immediate parent directory (whose entry
+/// for it would otherwise be lost on power loss). Returns the directories
+/// this call created, outermost first.
+fn create_dir_all_with(
+    path: &Path,
+    mode: rustix::fs::Mode,
+    sync: &mut dyn FnMut(&Path) -> Result<(), AgentError>,
+) -> Result<Vec<PathBuf>, AgentError> {
+    let mut missing = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(p.to_path_buf());
+                cur = p.parent();
+            }
+            Err(e) => return Err(agent_err(format!("stat {}: {e}", p.display()))),
+        }
+    }
+    missing.reverse();
+    let mut created = Vec::new();
+    for dir in &missing {
+        let m = if dir == path {
+            mode
+        } else {
+            rustix::fs::Mode::from_raw_mode(0o755)
+        };
+        match rustix::fs::mkdir(dir, m) {
+            Ok(()) => created.push(dir.clone()),
+            // Raced with a concurrent creator: still made durable below.
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(agent_err(format!("create {}: {e}", dir.display()))),
+        }
+    }
+    for dir in &missing {
+        sync(dir)?;
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync(parent)?;
+    }
+    Ok(created)
+}
+
+/// [`create_dir_all_with`] `fsync`ing every newly created directory and
+/// its parent ([`fsync_dir`]).
+fn create_dir_all_fsync(path: &Path, mode: rustix::fs::Mode) -> Result<Vec<PathBuf>, AgentError> {
+    create_dir_all_with(path, mode, &mut fsync_dir)
+}
+
+/// Creates `<data-dir>/pki` (`0700`; it, `<data-dir>` and any other newly
+/// created ancestor are `fsync`ed together with their parent directories,
+/// see [`create_dir_all_fsync`]) and opens it `O_NOFOLLOW | O_DIRECTORY`,
+/// so a symlinked `pki` is refused instead of chmod-ed or written through.
+/// Every credential file is then accessed relative to this descriptor.
 fn open_pki_dir(data_dir: &Path) -> Result<(rustix::fd::OwnedFd, PathBuf), AgentError> {
     use rustix::fs::{Mode, OFlags};
 
     let pki_dir = data_dir.join("pki");
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| agent_err(format!("create {}: {e}", data_dir.display())))?;
-    match rustix::fs::mkdir(&pki_dir, Mode::RWXU) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(e) => return Err(agent_err(format!("create {}: {e}", pki_dir.display()))),
-    }
+    create_dir_all_fsync(&pki_dir, Mode::RWXU)?;
     let dir = rustix::fs::open(
         &pki_dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -1717,22 +1881,13 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
         blocking(move || load_existing_cert(&dir, &node)).await?
     };
-    // A bootstrap (or renewal) submitted before a crash / lost response is
-    // resumed with its exact CSR name and key.
-    let resume_pending = match &existing {
-        Some(_) => {
-            let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
-            blocking(move || load_pending_enrollment(&dir, &node))
-                .await?
-                .is_some()
-        }
-        None => false,
-    };
     let info = match existing {
         Some(info) => info,
+        // No usable certificate: bootstrap (resuming a pending bootstrap
+        // OR renewal enrollment with its exact CSR name and key).
         None => {
             let boot = bootstrap_client(&cfg.bootstrap)?;
-            Box::pin(enroll_client_certificate(
+            Box::pin(bootstrap_client_certificate(
                 &boot,
                 &cfg.data_dir,
                 &cfg.node_name,
@@ -1740,6 +1895,15 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
             ))
             .await?
         }
+    };
+    // A renewal submitted before a crash / lost response (with a still
+    // valid certificate) is resumed over mTLS by the rotator.
+    let resume_pending = {
+        let _lock = enroll_lock(&cfg.data_dir).await?;
+        let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
+        blocking(move || load_pending_enrollment(&dir, &node))
+            .await?
+            .is_some()
     };
     let client = mtls_client(&cfg.bootstrap, &cert_path)?;
     let status = Arc::new(RotationStatus::default());
@@ -1862,6 +2026,56 @@ async fn wait_for_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R4 P1-6: every directory created on the way to `<data-dir>/pki` is
+    /// `fsync`ed together with its parent BEFORE persistence returns; an
+    /// existing tree creates nothing (and its directories are not synced).
+    #[test]
+    fn fresh_directories_and_their_parents_are_fsynced() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base =
+            std::env::temp_dir().join(format!("rk-agent-fsync-{}-{nanos:x}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("base");
+        let data = base.join("data");
+        let pki = data.join("pki");
+        let mut synced: Vec<PathBuf> = Vec::new();
+        let created = create_dir_all_with(&pki, rustix::fs::Mode::RWXU, &mut |p| {
+            synced.push(p.to_path_buf());
+            fsync_dir(p)
+        })
+        .expect("create");
+        assert_eq!(created, vec![data.clone(), pki.clone()]);
+        for (dir, parent) in [(&data, &base), (&pki, &data)] {
+            let at = synced.iter().position(|p| p == dir);
+            assert!(at.is_some(), "{} not fsynced: {synced:?}", dir.display());
+            assert!(
+                synced.iter().skip(at.unwrap_or(0)).any(|p| p == parent),
+                "parent {} of new {} not fsynced: {synced:?}",
+                parent.display(),
+                dir.display()
+            );
+        }
+        let mode = std::fs::metadata(&pki).map(|m| {
+            use std::os::unix::fs::PermissionsExt as _;
+            m.permissions().mode() & 0o777
+        });
+        assert_eq!(mode.ok(), Some(0o700));
+        // Nothing new: nothing created, nothing synced.
+        synced.clear();
+        let again = create_dir_all_with(&pki, rustix::fs::Mode::RWXU, &mut |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .expect("again");
+        assert!(again.is_empty() && synced.is_empty(), "{synced:?}");
+        // The real `open_pki_dir` path goes through the fsyncing creator.
+        let fresh = base.join("fresh-data");
+        let (_fd, got) = open_pki_dir(&fresh).expect("open_pki_dir");
+        assert_eq!(got, fresh.join("pki"));
+        drop(std::fs::remove_dir_all(&base));
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()

@@ -210,12 +210,12 @@ impl Authenticator for ChainAuthenticator {
             // objects: a valid client certificate authenticates without the
             // bearer header being looked at, let alone its bound objects
             // being read from storage.
-            if !creds.client_cert_chain.is_empty() {
+            if let Some(leaf) = creds.client_cert_chain.first() {
                 if let Ok(o) =
                     self.chain
                         .authenticate(&req(None), &BoundObjects::default(), &SystemClock)
                 {
-                    return Ok(o.identity);
+                    return Ok(stamp_client_cert(o.identity, Some(leaf)));
                 }
             }
             // The SA JWT authenticator is next: only now is the live,
@@ -228,7 +228,7 @@ impl Authenticator for ChainAuthenticator {
             // details to unauthenticated callers.
             self.chain
                 .authenticate(&req(creds.authorization), &bound, &SystemClock)
-                .map(|o| o.identity)
+                .map(|o| stamp_client_cert(o.identity, None))
                 .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
         })
     }
@@ -243,6 +243,26 @@ impl Authenticator for ChainAuthenticator {
     fn token_review_chain(&self) -> Option<Arc<AuthenticatorChain>> {
         Some(Arc::clone(&self.chain))
     }
+}
+
+/// Server-controlled client-certificate identity: an X.509-authenticated
+/// caller gets the SHA-256 of its DER `leaf` certificate in
+/// `extra[`[`rk_authn::EXTRA_CLIENT_CERT_SHA256`]`]` (copied onto a CSR's
+/// `spec.extra`, it proves WHICH certificate created the request); any
+/// other caller (`leaf = None`) never carries that key.
+fn stamp_client_cert(mut identity: Identity, leaf: Option<&&[u8]>) -> Identity {
+    match leaf {
+        Some(der) => {
+            identity.extra.insert(
+                rk_authn::EXTRA_CLIENT_CERT_SHA256.to_owned(),
+                vec![rk_authn::sha256_hex(der)],
+            );
+        }
+        None => {
+            identity.extra.remove(rk_authn::EXTRA_CLIENT_CERT_SHA256);
+        }
+    }
+    identity
 }
 
 pub(crate) fn bound_record(m: &rk_api_meta::ObjectMeta) -> BoundObjectRecord {
@@ -437,6 +457,14 @@ pub fn impersonate(
         return Err(ApiError::bad_request(
             "requested impersonation of uid, groups or extra without impersonating a user",
         ));
+    }
+    if req.extra.contains_key(rk_authn::EXTRA_CLIENT_CERT_SHA256) {
+        // Server-controlled: only X.509 authentication stamps it.
+        return Err(ApiError::bad_request(format!(
+            "user extra {:?} is set by client-certificate authentication and cannot be \
+             impersonated",
+            rk_authn::EXTRA_CLIENT_CERT_SHA256
+        )));
     }
     let probe = Identity {
         username: req.user.clone(),

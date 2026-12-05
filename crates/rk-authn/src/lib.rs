@@ -57,10 +57,10 @@ pub use chain::{
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use csr::{
-    GeneratedCsr, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING,
-    basic_constraints_extension, generate_csr, generate_csr_with_extensions,
-    generate_node_client_csr, parse_csr_der, parse_csr_pem, validate_kubelet_client_csr,
-    validate_kubelet_serving_csr, verify_pkcs10_pem,
+    EXTRA_CLIENT_CERT_SHA256, GeneratedCsr, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+    SIGNER_KUBELET_SERVING, basic_constraints_extension, generate_csr,
+    generate_csr_with_extensions, generate_node_client_csr, parse_csr_der, parse_csr_pem,
+    sha256_hex, validate_kubelet_client_csr, validate_kubelet_serving_csr, verify_pkcs10_pem,
 };
 pub use der::{
     ParsedCertificate, decode_pem_all, decode_pem_single_secret, encode_pem, encode_secret_pem,

@@ -45,6 +45,25 @@ pub const SIGNER_KUBELET_SERVING: &str = "kubernetes.io/kubelet-serving";
 pub const NODE_CN_PREFIX: &str = "system:node:";
 /// Group of node identities.
 pub const NODES_GROUP: &str = "system:nodes";
+/// `UserInfo.extra` key carrying the lowercase hex SHA-256 of the DER leaf
+/// client certificate that authenticated the request. Stamped ONLY by the
+/// API server's X.509 authentication (never by a token, never
+/// impersonable), so a CSR's `spec.extra` proves which certificate created
+/// it.
+pub const EXTRA_CLIENT_CERT_SHA256: &str = "authentication.rustkube.io/client-cert-sha256";
+
+/// Lowercase hex SHA-256 of `data` (e.g. a DER certificate fingerprint).
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    d.as_ref()
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ok = write!(s, "{b:02x}");
+            s
+        })
+}
 
 /// `pkcs-9-at-extensionRequest` (1.2.840.113549.1.9.14).
 const OID_EXTENSION_REQUEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E];
