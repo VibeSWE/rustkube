@@ -166,7 +166,7 @@ fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-const CRUD_VERBS: [&str; 8] = [
+pub(crate) const CRUD_VERBS: [&str; 8] = [
     "create",
     "delete",
     "deletecollection",
@@ -177,7 +177,13 @@ const CRUD_VERBS: [&str; 8] = [
     "watch",
 ];
 
-fn sub(name: &str, group: &str, version: &str, kind: &str, verbs: &[&str]) -> SubresourceInfo {
+pub(crate) fn sub(
+    name: &str,
+    group: &str,
+    version: &str,
+    kind: &str,
+    verbs: &[&str],
+) -> SubresourceInfo {
     SubresourceInfo {
         name: name.to_owned(),
         group: group.to_owned(),
@@ -578,6 +584,84 @@ impl ApiCatalog {
             }
             true
         });
+    }
+
+    /// Per-resource merge into `group/version`: upserts `upsert` (by
+    /// resource name) and withdraws the resources named in `remove`, leaving
+    /// every other resource of the group-version — built-in ones included —
+    /// untouched (a new group is created with `priority`; an existing
+    /// group keeps its own). A group-version left without resources stops
+    /// being served. With an OpenAPI bundle loaded, only the merged
+    /// resources' own paths and schemas are generated onto the bundled
+    /// document of the group-version (unlike [`Self::install`]). `false`
+    /// when nothing changed.
+    pub fn merge_resources(
+        &self,
+        group: &str,
+        priority: i32,
+        version: &str,
+        upsert: &[ResourceInfo],
+        remove: &[&str],
+    ) -> bool {
+        self.update(|st| {
+            let gi = match st.groups.iter().position(|g| g.name == group) {
+                Some(i) => i,
+                None if upsert.is_empty() => return false,
+                None => {
+                    st.groups.push(GroupInfo {
+                        name: group.to_owned(),
+                        priority,
+                        versions: Vec::new(),
+                    });
+                    st.groups.len() - 1
+                }
+            };
+            let Some(g) = st.groups.get_mut(gi) else {
+                return false;
+            };
+            let vi = match g.versions.iter().position(|v| v.version == version) {
+                Some(i) => i,
+                None if upsert.is_empty() => return false,
+                None => {
+                    g.versions.push(VersionInfo {
+                        version: version.to_owned(),
+                        resources: Vec::new(),
+                    });
+                    g.versions.len() - 1
+                }
+            };
+            let Some(v) = g.versions.get_mut(vi) else {
+                return false;
+            };
+            let mut changed = false;
+            let before = v.resources.len();
+            v.resources
+                .retain(|r| !remove.contains(&r.resource.as_str()));
+            changed |= before != v.resources.len();
+            for r in upsert {
+                match v.resources.iter_mut().find(|x| x.resource == r.resource) {
+                    Some(x) if x == r => {}
+                    Some(x) => {
+                        *x = r.clone();
+                        changed = true;
+                    }
+                    None => {
+                        v.resources.push(r.clone());
+                        changed = true;
+                    }
+                }
+            }
+            // Merged resources never take over a bundled group-version:
+            // their paths and schemas are generated per resource for
+            // whatever the bundle lacks (`bundle::missing_resources`), so
+            // the bundle's own entries stay verbatim and withdrawing the
+            // last merged resource restores the bundled document exactly.
+            if changed && v.resources.is_empty() {
+                st.overridden
+                    .retain(|(og, ov)| !(og == group && ov == version));
+            }
+            changed
+        })
     }
 
     /// Stops serving `group/version`; `false` if it was not served.

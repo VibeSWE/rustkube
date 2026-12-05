@@ -13,6 +13,9 @@
 //! localhost admin control listener (`POST /compact`, `GET /stats`,
 //! `POST /shutdown`) so `client-go` tests can deterministically trigger
 //! compaction (`410 Gone` relist recovery) and clean shutdown.
+//!
+//! `RK_HARNESS_CRDS=1` additionally serves CustomResourceDefinitions and
+//! their custom resources (`tools/kubectl-crd`).
 
 #![forbid(unsafe_code)]
 
@@ -1378,6 +1381,16 @@ async fn start_kubelet_node_proxy(
     })
 }
 
+fn maybe_enable_crds(pipeline: ApiPipeline<MvccCacher>) -> ApiPipeline<MvccCacher> {
+    // `RK_HARNESS_CRDS=1` also serves `apiextensions.k8s.io/v1` CRDs
+    // (off by default: the Phase-1 discovery goldens stay unchanged).
+    if std::env::var_os("RK_HARNESS_CRDS").is_some_and(|v| v == "1") {
+        pipeline.with_crds()
+    } else {
+        pipeline
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_harness(
     args: Args,
@@ -1391,7 +1404,7 @@ async fn run_harness(
         watch_queue_capacity: args.watch_queue_capacity,
         ..MvccConfig::default()
     };
-    let mut raw_pipeline = ApiPipeline::new(MvccCacher::with_config(cfg));
+    let mut raw_pipeline = maybe_enable_crds(ApiPipeline::new(MvccCacher::with_config(cfg)));
     if args.enable_admission {
         raw_pipeline = raw_pipeline.with_config(PipelineConfig {
             elide_noop_updates: true,
@@ -1421,11 +1434,11 @@ async fn run_harness(
         (None, None)
     };
     let pipeline = Arc::new(raw_pipeline);
-    seed_namespaces(
+    Box::pin(seed_namespaces(
         &pipeline,
         args.enable_admission || args.enable_rbac,
         args.enable_admission,
-    )
+    ))
     .await?;
     if rbac_store.is_some() {
         Box::pin(seed_bootstrap_rbac(&pipeline)).await?;

@@ -435,14 +435,21 @@ pub struct Target<'a> {
     /// the base `before-first-apply` ownership is computed from. `None` =
     /// `{}`.
     pub empty: Option<&'a Value>,
+    /// A custom resource registry ([`Registry::with_dynamic`]): when set,
+    /// the object is typed by its CRD structural schema instead of
+    /// `descriptor`.
+    pub registry: Option<&'a Registry>,
 }
 
 impl Target<'_> {
-    fn reg(&self) -> &'static Registry {
-        self.descriptor.registry()
+    fn reg(&self) -> &Registry {
+        self.registry.unwrap_or_else(|| self.descriptor.registry())
     }
 
     fn ty(&self) -> Ty {
+        if self.registry.is_some_and(|r| r.dynamic().is_some()) {
+            return Ty::Dyn(0);
+        }
         root(self.reg(), self.descriptor.msg())
     }
 }

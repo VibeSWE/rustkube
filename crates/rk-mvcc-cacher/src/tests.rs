@@ -1667,6 +1667,61 @@ fn batch_txn_per_op_expect_is_all_or_nothing() {
 }
 
 #[test]
+fn batch_txn_check_ops_fence_without_writing() {
+    use rk_store_api::{BatchOp, BatchTxnRequest, CHECK_IN_TXN, WriteOp};
+
+    let s = MvccCacher::new();
+    let fence = match s.txn_sync(TxnRequest::put("/f/crd", "v")).unwrap() {
+        TxnOutcome::Committed { rev, .. } => rev,
+        o => panic!("unexpected {o:?}"),
+    };
+    // The fence moved on: nothing commits.
+    let head = s.current_revision();
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/f/obj", "x").with_expect(ExpectRev::Absent),
+            BatchOp::check("/f/crd", ExpectRev::Exact(Revision(fence.get() + 1))),
+        ]))
+        .unwrap_err();
+    assert_eq!(
+        e,
+        StoreError::Conflict {
+            current: Some(fence)
+        }
+    );
+    assert_eq!(s.current_revision(), head);
+    assert!(s.get_sync(b"/f/obj", None).unwrap().0.is_none());
+    // The fence holds: the write commits, the checked key is untouched and
+    // its result is non-mutating.
+    let ok = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/f/obj", "x").with_expect(ExpectRev::Absent),
+            BatchOp::check("/f/crd", ExpectRev::Exact(fence)),
+        ]))
+        .unwrap();
+    assert!(ok.mutated);
+    assert_eq!(ok.results.len(), 2);
+    assert!(ok.results[0].mutated && !ok.results[1].mutated);
+    let crd = s.get_sync(b"/f/crd", None).unwrap().0.unwrap();
+    assert_eq!((crd.mod_rev, crd.version), (fence, 1));
+    // Checks alone never advance the revision.
+    let head = s.current_revision();
+    let only = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![BatchOp::check(
+            "/f/crd",
+            ExpectRev::Exact(fence),
+        )]))
+        .unwrap();
+    assert!(!only.mutated);
+    assert_eq!((only.rev, only.results.len()), (head, 1));
+    // A single-key `Check` is refused.
+    let mut t = TxnRequest::put("/f/crd", "v");
+    t.op = WriteOp::Check;
+    assert_eq!(s.txn_sync(t), Err(StoreError::Transient(CHECK_IN_TXN)));
+    assert_eq!(s.current_revision(), head);
+}
+
+#[test]
 fn batch_txn_commits_atomically_at_one_revision_with_catchup_and_rollback() {
     use rk_store_api::{BatchOp, BatchTxnRequest};
 

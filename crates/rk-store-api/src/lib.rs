@@ -211,6 +211,28 @@ pub enum WriteOp {
     },
     /// Delete the key.
     Delete,
+    /// Compare only (etcd `Compare` without a mutation): inside a
+    /// [`BatchTxnRequest`] the op's [`BatchOp::expect`] is evaluated with the
+    /// other preconditions against the pre-batch snapshot and the key is never
+    /// touched (its result is `mutated: false`; a batch of checks and no-op
+    /// deletes does not advance the revision). It lets one batch be fenced on
+    /// the exact `mod_rev` of a key it does not write. A single-key
+    /// [`TxnRequest`] refuses it with [`StoreError::Transient`]
+    /// ([`CHECK_IN_TXN`]) without evaluating anything.
+    Check,
+}
+
+/// [`StoreError::Transient`] message of a [`WriteOp::Check`] sent as a
+/// single-key [`TxnRequest`].
+pub const CHECK_IN_TXN: &str = "WriteOp::Check is only valid inside batch_txn";
+
+impl WriteOp {
+    /// Whether this op is a compare-only [`WriteOp::Check`].
+    #[inline]
+    #[must_use]
+    pub const fn is_check(&self) -> bool {
+        matches!(self, WriteOp::Check)
+    }
 }
 
 /// A single-key conditional transaction (leader pre-evaluated, Track 01 §2.1).
@@ -402,6 +424,16 @@ impl BatchOp {
         }
     }
 
+    /// Compare-only operation ([`WriteOp::Check`]): the batch commits only
+    /// while `key` satisfies `expect`; the key itself is never written.
+    pub fn check(key: impl Into<Bytes>, expect: ExpectRev) -> Self {
+        BatchOp {
+            key: key.into(),
+            op: WriteOp::Check,
+            expect,
+        }
+    }
+
     /// Attach a per-op precondition evaluated against the pre-batch snapshot.
     pub fn with_expect(mut self, expect: ExpectRev) -> Self {
         self.expect = expect;
@@ -450,6 +482,64 @@ impl BatchTxnRequest {
     /// Configure whether `prev`/`current` must be materialized per operation.
     pub fn with_return_flags(mut self, flags: TxnReturnFlags) -> Self {
         self.return_flags = flags;
+        self
+    }
+
+    /// Indices of the compare-only ([`WriteOp::Check`]) ops (empty, without
+    /// allocating, when there are none).
+    #[must_use]
+    pub fn check_positions(&self) -> Vec<usize> {
+        if !self.ops.iter().any(|o| o.op.is_check()) {
+            return Vec::new();
+        }
+        self.ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.op.is_check())
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+impl BatchTxnResponse {
+    /// For stores whose commit path yields one result per **mutating** op
+    /// (checks are planned away): re-inserts a `mutated: false` result at
+    /// every compare-only position `checks` (from
+    /// [`BatchTxnRequest::check_positions`]) so the response again has one
+    /// result per input op. A response that already has `n_ops` results is
+    /// returned unchanged.
+    ///
+    /// `O(n_ops)`: `checks` is strictly ascending (as
+    /// [`BatchTxnRequest::check_positions`] yields it) and is consumed by a
+    /// single forward cursor merged with the planned results — never searched
+    /// per output slot. An unsorted / duplicated slice is normalized first
+    /// (`O(k log k)`), so the alignment never depends on the caller's order.
+    #[must_use]
+    pub fn with_check_results(mut self, checks: &[usize], n_ops: usize) -> Self {
+        if checks.is_empty() || self.results.len() >= n_ops {
+            return self;
+        }
+        if !checks.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
+            let mut sorted = checks.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            return self.with_check_results(&sorted, n_ops);
+        }
+        let mut planned = core::mem::take(&mut self.results).into_iter();
+        let mut checks = checks.iter().copied().peekable();
+        let mut out = Vec::with_capacity(n_ops);
+        for i in 0..n_ops {
+            if checks.next_if_eq(&i).is_some() {
+                out.push(BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                });
+            } else if let Some(r) = planned.next() {
+                out.push(r);
+            }
+        }
+        self.results = out;
         self
     }
 }
@@ -843,5 +933,100 @@ mod tests {
         assert_eq!((gone.http_status(), gone.reason()), (410, "Expired"));
         assert!(StoreError::Transient("x").is_retryable());
         assert!(!StoreError::UncertainWrite.is_retryable());
+    }
+
+    #[test]
+    fn check_results_are_reinserted_in_input_order() {
+        let req = BatchTxnRequest::new(vec![
+            BatchOp::check(&b"/crd"[..], ExpectRev::Exact(Revision(7))),
+            BatchOp::put(&b"/a"[..], &b"1"[..]),
+            BatchOp::check(&b"/b"[..], ExpectRev::Absent),
+            BatchOp::delete(&b"/c"[..]),
+        ]);
+        let checks = req.check_positions();
+        assert_eq!(checks, [0, 2]);
+        assert!(req.ops[0].op.is_check() && !req.ops[1].op.is_check());
+        assert!(BatchTxnRequest::new(vec![]).check_positions().is_empty());
+        let r = |m: bool| BatchOpResult {
+            mutated: m,
+            prev: None,
+            current: None,
+        };
+        let planned = BatchTxnResponse {
+            rev: Revision(8),
+            mutated: true,
+            results: vec![r(true), r(false)],
+        };
+        let full = planned.with_check_results(&checks, 4);
+        let got: Vec<bool> = full.results.iter().map(|x| x.mutated).collect();
+        assert_eq!(got, [false, true, false, false]);
+        // Already complete (the no-op fast path answers every op): unchanged.
+        let same = full.clone().with_check_results(&checks, 4);
+        assert_eq!(same, full);
+        // Unsorted / duplicated positions are normalized, never misaligned.
+        let planned = BatchTxnResponse {
+            rev: Revision(8),
+            mutated: true,
+            results: vec![r(true), r(false)],
+        };
+        let full = planned.with_check_results(&[2, 0, 2], 4);
+        let got: Vec<bool> = full.results.iter().map(|x| x.mutated).collect();
+        assert_eq!(got, [false, true, false, false]);
+    }
+
+    /// R4 review `P1-8`: alignment is one forward pass — a 32,768-op batch
+    /// (1 put + 32,767 checks, and alternating put/check) re-aligns exactly
+    /// and in linear time (the old per-slot `contains` scan was `O(N^2)`:
+    /// ~0.5 G comparisons here, seconds in debug builds).
+    #[test]
+    fn check_results_alignment_is_linear_for_huge_batches() {
+        const N: usize = 32_768;
+        let r = |m: bool| BatchOpResult {
+            mutated: m,
+            prev: None,
+            current: None,
+        };
+        let started = std::time::Instant::now();
+        // 1 put (last) + N-1 checks.
+        let checks: Vec<usize> = (0..N - 1).collect();
+        let full = BatchTxnResponse {
+            rev: Revision(9),
+            mutated: true,
+            results: vec![r(true)],
+        }
+        .with_check_results(&checks, N);
+        assert_eq!(full.results.len(), N);
+        assert!(full.results[..N - 1].iter().all(|x| !x.mutated));
+        assert!(full.results[N - 1].mutated);
+        // Alternating check/put: every odd slot is a planned result.
+        let ops: Vec<BatchOp> = (0..N)
+            .map(|i| {
+                if i % 2 == 0 {
+                    BatchOp::check(&b"/crd"[..], ExpectRev::Absent)
+                } else {
+                    BatchOp::put(&b"/a"[..], &b"1"[..])
+                }
+            })
+            .collect();
+        let req = BatchTxnRequest::new(ops);
+        let checks = req.check_positions();
+        assert_eq!(checks.len(), N / 2);
+        let full = BatchTxnResponse {
+            rev: Revision(9),
+            mutated: true,
+            results: (0..N / 2).map(|_| r(true)).collect(),
+        }
+        .with_check_results(&checks, N);
+        let ok = full
+            .results
+            .iter()
+            .enumerate()
+            .all(|(i, x)| x.mutated == (i % 2 == 1));
+        assert!(ok && full.results.len() == N);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(500),
+            "alignment of {N} ops took {took:?}"
+        );
     }
 }

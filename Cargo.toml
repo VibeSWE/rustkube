@@ -42,6 +42,7 @@
 #                           vol_data.json journal + mountinfo crash reconstruction
 #   Tier 1 (patch engines, zero async runtime / zero I/O):
 #     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
+#     crates/rk-crd         dynamic CRD TypeRegistry: CRD validation, compiled per-version schema / CEL / SMD / printer IR
 #   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
 #     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
 #   Tier 1 (storage binding library, zero async runtime / zero I/O):
@@ -114,6 +115,7 @@ members = [
     "crates/rk-raft-store",
     "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
+    "crates/rk-crd",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -201,6 +203,7 @@ default-members = [
     "crates/rk-raft-store",
     "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
+    "crates/rk-crd",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -289,6 +292,7 @@ rk-raft-store = { path = "crates/rk-raft-store" }
 rk-raft-store-snapshot = { path = "crates/rk-raft-store-snapshot" }
 rk-wire = { path = "crates/rk-wire" }
 rk-ssa = { path = "crates/rk-ssa" }
+rk-crd = { path = "crates/rk-crd" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }

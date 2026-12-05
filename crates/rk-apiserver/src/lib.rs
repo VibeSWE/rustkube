@@ -44,6 +44,7 @@ pub mod alloc;
 pub mod auth;
 mod auth_review;
 pub mod catalog;
+pub(crate) mod crd;
 pub mod discovery;
 pub mod error;
 pub mod httpcache;

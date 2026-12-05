@@ -493,7 +493,10 @@ impl CompiledScalePaths {
         let label_selector = match spec.label_selector_path.as_deref() {
             Some(p) => {
                 let compiled = CompiledJsonPath::compile(p)?;
-                validate_scale_prefix(&compiled, ".status.", "labelSelectorPath")?;
+                // Upstream `ValidateCustomResourceDefinitionSubresources`:
+                // the selector may live under `.spec` or `.status`.
+                validate_scale_prefix(&compiled, ".status.", "labelSelectorPath")
+                    .or_else(|_| validate_scale_prefix(&compiled, ".spec.", "labelSelectorPath"))?;
                 Some(compiled)
             }
             None => None,
@@ -552,5 +555,33 @@ impl CompiledPrinterColumn {
     #[must_use]
     pub fn extract<'a>(&self, doc: &'a DynDoc) -> Option<ValueRef<'a>> {
         self.json_path.eval_first(doc)
+    }
+}
+
+#[cfg(test)]
+mod scale_path_tests {
+    use super::*;
+
+    fn spec(label: &str) -> ScaleSubresourceSpec {
+        ScaleSubresourceSpec {
+            spec_replicas_path: ".spec.replicas".to_owned(),
+            status_replicas_path: ".status.replicas".to_owned(),
+            label_selector_path: Some(label.to_owned()),
+        }
+    }
+
+    #[test]
+    fn label_selector_path_may_live_under_spec_or_status() {
+        for ok in [".spec.selector", ".status.selector"] {
+            let c = CompiledScalePaths::compile(&spec(ok)).unwrap();
+            let doc = DynDoc::parse_str(
+                r#"{"spec":{"replicas":2,"selector":"a=b"},"status":{"replicas":1,"selector":"a=b"}}"#,
+            )
+            .unwrap();
+            assert_eq!(c.extract_label_selector(&doc), Some("a=b"), "{ok}");
+        }
+        for bad in [".metadata.labels", ".selector", ".spec."] {
+            assert!(CompiledScalePaths::compile(&spec(bad)).is_err(), "{bad}");
+        }
     }
 }

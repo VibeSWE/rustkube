@@ -1,0 +1,1733 @@
+//! Internal races of the custom resource write path: a request that
+//! resolved its [`CrRef`] from a registry snapshot taken before a CRD was
+//! deleted and recreated, marked for deletion or had its storage version
+//! switched — by a write no reconcile has observed yet — reaches the store
+//! afterwards; watches subscribed after such a change; and stored CRDs
+//! whose names are reserved.
+
+use core::task::{Context, Poll, Waker};
+
+use rk_api_apiextensions::CustomResourceDefinition;
+use rk_api_meta::DeleteOptions;
+use rk_client_api::Identity;
+use rk_dst::block_on;
+use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::KvStore;
+use rk_wire::Method;
+use serde_json::{Value, json};
+
+use super::object::stored_meta;
+use super::rest::{CrRef, CrWrite};
+use super::watch::{CrWatch, WatchTarget};
+use crate::pipeline::{ApiPipeline, UpdateMode, WriteOpts};
+use crate::rest::{RestReply, RestRequest, RestWatch};
+use crate::ssa::Tracking;
+use crate::watch::WatchParams;
+
+const CRDS: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+const CRD: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.com";
+
+fn req(api: &ApiPipeline<MvccCacher>, method: Method, target: &str, body: &Value) -> (u16, Value) {
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let raw = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap_or_default()
+    };
+    let reply = block_on(api.handle(&RestRequest {
+        method,
+        target,
+        accept: "application/json",
+        content_type: "application/json",
+        body: &raw,
+        identity: &id,
+        user_agent: "",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    }));
+    match reply {
+        RestReply::Response(r) => (r.code, serde_json::from_slice(&r.body).unwrap_or_default()),
+        _ => (0, Value::Null),
+    }
+}
+
+fn version(name: &str, storage: bool) -> Value {
+    json!({
+        "name": name, "served": true, "storage": storage,
+        "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+            "spec": {"type": "object", "properties": {"size": {"type": "integer"}}}
+        }}}
+    })
+}
+
+fn crd(versions: &[Value]) -> Value {
+    json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "scope": "Namespaced",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "versions": versions
+        }
+    })
+}
+
+fn stale_ref(api: &ApiPipeline<MvccCacher>, v: &str) -> CrRef {
+    let (crd, ver) = api
+        .crd_types()
+        .and_then(|t| t.resolve("example.com", v, "widgets"))
+        .unwrap_or_else(|| panic!("widgets {v} is served"));
+    CrRef { crd, ver }
+}
+
+fn widget(api_version: &str, name: &str) -> Value {
+    json!({
+        "apiVersion": api_version, "kind": "Widget",
+        "metadata": {"name": name, "namespace": "default"},
+        "spec": {"size": 1}
+    })
+}
+
+const INTERNAL: CrWrite<'static> = CrWrite {
+    dry_run: false,
+    tracking: Tracking::Off,
+    identity: None,
+};
+
+#[test]
+fn stale_create_racing_crd_deletion_and_recreation_leaves_no_orphan() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    assert_eq!(
+        req(&api, Method::Post, CRDS, &crd(&[version("v1", true)])).0,
+        201
+    );
+    let stale = stale_ref(&api, "v1");
+    // The CRD is deleted (no instances: it goes away at once) and
+    // recreated under a new uid while the create is in flight.
+    assert_eq!(req(&api, Method::Delete, CRD, &Value::Null).0, 200);
+    assert_eq!(req(&api, Method::Get, CRD, &Value::Null).0, 404);
+    let (code, again) = req(&api, Method::Post, CRDS, &crd(&[version("v1", true)]));
+    assert_eq!(code, 201, "{again}");
+    assert_ne!(
+        again["metadata"]["uid"].as_str(),
+        Some(stale.crd.uid.as_str())
+    );
+
+    let obj = widget("example.com/v1", "orphan");
+    let meta = stored_meta(&obj).unwrap();
+    let err = block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 405, "{}", err.message());
+    // Nothing was committed: the replacement CRD sees no instance.
+    let (code, list) = req(
+        &api,
+        Method::Get,
+        "/apis/example.com/v1/widgets",
+        &Value::Null,
+    );
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(list["items"], json!([]), "{list}");
+    let key = format!("{}default/orphan", stale.crd.prefix());
+    assert!(
+        block_on(api.store.get(key.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+}
+
+#[test]
+fn stale_create_racing_a_storage_switch_writes_the_new_storage_version() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let two = crd(&[version("v1", true), version("v2", false)]);
+    assert_eq!(req(&api, Method::Post, CRDS, &two).0, 201);
+    let stale = stale_ref(&api, "v1");
+    assert_eq!(stale.crd.storage_version, "v1");
+    // Storage moves to v2 (v1 stays served) while the create is in flight.
+    let (_, mut cur) = req(&api, Method::Get, CRD, &Value::Null);
+    cur["spec"]["versions"] = json!([version("v1", false), version("v2", true)]);
+    let (code, out) = req(&api, Method::Put, CRD, &cur);
+    assert_eq!(code, 200, "{out}");
+
+    let obj = widget("example.com/v1", "w");
+    let meta = stored_meta(&obj).unwrap();
+    let written = block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap();
+    // Answered at the request version, stored at the new storage version.
+    assert_eq!(written["apiVersion"], "example.com/v1");
+    let key = format!("{}default/w", stale.crd.prefix());
+    let raw = block_on(api.store.get(key.as_bytes(), None))
+        .unwrap()
+        .0
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&raw.value).unwrap();
+    assert_eq!(stored["apiVersion"], "example.com/v2", "{stored}");
+    // The stale snapshot was noticed: the next request reconciles.
+    assert!(api.crds.as_ref().is_some_and(|s| s.needs_reconcile()));
+    let (code, got) = req(
+        &api,
+        Method::Get,
+        "/apis/example.com/v2/namespaces/default/widgets/w",
+        &Value::Null,
+    );
+    assert_eq!(code, 200, "{got}");
+    assert_eq!(got["spec"]["size"], 1);
+}
+
+const NAME: &str = "widgets.example.com";
+
+fn admin() -> Identity {
+    Identity::new("system:admin").with_group("system:masters")
+}
+
+/// The stored CRD.
+fn stored_crd(api: &ApiPipeline<MvccCacher>) -> CustomResourceDefinition {
+    block_on(api.lookup::<CustomResourceDefinition>("", NAME))
+        .unwrap()
+        .unwrap()
+}
+
+/// A CRD write through the pipeline alone: no reconcile observes it.
+fn write_crd_unobserved(api: &ApiPipeline<MvccCacher>, crd: CustomResourceDefinition) {
+    let id = admin();
+    block_on(api.update::<CustomResourceDefinition>(
+        "",
+        NAME,
+        crd,
+        UpdateMode::Main,
+        &WriteOpts::new(&id, false),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn stale_create_racing_unreconciled_deletion_marking_is_refused() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    assert_eq!(
+        req(&api, Method::Post, CRDS, &crd(&[version("v1", true)])).0,
+        201
+    );
+    let stale = stale_ref(&api, "v1");
+    assert!(!stale.crd.terminating);
+    // The CRD is marked for deletion (its cleanup finalizer holds it) by a
+    // write no reconcile ran after: the served snapshot still says "live".
+    let id = admin();
+    block_on(api.delete::<CustomResourceDefinition>(
+        "",
+        NAME,
+        &DeleteOptions::default(),
+        &WriteOpts::new(&id, false),
+    ))
+    .unwrap();
+    assert!(stored_crd(&api).metadata.deletion_timestamp.is_some());
+    assert!(!stale_ref(&api, "v1").crd.terminating, "not reconciled yet");
+
+    let obj = widget("example.com/v1", "orphan");
+    let meta = stored_meta(&obj).unwrap();
+    let err = block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 405, "{}", err.message());
+    let key = format!("{}default/orphan", stale.crd.prefix());
+    assert!(
+        block_on(api.store.get(key.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none(),
+        "no instance outlives its CRD"
+    );
+    assert!(api.crds.as_ref().is_some_and(|s| s.needs_reconcile()));
+}
+
+#[test]
+fn stale_create_racing_an_unreconciled_storage_switch_re_encodes() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let two = crd(&[version("v1", true), version("v2", false)]);
+    assert_eq!(req(&api, Method::Post, CRDS, &two).0, 201);
+    let stale = stale_ref(&api, "v1");
+    let mut cur = stored_crd(&api);
+    for v in cur.spec.versions.as_mut().unwrap() {
+        v.storage = v.name == "v2";
+    }
+    write_crd_unobserved(&api, cur);
+    assert_eq!(
+        stale_ref(&api, "v1").crd.storage_version,
+        "v1",
+        "not reconciled yet"
+    );
+
+    let obj = widget("example.com/v1", "w");
+    let meta = stored_meta(&obj).unwrap();
+    let written = block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap();
+    assert_eq!(written["apiVersion"], "example.com/v1");
+    let key = format!("{}default/w", stale.crd.prefix());
+    let raw = block_on(api.store.get(key.as_bytes(), None))
+        .unwrap()
+        .0
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&raw.value).unwrap();
+    assert_eq!(stored["apiVersion"], "example.com/v2", "{stored}");
+
+    // A stale update re-encodes too.
+    let (rv, mut upd) = (raw.mod_rev, written.clone());
+    upd["spec"]["size"] = json!(5);
+    upd["metadata"]["resourceVersion"] = json!(rv.0.to_string());
+    let meta = stored_meta(&upd).unwrap();
+    let mut cur = stored_crd(&api);
+    cur.metadata
+        .labels
+        .get_or_insert_with(Default::default)
+        .insert("x".into(), "y".into());
+    write_crd_unobserved(&api, cur);
+    let out = block_on(api.cr_update(&stale, "default", "w", upd, meta, "", INTERNAL)).unwrap();
+    assert_eq!(out["spec"]["size"], 5);
+    let raw = block_on(api.store.get(key.as_bytes(), None))
+        .unwrap()
+        .0
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&raw.value).unwrap();
+    assert_eq!(stored["apiVersion"], "example.com/v2", "{stored}");
+    assert_eq!(stored["spec"]["size"], 5, "{stored}");
+}
+
+/// Every event available now, and whether the stream ended.
+fn poll_watch(w: &mut CrWatch<<MvccCacher as KvStore>::Watch>) -> (usize, bool) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut n = 0;
+    loop {
+        match w.poll_out(&mut cx) {
+            Poll::Ready(Some(_)) => n += 1,
+            Poll::Ready(None) => return (n, true),
+            Poll::Pending => return (n, false),
+        }
+    }
+}
+
+#[test]
+fn a_watch_subscribed_after_its_crd_was_withdrawn_ends() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let two = crd(&[version("v1", true), version("v2", false)]);
+    assert_eq!(req(&api, Method::Post, CRDS, &two).0, 201);
+    let stale = stale_ref(&api, "v2");
+    let params = WatchParams::default();
+    // Still served: the watch runs.
+    let mut live = api
+        .cr_watch(stale.clone(), "default", &params, WatchTarget::Object)
+        .unwrap();
+    assert_eq!(poll_watch(&mut live), (0, false));
+    // v2 stops being served between route resolution and subscription.
+    let mut cur = stored_crd(&api);
+    for v in cur.spec.versions.as_mut().unwrap() {
+        if v.name == "v2" {
+            v.served = false;
+        }
+    }
+    write_crd_unobserved(&api, cur);
+    let mut late = api
+        .cr_watch(stale.clone(), "default", &params, WatchTarget::Object)
+        .unwrap();
+    assert_eq!(poll_watch(&mut late), (0, true), "the withdrawal is seen");
+    assert!(poll_watch(&mut live).1);
+
+    // The routed revision was compacted away: the CRD's current state is
+    // re-read instead (served → runs; gone → ends).
+    let v1 = stale_ref(&api, "v1");
+    let rev = api.store.current_revision();
+    block_on(api.store.compact(rev)).unwrap();
+    let mut w = api
+        .cr_watch(v1.clone(), "default", &params, WatchTarget::Object)
+        .unwrap();
+    assert_eq!(poll_watch(&mut w), (0, false));
+    assert_eq!(req(&api, Method::Delete, CRD, &Value::Null).0, 200);
+    assert_eq!(req(&api, Method::Get, CRD, &Value::Null).0, 404);
+    let rev = api.store.current_revision();
+    block_on(api.store.compact(rev)).unwrap();
+    let mut gone = api
+        .cr_watch(v1, "default", &params, WatchTarget::Object)
+        .unwrap();
+    assert_eq!(poll_watch(&mut gone), (0, true));
+    assert!(poll_watch(&mut w).1);
+}
+
+#[test]
+fn stored_established_crds_with_reserved_names_are_never_routed() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    assert_eq!(
+        req(&api, Method::Post, CRDS, &crd(&[version("v1", true)])).0,
+        201
+    );
+    // A stored CRD that says `Established=True` for names a built-in now
+    // serves (e.g. written before `PodGroup` existed).
+    let mut forged = stored_crd(&api);
+    forged.metadata.name = "podgroups.scheduling.k8s.io".to_owned();
+    forged.metadata.uid = "forged-uid".to_owned();
+    forged.spec.group = "scheduling.k8s.io".to_owned();
+    for n in [&mut forged.spec.names, &mut forged.status.accepted_names] {
+        n.plural = "podgroups".to_owned();
+        n.singular = "podgroup".to_owned();
+        n.kind = "PodGroup".to_owned();
+        n.list_kind = "PodGroupList".to_owned();
+    }
+    assert!(rk_crd::status::is_condition_true(
+        &forged,
+        rk_crd::condition::ESTABLISHED
+    ));
+    let st = api.crds.clone().unwrap();
+    api.publish_crds(&st, &[stored_crd(&api), forged]);
+    let types = api.crd_types().unwrap();
+    assert!(
+        types
+            .resolve("scheduling.k8s.io", "v1", "podgroups")
+            .is_none()
+    );
+    let entry = types.by_resource("scheduling.k8s.io", "podgroups").unwrap();
+    assert!(!entry.established);
+    assert!(types.resolve("example.com", "v1", "widgets").is_some());
+}
+
+// ---------------------------------------------------------------------------
+// R3 review P1-1: a CRD whose `Established` was revoked still cleans its
+// isolated prefix before its finalizer goes
+// ---------------------------------------------------------------------------
+
+/// A CRD write through the pipeline alone (`mode`), for CRD `name`.
+fn write_named_unobserved(
+    api: &ApiPipeline<MvccCacher>,
+    name: &str,
+    crd: CustomResourceDefinition,
+    mode: UpdateMode,
+) {
+    let id = admin();
+    block_on(api.update::<CustomResourceDefinition>(
+        "",
+        name,
+        crd,
+        mode,
+        &WriteOpts::new(&id, false),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_revoked_crd_deletes_its_instances_before_dropping_its_finalizer() {
+    const NAMED: &str = "widgets.scheduling.k8s.io";
+    const ITEMS: &str = "/apis/scheduling.k8s.io/v1/namespaces/default/widgets";
+    const CR_KEY: &str = "/registry/crds/scheduling.k8s.io/widgets/default/w";
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let mut c = crd(&[version("v1", true)]);
+    c["metadata"]["name"] = json!(NAMED);
+    c["spec"]["group"] = json!("scheduling.k8s.io");
+    let mut pre = c.clone();
+    pre["spec"]["names"]["kind"] = json!("PodGroup");
+    pre["spec"]["names"]["listKind"] = json!("PodGroupList");
+    let (code, b) = req(&api, Method::Post, CRDS, &pre);
+    assert_eq!(code, 201, "{b}");
+    let url = format!("{CRDS}/{NAMED}");
+
+    // A pre-upgrade state: accepted and established as `PodGroup` before
+    // `PodGroup` became a built-in kind of `scheduling.k8s.io`, with an
+    // instance stored under its isolated prefix back then.
+    let lookup = || {
+        block_on(api.lookup::<CustomResourceDefinition>("", NAMED))
+            .unwrap()
+            .unwrap()
+    };
+    let mut cur = lookup();
+    cur.status.accepted_names = cur.spec.names.clone();
+    rk_crd::set_condition(
+        &mut cur,
+        rk_crd::condition::NAMES_ACCEPTED,
+        "True",
+        "NoConflicts",
+        "no conflicts found",
+        rk_api_meta::Time::default(),
+    );
+    rk_crd::set_condition(
+        &mut cur,
+        rk_crd::condition::ESTABLISHED,
+        "True",
+        "InitialNamesAccepted",
+        "the initial names have been accepted",
+        rk_api_meta::Time::default(),
+    );
+    write_named_unobserved(&api, NAMED, cur, UpdateMode::Status);
+    let instance = json!({
+        "apiVersion": "scheduling.k8s.io/v1", "kind": "PodGroup",
+        "metadata": {"name": "w", "namespace": "default", "uid": "pre-upgrade-uid",
+                     "creationTimestamp": "2026-01-01T00:00:00Z"},
+        "spec": {"size": 1}
+    });
+    let put = rk_store_api::TxnRequest::create(
+        CR_KEY.as_bytes().to_vec(),
+        serde_json::to_vec(&instance).unwrap(),
+    );
+    assert!(matches!(
+        block_on(api.store.txn(put)).unwrap(),
+        rk_store_api::TxnOutcome::Committed { .. }
+    ));
+    // The establishing controller revokes it: never routed again.
+    block_on(api.reconcile_crds()).unwrap();
+    let revoked = lookup();
+    assert!(!rk_crd::status::is_condition_true(
+        &revoked,
+        rk_crd::condition::ESTABLISHED
+    ));
+    assert!(
+        block_on(api.store.get(CR_KEY.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_some()
+    );
+
+    // Deleting it removes the instance first, then the CRD.
+    let mut events = api
+        .store
+        .subscribe(b"/registry/", api.store.current_revision())
+        .unwrap();
+    let (code, b) = req(&api, Method::Delete, &url, &Value::Null);
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(req(&api, Method::Get, &url, &Value::Null).0, 404);
+    assert!(
+        block_on(api.store.get(CR_KEY.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+    let crd_key = rk_crd::crd_key(NAMED);
+    let mut deleted = Vec::new();
+    while let Ok(Some(ev)) = rk_store_api::WatchCursor::try_next(&mut events) {
+        if let rk_store_api::WatchEvent::Deleted { prev, .. } = ev {
+            deleted.push(String::from_utf8_lossy(&prev.key).into_owned());
+        }
+    }
+    let at = |k: &str| deleted.iter().position(|d| d == k);
+    assert!(
+        at(CR_KEY).is_some_and(|i| at(&crd_key).is_some_and(|j| i < j)),
+        "the instance is deleted before the CRD: {deleted:?}"
+    );
+
+    // Recreated with an allowed kind: nothing resurfaces.
+    let (code, b) = req(&api, Method::Post, CRDS, &c);
+    assert_eq!(code, 201, "{b}");
+    let (code, list) = req(&api, Method::Get, ITEMS, &Value::Null);
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(list["items"], json!([]), "{list}");
+}
+
+// ---------------------------------------------------------------------------
+// R3 review P1-3: a write retried after the CRD moved on re-checks the
+// served version and is re-validated against the live CRD
+// ---------------------------------------------------------------------------
+
+/// `spec` CEL rules of `v1` replaced by `rules` through a PUT of the CRD.
+fn put_spec_rules(api: &ApiPipeline<MvccCacher>, rules: &Value) {
+    let (_, mut cur) = req(api, Method::Get, CRD, &Value::Null);
+    cur["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["x-kubernetes-validations"] =
+        rules.clone();
+    let (code, out) = req(api, Method::Put, CRD, &cur);
+    assert_eq!(code, 200, "{out}");
+}
+
+#[test]
+fn a_retried_write_is_revalidated_against_the_live_crd() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    assert_eq!(
+        req(&api, Method::Post, CRDS, &crd(&[version("v1", true)])).0,
+        201
+    );
+    // Create: valid under the CRD it was routed with, not under the one a
+    // concurrent CRD update made live.
+    let stale = stale_ref(&api, "v1");
+    put_spec_rules(
+        &api,
+        &json!([{"rule": "self.size >= 5", "message": "too small"}]),
+    );
+    let obj = widget("example.com/v1", "small");
+    let meta = stored_meta(&obj).unwrap();
+    let err = block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 422, "{}", err.message());
+    assert!(err.message().contains("too small"), "{}", err.message());
+    let key = format!("{}default/small", stale.crd.prefix());
+    assert!(
+        block_on(api.store.get(key.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none(),
+        "an invalid object was committed"
+    );
+
+    // Update: the same for a changed field.
+    let mut big = widget("example.com/v1", "big");
+    big["spec"]["size"] = json!(7);
+    let items = "/apis/example.com/v1/namespaces/default/widgets";
+    let (code, written) = req(&api, Method::Post, items, &big);
+    assert_eq!(code, 201, "{written}");
+    let stale = stale_ref(&api, "v1");
+    put_spec_rules(
+        &api,
+        &json!([{"rule": "self.size <= 7", "message": "too big"}]),
+    );
+    let mut upd = written.clone();
+    upd["spec"]["size"] = json!(8);
+    let meta = stored_meta(&upd).unwrap();
+    let err =
+        block_on(api.cr_update(&stale, "default", "big", upd, meta, "", INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 422, "{}", err.message());
+    assert!(err.message().contains("too big"), "{}", err.message());
+    let (_, got) = req(&api, Method::Get, &format!("{items}/big"), &Value::Null);
+    assert_eq!(got["spec"]["size"], 7, "{got}");
+}
+
+#[test]
+fn a_retried_write_of_a_version_no_longer_served_is_not_found() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let two = crd(&[version("v1", true), version("v2", false)]);
+    assert_eq!(req(&api, Method::Post, CRDS, &two).0, 201);
+    let stale = stale_ref(&api, "v2");
+    let (_, mut cur) = req(&api, Method::Get, CRD, &Value::Null);
+    cur["spec"]["versions"][1]["served"] = json!(false);
+    let (code, out) = req(&api, Method::Put, CRD, &cur);
+    assert_eq!(code, 200, "{out}");
+
+    let obj = widget("example.com/v2", "w");
+    let meta = stored_meta(&obj).unwrap();
+    let err = block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 404, "{}", err.message());
+    let key = format!("{}default/w", stale.crd.prefix());
+    assert!(
+        block_on(api.store.get(key.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R4 review P1-1: a revoked CRD whose `status.acceptedNames.plural` differs
+// from `spec.names.plural` still cleans its spec-derived isolated prefix
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_revoked_crd_with_drifted_accepted_plural_cleans_its_spec_prefix() {
+    const NAMED: &str = "podgroups.scheduling.k8s.io";
+    const CR_KEY: &str = "/registry/crds/scheduling.k8s.io/podgroups/default/w";
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let mut c = crd(&[version("v1", true)]);
+    c["metadata"]["name"] = json!(NAMED);
+    c["spec"]["group"] = json!("scheduling.k8s.io");
+    c["spec"]["names"] = json!({
+        "plural": "podgroups", "singular": "podgroup",
+        "kind": "PodGroup", "listKind": "PodGroupList"
+    });
+    let (code, b) = req(&api, Method::Post, CRDS, &c);
+    assert_eq!(code, 201, "{b}");
+    let url = format!("{CRDS}/{NAMED}");
+    let lookup = || {
+        block_on(api.lookup::<CustomResourceDefinition>("", NAMED))
+            .unwrap()
+            .unwrap()
+    };
+    // A pre-upgrade state: established under an accepted plural that has
+    // since drifted from `spec.names.plural`, with an instance stored under
+    // the spec-derived isolated prefix.
+    let mut cur = lookup();
+    cur.status.accepted_names = cur.spec.names.clone();
+    cur.status.accepted_names.plural = "legacypodgroups".to_owned();
+    rk_crd::set_condition(
+        &mut cur,
+        rk_crd::condition::ESTABLISHED,
+        "True",
+        "InitialNamesAccepted",
+        "the initial names have been accepted",
+        rk_api_meta::Time::default(),
+    );
+    write_named_unobserved(&api, NAMED, cur, UpdateMode::Status);
+    let instance = json!({
+        "apiVersion": "scheduling.k8s.io/v1", "kind": "PodGroup",
+        "metadata": {"name": "w", "namespace": "default", "uid": "pre-upgrade-uid",
+                     "creationTimestamp": "2026-01-01T00:00:00Z"},
+        "spec": {"size": 1}
+    });
+    let put = rk_store_api::TxnRequest::create(
+        CR_KEY.as_bytes().to_vec(),
+        serde_json::to_vec(&instance).unwrap(),
+    );
+    assert!(matches!(
+        block_on(api.store.txn(put)).unwrap(),
+        rk_store_api::TxnOutcome::Committed { .. }
+    ));
+    block_on(api.reconcile_crds()).unwrap();
+    let revoked = lookup();
+    assert!(!rk_crd::status::is_condition_true(
+        &revoked,
+        rk_crd::condition::ESTABLISHED
+    ));
+    assert_eq!(
+        revoked.status.accepted_names.plural, "legacypodgroups",
+        "the accepted plural still differs from spec.names.plural"
+    );
+
+    // A compiled snapshot whose name is not `<spec plural>.<spec group>`
+    // owns no prefix: the probe fails loudly instead of reading `false`.
+    let compiled = api
+        .crd_types()
+        .and_then(|t| t.get(NAMED).cloned())
+        .expect("the revoked CRD is compiled");
+    assert_ne!(compiled.names.plural, compiled.spec_plural);
+    assert!(block_on(api.has_custom_resources(&compiled)).unwrap());
+    let mut foreign = rk_crd::CompiledCrd::clone(&compiled);
+    foreign.spec_plural = "legacypodgroups".to_owned();
+    let err = block_on(api.has_custom_resources(&foreign)).unwrap_err();
+    assert_eq!(err.code(), 500, "{}", err.message());
+
+    // Deleting it removes the instance first, then the CRD.
+    let mut events = api
+        .store
+        .subscribe(b"/registry/", api.store.current_revision())
+        .unwrap();
+    let (code, b) = req(&api, Method::Delete, &url, &Value::Null);
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(req(&api, Method::Get, &url, &Value::Null).0, 404);
+    assert!(
+        block_on(api.store.get(CR_KEY.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none(),
+        "the instance was orphaned"
+    );
+    let crd_key = rk_crd::crd_key(NAMED);
+    let mut deleted = Vec::new();
+    while let Ok(Some(ev)) = rk_store_api::WatchCursor::try_next(&mut events) {
+        if let rk_store_api::WatchEvent::Deleted { prev, .. } = ev {
+            deleted.push(String::from_utf8_lossy(&prev.key).into_owned());
+        }
+    }
+    let at = |k: &str| deleted.iter().position(|d| d == k);
+    assert!(
+        at(CR_KEY).is_some_and(|i| at(&crd_key).is_some_and(|j| i < j)),
+        "the instance is deleted before the CRD: {deleted:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R4 review P1-2 / P1-3: a `/status` or `/scale` write retried after the
+// CRD moved on validates the full stored candidate under the live CRD
+// ---------------------------------------------------------------------------
+
+const ITEMS: &str = "/apis/example.com/v1/namespaces/default/widgets";
+
+/// `widgets.example.com` (`v1` only) with `/status` and `/scale`
+/// (`specReplicasPath`) and the given `spec` properties / root rules.
+fn sub_crd(spec_props: &Value, root_rules: &Value, replicas_path: &str) -> Value {
+    let mut schema = json!({"type": "object", "properties": {
+        "spec": {"type": "object", "properties": spec_props},
+        "status": {"type": "object", "properties": {
+            "phase": {"type": "string"}, "replicas": {"type": "integer"}
+        }}
+    }});
+    if root_rules.as_array().is_some_and(|a| !a.is_empty()) {
+        schema["x-kubernetes-validations"] = root_rules.clone();
+    }
+    json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "scope": "Namespaced",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": schema},
+                "subresources": {"status": {}, "scale": {
+                    "specReplicasPath": replicas_path,
+                    "statusReplicasPath": ".status.replicas"
+                }}
+            }]
+        }
+    })
+}
+
+/// Replaces the live CRD's `v1` schema / subresources with `next`'s.
+fn put_crd_like(api: &ApiPipeline<MvccCacher>, next: &Value) {
+    let (_, mut cur) = req(api, Method::Get, CRD, &Value::Null);
+    cur["spec"]["versions"] = next["spec"]["versions"].clone();
+    let (code, out) = req(api, Method::Put, CRD, &cur);
+    assert_eq!(code, 200, "{out}");
+}
+
+const NOT_READY_WHEN_LOCKED: &str = "!has(self.spec.locked) || !self.spec.locked || \
+     !has(self.status) || !has(self.status.phase) || self.status.phase != 'Ready'";
+
+#[test]
+fn a_retried_status_write_validates_the_full_stored_candidate() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let hidden = sub_crd(
+        &json!({"size": {"type": "integer"}}),
+        &json!([]),
+        ".spec.size",
+    );
+    let (code, b) = req(&api, Method::Post, CRDS, &hidden);
+    assert_eq!(code, 201, "{b}");
+    // Stored with `spec.locked` (written when a schema declared it): the
+    // version the request is prepared with hides it.
+    for (name, locked) in [("locked", true), ("open", false)] {
+        let key = format!("/registry/crds/example.com/widgets/default/{name}");
+        let obj = json!({
+            "apiVersion": "example.com/v1", "kind": "Widget",
+            "metadata": {"name": name, "namespace": "default", "uid": format!("uid-{name}"),
+                         "creationTimestamp": "2026-01-01T00:00:00Z", "generation": 1},
+            "spec": {"size": 1, "locked": locked},
+            "status": {"phase": "Pending"}
+        });
+        let put =
+            rk_store_api::TxnRequest::create(key.into_bytes(), serde_json::to_vec(&obj).unwrap());
+        assert!(matches!(
+            block_on(api.store.txn(put)).unwrap(),
+            rk_store_api::TxnOutcome::Committed { .. }
+        ));
+    }
+    let stale = stale_ref(&api, "v1");
+    // Both `/status` writes are prepared through the version that hides it.
+    let prepared = |name: &str| {
+        let (code, cur) = req(&api, Method::Get, &format!("{ITEMS}/{name}"), &Value::Null);
+        assert_eq!(code, 200, "{cur}");
+        assert!(cur["spec"].get("locked").is_none(), "hidden: {cur}");
+        let mut upd = cur.clone();
+        upd["status"] = json!({"phase": "Ready"});
+        upd
+    };
+    let (locked, open) = (prepared("locked"), prepared("open"));
+    let status_write = |name: &str, upd: Value| {
+        let meta = stored_meta(&upd).unwrap();
+        block_on(api.cr_update(&stale, "default", name, upd, meta, "status", INTERNAL))
+    };
+    // Concurrently the CRD exposes `locked` and forbids `Ready` while locked.
+    let live = sub_crd(
+        &json!({"size": {"type": "integer"}, "locked": {"type": "boolean"}}),
+        &json!([{"rule": NOT_READY_WHEN_LOCKED, "message": "locked objects cannot be Ready"}]),
+        ".spec.size",
+    );
+    put_crd_like(&api, &live);
+
+    let err = status_write("locked", locked).unwrap_err();
+    assert_eq!(err.code(), 422, "{}", err.message());
+    assert!(
+        err.message().contains("locked objects cannot be Ready"),
+        "{}",
+        err.message()
+    );
+    let (_, got) = req(&api, Method::Get, &format!("{ITEMS}/locked"), &Value::Null);
+    assert_eq!(got["status"]["phase"], "Pending", "never committed: {got}");
+    assert_eq!(got["spec"]["locked"], true, "{got}");
+
+    // The same retry of an unlocked object commits, keeping `locked`.
+    let out = status_write("open", open).unwrap();
+    assert_eq!(out["status"]["phase"], "Ready", "{out}");
+    let (_, got) = req(&api, Method::Get, &format!("{ITEMS}/open"), &Value::Null);
+    assert_eq!(got["status"]["phase"], "Ready", "{got}");
+    assert_eq!(got["spec"]["locked"], false, "{got}");
+}
+
+#[test]
+fn a_retried_scale_write_never_acks_a_moved_replicas_path() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let props = json!({"size": {"type": "integer"}, "other": {"type": "integer"}});
+    let (code, b) = req(
+        &api,
+        Method::Post,
+        CRDS,
+        &sub_crd(&props, &json!([]), ".spec.size"),
+    );
+    assert_eq!(code, 201, "{b}");
+    let mut w = widget("example.com/v1", "w");
+    w["spec"] = json!({"size": 3, "other": 3});
+    let (code, b) = req(&api, Method::Post, ITEMS, &w);
+    assert_eq!(code, 201, "{b}");
+    let scale_url = format!("{ITEMS}/w/scale");
+    // What `/scale` hands `cr_update`: the object with the requested count
+    // at the `specReplicasPath` the request resolved (`.spec.size`).
+    let scale_write = |stale: &CrRef, replicas: i64| {
+        let (_, cur) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
+        let mut upd = cur.clone();
+        upd["spec"]["size"] = json!(replicas);
+        let meta = stored_meta(&upd).unwrap();
+        block_on(api.cr_update(stale, "default", "w", upd, meta, "scale", INTERNAL))
+    };
+
+    // `specReplicasPath` moves to `.spec.other` while a scale to 9 is in
+    // flight: never a silent ack with the count at a path nobody reads.
+    let stale = stale_ref(&api, "v1");
+    put_crd_like(&api, &sub_crd(&props, &json!([]), ".spec.other"));
+    let err = scale_write(&stale, 9).unwrap_err();
+    assert_eq!(err.code(), 409, "{}", err.message());
+    let (code, s) = req(&api, Method::Get, &scale_url, &Value::Null);
+    assert_eq!((code, &s["spec"]["replicas"]), (200, &json!(3)), "{s}");
+    let (_, got) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
+    assert_eq!(got["spec"], json!({"size": 3, "other": 3}), "{got}");
+    // A fresh request scales through the live path.
+    let mut sc = s.clone();
+    sc["spec"]["replicas"] = json!(9);
+    let (code, out) = req(&api, Method::Put, &scale_url, &sc);
+    assert_eq!((code, &out["spec"]["replicas"]), (200, &json!(9)), "{out}");
+    let (_, got) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
+    assert_eq!(got["spec"]["other"], 9, "{got}");
+
+    // Same path, new CEL rule: the retried scale is validated as a whole.
+    let stale = stale_ref(&api, "v1");
+    let rule = json!([{"rule": "self.spec.other != 7", "message": "seven is forbidden"}]);
+    put_crd_like(&api, &sub_crd(&props, &rule, ".spec.other"));
+    let scale_other = |s: &CrRef, replicas: i64| {
+        let (_, cur) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
+        let mut upd = cur.clone();
+        upd["spec"]["other"] = json!(replicas);
+        let meta = stored_meta(&upd).unwrap();
+        block_on(api.cr_update(s, "default", "w", upd, meta, "scale", INTERNAL))
+    };
+    let err = scale_other(&stale, 7).unwrap_err();
+    assert_eq!(err.code(), 422, "{}", err.message());
+    assert!(
+        err.message().contains("seven is forbidden"),
+        "{}",
+        err.message()
+    );
+    let (_, s) = req(&api, Method::Get, &scale_url, &Value::Null);
+    assert_eq!(s["spec"]["replicas"], 9, "{s}");
+    // A valid count retried at the unchanged path commits.
+    let out = scale_other(&stale, 4).unwrap();
+    assert_eq!(out["spec"]["other"], 4, "{out}");
+    let (_, s) = req(&api, Method::Get, &scale_url, &Value::Null);
+    assert_eq!(s["spec"]["replicas"], 4, "{s}");
+}
+
+// ---------------------------------------------------------------------------
+// R4 review P1-7: list item correlation is linear
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_item_correlation_is_linear_for_huge_lists() {
+    use super::object::keep_undeclared;
+    const N: usize = 20_000;
+    let started = std::time::Instant::now();
+    let full =
+        |i: usize| json!({"type": format!("t{i}"), "status": "True", "detail": format!("d{i}")});
+    let shown = |i: usize| json!({"type": format!("t{i}"), "status": "True"});
+    let old: Vec<Value> = (0..N).map(full).collect();
+    let visible: Vec<Value> = (0..N).map(shown).collect();
+    let map_schema = json!({
+        "type": "array", "x-kubernetes-list-type": "map",
+        "x-kubernetes-list-map-keys": ["type"],
+        "items": {"type": "object", "properties": {
+            "type": {"type": "string"}, "status": {"type": "string"}
+        }}
+    });
+    // Map list, reversed: every item gets its own `detail` back.
+    let new: Vec<Value> = (0..N).rev().map(shown).collect();
+    let out = keep_undeclared(
+        &Value::Array(old.clone()),
+        &Value::Array(visible.clone()),
+        Some(Value::Array(new)),
+        Some(&map_schema),
+    )
+    .unwrap();
+    let want: Vec<Value> = (0..N).rev().map(full).collect();
+    assert_eq!(out, Value::Array(want));
+    // Duplicate keys are consumed first-to-last.
+    let dup_old = vec![
+        json!({"type": "x", "detail": "1"}),
+        json!({"type": "x", "detail": "2"}),
+    ];
+    let dup_vis = vec![json!({"type": "x"}), json!({"type": "x"})];
+    let out = keep_undeclared(
+        &Value::Array(dup_old),
+        &Value::Array(dup_vis.clone()),
+        Some(Value::Array(dup_vis)),
+        Some(&map_schema),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!([{"type": "x", "detail": "1"}, {"type": "x", "detail": "2"}])
+    );
+    // Non-map list changing length: declared-field matching.
+    let atomic = json!({"type": "array", "items": map_schema["items"].clone()});
+    let new: Vec<Value> = (1..N).map(shown).collect();
+    let out = keep_undeclared(
+        &Value::Array(old),
+        &Value::Array(visible),
+        Some(Value::Array(new)),
+        Some(&atomic),
+    )
+    .unwrap();
+    let want: Vec<Value> = (1..N).map(full).collect();
+    assert_eq!(out, Value::Array(want));
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(3),
+        "correlating {N}-item lists took {took:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R5 review P1-8: a store outage during overflow recovery backs off on a
+// timer and is reported as a watch `ERROR`, never a silent EOF
+// ---------------------------------------------------------------------------
+
+/// A `v1` widget watch (from now on) and a current-thread runtime with a
+/// timer to drive it.
+fn recovery_watch(
+    api: &ApiPipeline<MvccCacher>,
+) -> (
+    CrWatch<<MvccCacher as KvStore>::Watch>,
+    tokio::runtime::Runtime,
+) {
+    assert_eq!(
+        req(api, Method::Post, CRDS, &crd(&[version("v1", true)])).0,
+        201
+    );
+    let params = WatchParams {
+        send_initial_events: Some(false),
+        ..WatchParams::default()
+    };
+    let mut w = api
+        .cr_watch(
+            stale_ref(api, "v1"),
+            "default",
+            &params,
+            WatchTarget::Object,
+        )
+        .unwrap();
+    assert_eq!(poll_watch(&mut w), (0, false));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    (w, rt)
+}
+
+/// A recovery read that fails at once (an immediately ready
+/// `StoreError::Transient`, counted in `fails`) while `down()`, and reads
+/// the store otherwise.
+fn flaky_read(
+    api: &ApiPipeline<MvccCacher>,
+    down: impl Fn() -> bool + Send + Sync + 'static,
+    fails: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> super::watch::ReadKey {
+    let store = std::sync::Arc::clone(&api.store);
+    let fails = std::sync::Arc::clone(fails);
+    std::sync::Arc::new(move |k: &[u8]| -> super::watch::KeyRead {
+        if down() {
+            fails.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Box::pin(core::future::ready(Err(
+                rk_store_api::StoreError::Transient("store unavailable"),
+            )));
+        }
+        let (store, k) = (std::sync::Arc::clone(&store), k.to_vec());
+        Box::pin(async move { store.get(&k, None).await })
+    })
+}
+
+/// The next watch output (`None`: the stream ended), within `limit`.
+fn next_out(
+    rt: &tokio::runtime::Runtime,
+    w: &mut CrWatch<<MvccCacher as KvStore>::Watch>,
+    limit: std::time::Duration,
+) -> Option<crate::rest::WatchOut> {
+    rt.block_on(async {
+        tokio::time::timeout(limit, core::future::poll_fn(|cx| w.poll_out(cx))).await
+    })
+    .expect("the watch neither delivered nor ended in time")
+}
+
+#[test]
+fn a_brief_store_outage_during_overflow_recovery_backs_off_and_recovers() {
+    use std::time::{Duration, Instant};
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (mut w, rt) = recovery_watch(&api);
+    let fails = std::sync::Arc::default();
+    let back = Instant::now() + Duration::from_millis(60);
+    w.force_recovery(
+        flaky_read(&api, move || Instant::now() < back, &fails),
+        super::watch::RecoveryPolicy::DEFAULT,
+    );
+    // Held while the binding recovers, delivered once it has.
+    assert_eq!(
+        req(&api, Method::Post, ITEMS, &widget("example.com/v1", "w")).0,
+        201
+    );
+    let out =
+        next_out(&rt, &mut w, Duration::from_secs(4)).expect("a brief outage never ends the watch");
+    assert!(Instant::now() >= back, "recovered only after the outage");
+    assert_eq!(out.event, rk_wire::EventType::Added);
+    let obj: Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(obj["metadata"]["name"], "w", "{obj}");
+    // Timed backoff (10, 20, 40 ms ...): a handful of attempts, never a
+    // burst of immediate self-wake-ups.
+    let n = fails.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((1..=8).contains(&n), "{n} failed recovery reads");
+    // Still serving after the recovery.
+    let (_, mut cur) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
+    cur["spec"]["size"] = json!(2);
+    assert_eq!(req(&api, Method::Put, &format!("{ITEMS}/w"), &cur).0, 200);
+    let out = next_out(&rt, &mut w, Duration::from_secs(4)).expect("still open");
+    assert_eq!(out.event, rk_wire::EventType::Modified);
+}
+
+#[test]
+fn a_persistent_store_outage_during_overflow_recovery_is_a_watch_error() {
+    use std::time::{Duration, Instant};
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (mut w, rt) = recovery_watch(&api);
+    let fails = std::sync::Arc::default();
+    let window = Duration::from_millis(80);
+    let policy = super::watch::RecoveryPolicy {
+        first: Duration::from_millis(1),
+        cap: Duration::from_millis(8),
+        window,
+    };
+    let started = Instant::now();
+    w.force_recovery(flaky_read(&api, || true, &fails), policy);
+    let out = next_out(&rt, &mut w, Duration::from_secs(4))
+        .expect("the outage is reported before the stream closes, never a silent EOF");
+    assert!(started.elapsed() >= window, "retried for the whole window");
+    assert_eq!(out.event, rk_wire::EventType::Error);
+    let status: Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(status["kind"], "Status", "{status}");
+    assert_eq!(status["code"], 503, "{status}");
+    assert!(
+        status["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("store unavailable")),
+        "{status}"
+    );
+    let n = fails.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((2..=40).contains(&n), "{n} failed recovery reads");
+    assert!(
+        next_out(&rt, &mut w, Duration::from_secs(1)).is_none(),
+        "then the stream ends"
+    );
+}
+
+// R6 review P1-5: the recovery deadline is a timer of its own, polled
+// alongside an in-flight read that never completes.
+#[test]
+fn a_recovery_read_that_never_completes_still_ends_at_the_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (mut w, rt) = recovery_watch(&api);
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&reads);
+    // The first read fails at once, the second one hangs forever.
+    let read: super::watch::ReadKey = std::sync::Arc::new(move |_: &[u8]| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(core::future::ready(Err(
+                rk_store_api::StoreError::Transient("store unavailable"),
+            ))) as super::watch::KeyRead;
+        }
+        Box::pin(core::future::pending())
+    });
+    let window = Duration::from_millis(80);
+    let policy = super::watch::RecoveryPolicy {
+        first: Duration::from_millis(1),
+        cap: Duration::from_millis(8),
+        window,
+    };
+    let started = Instant::now();
+    w.force_recovery(read, policy);
+    let out = next_out(&rt, &mut w, Duration::from_secs(4))
+        .expect("a hung recovery read is reported, never a hang or a silent EOF");
+    let took = started.elapsed();
+    assert!(took >= window, "waited for the window: {took:?}");
+    assert!(
+        took < Duration::from_millis(500),
+        "ended promptly at the deadline: {took:?}"
+    );
+    assert_eq!(out.event, rk_wire::EventType::Error);
+    let status: Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(status["code"], 503, "{status}");
+    assert!(
+        status["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("store unavailable")),
+        "{status}"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "the second read hung");
+    assert!(
+        next_out(&rt, &mut w, Duration::from_secs(1)).is_none(),
+        "then the stream ends"
+    );
+}
+
+/// A thread-parking waker counting its wake-ups: a minimal non-tokio
+/// executor.
+struct Unpark(std::thread::Thread, std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Unpark {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.unpark();
+    }
+}
+
+// R6 review P1-6: outside tokio the backoff is a genuine timed wake-up,
+// never an immediate retry or self-wake-up on every poll.
+#[test]
+fn recovery_backoff_outside_tokio_is_a_timed_wake_up() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (mut w, rt) = recovery_watch(&api);
+    drop(rt);
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let policy = super::watch::RecoveryPolicy::DEFAULT;
+    let started = Instant::now();
+    // The store is down until the first backoff elapsed.
+    let back = started + policy.first;
+    let fails = std::sync::Arc::new(AtomicUsize::new(0));
+    w.force_recovery(
+        flaky_read(&api, move || Instant::now() < back, &fails),
+        policy,
+    );
+    let unpark = std::sync::Arc::new(Unpark(std::thread::current(), AtomicUsize::new(0)));
+    let waker = Waker::from(std::sync::Arc::clone(&unpark));
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..32 {
+        assert!(w.poll_out(&mut cx).is_pending(), "held while recovering");
+    }
+    let (n, wakes) = (
+        fails.load(Ordering::SeqCst),
+        unpark.1.load(Ordering::SeqCst),
+    );
+    if Instant::now() < back {
+        assert_eq!(n, 1, "32 polls before the {:?} backoff", policy.first);
+        assert_eq!(wakes, 0, "no self-wake-up before the backoff elapsed");
+    }
+    assert!(
+        n <= 2,
+        "{n} failed reads for 32 polls: retried on every poll"
+    );
+    // Only the timer wakes the task: a parking executor delivers once the
+    // backoff elapsed and the retry recovered the binding.
+    assert_eq!(
+        req(&api, Method::Post, ITEMS, &widget("example.com/v1", "w")).0,
+        201
+    );
+    let out = loop {
+        match w.poll_out(&mut cx) {
+            Poll::Ready(out) => break out.expect("recovered, still open"),
+            Poll::Pending => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(4),
+                    "the backoff timer never woke the task"
+                );
+                std::thread::park_timeout(Duration::from_secs(4));
+            }
+        }
+    };
+    assert!(Instant::now() >= back, "retried after the backoff");
+    assert_eq!(out.event, rk_wire::EventType::Added);
+    assert!(fails.load(Ordering::SeqCst) <= 2, "then one clean retry");
+}
+
+// R7 review P1-4: the recovery timer never needs a tokio time driver — a
+// current-thread runtime built without `enable_time` neither panics nor
+// aborts (`panic = "abort"`) and still ends the watch at the deadline.
+#[test]
+fn recovery_inside_a_runtime_without_timers_ends_at_the_deadline() {
+    use std::time::{Duration, Instant};
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (mut w, rt) = recovery_watch(&api);
+    drop(rt);
+    let window = Duration::from_millis(80);
+    let policy = super::watch::RecoveryPolicy {
+        first: Duration::from_millis(1),
+        cap: Duration::from_millis(8),
+        window,
+    };
+    let hung: super::watch::ReadKey =
+        std::sync::Arc::new(|_: &[u8]| Box::pin(core::future::pending()) as super::watch::KeyRead);
+    let started = Instant::now();
+    w.force_recovery(hung, policy);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        // No `.enable_time()`: `Handle::try_current()` succeeds, a tokio
+        // timer would panic.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let first = rt.block_on(core::future::poll_fn(|cx| w.poll_out(cx)));
+        let took = started.elapsed();
+        let then = rt.block_on(core::future::poll_fn(|cx| w.poll_out(cx)));
+        tx.send((first, took, then.is_none())).unwrap();
+    });
+    let (out, took, ended) = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("the recovery neither panicked nor hung without a tokio timer");
+    let out = out.expect("a watch ERROR, never a silent EOF");
+    assert!(took >= window, "waited for the window: {took:?}");
+    assert_eq!(out.event, rk_wire::EventType::Error);
+    let status: Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(status["code"], 503, "{status}");
+    assert!(ended, "then the stream ends");
+}
+
+// R7 review P1-5: a recovery timer thread that cannot be started ends the
+// watch with a terminal `503` at once — no self-wake-up, no busy loop.
+#[test]
+fn a_recovery_timer_that_cannot_start_is_a_terminal_watch_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (mut w, rt) = recovery_watch(&api);
+    drop(rt);
+    let fails = std::sync::Arc::new(AtomicUsize::new(0));
+    w.force_recovery_with(
+        flaky_read(&api, || true, &fails),
+        super::watch::RecoveryPolicy::DEFAULT,
+        || Err(std::io::Error::other("no threads left")),
+    );
+    let unpark = std::sync::Arc::new(Unpark(std::thread::current(), AtomicUsize::new(0)));
+    let waker = Waker::from(std::sync::Arc::clone(&unpark));
+    let mut cx = Context::from_waker(&waker);
+    let Poll::Ready(Some(out)) = w.poll_out(&mut cx) else {
+        panic!("the very first poll reports the failure");
+    };
+    assert_eq!(out.event, rk_wire::EventType::Error);
+    let status: Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(status["code"], 503, "{status}");
+    assert!(
+        status["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("recovery timer") && m.contains("no threads left")),
+        "{status}"
+    );
+    assert!(
+        matches!(w.poll_out(&mut cx), Poll::Ready(None)),
+        "then ends"
+    );
+    assert_eq!(unpark.1.load(Ordering::SeqCst), 0, "no self-wake-up");
+    assert_eq!(fails.load(Ordering::SeqCst), 1, "never retried");
+}
+
+// ---------------------------------------------------------------------------
+// R5 review P1-1 / P1-2 / P1-3: a retried `/status` or `/scale` write keeps
+// the field visibility it was prepared with and the subresource it targets
+// ---------------------------------------------------------------------------
+
+const BETA: &str = "/apis/example.com/v1beta1/namespaces/default/widgets";
+
+/// One served version with the given `status` properties and
+/// `subresources`.
+fn sub_version(name: &str, storage: bool, status: &[&str], subresources: &Value) -> Value {
+    let props: serde_json::Map<String, Value> = status
+        .iter()
+        .map(|p| ((*p).to_owned(), json!({"type": "string"})))
+        .chain([("replicas".to_owned(), json!({"type": "integer"}))])
+        .collect();
+    json!({
+        "name": name, "served": true, "storage": storage,
+        "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+            "spec": {"type": "object", "properties": {
+                "size": {"type": "integer"}, "other": {"type": "integer"}
+            }},
+            "status": {"type": "object", "properties": props}
+        }}},
+        "subresources": subresources
+    })
+}
+
+/// `/status` + `/scale` at `specReplicasPath`.
+fn subs(replicas_path: &str) -> Value {
+    json!({"status": {}, "scale": {
+        "specReplicasPath": replicas_path, "statusReplicasPath": ".status.replicas"
+    }})
+}
+
+/// `v1beta1` showing `beta` of the status, `v1` (storage) showing `v1`.
+fn two_versions(beta: &[&str], v1: &[&str]) -> Value {
+    crd(&[
+        sub_version("v1beta1", false, beta, &subs(".spec.size")),
+        sub_version("v1", true, v1, &subs(".spec.size")),
+    ])
+}
+
+/// Creates `w` through `v1` with `status`.
+fn create_with_status(api: &ApiPipeline<MvccCacher>, status: &Value) {
+    let mut w = widget("example.com/v1", "w");
+    w["spec"] = json!({"size": 1, "other": 1});
+    let (code, b) = req(api, Method::Post, ITEMS, &w);
+    assert_eq!(code, 201, "{b}");
+    let mut cur = b.clone();
+    cur["status"] = status.clone();
+    let (code, b) = req(api, Method::Put, &format!("{ITEMS}/w/status"), &cur);
+    assert_eq!(code, 200, "{b}");
+}
+
+/// A `/status` write of `w` prepared through `v` (`edit` applied to the
+/// object it read), retried through the stale `r`.
+fn prepared_status(
+    api: &ApiPipeline<MvccCacher>,
+    base: &str,
+    edit: impl Fn(&mut Value),
+) -> (Value, rk_api_meta::ObjectMeta) {
+    let (code, cur) = req(api, Method::Get, &format!("{base}/w"), &Value::Null);
+    assert_eq!(code, 200, "{cur}");
+    let mut upd = cur;
+    edit(&mut upd);
+    let meta = stored_meta(&upd).unwrap();
+    (upd, meta)
+}
+
+fn stored_v1(api: &ApiPipeline<MvccCacher>) -> Value {
+    let raw = block_on(api.store.get(
+        b"/registry/crds/example.com/widgets/default/w".as_slice(),
+        None,
+    ))
+    .unwrap()
+    .0
+    .expect("stored");
+    serde_json::from_slice(&raw.value).unwrap()
+}
+
+#[test]
+fn a_retried_status_write_keeps_members_the_request_never_saw() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (code, b) = req(
+        &api,
+        Method::Post,
+        CRDS,
+        &two_versions(&["phase"], &["phase", "detail"]),
+    );
+    assert_eq!(code, 201, "{b}");
+    create_with_status(&api, &json!({"phase": "Pending", "detail": "keep"}));
+    let stale = stale_ref(&api, "v1beta1");
+    let (upd, meta) = prepared_status(&api, BETA, |o| {
+        assert!(o["status"].get("detail").is_none(), "hidden: {o}");
+        o["status"]["phase"] = json!("Ready");
+    });
+    // Concurrently `v1beta1` starts showing `status.detail`.
+    put_crd_like(
+        &api,
+        &two_versions(&["phase", "detail"], &["phase", "detail"]),
+    );
+    let out =
+        block_on(api.cr_update(&stale, "default", "w", upd, meta, "status", INTERNAL)).unwrap();
+    assert_eq!(out["status"]["phase"], "Ready", "{out}");
+    assert_eq!(out["status"]["detail"], "keep", "{out}");
+    let stored = stored_v1(&api);
+    assert_eq!(
+        stored["status"],
+        json!({"phase": "Ready", "detail": "keep"}),
+        "the member the request never saw survives: {stored}"
+    );
+}
+
+// R6 review P1-1: the live version's `default` for a member the request
+// never saw does not overwrite its stored value.
+#[test]
+fn a_retried_status_write_never_defaults_over_a_member_the_request_never_saw() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (code, b) = req(
+        &api,
+        Method::Post,
+        CRDS,
+        &two_versions(&["phase"], &["phase", "detail"]),
+    );
+    assert_eq!(code, 201, "{b}");
+    create_with_status(&api, &json!({"phase": "Pending", "detail": "keep"}));
+    let stale = stale_ref(&api, "v1beta1");
+    let (upd, meta) = prepared_status(&api, BETA, |o| {
+        assert!(o["status"].get("detail").is_none(), "hidden: {o}");
+        o["status"]["phase"] = json!("Ready");
+    });
+    // Concurrently `v1beta1` starts showing `status.detail` WITH a default.
+    let mut live = two_versions(&["phase", "detail"], &["phase", "detail"]);
+    live["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]
+        ["detail"]["default"] = json!("fallback");
+    put_crd_like(&api, &live);
+    let out =
+        block_on(api.cr_update(&stale, "default", "w", upd, meta, "status", INTERNAL)).unwrap();
+    assert_eq!(out["status"]["phase"], "Ready", "{out}");
+    assert_eq!(out["status"]["detail"], "keep", "{out}");
+    let stored = stored_v1(&api);
+    assert_eq!(
+        stored["status"],
+        json!({"phase": "Ready", "detail": "keep"}),
+        "the live default never overwrites the stored member: {stored}"
+    );
+}
+
+// R7 review P1-1: the live version's `default` fills a member ABSENT from
+// the stored status — persisted, exactly like a fresh write, never only
+// shown in the response — while a stored value (`keep`) and storage-only
+// members (`extra`) survive.
+#[test]
+fn a_retried_status_write_persists_live_defaults_of_absent_members_only() {
+    for (before, want) in [
+        (
+            json!({"phase": "Pending", "extra": "x"}),
+            json!({"phase": "Ready", "detail": "fallback", "extra": "x"}),
+        ),
+        (
+            json!({"phase": "Pending", "detail": "keep", "extra": "x"}),
+            json!({"phase": "Ready", "detail": "keep", "extra": "x"}),
+        ),
+    ] {
+        let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+        let all = ["phase", "detail", "extra"];
+        let (code, b) = req(&api, Method::Post, CRDS, &two_versions(&["phase"], &all));
+        assert_eq!(code, 201, "{b}");
+        create_with_status(&api, &before);
+        let stale = stale_ref(&api, "v1beta1");
+        let (upd, meta) = prepared_status(&api, BETA, |o| {
+            o["status"]["phase"] = json!("Ready");
+        });
+        // Concurrently `v1beta1` starts showing `status.detail` WITH a
+        // default.
+        let mut live = two_versions(&["phase", "detail"], &all);
+        live["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]
+            ["detail"]["default"] = json!("fallback");
+        put_crd_like(&api, &live);
+        let out =
+            block_on(api.cr_update(&stale, "default", "w", upd, meta, "status", INTERNAL)).unwrap();
+        assert_eq!(out["status"]["detail"], want["detail"], "{out}");
+        let stored = stored_v1(&api);
+        assert_eq!(
+            stored["status"], want,
+            "response and storage agree: {stored}"
+        );
+    }
+}
+
+#[test]
+fn a_retried_status_write_never_persists_a_member_the_live_version_hides() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let both = ["phase", "detail"];
+    let (code, b) = req(&api, Method::Post, CRDS, &two_versions(&both, &both));
+    assert_eq!(code, 201, "{b}");
+    create_with_status(&api, &json!({"phase": "Pending", "detail": "d"}));
+    let stale = stale_ref(&api, "v1beta1");
+    let (phase, phase_meta) = prepared_status(&api, BETA, |o| {
+        o["status"]["phase"] = json!("Ready");
+    });
+    let (detail, detail_meta) = prepared_status(&api, BETA, |o| {
+        o["status"]["detail"] = json!("e");
+    });
+    // Concurrently `v1beta1` stops showing `status.phase`.
+    put_crd_like(&api, &two_versions(&["detail"], &both));
+    let err = block_on(api.cr_update(
+        &stale, "default", "w", phase, phase_meta, "status", INTERNAL,
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), 409, "{}", err.message());
+    let stored = stored_v1(&api);
+    assert_eq!(
+        stored["status"],
+        json!({"phase": "Pending", "detail": "d"}),
+        "the hidden phase change is never persisted: {stored}"
+    );
+    // A change confined to what both versions show still replays, and
+    // the member the live version hides keeps its stored value.
+    let out = block_on(api.cr_update(
+        &stale,
+        "default",
+        "w",
+        detail,
+        detail_meta,
+        "status",
+        INTERNAL,
+    ))
+    .unwrap();
+    assert!(out["status"].get("phase").is_none(), "{out}");
+    assert_eq!(out["status"]["detail"], "e", "{out}");
+    let stored = stored_v1(&api);
+    assert_eq!(
+        stored["status"],
+        json!({"phase": "Pending", "detail": "e"}),
+        "{stored}"
+    );
+}
+
+#[test]
+fn a_retried_status_write_after_the_status_subresource_went_is_not_found() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let both = ["phase", "detail"];
+    let (code, b) = req(&api, Method::Post, CRDS, &two_versions(&both, &both));
+    assert_eq!(code, 201, "{b}");
+    create_with_status(&api, &json!({"phase": "Pending"}));
+    let stale = stale_ref(&api, "v1");
+    let (upd, meta) = prepared_status(&api, ITEMS, |o| {
+        o["status"]["phase"] = json!("Ready");
+    });
+    let before = block_on(api.store.get(
+        b"/registry/crds/example.com/widgets/default/w".as_slice(),
+        None,
+    ))
+    .unwrap()
+    .0
+    .unwrap();
+    // `subresources.status` goes; every version stays served.
+    put_crd_like(
+        &api,
+        &crd(&[
+            sub_version("v1beta1", false, &both, &json!({})),
+            sub_version("v1", true, &both, &json!({})),
+        ]),
+    );
+    let err =
+        block_on(api.cr_update(&stale, "default", "w", upd, meta, "status", INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 404, "{}", err.message());
+    let after = block_on(api.store.get(
+        b"/registry/crds/example.com/widgets/default/w".as_slice(),
+        None,
+    ))
+    .unwrap()
+    .0
+    .unwrap();
+    assert_eq!(after.mod_rev, before.mod_rev, "no storage mutation");
+    assert_eq!(after.value, before.value);
+    assert_eq!(stored_v1(&api)["status"]["phase"], "Pending");
+}
+
+#[test]
+fn a_retried_scale_write_whose_storage_destination_moved_conflicts() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let both = ["phase"];
+    let (code, b) = req(&api, Method::Post, CRDS, &two_versions(&both, &both));
+    assert_eq!(code, 201, "{b}");
+    create_with_status(&api, &json!({"phase": "Pending"}));
+    let stale = stale_ref(&api, "v1beta1");
+    // What `/scale` hands `cr_update`: `1 -> 9` at `v1beta1`'s `.spec.size`.
+    let (upd, meta) = prepared_status(&api, BETA, |o| o["spec"]["size"] = json!(9));
+    // Concurrently ONLY the storage version's `specReplicasPath` moves.
+    put_crd_like(
+        &api,
+        &crd(&[
+            sub_version("v1beta1", false, &both, &subs(".spec.size")),
+            sub_version("v1", true, &both, &subs(".spec.other")),
+        ]),
+    );
+    let err =
+        block_on(api.cr_update(&stale, "default", "w", upd, meta, "scale", INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 409, "{}", err.message());
+    let (code, s) = req(&api, Method::Get, &format!("{BETA}/w/scale"), &Value::Null);
+    assert_eq!((code, &s["spec"]["replicas"]), (200, &json!(1)), "{s}");
+    let stored = stored_v1(&api);
+    assert_eq!(stored["spec"], json!({"size": 1, "other": 1}), "{stored}");
+    // A fresh scale through the storage version uses its live path.
+    let (_, mut sc) = req(&api, Method::Get, &format!("{ITEMS}/w/scale"), &Value::Null);
+    sc["spec"]["replicas"] = json!(9);
+    let (code, out) = req(&api, Method::Put, &format!("{ITEMS}/w/scale"), &sc);
+    assert_eq!(code, 200, "{out}");
+    let (_, s) = req(&api, Method::Get, &format!("{ITEMS}/w/scale"), &Value::Null);
+    assert_eq!(s["spec"]["replicas"], 9, "{s}");
+    assert_eq!(stored_v1(&api)["spec"], json!({"size": 1, "other": 9}));
+}
+
+#[test]
+fn a_retried_scale_write_after_the_scale_subresource_went_is_not_found() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let both = ["phase"];
+    let (code, b) = req(&api, Method::Post, CRDS, &two_versions(&both, &both));
+    assert_eq!(code, 201, "{b}");
+    create_with_status(&api, &json!({"phase": "Pending"}));
+    let stale = stale_ref(&api, "v1beta1");
+    let (upd, meta) = prepared_status(&api, BETA, |o| o["spec"]["size"] = json!(9));
+    let status_only = json!({"status": {}});
+    put_crd_like(
+        &api,
+        &crd(&[
+            sub_version("v1beta1", false, &both, &status_only),
+            sub_version("v1", true, &both, &status_only),
+        ]),
+    );
+    let err =
+        block_on(api.cr_update(&stale, "default", "w", upd, meta, "scale", INTERNAL)).unwrap_err();
+    assert_eq!(err.code(), 404, "{}", err.message());
+    assert_eq!(stored_v1(&api)["spec"], json!({"size": 1, "other": 1}));
+}
+
+// ---------------------------------------------------------------------------
+// R8 review P1-1: the live defaulting pass of a retried `/status` write
+// correlates list items by position, so a default filling a list-map key
+// never drops the item's storage-only members
+// ---------------------------------------------------------------------------
+
+/// `status.conds` as a `map` list showing `name` / `type` / `reason`
+/// (`v1beta1`) keyed by the required `name` — or, with `type_default`,
+/// by `name` + `type` (defaulted to `type_default`) — and as an atomic
+/// list that also declares the storage-only `extra` (`v1`, storage).
+fn conds_crd(type_default: Option<&str>) -> Value {
+    let mut items = json!({"type": "object", "required": ["name"], "properties": {
+        "name": {"type": "string"}, "type": {"type": "string"}, "reason": {"type": "string"}
+    }});
+    let mut keys = json!(["name"]);
+    if let Some(d) = type_default {
+        items["properties"]["type"]["default"] = json!(d);
+        keys = json!(["name", "type"]);
+    }
+    let map_list = json!({
+        "type": "array",
+        "x-kubernetes-list-type": "map",
+        "x-kubernetes-list-map-keys": keys,
+        "items": items
+    });
+    let atomic = json!({
+        "type": "array",
+        "items": {"type": "object", "properties": {
+            "name": {"type": "string"}, "type": {"type": "string"},
+            "reason": {"type": "string"}, "extra": {"type": "string"}
+        }}
+    });
+    let version = |name: &str, storage: bool, conds: &Value| {
+        json!({
+            "name": name, "served": true, "storage": storage,
+            "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                "spec": {"type": "object", "properties": {"size": {"type": "integer"}}},
+                "status": {"type": "object", "properties": {"conds": conds}}
+            }}},
+            "subresources": {"status": {}}
+        })
+    };
+    crd(&[
+        version("v1beta1", false, &map_list),
+        version("v1", true, &atomic),
+    ])
+}
+
+#[test]
+fn a_retried_status_write_keeps_storage_only_members_of_list_items_whose_key_is_defaulted() {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let (code, b) = req(&api, Method::Post, CRDS, &conds_crd(None));
+    assert_eq!(code, 201, "{b}");
+    // The stored item has no `type` and a storage-only `extra`.
+    create_with_status(
+        &api,
+        &json!({"conds": [{"name": "a", "reason": "r", "extra": "x"}]}),
+    );
+    let stale = stale_ref(&api, "v1beta1");
+    let (upd, meta) = prepared_status(&api, BETA, |o| {
+        let shown = json!({"conds": [{"name": "a", "reason": "r"}]});
+        assert_eq!(o["status"], shown, "{o}");
+        o["status"]["conds"][0]["reason"] = json!("r2");
+    });
+    // Concurrently `v1beta1` adds the list-map key `type`, defaulted: the
+    // merged item lacks it until the live defaulting pass fills it in.
+    put_crd_like(&api, &conds_crd(Some("Ready")));
+    let out =
+        block_on(api.cr_update(&stale, "default", "w", upd, meta, "status", INTERNAL)).unwrap();
+    assert_eq!(
+        out["status"]["conds"],
+        json!([{"name": "a", "type": "Ready", "reason": "r2"}]),
+        "{out}"
+    );
+    let stored = stored_v1(&api);
+    assert_eq!(
+        stored["status"]["conds"],
+        json!([{"name": "a", "type": "Ready", "reason": "r2", "extra": "x"}]),
+        "the defaulted key AND the storage-only sibling are persisted: {stored}"
+    );
+}

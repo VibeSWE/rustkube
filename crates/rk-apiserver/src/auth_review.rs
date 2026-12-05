@@ -1263,7 +1263,7 @@ mod tests {
             .with_group("system:masters")
             .with_group("system:authenticated");
         let opts = WriteOpts::new(&admin, false);
-        pipe.create::<Namespace>(
+        Box::pin(pipe.create::<Namespace>(
             "",
             Namespace {
                 metadata: ObjectMeta {
@@ -1273,7 +1273,7 @@ mod tests {
                 ..Namespace::default()
             },
             &opts,
-        )
+        ))
         .await
         .expect("ns");
         let sa_id = grant_cm_reader(&pipe, &admin).await;
@@ -1970,7 +1970,7 @@ mod tests {
             .with_group("system:masters")
             .with_group("system:authenticated");
         let opts = WriteOpts::new(&admin, false);
-        pipe.create::<Namespace>(
+        Box::pin(pipe.create::<Namespace>(
             "",
             Namespace {
                 metadata: ObjectMeta {
@@ -1980,7 +1980,7 @@ mod tests {
                 ..Namespace::default()
             },
             &opts,
-        )
+        ))
         .await
         .expect("ns");
         let sa_id = grant_cm_reader(&pipe, &admin).await;
@@ -2215,7 +2215,7 @@ mod tests {
             .with_group("system:masters")
             .with_group("system:authenticated");
         let opts = WriteOpts::new(&admin, false);
-        pipe.create::<Namespace>(
+        Box::pin(pipe.create::<Namespace>(
             "",
             Namespace {
                 metadata: ObjectMeta {
@@ -2225,7 +2225,7 @@ mod tests {
                 ..Namespace::default()
             },
             &opts,
-        )
+        ))
         .await
         .expect("ns");
         let sa_id = grant_cm_reader(&pipe, &admin).await;
@@ -2434,7 +2434,7 @@ mod tests {
             .with_group("system:masters")
             .with_group("system:authenticated");
         let opts = WriteOpts::new(&admin, false);
-        pipe.create::<Namespace>(
+        Box::pin(pipe.create::<Namespace>(
             "",
             Namespace {
                 metadata: ObjectMeta {
@@ -2444,7 +2444,7 @@ mod tests {
                 ..Namespace::default()
             },
             &opts,
-        )
+        ))
         .await
         .expect("ns");
         let sa_id = grant_cm_reader(&pipe, &admin).await;
@@ -2546,7 +2546,7 @@ mod tests {
             .with_auth_apis();
         let admin = Identity::new("admin").with_group("system:masters");
         let opts = WriteOpts::new(&admin, false);
-        pipe.create::<Namespace>(
+        Box::pin(pipe.create::<Namespace>(
             "",
             Namespace {
                 metadata: ObjectMeta {
@@ -2556,7 +2556,7 @@ mod tests {
                 ..Namespace::default()
             },
             &opts,
-        )
+        ))
         .await
         .expect("ns");
         let sa = pipe

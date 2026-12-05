@@ -75,6 +75,7 @@ mod catchup;
 mod dst;
 mod mtls;
 mod regress;
+mod regress_check_align;
 mod regress_r11;
 mod regress_r12;
 mod regress_r13;

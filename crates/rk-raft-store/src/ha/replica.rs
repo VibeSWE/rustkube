@@ -279,8 +279,39 @@ pub struct ReplicaStats {
 
 #[derive(Debug)]
 enum PendingKind {
-    Write(TxnReturnFlags),
+    Write(TxnReturnFlags, CheckSlots),
     Conf,
+}
+
+/// Input positions of a batch's compare-only [`WriteOp::Check`] ops: they never reach
+/// the durable entry ([`plan_batch`]), so the proposer re-inserts their results into the
+/// applied response ([`BatchTxnResponse::with_check_results`]) — one result per input
+/// op for every caller of [`Replica::submit`].
+#[derive(Debug, Default)]
+struct CheckSlots {
+    at: Vec<usize>,
+    n_ops: usize,
+}
+
+impl CheckSlots {
+    fn of(p: &Proposal) -> Self {
+        match p {
+            Proposal::Batch(req) => CheckSlots {
+                at: req.check_positions(),
+                n_ops: req.ops.len(),
+            },
+            Proposal::Txn(_) | Proposal::Compact(_) => CheckSlots::default(),
+        }
+    }
+
+    fn align(&self, r: ProposalResult) -> ProposalResult {
+        match r {
+            ProposalResult::Batch(b) if !self.at.is_empty() => {
+                ProposalResult::Batch(b.with_check_results(&self.at, self.n_ops))
+            }
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1519,7 +1550,7 @@ impl Replica {
             if let Some(p) = self.proposals.remove(&index) {
                 self.stats.proposal_timeouts += 1;
                 let resp = match p.kind {
-                    PendingKind::Write(_) => Response::Proposal(Err(StoreError::UncertainWrite)),
+                    PendingKind::Write(..) => Response::Proposal(Err(StoreError::UncertainWrite)),
                     PendingKind::Conf => Response::Conf(Err(StoreError::UncertainWrite)),
                 };
                 self.responses.push((p.id, resp));
@@ -1660,18 +1691,25 @@ impl Replica {
             let mine = pending.as_ref().filter(|p| p.term == e.term);
             let result = match e.payload() {
                 Ok(HaPayload::Store(kind)) => {
-                    let flags = match mine.map(|p| &p.kind) {
-                        Some(PendingKind::Write(f)) => *f,
-                        _ => TxnReturnFlags {
-                            return_prev: false,
-                            return_current: false,
-                        },
+                    let (flags, checks) = match mine.map(|p| &p.kind) {
+                        Some(PendingKind::Write(f, c)) => (*f, Some(c)),
+                        _ => (
+                            TxnReturnFlags {
+                                return_prev: false,
+                                return_current: false,
+                            },
+                            None,
+                        ),
                     };
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
                             if let EntryKind::Compact { compacted_rev } = kind {
                                 self.compacted_rev = self.compacted_rev.max(compacted_rev);
                             }
+                            let r = match checks {
+                                Some(c) => c.align(r),
+                                None => r,
+                            };
                             Some(Response::Proposal(Ok(r)))
                         }
                         Ok(Applied::Noop) => None,
@@ -1712,7 +1750,7 @@ impl Replica {
             } else {
                 let e = StoreError::Transient("leadership changed; the proposal was not committed");
                 match p.kind {
-                    PendingKind::Write(_) => Response::Proposal(Err(e)),
+                    PendingKind::Write(..) => Response::Proposal(Err(e)),
                     PendingKind::Conf => Response::Conf(Err(e)),
                 }
             };
@@ -1846,7 +1884,10 @@ impl Replica {
                 changes,
                 floor,
                 flags,
-            } => self.append_write(id, &mut tent, kind, rev, changes, floor, flags),
+            } => {
+                let checks = CheckSlots::of(p);
+                self.append_write(id, &mut tent, kind, rev, changes, floor, (flags, checks));
+            }
         }
         self.tent = Some(tent);
     }
@@ -1860,7 +1901,7 @@ impl Replica {
         rev: Option<u64>,
         changes: Vec<(Bytes, Option<rk_store_api::KvEntry>)>,
         floor: Option<u64>,
-        flags: TxnReturnFlags,
+        (flags, checks): (TxnReturnFlags, CheckSlots),
     ) {
         let (term, index) = self.node.next_entry_pos();
         let too_large = StoreError::Transient("entry exceeds the WAL record limit");
@@ -1897,7 +1938,7 @@ impl Replica {
             Pending {
                 id,
                 term,
-                kind: PendingKind::Write(flags),
+                kind: PendingKind::Write(flags, checks),
                 age: 0,
             },
         );
@@ -2372,7 +2413,7 @@ impl Replica {
         for i in covered {
             if let Some(p) = self.proposals.remove(&i) {
                 let resp = match p.kind {
-                    PendingKind::Write(_) => Response::Proposal(Err(StoreError::UncertainWrite)),
+                    PendingKind::Write(..) => Response::Proposal(Err(StoreError::UncertainWrite)),
                     PendingKind::Conf => Response::Conf(Err(StoreError::UncertainWrite)),
                 };
                 self.responses.push((p.id, resp));
@@ -2416,6 +2457,9 @@ enum Plan {
 }
 
 fn plan_txn(t: &Tentative, req: &TxnRequest) -> Plan {
+    if req.op.is_check() {
+        return Plan::Final(Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN)));
+    }
     let prev = t.get(&req.key).cloned();
     let holds = match req.expect {
         ExpectRev::Any => true,
@@ -2446,7 +2490,7 @@ fn plan_txn(t: &Tentative, req: &TxnRequest) -> Plan {
             }
             Err(e) => return Plan::Final(Err(e)),
         },
-        WriteOp::Delete => (
+        WriteOp::Delete | WriteOp::Check => (
             EntryKind::Delete {
                 key: req.key.clone(),
                 mod_rev: Revision(rev),
@@ -2477,6 +2521,7 @@ fn plan_batch_req(t: &Tentative, req: &BatchTxnRequest) -> Plan {
     let mutates = req.ops.iter().any(|op| match op.op {
         WriteOp::Put { .. } => true,
         WriteOp::Delete => t.get(&op.key).is_some(),
+        WriteOp::Check => false,
     });
     if !mutates {
         let results = req

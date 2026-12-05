@@ -570,6 +570,9 @@ impl MvccCacher {
 
     /// Synchronous single-key conditional transaction.
     pub fn txn_sync(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+        if req.op.is_check() {
+            return Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN));
+        }
         let core = &*self.core;
         let mut w = lock(&core.writer);
         let snap = read(&core.current).clone();
@@ -606,7 +609,7 @@ impl MvccCacher {
                     version,
                 }))
             }
-            WriteOp::Delete => None,
+            WriteOp::Delete | WriteOp::Check => None,
         };
         // Run the user label extractor *before* mutating any shared state: a panic
         // here leaves ring, snapshot, index and watchers exactly as they were.
@@ -701,6 +704,7 @@ impl MvccCacher {
         let any_mutates = req.ops.iter().any(|op| match op.op {
             WriteOp::Put { .. } => true,
             WriteOp::Delete => snap.tree.get(&op.key).is_some(),
+            WriteOp::Check => false,
         });
         if !any_mutates {
             let results = req
@@ -1281,6 +1285,12 @@ fn stage_batch_ops(
                     });
                 }
             }
+            // Compare-only: evaluated with the preconditions, never written.
+            WriteOp::Check => results.push(BatchOpResult {
+                mutated: false,
+                prev: None,
+                current: None,
+            }),
         }
     }
     Ok(StagedBatch {

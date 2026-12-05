@@ -319,6 +319,13 @@ impl Model {
     }
 
     fn txn(&mut self, req: &TxnRequest) -> (ProposalOutcome, bool) {
+        if req.op.is_check() {
+            // Mirrors the store: a compare-only op is batch-only.
+            return (
+                Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN)),
+                false,
+            );
+        }
         let prev = self.kv.get(&req.key).cloned();
         let holds = match req.expect {
             ExpectRev::Any => true,
@@ -356,6 +363,7 @@ impl Model {
                 self.kv.remove(&req.key);
                 None
             }
+            WriteOp::Check => None,
         };
         let out = TxnOutcome::Committed {
             rev: Revision(rev),
@@ -369,6 +377,7 @@ impl Model {
         let mutates = req.ops.iter().any(|op| match op.op {
             WriteOp::Put { .. } => true,
             WriteOp::Delete => self.kv.contains_key(&op.key),
+            WriteOp::Check => false,
         });
         let f = req.return_flags;
         if !mutates {
@@ -419,6 +428,11 @@ impl Model {
                         current: None,
                     });
                 }
+                WriteOp::Check => results.push(BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                }),
             }
         }
         let r = BatchTxnResponse {

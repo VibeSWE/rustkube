@@ -841,6 +841,16 @@ fn reverse_group(group: &str) -> String {
     group.rsplit('.').collect::<Vec<_>>().join(".")
 }
 
+/// The exact definition names [`kind_refs`] generates for a custom
+/// resource of `group/version` (its kind and list kind).
+pub(crate) fn cr_definition_names(group: &str, version: &str, r: &ResourceInfo) -> [String; 2] {
+    let base = format!("{}.{version}", reverse_group(group));
+    [
+        format!("{base}.{}", r.kind),
+        format!("{base}.{}", r.list_kind),
+    ]
+}
+
 struct ResCtx<'a> {
     gv: &'a GvCtx<'a>,
     r: &'a ResourceInfo,

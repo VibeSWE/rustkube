@@ -41,11 +41,34 @@
 //!   v2 / v3 serving: negotiation, ETag / `304`, gzip, gnostic protobuf,
 //!   `?hash=` caching, `openapi.gz` bundles, live catalog invalidation and
 //!   non-resource RBAC.
+//! * [`crd`] — `apiextensions.k8s.io/v1` CRDs and dynamic custom
+//!   resources (discovery / OpenAPI publication, CRUD, watch, SSA,
+//!   `/status`, `/scale`, Tables, conversion, finalization, reload).
+//! * [`crd_r2`] — regression tests for the `rk-crd` R1 review findings
+//!   (apply-create authorization, admission of custom resources, reserved
+//!   names and isolated storage, cross-pipeline CRD following, finalizer
+//!   write economy, per-resource catalog merging, watch cancellation,
+//!   storage splicing, CEL / selectable-field / scale validation, patch
+//!   ordering and retries, atomic SSA maps, metadata-only watches).
+//! * [`crd_r3`] — regression tests for the `rk-crd` R2 review findings
+//!   (full `Scale` admission, cleanup fenced on the CRD key, complete
+//!   built-in name reservation, dry runs never reconcile, OpenAPI merged
+//!   into bundled documents, exact-key CRD watch binding, storage-only
+//!   status fields, pinned JSON patches).
+//! * [`crd_r4`] — regression tests for the `rk-crd` R3 review findings.
+//! * [`crd_r5`] — regression tests for the `rk-crd` R4 review findings
+//!   (CRD-binding overflow recovery without a WatchList snapshot, `$ref`s
+//!   of retained operations into regenerated bundled CRD paths, `{ns}`
+//!   namespace templates, linear `/status` list correlation).
+//! * [`crd_r6`] — regression tests for the `rk-crd` R5 review findings
+//!   (`$ref`s into pruned `/status` paths, unbounded `$ref` chains,
+//!   `namespaces/{name}/<plural>` templates, literal `$ref` data).
 //! * [`node_proxy`] — `pods/{log,exec,attach,portforward,proxy}`,
 //!   `services/proxy`, `nodes/proxy` through a real mTLS
 //!   `rk-kubelet-streaming` kubelet (WebSocket v5 + SPDY/3.1 tunnels,
 //!   kubelet certificate verification, exact subresource RBAC).
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
@@ -63,6 +86,12 @@
 mod common;
 mod compat;
 mod conformance;
+mod crd;
+mod crd_r2;
+mod crd_r3;
+mod crd_r4;
+mod crd_r5;
+mod crd_r6;
 mod discovery_openapi;
 mod http;
 mod loopback;

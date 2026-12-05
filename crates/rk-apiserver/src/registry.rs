@@ -61,6 +61,10 @@ pub enum ResourceId {
     PodDisruptionBudgets,
     HorizontalPodAutoscalers,
     PriorityClasses,
+    /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
+    /// served only by a pipeline built with CRDs enabled, never in
+    /// [`ALL`]).
+    CustomResourceDefinitions,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -125,6 +129,7 @@ impl ResourceDef {
             ("policy", _) => "policy/v1",
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
+            ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             _ => "",
         }
     }
@@ -378,6 +383,13 @@ def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclass
     prefix = "/registry/priorityclasses/", sub = 0, gen = false, ret = false, cou = false,
     uu = true, ttl = 0, short = ["pc"], fields = []);
 
+// ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
+def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
+    "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
+    "CustomResourceDefinitionList", ns = false,
+    prefix = "/registry/apiextensions.k8s.io/customresourcedefinitions/", sub = SUB_STATUS,
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["crd", "crds"], fields = []);
+
 /// Every registered resource in discovery order.
 pub static ALL: [&ResourceDef; 35] = [
     &PODS,
@@ -437,6 +449,20 @@ pub fn lookup(group: &str, version: &str, resource: &str) -> Option<&'static Res
     ALL.iter()
         .copied()
         .find(|d| d.resource == resource && d.group == group && d.version == version)
+}
+
+/// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds`.
+#[must_use]
+pub fn lookup_with(
+    group: &str,
+    version: &str,
+    resource: &str,
+    crds: bool,
+) -> Option<&'static ResourceDef> {
+    lookup(group, version, resource).or_else(|| {
+        let d = &CUSTOMRESOURCEDEFINITIONS;
+        (crds && d.group == group && d.version == version && d.resource == resource).then_some(d)
+    })
 }
 
 /// Every resource served under `group/version`.
@@ -598,6 +624,10 @@ macro_rules! with_kind {
             }
             __Rid::PriorityClasses => {
                 type $K = $crate::kind::types::PriorityClass;
+                $body
+            }
+            __Rid::CustomResourceDefinitions => {
+                type $K = $crate::kind::types::CustomResourceDefinition;
                 $body
             }
         }

@@ -69,6 +69,9 @@ fn rejected(e: &AdmissionError) -> ApiError {
     ApiError::from_status(e.to_status())
 }
 
+/// `(group, version, resource)` of an admitted request.
+pub(crate) type Gvr<'a> = (&'a str, &'a str, &'a str);
+
 /// Request coordinates handed to the admission chain.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Admit<'a> {
@@ -207,8 +210,8 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(snap)
     }
 
-    fn attributes(def: &ResourceDef, a: &Admit<'_>, w: &WriteOpts<'_>) -> AdmissionAttributes {
-        let gvr = GroupVersionResource::new(def.group, def.version, def.resource);
+    fn attributes(gvr: Gvr<'_>, a: &Admit<'_>, w: &WriteOpts<'_>) -> AdmissionAttributes {
+        let gvr = GroupVersionResource::new(gvr.0, gvr.1, gvr.2);
         let mut attrs = AdmissionAttributes::new(gvr, a.op, w.identity.clone())
             .with_namespace(a.ns)
             .with_name(a.name)
@@ -228,10 +231,24 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
+        self.admit_mutate_gvr((def.group, def.version, def.resource), a, obj, old, w)
+            .await
+    }
+
+    /// Mutating admission over an erased object of resource `gvr` (built-in
+    /// or custom).
+    pub(crate) async fn admit_mutate_gvr(
+        &self,
+        gvr: Gvr<'_>,
+        a: &Admit<'_>,
+        obj: &mut AdmissionObject,
+        old: Option<&AdmissionObject>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
         if !self.admits() {
             return Ok(());
         }
-        let attrs = Self::attributes(def, a, w);
+        let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
             let snap = self.snapshot(a.ns, obj).await?;
             chain
@@ -253,10 +270,24 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
+        self.admit_validate_gvr((def.group, def.version, def.resource), a, obj, old, w)
+            .await
+    }
+
+    /// Validating admission over an erased object of resource `gvr`
+    /// (built-in or custom).
+    pub(crate) async fn admit_validate_gvr(
+        &self,
+        gvr: Gvr<'_>,
+        a: &Admit<'_>,
+        obj: &AdmissionObject,
+        old: Option<&AdmissionObject>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
         if !self.admits() {
             return Ok(());
         }
-        let attrs = Self::attributes(def, a, w);
+        let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
             let snap = self.snapshot(a.ns, obj).await?;
             chain

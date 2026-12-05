@@ -23,7 +23,7 @@
 //! `x-kubernetes-group-version-kind` (whose list is itself trimmed to served
 //! entries), so no kept component ever dangles.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::Path;
 
@@ -1278,10 +1278,20 @@ struct PatchRefRedirector<'a> {
     doc: &'a Value,
     loc: SchemaLoc,
     orig_paths: &'a Map<String, Value>,
+    /// Pre-rewrite snapshot of `container` before this pass mutates any
+    /// component in place, so reachability decisions are independent of
+    /// queue processing order.
+    orig_container: &'a Map<String, Value>,
     mutated_paths: BTreeMap<String, Value>,
     used_names: BTreeMap<&'static str, BTreeSet<String>>,
     preserved_refs: BTreeMap<(PreservedKind, String), String>,
     pending: Vec<(&'static str, String, Value)>,
+    /// `(section, name)` of every component this pass generated (walked in
+    /// place, never copied).
+    generated: BTreeSet<(&'static str, String)>,
+    /// `(decoded literal target pointer, site node)` -> the `$ref` of its
+    /// typed copy (a component literal or one anywhere in the document).
+    copies: BTreeMap<(String, RefNode), String>,
 }
 
 impl PatchRefRedirector<'_> {
@@ -1299,10 +1309,182 @@ impl PatchRefRedirector<'_> {
             n += 1;
         }
         let base_ref = kind.base_ref(&cand);
+        self.generated.insert((section_key, cand.clone()));
         self.pending
             .push((section_key, cand, kind.wrap_entry(orig)));
         self.preserved_refs.insert(key, base_ref.clone());
         base_ref
+    }
+
+    /// Whether the component target `t` is not natively walked as its
+    /// caller's site type: a literal such as `#/components/examples/User/value`
+    /// or a grammar-type mismatch such as an `examples` map (`ExampleMap`)
+    /// referenced as a `Schema`.
+    fn is_literal(&self, container: &Map<String, Value>, t: &RefTarget) -> bool {
+        let (i, name, suffix, site) = t;
+        let Some((_, section)) = self.loc.sections().get(*i) else {
+            return false;
+        };
+        !self.generated.contains(&(*section, name.clone()))
+            && lookup_component(container, self.loc, *i, name).is_some_and(|c| {
+                let native = section_entry_node(self.loc, section);
+                node_along(c, self.loc, native, suffix) != Some(*site)
+            })
+    }
+
+    /// The literal target of the `$ref` `r` from a `site` site — its
+    /// decoded pointer and value — when the walk never visits that value
+    /// as `site`: a component literal ([`Self::is_literal`], e.g.
+    /// `#/components/examples/User/value` used as a Schema) or one anywhere
+    /// else in the FULL document, resolved against the original document
+    /// (e.g. a retained GET response's `.../content/<mt>/example` used as a
+    /// Schema). `None`: a natively walked (or dangling) target.
+    fn literal_target<'s>(
+        &'s self,
+        container: &'s Map<String, Value>,
+        r: &str,
+        site: RefNode,
+    ) -> Option<(String, &'s Value)> {
+        let ptr = decode_local_pointer(r).filter(|p| !p.is_empty())?;
+        if let Some((i, name, suffix)) = resolve_pointer(self.loc.sections(), r) {
+            let t = (i, name, suffix, site);
+            if !self.is_literal(container, &t) {
+                return None;
+            }
+            let v = lookup_component(container, self.loc, t.0, &t.1)
+                .and_then(|c| resolve_json_pointer(c, &t.2))?;
+            return Some((ptr, v));
+        }
+        if walked_node_at(self.doc, self.loc, &[], &ptr) == Some(site) {
+            return None;
+        }
+        resolve_json_pointer(self.doc, &ptr).map(|v| (ptr, v))
+    }
+
+    /// Whether `v`, read as `node` (and transitively through both literal
+    /// targets and native component/document references, breaking cycles by
+    /// `(decoded_pointer, caller_type)`), refers into a mutated PATCH path.
+    fn reaches_mutated(&self, container: &Map<String, Value>, v: &Value, node: RefNode) -> bool {
+        let mut stack: Vec<(String, RefNode)> = Vec::new();
+        let mut seen: BTreeSet<(String, RefNode)> = BTreeSet::new();
+        let mut cur = Some((v, node));
+        while let Some((v, node)) = cur.take() {
+            let mut hit = false;
+            visit_refs(v, self.loc, node, &mut |r, site| {
+                if parse_paths_ref(r).is_some_and(|(p, _)| self.mutated_paths.contains_key(&p)) {
+                    hit = true;
+                } else {
+                    stack.push((r.to_owned(), site));
+                }
+            });
+            if hit {
+                return true;
+            }
+            while let Some((r, site)) = stack.pop() {
+                if let Some(ptr) = decode_local_pointer(&r).filter(|p| !p.is_empty()) {
+                    // Always resolve against the immutable pre-rewrite state
+                    // (`self.orig_container` for components, `self.doc` for
+                    // path/document targets) so an earlier in-place rewrite of
+                    // a shared component cannot hide a mutated PATCH dependency.
+                    let next_target =
+                        if let Some((i, name, suffix)) = resolve_pointer(self.loc.sections(), &r) {
+                            lookup_component(self.orig_container, self.loc, i, &name)
+                                .or_else(|| lookup_component(container, self.loc, i, &name))
+                                .and_then(|c| resolve_json_pointer(c, &suffix))
+                        } else {
+                            resolve_json_pointer(self.doc, &ptr)
+                        };
+                    if let Some(next) = next_target {
+                        if seen.insert((ptr, site)) {
+                            cur = Some((next, site));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the component literal `t` ([`Self::is_literal`]), read as
+    /// its site's type, reaches a mutated PATCH path.
+    fn literal_reaches_mutated(&self, container: &Map<String, Value>, t: &RefTarget) -> bool {
+        self.is_literal(container, t)
+            && lookup_component(container, self.loc, t.0, &t.1)
+                .and_then(|c| resolve_json_pointer(c, &t.2))
+                .is_some_and(|v| self.reaches_mutated(container, v, t.3))
+    }
+
+    /// Stages typed copies for the `$ref`s of `v` (walked as `node`): a
+    /// literal target ([`Self::literal_target`]: a component literal, or a
+    /// literal anywhere in the full document such as a retained GET
+    /// response's inline `example`) reaching a mutated PATCH path is copied
+    /// into the component section of its site's type ([`copy_home`]) —
+    /// where its PATCH `$ref`s are redirected — while the literal stays
+    /// byte-for-byte. Copies are keyed by `(decoded pointer, site type)`;
+    /// [`Self::rewrite`] then points the site at the copy.
+    fn stage_copies(&mut self, container: &Map<String, Value>, v: &Value, node: RefNode) {
+        let mut refs = Vec::new();
+        visit_refs(v, self.loc, node, &mut |r, site| {
+            refs.push((r.to_owned(), site));
+        });
+        let sections = self.loc.sections();
+        for (r, site) in refs {
+            let r = self.redirect_ref(&r).unwrap_or(r);
+            let Some((ptr, val)) = self.literal_target(container, &r, site) else {
+                continue;
+            };
+            let key = (ptr, site);
+            if self.copies.contains_key(&key) || !self.reaches_mutated(container, val, site) {
+                continue;
+            }
+            let Some(h) = copy_home(self.loc, site) else {
+                continue;
+            };
+            let val = val.clone();
+            let used = self.used_names.entry(h.section).or_default();
+            let mut cand = h.base.to_owned();
+            let mut n = 2_usize;
+            while !used.insert(cand.clone()) {
+                cand = format!("{}_{n}", h.base);
+                n += 1;
+            }
+            let (entry, base_ref) = match (h.path_item, self.loc) {
+                (true, SchemaLoc::V2) => (
+                    PreservedKind::V2PathItem.wrap_entry(&val),
+                    PreservedKind::V2PathItem.base_ref(&cand),
+                ),
+                (true, SchemaLoc::V3) => (
+                    PreservedKind::V3PathItem.wrap_entry(&val),
+                    PreservedKind::V3PathItem.base_ref(&cand),
+                ),
+                (false, _) => {
+                    let prefix = sections
+                        .iter()
+                        .find(|(_, k)| *k == h.section)
+                        .map_or("", |(p, _)| p);
+                    let esc = percent_encode_fragment(&escape_pointer(&cand));
+                    (val, format!("{prefix}{esc}"))
+                }
+            };
+            self.generated.insert((h.section, cand.clone()));
+            self.pending.push((h.section, cand, entry));
+            self.copies.insert(key, base_ref);
+        }
+    }
+
+    /// Redirects the `$ref` `r` of a `site` site: into the unfiltered
+    /// original of a mutated PATCH target, or to its typed copy
+    /// ([`Self::stage_copies`]).
+    fn rewrite(&mut self, r: &mut String, site: RefNode) {
+        if let Some(new_r) = self.redirect_ref(r) {
+            *r = new_r;
+        }
+        if let Some(ptr) = decode_local_pointer(r) {
+            if let Some(copy) = self.copies.get(&(ptr, site)) {
+                r.clone_from(copy);
+            }
+        }
     }
 
     fn drain_pending(&mut self, container: &mut Map<String, Value>) {
@@ -1515,14 +1697,18 @@ fn redirect_mutated_patch_refs(
             used_names.insert(*section_key, m.keys().cloned().collect());
         }
     }
+    let orig_container = container.clone();
     let mut redir = PatchRefRedirector {
         doc,
         loc,
         orig_paths,
+        orig_container: &orig_container,
         mutated_paths,
         used_names,
         preserved_refs: BTreeMap::new(),
         pending: Vec::new(),
+        generated: BTreeSet::new(),
+        copies: BTreeMap::new(),
     };
     let sections = loc.sections();
     let mut queue: Vec<RefTarget> = Vec::new();
@@ -1531,10 +1717,9 @@ fn redirect_mutated_patch_refs(
 
     for (p, item) in pruned_paths.iter_mut() {
         if !p.starts_with("x-") {
+            redir.stage_copies(container, item, RefNode::PathItem);
             visit_refs_mut(item, loc, RefNode::PathItem, &mut |r, caller_node| {
-                if let Some(new_r) = redir.redirect_ref(r) {
-                    *r = new_r;
-                }
+                redir.rewrite(r, caller_node);
                 if let Some((i, name, suffix)) = resolve_pointer(sections, r) {
                     queue.push((i, name, suffix, caller_node));
                 }
@@ -1542,10 +1727,9 @@ fn redirect_mutated_patch_refs(
         }
     }
     if let Some(wh) = webhooks {
+        redir.stage_copies(container, wh, RefNode::Paths);
         visit_refs_mut(wh, loc, RefNode::Paths, &mut |r, caller_node| {
-            if let Some(new_r) = redir.redirect_ref(r) {
-                *r = new_r;
-            }
+            redir.rewrite(r, caller_node);
             if let Some((i, name, suffix)) = resolve_pointer(sections, r) {
                 queue.push((i, name, suffix, caller_node));
             }
@@ -1590,12 +1774,21 @@ fn redirect_mutated_patch_refs(
                 queue.push((sec_idx, name.clone(), String::new(), native_node));
             }
         }
+        // A literal reaching a mutated PATCH path is only ever copied
+        // ([`PatchRefRedirector::stage_copies`]), never mutated in place.
+        let t = (sec_idx, name.clone(), suffix.clone(), node);
+        if redir.literal_reaches_mutated(container, &t) {
+            continue;
+        }
+        if let Some(sub) = lookup_component(container, loc, sec_idx, &name)
+            .and_then(|c| resolve_json_pointer(c, &suffix))
+        {
+            redir.stage_copies(container, sub, node);
+        }
         if let Some(comp) = lookup_component_mut(container, loc, sec_idx, &name) {
             if let Some(sub) = resolve_json_pointer_mut(comp, &suffix) {
                 visit_refs_mut(sub, loc, node, &mut |r, caller_node| {
-                    if let Some(new_r) = redir.redirect_ref(r) {
-                        *r = new_r;
-                    }
+                    redir.rewrite(r, caller_node);
                     if let Some((ti, tname, tsuffix)) = resolve_pointer(sections, r) {
                         queue.push((ti, tname, tsuffix, caller_node));
                     }
@@ -1608,12 +1801,8 @@ fn redirect_mutated_patch_refs(
 
 /// Keeps served paths (and `x-` path extensions), dropping those of
 /// group-versions installed after the bundle was loaded (regenerated
-/// instead); PATCH media types are restricted to the served ones.
-fn prune_paths(
-    snap: &CatalogSnapshot,
-    paths: &Map<String, Value>,
-    scope: PatchScope<'_>,
-) -> Map<String, Value> {
+/// instead).
+fn served_paths(snap: &CatalogSnapshot, paths: &Map<String, Value>) -> Map<String, Value> {
     paths
         .iter()
         .filter(|(p, _)| {
@@ -1621,6 +1810,15 @@ fn prune_paths(
                 || (path_served(snap, p)
                     && path_gv(p).is_none_or(|(g, v)| !snap.openapi_overridden(g, v)))
         })
+        .map(|(p, v)| (p.clone(), v.clone()))
+        .collect()
+}
+
+/// `paths` with PATCH media types restricted to the served ones
+/// ([`restrict_patch`]).
+fn restrict_paths(paths: &Map<String, Value>, scope: PatchScope<'_>) -> Map<String, Value> {
+    paths
+        .iter()
         .map(|(p, v)| {
             let mut v = v.clone();
             if !p.starts_with("x-") {
@@ -1631,30 +1829,68 @@ fn prune_paths(
         .collect()
 }
 
+/// The original path items `prune_paths` dropped (`x-` extensions aside).
+fn removed_paths(orig: &Map<String, Value>, kept: &Map<String, Value>) -> Map<String, Value> {
+    orig.iter()
+        .filter(|(p, _)| !p.starts_with("x-") && !kept.contains_key(*p))
+        .map(|(p, v)| (p.clone(), v.clone()))
+        .collect()
+}
+
+/// The document `m` with only its served paths ([`served_paths`]), every
+/// `$ref` of a retained part into a pruned (unserved) path re-homed from
+/// the ORIGINAL path items ([`preserve_removed_path_refs`]). This runs
+/// BEFORE PATCH media types are restricted: the PATCH `$ref` redirection
+/// ([`redirect_mutated_patch_refs`]) then sees — and redirects — the refs
+/// of the hoisted values too, while their original targets still exist,
+/// and the PATCH preservation wrappers copy already re-homed values.
+fn preserve_unserved_paths(
+    snap: &CatalogSnapshot,
+    m: &Map<String, Value>,
+    loc: SchemaLoc,
+) -> Value {
+    let empty = Map::new();
+    let orig_paths = m.get("paths").and_then(Value::as_object).unwrap_or(&empty);
+    let kept = served_paths(snap, orig_paths);
+    let removed = removed_paths(orig_paths, &kept);
+    let mut out = m.clone();
+    out.insert("paths".to_owned(), Value::Object(kept));
+    let mut whole = Value::Object(out);
+    preserve_removed_path_refs(&mut whole, loc, &removed);
+    whole
+}
+
 /// Prunes a Swagger 2.0 document to `snap`.
 pub(crate) fn prune_v2(snap: &CatalogSnapshot, doc: &Value) -> Value {
     let Value::Object(m) = doc else {
         return doc.clone();
     };
     let served = served_gvks(snap);
+    let whole = preserve_unserved_paths(snap, m, SchemaLoc::V2);
     let empty = Map::new();
-    let orig_paths = m.get("paths").and_then(Value::as_object).unwrap_or(&empty);
+    let wm = whole.as_object().unwrap_or(&empty);
+    let kept = wm.get("paths").and_then(Value::as_object).unwrap_or(&empty);
     let scope = PatchScope {
         loc: SchemaLoc::V2,
-        doc: Some(doc),
-        root_consumes: m.get("consumes").and_then(Value::as_array),
+        doc: Some(&whole),
+        root_consumes: wm.get("consumes").and_then(Value::as_array),
     };
-    let mut pruned_paths = prune_paths(snap, orig_paths, scope);
-    let mut out = m.clone();
+    let mut pruned_paths = restrict_paths(kept, scope);
+    let mut out: Map<String, Value> = wm
+        .iter()
+        .filter(|(k, _)| *k != "paths")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     redirect_mutated_patch_refs(
-        doc,
+        &whole,
         SchemaLoc::V2,
-        orig_paths,
+        kept,
         &mut pruned_paths,
         None,
         &mut out,
         &served,
     );
+    drop(whole);
     let paths = Value::Object(pruned_paths);
     let pruned = prune_sections(&out, SchemaLoc::V2, &paths, &served);
     out.insert("paths".to_owned(), paths);
@@ -1675,29 +1911,38 @@ pub(crate) fn prune_v3(snap: &CatalogSnapshot, doc: &Value) -> Value {
         return doc.clone();
     };
     let served = served_gvks(snap);
+    let whole = preserve_unserved_paths(snap, m, SchemaLoc::V3);
     let empty = Map::new();
-    let orig_paths = m.get("paths").and_then(Value::as_object).unwrap_or(&empty);
-    let comps = m
-        .get("components")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
+    let wm = whole.as_object().unwrap_or(&empty);
+    let kept = wm.get("paths").and_then(Value::as_object).unwrap_or(&empty);
     let scope = PatchScope {
         loc: SchemaLoc::V3,
-        doc: Some(doc),
+        doc: Some(&whole),
         root_consumes: None,
     };
-    let mut pruned_paths = prune_paths(snap, orig_paths, scope);
-    let mut c = comps.clone();
-    let mut out = m.clone();
+    let mut pruned_paths = restrict_paths(kept, scope);
+    let mut c = wm
+        .get("components")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut webhooks = wm.get("webhooks").cloned();
     redirect_mutated_patch_refs(
-        doc,
+        &whole,
         SchemaLoc::V3,
-        orig_paths,
+        kept,
         &mut pruned_paths,
-        out.get_mut("webhooks"),
+        webhooks.as_mut(),
         &mut c,
         &served,
     );
+    let Value::Object(mut out) = whole else {
+        return doc.clone();
+    };
+    out.remove("components");
+    if let Some(w) = webhooks {
+        out.insert("webhooks".to_owned(), w);
+    }
     let paths = Value::Object(pruned_paths);
     let pruned = prune_sections(&c, SchemaLoc::V3, &paths, &served);
     for ((_, key), section) in V3_SECTIONS.iter().zip(pruned) {
@@ -1747,6 +1992,492 @@ pub(crate) fn missing_resources(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The plural a bundled path of `base` (`/apis/{group}/{version}`, with or
+/// without the leading `/`) addresses: collection, item, subresource and
+/// `watch` forms, cluster-scoped or namespaced. The namespace parameter is
+/// matched by segment position (`namespaces/{<any name>}/<next>`, so
+/// `{ns}`, `{name}` and `{namespace}` templates of one endpoint resolve
+/// alike) **and** by catalog scope: `<next>` must be a namespaced resource
+/// of the group-version (`namespaced`). Anything else under `namespaces/`
+/// addresses the `namespaces` resource itself — e.g. the core `Namespace`
+/// item's `/api/v1/namespaces/{name}/status` or `/finalize`.
+fn path_plural<'p>(
+    path: &'p str,
+    base: &str,
+    namespaced: impl Fn(&str) -> bool,
+) -> Option<&'p str> {
+    let rest = path
+        .trim_start_matches('/')
+        .strip_prefix(base.trim_start_matches('/'))?;
+    let rest = rest
+        .strip_prefix("/watch")
+        .filter(|r| r.starts_with('/'))
+        .unwrap_or(rest);
+    let mut segs = rest.strip_prefix('/')?.split('/');
+    let first = segs.next()?;
+    if first == "namespaces" {
+        let mut ahead = segs.clone();
+        if let (Some(param), Some(plural)) = (ahead.next(), ahead.next()) {
+            let templated = param.len() > 2 && param.starts_with('{') && param.ends_with('}');
+            if templated && !plural.is_empty() && namespaced(plural) {
+                return Some(plural);
+            }
+        }
+    }
+    Some(first)
+}
+
+/// Removes every bundled path (v2 or v3) of the live custom resources of
+/// `group/version` — resources carrying a schema ([`crate::catalog::ResourceInfo::schema`]):
+/// a CRD served next to bundled built-ins is always regenerated from its
+/// live definition (schema, `/status`, `/scale`), never served from a
+/// stale bundle capture. Returns the definition names the regenerated
+/// kinds own (they replace bundled ones of the same name); built-in paths
+/// stay untouched, and every `$ref` a retained part of the document makes
+/// into a removed path is kept resolvable ([`preserve_removed_path_refs`]).
+pub(crate) fn drop_live_crd_paths(
+    snap: &CatalogSnapshot,
+    doc: &mut Value,
+    group: &str,
+    version: &str,
+) -> Vec<String> {
+    let Some(vi) = snap.version(group, version) else {
+        return Vec::new();
+    };
+    let live: Vec<_> = vi.resources.iter().filter(|r| r.schema.is_some()).collect();
+    if live.is_empty() {
+        return Vec::new();
+    }
+    let base = if group.is_empty() {
+        format!("/api/{version}")
+    } else {
+        format!("/apis/{group}/{version}")
+    };
+    let loc = if doc.get("swagger").is_some() {
+        SchemaLoc::V2
+    } else {
+        SchemaLoc::V3
+    };
+    let mut removed = Map::new();
+    if let Some(Value::Object(paths)) = doc.get_mut("paths") {
+        let namespaced = |pl: &str| {
+            vi.resources
+                .iter()
+                .any(|r| r.namespaced && r.resource == pl)
+        };
+        let gone: Vec<String> = paths
+            .keys()
+            .filter(|p| {
+                path_plural(p, &base, namespaced)
+                    .is_some_and(|pl| live.iter().any(|r| r.resource == pl))
+            })
+            .cloned()
+            .collect();
+        for p in gone {
+            if let Some(v) = paths.remove(&p) {
+                removed.insert(p, v);
+            }
+        }
+    }
+    preserve_removed_path_refs(doc, loc, &removed);
+    live.iter()
+        .flat_map(|r| super::paths::cr_definition_names(group, version, r))
+        .collect()
+}
+
+/// Where a `$ref` into a removed path item is re-homed: the component
+/// section (inside the v2 document / v3 `components`), the base name, the
+/// pointer (from the path item) of the value hoisted, and whether that
+/// value is wrapped as a whole path item.
+struct Hoist {
+    section: &'static str,
+    base: &'static str,
+    at: String,
+    rest: String,
+    path_item: bool,
+}
+
+/// How the target `rest` (a pointer into a removed path item) is re-homed:
+/// an operation's (or the item's) response / parameter / v3 request body
+/// becomes a component of that type; anything else re-homes the whole path
+/// item (wrapped like the PATCH preservation, [`PreservedKind`]).
+fn hoist_for(loc: SchemaLoc, rest: &str) -> Hoist {
+    let toks: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+    let pointer = |t: &[&str]| {
+        t.iter().fold(String::new(), |mut acc, t| {
+            acc.push('/');
+            acc.push_str(t);
+            acc
+        })
+    };
+    let typed = |n: usize, section: &'static str, base: &'static str| Hoist {
+        section,
+        base,
+        at: pointer(toks.get(..n).unwrap_or_default()),
+        rest: pointer(toks.get(n..).unwrap_or_default()),
+        path_item: false,
+    };
+    match (loc, toks.as_slice()) {
+        (_, [_, "responses", _, ..]) => typed(3, "responses", "crd_preserved_response"),
+        (_, ["parameters", _, ..]) => typed(2, "parameters", "crd_preserved_parameter"),
+        (_, [_, "parameters", _, ..]) => typed(3, "parameters", "crd_preserved_parameter"),
+        (SchemaLoc::V3, [_, "requestBody", ..]) => {
+            typed(2, "requestBodies", "crd_preserved_requestBody")
+        }
+        (SchemaLoc::V3, _) => Hoist {
+            section: "examples",
+            base: "crd_preserved_pathItem",
+            at: String::new(),
+            rest: rest.to_owned(),
+            path_item: true,
+        },
+        (SchemaLoc::V2, _) => Hoist {
+            section: "definitions",
+            base: "crd_preserved_pathItem",
+            at: String::new(),
+            rest: rest.to_owned(),
+            path_item: true,
+        },
+    }
+}
+
+/// `(path key, pointer into its item)` when `r` points into a path item of
+/// `removed` (resolving against its original value).
+fn into_removed(removed: &Map<String, Value>, r: &str) -> Option<(String, String)> {
+    let (p, rest) = parse_paths_ref(r)?;
+    removed
+        .get(&p)
+        .and_then(|item| resolve_json_pointer(item, &rest))?;
+    Some((p, rest))
+}
+
+/// The grammar node the document walk ([`visit_refs`] from
+/// [`RefNode::Doc`]) visits the value at the decoded pointer `ptr` with —
+/// walking from the innermost of the `roots` (`(pointer, node)`: wrappers
+/// generated by this pass, walked in place) that contains it. `None`: the
+/// walk never visits it as a node (literal payload: `value`, `example(s)`,
+/// `default`, `x-*` ..., or a dangling pointer).
+fn walked_node_at(
+    doc: &Value,
+    loc: SchemaLoc,
+    roots: &[(String, RefNode)],
+    ptr: &str,
+) -> Option<RefNode> {
+    let under = |root: &str| {
+        ptr.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let (root, node) = roots
+        .iter()
+        .filter(|(root, _)| under(root))
+        .max_by_key(|(root, _)| root.len())
+        .map_or(("", RefNode::Doc), |(root, node)| (root.as_str(), *node));
+    let cur = resolve_json_pointer(doc, root)?;
+    node_along(cur, loc, node, ptr.get(root.len()..)?)
+}
+
+/// The grammar node the walk visits the value at the (decoded) pointer
+/// `rest` of `cur` with, when `cur` itself is walked as `node`; `None`:
+/// never visited as a node (literal payload or a dangling pointer).
+fn node_along(mut cur: &Value, loc: SchemaLoc, mut node: RefNode, rest: &str) -> Option<RefNode> {
+    if rest.is_empty() {
+        return Some(node);
+    }
+    for raw in rest.strip_prefix('/')?.split('/') {
+        let tok = unescape_pointer(raw)?;
+        cur = match cur {
+            Value::Array(a) => a.get(parse_pointer_index(&tok)?)?,
+            Value::Object(m) => {
+                node = match child_action(loc, node, &tok) {
+                    KeyAction::Child(n) | KeyAction::RefOrChild(n) => n,
+                    KeyAction::Skip => return None,
+                };
+                m.get(&tok)?
+            }
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+/// Whether the value at the decoded pointer `ptr` — one the document walk
+/// does not visit as `node` ([`walked_node_at`]), e.g. a literal
+/// `#/components/examples/X/value` used as a Response — refers, read as
+/// `node` and through further such targets, into a `removed` path item:
+/// then it is copied (the literal itself stays byte-for-byte) instead of
+/// being rewritten in place.
+fn literal_reaches_removed(
+    doc: &Value,
+    loc: SchemaLoc,
+    roots: &[(String, RefNode)],
+    removed: &Map<String, Value>,
+    (ptr, node): (&str, RefNode),
+) -> bool {
+    let mut stack = vec![(ptr.to_owned(), node)];
+    let mut seen: BTreeSet<(String, RefNode)> = BTreeSet::new();
+    while let Some((at, node)) = stack.pop() {
+        let Some(v) = resolve_json_pointer(doc, &at) else {
+            continue;
+        };
+        if !seen.insert((at, node)) {
+            continue;
+        }
+        let mut hit = false;
+        visit_refs(v, loc, node, &mut |r, site| {
+            if into_removed(removed, r).is_some() {
+                hit = true;
+            } else if let Some(t) = decode_local_pointer(r) {
+                if walked_node_at(doc, loc, roots, &t) != Some(site) {
+                    stack.push((t, site));
+                }
+            }
+        });
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where a copy of a literal value referenced from a `node` site is
+/// re-homed: the component section of that OpenAPI type (a path item is
+/// wrapped as in [`PreservedKind`]); `None` for a type without one.
+fn copy_home(loc: SchemaLoc, node: RefNode) -> Option<Hoist> {
+    let (section, base, path_item) = match (loc, node) {
+        (SchemaLoc::V2, RefNode::Schema) => ("definitions", "crd_preserved_schema", false),
+        (SchemaLoc::V3, RefNode::Schema) => ("schemas", "crd_preserved_schema", false),
+        (_, RefNode::Response) => ("responses", "crd_preserved_response", false),
+        (_, RefNode::Parameter) => ("parameters", "crd_preserved_parameter", false),
+        (SchemaLoc::V2, RefNode::PathItem) => ("definitions", "crd_preserved_pathItem", true),
+        (SchemaLoc::V3, RefNode::PathItem) => ("examples", "crd_preserved_pathItem", true),
+        (SchemaLoc::V3, RefNode::RequestBody) => {
+            ("requestBodies", "crd_preserved_requestBody", false)
+        }
+        (SchemaLoc::V3, RefNode::Header) => ("headers", "crd_preserved_header", false),
+        (SchemaLoc::V3, RefNode::Example) => ("examples", "crd_preserved_example", false),
+        (SchemaLoc::V3, RefNode::SecurityScheme) => {
+            ("securitySchemes", "crd_preserved_securityScheme", false)
+        }
+        (SchemaLoc::V3, RefNode::Link) => ("links", "crd_preserved_link", false),
+        (SchemaLoc::V3, RefNode::Callback) => ("callbacks", "crd_preserved_callback", false),
+        _ => return None,
+    };
+    Some(Hoist {
+        section,
+        base,
+        at: String::new(),
+        rest: String::new(),
+        path_item,
+    })
+}
+
+/// Keeps every local `$ref` of `doc` that points into a path item of
+/// `removed` (bundled paths dropped from `doc`: unserved ones, or those of
+/// live CRDs dropped for regeneration — resolved against their original
+/// values) resolvable: the referenced value is hoisted from the removed item
+/// into a collision-free component (a response, parameter or v3 request
+/// body of that type; otherwise the whole path item, wrapped as in
+/// [`PreservedKind`]) and the `$ref` is rewritten to it.
+///
+/// Only real Reference Objects are scanned and rewritten: the walk follows
+/// the OpenAPI grammar ([`visit_refs`] / [`visit_refs_mut`] from
+/// [`RefNode::Doc`]), so a literal `"$ref"` member of a `default`,
+/// `example(s)`, `value`, `enum`, `const` or `x-*` value is data and stays
+/// byte-for-byte — also in a user component whose name merely resembles a
+/// generated one. Every hoisted value is a work item of a BFS queue,
+/// walked with its own grammar node; the path item wrappers generated by
+/// THIS pass (tracked exactly, never matched by name) are walked in place.
+/// A real `$ref` whose target the walk does not visit as the referencing
+/// site's type (a literal such as `#/components/examples/X/value` used as
+/// a Response, or a wrapper of an earlier pass) and that reaches a removed
+/// path through it is pointed at a copy of the target in the component
+/// section of the site's type ([`copy_home`]), which is then re-homed like
+/// any hoisted value. Likewise a real `$ref` to a value INSIDE a removed
+/// path that the walk does not visit as exactly the site's type (a literal
+/// `.../example` or `.../default` used as a Response, or a media type's
+/// `examples` map — an `ExampleMap` — used as a Schema) is pointed at a
+/// typed copy of exactly that value, walked (and re-homed) as the site's
+/// type — never at the hoisted holder, whose walk would leave the value's
+/// `$ref`s for the site's type unwalked.
+/// Chains of any depth resolve completely, and visited sets make cycles
+/// safe.
+fn preserve_removed_path_refs(doc: &mut Value, loc: SchemaLoc, removed: &Map<String, Value>) {
+    if removed.is_empty() {
+        return;
+    }
+    // `(path key, hoisted pointer)` -> the base `$ref` of its component.
+    let mut homes: BTreeMap<(String, String), String> = BTreeMap::new();
+    // `(literal target pointer, site node)` -> the `$ref` of its copy.
+    let mut copies: BTreeMap<(String, RefNode), String> = BTreeMap::new();
+    // `(path key, pointer into it, site node)` -> the `$ref` of the copy of
+    // a removed path's literal value referenced from a `site node` site.
+    let mut moved: BTreeMap<(String, String, RefNode), String> = BTreeMap::new();
+    // The wrappers generated by this pass: `(pointer, grammar node)`.
+    let mut roots: Vec<(String, RefNode)> = Vec::new();
+    // `(pointer from the document root, grammar node)` still to re-home.
+    let mut queue: VecDeque<(String, RefNode)> = VecDeque::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    queue.push_back((String::new(), RefNode::Doc));
+    while let Some((at, node)) = queue.pop_front() {
+        if !visited.insert(at.clone()) {
+            continue;
+        }
+        let mut targets: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut literals: BTreeSet<(String, RefNode)> = BTreeSet::new();
+        let mut lifted: BTreeSet<(String, String, RefNode)> = BTreeSet::new();
+        if let Some(v) = resolve_json_pointer(doc, &at) {
+            visit_refs(v, loc, node, &mut |r, site| {
+                if let Some((p, rest)) = into_removed(removed, r) {
+                    // A target the walk never visits as the site's type —
+                    // a literal `.../example` used as a Response, or a
+                    // different grammar type such as a media type's
+                    // `examples` map used as a Schema: a typed copy of
+                    // exactly that value walked as the site's type, never
+                    // its enclosing holder (walked natively, the holder
+                    // would leave the target's `$ref`s for `site` unwalked).
+                    let walked = removed
+                        .get(&p)
+                        .and_then(|item| node_along(item, loc, RefNode::PathItem, &rest));
+                    if walked == Some(site) || copy_home(loc, site).is_none() {
+                        targets.insert((p, rest));
+                    } else if !moved.contains_key(&(p.clone(), rest.clone(), site)) {
+                        lifted.insert((p, rest, site));
+                    }
+                    return;
+                }
+                let Some(t) = decode_local_pointer(r).filter(|t| !t.is_empty()) else {
+                    return;
+                };
+                let key = (t, site);
+                if !copies.contains_key(&key)
+                    && walked_node_at(doc, loc, &roots, &key.0) != Some(site)
+                    && literal_reaches_removed(doc, loc, &roots, removed, (&key.0, site))
+                {
+                    literals.insert(key);
+                }
+            });
+        }
+        for (p, rest) in targets {
+            let h = hoist_for(loc, &rest);
+            let key = (p, h.at.clone());
+            if homes.contains_key(&key) {
+                continue;
+            }
+            let Some(val) = removed
+                .get(&key.0)
+                .and_then(|item| resolve_json_pointer(item, &h.at))
+            else {
+                continue;
+            };
+            let base = insert_preserved(doc, loc, &h, val);
+            if let Some(ptr) = decode_local_pointer(&base) {
+                let hoisted = if h.path_item {
+                    roots.push((ptr.clone(), RefNode::PathItem));
+                    RefNode::PathItem
+                } else {
+                    section_entry_node(loc, h.section)
+                };
+                queue.push_back((ptr, hoisted));
+            }
+            homes.insert(key, base);
+        }
+        for (p, rest, site) in lifted {
+            let (Some(h), Some(val)) = (
+                copy_home(loc, site),
+                removed
+                    .get(&p)
+                    .and_then(|item| resolve_json_pointer(item, &rest)),
+            ) else {
+                continue;
+            };
+            let base = insert_preserved(doc, loc, &h, val);
+            if let Some(ptr) = decode_local_pointer(&base) {
+                if h.path_item {
+                    roots.push((ptr.clone(), site));
+                }
+                queue.push_back((ptr, site));
+            }
+            moved.insert((p, rest, site), base);
+        }
+        for (t, site) in literals {
+            let Some(h) = copy_home(loc, site) else {
+                continue;
+            };
+            let Some(val) = resolve_json_pointer(doc, &t).cloned() else {
+                continue;
+            };
+            let base = insert_preserved(doc, loc, &h, &val);
+            if let Some(ptr) = decode_local_pointer(&base) {
+                if h.path_item {
+                    roots.push((ptr.clone(), site));
+                }
+                queue.push_back((ptr, site));
+            }
+            copies.insert((t, site), base);
+        }
+        if let Some(v) = resolve_json_pointer_mut(doc, &at) {
+            visit_refs_mut(v, loc, node, &mut |r, site| {
+                if let Some((p, rest)) = into_removed(removed, r) {
+                    if let Some(base) = moved.get(&(p.clone(), rest.clone(), site)) {
+                        r.clone_from(base);
+                        return;
+                    }
+                    let h = hoist_for(loc, &rest);
+                    if let Some(base) = homes.get(&(p, h.at)) {
+                        *r = append_pointer_suffix(base, &h.rest);
+                    }
+                } else if let Some(t) = decode_local_pointer(r) {
+                    if let Some(base) = copies.get(&(t, site)) {
+                        r.clone_from(base);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Inserts the hoisted `val` under a fresh name of `h.section` and returns
+/// its base `$ref`.
+fn insert_preserved(doc: &mut Value, loc: SchemaLoc, h: &Hoist, val: &Value) -> String {
+    let Some(dst) = doc.as_object_mut() else {
+        return String::new();
+    };
+    if loc == SchemaLoc::V3 && !dst.get("components").is_some_and(Value::is_object) {
+        dst.insert("components".to_owned(), Value::Object(Map::new()));
+    }
+    let Some(container) = loc.container_mut(dst) else {
+        return String::new();
+    };
+    if !container.get(h.section).is_some_and(Value::is_object) {
+        container.insert(h.section.to_owned(), Value::Object(Map::new()));
+    }
+    let Some(Value::Object(section)) = container.get_mut(h.section) else {
+        return String::new();
+    };
+    let mut name = h.base.to_owned();
+    let mut n = 2_usize;
+    while section.contains_key(&name) {
+        name = format!("{}_{n}", h.base);
+        n += 1;
+    }
+    let escaped = percent_encode_fragment(&escape_pointer(&name));
+    let prefix = match loc {
+        SchemaLoc::V2 => "#",
+        SchemaLoc::V3 => "#/components",
+    };
+    let (entry, base_ref) = if h.path_item {
+        let kind = match loc {
+            SchemaLoc::V2 => PreservedKind::V2PathItem,
+            SchemaLoc::V3 => PreservedKind::V3PathItem,
+        };
+        (kind.wrap_entry(val), kind.base_ref(&name))
+    } else {
+        (val.clone(), format!("{prefix}/{}/{escaped}", h.section))
+    };
+    section.insert(name, entry);
+    base_ref
 }
 
 /// Whether `doc` (v2) has any path of `group/version`.

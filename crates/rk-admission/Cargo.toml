@@ -15,6 +15,7 @@ rk-api-core = { workspace = true }
 rk-api-apps = { workspace = true }
 rk-api-authentication = { workspace = true }
 rk-api-authorization = { workspace = true }
+rk-api-autoscaling = { workspace = true }
 rk-api-coordination = { workspace = true }
 rk-api-policy = { workspace = true }
 rk-client-api = { workspace = true }

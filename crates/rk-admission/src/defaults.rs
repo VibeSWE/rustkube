@@ -55,6 +55,8 @@ pub fn apply_object_defaults(attrs: &AdmissionAttributes, obj: &mut AdmissionObj
         | AdmissionObject::Eviction(_)
         | AdmissionObject::PriorityClass(_)
         | AdmissionObject::Connect(_)
-        | AdmissionObject::Other(_) => {}
+        | AdmissionObject::Other(_)
+        | AdmissionObject::Custom(_)
+        | AdmissionObject::Scale(_) => {}
     }
 }

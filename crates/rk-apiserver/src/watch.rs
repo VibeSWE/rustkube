@@ -546,7 +546,7 @@ impl<W: WatchCursor> DualWatch<W> {
 
 #[cold]
 #[inline(never)]
-fn error_status(e: &StoreError) -> Box<Status> {
+pub(crate) fn error_status(e: &StoreError) -> Box<Status> {
     let err = match e {
         StoreError::Compacted { .. } => ApiError::expired(WATCH_TOO_OLD),
         other => ApiError::store(rk_api_meta::GroupResource::new("", ""), "", other),

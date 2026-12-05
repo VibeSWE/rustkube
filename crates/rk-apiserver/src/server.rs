@@ -941,7 +941,7 @@ where
         // only its headers are sent, so no DATA frame is ever emitted.
         RestReply::Watch(w) if meta.head => {
             permit.finish_watch_init();
-            let mut resp = watch_headers(w.content_type, ResBody::Empty);
+            let mut resp = watch_headers(w.content_type, &w.warnings, ResBody::Empty);
             permit.write_http_headers(resp.headers_mut());
             resp
         }
@@ -956,7 +956,7 @@ fn stream_watch<S: KvStore>(
     permit: Permit,
 ) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
-    let mut resp = watch_headers(w.content_type, ResBody::Stream(rx));
+    let mut resp = watch_headers(w.content_type, &w.warnings, ResBody::Stream(rx));
     permit.write_http_headers(resp.headers_mut());
     let init_permit = if w.stream.initial_events_done() {
         permit.finish_watch_init();
@@ -975,8 +975,9 @@ fn stream_watch<S: KvStore>(
 }
 
 /// A `200` watch response carrying `body` (the event stream, or nothing
-/// for `HEAD`).
-fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
+/// for `HEAD`) and the request's `Warning` headers (e.g. a deprecated
+/// custom resource version).
+fn watch_headers(ct: &'static str, warnings: &[String], body: ResBody) -> Response<ResBody> {
     let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -984,6 +985,11 @@ fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, private"),
     );
+    for w in warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
+        if let Some(v) = warning_value(w) {
+            resp.headers_mut().append(http::header::WARNING, v);
+        }
+    }
     resp
 }
 

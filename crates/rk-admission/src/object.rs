@@ -9,6 +9,7 @@ use rk_api_authentication::{SelfSubjectReview, TokenRequest, TokenReview};
 use rk_api_authorization::{
     LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview, SubjectAccessReview,
 };
+use rk_api_autoscaling::Scale;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     Binding, ConfigMap, Namespace, Node, NodeProxyOptions, PersistentVolumeClaim, Pod,
@@ -321,6 +322,25 @@ pub struct ConnectRequest {
     pub options: ConnectOptions,
 }
 
+/// An unstructured (custom resource) admission object: typed `metadata`
+/// plus every other top-level member as canonical JSON.
+///
+/// A mutating plugin may rewrite `metadata` and / or `content` (keeping it
+/// a JSON object); the API server re-prunes and re-defaults the result
+/// against the custom resource's structural schema before validating it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomObject {
+    /// `apiVersion` (`group/version`).
+    pub api_version: String,
+    /// `kind`.
+    pub kind: String,
+    /// `metadata`.
+    pub metadata: ObjectMeta,
+    /// The object without `apiVersion` / `kind` / `metadata` (e.g.
+    /// `{"spec":{…},"status":{…}}`), as a JSON object.
+    pub content_json: String,
+}
+
 /// Static-dispatch typed Phase-1 admission object enum.
 ///
 /// Every variant boxes its API struct so `size_of::<AdmissionObject>() <= 24 B`,
@@ -375,6 +395,12 @@ pub enum AdmissionObject {
     Connect(Box<ConnectRequest>),
     /// Any other Phase-1/CRD object carrying [`PartialObjectMetadata`].
     Other(Box<PartialObjectMetadata>),
+    /// A custom resource (unstructured content).
+    Custom(Box<CustomObject>),
+    /// `autoscaling/v1` `Scale` (the `/scale` subresource payload of a
+    /// custom resource: `spec.replicas`, `status.replicas`,
+    /// `status.selector`).
+    Scale(Box<Scale>),
 }
 
 const _: () = assert!(core::mem::size_of::<AdmissionObject>() <= 24);
@@ -518,6 +544,58 @@ impl AdmissionObject {
         Self::Connect(Box::new(ConnectRequest { metadata, options }))
     }
 
+    /// Wraps a custom resource.
+    #[must_use]
+    pub fn custom(obj: CustomObject) -> Self {
+        Self::Custom(Box::new(obj))
+    }
+
+    /// Returns `Some(&CustomObject)` for a custom resource.
+    #[inline]
+    #[must_use]
+    pub fn as_custom(&self) -> Option<&CustomObject> {
+        match self {
+            Self::Custom(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut CustomObject)` for a custom resource.
+    #[inline]
+    #[must_use]
+    pub fn as_custom_mut(&mut self) -> Option<&mut CustomObject> {
+        match self {
+            Self::Custom(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Wraps an `autoscaling/v1` [`Scale`].
+    #[must_use]
+    pub fn scale(scale: Scale) -> Self {
+        Self::Scale(Box::new(scale))
+    }
+
+    /// Returns `Some(&Scale)` for a `/scale` payload.
+    #[inline]
+    #[must_use]
+    pub fn as_scale(&self) -> Option<&Scale> {
+        match self {
+            Self::Scale(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut Scale)` for a `/scale` payload.
+    #[inline]
+    #[must_use]
+    pub fn as_scale_mut(&mut self) -> Option<&mut Scale> {
+        match self {
+            Self::Scale(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// Wraps an arbitrary object represented by its [`ObjectMeta`].
     #[must_use]
     pub fn other(metadata: ObjectMeta) -> Self {
@@ -556,6 +634,8 @@ impl AdmissionObject {
             Self::DaemonSet(o) => &o.metadata,
             Self::Connect(o) => &o.metadata,
             Self::Other(o) => &o.metadata,
+            Self::Custom(o) => &o.metadata,
+            Self::Scale(o) => &o.metadata,
         }
     }
 
@@ -588,6 +668,8 @@ impl AdmissionObject {
             Self::DaemonSet(o) => &mut o.metadata,
             Self::Connect(o) => &mut o.metadata,
             Self::Other(o) => &mut o.metadata,
+            Self::Custom(o) => &mut o.metadata,
+            Self::Scale(o) => &mut o.metadata,
         }
     }
 

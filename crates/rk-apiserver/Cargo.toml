@@ -26,6 +26,11 @@ rk-api-networking.workspace = true
 rk-api-policy.workspace = true
 rk-api-rbac.workspace = true
 rk-api-scheduling.workspace = true
+# Opt-in `apiextensions.k8s.io/v1` CRDs + the dynamic custom-resource engine.
+rk-api-apiextensions.workspace = true
+rk-crd.workspace = true
+rk-dyndoc.workspace = true
+rk-schema.workspace = true
 rk-wire.workspace = true
 rk-client-api.workspace = true
 rk-admission.workspace = true
@@ -58,6 +63,21 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 
 [dev-dependencies]
 rk-dst.workspace = true
+# Every generated built-in API table, for the CRD name-reservation drift test
+# (`tests/suite/crd_r3.rs`).
+rk-api-admissionregistration.workspace = true
+rk-api-apiregistration.workspace = true
+rk-api-authentication.workspace = true
+rk-api-authorization.workspace = true
+rk-api-batch.workspace = true
+rk-api-certificates.workspace = true
+rk-api-flowcontrol.workspace = true
+rk-api-internal.workspace = true
+rk-api-lifecycle.workspace = true
+rk-api-node.workspace = true
+rk-api-resource.workspace = true
+rk-api-storage.workspace = true
+rk-api-storagemigration.workspace = true
 # Real kubelet `:10250` mTLS server for the `node_proxy` end-to-end suite (Tier 2
 # dev-only edge; never linked into the shipped apiserver).
 rk-kubelet-streaming.workspace = true
@@ -69,5 +89,75 @@ tempfile = "3.27"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 
-[lints]
-workspace = true
+# Mirror workspace lints with `unsafe_code = "deny"` at package level so `src/lib.rs`
+# and `tests/suite/main.rs` strictly enforce `#![forbid(unsafe_code)]` while
+# `tests/alloc.rs` can install a `#[global_allocator]` (`unsafe impl GlobalAlloc`) to
+# gate the allocation profile of the built-in request path.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+large_futures = "deny"
+large_stack_arrays = "deny"
+result_large_err = "warn"
+dbg_macro = "deny"
+todo = "deny"
+
+perf = { level = "deny", priority = -1 }
+large_types_passed_by_value = "deny"
+trivially_copy_pass_by_ref = "warn"
+inefficient_to_string = "deny"
+unnecessary_to_owned = "deny"
+cloned_instead_of_copied = "deny"
+needless_collect = "deny"
+needless_pass_by_value = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_allocation = "deny"
+zero_sized_map_values = "deny"
+format_push_string = "deny"
+format_collect = "deny"
+needless_range_loop = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+implicit_clone = "deny"
+string_add = "deny"
+vec_init_then_push = "deny"
+
+disallowed_methods = "deny"
+unwrap_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+fallible_impl_from = "deny"
+mem_forget = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
+
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+manual_let_else = "warn"
+unnested_or_patterns = "warn"
+semicolon_if_nothing_returned = "warn"
+match_same_arms = "warn"
+flat_map_option = "warn"
+map_unwrap_or = "warn"
+redundant_closure_for_method_calls = "warn"
+explicit_iter_loop = "warn"
+explicit_into_iter_loop = "warn"
+undocumented_unsafe_blocks = "deny"

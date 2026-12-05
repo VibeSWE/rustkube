@@ -31,6 +31,7 @@ use crate::registry::{self, ResourceDef};
 
 /// Concrete Rust types of every registered kind (the `with_kind!` targets).
 pub mod types {
+    pub use rk_api_apiextensions::CustomResourceDefinition;
     pub use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
     pub use rk_api_autoscaling::HorizontalPodAutoscaler;
     pub use rk_api_coordination::Lease;
@@ -1759,6 +1760,79 @@ api_kind!(PriorityClass, rk_api_scheduling::PriorityClassList, PRIORITYCLASSES {
             .iter()
             .any(|(n, _)| *n == self.metadata.name)
             .then(|| "this is a system priority class and cannot be deleted".to_owned())
+    }
+});
+
+api_kind!(
+    CustomResourceDefinition,
+    rk_api_apiextensions::CustomResourceDefinitionList,
+    CUSTOMRESOURCEDEFINITIONS {
+    defaults!(rk_crd::validation::set_defaults);
+    validators!(
+        rk_crd::validation::validate_crd,
+        rk_crd::validation::validate_crd_update
+    );
+    spec_eq!();
+    default_table!();
+
+    /// Strategy `PrepareForCreate`: status reset, `storedVersions =
+    /// [storage version]`.
+    fn prepare_for_create(&mut self) {
+        rk_crd::validation::prepare_for_create(self);
+    }
+
+    /// Strategy `PrepareForUpdate`: status kept; a new storage version is
+    /// recorded in `status.storedVersions`.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        if let Some(sv) = rk_crd::validation::storage_version(self).map(str::to_owned) {
+            let stored = self.status.stored_versions.get_or_insert_with(Vec::new);
+            if !stored.contains(&sv) {
+                stored.push(sv);
+            }
+        }
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_crd::validation::validate_crd_status_update(self, old)
+    }
+
+    /// CRD REST `Delete`: the first DELETE only marks the CRD for deletion
+    /// (`deletionTimestamp`, the cleanup finalizer, `Terminating=True`); the
+    /// finalization controller deletes the instances and then the CRD.
+    fn lifecycle_delete(&self) -> LifecycleDelete {
+        if self.metadata.deletion_timestamp.is_none() {
+            LifecycleDelete::StartTerminating
+        } else {
+            LifecycleDelete::Generic
+        }
+    }
+
+    fn start_terminating(&mut self, now: rk_api_meta::Time) {
+        self.metadata.deletion_timestamp = Some(now);
+        self.metadata.deletion_grace_period_seconds = Some(0);
+        if !self
+            .metadata
+            .finalizers
+            .iter()
+            .any(|f| f == rk_crd::CLEANUP_FINALIZER)
+        {
+            self.metadata
+                .finalizers
+                .push(rk_crd::CLEANUP_FINALIZER.to_owned());
+        }
+        rk_crd::set_condition(
+            self,
+            rk_crd::condition::TERMINATING,
+            "True",
+            "InstanceDeletionPending",
+            "CustomResourceDefinition marked for deletion; CustomResource deletion will begin soon",
+            now,
+        );
     }
 });
 

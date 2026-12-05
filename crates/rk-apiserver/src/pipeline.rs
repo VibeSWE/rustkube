@@ -279,9 +279,9 @@ pub(crate) enum TokenReviewer {
 
 /// The typed REST request pipeline over a [`KvStore`].
 pub struct ApiPipeline<S: KvStore> {
-    /// Shared so long-lived watches can issue owned, revision-pinned point
-    /// reads (Event primary/legacy companion lookups) without borrowing the
-    /// pipeline.
+    /// Shared so long-lived watches and streams (Event companion lookups,
+    /// custom resource watch re-lists after overflow) can reach storage
+    /// without borrowing `self`.
     pub(crate) store: Arc<S>,
     pub(crate) cfg: PipelineConfig,
     pub(crate) clock: Box<dyn Clock>,
@@ -319,6 +319,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// Monotonic publication + in-flight / dirty-retry state for
     /// [`Self::rbac_store`].
     pub(crate) rbac_sync: Arc<crate::rbac::RbacSyncState>,
+    /// CustomResourceDefinitions + custom resources ([`Self::with_crds`]).
+    pub(crate) crds: Option<Arc<crate::crd::CrdState<S::Watch>>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -437,6 +439,7 @@ impl<S: KvStore> ApiPipeline<S> {
             token_reviewer: RwLock::new(None),
             rbac_store: None,
             rbac_sync: Arc::new(crate::rbac::RbacSyncState::default()),
+            crds: None,
         }
     }
 
@@ -2037,7 +2040,12 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// Objects after `rel` at `rev`, counted with one read bounded by
     /// [`REMAINING_COUNT_BUDGET`]; `None` (field omitted) past the budget.
-    async fn count_after(&self, prefix: &str, rel: &str, rev: Revision) -> ApiResult<Option<i64>> {
+    pub(crate) async fn count_after(
+        &self,
+        prefix: &str,
+        rel: &str,
+        rev: Revision,
+    ) -> ApiResult<Option<i64>> {
         let key = format!("{prefix}{rel}");
         let page = self
             .store
@@ -2056,7 +2064,7 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(i64::try_from(n).ok())
     }
 
-    async fn list_start(
+    pub(crate) async fn list_start(
         &self,
         p: &ListParams,
         prefix: &str,

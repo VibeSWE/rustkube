@@ -196,6 +196,9 @@ impl SimKvStore {
     }
 
     fn commit(g: &mut Inner, req: &TxnRequest) -> Result<TxnOutcome, StoreError> {
+        if req.op.is_check() {
+            return Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN));
+        }
         let prev = g.live(&req.key).cloned();
         let ok = match req.expect {
             ExpectRev::Any => true,
@@ -256,7 +259,7 @@ impl SimKvStore {
                 };
                 (Some(entry), ev)
             }
-            WriteOp::Delete => (
+            WriteOp::Delete | WriteOp::Check => (
                 None,
                 WatchEvent::Deleted {
                     prev: prev.clone().expect("checked above"),
@@ -311,6 +314,7 @@ impl SimKvStore {
         let any_mutates = req.ops.iter().any(|op| match op.op {
             WriteOp::Put { .. } => true,
             WriteOp::Delete => g.live(&op.key).is_some(),
+            WriteOp::Check => false,
         });
         if !any_mutates {
             let results = req
@@ -337,6 +341,15 @@ impl SimKvStore {
         g.rev = next_rev.get();
         let mut results = Vec::with_capacity(req.ops.len());
         for (op, stored_val) in req.ops.iter().zip(prepared_vals) {
+            if op.op.is_check() {
+                // Compare-only: evaluated above, never written.
+                results.push(BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                });
+                continue;
+            }
             results.push(Self::apply_batch_op(
                 g,
                 &op.key,
@@ -378,7 +391,7 @@ impl SimKvStore {
                     };
                     prepared.push(Some(stored_val));
                 }
-                WriteOp::Delete => prepared.push(None),
+                WriteOp::Delete | WriteOp::Check => prepared.push(None),
             }
         }
         Ok(prepared)
@@ -819,6 +832,49 @@ mod tests {
         assert_eq!(
             block_on(s.txn(TxnRequest::delete("/r/zz", None))),
             Err(StoreError::NotFound)
+        );
+    }
+
+    #[test]
+    fn batch_check_ops_fence_without_writing() {
+        use rk_store_api::{BatchOp, ExpectRev};
+        let s = SimKvStore::quiet();
+        let fence = block_on(s.txn(TxnRequest::create("/k/crd", "v")))
+            .unwrap()
+            .committed_rev()
+            .unwrap();
+        let stale = ExpectRev::Exact(Revision(fence.get() + 1));
+        let e = block_on(s.batch_txn(BatchTxnRequest::new(vec![
+            BatchOp::put(&b"/k/o"[..], &b"x"[..]),
+            BatchOp::check(&b"/k/crd"[..], stale),
+        ])))
+        .unwrap_err();
+        assert_eq!(
+            e,
+            StoreError::Conflict {
+                current: Some(fence)
+            }
+        );
+        let ok = block_on(s.batch_txn(BatchTxnRequest::new(vec![
+            BatchOp::put(&b"/k/o"[..], &b"x"[..]),
+            BatchOp::check(&b"/k/crd"[..], ExpectRev::Exact(fence)),
+        ])))
+        .unwrap();
+        assert_eq!(ok.results.len(), 2);
+        assert!(ok.results[0].mutated && !ok.results[1].mutated);
+        let crd = block_on(s.get(b"/k/crd", None)).unwrap().0.unwrap();
+        assert_eq!(crd.mod_rev, fence);
+        let only = block_on(s.batch_txn(BatchTxnRequest::new(vec![BatchOp::check(
+            &b"/k/crd"[..],
+            ExpectRev::Exact(fence),
+        )])))
+        .unwrap();
+        assert!(!only.mutated);
+        let mut t = TxnRequest::put("/k/crd", "v");
+        t.op = WriteOp::Check;
+        assert_eq!(
+            block_on(s.txn(t)),
+            Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN))
         );
     }
 

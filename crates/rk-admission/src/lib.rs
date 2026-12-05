@@ -65,7 +65,7 @@ pub use lookup::{
 };
 pub use object::{
     AdmissionAttributes, AdmissionObject, AdmissionOperation, ConnectOptions, ConnectRequest,
-    PriorityClass, canonicalize_subresource,
+    CustomObject, PriorityClass, canonicalize_subresource,
 };
 pub use plugins::MIRROR_POD_ANNOTATION_KEY;
 

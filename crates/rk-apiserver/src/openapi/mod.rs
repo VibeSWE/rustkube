@@ -181,6 +181,11 @@ fn build_v2(snap: &CatalogSnapshot) -> Value {
             if snap.openapi_overridden(&g.name, &v.version) {
                 owned.push(paths::definition_prefix(&g.name, &v.version));
             } else if bundle::has_gv_paths(&doc, &g.name, &v.version) {
+                // Live CRDs here are always regenerated (bundled built-ins
+                // of the group-version stay verbatim).
+                owned.extend(bundle::drop_live_crd_paths(
+                    snap, &mut doc, &g.name, &v.version,
+                ));
                 let only = bundle::missing_resources(snap, &doc, &g.name, &v.version);
                 if only.is_empty() {
                     continue;
@@ -222,12 +227,14 @@ fn build_v3(snap: &CatalogSnapshot, key: &str) -> Option<Value> {
     };
     let mut doc = bundle::prune_v3(snap, doc);
     if let Some((g, v)) = gv {
+        // Live CRDs are always regenerated over a stale bundle capture.
+        let owned = bundle::drop_live_crd_paths(snap, &mut doc, g, v);
         let only = bundle::missing_resources(snap, &doc, g, v);
         if !only.is_empty() {
             let mut extra = paths::Scope::default();
             extra.gvs.push((g.to_owned(), v.to_owned()));
             extra.only.insert((g.to_owned(), v.to_owned()), only);
-            bundle::merge_v3(&mut doc, &paths::build_v3(snap, &extra), &[]);
+            bundle::merge_v3(&mut doc, &paths::build_v3(snap, &extra), &owned);
         }
     }
     Some(doc)

@@ -27,6 +27,7 @@ use rk_api_meta::schema::{
     NameRef, OMIT_EMPTY, OMIT_ZERO, PATCH_MERGE, Shape, SmpMeta, defaults_of, smp_lookup,
 };
 
+use super::dynschema::{DynKind, DynList, NodeIdx};
 use super::value::Value;
 use crate::registry::{GroupTables, Registry};
 
@@ -75,6 +76,9 @@ pub(crate) enum ListRel {
     Set,
     /// Associative list (`k:` path elements).
     Map(Keys),
+    /// Associative list of a custom resource schema: the keys of dynamic
+    /// list node `.0` ([`super::dynschema`]).
+    DynMap(NodeIdx),
 }
 
 /// Element type of a list / map.
@@ -104,6 +108,129 @@ pub(crate) enum Ty {
     /// Deduced value (`RawExtension`, `interface{}`): maps granular, lists
     /// atomic, scalars leaves.
     Deduced,
+    /// A struct / map / list node of the registry's custom resource schema
+    /// ([`Registry::dynamic`]).
+    Dyn(NodeIdx),
+}
+
+/// The walker-relevant shape of a [`Ty`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NodeShape {
+    /// Scalar leaf.
+    Scalar(Scalar),
+    /// Untyped atomic value.
+    UntypedAtomic,
+    /// Atomic struct / map.
+    AtomicMap,
+    /// Atomic list.
+    AtomicList,
+    /// Granular struct / map.
+    Map,
+    /// Granular (set / associative) list.
+    List(ListRel),
+    /// Deduced value.
+    Deduced,
+}
+
+/// Resolves dynamic node `idx` of `reg`'s custom resource schema.
+pub(crate) fn dyn_ty(reg: &Registry, idx: NodeIdx) -> Ty {
+    let Some(n) = reg.dynamic().and_then(|s| s.node(idx)) else {
+        return Ty::Deduced;
+    };
+    match &n.kind {
+        DynKind::Scalar(s) => Ty::Scalar(*s),
+        DynKind::Deduced => Ty::Deduced,
+        DynKind::ObjectMeta => root(reg, rk_api_meta::ObjectMeta::MSG),
+        DynKind::Struct { .. } | DynKind::Map { .. } | DynKind::List { .. } => Ty::Dyn(idx),
+    }
+}
+
+/// The [`NodeShape`] of `ty`.
+pub(crate) fn shape(reg: &Registry, ty: Ty) -> NodeShape {
+    match ty {
+        Ty::Scalar(s) => NodeShape::Scalar(s),
+        Ty::UntypedAtomic => NodeShape::UntypedAtomic,
+        Ty::Struct { atomic: true, .. } | Ty::Map { atomic: true, .. } => NodeShape::AtomicMap,
+        Ty::Struct { .. } | Ty::Map { .. } => NodeShape::Map,
+        Ty::List {
+            rel: ListRel::Atomic,
+            ..
+        } => NodeShape::AtomicList,
+        Ty::List { rel, .. } => NodeShape::List(rel),
+        Ty::Deduced => NodeShape::Deduced,
+        Ty::Dyn(idx) => match reg.dynamic().and_then(|s| s.node(idx)).map(|n| &n.kind) {
+            Some(DynKind::Struct { atomic: true, .. } | DynKind::Map { atomic: true, .. }) => {
+                NodeShape::AtomicMap
+            }
+            Some(DynKind::Struct { .. } | DynKind::Map { .. }) => NodeShape::Map,
+            Some(DynKind::List {
+                rel: DynList::Atomic,
+                ..
+            }) => NodeShape::AtomicList,
+            Some(DynKind::List {
+                rel: DynList::Set, ..
+            }) => NodeShape::List(ListRel::Set),
+            Some(DynKind::List {
+                rel: DynList::Map(_),
+                ..
+            }) => NodeShape::List(ListRel::DynMap(idx)),
+            Some(DynKind::Scalar(s)) => NodeShape::Scalar(*s),
+            Some(DynKind::Deduced | DynKind::ObjectMeta) | None => NodeShape::Deduced,
+        },
+    }
+}
+
+/// Member `key` of dynamic struct / map node `idx` (`None` for an
+/// undeclared member of a closed struct).
+pub(crate) fn dyn_member(reg: &Registry, idx: NodeIdx, key: &str) -> Option<Ty> {
+    match reg.dynamic().and_then(|s| s.node(idx)).map(|n| &n.kind) {
+        Some(DynKind::Struct { fields, open, .. }) => match fields.get(key) {
+            Some(&f) => Some(dyn_ty(reg, f)),
+            None => open.then_some(Ty::Deduced),
+        },
+        Some(DynKind::Map { elem, .. }) => Some(dyn_ty(reg, *elem)),
+        _ => Some(Ty::Deduced),
+    }
+}
+
+/// Whether `key` is a declared field of dynamic struct node `idx`.
+pub(crate) fn dyn_declared(reg: &Registry, idx: NodeIdx, key: &str) -> bool {
+    matches!(
+        reg.dynamic().and_then(|s| s.node(idx)).map(|n| &n.kind),
+        Some(DynKind::Struct { fields, .. }) if fields.contains_key(key)
+    )
+}
+
+/// Element type of dynamic list node `idx`.
+pub(crate) fn dyn_elem(reg: &Registry, idx: NodeIdx) -> Ty {
+    match reg.dynamic().and_then(|s| s.node(idx)).map(|n| &n.kind) {
+        Some(DynKind::List { elem, .. }) => dyn_ty(reg, *elem),
+        _ => Ty::Deduced,
+    }
+}
+
+/// Key names of dynamic associative list node `idx`.
+pub(crate) fn dyn_keys(reg: &Registry, idx: NodeIdx) -> &[String] {
+    match reg.dynamic().and_then(|s| s.node(idx)).map(|n| &n.kind) {
+        Some(DynKind::List {
+            rel: DynList::Map(keys),
+            ..
+        }) => keys,
+        _ => &[],
+    }
+}
+
+/// OpenAPI `default` of key field `name` of the elements of dynamic list
+/// node `idx`.
+pub(crate) fn dyn_key_default(reg: &Registry, idx: NodeIdx, name: &str) -> Option<Value> {
+    let s = reg.dynamic()?;
+    let DynKind::List { elem, .. } = &s.node(idx)?.kind else {
+        return None;
+    };
+    let DynKind::Struct { fields, .. } = &s.node(*elem)?.kind else {
+        return None;
+    };
+    s.node(*fields.get(name)?)?.default.clone()
 }
 
 const fn scalar_of(k: Kind) -> Ty {

@@ -746,6 +746,9 @@ impl KvStore for HaRaftStore {
         &self,
         req: BatchTxnRequest,
     ) -> impl Future<Output = core::result::Result<BatchTxnResponse, StoreError>> + Send {
+        // Compare-only ops are planned away (never in the durable entry);
+        // the replica re-inserts their results in input order
+        // (`Replica::apply_committed`).
         self.submit(Request::Propose(Proposal::Batch(req)), map_batch)
     }
 

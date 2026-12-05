@@ -150,6 +150,8 @@ pub struct WatchResponse {
     pub stream: Box<dyn RestWatch>,
     /// `timeoutSeconds`.
     pub timeout: Option<Duration>,
+    /// `Warning` headers of the response.
+    pub warnings: Vec<String>,
 }
 
 impl core::fmt::Debug for WatchResponse {
@@ -219,7 +221,7 @@ pub(crate) fn negotiate_for_review(accept: &str, endpoint: EndpointKind) -> ApiR
     negotiate(accept, endpoint)
 }
 
-fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
@@ -251,7 +253,7 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
     }
 }
 
-fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
+pub(crate) fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
     RestReply::Response(RestResponse {
         code,
         content_type: ct,
@@ -309,7 +311,7 @@ pub(crate) fn decode_body_for_review<M: Message>(
     decode_body(req, q)
 }
 
-fn decode_body<M: Message>(
+pub(crate) fn decode_body<M: Message>(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<(M, Vec<String>)> {
@@ -372,7 +374,7 @@ fn query_verbose(target: &str) -> bool {
     })
 }
 
-fn list_params(q: &QueryOptions<'_>) -> ListParams {
+pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
     ListParams {
         label_selector: q.label_selector.to_owned(),
         field_selector: q.field_selector.to_owned(),
@@ -383,7 +385,7 @@ fn list_params(q: &QueryOptions<'_>) -> ListParams {
     }
 }
 
-fn list_options_invalid(errs: &ErrorList) -> ApiError {
+pub(crate) fn list_options_invalid(errs: &ErrorList) -> ApiError {
     ApiError::invalid("meta.k8s.io", "ListOptions", "", errs)
 }
 
@@ -393,7 +395,7 @@ fn list_options_invalid(errs: &ErrorList) -> ApiError {
 /// (`sendInitialEvents` unset) never requires them — and
 /// `resourceVersionMatch` is forbidden together with `continue`
 /// (`apimachinery/pkg/apis/meta/internalversion/validation`).
-fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
+pub(crate) fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
     let mut errs = ErrorList::new();
     match q.send_initial_events() {
         Some(sie) => {
@@ -431,8 +433,35 @@ fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
     }
 }
 
+/// Whether `info` / `req` asks for a dry run: `?dryRun=All`, **or** — for
+/// DELETE / deletecollection — `dryRun` in the body `DeleteOptions` (JSON
+/// or Protobuf, exactly what [`delete_options`] will honour). Decides
+/// whether a request may run the writing CRD controllers; a body that does
+/// not decode counts as a dry run (read-only: the request fails anyway).
+pub(crate) fn request_dry_run(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> bool {
+    if info.query.dry_run() {
+        return true;
+    }
+    if req.body.is_empty() || !matches!(info.verb, Verb::Delete | Verb::DeleteCollection) {
+        return false;
+    }
+    body_dry_run(req, &info.query)
+}
+
+#[cold]
+#[inline(never)]
+fn body_dry_run(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> bool {
+    match decode_body::<DeleteOptions>(req, q) {
+        Ok((o, _)) => !o.dry_run.is_empty(),
+        Err(_) => true,
+    }
+}
+
 /// Merges query parameters into body `DeleteOptions` and validates them.
-fn delete_options(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> ApiResult<DeleteOptions> {
+pub(crate) fn delete_options(
+    req: &RestRequest<'_>,
+    q: &QueryOptions<'_>,
+) -> ApiResult<DeleteOptions> {
     let mut o = if req.body.is_empty() {
         DeleteOptions::default()
     } else {
@@ -573,7 +602,7 @@ fn encode_event<M: Message>(
     }
 }
 
-fn error_out(e: &ApiError) -> WatchOut {
+pub(crate) fn error_out(e: &ApiError) -> WatchOut {
     WatchOut {
         event: EventType::Error,
         body: encode_msg(e.status(), WireFormat::Json, false).unwrap_or_default(),
@@ -797,7 +826,7 @@ fn query_routes_watch(raw: &str) -> bool {
 /// whose query asks for `watch=true` (decoded as `ListOptions`). Once the
 /// watch intent is present, an invalid watch option is the request's error
 /// (`400`) — it never falls back to a plain GET.
-fn named_watch_info<'a>(
+pub(crate) fn named_watch_info<'a>(
     info: &RequestInfo<'a>,
     target: &'a str,
     buf: &'a mut Vec<u8>,
@@ -924,26 +953,26 @@ pub(crate) fn apf_request_info(
 }
 
 /// Per-request context passed through the typed handlers.
-struct Call<'r, 'a> {
-    info: &'r RequestInfo<'a>,
-    req: &'r RestRequest<'r>,
-    ns: &'r str,
+pub(crate) struct Call<'r, 'a> {
+    pub(crate) info: &'r RequestInfo<'a>,
+    pub(crate) req: &'r RestRequest<'r>,
+    pub(crate) ns: &'r str,
     /// Verb (`info.verb`; kept separately for the dispatch match).
-    verb: Verb,
+    pub(crate) verb: Verb,
     /// `managerOrUserAgent(fieldManager, User-Agent)`.
-    manager: String,
+    pub(crate) manager: String,
 }
 
 impl Call<'_, '_> {
-    fn q(&self) -> &QueryOptions<'_> {
+    pub(crate) fn q(&self) -> &QueryOptions<'_> {
         &self.info.query
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.info.name
     }
 
-    fn pretty(&self, n: Negotiated) -> bool {
+    pub(crate) fn pretty(&self, n: Negotiated) -> bool {
         n.pretty() || self.info.query.pretty()
     }
 
@@ -965,7 +994,19 @@ where
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
         let mut scratch = UrlScratch::new();
         let res = match rk_wire::parse_request(req.method, req.target, &mut scratch) {
-            Ok(info) => self.dispatch(&info, req).await,
+            Ok(info) => {
+                if let Some(st) = &self.crds {
+                    // Two atomic loads on the hot path; the (boxed) reload
+                    // only runs until the first load succeeded or after a
+                    // failed reconcile — and a `dryRun` request only loads
+                    // (it never runs the writing controllers).
+                    if st.needs_reconcile() {
+                        let dry_run = request_dry_run(&info, req);
+                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
+                    }
+                }
+                self.dispatch(&info, req).await
+            }
             Err(e) => Err(ApiError::wire(&e)),
         };
         let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
@@ -984,8 +1025,22 @@ where
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
         match info.kind {
-            RequestKind::NonResource => self.non_resource(info, req),
-            RequestKind::Discovery => self.discovery(info, req),
+            RequestKind::NonResource => {
+                let openapi = matches!(
+                    info.non_resource,
+                    NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3
+                );
+                if openapi && self.crds.is_some() {
+                    Box::pin(self.crd_ready(false)).await?;
+                }
+                self.non_resource(info, req)
+            }
+            RequestKind::Discovery => {
+                if self.crds.is_some() {
+                    Box::pin(self.crd_ready(false)).await?;
+                }
+                self.discovery(info, req)
+            }
             RequestKind::Resource => self.resource(info, req).await,
         }
     }
@@ -1091,10 +1146,24 @@ where
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
-        if let Some(reply) = Box::pin(self.try_auth_review(info, req)).await? {
-            return Ok(reply);
+        if matches!(
+            info.api_group,
+            "authentication.k8s.io" | "authorization.k8s.io"
+        ) {
+            if let Some(reply) = Box::pin(self.try_auth_review(info, req)).await? {
+                return Ok(reply);
+            }
         }
-        let Some(def) = registry::lookup(info.api_group, info.api_version, info.resource) else {
+        let Some(def) = registry::lookup_with(
+            info.api_group,
+            info.api_version,
+            info.resource,
+            self.crds.is_some(),
+        ) else {
+            if self.crds.is_some() {
+                // Cold: only requests no built-in serves reach the CRD path.
+                return Box::pin(self.cr_route(info, req)).await;
+            }
             if let Some(reply) = self.try_empty_crd_list(info, req)? {
                 return Ok(reply);
             }
@@ -1105,16 +1174,11 @@ where
         }
         // A named `GET ?watch=true` is a watch on that name. The router
         // decoded its query as `GetOptions` (no `watch`), so re-decode it as
-        // `ListOptions`.
+        // `ListOptions` (boxed: rare, and it keeps this inline-awaited
+        // future small without boxing every request).
         let mut qbuf = Vec::new();
-        let watch_info;
-        let info = match named_watch_info(info, req.target, &mut qbuf)? {
-            Some(w) => {
-                watch_info = w;
-                &watch_info
-            }
-            None => info,
-        };
+        let watch_info = named_watch_info(info, req.target, &mut qbuf)?.map(Box::new);
+        let info = watch_info.as_deref().unwrap_or(info);
         let verb = info.verb;
         let method_not_allowed = match verb {
             Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
@@ -1157,15 +1221,62 @@ where
             verb,
             manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
         };
-        Box::pin(self.dispatch_kind(def.id, &call)).await
+        // Inline (no allocation): every built-in request takes this path.
+        let out = self.dispatch_kind(def.id, &call).await;
+        let crd_write = def.id == ResourceId::CustomResourceDefinitions
+            && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
+            && out.is_ok()
+            && !request_dry_run(info, req);
+        if crd_write {
+            // Boxed (cold): the reply is moved, not held across the await.
+            return Box::pin(self.after_crd_write(out)).await;
+        }
+        out
     }
 
-    /// Static per-kind dispatch (35-arm macro table).
+    /// Settles names, Established, the served-type snapshot, discovery /
+    /// OpenAPI and finalization before a CRD write's response is returned.
+    /// A failed reconcile is recorded ([`Self::crd_reconcile_error`]) and
+    /// retried by the next request; the CRD write itself already committed.
+    async fn after_crd_write(&self, out: ApiResult<RestReply>) -> ApiResult<RestReply> {
+        let _recorded = self.reconcile_crds().await;
+        out
+    }
+
+    /// A request for a resource no built-in serves: follow persisted CRD
+    /// changes (`503` until the first load succeeded), then serve the
+    /// custom resource of the current snapshot.
+    async fn cr_route(
+        &self,
+        info: &RequestInfo<'_>,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<RestReply> {
+        self.crd_ready(request_dry_run(info, req)).await?;
+        let cr = self.crds.as_ref().and_then(|st| {
+            st.registry
+                .load()
+                .resolve(info.api_group, info.api_version, info.resource)
+        });
+        let Some((crd, ver)) = cr else {
+            return Err(ApiError::route_not_found());
+        };
+        self.cr_resource(info, req, crate::crd::rest::CrRef { crd, ver })
+            .await
+    }
+
+    /// Static per-kind dispatch (35-arm macro table), awaited inline (no
+    /// future box per request; see [`Self::resource_kind`]).
     #[allow(clippy::cognitive_complexity)]
     async fn dispatch_kind(&self, id: ResourceId, call: &Call<'_, '_>) -> ApiResult<RestReply> {
-        crate::with_kind!(id, |K| Box::pin(self.resource_kind::<K>(call)).await)
+        crate::with_kind!(id, |K| self.resource_kind::<K>(call).await)
     }
 
+    /// One built-in request, awaited inline from [`Self::handle`]: reads
+    /// (`get` / `list` / `watch`, a few hundred bytes of state) and PATCH
+    /// (which boxes its own large merge / apply step) allocate no future
+    /// box; only the write handlers holding whole decoded objects across
+    /// store awaits (kilobytes each) are boxed, so the request future stays
+    /// small (`clippy::large_futures`).
     async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
         let ns = scope_ns::<K>(c.ns);
         match (c.verb, c.info.subresource) {
@@ -1173,17 +1284,21 @@ where
             (Verb::Get, "scale") => self.get_scale_reply::<K>(c, ns).await,
             (Verb::List, "") => self.list_reply::<K>(c, ns).await,
             (Verb::Watch, "") => self.watch_reply::<K>(c, ns),
-            (Verb::Create, "") => self.create_reply::<K>(c, ns).await,
-            (Verb::Create, "binding" | "eviction") => self.pod_subresource(c, ns).await,
+            (Verb::Create, "") => Box::pin(self.create_reply::<K>(c, ns)).await,
+            (Verb::Create, "binding" | "eviction") => Box::pin(self.pod_subresource(c, ns)).await,
             (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
                 Box::pin(self.sa_token_reply(c, ns)).await
             }
-            (Verb::Update, "" | "status" | "finalize") => self.update_reply::<K>(c, ns).await,
-            (Verb::Update, "scale") => self.put_scale_reply::<K>(c, ns).await,
+            (Verb::Update, "" | "status" | "finalize") => {
+                Box::pin(self.update_reply::<K>(c, ns)).await
+            }
+            (Verb::Update, "scale") => Box::pin(self.put_scale_reply::<K>(c, ns)).await,
             (Verb::Patch, "" | "status") => self.patch_reply::<K>(c, ns).await,
-            (Verb::Patch, "scale") => self.patch_scale_reply::<K>(c, ns).await,
-            (Verb::Delete, "") => self.delete_reply::<K>(c, ns).await,
-            (Verb::DeleteCollection, "") => self.delete_collection_reply::<K>(c, ns).await,
+            (Verb::Patch, "scale") => Box::pin(self.patch_scale_reply::<K>(c, ns)).await,
+            (Verb::Delete, "") => Box::pin(self.delete_reply::<K>(c, ns)).await,
+            (Verb::DeleteCollection, "") => {
+                Box::pin(self.delete_collection_reply::<K>(c, ns)).await
+            }
             (verb, _) => Err(ApiError::method_not_supported(qr::<K>(), verb.as_str())),
         }
     }
@@ -1449,6 +1564,7 @@ where
                 table,
             }),
             timeout,
+            warnings: Vec::new(),
         }))
     }
 
@@ -1857,7 +1973,11 @@ pub(crate) fn check_apply_rv(
 /// `applyPatch`: a configuration naming a uid cannot create.
 #[cold]
 #[inline(never)]
-fn check_create_uid(qr: rk_api_meta::GroupResource<'_>, name: &str, uid: &str) -> ApiResult<()> {
+pub(crate) fn check_create_uid(
+    qr: rk_api_meta::GroupResource<'_>,
+    name: &str,
+    uid: &str,
+) -> ApiResult<()> {
     if uid.is_empty() {
         return Ok(());
     }
@@ -1870,7 +1990,7 @@ fn check_create_uid(qr: rk_api_meta::GroupResource<'_>, name: &str, uid: &str) -
     ))
 }
 
-fn patch_kind(content_type: &str) -> ApiResult<Option<PatchKind>> {
+pub(crate) fn patch_kind(content_type: &str) -> ApiResult<Option<PatchKind>> {
     match rk_wire::negotiate_patch(content_type, true, false).map_err(|e| ApiError::wire(&e))? {
         rk_wire::PatchType::JsonPatch => Ok(Some(PatchKind::Json)),
         rk_wire::PatchType::MergePatch => Ok(Some(PatchKind::Merge)),
@@ -1897,11 +2017,17 @@ pub(crate) fn with_warnings_for_review(
     with_warnings(r, warnings)
 }
 
-/// Attaches decode / patch `Warning`s to a complete response.
-fn with_warnings(r: ApiResult<RestReply>, warnings: Vec<String>) -> ApiResult<RestReply> {
+/// Attaches decode / patch / deprecation `Warning`s to a complete or
+/// streaming response.
+pub(crate) fn with_warnings(
+    r: ApiResult<RestReply>,
+    warnings: Vec<String>,
+) -> ApiResult<RestReply> {
     let mut r = r?;
-    if let RestReply::Response(resp) = &mut r {
-        resp.warnings.extend(warnings);
+    match &mut r {
+        RestReply::Response(resp) => resp.warnings.extend(warnings),
+        RestReply::Watch(w) => w.warnings.extend(warnings),
+        RestReply::List(_) => {}
     }
     Ok(r)
 }
@@ -1921,7 +2047,7 @@ fn escape_selector_value(v: &str) -> String {
 /// The field selector of a (possibly named) watch: a name restricts the
 /// watch to `metadata.name=<name>`; an explicit selector must require
 /// exactly that name (upstream `ListResource`).
-fn named_watch_selector(name: &str, q: &QueryOptions<'_>) -> ApiResult<String> {
+pub(crate) fn named_watch_selector(name: &str, q: &QueryOptions<'_>) -> ApiResult<String> {
     if name.is_empty() {
         return Ok(q.field_selector.to_owned());
     }

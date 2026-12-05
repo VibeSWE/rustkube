@@ -30,6 +30,7 @@ fn cm_target(manager: &str) -> Target<'_> {
         scope: FieldScope::All,
         now: NOW,
         empty: None,
+        registry: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn deploy_target<'a>(manager: &'a str, sub: &'a str) -> Target<'a> {
         },
         now: NOW,
         empty: None,
+        registry: None,
     }
 }
 
@@ -490,6 +492,7 @@ fn svc_target(manager: &str) -> Target<'_> {
         scope: FieldScope::Exclude(&["status"]),
         now: NOW,
         empty: None,
+        registry: None,
     }
 }
 
