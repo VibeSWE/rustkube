@@ -247,23 +247,39 @@ impl Authenticator for ChainAuthenticator {
 
 /// Server-controlled client-certificate identity: an X.509-authenticated
 /// caller gets the SHA-256 of its DER `leaf` certificate in
-/// `extra[`[`rk_authn::EXTRA_CLIENT_CERT_SHA256`]`]` (copied onto a CSR's
-/// `spec.extra`, it proves WHICH certificate created the request); any
-/// other caller (`leaf = None`) never carries that key.
+/// `extra[`[`rk_authn::EXTRA_CLIENT_CERT_SHA256`]`]` and the SHA-256 of that
+/// certificate's `SubjectPublicKeyInfo` key bytes (the canonical bytes a
+/// node-identity claim's `ownerPublicKey` hex-encodes) in
+/// `extra[`[`rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256`]`]` (copied onto a
+/// CSR's `spec.extra`, they prove WHICH certificate and key pair created
+/// the request); any other caller (`leaf = None`) never carries either key.
 fn stamp_client_cert(mut identity: Identity, leaf: Option<&&[u8]>) -> Identity {
-    match leaf {
-        Some(der) => {
+    identity.extra.remove(rk_authn::EXTRA_CLIENT_CERT_SHA256);
+    identity
+        .extra
+        .remove(rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256);
+    if let Some(der) = leaf {
+        identity.extra.insert(
+            rk_authn::EXTRA_CLIENT_CERT_SHA256.to_owned(),
+            vec![rk_authn::sha256_hex(der)],
+        );
+        // The X.509 authenticator already parsed (and verified) this leaf;
+        // an unparseable one simply carries no key digest (fails closed).
+        if let Ok(cert) = rk_authn::parse_certificate(der) {
             identity.extra.insert(
-                rk_authn::EXTRA_CLIENT_CERT_SHA256.to_owned(),
-                vec![rk_authn::sha256_hex(der)],
+                rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256.to_owned(),
+                vec![rk_authn::public_key_sha256_hex(&cert.subject_public_key)],
             );
-        }
-        None => {
-            identity.extra.remove(rk_authn::EXTRA_CLIENT_CERT_SHA256);
         }
     }
     identity
 }
+
+/// The `UserInfo.extra` keys only X.509 authentication may stamp.
+const SERVER_STAMPED_EXTRA: [&str; 2] = [
+    rk_authn::EXTRA_CLIENT_CERT_SHA256,
+    rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256,
+];
 
 pub(crate) fn bound_record(m: &rk_api_meta::ObjectMeta) -> BoundObjectRecord {
     let mut r = BoundObjectRecord::new(m.uid.clone());
@@ -458,12 +474,14 @@ pub fn impersonate(
             "requested impersonation of uid, groups or extra without impersonating a user",
         ));
     }
-    if req.extra.contains_key(rk_authn::EXTRA_CLIENT_CERT_SHA256) {
-        // Server-controlled: only X.509 authentication stamps it.
+    if let Some(key) = SERVER_STAMPED_EXTRA
+        .into_iter()
+        .find(|k| req.extra.contains_key(*k))
+    {
+        // Server-controlled: only X.509 authentication stamps them.
         return Err(ApiError::bad_request(format!(
-            "user extra {:?} is set by client-certificate authentication and cannot be \
-             impersonated",
-            rk_authn::EXTRA_CLIENT_CERT_SHA256
+            "user extra {key:?} is set by client-certificate authentication and cannot be \
+             impersonated"
         )));
     }
     let probe = Identity {
@@ -932,6 +950,55 @@ mod tests {
         };
         let id = impersonate(&AlwaysAllow, &caller, &r).unwrap();
         assert_eq!(id.groups, ["system:unauthenticated"]);
+    }
+
+    /// R6 P1-1: both server-stamped client-certificate extras (certificate
+    /// and key digest) are 400 on impersonation, and only an X.509
+    /// authenticated identity carries them.
+    #[test]
+    fn client_cert_extras_are_server_stamped_only() {
+        let caller = Identity::new("root");
+        for key in SERVER_STAMPED_EXTRA {
+            let mut r = ImpersonationRequest {
+                user: "system:node:n".into(),
+                ..ImpersonationRequest::default()
+            };
+            r.extra.insert(key.to_owned(), vec!["00".repeat(32)]);
+            let e = impersonate(&AlwaysAllow, &caller, &r).unwrap_err();
+            assert_eq!(e.code(), 400, "{key}");
+            assert!(e.message().contains(key), "{}", e.message());
+        }
+        let g = rk_authn::generate_node_client_csr("n").unwrap();
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let spec = rk_authn::LeafCertSpec::client("system:node:n", vec!["system:nodes".into()]);
+        let der = ca
+            .sign_public_key(&spec, &g.public_key, &rk_authn::SystemClock)
+            .unwrap()
+            .cert_der;
+        let mut forged = Identity::new("system:node:n");
+        forged.extra.insert(
+            rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256.to_owned(),
+            vec!["x".into()],
+        );
+        let stamped = stamp_client_cert(forged.clone(), Some(&der.as_slice()));
+        assert_eq!(
+            stamped.extra[rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256],
+            [rk_authn::public_key_sha256_hex(&g.public_key)]
+        );
+        assert_eq!(
+            stamped.extra[rk_authn::EXTRA_CLIENT_CERT_SHA256],
+            [rk_authn::sha256_hex(&der)]
+        );
+        let bearer = stamp_client_cert(forged, None);
+        assert!(
+            SERVER_STAMPED_EXTRA
+                .iter()
+                .all(|k| !bearer.extra.contains_key(*k))
+        );
     }
 
     #[test]

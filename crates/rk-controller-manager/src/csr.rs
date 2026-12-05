@@ -59,11 +59,17 @@
 //! onto `spec.extra` — is one of them ([`presented_cert_sha256`]); a
 //! request authenticated with an earlier owner's certificate is stale
 //! however late it was created. A claim written before fingerprints were
-//! tracked (no [`CLAIM_KEY_FINGERPRINTS_TRACKED`] marker, no fingerprints,
-//! no recovery records) is migrated by the first self-renewal of its live
-//! owner: the server-stamped fingerprint of the authenticating certificate
-//! is pinned into the CURRENT generation under a `resourceVersion`
-//! precondition ([`NodeClaim::is_legacy`]); a takeover resets it again.
+//! tracked (no [`CLAIM_KEY_FINGERPRINTS_TRACKED`] marker) is
+//! [`CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING`] until its live owner
+//! migrates: the first self-renewal authenticated by a certificate whose
+//! server-stamped key digest
+//! (`extra[`[`rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256`]`]`) matches the
+//! claim's `ownerPublicKey` pins that certificate's server-stamped
+//! fingerprint into the CURRENT generation under a `resourceVersion`
+//! precondition ([`NodeClaim::is_legacy`]). The pending flag survives
+//! unrelated (operator / backfill) issuances and is cleared only by that
+//! migration or an `ownerGeneration` advance; a certificate of any other key
+//! pair (e.g. an earlier owner's) never migrates.
 //!
 //! Every issuance also persists a recovery record keyed by the SHA-256 of
 //! its PKCS#10 request (exact certificate PEM + `notAfter`,
@@ -181,9 +187,18 @@ pub const CLAIM_KEY_CERT_FINGERPRINTS: &str = "certFingerprints";
 /// Claim data key (`"true"`): the claim tracks [`CLAIM_KEY_CERT_FINGERPRINTS`]
 /// for its CURRENT ownership generation. Written for every new generation
 /// (fresh claim, takeover) and whenever a fingerprint is recorded; a claim
-/// without it and without fingerprints predates fingerprint tracking
-/// ([`NodeClaim::is_legacy`]).
+/// without it predates fingerprint tracking (its legacy owner migration is
+/// pending unless [`CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING`] says
+/// otherwise, see [`NodeClaim::is_legacy`]).
 pub const CLAIM_KEY_FINGERPRINTS_TRACKED: &str = "certFingerprintsTracked";
+/// Claim data key (`"true"` / `"false"`): the claim's legacy owner (its
+/// `ownerPublicKey`) has NOT yet migrated its pre-tracking certificate into
+/// the current generation ([`NodeClaim::legacy_owner_migration_pending`]).
+/// Absent on a claim written before it existed: then pending exactly when
+/// [`CLAIM_KEY_FINGERPRINTS_TRACKED`] is absent too. Written explicitly on
+/// every claim write, so recording an unrelated certificate (which sets
+/// the tracking marker) never ends a pending migration.
+pub const CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING: &str = "legacyOwnerMigrationPending";
 /// Claim data key: recovery records of the CURRENT ownership generation, a
 /// JSON object `{"<request sha256>": {"certPem": "...", "notAfter": <unix>}}`
 /// keyed by [`request_sha256`] (persisted BEFORE the certificate is
@@ -377,8 +392,15 @@ pub struct NodeClaim {
     pub cert_fingerprints: Vec<CertFingerprint>,
     /// [`CLAIM_KEY_FINGERPRINTS_TRACKED`]: this claim tracks the
     /// fingerprints of its current generation (`false`: written before
-    /// fingerprints existed, see [`Self::is_legacy`]).
+    /// fingerprints existed).
     pub fingerprints_tracked: bool,
+    /// [`CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING`]: the owner of a claim
+    /// written before fingerprints were tracked has not yet pinned its
+    /// certificate into the current generation (see [`Self::is_legacy`]).
+    /// Preserved across unrelated (operator / backfill) issuances; cleared
+    /// ONLY by that owner's verified migration or an `ownerGeneration`
+    /// advance (fresh claim, takeover).
+    pub legacy_owner_migration_pending: bool,
     /// Recovery records of the CURRENT ownership generation keyed by the
     /// [`request_sha256`] of the request each certificate was issued for
     /// (cleared whenever `ownerGeneration` advances).
@@ -473,6 +495,23 @@ pub fn request_sha256(csr: &CertificateSigningRequest) -> Option<String> {
     Some(rk_authn::sha256_hex(der.first()?))
 }
 
+/// The server-stamped [`rk_authn::public_key_sha256_hex`] of the key of the
+/// client certificate that authenticated `csr`'s creation (`spec.extra`
+/// [`rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256`], exactly one value), if any.
+#[must_use]
+pub fn presented_cert_pubkey_sha256(csr: &CertificateSigningRequest) -> Option<&str> {
+    match csr
+        .spec
+        .extra
+        .as_ref()?
+        .get(rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256)?
+        .as_deref()?
+    {
+        [one] if is_sha256_hex(one) => Some(one.as_str()),
+        _ => None,
+    }
+}
+
 /// The server-stamped fingerprint of the client certificate that
 /// authenticated `csr`'s creation (`spec.extra`
 /// [`rk_authn::EXTRA_CLIENT_CERT_SHA256`], exactly one value), if any.
@@ -520,6 +559,11 @@ impl NodeClaim {
                     });
             }
         }
+        let fingerprints_tracked = match optional(CLAIM_KEY_FINGERPRINTS_TRACKED) {
+            Some("true") => true,
+            Some(_) => return None,
+            None => false,
+        };
         Some(Self {
             node: data.get(CLAIM_KEY_NODE)?.clone(),
             csr_uid: data.get(CLAIM_KEY_CSR_UID)?.clone(),
@@ -538,29 +582,47 @@ impl NodeClaim {
             cert_fingerprints: parse_fingerprints(
                 optional(CLAIM_KEY_CERT_FINGERPRINTS).unwrap_or_default(),
             )?,
-            fingerprints_tracked: match optional(CLAIM_KEY_FINGERPRINTS_TRACKED) {
+            fingerprints_tracked,
+            legacy_owner_migration_pending: match optional(CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING)
+            {
                 Some("true") => true,
+                Some("false") => false,
                 Some(_) => return None,
-                None => false,
+                // Written before the flag existed: pending iff written
+                // before fingerprints were tracked.
+                None => !fingerprints_tracked,
             },
             issued_recoveries,
         })
     }
 
-    /// `true` for a claim persisted BEFORE fingerprints were tracked (no
-    /// [`CLAIM_KEY_FINGERPRINTS_TRACKED`] marker, no fingerprints, no
-    /// recovery records): its live owner's certificate was never recorded,
-    /// so the first self-renewal authenticated by a server-stamped client
-    /// certificate of `system:node:<node>` (created at/after `claimedAt`)
-    /// pins that certificate's fingerprint into the current generation
-    /// ([`ClaimIssuer::SelfRenewal`]). Every claim written since carries
-    /// the marker (a fresh claim or takeover starts a TRACKED empty
-    /// generation), so a takeover can never be migrated by an old owner.
+    /// `true` while the legacy owner migration is pending
+    /// ([`Self::legacy_owner_migration_pending`]): the claim was persisted
+    /// before fingerprints were tracked, so its live owner's certificate was
+    /// never recorded. The first self-renewal of `system:node:<node>`
+    /// (created at/after `claimedAt`, claim unexpired) authenticated by a
+    /// certificate whose server-stamped KEY digest matches `ownerPublicKey`
+    /// ([`Self::owner_key_matches`]) pins that certificate's fingerprint
+    /// into the current generation ([`ClaimIssuer::SelfRenewal`]) and
+    /// clears the flag. Unrelated issuances recorded meanwhile (operator,
+    /// backfill) never clear it; a fresh claim or takeover starts a
+    /// generation that is not pending, and a certificate of any other key
+    /// pair (an earlier owner's) never migrates.
     #[must_use]
-    pub fn is_legacy(&self) -> bool {
-        !self.fingerprints_tracked
-            && self.cert_fingerprints.is_empty()
-            && self.issued_recoveries.is_empty()
+    pub const fn is_legacy(&self) -> bool {
+        self.legacy_owner_migration_pending
+    }
+
+    /// `true` when `presented_key` (a server-stamped
+    /// [`rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256`]) is the digest of this
+    /// claim's `ownerPublicKey` bytes (never for an empty / malformed
+    /// `ownerPublicKey`).
+    #[must_use]
+    pub fn owner_key_matches(&self, presented_key: &str) -> bool {
+        is_sha256_hex(presented_key)
+            && unhex(&self.owner_public_key)
+                .filter(|k| !k.is_empty())
+                .is_some_and(|k| rk_authn::public_key_sha256_hex(&k) == presented_key)
     }
 
     fn write_into(&self, cm: &mut ConfigMap) {
@@ -596,6 +658,10 @@ impl NodeClaim {
         if self.fingerprints_tracked {
             data.insert(CLAIM_KEY_FINGERPRINTS_TRACKED.to_owned(), "true".to_owned());
         }
+        data.insert(
+            CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING.to_owned(),
+            self.legacy_owner_migration_pending.to_string(),
+        );
         if !self.issued_recoveries.is_empty() {
             if let Ok(json) = serde_json::to_string(&self.issued_recoveries) {
                 data.insert(CLAIM_KEY_ISSUED_RECOVERIES.to_owned(), json);
@@ -694,6 +760,26 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
+/// Bytes of lowercase hex `s` (`None`: odd length or a non-hex digit).
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    bytes
+        .chunks_exact(2)
+        .map(|p| match *p {
+            [hi, lo] => Some((digit(hi)? << 4) | digit(lo)?),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Hex of the (self-signature verified) public key of `csr`'s PKCS#10
 /// request (empty when unparseable).
 #[must_use]
@@ -760,6 +846,7 @@ pub async fn acquire_claim_with_key<C: RkClient>(
         owner_public_key: key_hex.to_owned(),
         cert_fingerprints: Vec::new(),
         fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
         issued_recoveries: BTreeMap::new(),
     };
     for _ in 0..8 {
@@ -815,6 +902,7 @@ pub async fn acquire_claim_with_key<C: RkClient>(
                     owner_public_key: String::new(),
                     cert_fingerprints: Vec::new(),
                     fingerprints_tracked: true,
+                    legacy_owner_migration_pending: false,
                     issued_recoveries: BTreeMap::new(),
                 }));
             }
@@ -862,7 +950,8 @@ pub enum ClaimIssuer<'a> {
     /// or before `created`): a request authenticated with a certificate of
     /// an earlier owner is stale however late it was created. Against an
     /// unexpired LEGACY claim ([`NodeClaim::is_legacy`]) the presented
-    /// fingerprint is migrated into the current generation instead.
+    /// fingerprint is migrated into the current generation instead — ONLY
+    /// when `presented_key` matches the claim's `ownerPublicKey`.
     SelfRenewal {
         /// CSR `metadata.uid`.
         csr_uid: &'a str,
@@ -872,6 +961,10 @@ pub enum ClaimIssuer<'a> {
         created: i64,
         /// Fingerprint of the authenticating client certificate.
         presented: &'a str,
+        /// Key digest of the authenticating client certificate
+        /// ([`presented_cert_pubkey_sha256`], server-stamped; empty when
+        /// absent).
+        presented_key: &'a str,
     },
     /// An operator-approved (manual) request: an absent or expired claim
     /// becomes this request's (new ownership period at `now`); a live claim
@@ -938,6 +1031,7 @@ impl ClaimIssuer<'_> {
             owner_public_key: key_hex.to_owned(),
             cert_fingerprints: Vec::new(),
             fingerprints_tracked: true,
+            legacy_owner_migration_pending: false,
             issued_recoveries: BTreeMap::new(),
         })
     }
@@ -990,16 +1084,23 @@ impl ClaimIssuer<'_> {
                 }
             }
             Self::SelfRenewal {
-                created, presented, ..
+                created,
+                presented,
+                presented_key,
+                ..
             } => {
                 // Legacy migration: a claim persisted before fingerprints
                 // were tracked never recorded its live owner's certificate;
-                // the first authenticated self-renewal of that owner pins
-                // the server-stamped fingerprint into the CURRENT generation
-                // (written under the read's resourceVersion).
+                // the first authenticated self-renewal of that owner — its
+                // certificate's server-stamped KEY digest matches
+                // `ownerPublicKey`, so no other key pair (e.g. an earlier
+                // owner's, after an interrupted takeover) can pin itself —
+                // pins the server-stamped fingerprint into the CURRENT
+                // generation (written under the read's resourceVersion).
                 let migrate = held.node == node
                     && held.is_legacy()
                     && is_sha256_hex(presented)
+                    && held.owner_key_matches(presented_key)
                     && held.expires_at >= now
                     && held.claimed_at <= created;
                 if held.node != node || !(held.has_fingerprint(presented) || migrate) {
@@ -1019,10 +1120,13 @@ impl ClaimIssuer<'_> {
                 } else if migrate {
                     let mut pinned = held;
                     pinned.fingerprints_tracked = true;
-                    pinned.cert_fingerprints.push(CertFingerprint {
-                        sha256: presented.to_owned(),
-                        not_after: pinned.expires_at,
-                    });
+                    pinned.legacy_owner_migration_pending = false;
+                    if !pinned.has_fingerprint(presented) {
+                        pinned.cert_fingerprints.push(CertFingerprint {
+                            sha256: presented.to_owned(),
+                            not_after: pinned.expires_at,
+                        });
+                    }
                     Ok(Some(extend(pinned.clone()).unwrap_or(pinned)))
                 } else {
                     Ok(extend(held))
@@ -1509,6 +1613,7 @@ async fn self_renewal_verdict<C: RkClient>(
         key_hex: &key_hex,
         created: csr.metadata.creation_timestamp.unix_seconds(),
         presented: presented_cert_sha256(csr).unwrap_or_default(),
+        presented_key: presented_cert_pubkey_sha256(csr).unwrap_or_default(),
     };
     // `not_after = i64::MIN`: only the owner / epoch check matters here; a
     // returned claim is a legacy migration to persist.
@@ -1589,6 +1694,7 @@ async fn claim_for_issuance<C: RkClient>(
             key_hex: &key_hex,
             created,
             presented: presented_cert_sha256(csr).unwrap_or_default(),
+            presented_key: presented_cert_pubkey_sha256(csr).unwrap_or_default(),
         },
         None => ClaimIssuer::Operator {
             csr_uid,
@@ -2076,6 +2182,7 @@ mod tests {
                 not_after: expires_at,
             }],
             fingerprints_tracked: true,
+            legacy_owner_migration_pending: false,
             issued_recoveries: BTreeMap::new(),
         }
     }
@@ -2084,6 +2191,15 @@ mod tests {
     const FP_CURRENT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     /// A fingerprint of an earlier owner's certificate.
     const FP_OLD: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    /// `ownerPublicKey` (hex key bytes) of legacy owner A.
+    const KEY_A: &str = "04aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    /// `ownerPublicKey` (hex key bytes) of a later owner B.
+    const KEY_B: &str = "04bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// The server-stamped key digest of a certificate for `key_hex`.
+    fn key_digest(key_hex: &str) -> String {
+        rk_authn::public_key_sha256_hex(&unhex(key_hex).unwrap())
+    }
 
     /// R3 P1-2: the ownership epoch round-trips, R2 claims (no epoch keys)
     /// still parse, and every issuer is verified against the CURRENT owner.
@@ -2111,6 +2227,7 @@ mod tests {
             key_hex: "key-r",
             created,
             presented: FP_CURRENT,
+            presented_key: "",
         };
         assert!(renew(50).next(Some(c.clone()), "n", 3_000, 60).is_err());
         let next = renew(100)
@@ -2196,6 +2313,7 @@ mod tests {
             key_hex: "key-r",
             created: 500,
             presented,
+            presented_key: "",
         };
         assert!(
             renew(FP_CURRENT)
@@ -2357,6 +2475,8 @@ mod tests {
         let mut legacy = claim("u1", 2_000, 100, 3);
         legacy.cert_fingerprints.clear();
         legacy.fingerprints_tracked = false;
+        legacy.legacy_owner_migration_pending = true;
+        legacy.owner_public_key = KEY_A.to_owned();
         let cm = legacy.to_config_map(&claim_name("n").unwrap());
         assert!(
             !cm.data
@@ -2366,11 +2486,13 @@ mod tests {
         );
         let parsed = NodeClaim::from_config_map(&cm).unwrap();
         assert!(parsed.is_legacy());
+        let key_a = key_digest(KEY_A);
         let renew = |created| ClaimIssuer::SelfRenewal {
             csr_uid: "r",
             key_hex: "key-r",
             created,
             presented: FP_OLD,
+            presented_key: &key_a,
         };
         let pinned = renew(500)
             .next(Some(parsed.clone()), "n", i64::MIN, 600)
@@ -2383,12 +2505,13 @@ mod tests {
         );
         // Persisted with the marker: no second migration of another cert.
         let round = NodeClaim::from_config_map(&pinned.to_config_map("x")).unwrap();
-        assert!(round.fingerprints_tracked);
+        assert!(round.fingerprints_tracked && !round.legacy_owner_migration_pending);
         let other = ClaimIssuer::SelfRenewal {
             csr_uid: "r2",
             key_hex: "key-r2",
             created: 500,
             presented: FP_CURRENT,
+            presented_key: &key_a,
         };
         assert!(other.next(Some(round), "n", 3_000, 600).is_err());
         // Never: before claimedAt, after expiry, without a stamped
@@ -2408,6 +2531,7 @@ mod tests {
             key_hex: "key-r",
             created: 500,
             presented: "",
+            presented_key: &key_a,
         };
         assert!(
             unstamped
@@ -2489,5 +2613,176 @@ mod tests {
         let why = back.next(Some(c.clone()), "n", 1_000, 500).unwrap_err();
         assert!(why.contains("names another node"), "{why}");
         assert!(back.next(Some(c), "n", 9_000, 500).is_err());
+    }
+
+    /// R6 P1-1: legacy migration is cryptographically bound to
+    /// `ownerPublicKey`. An interrupted takeover left a claim with an
+    /// advanced `ownerGeneration`, the NEW owner B's key, no fingerprints and
+    /// no tracking marker: the OLD owner A's self-renewal — created at/after
+    /// `claimedAt` and authenticated by A's still valid certificate — is
+    /// denied (key mismatch), while B's renewal migrates and is approved.
+    #[test]
+    fn interrupted_takeover_legacy_migration_requires_the_owner_key() {
+        let mut cm = claim("u-b", 9_000, 1_000, 4).to_config_map(&claim_name("n").unwrap());
+        let data = cm.data.as_mut().unwrap();
+        for k in [
+            CLAIM_KEY_CERT_FINGERPRINTS,
+            CLAIM_KEY_FINGERPRINTS_TRACKED,
+            CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING,
+        ] {
+            data.remove(k);
+        }
+        data.insert(CLAIM_KEY_OWNER_PUBLIC_KEY.to_owned(), KEY_B.to_owned());
+        let held = NodeClaim::from_config_map(&cm).unwrap();
+        assert!(held.is_legacy() && held.legacy_owner_migration_pending);
+        assert_eq!(held.owner_generation, 4);
+        let (key_a, key_b) = (key_digest(KEY_A), key_digest(KEY_B));
+        let renew = |presented, presented_key| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "",
+            created: 1_500,
+            presented,
+            presented_key,
+        };
+        // Old owner A: later timestamp, valid certificate, wrong key pair.
+        let why = renew(FP_OLD, key_a.as_str())
+            .next(Some(held.clone()), "n", i64::MIN, 1_600)
+            .unwrap_err();
+        assert!(why.contains("stale self-renewal"), "{why}");
+        // Unstamped key or an empty ownerPublicKey never migrates.
+        assert!(
+            renew(FP_OLD, "")
+                .next(Some(held.clone()), "n", i64::MIN, 1_600)
+                .is_err()
+        );
+        let mut keyless = held.clone();
+        keyless.owner_public_key.clear();
+        assert!(
+            renew(FP_CURRENT, key_b.as_str())
+                .next(Some(keyless), "n", i64::MIN, 1_600)
+                .is_err()
+        );
+        // Owner B (matching ownerPublicKey) migrates and renews.
+        let pinned = renew(FP_CURRENT, key_b.as_str())
+            .next(Some(held), "n", i64::MIN, 1_600)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.has_fingerprint(FP_CURRENT) && !pinned.is_legacy());
+        assert_eq!(pinned.owner_generation, 4);
+        let round = NodeClaim::from_config_map(&pinned.to_config_map("x")).unwrap();
+        assert_eq!(round, pinned);
+        // After migration A still cannot renew (not a recorded fingerprint).
+        assert!(
+            renew(FP_OLD, key_a.as_str())
+                .next(Some(round.clone()), "n", 9_500, 1_700)
+                .is_err()
+        );
+        assert!(
+            renew(FP_CURRENT, key_b.as_str())
+                .next(Some(round), "n", 9_500, 1_700)
+                .is_ok()
+        );
+    }
+
+    /// R6 P1-2: `legacyOwnerMigrationPending` is tracked separately from
+    /// `certFingerprints` / `issuedRecoveries`. An R4 claim (CSR already
+    /// GC'd) records an unrelated operator-approved certificate (and a
+    /// backfill): the live legacy owner (matching `ownerPublicKey`) STILL
+    /// migrates its own certificate and renews, clearing the flag; a
+    /// non-owner key is still rejected.
+    #[test]
+    fn legacy_owner_migration_survives_unrelated_issuances() {
+        let mut cm = claim("u1", 9_000, 100, 2).to_config_map(&claim_name("n").unwrap());
+        let data = cm.data.as_mut().unwrap();
+        for k in [
+            CLAIM_KEY_CERT_FINGERPRINTS,
+            CLAIM_KEY_FINGERPRINTS_TRACKED,
+            CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING,
+        ] {
+            data.remove(k);
+        }
+        data.insert(CLAIM_KEY_OWNER_PUBLIC_KEY.to_owned(), KEY_A.to_owned());
+        let legacy = NodeClaim::from_config_map(&cm).unwrap();
+        assert!(legacy.is_legacy());
+
+        // An operator issues an unrelated certificate for the same live node
+        // (claim unexpired: owner kept, certificate recorded), then a
+        // backfill of another issued request is recorded too.
+        let op = ClaimIssuer::Operator {
+            csr_uid: "m",
+            key_hex: "04cc",
+        };
+        let mut after = op
+            .next(Some(legacy.clone()), "n", 9_500, 500)
+            .unwrap()
+            .unwrap_or_else(|| legacy.clone());
+        let fp_operator = format!("{:064x}", 0x0e);
+        after.record(
+            &issuance(&fp_operator, &format!("{:064x}", 7), "OP", 9_500),
+            500,
+        );
+        let back = ClaimIssuer::Backfill {
+            csr_uid: "old",
+            key_hex: "",
+            created: 200,
+        };
+        let mut after = back
+            .next(Some(after.clone()), "n", 9_600, 600)
+            .unwrap()
+            .unwrap_or(after);
+        after.record(
+            &IssuedRecord {
+                fingerprint: CertFingerprint {
+                    sha256: format!("{:064x}", 0x0f),
+                    not_after: 9_600,
+                },
+                issued: None,
+            },
+            600,
+        );
+        assert!(after.fingerprints_tracked && !after.cert_fingerprints.is_empty());
+        assert!(!after.issued_recoveries.is_empty());
+        let stored = after.to_config_map("x");
+        assert_eq!(
+            stored.data.as_ref().unwrap()[CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING],
+            "true"
+        );
+        let after = NodeClaim::from_config_map(&stored).unwrap();
+        assert!(
+            after.is_legacy(),
+            "unrelated issuances keep the migration pending"
+        );
+
+        let renew = |presented, presented_key| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "",
+            created: 700,
+            presented,
+            presented_key,
+        };
+        // A non-owner key pair is rejected.
+        let key_b = key_digest(KEY_B);
+        assert!(
+            renew(FP_OLD, key_b.as_str())
+                .next(Some(after.clone()), "n", i64::MIN, 800)
+                .is_err()
+        );
+        // The live legacy owner migrates, clearing the flag, and renews.
+        let key_a = key_digest(KEY_A);
+        let pinned = renew(FP_OLD, key_a.as_str())
+            .next(Some(after), "n", i64::MIN, 800)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.has_fingerprint(FP_OLD) && pinned.has_fingerprint(&fp_operator));
+        let pinned = NodeClaim::from_config_map(&pinned.to_config_map("x")).unwrap();
+        assert!(!pinned.legacy_owner_migration_pending);
+        assert!(
+            renew(FP_OLD, key_a.as_str())
+                .next(Some(pinned.clone()), "n", 9_900, 900)
+                .is_ok()
+        );
+        // A generation advance (takeover) also ends a pending migration.
+        let taken = op.next(Some(legacy), "n", 20_000, 9_800).unwrap().unwrap();
+        assert!(!taken.is_legacy() && taken.owner_generation == 3);
     }
 }

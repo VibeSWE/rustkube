@@ -51,6 +51,25 @@ pub const NODES_GROUP: &str = "system:nodes";
 /// impersonable), so a CSR's `spec.extra` proves which certificate created
 /// it.
 pub const EXTRA_CLIENT_CERT_SHA256: &str = "authentication.rustkube.io/client-cert-sha256";
+/// `UserInfo.extra` key carrying [`public_key_sha256_hex`] of the
+/// `SubjectPublicKeyInfo` key of the DER leaf client certificate that
+/// authenticated the request: the SHA-256 of exactly the raw key bytes
+/// ([`crate::ParsedCertificate::subject_public_key`], the same bytes as
+/// [`ParsedCsr::public_key`]) whose lowercase hex a node-identity claim stores
+/// as its `ownerPublicKey`. Stamped ONLY by the API server's X.509
+/// authentication alongside [`EXTRA_CLIENT_CERT_SHA256`] (never by a token,
+/// never impersonable), so a CSR's `spec.extra` proves which KEY PAIR
+/// created it.
+pub const EXTRA_CLIENT_CERT_PUBKEY_SHA256: &str =
+    "authentication.rustkube.io/client-cert-pubkey-sha256";
+
+/// Lowercase hex SHA-256 of raw public key bytes (the
+/// `SubjectPublicKeyInfo` BIT STRING content of a certificate or PKCS#10
+/// request): the canonical value of [`EXTRA_CLIENT_CERT_PUBKEY_SHA256`].
+#[must_use]
+pub fn public_key_sha256_hex(public_key: &[u8]) -> String {
+    sha256_hex(public_key)
+}
 
 /// Lowercase hex SHA-256 of `data` (e.g. a DER certificate fingerprint).
 #[must_use]

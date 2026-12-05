@@ -39,8 +39,9 @@ use rk_api_meta::wellknown::{Format, Quantity};
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_authn::csr::usages;
 use rk_authn::{
-    EXTRA_CLIENT_CERT_SHA256, FixedClock, LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
-    SystemClock, generate_node_client_csr, sha256_hex,
+    EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256, FixedClock, LeafCertSpec,
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, generate_node_client_csr,
+    public_key_sha256_hex, sha256_hex,
 };
 use rk_client_api::ResourceObject as _;
 use rk_client_api::{
@@ -51,10 +52,10 @@ use rk_client_api::{
 use rk_client_remote::{RemoteClient, RemoteClientConfig};
 use rk_controller_manager::csr::{
     CLAIM_KEY_CERT_FINGERPRINTS, CLAIM_KEY_CSR_UID, CLAIM_KEY_EXPIRES_AT,
-    CLAIM_KEY_FINGERPRINTS_TRACKED, CLAIM_KEY_ISSUED_RECOVERIES, CLAIM_KEY_NODE, CLAIM_LABEL,
-    CLAIM_NAMESPACE, ClaimOutcome, CsrControllerConfig, NodeClaim, REASON_NODE_IDENTITY_CLAIMED,
-    REASON_RECOVERED, acquire_claim, claim_name, collect_csr_at, gc_due, reconcile_csr_at,
-    request_sha256,
+    CLAIM_KEY_FINGERPRINTS_TRACKED, CLAIM_KEY_ISSUED_RECOVERIES,
+    CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING, CLAIM_KEY_NODE, CLAIM_LABEL, CLAIM_NAMESPACE,
+    ClaimOutcome, CsrControllerConfig, NodeClaim, REASON_NODE_IDENTITY_CLAIMED, REASON_RECOVERED,
+    acquire_claim, claim_name, collect_csr_at, gc_due, reconcile_csr_at, request_sha256,
 };
 use rk_controller_manager::resource::Kube;
 use rk_proxy::rk_proxy_model::Protocol;
@@ -2029,13 +2030,16 @@ fn cert_client(url: &str, ca: &Path, path: &Path, cert_pem: &str, key_pem: &str)
 
 /// The server-stamped client-certificate fingerprint on a CSR.
 fn stamped_sha256(c: &CertificateSigningRequest) -> Option<String> {
-    c.spec
-        .extra
-        .as_ref()?
-        .get(EXTRA_CLIENT_CERT_SHA256)?
-        .as_ref()?
-        .first()
-        .cloned()
+    stamped_extra(c, EXTRA_CLIENT_CERT_SHA256)
+}
+
+/// The server-stamped client-certificate KEY digest on a CSR.
+fn stamped_pubkey_sha256(c: &CertificateSigningRequest) -> Option<String> {
+    stamped_extra(c, EXTRA_CLIENT_CERT_PUBKEY_SHA256)
+}
+
+fn stamped_extra(c: &CertificateSigningRequest, key: &str) -> Option<String> {
+    c.spec.extra.as_ref()?.get(key)?.as_ref()?.first().cloned()
 }
 
 async fn delete_csr(admin: &RemoteClient, name: &str) {
@@ -2095,6 +2099,10 @@ async fn old_owner_certificate_cannot_self_renew_in_a_new_ownership_generation()
     let ok = csr_named(&admin, "w1-renew-ok").await;
     assert_eq!(ok.spec.username, "system:node:node-f");
     assert_eq!(stamped_sha256(&ok), Some(cert_sha256(&cert1)));
+    assert_eq!(
+        stamped_pubkey_sha256(&ok),
+        Some(public_key_sha256_hex(&g1.public_key))
+    );
     assert!(reconcile(&admin, &signer, &cfg, "w1-renew-ok", unix_now()).await);
     let renewed1 = issued_pem(&admin, "w1-renew-ok").await.unwrap();
     assert!(
@@ -2104,28 +2112,34 @@ async fn old_owner_certificate_cannot_self_renew_in_a_new_ownership_generation()
             .has_fingerprint(&cert_sha256(&renewed1))
     );
 
-    // The fingerprint extra is server-controlled: impersonating it is a
-    // 400, and a bearer / impersonated identity never carries it.
-    let mut forged = Identity::new("system:node:node-f");
-    forged.groups = vec!["system:nodes".to_owned(), "system:authenticated".to_owned()];
-    forged.extra.insert(
-        EXTRA_CLIENT_CERT_SHA256.to_owned(),
-        vec![cert_sha256(&cert1)],
-    );
+    // The fingerprint and key-digest extras are server-controlled:
+    // impersonating either is a 400, and a bearer / impersonated identity
+    // never carries them.
     let g = generate_node_client_csr("node-f").unwrap();
     let mut forged_csr = CertificateSigningRequest::default();
     forged_csr.metadata.name = "forged".to_owned();
     forged_csr.spec.request = Some(g.csr_pem.into_bytes());
     forged_csr.spec.signer_name = SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned();
     forged_csr.spec.usages = vec![usages::CLIENT_AUTH.to_owned()];
-    let err = Box::pin(admin.create_typed(
-        &ctx().with_impersonate(forged),
-        &Kube::new(forged_csr),
-        &CreateOptions::default(),
-    ))
-    .await
-    .unwrap_err();
-    assert_eq!(err.status_code(), Some(400), "{err}");
+    for (key, value) in [
+        (EXTRA_CLIENT_CERT_SHA256, cert_sha256(&cert1)),
+        (
+            EXTRA_CLIENT_CERT_PUBKEY_SHA256,
+            public_key_sha256_hex(&g1.public_key),
+        ),
+    ] {
+        let mut forged = Identity::new("system:node:node-f");
+        forged.groups = vec!["system:nodes".to_owned(), "system:authenticated".to_owned()];
+        forged.extra.insert(key.to_owned(), vec![value]);
+        let err = Box::pin(admin.create_typed(
+            &ctx().with_impersonate(forged),
+            &Kube::new(forged_csr.clone()),
+            &CreateOptions::default(),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), Some(400), "{key}: {err}");
+    }
     Box::pin(create_csr_as(
         &admin,
         &as_node("node-f"),
@@ -2133,7 +2147,11 @@ async fn old_owner_certificate_cannot_self_renew_in_a_new_ownership_generation()
         "node-f",
     ))
     .await;
-    assert_eq!(stamped_sha256(&csr_named(&admin, "imp-renew").await), None);
+    let imp = csr_named(&admin, "imp-renew").await;
+    assert_eq!(
+        (stamped_sha256(&imp), stamped_pubkey_sha256(&imp)),
+        (None, None)
+    );
     assert!(reconcile(&admin, &signer, &cfg, "imp-renew", unix_now()).await);
     assert_denied_claimed(&csr_named(&admin, "imp-renew").await, "Denied");
 
@@ -2570,6 +2588,7 @@ async fn downgrade_claim_to_r4(admin: &RemoteClient, node: &str) {
         CLAIM_KEY_CERT_FINGERPRINTS,
         CLAIM_KEY_FINGERPRINTS_TRACKED,
         CLAIM_KEY_ISSUED_RECOVERIES,
+        CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING,
     ] {
         data.remove(key);
     }
@@ -2625,6 +2644,13 @@ async fn legacy_r4_claim_is_migrated_by_the_live_nodes_self_renewal() {
     Box::pin(create_csr_as(&w1, &ctx(), "l-renew", "node-l")).await;
     let renew = csr_named(&admin, "l-renew").await;
     assert_eq!(stamped_sha256(&renew), Some(cert_sha256(&cert1)));
+    // R6 P1-1: the stamped key digest is the digest of the claim's
+    // ownerPublicKey bytes (the bootstrap key cert1 was issued for).
+    assert_eq!(
+        stamped_pubkey_sha256(&renew),
+        Some(public_key_sha256_hex(&g1.public_key))
+    );
+    assert!(legacy.owner_key_matches(&public_key_sha256_hex(&g1.public_key)));
     assert!(reconcile(&admin, &signer, &cfg, "l-renew", unix_now()).await);
     let renew = csr_named(&admin, "l-renew").await;
     assert!(
@@ -2684,6 +2710,111 @@ async fn legacy_r4_claim_is_migrated_by_the_live_nodes_self_renewal() {
     assert!(reconcile(&admin, &signer, &cfg, "l-old", unix_now()).await);
     assert_denied_claimed(&csr_named(&admin, "l-old").await, "Denied");
     assert_eq!(claim_of(&admin, "node-l").await.unwrap(), taken);
+    server.shutdown().await.unwrap();
+}
+
+/// The raw `legacyOwnerMigrationPending` value of `node`'s claim.
+async fn migration_pending_flag(admin: &RemoteClient, node: &str) -> Option<String> {
+    let cm = get::<Kube<ConfigMap>>(admin, Some(CLAIM_NAMESPACE), &claim_name(node).unwrap())
+        .await
+        .ok()?;
+    cm.0.data?
+        .get(CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING)
+        .cloned()
+}
+
+/// R6 P1-2: `legacyOwnerMigrationPending` is tracked separately from
+/// `certFingerprints` / `issuedRecoveries`. An R4 claim (its CSR already
+/// garbage-collected) records an UNRELATED operator-approved certificate
+/// for the same node; the migration stays pending, a certificate of
+/// another key pair (not the claim's `ownerPublicKey`) is still rejected,
+/// and the live legacy node (matching `ownerPublicKey`) migrates its
+/// fingerprint and renews cleanly, clearing the flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_owner_migration_survives_an_unrelated_operator_issuance() {
+    let (dir, server, admin) = Box::pin(start_claims_server("claims-r6-pending")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(3600),
+        ..CsrControllerConfig::default()
+    };
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let url = server.server_url().to_owned();
+
+    // R4 era: node-p bootstrapped, its CSR then garbage-collected.
+    let (_, g1) = Box::pin(create_csr_as(
+        &admin,
+        &as_bootstrapper(),
+        "p-boot",
+        "node-p",
+    ))
+    .await;
+    assert!(reconcile(&admin, &signer, &cfg, "p-boot", unix_now()).await);
+    let cert1 = issued_pem(&admin, "p-boot").await.unwrap();
+    delete_csr(&admin, "p-boot").await;
+    downgrade_claim_to_r4(&admin, "node-p").await;
+    assert!(claim_of(&admin, "node-p").await.unwrap().is_legacy());
+
+    // An operator issues an unrelated certificate for node-p: recorded in
+    // the claim (tracking marker set) WITHOUT ending the pending migration.
+    Box::pin(create_csr_as(&admin, &ctx(), "op-node-p", "node-p")).await;
+    approve(&admin, "op-node-p").await;
+    assert!(reconcile(&admin, &signer, &cfg, "op-node-p", unix_now()).await);
+    let op_pem = issued_pem(&admin, "op-node-p").await.unwrap();
+    let after_op = claim_of(&admin, "node-p").await.unwrap();
+    assert!(after_op.has_fingerprint(&cert_sha256(&op_pem)));
+    assert!(after_op.fingerprints_tracked && after_op.is_legacy());
+    assert_eq!(
+        migration_pending_flag(&admin, "node-p").await.as_deref(),
+        Some("true")
+    );
+
+    // A node-p certificate of ANOTHER key pair (never recorded, not the
+    // claim's ownerPublicKey) cannot migrate itself in.
+    let intruder_key = generate_node_client_csr("node-p").unwrap();
+    let intruder_cert = signer
+        .sign_public_key(
+            &LeafCertSpec::client("system:node:node-p", vec!["system:nodes".to_owned()])
+                .with_validity_secs(600),
+            &intruder_key.public_key,
+            &SystemClock,
+        )
+        .unwrap()
+        .cert_pem;
+    let intruder = cert_client(
+        &url,
+        &ca,
+        &dir.join("intruder.pem"),
+        &intruder_cert,
+        &intruder_key.key_pem,
+    );
+    Box::pin(create_csr_as(&intruder, &ctx(), "p-intruder", "node-p")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "p-intruder", unix_now()).await);
+    assert_denied_claimed(&csr_named(&admin, "p-intruder").await, "Denied");
+    assert!(claim_of(&admin, "node-p").await.unwrap().is_legacy());
+
+    // The live legacy node (cert1, ownerPublicKey's key pair) migrates and
+    // renews cleanly.
+    let w1 = cert_client(&url, &ca, &dir.join("p1.pem"), &cert1, &g1.key_pem);
+    Box::pin(create_csr_as(&w1, &ctx(), "p-renew", "node-p")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "p-renew", unix_now()).await);
+    let renew = csr_named(&admin, "p-renew").await;
+    assert!(
+        condition(&renew, "Denied").is_none() && condition(&renew, "Failed").is_none(),
+        "{:?}",
+        renew.status.conditions
+    );
+    let renewed = issued_pem(&admin, "p-renew").await.unwrap();
+    let migrated = claim_of(&admin, "node-p").await.unwrap();
+    assert!(!migrated.is_legacy() && !migrated.legacy_owner_migration_pending);
+    for pem in [&cert1, &op_pem, &renewed] {
+        assert!(migrated.has_fingerprint(&cert_sha256(pem)));
+    }
+    assert_eq!(
+        migration_pending_flag(&admin, "node-p").await.as_deref(),
+        Some("false")
+    );
     server.shutdown().await.unwrap();
 }
 
@@ -2803,6 +2934,7 @@ async fn gc_never_backfills_a_claim_naming_another_node() {
         owner_public_key: "ab".repeat(32),
         cert_fingerprints: Vec::new(),
         fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
         issued_recoveries: BTreeMap::new(),
     };
     let written = Box::pin(admin.create_typed(
