@@ -4,14 +4,17 @@
 //! `previous`, `insecureSkipTLSVerifyBackend`), confined directory-fd `openat(O_NOFOLLOW)`
 //! file opens, server-side tail byte budgets, bounded streaming rotation drains, and
 //! rotation/copytruncate-safe `follow=true` streaming (including same-length and longer
-//! in-place overwrites), and kubelet-parity follow termination: once the followed
-//! container instance exits (newer `<attempt>.log`, recreated pod, or runtime state
-//! gone; see [`CONTAINER_STATE_CHECK_PERIOD`]) the stream drains and ends with EOF.
+//! in-place overwrites, rolled-back rotations and several rotations between two polls),
+//! and kubelet-parity follow termination: once the followed container instance exits
+//! (newer `<attempt>.log`, recreated pod, or runtime state gone; see
+//! [`CONTAINER_STATE_CHECK_PERIOD`]) the stream drains a snapshot of what that instance
+//! left on disk and ends with EOF. The follower's state machine and its invariants are
+//! documented on [`LogFollower`].
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::future::Future;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
@@ -22,8 +25,8 @@ use bytes::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 
 use crate::backend::{
-    ConfinedLogTarget, ContainerLogStatus, ContainerRef, StreamingBackend, open_confined_log_file,
-    open_root_dir_fd, restart_index, stat_confined_log_id,
+    ConfinedLogDir, ConfinedLogTarget, ContainerLogStatus, ContainerRef, StreamingBackend,
+    open_confined_log_file, open_root_dir_fd, restart_index, stat_confined_log_id,
 };
 use crate::error::BackendError;
 use crate::route::{Query, RouteError};
@@ -32,8 +35,10 @@ use crate::route::{Query, RouteError};
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Default server-side byte budget retained in memory when collecting `tailLines`.
 pub const DEFAULT_MAX_TAIL_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum raw bytes drained from a log file in a single `poll_batch` call (including
-/// during rotation drains).
+/// Maximum raw bytes one [`LogFollower::poll_batch`] call reads from disk, summed over
+/// everything it does: stream bytes of every generation it touches (rotation drains
+/// included), re-reads of the consumed prefix for the rewrite digest, and fingerprint
+/// probes.
 pub const BATCH_BYTES: usize = 64 * 1024;
 /// Bounded channel capacity between the log reader and the HTTP response body.
 const STREAM_CHANNEL_CAP: usize = 32;
@@ -63,13 +68,32 @@ pub const CONTAINER_STATE_CHECK_PERIOD: Duration = Duration::from_secs(1);
 /// state removed). A single miss can be a CRI rotation window (`0.log` renamed before the
 /// runtime reopens it), so it is never treated as termination on its own.
 const CONTAINER_GONE_AFTER_MISSES: u8 = 2;
-/// Upper bound on consecutive final-drain polls (see [`LogFollower::stop_following`])
-/// that switch to a replacement inode or rewind without reading a single byte.
+/// Final drain (see [`LogFollower::stop_following`]): how many polls may find a file
+/// written underneath them before the drain stops insisting on a stable view.
 ///
-/// A real final rotation needs at most two such polls (switch to an empty replacement,
-/// then the stable-EOF check), so this only trips when something keeps replacing an
-/// ended attempt's log file; the stream then finishes instead of spinning.
-pub const FINAL_DRAIN_MAX_IDLE_POLLS: u8 = 4;
+/// An ended attempt's files hold still, so this only trips when the container was
+/// reported gone while it still writes; the drain then reads on with the checks used
+/// while following instead of publishing nothing forever.
+pub const FINAL_DRAIN_MAX_UNSTABLE_POLLS: u8 = 4;
+/// Final drain: how many in-place rewrites (copytruncate) of the ended attempt's files
+/// are rewound and re-read before the stream finishes regardless.
+pub const FINAL_DRAIN_MAX_REWINDS: u8 = 4;
+/// Final drain: the most generations after the one being read that the snapshot pins
+/// (the newest are kept). kubelet retains `containerLogMaxFiles` (default 5) files per
+/// container and keeps at most the latest rotated one uncompressed.
+pub const MAX_FINAL_GENERATIONS: usize = 16;
+/// Directory entries examined when listing an attempt's rotated generations.
+const MAX_LOG_DIR_SCAN: usize = 4096;
+/// Listings tried before a generation lookup gives up on a directory that keeps changing
+/// (the next poll tries again).
+const GENERATION_RESOLVE_ATTEMPTS: u8 = 3;
+/// Raw bytes one head + tail fingerprint probe reads.
+const PROBE_BYTES: usize = 2 * FINGERPRINT_LEN;
+/// Steps one poll may take (each reads, rewinds or switches generation); a backstop
+/// against spinning inside a poll, far above what the read budget allows in practice.
+const MAX_POLL_STEPS: u8 = 64;
+/// Staging buffer capacity an idle (caught-up) follower keeps between polls.
+const IDLE_STAGE_CAPACITY: usize = 8 * 1024;
 
 type FileTimestamps = (i64, i64, i64, i64);
 
@@ -857,36 +881,328 @@ struct TailEntry {
     charged: usize,
 }
 
+/// `(len, mtime, ctime)` of a log file at one `fstat`.
+///
+/// Two equal views bracket an interval in which the file was not modified: a write
+/// updates `mtime` and `ctime`, a rename/link/unlink updates `ctime`. (On kernels without
+/// multigrain timestamps, older than Linux 6.13, two writes inside one timestamp tick are
+/// indistinguishable here; the head/tail fingerprints are probed regardless.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileView {
+    len: u64,
+    ts: FileTimestamps,
+}
+
+impl FileView {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            ts: file_timestamps(meta),
+        }
+    }
+}
+
+/// Resumable digest of a generation's consumed prefix `0..upto`, valid only for the
+/// [`FileView`] it was started under (see [`LogFollower::verify_prefix`]).
+#[derive(Debug, Clone, Copy)]
+struct PrefixVerify {
+    view: FileView,
+    upto: u64,
+    off: u64,
+    hash: u128,
+}
+
+/// One *generation* of the followed attempt's log: an inode that is, or once was, the
+/// attempt's `<attempt>.log`, pinned by an open descriptor, with its own read cursor and
+/// the state needed to prove that the consumed prefix is still what is on disk.
+#[derive(Debug)]
+struct Generation {
+    file: File,
+    /// `(dev, ino)` of `file`. Comparing it with another *open* descriptor's identity is
+    /// exact: an inode number cannot be reused while a descriptor pins it.
+    id: (u64, u64),
+    /// Every byte in `0..pos` was consumed (hashed, parsed, published).
+    pos: u64,
+    /// FNV-1a 128 over `0..pos`.
+    content_hash: u128,
+    head_fingerprint: Vec<u8>,
+    tail_fingerprint: Vec<u8>,
+    /// The view under which `0..pos` was last validated (or, for a pure append while the
+    /// attempt is running, trusted).
+    prefix_view: Option<FileView>,
+    /// A change was seen that a single read could not attribute to appended bytes (a
+    /// multi-batch drain, or a verification overtaken by a write): the full prefix digest
+    /// is owed at the next quiescent EOF.
+    unverified: bool,
+    verify: Option<PrefixVerify>,
+    /// Final drain only: exclusive end offset recorded by the snapshot.
+    end: Option<u64>,
+}
+
+impl Generation {
+    fn fresh(file: File, id: (u64, u64)) -> Self {
+        Self {
+            file,
+            id,
+            pos: 0,
+            content_hash: FNV1A_128_OFFSET,
+            head_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
+            tail_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
+            prefix_view: None,
+            unverified: false,
+            verify: None,
+            end: None,
+        }
+    }
+
+    /// Restart at offset 0 after the inode was truncated or rewritten in place.
+    fn rewind(&mut self) {
+        self.pos = 0;
+        self.content_hash = FNV1A_128_OFFSET;
+        self.head_fingerprint.clear();
+        self.tail_fingerprint.clear();
+        self.prefix_view = None;
+        self.unverified = false;
+        self.verify = None;
+    }
+
+    /// Fold `slice` (read at `offset_before == pos`) into the digest and fingerprints.
+    fn record(&mut self, offset_before: u64, slice: &[u8]) {
+        self.content_hash = fnv1a_update(self.content_hash, slice);
+        if self.head_fingerprint.len() < FINGERPRINT_LEN {
+            if let Ok(off) = usize::try_from(offset_before) {
+                if off < FINGERPRINT_LEN {
+                    let need = FINGERPRINT_LEN - self.head_fingerprint.len();
+                    let take = need.min(slice.len());
+                    if let Some(head) = slice.get(..take) {
+                        self.head_fingerprint.extend_from_slice(head);
+                    }
+                }
+            }
+        }
+        if slice.len() >= FINGERPRINT_LEN {
+            self.tail_fingerprint.clear();
+            if let Some(tail) = slice.get(slice.len() - FINGERPRINT_LEN..) {
+                self.tail_fingerprint.extend_from_slice(tail);
+            }
+        } else {
+            let total = self.tail_fingerprint.len().saturating_add(slice.len());
+            if total > FINGERPRINT_LEN {
+                let drop_n = total - FINGERPRINT_LEN;
+                self.tail_fingerprint.drain(..drop_n);
+            }
+            self.tail_fingerprint.extend_from_slice(slice);
+        }
+    }
+}
+
+/// Outcome of one step of [`LogFollower::poll_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// State advanced; take another step if this poll's read budget allows.
+    Again,
+    /// Return this poll's batch now and poll again without waiting.
+    Yield,
+    /// Caught up on a running attempt: wait for more bytes.
+    Wait,
+    /// The stream is complete: flush buffered partial records and finish.
+    Finish,
+}
+
+/// Outcome of [`LogFollower::verify_prefix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixCheck {
+    Verified,
+    /// This poll's read budget ran out; resume on the next poll.
+    Pending,
+    /// The consumed prefix is no longer what is on disk.
+    Diverged,
+    /// The file was written while it was being verified.
+    Unstable,
+}
+
+/// Which pinned generation a successor lookup starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    Cur,
+    Next,
+}
+
+/// A successor generation as listed: file name inside the container log directory and
+/// the `(dev, ino)` it had when listed.
+type ListedGeneration = (String, (u64, u64));
+
+/// A successor generation opened and identity-checked: the descriptor and its `(dev, ino)`.
+type OpenedGeneration = (File, (u64, u64));
+
+/// Deterministic injection points for the race regressions (unit tests only).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestPoint {
+    /// The consumed prefix was just checked; the staged read of this step comes next.
+    AfterPrefixCheck,
+    /// The log directory was just listed and statted; the successor is opened next.
+    BeforeOpenNext,
+    /// The successors were just opened; the directory is listed a second time next.
+    AfterOpenNext,
+}
+
+#[cfg(test)]
+type TestHookFn = Box<dyn FnMut(TestPoint) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHook(Option<TestHookFn>);
+
+#[cfg(test)]
+impl core::fmt::Debug for TestHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "TestHook(set)"
+        } else {
+            "TestHook(unset)"
+        })
+    }
+}
+
+/// `<base>.<YYYYMMDD-HHMMSS>`: the name kubelet's container log manager gives a rotated
+/// generation (`rotateLatestLog`, `timestampFormat = "20060102-150405"`). Only this exact
+/// shape is treated as a generation, because only for it does name order equal rotation
+/// order; any other sibling (`.gz`, `.tmp`, logrotate-style `.1`) is never opened.
+fn is_rotated_generation_name(base: &str, name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let bytes = stamp.as_bytes();
+    bytes.len() == 15
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if i == 8 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+}
+
 /// Blocking, confined, rotation- and copytruncate-safe CRI log file reader.
 ///
-/// Holds a pinned directory `OwnedFd` for the pod-log root and opens/stats the log file
-/// step-by-step via `openat(O_NOFOLLOW | O_DIRECTORY)` + `openat(O_NOFOLLOW | O_NONBLOCK)`
-/// + `fstat(S_ISREG)` on both initial open and rotation reopen.
+/// # Confinement
+/// Holds a pinned directory `OwnedFd` for the pod-log root. Every lookup made after the
+/// initial open (the attempt's own `<attempt>.log`, its rotated generations) walks from
+/// that descriptor with `openat(O_NOFOLLOW | O_DIRECTORY)` per component and
+/// `openat(O_NOFOLLOW | O_NONBLOCK)` + `fstat(S_ISREG)` on the leaf.
 ///
-/// Under CRI rotation (rename-after-close), when `(dev, ino)` changes at the target path,
-/// the old descriptor is drained incrementally in bounded [`BATCH_BYTES`] batches until
-/// EOF before reopening the new inode at offset 0. On an unchanged inode, both size
-/// shrinkage (`len < pos`) and same-length/longer in-place copytruncate overwrites
-/// (including middle-of-file rewrites, detected via head/tail fingerprints, `mtime`/`ctime`
-/// change detection, and an incremental 128-bit FNV-1a digest over `0..pos` via `pread`)
-/// rewind cleanly to offset 0.
+/// # State machine
+/// A *generation* is one inode that is, or once was, the followed attempt's
+/// `<attempt>.log`. The follower owns a cursor into exactly one generation (`cur`) and
+/// only ever moves forward through this attempt's generations.
+///
+/// | State   | Entered                                                        | Leaves to |
+/// |---------|----------------------------------------------------------------|-----------|
+/// | `Plain` | opened without `follow`, with `previous`, or already terminated | `Done` at EOF |
+/// | `Live`  | opened with `follow` on a running attempt                       | `Final`, `Done` (`limitBytes`) |
+/// | `Final` | [`Self::stop_following`]: the followed attempt ended            | `Done` |
+/// | `Done`  | everything owed was published                                   | - |
+///
+/// Every [`Self::poll_batch`] call takes steps until its one raw-read budget
+/// ([`BATCH_BYTES`]) is spent or a step decides the poll. A step reads its inputs in this
+/// order and reacts to the first that applies:
+///
+/// 1. **`fstat(cur)`** gives the view `v0 = (len, mtime, ctime)`.
+///    * `len < pos` is a *truncation*: rewind.
+///    * The first/last 64 consumed bytes no longer match is a *rewrite*: rewind.
+///    * `v0` differs from the view the consumed prefix `0..pos` was last validated under:
+///      in `Final` the whole prefix digest is re-verified before anything else is read;
+///      in `Live` only when `len == pos` (a pure append is trusted and the digest is
+///      deferred to quiescent EOF, which keeps following O(appended bytes)). The digest
+///      is incremental: it spends this poll's budget, is resumed by the next poll, is
+///      valid only if `fstat` still returns `v0` when it completes, and restarts when
+///      the view moved. A digest mismatch is a rewrite: rewind.
+/// 2. **Staged read** of `pos..min(len, end)` (never past `v0.len`, never past the final
+///    snapshot's `end`) into a buffer that is not yet parsed.
+/// 3. **`fstat(cur)` again** gives `v1`. In `Final` the staged bytes are published only
+///    if `v1 == v0` and the fingerprints still match, so the validated prefix and the
+///    staged bytes belong to one stable state of the file; otherwise they are discarded
+///    and the next poll re-validates. In `Live`, if the view moved, the fingerprints are
+///    probed again before publishing (an append moves the view on every write, so
+///    insisting on `v1 == v0` would starve a busy container).
+/// 4. **End of `cur`** (`pos == min(len, end)`):
+///    * `Live`: stat the attempt's own path. Same inode: wait. Otherwise find the next
+///      generation (below), open it, and compare the *opened* descriptor's `(dev, ino)`
+///      with what was listed and with the pinned descriptors; pin it, drain `cur` to EOF,
+///      then stat the path once more: if it is `cur` again the rotation was rolled back
+///      (kubelet renames the file back when `ReopenContainerLog` fails), so the pinned
+///      successor is dropped and the cursor kept; otherwise flush the buffered physical
+///      line and switch. The generation just left stays pinned as `prev` while it has a
+///      name, so a rollback *after* the switch resumes it at its cursor instead of
+///      replaying it from offset 0.
+///    * `Final`: switch to the next generation of the snapshot, or finish.
+///
+/// *Rewind* (same inode truncated or rewritten): the buffered physical line is flushed,
+/// the cursor returns to offset 0, and the per-stream CRI partial (`P`) buffers are
+/// **kept**: under copytruncate the runtime simply continues the logical line in the
+/// emptied file. They are flushed when the stream finishes.
+///
+/// # Generations and rotation order
+/// kubelet rotates by renaming `<attempt>.log` to `<attempt>.log.<YYYYMMDD-HHMMSS>` and
+/// asking the runtime to reopen; before each rotation it gzips every older rotated file
+/// (`.gz`, original removed) and removes excess files, oldest first. So the retained
+/// *plain* generations of an attempt are, in order, its timestamp-named files sorted by
+/// name, then `<attempt>.log`. The generation after `cur` is:
+/// * `cur` is still named `<attempt>.log`: none;
+/// * `cur` is one of the timestamp-named files: the next such name, else `<attempt>.log`;
+/// * `cur` has no name left (`nlink == 0`: it was compressed or removed, both of which
+///   happen oldest first): the oldest remaining timestamp-named file, else
+///   `<attempt>.log`;
+/// * otherwise (linked under a name this scheme does not know): `<attempt>.log`.
+///
+/// A generation that was removed, or exists only as `.gz`, is skipped without error:
+/// what is still readable is delivered in order (upstream's follower reopens only the
+/// basename and never reads a rotated file). A listing is accepted only if a second
+/// listing, taken after the files were opened, is identical.
+///
+/// # Final drain
+/// The first poll after [`Self::stop_following`] takes one snapshot: `cur`, then every
+/// later generation (each pinned by an open descriptor, at most
+/// [`MAX_FINAL_GENERATIONS`]), each with its length at that moment as `end`. Only those
+/// bytes are owed; the path is never looked at again. A generation rewritten in place
+/// after the snapshot is rewound and re-read at its new length, at most
+/// [`FINAL_DRAIN_MAX_REWINDS`] times. A file that keeps changing while it is drained
+/// (the container was reported gone but still writes) is given
+/// [`FINAL_DRAIN_MAX_UNSTABLE_POLLS`] polls to hold still; after that the drain stops
+/// insisting on a stable view and reads on with the `Live` checks.
+///
+/// # Invariants
+/// 1. Every complete line of the followed attempt that is on disk in a plain generation
+///    when the attempt ends is delivered exactly once and in order, provided the files
+///    hold still for one validation (see above for what happens when they do not).
+/// 2. No line of another attempt is delivered: only `<attempt>.log` and its
+///    timestamp-named generations inside the followed pod's container directory are
+///    ever opened.
+/// 3. Raw reads per poll (stream reads, digest re-reads and fingerprint probes together)
+///    never exceed [`BATCH_BYTES`].
+/// 4. After the attempt ends the stream finishes in a bounded number of polls: at most
+///    `(bytes owed + digest re-reads) / BATCH_BYTES` plus one per generation, rewind and
+///    unstable poll, all of which are capped.
+/// 5. No path outside the held directory descriptor is followed.
 #[derive(Debug)]
 pub struct LogFollower {
     root_fd: OwnedFd,
     rel_dirs: Vec<String>,
     file_name: String,
-    file: File,
-    file_id: (u64, u64),
-    last_timestamps: FileTimestamps,
-    /// A `(mtime, ctime)` change was observed while a multi-batch drain left unread bytes
-    /// (`pos < len`), so it could not be attributed to the appended bytes alone: hold
-    /// `last_timestamps` back and force the full `0..pos` digest once the drain reaches
-    /// EOF (`len == pos`). Normal single-batch appends never set it (O(1) per append).
-    ts_unverified: bool,
-    pos: u64,
-    content_hash: u128,
-    head_fingerprint: Vec<u8>,
-    tail_fingerprint: Vec<u8>,
+    /// The generation being read.
+    cur: Generation,
+    /// `Live`: the generation read before `cur`, kept pinned while it still has a name so
+    /// a rotation rollback resumes it at its cursor.
+    prev: Option<Box<Generation>>,
+    /// `Live`: the successor of `cur`, opened and identity-checked, waiting for `cur` to
+    /// reach EOF.
+    next: Option<Box<Generation>>,
+    /// `Final`: the generations after `cur` recorded by the snapshot, in rotation order.
+    final_chain: Option<VecDeque<Generation>>,
     raw_buf: Vec<u8>,
     raw_overflow: Option<PhysicalOverflow>,
     /// Held-back trailing `\r` across an interior `spill_raw_buf` / overflow chunk boundary
@@ -898,22 +1214,26 @@ pub struct LogFollower {
     max_tail_bytes: usize,
     cutoff: Option<Timestamp>,
     remaining_bytes: Option<usize>,
-    pending_rotation: bool,
-    /// Set by [`Self::stop_following`]: the followed container instance has ended, so the
-    /// stream is in its *final drain*. Every follow-mode safeguard stays active (the
-    /// pre-read copytruncate check, the bounded old-descriptor drain and the confined
-    /// re-check of this attempt's own `<attempt>.log` for a rotated replacement inode);
-    /// the only difference is that a verified-stable EOF finishes the stream instead of
-    /// waiting for more bytes.
+    /// Set by [`Self::stop_following`]: the followed container instance has ended.
     finishing: bool,
-    /// Consecutive final-drain polls that read no log bytes (see
-    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`]).
-    final_idle_polls: u8,
+    /// `Final`: the files did not hold still for [`FINAL_DRAIN_MAX_UNSTABLE_POLLS`] polls.
+    degraded: bool,
+    final_unstable_polls: u8,
+    final_rewinds: u8,
     done: bool,
-    /// Bytes consumed sequentially from the log (excludes fingerprint/digest `pread`s).
-    stream_bytes_read: u64,
+    /// Raw bytes this poll may still read (reset to [`BATCH_BYTES`] by every poll).
+    poll_budget: usize,
+    /// The fingerprints were probed in this poll.
+    poll_probed: bool,
+    /// Staged, not yet published bytes of the current step.
+    stage: Vec<u8>,
+    /// Every raw byte read from any generation (stream, digest and fingerprint reads).
     total_bytes_read: u64,
+    #[cfg(test)]
+    test_hook: TestHook,
 }
+
+const _: () = assert!(core::mem::size_of::<LogFollower>() <= 1024);
 
 /// One batch of output from [`LogFollower::poll_batch`].
 #[derive(Debug)]
@@ -958,39 +1278,8 @@ impl LogFollower {
         }
         let root_fd = open_root_dir_fd(&target.root)?;
         let file = open_confined_log_file(root_fd.as_fd(), &target.dirs, &target.file_name)?;
-        let meta = file.metadata()?;
-        let file_id = (meta.dev(), meta.ino());
-        let last_timestamps = file_timestamps(&meta);
         let cutoff = opts.cutoff(now);
-        let remaining_bytes = opts.limit_bytes;
-
-        let mut follower = Self {
-            root_fd,
-            rel_dirs: target.dirs,
-            file_name: target.file_name,
-            file,
-            file_id,
-            last_timestamps,
-            ts_unverified: false,
-            pos: 0,
-            content_hash: FNV1A_128_OFFSET,
-            head_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
-            tail_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
-            raw_buf: Vec::new(),
-            raw_overflow: None,
-            pending_cr: false,
-            assembler: CriAssembler::new(),
-            opts,
-            max_tail_bytes: max_tail_bytes.max(1),
-            cutoff,
-            remaining_bytes,
-            pending_rotation: false,
-            finishing: false,
-            final_idle_polls: 0,
-            done: false,
-            stream_bytes_read: 0,
-            total_bytes_read: 0,
-        };
+        let mut follower = Self::from_parts(root_fd, target, file, opts, max_tail_bytes, cutoff)?;
 
         let mut initial = Vec::new();
         if let Some(tail) = follower.opts.tail_lines {
@@ -1000,10 +1289,9 @@ impl LogFollower {
                     // hashing any bytes of the log file.
                     follower.done = true;
                 } else {
-                    let meta_before = follower.file.metadata()?;
-                    let end = follower.file.seek(SeekFrom::End(0))?;
-                    follower.pos = end;
-                    follower.last_timestamps = file_timestamps(&meta_before);
+                    let meta_before = follower.cur.file.metadata()?;
+                    follower.cur.pos = meta_before.len();
+                    follower.cur.prefix_view = Some(FileView::of(&meta_before));
                     follower.seed_fingerprints_at_pos()?;
                 }
             } else {
@@ -1011,6 +1299,49 @@ impl LogFollower {
             }
         }
         Ok((follower, initial))
+    }
+
+    /// A follower positioned at offset 0 of the already opened `file` of `target`.
+    fn from_parts(
+        root_fd: OwnedFd,
+        target: ConfinedLogTarget,
+        file: File,
+        opts: LogOptions,
+        max_tail_bytes: usize,
+        cutoff: Option<Timestamp>,
+    ) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        let mut cur = Generation::fresh(file, (meta.dev(), meta.ino()));
+        cur.prefix_view = Some(FileView::of(&meta));
+        let remaining_bytes = opts.limit_bytes;
+        Ok(Self {
+            root_fd,
+            rel_dirs: target.dirs,
+            file_name: target.file_name,
+            cur,
+            prev: None,
+            next: None,
+            final_chain: None,
+            raw_buf: Vec::new(),
+            raw_overflow: None,
+            pending_cr: false,
+            assembler: CriAssembler::new(),
+            opts,
+            max_tail_bytes: max_tail_bytes.max(1),
+            cutoff,
+            remaining_bytes,
+            finishing: false,
+            degraded: false,
+            final_unstable_polls: 0,
+            final_rewinds: 0,
+            done: false,
+            poll_budget: BATCH_BYTES,
+            poll_probed: false,
+            stage: Vec::new(),
+            total_bytes_read: 0,
+            #[cfg(test)]
+            test_hook: TestHook::default(),
+        })
     }
 
     /// Whether `current` (a fresh non-`previous` resolution of the same container) proves
@@ -1056,21 +1387,15 @@ impl LogFollower {
     /// superseded it, or the container is gone): subsequent [`Self::poll_batch`] calls
     /// perform the *final drain* and then report `done`.
     ///
-    /// The final drain keeps reading exactly like `follow=true` does, so nothing the
-    /// ended attempt wrote is lost, duplicated or reordered:
-    /// * the pre-read copytruncate check still runs before every read, so an in-place
-    ///   rewrite of the open inode rewinds *before* any byte after the stale offset is
-    ///   emitted;
-    /// * at EOF the attempt's own confined `<attempt>.log` name is re-checked, so a final
-    ///   CRI rotation (old inode renamed away, last records in a replacement inode) is
-    ///   drained from the old descriptor first and then from the replacement;
-    /// * only this attempt's own path inside its own pod log directory is ever reopened,
-    ///   never a newer attempt's file.
-    ///
-    /// It differs from following in one way only: where a follower would wait at a
-    /// verified-stable EOF, the final drain flushes any partial `P` record and finishes.
-    /// Reads stay bounded by [`BATCH_BYTES`] per poll and the drain ends after at most
-    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`] consecutive polls that read no bytes.
+    /// The next poll snapshots what the ended attempt left on disk: the generation being
+    /// read and every later plain generation of the same attempt, in rotation order, each
+    /// pinned by an open descriptor and bounded by its length at that moment. Exactly
+    /// those bytes are then delivered, under the stricter `Final` rules of the state
+    /// machine on [`LogFollower`]: nothing a poll read is published until the consumed
+    /// prefix and the staged bytes were validated against one stable state of the file.
+    /// Reads stay bounded by [`BATCH_BYTES`] per poll, a newer attempt's file is never
+    /// opened, and the drain ends after a bounded number of polls whatever keeps
+    /// happening to the files.
     pub fn stop_following(&mut self) {
         self.finishing = true;
     }
@@ -1080,135 +1405,145 @@ impl LogFollower {
         self.total_bytes_read
     }
 
-    fn read_file(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(dst)?;
-        let n64 = u64::try_from(n).unwrap_or(0);
-        self.stream_bytes_read = self.stream_bytes_read.saturating_add(n64);
-        self.total_bytes_read = self.total_bytes_read.saturating_add(n64);
-        Ok(n)
+    #[cfg(test)]
+    fn set_test_hook(&mut self, hook: impl FnMut(TestPoint) + Send + Sync + 'static) {
+        self.test_hook = TestHook(Some(Box::new(hook)));
     }
 
-    fn pread_file(&mut self, dst: &mut [u8], offset: u64) -> io::Result<usize> {
-        let n = pread_exact_up_to(&self.file, dst, offset)?;
+    #[cfg(test)]
+    fn hook(&mut self, point: TestPoint) {
+        if let Some(hook) = self.test_hook.0.as_mut() {
+            hook(point);
+        }
+    }
+
+    /// The only raw read of `cur` made by a poll: positional, counted, and charged to
+    /// this poll's budget.
+    fn pread_cur(&mut self, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+        let n = pread_exact_up_to(&self.cur.file, dst, offset)?;
         self.total_bytes_read = self
             .total_bytes_read
             .saturating_add(u64::try_from(n).unwrap_or(0));
+        self.poll_budget = self.poll_budget.saturating_sub(n);
         Ok(n)
     }
 
-    fn record_read_bytes(&mut self, offset_before: u64, slice: &[u8]) {
-        self.content_hash = fnv1a_update(self.content_hash, slice);
-        if self.head_fingerprint.len() < FINGERPRINT_LEN {
-            if let Ok(off) = usize::try_from(offset_before) {
-                if off < FINGERPRINT_LEN {
-                    let need = FINGERPRINT_LEN - self.head_fingerprint.len();
-                    let take = need.min(slice.len());
-                    if let Some(head) = slice.get(..take) {
-                        self.head_fingerprint.extend_from_slice(head);
-                    }
-                }
-            }
-        }
-        if slice.len() >= FINGERPRINT_LEN {
-            self.tail_fingerprint.clear();
-            if let Some(tail) = slice.get(slice.len() - FINGERPRINT_LEN..) {
-                self.tail_fingerprint.extend_from_slice(tail);
-            }
-        } else {
-            let total = self.tail_fingerprint.len().saturating_add(slice.len());
-            if total > FINGERPRINT_LEN {
-                let drop_n = total - FINGERPRINT_LEN;
-                self.tail_fingerprint.drain(..drop_n);
-            }
-            self.tail_fingerprint.extend_from_slice(slice);
-        }
-    }
-
     fn seed_fingerprints_at_pos(&mut self) -> io::Result<()> {
-        self.head_fingerprint.clear();
-        self.tail_fingerprint.clear();
-        self.content_hash = FNV1A_128_OFFSET;
-        if self.pos == 0 {
-            return Ok(());
-        }
+        self.cur.head_fingerprint.clear();
+        self.cur.tail_fingerprint.clear();
+        self.cur.content_hash = FNV1A_128_OFFSET;
+        let upto = self.cur.pos;
         let mut off = 0u64;
         let mut buf = [0u8; 8192];
-        while off < self.pos {
-            let want = usize::try_from((self.pos - off).min(buf.len() as u64)).unwrap_or(0);
+        while off < upto {
+            let want = usize::try_from((upto - off).min(buf.len() as u64)).unwrap_or(0);
             let Some(dst) = buf.get_mut(..want) else {
                 break;
             };
-            let n = self.pread_file(dst, off)?;
+            let n = self.pread_cur(dst, off)?;
             if n == 0 {
                 break;
             }
             if let Some(slice) = buf.get(..n) {
-                self.record_read_bytes(off, slice);
+                self.cur.record(off, slice);
             }
             off = off.saturating_add(u64::try_from(n).unwrap_or(0));
         }
         Ok(())
     }
 
-    fn hash_prefix_on_disk(&mut self) -> io::Result<Option<u128>> {
-        let mut hash = FNV1A_128_OFFSET;
-        let mut off = 0u64;
+    /// Cheap rewrite probe: re-read the first and last (up to) 64 consumed bytes.
+    fn fingerprints_diverged(&mut self) -> io::Result<bool> {
+        let mut probe = [0u8; FINGERPRINT_LEN];
+        let head_len = self.cur.head_fingerprint.len().min(FINGERPRINT_LEN);
+        if head_len > 0 {
+            let dst = probe.get_mut(..head_len).unwrap_or_default();
+            let n = self.pread_cur(dst, 0)?;
+            if probe.get(..n) != Some(self.cur.head_fingerprint.as_slice()) {
+                return Ok(true);
+            }
+        }
+        let tail_len = self.cur.tail_fingerprint.len().min(FINGERPRINT_LEN);
+        if tail_len > 0 {
+            let start = self
+                .cur
+                .pos
+                .saturating_sub(u64::try_from(tail_len).unwrap_or(0));
+            let dst = probe.get_mut(..tail_len).unwrap_or_default();
+            let n = self.pread_cur(dst, start)?;
+            if probe.get(..n) != Some(self.cur.tail_fingerprint.as_slice()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Re-read the consumed prefix `0..pos` and compare its digest with the one kept
+    /// while consuming it: the only check that sees a rewrite which preserves the length
+    /// and the first/last 64 bytes.
+    ///
+    /// Incremental: it reads at most what is left of this poll's budget, parks its state
+    /// and is resumed by the next poll. A result is accepted only if `fstat` still
+    /// returns `view` after the last byte was hashed; state parked under another view
+    /// (the file was written in between) is discarded and the digest restarts.
+    fn verify_prefix(&mut self, view: FileView, strict: bool) -> io::Result<PrefixCheck> {
+        let upto = self.cur.pos;
+        let mut state = match self.cur.verify.take() {
+            Some(parked) if parked.view == view && parked.upto == upto => parked,
+            parked => {
+                if parked.is_some() && strict {
+                    self.note_unstable();
+                }
+                PrefixVerify {
+                    view,
+                    upto,
+                    off: 0,
+                    hash: FNV1A_128_OFFSET,
+                }
+            }
+        };
         let mut buf = [0u8; 8192];
-        while off < self.pos {
-            let want = usize::try_from((self.pos - off).min(buf.len() as u64)).unwrap_or(0);
+        while state.off < upto && self.poll_budget > 0 {
+            let want = usize::try_from(upto - state.off)
+                .unwrap_or(usize::MAX)
+                .min(buf.len())
+                .min(self.poll_budget);
             let Some(dst) = buf.get_mut(..want) else {
                 break;
             };
-            let n = self.pread_file(dst, off)?;
+            let n = self.pread_cur(dst, state.off)?;
             if n == 0 {
-                // File shrank concurrently before reaching `self.pos`.
-                return Ok(None);
+                // The file shrank below the consumed offset while being verified.
+                return Ok(PrefixCheck::Diverged);
             }
-            if let Some(slice) = buf.get(..n) {
-                hash = fnv1a_update(hash, slice);
-            }
-            off = off.saturating_add(u64::try_from(n).unwrap_or(0));
+            state.hash = fnv1a_update(state.hash, buf.get(..n).unwrap_or_default());
+            state.off = state.off.saturating_add(u64::try_from(n).unwrap_or(0));
         }
-        Ok(Some(hash))
+        if state.off < upto {
+            self.cur.verify = Some(state);
+            return Ok(PrefixCheck::Pending);
+        }
+        if state.hash != self.cur.content_hash {
+            return Ok(PrefixCheck::Diverged);
+        }
+        if FileView::of(&self.cur.file.metadata()?) != view {
+            self.cur.unverified = true;
+            if strict {
+                self.note_unstable();
+            }
+            return Ok(PrefixCheck::Unstable);
+        }
+        self.cur.prefix_view = Some(view);
+        self.cur.unverified = false;
+        Ok(PrefixCheck::Verified)
     }
 
-    /// Detect same-length or longer in-place copytruncate overwrites (including middle-of-file
-    /// rewrites with unchanged head/tail bytes) on the same inode in O(1) on normal appends:
-    /// always performs the O(1) 2-pread head(64B)+tail(64B) fingerprint check, and runs the
-    /// full `0..pos` digest check ONLY when `len == pos` AND `(mtime, ctime)` changed (or a
-    /// multi-batch drain left a timestamp change unverified, see `ts_unverified`).
-    fn content_diverged(&mut self, meta: &std::fs::Metadata) -> io::Result<bool> {
-        if self.pos == 0 {
-            return Ok(false);
+    /// `Final` only: a poll found the file changing underneath it.
+    fn note_unstable(&mut self) {
+        self.final_unstable_polls = self.final_unstable_polls.saturating_add(1);
+        if self.final_unstable_polls >= FINAL_DRAIN_MAX_UNSTABLE_POLLS {
+            self.degraded = true;
         }
-        if !self.head_fingerprint.is_empty() {
-            let mut probe = vec![0u8; self.head_fingerprint.len()];
-            let n = self.pread_file(&mut probe, 0)?;
-            if probe.get(..n) != Some(self.head_fingerprint.as_slice()) {
-                return Ok(true);
-            }
-        }
-        if !self.tail_fingerprint.is_empty() {
-            let tail_len = u64::try_from(self.tail_fingerprint.len()).unwrap_or(0);
-            let start = self.pos.saturating_sub(tail_len);
-            let mut probe = vec![0u8; self.tail_fingerprint.len()];
-            let n = self.pread_file(&mut probe, start)?;
-            if probe.get(..n) != Some(self.tail_fingerprint.as_slice()) {
-                return Ok(true);
-            }
-        }
-        let cur_ts = file_timestamps(meta);
-        if meta.len() == self.pos && (cur_ts != self.last_timestamps || self.ts_unverified) {
-            let Some(disk_hash) = self.hash_prefix_on_disk()? else {
-                return Ok(true);
-            };
-            if disk_hash != self.content_hash {
-                return Ok(true);
-            }
-            self.last_timestamps = cur_ts;
-            self.ts_unverified = false;
-        }
-        Ok(false)
     }
 
     fn collect_tail(&mut self, tail: u64) -> io::Result<Vec<Bytes>> {
@@ -1297,19 +1632,19 @@ impl LogFollower {
             }
         };
 
-        let meta_before = self.file.metadata()?;
+        let meta_before = self.cur.file.metadata()?;
         let mut read_buf = [0u8; 8192];
         let mut parsed = Vec::new();
         let timestamps = self.opts.timestamps;
         loop {
-            let n = self.read_file(&mut read_buf)?;
+            let n = self.pread_cur(&mut read_buf, self.cur.pos)?;
             if n == 0 {
                 break;
             }
-            let offset_before = self.pos;
-            self.pos = self.pos.saturating_add(u64::try_from(n).unwrap_or(0));
+            let offset_before = self.cur.pos;
+            self.cur.pos = self.cur.pos.saturating_add(u64::try_from(n).unwrap_or(0));
             if let Some(slice) = read_buf.get(..n) {
-                self.record_read_bytes(offset_before, slice);
+                self.cur.record(offset_before, slice);
                 self.consume_bytes(slice, &mut parsed);
             }
             for line in parsed.drain(..) {
@@ -1318,7 +1653,7 @@ impl LogFollower {
                 }
             }
         }
-        self.last_timestamps = file_timestamps(&meta_before);
+        self.cur.prefix_view = Some(FileView::of(&meta_before));
         if !self.opts.follow {
             self.flush_remaining(&mut parsed);
             for line in parsed.drain(..) {
@@ -1336,68 +1671,14 @@ impl LogFollower {
 
     /// Read the next bounded batch of lines, handling rotation and truncation seamlessly.
     ///
+    /// All raw reads of one call (stream bytes, prefix digest re-reads, fingerprint
+    /// probes, across every generation it touches) share one [`BATCH_BYTES`] budget.
+    ///
     /// # Errors
     /// Unrecoverable filesystem I/O error or confined symlink/non-regular violation
     /// (transient `NotFound` during atomic rename is absorbed while `follow=true`).
     pub fn poll_batch(&mut self) -> io::Result<LogBatch> {
-        if self.done {
-            return Ok(LogBatch {
-                chunks: Vec::new(),
-                wait_for_more: false,
-                done: true,
-            });
-        }
-
         let mut chunks = Vec::new();
-        let mut emitted = 0usize;
-        let read_mark = self.stream_bytes_read;
-
-        // Capture `pre_meta` BEFORE running the prefix check and draining appended bytes so
-        // `drain_file` NEVER advances `last_timestamps` to a post-check timestamp that could
-        // mask a concurrent middle-of-file rewrite + append racing during `drain_file`.
-        //
-        // `opts.follow` stays set during the final drain (`finishing`), so this check also
-        // guards every read made after the followed instance ended: a copytruncate that
-        // landed between the last caught-up poll and the termination report rewinds here,
-        // before a single byte past the stale offset is emitted.
-        let pre_meta = if self.opts.follow && !self.pending_rotation {
-            Some(self.file.metadata()?)
-        } else {
-            None
-        };
-        if let Some(ref meta) = pre_meta {
-            if self.pos > 0 && (meta.len() < self.pos || self.content_diverged(meta)?) {
-                if !self.raw_buf.is_empty() || self.raw_overflow.is_some() {
-                    let mut parsed = Vec::new();
-                    self.flush_raw_buf(&mut parsed);
-                    self.emit_lines(&parsed, &mut chunks, &mut emitted);
-                }
-                self.assembler.reset();
-                self.raw_overflow = None;
-                self.pending_cr = false;
-                if self.done {
-                    return Ok(LogBatch {
-                        chunks,
-                        wait_for_more: false,
-                        done: true,
-                    });
-                }
-                self.file.seek(SeekFrom::Start(0))?;
-                self.pos = 0;
-                self.content_hash = FNV1A_128_OFFSET;
-                self.head_fingerprint.clear();
-                self.tail_fingerprint.clear();
-                self.last_timestamps = file_timestamps(meta);
-                self.ts_unverified = false;
-            }
-        }
-
-        let (hit_eof, drained_bytes) = self.drain_file(
-            &mut chunks,
-            &mut emitted,
-            BATCH_BYTES,
-            pre_meta.as_ref().map(|m| (file_timestamps(m), m.len())),
-        )?;
         if self.done {
             return Ok(LogBatch {
                 chunks,
@@ -1405,111 +1686,71 @@ impl LogFollower {
                 done: true,
             });
         }
-        if !hit_eof {
-            return Ok(LogBatch {
-                chunks,
-                wait_for_more: false,
-                done: false,
-            });
-        }
-
+        self.poll_budget = BATCH_BYTES;
+        self.poll_probed = false;
         if !self.opts.follow {
             // Opened non-follow (`follow=false`, `previous=true`, or an attempt already
             // terminated at open): a snapshot of the opened file ends at its EOF.
-            return Ok(self.finish_at_eof(chunks, emitted));
+            return self.poll_plain(chunks);
         }
-
-        // At EOF in follow mode (or its final drain): inspect the confined path for inode
-        // rotation or truncation.
-        let action =
-            match self.check_rotation_or_truncation(&mut chunks, &mut emitted, drained_bytes) {
-                Ok(action) => action,
-                // Final drain only: the confined re-check of the ended attempt's own path
-                // failed (e.g. its pod log directory was replaced by a symlink during
-                // teardown). Never follow it; end the stream on what the open descriptor
-                // delivered instead of dropping its buffered tail.
-                Err(_) if self.finishing => return Ok(self.finish_at_eof(chunks, emitted)),
-                Err(e) => return Err(e),
-            };
-        if self.done {
-            return Ok(LogBatch {
-                chunks,
-                wait_for_more: false,
-                done: true,
-            });
+        if self.finishing && self.final_chain.is_none() {
+            self.snapshot_final_generations();
         }
-        match action {
-            RotationAction::MoreOldFd => Ok(LogBatch {
-                chunks,
-                wait_for_more: false,
-                done: false,
-            }),
-            RotationAction::SwitchedOrRewound => {
-                // Only drain up to the remaining batch budget so `poll_batch` stays bounded.
-                let budget = BATCH_BYTES.saturating_sub(emitted);
-                if budget == 0 {
-                    return Ok(LogBatch {
-                        chunks,
-                        wait_for_more: false,
-                        done: false,
-                    });
+        let mut wait = false;
+        for _ in 0..MAX_POLL_STEPS {
+            match self.step(&mut chunks)? {
+                Step::Again => {}
+                Step::Yield => break,
+                Step::Wait => {
+                    wait = true;
+                    break;
                 }
-                let (new_eof, _) = self.drain_file(&mut chunks, &mut emitted, budget, None)?;
-                if self.finishing && !self.done {
-                    return Ok(self.final_drain_after_switch(chunks, emitted, read_mark));
-                }
-                Ok(LogBatch {
-                    chunks,
-                    wait_for_more: new_eof && !self.done,
-                    done: self.done,
-                })
+                Step::Finish => return Ok(self.finish_at_eof(chunks)),
             }
-            RotationAction::WaitAtEof if self.finishing => {
-                // Verified-stable EOF on the ended attempt's own file: nothing more can
-                // arrive, so finish instead of waiting.
-                Ok(self.finish_at_eof(chunks, emitted))
+            if self.done {
+                break;
             }
-            RotationAction::WaitAtEof => Ok(LogBatch {
-                chunks,
-                wait_for_more: true,
-                done: false,
-            }),
         }
+        if wait && self.stage.capacity() > IDLE_STAGE_CAPACITY {
+            self.stage = Vec::new();
+        }
+        Ok(LogBatch {
+            chunks,
+            wait_for_more: wait && !self.done,
+            done: self.done,
+        })
     }
 
-    /// Final drain, after a poll switched to a replacement inode or rewound: never wait.
-    ///
-    /// The next poll re-runs the divergence and path checks on the (possibly new) inode
-    /// and finishes once they hold at EOF. A poll that switched or rewound without reading
-    /// a single byte (`stream_bytes_read` still at `read_mark`) can only repeat while
-    /// something keeps replacing the file, so it is capped at
-    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`].
-    fn final_drain_after_switch(
-        &mut self,
-        chunks: Vec<Bytes>,
-        emitted: usize,
-        read_mark: u64,
-    ) -> LogBatch {
-        if self.stream_bytes_read == read_mark {
-            self.final_idle_polls = self.final_idle_polls.saturating_add(1);
-        } else {
-            self.final_idle_polls = 0;
+    /// `Plain` state: sequential read of the opened file up to its EOF.
+    fn poll_plain(&mut self, mut chunks: Vec<Bytes>) -> io::Result<LogBatch> {
+        let mut buf = [0u8; 8192];
+        let mut parsed = Vec::new();
+        while self.poll_budget > 0 && !self.done {
+            let want = self.poll_budget.min(buf.len());
+            let Some(dst) = buf.get_mut(..want) else {
+                break;
+            };
+            let n = self.pread_cur(dst, self.cur.pos)?;
+            if n == 0 {
+                return Ok(self.finish_at_eof(chunks));
+            }
+            self.cur.pos = self.cur.pos.saturating_add(u64::try_from(n).unwrap_or(0));
+            self.consume_bytes(buf.get(..n).unwrap_or_default(), &mut parsed);
+            self.emit_lines(&parsed, &mut chunks);
+            parsed.clear();
         }
-        if self.final_idle_polls >= FINAL_DRAIN_MAX_IDLE_POLLS {
-            return self.finish_at_eof(chunks, emitted);
-        }
-        LogBatch {
+        Ok(LogBatch {
             chunks,
             wait_for_more: false,
-            done: false,
-        }
+            done: self.done,
+        })
     }
 
     /// Flush any buffered partial record and end the stream (`done`).
-    fn finish_at_eof(&mut self, mut chunks: Vec<Bytes>, mut emitted: usize) -> LogBatch {
+    fn finish_at_eof(&mut self, mut chunks: Vec<Bytes>) -> LogBatch {
         let mut parsed = Vec::new();
         self.flush_remaining(&mut parsed);
-        self.emit_lines(&parsed, &mut chunks, &mut emitted);
+        self.emit_lines(&parsed, &mut chunks);
         self.done = true;
         LogBatch {
             chunks,
@@ -1518,159 +1759,437 @@ impl LogFollower {
         }
     }
 
-    /// Drain bytes from `self.file` up to `max_bytes`. Returns `(hit_eof, bytes_read)`.
-    ///
-    /// `pre` is the `(timestamps, len)` captured before this poll's prefix check. Only when
-    /// the drain consumed every byte that existed at capture (`pos >= len`) — i.e. the
-    /// timestamp change is fully explained by bytes just read and hashed — may
-    /// `last_timestamps` advance to it. A timestamp change seen by a drain that stops
-    /// short (multi-batch) marks `ts_unverified`, deferring to the `len == pos` digest.
-    fn drain_file(
-        &mut self,
-        chunks: &mut Vec<Bytes>,
-        emitted: &mut usize,
-        max_bytes: usize,
-        pre: Option<(FileTimestamps, u64)>,
-    ) -> io::Result<(bool, usize)> {
-        let mut read_buf = [0u8; 8192];
-        let mut parsed = Vec::new();
-        let mut bytes_read = 0usize;
-        let mut hit_eof = false;
-        while bytes_read < max_bytes && !self.done {
-            let want = (max_bytes - bytes_read).min(read_buf.len());
-            let Some(dst) = read_buf.get_mut(..want) else {
-                break;
-            };
-            let n = self.read_file(dst)?;
-            if n == 0 {
-                hit_eof = true;
-                break;
-            }
-            let offset_before = self.pos;
-            bytes_read = bytes_read.saturating_add(n);
-            self.pos = self.pos.saturating_add(u64::try_from(n).unwrap_or(0));
-            if let Some(slice) = read_buf.get(..n) {
-                self.record_read_bytes(offset_before, slice);
-                self.consume_bytes(slice, &mut parsed);
-            }
-            self.emit_lines(&parsed, chunks, emitted);
-            parsed.clear();
+    /// One step of the `Live` / `Final` state machine documented on [`LogFollower`].
+    fn step(&mut self, chunks: &mut Vec<Bytes>) -> io::Result<Step> {
+        let v0 = FileView::of(&self.cur.file.metadata()?);
+        let strict = self.finishing && !self.degraded;
+        if let Some(decided) = self.check_prefix(v0, strict, chunks)? {
+            return Ok(decided);
         }
-        if bytes_read > 0 {
-            if let Some((ts, pre_len)) = pre {
-                if ts != self.last_timestamps && self.pos < pre_len {
-                    self.ts_unverified = true;
-                }
-                if !self.ts_unverified {
-                    self.last_timestamps = ts;
-                }
-            }
+        #[cfg(test)]
+        self.hook(TestPoint::AfterPrefixCheck);
+
+        let limit = self.cur.end.map_or(v0.len, |end| end.min(v0.len));
+        if self.cur.pos < limit {
+            return self.read_staged(v0, limit, strict, chunks);
         }
-        Ok((hit_eof, bytes_read))
+        if !self.finishing {
+            return self.live_eof(chunks);
+        }
+        if strict && FileView::of(&self.cur.file.metadata()?) != v0 {
+            // Written since this step looked: do not end the generation on this view.
+            self.note_unstable();
+            return Ok(Step::Yield);
+        }
+        let next = self.final_chain.as_mut().and_then(VecDeque::pop_front);
+        Ok(match next {
+            Some(generation) => {
+                self.switch_to(generation, chunks);
+                Step::Again
+            }
+            None => Step::Finish,
+        })
     }
 
-    fn check_rotation_or_truncation(
+    /// Input 1 of a step: is the consumed prefix `0..pos` still what is on disk?
+    /// `None` means yes (or nothing was consumed yet); otherwise the step is decided.
+    fn check_prefix(
         &mut self,
+        v0: FileView,
+        strict: bool,
         chunks: &mut Vec<Bytes>,
-        emitted: &mut usize,
-        drained_bytes: usize,
-    ) -> io::Result<RotationAction> {
+    ) -> io::Result<Option<Step>> {
+        if self.cur.pos == 0 {
+            // Nothing consumed yet: there is no prefix to protect.
+            self.cur.prefix_view = Some(v0);
+            self.cur.unverified = false;
+            self.cur.verify = None;
+            return Ok(None);
+        }
+        if v0.len < self.cur.pos {
+            return Ok(Some(self.rewind(chunks, v0)));
+        }
+        let changed = self.cur.unverified || self.cur.prefix_view != Some(v0);
+        if changed || !self.poll_probed {
+            if self.poll_budget < PROBE_BYTES {
+                return Ok(Some(Step::Yield));
+            }
+            self.poll_probed = true;
+            if self.fingerprints_diverged()? {
+                return Ok(Some(self.rewind(chunks, v0)));
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let quiescent = !self.finishing && v0.len == self.cur.pos;
+        if !(strict || quiescent) {
+            // A running attempt's file grew (or a final drain gave up on a stable view):
+            // trust the append now; the digest is owed at the next quiescent EOF.
+            if self.cur.verify.take().is_some() {
+                self.cur.unverified = true;
+            }
+            return Ok(None);
+        }
+        Ok(match self.verify_prefix(v0, strict)? {
+            PrefixCheck::Verified => None,
+            PrefixCheck::Pending => Some(Step::Yield),
+            PrefixCheck::Diverged => Some(self.rewind(chunks, v0)),
+            PrefixCheck::Unstable if self.finishing => Some(Step::Yield),
+            PrefixCheck::Unstable => Some(Step::Wait),
+        })
+    }
+
+    /// Inputs 2 and 3 of a step: stage `pos..limit`, look at the file again, and only
+    /// then publish (see the state machine on [`LogFollower`]).
+    fn read_staged(
+        &mut self,
+        v0: FileView,
+        limit: u64,
+        strict: bool,
+        chunks: &mut Vec<Bytes>,
+    ) -> io::Result<Step> {
+        // Keep enough budget for the fingerprint probe that follows the read.
+        let reserve = if self.cur.pos > 0 { PROBE_BYTES } else { 0 };
+        if self.poll_budget <= reserve {
+            return Ok(Step::Yield);
+        }
+        let want = usize::try_from(limit - self.cur.pos)
+            .unwrap_or(usize::MAX)
+            .min(self.poll_budget - reserve);
+        let mut stage = core::mem::take(&mut self.stage);
+        stage.clear();
+        stage.resize(want, 0);
+        let outcome = self.publish_if_consistent(&mut stage, v0, strict, chunks);
+        self.stage = stage;
+        outcome
+    }
+
+    fn publish_if_consistent(
+        &mut self,
+        stage: &mut [u8],
+        v0: FileView,
+        strict: bool,
+        chunks: &mut Vec<Bytes>,
+    ) -> io::Result<Step> {
+        let before = self.cur.pos;
+        let n = self.pread_cur(stage, before)?;
+        let v1 = FileView::of(&self.cur.file.metadata()?);
+        if v1 != v0 && strict {
+            // Final drain: the file was written during this step, so the staged bytes
+            // and the validated prefix may describe different states. Publish nothing.
+            self.note_unstable();
+            return Ok(Step::Yield);
+        }
+        if before > 0 && (v1 != v0 || strict) {
+            if v1.len < before {
+                return Ok(self.rewind(chunks, v1));
+            }
+            if self.fingerprints_diverged()? {
+                return Ok(self.rewind(chunks, v1));
+            }
+        }
+        let Some(slice) = stage.get(..n).filter(|s| !s.is_empty()) else {
+            // The file shrank between the stat and the read; look again.
+            return Ok(Step::Again);
+        };
+        let changed = self.cur.unverified || self.cur.prefix_view != Some(v0);
+        self.cur.record(before, slice);
+        self.cur.pos = before.saturating_add(u64::try_from(n).unwrap_or(0));
+        let mut parsed = Vec::new();
+        self.consume_bytes(slice, &mut parsed);
+        self.emit_lines(&parsed, chunks);
+        if changed && !strict {
+            if self.cur.pos < v0.len {
+                // The change is not explained by the bytes just read alone.
+                self.cur.unverified = true;
+            } else if !self.cur.unverified {
+                self.cur.prefix_view = Some(v0);
+            }
+        }
+        Ok(Step::Again)
+    }
+
+    /// Same inode truncated or rewritten in place: restart it at offset 0.
+    ///
+    /// The buffered physical line is flushed. The assembler's per-stream `P` buffers are
+    /// deliberately kept: under copytruncate the runtime continues the same logical line
+    /// in the emptied file, and whatever is still pending is flushed at the end of the
+    /// stream.
+    fn rewind(&mut self, chunks: &mut Vec<Bytes>, view: FileView) -> Step {
+        if !self.raw_buf.is_empty() || self.raw_overflow.is_some() {
+            let mut parsed = Vec::new();
+            self.flush_raw_buf(&mut parsed);
+            self.emit_lines(&parsed, chunks);
+        }
+        self.raw_overflow = None;
+        self.pending_cr = false;
+        self.cur.rewind();
+        if self.finishing {
+            self.final_rewinds = self.final_rewinds.saturating_add(1);
+            if self.final_rewinds > FINAL_DRAIN_MAX_REWINDS {
+                return Step::Finish;
+            }
+            self.cur.end = Some(view.len);
+        }
+        Step::Again
+    }
+
+    /// Leave `cur` (drained to its end) for `generation`.
+    fn switch_to(&mut self, generation: Generation, chunks: &mut Vec<Bytes>) {
+        if !self.done && (!self.raw_buf.is_empty() || self.raw_overflow.is_some()) {
+            let mut parsed = Vec::new();
+            self.flush_raw_buf(&mut parsed);
+            self.emit_lines(&parsed, chunks);
+        }
+        self.raw_overflow = None;
+        self.pending_cr = false;
+        let mut left = core::mem::replace(&mut self.cur, generation);
+        left.verify = None;
+        // Only a running attempt's rotation can be rolled back onto the file just left.
+        self.prev = (!self.finishing).then(|| Box::new(left));
+    }
+
+    /// Input 4 of a `Live` step: `cur` is at EOF. Wait, or move along the generations.
+    fn live_eof(&mut self, chunks: &mut Vec<Bytes>) -> io::Result<Step> {
+        if self
+            .prev
+            .as_ref()
+            .is_some_and(|prev| !prev.file.metadata().is_ok_and(|m| m.nlink() > 0))
+        {
+            // No name left: it can no longer be renamed back over the path.
+            self.prev = None;
+        }
         let path_id =
             match stat_confined_log_id(self.root_fd.as_fd(), &self.rel_dirs, &self.file_name) {
-                Ok(id) => id,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    // Path momentarily absent during atomic rotate; drain one bounded batch from old fd.
-                    let (eof, _) = self.drain_file(chunks, emitted, BATCH_BYTES, None)?;
-                    return Ok(if eof {
-                        RotationAction::WaitAtEof
-                    } else {
-                        RotationAction::MoreOldFd
-                    });
-                }
+                Ok(id) => Some(id),
+                // Path momentarily absent during a rotation (renamed, not yet reopened).
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             };
+        if path_id == Some(self.cur.id) {
+            // `cur` is the attempt's current file. A successor pinned earlier means the
+            // rotation was rolled back: forget it and keep the cursor.
+            if let Some(rolled_back) = self.next.take() {
+                if self.prev.is_none() {
+                    self.prev = Some(rolled_back);
+                }
+            }
+            return Ok(Step::Wait);
+        }
+        let Some(next) = self.next.take() else {
+            return Ok(if self.pin_next()? {
+                // Re-stat `cur` and drain what the runtime wrote before it reopened.
+                Step::Again
+            } else {
+                Step::Wait
+            });
+        };
+        if self.cur.file.metadata()?.len() > self.cur.pos {
+            self.next = Some(next);
+            return Ok(Step::Again);
+        }
+        self.switch_to(*next, chunks);
+        Ok(Step::Again)
+    }
 
-        if path_id != self.file_id {
-            // Drain the old descriptor incrementally in bounded `BATCH_BYTES` chunks so a
-            // large rotated file never accumulates unboundedly in memory.
-            let budget = BATCH_BYTES.saturating_sub(*emitted).max(1);
-            let (eof, _) = self.drain_file(chunks, emitted, budget, None)?;
-            if !eof && !self.done {
-                self.pending_rotation = true;
-                return Ok(RotationAction::MoreOldFd);
+    /// Find, open and identity-check the generation after `cur` and pin it as `next`.
+    /// `false`: there is none yet (rotation gap) or the directory would not hold still.
+    fn pin_next(&mut self) -> io::Result<bool> {
+        let Some(first) = self
+            .resolve_successors(Anchor::Cur, true)?
+            .and_then(|opened| opened.into_iter().next())
+        else {
+            return Ok(false);
+        };
+        let (file, id) = first;
+        self.next = match self.prev.take() {
+            // The rotation that led here was rolled back: resume the previous generation
+            // at its own cursor instead of replaying it from offset 0.
+            Some(prev) if prev.id == id => Some(prev),
+            prev => {
+                self.prev = prev;
+                Some(Box::new(Generation::fresh(file, id)))
             }
-            if !self.done && (!self.raw_buf.is_empty() || self.raw_overflow.is_some()) {
-                let mut parsed = Vec::new();
-                self.flush_raw_buf(&mut parsed);
-                self.emit_lines(&parsed, chunks, emitted);
-            }
-            self.pending_rotation = false;
-            if self.done {
-                return Ok(RotationAction::WaitAtEof);
-            }
-            // Reopen the newly rotated regular file via confined `openat(O_NOFOLLOW)`.
-            match open_confined_log_file(self.root_fd.as_fd(), &self.rel_dirs, &self.file_name) {
-                Ok(new_file) => {
-                    let new_meta = new_file.metadata()?;
-                    self.file = new_file;
-                    self.file_id = (new_meta.dev(), new_meta.ino());
-                    self.last_timestamps = file_timestamps(&new_meta);
-                    self.ts_unverified = false;
-                    self.pos = 0;
-                    self.content_hash = FNV1A_128_OFFSET;
-                    self.head_fingerprint.clear();
-                    self.tail_fingerprint.clear();
-                    self.raw_overflow = None;
-                    self.pending_cr = false;
-                    return Ok(RotationAction::SwitchedOrRewound);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(RotationAction::WaitAtEof);
-                }
+        };
+        Ok(true)
+    }
+
+    /// The generations after the anchor, in rotation order, as `(name, (dev, ino))`;
+    /// see "Generations and rotation order" on [`LogFollower`].
+    fn list_successors(
+        &self,
+        dir: &ConfinedLogDir,
+        anchor: (u64, u64),
+        anchor_unlinked: bool,
+    ) -> io::Result<Vec<ListedGeneration>> {
+        let prefix = format!("{}.", self.file_name);
+        let names = dir.names_with_prefix(&prefix, MAX_LOG_DIR_SCAN)?;
+        let mut rotated: Vec<&String> = names
+            .iter()
+            .filter(|name| is_rotated_generation_name(&self.file_name, name))
+            // Upstream `isInUse`: a plain file whose `.gz` already exists is a leftover
+            // of an interrupted compression.
+            .filter(|name| {
+                !names
+                    .iter()
+                    .any(|other| other.strip_suffix(".gz") == Some(name.as_str()))
+            })
+            .collect();
+        rotated.sort_unstable();
+        let mut listed: Vec<ListedGeneration> = Vec::with_capacity(rotated.len() + 1);
+        for name in rotated {
+            match dir.stat_id(name) {
+                Ok(id) => listed.push((name.clone(), id)),
+                // Renamed or compressed since the listing, or not a regular file
+                // (never followed): not a generation that can be read.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) => {}
                 Err(e) => return Err(e),
             }
         }
+        let base = match dir.stat_id(&self.file_name) {
+            Ok(id) => Some(id),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if base == Some(anchor) {
+            return Ok(Vec::new());
+        }
+        let mut after = match listed.iter().position(|(_, id)| *id == anchor) {
+            Some(i) => listed.split_off(i + 1),
+            // Compressed or removed, which kubelet does oldest first: every plain
+            // rotated file still present is newer.
+            None if anchor_unlinked => listed,
+            None => Vec::new(),
+        };
+        if let Some(id) = base {
+            after.push((self.file_name.clone(), id));
+        }
+        Ok(after)
+    }
 
-        // Same inode: detect shorter truncation (`len < pos`) OR same-length/longer
-        // in-place copytruncate overwrite (fingerprint / mtime+digest divergence).
-        let meta = self.file.metadata()?;
-        let cur_len = meta.len();
-        let cur_ts = file_timestamps(&meta);
-        let unchanged_after_drain = drained_bytes > 0
-            && cur_len == self.pos
-            && cur_ts == self.last_timestamps
-            && !self.ts_unverified;
-        if cur_len < self.pos
-            || (self.pos > 0 && !unchanged_after_drain && self.content_diverged(&meta)?)
+    /// List the successors of the anchor generation, open each, and accept the result
+    /// only if every opened descriptor is the inode that was listed and a second listing
+    /// taken afterwards is identical. `None`: the directory is gone or kept changing.
+    ///
+    /// `first_only` keeps just the immediate successor (all a running attempt needs);
+    /// otherwise the newest [`MAX_FINAL_GENERATIONS`] are kept.
+    fn resolve_successors(
+        &mut self,
+        anchor: Anchor,
+        first_only: bool,
+    ) -> io::Result<Option<Vec<OpenedGeneration>>> {
+        for _ in 0..GENERATION_RESOLVE_ATTEMPTS {
+            let dir = match ConfinedLogDir::open(self.root_fd.as_fd(), &self.rel_dirs) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let pinned = match (anchor, self.next.as_deref()) {
+                (Anchor::Next, Some(next)) => next,
+                _ => &self.cur,
+            };
+            let anchor_id = pinned.id;
+            let anchor_unlinked = pinned.file.metadata()?.nlink() == 0;
+            let listed = Self::bounded(
+                self.list_successors(&dir, anchor_id, anchor_unlinked)?,
+                first_only,
+            );
+            #[cfg(test)]
+            self.hook(TestPoint::BeforeOpenNext);
+            let mut opened = Vec::with_capacity(listed.len());
+            for (name, id) in &listed {
+                match dir.open_file(name) {
+                    Ok(file) => {
+                        let meta = file.metadata()?;
+                        if (meta.dev(), meta.ino()) != *id {
+                            break;
+                        }
+                        opened.push((file, *id));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(test)]
+            self.hook(TestPoint::AfterOpenNext);
+            if opened.len() == listed.len()
+                && Self::bounded(
+                    self.list_successors(&dir, anchor_id, anchor_unlinked)?,
+                    first_only,
+                ) == listed
+            {
+                return Ok(Some(opened));
+            }
+        }
+        Ok(None)
+    }
+
+    fn bounded(mut listed: Vec<ListedGeneration>, first_only: bool) -> Vec<ListedGeneration> {
+        if first_only {
+            listed.truncate(1);
+        } else if listed.len() > MAX_FINAL_GENERATIONS {
+            listed.drain(..listed.len() - MAX_FINAL_GENERATIONS);
+        }
+        listed
+    }
+
+    /// Enter the `Final` state: record, once, the generations the ended attempt left on
+    /// disk and how long each is. Never fails: when the directory cannot be listed
+    /// safely (removed, replaced by a symlink) the drain ends on what is already pinned.
+    fn snapshot_final_generations(&mut self) {
+        if self.next.is_some()
+            && stat_confined_log_id(self.root_fd.as_fd(), &self.rel_dirs, &self.file_name)
+                .is_ok_and(|id| id == self.cur.id)
         {
-            if !self.raw_buf.is_empty() || self.raw_overflow.is_some() {
-                let mut parsed = Vec::new();
-                self.flush_raw_buf(&mut parsed);
-                self.emit_lines(&parsed, chunks, emitted);
-            }
-            self.assembler.reset();
-            self.raw_overflow = None;
-            self.pending_cr = false;
-            if !self.done {
-                self.file.seek(SeekFrom::Start(0))?;
-                self.pos = 0;
-                self.content_hash = FNV1A_128_OFFSET;
-                self.head_fingerprint.clear();
-                self.tail_fingerprint.clear();
-                self.last_timestamps = cur_ts;
-                self.ts_unverified = false;
-            }
-            return Ok(if self.done {
-                RotationAction::WaitAtEof
-            } else {
-                RotationAction::SwitchedOrRewound
-            });
+            // The rotation that pinned `next` was rolled back.
+            self.next = None;
         }
-        if cur_len > self.pos {
-            Ok(RotationAction::SwitchedOrRewound)
+        let anchor = if self.next.is_some() {
+            Anchor::Next
         } else {
-            Ok(RotationAction::WaitAtEof)
+            Anchor::Cur
+        };
+        let successors = self
+            .resolve_successors(anchor, false)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut chain: VecDeque<Generation> = VecDeque::with_capacity(successors.len() + 1);
+        if let Some(next) = self.next.take() {
+            chain.push_back(*next);
         }
+        for (file, id) in successors {
+            if id == self.cur.id || chain.iter().any(|g| g.id == id) {
+                continue;
+            }
+            match self.prev.take() {
+                // Rolled back onto the generation read before `cur`: resume its cursor.
+                Some(prev) if prev.id == id => chain.push_back(*prev),
+                prev => {
+                    self.prev = prev;
+                    chain.push_back(Generation::fresh(file, id));
+                }
+            }
+        }
+        while chain.len() > MAX_FINAL_GENERATIONS {
+            // Keep the newest: they hold the attempt's last lines.
+            chain.pop_front();
+        }
+        self.prev = None;
+        for generation in chain.iter_mut().chain(core::iter::once(&mut self.cur)) {
+            generation.end = Some(
+                generation
+                    .file
+                    .metadata()
+                    .map_or(generation.pos, |meta| meta.len()),
+            );
+        }
+        self.final_chain = Some(chain);
     }
 
     fn consume_bytes(&mut self, slice: &[u8], out: &mut Vec<LogicalLine>) {
@@ -1875,7 +2394,7 @@ impl LogFollower {
         }
     }
 
-    fn emit_lines(&mut self, lines: &[LogicalLine], chunks: &mut Vec<Bytes>, emitted: &mut usize) {
+    fn emit_lines(&mut self, lines: &[LogicalLine], chunks: &mut Vec<Bytes>) {
         for line in lines {
             if self.done {
                 break;
@@ -1884,11 +2403,7 @@ impl LogFollower {
                 continue;
             }
             let formatted = line.format_bytes(self.opts.timestamps);
-            let before = chunks.len();
             self.push_limited(formatted, chunks);
-            if let Some(added) = chunks.get(before) {
-                *emitted = emitted.saturating_add(added.len());
-            }
         }
     }
 
@@ -1914,13 +2429,6 @@ impl LogFollower {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RotationAction {
-    MoreOldFd,
-    SwitchedOrRewound,
-    WaitAtEof,
 }
 
 fn pread_exact_up_to(file: &File, buf: &mut [u8], mut offset: u64) -> io::Result<usize> {
@@ -2009,8 +2517,9 @@ pub(crate) async fn prepare_log_stream(
                 {
                     // The followed instance ended (same attempt terminated, superseded by
                     // a newer attempt / recreated pod, or gone). Whatever the reason, run
-                    // the same final drain: the open fd first, then a rotated replacement
-                    // of this attempt's own log file, with the copytruncate check active.
+                    // the same final drain: a snapshot of this attempt's own generations
+                    // (the open one, then every later one still on disk), validated
+                    // before anything is published.
                     follower.stop_following();
                     continue;
                 }
@@ -2667,38 +3176,19 @@ mod tests {
         let root_fd = open_root_dir_fd(&target.root).unwrap();
         let file =
             open_confined_log_file(root_fd.as_fd(), &target.dirs, &target.file_name).unwrap();
-        let meta = file.metadata().unwrap();
-        let mut follower = LogFollower {
+        let mut follower = LogFollower::from_parts(
             root_fd,
-            rel_dirs: target.dirs.clone(),
-            file_name: target.file_name.clone(),
+            target.clone(),
             file,
-            file_id: (meta.dev(), meta.ino()),
-            last_timestamps: file_timestamps(&meta),
-            ts_unverified: false,
-            pos: 0,
-            content_hash: FNV1A_128_OFFSET,
-            head_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
-            tail_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
-            raw_buf: Vec::new(),
-            raw_overflow: None,
-            pending_cr: false,
-            assembler: CriAssembler::new(),
-            opts: LogOptions {
+            LogOptions {
                 tail_lines: Some(10_000),
                 limit_bytes: Some(1),
                 ..LogOptions::default()
             },
             max_tail_bytes,
-            cutoff: None,
-            remaining_bytes: Some(1),
-            pending_rotation: false,
-            finishing: false,
-            final_idle_polls: 0,
-            done: false,
-            stream_bytes_read: 0,
-            total_bytes_read: 0,
-        };
+            None,
+        )
+        .unwrap();
 
         let (ring, charged) = follower.collect_tail_ring(10_000).unwrap();
         assert!(
@@ -2919,37 +3409,18 @@ mod tests {
             let root_fd = open_root_dir_fd(&target.root).unwrap();
             let file =
                 open_confined_log_file(root_fd.as_fd(), &target.dirs, &target.file_name).unwrap();
-            let meta = file.metadata().unwrap();
-            LogFollower {
+            LogFollower::from_parts(
                 root_fd,
-                rel_dirs: target.dirs,
-                file_name: target.file_name,
+                target,
                 file,
-                file_id: (meta.dev(), meta.ino()),
-                last_timestamps: file_timestamps(&meta),
-                ts_unverified: false,
-                pos: 0,
-                content_hash: FNV1A_128_OFFSET,
-                head_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
-                tail_fingerprint: Vec::with_capacity(FINGERPRINT_LEN),
-                raw_buf: Vec::new(),
-                raw_overflow: None,
-                pending_cr: false,
-                assembler: CriAssembler::new(),
-                opts: LogOptions {
+                LogOptions {
                     tail_lines: Some(10),
                     ..LogOptions::default()
                 },
                 max_tail_bytes,
-                cutoff: None,
-                remaining_bytes: None,
-                pending_rotation: false,
-                finishing: false,
-                final_idle_polls: 0,
-                done: false,
-                stream_bytes_read: 0,
-                total_bytes_read: 0,
-            }
+                None,
+            )
+            .unwrap()
         };
 
         for max_tail_bytes in [TAIL_CHUNK_OVERHEAD, TAIL_CHUNK_OVERHEAD + 1, 128, 200] {
@@ -3295,23 +3766,100 @@ mod tests {
         (follower, target)
     }
 
+    /// One poll, asserting invariant 3: the raw bytes it read from disk (stream reads,
+    /// digest re-reads and fingerprint probes of every generation it touched) fit in one
+    /// [`BATCH_BYTES`] budget, and so does what it emitted (plus one carried-over line).
+    fn poll_counted(follower: &mut LogFollower) -> LogBatch {
+        let before = follower.total_bytes_read();
+        let batch = follower.poll_batch().unwrap();
+        let read = follower.total_bytes_read() - before;
+        assert!(
+            read <= BATCH_BYTES as u64,
+            "one poll read {read} raw bytes, more than BATCH_BYTES"
+        );
+        assert!(
+            batch.chunks.iter().map(Bytes::len).sum::<usize>() <= BATCH_BYTES + 256,
+            "one poll emitted more than a bounded batch"
+        );
+        batch
+    }
+
     /// Poll a follower in its final drain to `done`, returning everything it emitted and
     /// the number of polls it took. Panics if it waits or never finishes.
     fn drain_to_done(follower: &mut LogFollower) -> (String, usize) {
         let mut out = Vec::new();
         for polls in 1..=64 {
-            let b = follower.poll_batch().unwrap();
+            let b = poll_counted(follower);
             assert!(!b.wait_for_more, "a final drain must never wait for more");
-            assert!(
-                b.chunks.iter().map(Bytes::len).sum::<usize>() <= 2 * BATCH_BYTES,
-                "one poll emitted more than a bounded batch"
-            );
             out.extend(b.chunks.concat());
             if b.done {
                 return (String::from_utf8(out).unwrap(), polls);
             }
         }
         panic!("final drain never reported done");
+    }
+
+    /// Poll a *live* follower until it is caught up (two consecutive waiting polls that
+    /// emitted nothing), returning everything it emitted.
+    fn drain_live(follower: &mut LogFollower) -> String {
+        let mut out = Vec::new();
+        let mut idle = 0;
+        for _ in 0..512 {
+            let b = poll_counted(follower);
+            assert!(!b.done, "a live follower must not finish");
+            if b.wait_for_more && b.chunks.is_empty() {
+                idle += 1;
+                if idle == 2 {
+                    return String::from_utf8(out).unwrap();
+                }
+            } else {
+                idle = 0;
+            }
+            out.extend(b.chunks.concat());
+        }
+        panic!("live follower never caught up");
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    /// Truncate and rewrite `path` in place (same inode), as copytruncate does.
+    fn rewrite_in_place(path: &Path, bytes: &[u8]) {
+        let ino = std::fs::metadata(path).unwrap().ino();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().ino(),
+            ino,
+            "must be in place"
+        );
+    }
+
+    /// `n` CRI records `<tag>-<i>` of at least `bytes` raw bytes in total: the raw file
+    /// content and what a follower emits for it.
+    fn cri_lines(stamp: &str, tag: &str, bytes: usize) -> (String, String) {
+        let (mut raw, mut emitted) = (String::new(), String::new());
+        let mut i = 0usize;
+        while raw.len() < bytes {
+            let line = format!("{tag}-{i:07}\n");
+            raw.push_str(stamp);
+            raw.push_str(" stdout F ");
+            raw.push_str(&line);
+            emitted.push_str(&line);
+            i += 1;
+        }
+        (raw, emitted)
     }
 
     /// When the followed attempt ends right after a final CRI rotation (EOF on the old
@@ -3612,10 +4160,9 @@ mod tests {
         }
     }
 
-    /// Termination bound: if something keeps replacing an ended attempt's log file with a
-    /// fresh empty inode before every poll, the final drain stops after
-    /// [`FINAL_DRAIN_MAX_IDLE_POLLS`] byte-less polls instead of chasing it forever, while
-    /// an ordinary switch to an *empty* replacement finishes on the very next poll.
+    /// P2 (termination bound): the final drain owes exactly what its one snapshot
+    /// recorded. A path that keeps being replaced with a fresh, non-empty file before every
+    /// poll is not chased: the stream ends on the snapshot's generations.
     #[test]
     fn final_drain_is_bounded_when_the_log_file_keeps_being_replaced() {
         let (_dir, root, cdir) =
@@ -3624,34 +4171,754 @@ mod tests {
         let (mut follower, _) = follow_attempt0(&root, "default_spin_1919");
         assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"only\n");
         follower.stop_following();
+        let mut out = String::new();
         let mut polls = 0usize;
         loop {
-            std::fs::rename(&log_path, cdir.join(format!("0.log.{polls}"))).unwrap();
-            std::fs::write(&log_path, b"").unwrap();
+            std::fs::rename(
+                &log_path,
+                cdir.join(format!("0.log.20260101-0000{polls:02}")),
+            )
+            .unwrap();
+            std::fs::write(
+                &log_path,
+                format!("2026-01-01T00:00:02Z stdout F replacement-{polls}\n"),
+            )
+            .unwrap();
             polls += 1;
-            let b = follower.poll_batch().unwrap();
-            assert!(b.chunks.is_empty() && !b.wait_for_more);
+            let b = poll_counted(&mut follower);
+            assert!(!b.wait_for_more);
+            out.push_str(std::str::from_utf8(&b.chunks.concat()).unwrap());
             if b.done {
                 break;
             }
             assert!(
-                polls < 32,
-                "final drain never gave up on a perpetually replaced file"
+                polls < 8,
+                "final drain kept chasing a perpetually replaced file"
             );
         }
-        assert_eq!(polls, usize::from(FINAL_DRAIN_MAX_IDLE_POLLS));
+        assert_eq!(
+            out, "replacement-0\n",
+            "only the generations present at the snapshot are owed"
+        );
+        assert_eq!(polls, 1, "the snapshot's generations fit in one poll");
 
-        // One real rotation to an empty replacement: switch, then stable EOF, then done.
+        // One real rotation to an empty replacement finishes in the same poll too.
         let (_dir2, root2, cdir2) = final_drain_fixture(
             "default_empty_2020",
             b"2026-01-01T00:00:01Z stdout F only\n",
         );
         let (mut f2, _) = follow_attempt0(&root2, "default_empty_2020");
         assert_eq!(f2.poll_batch().unwrap().chunks.concat(), b"only\n");
-        std::fs::rename(cdir2.join("0.log"), cdir2.join("0.log.1")).unwrap();
+        std::fs::rename(cdir2.join("0.log"), cdir2.join("0.log.20260101-000001")).unwrap();
         std::fs::write(cdir2.join("0.log"), b"").unwrap();
         f2.stop_following();
         let (drained, polls) = drain_to_done(&mut f2);
-        assert_eq!((drained.as_str(), polls), ("", 2));
+        assert_eq!((drained.as_str(), polls), ("", 1));
+    }
+
+    /// P2 (termination bound): a container reported gone that keeps writing. Every poll of
+    /// the final drain finds the file written underneath it (the hook appends between the
+    /// prefix check and the read), so no poll can validate a stable view. After
+    /// [`FINAL_DRAIN_MAX_UNSTABLE_POLLS`] such polls the drain reads on regardless and ends
+    /// at the snapshot's end offset: everything on disk at the snapshot exactly once,
+    /// nothing written later, in a bounded number of polls.
+    #[test]
+    fn final_drain_ends_at_the_snapshot_when_the_container_keeps_writing() {
+        let (raw, want) = cri_lines("2026-01-01T00:00:01Z", "kept", BATCH_BYTES / 2);
+        let (_dir, root, cdir) = final_drain_fixture("default_busy_2121", b"");
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_busy_2121");
+        assert!(follower.poll_batch().unwrap().wait_for_more);
+        append(&log_path, raw.as_bytes());
+
+        let writer_path = log_path.clone();
+        let mut late = 0usize;
+        follower.set_test_hook(move |point| {
+            if point == TestPoint::AfterPrefixCheck {
+                append(
+                    &writer_path,
+                    format!("2026-01-01T00:00:09Z stdout F late-{late}\n").as_bytes(),
+                );
+                late += 1;
+            }
+        });
+        follower.stop_following();
+        let (drained, polls) = drain_to_done(&mut follower);
+        assert!(
+            drained == want,
+            "exactly the snapshot's bytes: got {} lines, want {}; tail {:?}",
+            drained.lines().count(),
+            want.lines().count(),
+            &drained[drained.len().saturating_sub(80)..]
+        );
+        assert!(
+            polls <= usize::from(FINAL_DRAIN_MAX_UNSTABLE_POLLS) + 2,
+            "a writer that never stops kept the final drain open for {polls} polls"
+        );
+    }
+
+    /// P2 (termination bound): something rewrites the ended attempt's file in place during
+    /// every single step of the final drain. Rewinds and unstable polls are both capped,
+    /// so the stream still ends after a bounded number of bounded polls.
+    #[test]
+    fn final_drain_terminates_when_the_file_is_rewritten_during_every_step() {
+        let (_dir, root, cdir) = final_drain_fixture(
+            "default_chaos_2222",
+            b"2026-01-01T00:00:01Z stdout F seed\n",
+        );
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_chaos_2222");
+        assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"seed\n");
+        let mut round = 0usize;
+        follower.set_test_hook(move |point| {
+            if point == TestPoint::AfterPrefixCheck {
+                let tag = format!("chaos{round}");
+                let (raw, _) = cri_lines("2026-01-01T00:00:02Z", &tag, 600 + 97 * (round % 5));
+                rewrite_in_place(&log_path, raw.as_bytes());
+                round += 1;
+            }
+        });
+        follower.stop_following();
+        let (_, polls) = drain_to_done(&mut follower);
+        let bound =
+            usize::from(FINAL_DRAIN_MAX_UNSTABLE_POLLS) + usize::from(FINAL_DRAIN_MAX_REWINDS) + 2;
+        assert!(
+            polls <= bound,
+            "final drain took {polls} polls (bound {bound})"
+        );
+    }
+
+    /// R5 finding 1 (P0): a rotation that is rolled back must not replay the old log.
+    ///
+    /// The follower is caught up on inode `A`. kubelet renames `A` away and a replacement
+    /// `B` appears at the path; the follower's path stat sees `B`. Before the follower
+    /// opens the path, kubelet restores `A` over it (`rotateLatestLog` renames the file
+    /// back when `ReopenContainerLog` fails). The descriptor the follower then opens is
+    /// `A` itself: it must keep its cursor, not restart at offset 0. Injected exactly
+    /// between the stat and the open, for a running attempt and for the final drain.
+    #[test]
+    fn rotation_rolled_back_between_stat_and_open_keeps_the_cursor() {
+        for finishing in [false, true] {
+            let (_dir, root, cdir) = final_drain_fixture(
+                "default_rollback_2323",
+                b"2026-01-01T00:00:01Z stdout F a-0\n2026-01-01T00:00:01Z stdout F a-1\n",
+            );
+            let log_path = cdir.join("0.log");
+            let rotated = cdir.join("0.log.20260101-000001");
+            let (mut follower, _) = follow_attempt0(&root, "default_rollback_2323");
+            let b1 = follower.poll_batch().unwrap();
+            assert_eq!(b1.chunks.concat(), b"a-0\na-1\n");
+            assert!(b1.wait_for_more);
+
+            // Rotation starts: `A` renamed away, replacement `B` at the path.
+            std::fs::rename(&log_path, &rotated).unwrap();
+            std::fs::write(&log_path, b"").unwrap();
+
+            let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (hook_fired, hook_log, hook_rotated) =
+                (Arc::clone(&fired), log_path.clone(), rotated.clone());
+            follower.set_test_hook(move |point| {
+                if point == TestPoint::BeforeOpenNext
+                    && hook_fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                {
+                    // Reopen failed: kubelet renames the rotated log back over the path.
+                    std::fs::rename(&hook_rotated, &hook_log).unwrap();
+                    append(&hook_log, b"2026-01-01T00:00:02Z stdout F after-rollback\n");
+                }
+            });
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert!(
+                fired.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "finishing={finishing}: the rollback was never injected"
+            );
+            assert_eq!(
+                out, "after-rollback\n",
+                "finishing={finishing}: a rolled-back rotation replayed the old log"
+            );
+        }
+    }
+
+    /// R5 finding 1, the check the review asked for in isolation: the path names `B` both
+    /// times the directory is listed, but in between (exactly while the follower opens
+    /// it) the path briefly names `A` again. Only the opened descriptor's own `(dev, ino)`
+    /// tells that the file in hand is the one already held; two listings that agree do
+    /// not. The follower must not adopt `A` as its successor and replay it.
+    #[test]
+    fn successor_is_accepted_by_the_opened_descriptor_identity_not_by_the_listing() {
+        for finishing in [false, true] {
+            let (_dir, root, cdir) = final_drain_fixture(
+                "default_rollback_2525",
+                b"2026-01-01T00:00:01Z stdout F a-0\n2026-01-01T00:00:01Z stdout F a-1\n",
+            );
+            let log_path = cdir.join("0.log");
+            let rotated = cdir.join("0.log.20260101-000001");
+            // Not a generation name: keeps `B` alive while `A` sits at the path.
+            let parked = cdir.join("parked-replacement");
+            let (mut follower, _) = follow_attempt0(&root, "default_rollback_2525");
+            assert_eq!(
+                follower.poll_batch().unwrap().chunks.concat(),
+                b"a-0\na-1\n"
+            );
+
+            std::fs::rename(&log_path, &rotated).unwrap();
+            std::fs::write(&log_path, b"2026-01-01T00:00:02Z stdout F b-0\n").unwrap();
+
+            let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (hook_fired, hook_log, hook_rotated) =
+                (Arc::clone(&fired), log_path.clone(), rotated.clone());
+            follower.set_test_hook(move |point| {
+                let step = hook_fired.load(std::sync::atomic::Ordering::SeqCst);
+                if point == TestPoint::BeforeOpenNext && step == 0 {
+                    // Listed and statted as `B`; now `A` is back at the path.
+                    std::fs::rename(&hook_log, &parked).unwrap();
+                    std::fs::rename(&hook_rotated, &hook_log).unwrap();
+                    hook_fired.store(1, std::sync::atomic::Ordering::SeqCst);
+                } else if point == TestPoint::AfterOpenNext && step == 1 {
+                    // Opened (`A`); the second listing sees `B` at the path again.
+                    std::fs::rename(&hook_log, &hook_rotated).unwrap();
+                    std::fs::rename(&parked, &hook_log).unwrap();
+                    hook_fired.store(2, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert_eq!(
+                fired.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "finishing={finishing}: the two swaps were never injected"
+            );
+            assert_eq!(
+                out, "b-0\n",
+                "finishing={finishing}: a descriptor of the held log was adopted as its successor"
+            );
+        }
+    }
+
+    /// R5 finding 1, second interleaving: the follower already switched to the
+    /// replacement `B` when kubelet restores `A` over the path. `A` is the generation it
+    /// read before `B` and still holds pinned: it resumes `A` at its cursor.
+    #[test]
+    fn rotation_rolled_back_after_the_switch_resumes_the_previous_generation() {
+        for finishing in [false, true] {
+            let (_dir, root, cdir) = final_drain_fixture(
+                "default_rollback_2424",
+                b"2026-01-01T00:00:01Z stdout F a-0\n",
+            );
+            let log_path = cdir.join("0.log");
+            let rotated = cdir.join("0.log.20260101-000001");
+            let (mut follower, _) = follow_attempt0(&root, "default_rollback_2424");
+            assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"a-0\n");
+
+            std::fs::rename(&log_path, &rotated).unwrap();
+            std::fs::write(&log_path, b"2026-01-01T00:00:02Z stdout F b-0\n").unwrap();
+            assert_eq!(drain_live(&mut follower), "b-0\n");
+
+            // Rollback: `A` renamed back over the path (unlinking `B`), then appended to.
+            std::fs::rename(&rotated, &log_path).unwrap();
+            append(&log_path, b"2026-01-01T00:00:03Z stdout F a-late\n");
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert_eq!(
+                out, "a-late\n",
+                "finishing={finishing}: the restored generation was replayed from offset 0"
+            );
+        }
+    }
+
+    /// How kubelet's second rotation leaves the first rotated generation (`A`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OldGeneration {
+        /// Still present under its timestamp name (not what kubelet does, but legal).
+        Retained,
+        /// Compressed: `.gz` written, plain file removed (kubelet's `compressLog`).
+        Compressed,
+        /// Removed as an excess file (kubelet's `removeExcessLogs`).
+        Removed,
+    }
+
+    /// R5 finding 2 (P0): two completed rotations between two looks at the log.
+    ///
+    /// The follower is caught up on `A` (and, say, blocked on a slow client). The attempt
+    /// rotates twice: `A` -> `B` -> `C`. `B` is still on disk under its timestamp name and
+    /// `C` is the current `0.log`. Every complete line of `A`'s tail, `B` and `C` must be
+    /// delivered once, in rotation order, whether the attempt is still running or was
+    /// then superseded by attempt 1, and however kubelet left `A` behind.
+    #[test]
+    fn two_rotations_deliver_every_retained_generation_in_order() {
+        for finishing in [false, true] {
+            for old in [
+                OldGeneration::Retained,
+                OldGeneration::Compressed,
+                OldGeneration::Removed,
+            ] {
+                let (_dir, root, cdir) =
+                    final_drain_fixture("default_abc_2525", b"2026-01-01T00:00:01Z stdout F a-0\n");
+                let log_path = cdir.join("0.log");
+                let (mut follower, _) = follow_attempt0(&root, "default_abc_2525");
+                let b1 = follower.poll_batch().unwrap();
+                assert_eq!(b1.chunks.concat(), b"a-0\n");
+                assert!(b1.wait_for_more);
+
+                // Rotation 1: A -> 0.log.<t1> (the runtime flushes one more line into it),
+                // B becomes 0.log.
+                let a_rotated = cdir.join("0.log.20260101-000001");
+                std::fs::rename(&log_path, &a_rotated).unwrap();
+                append(&a_rotated, b"2026-01-01T00:00:02Z stdout F a-tail\n");
+                std::fs::write(
+                    &log_path,
+                    b"2026-01-01T00:00:03Z stdout F b-0\n2026-01-01T00:00:03Z stdout F b-1\n",
+                )
+                .unwrap();
+                // Rotation 2: kubelet first deals with A, then B -> 0.log.<t2>, C = 0.log.
+                match old {
+                    OldGeneration::Retained => {}
+                    OldGeneration::Compressed => {
+                        std::fs::write(cdir.join("0.log.20260101-000001.gz"), b"\x1f\x8b gz")
+                            .unwrap();
+                        std::fs::remove_file(&a_rotated).unwrap();
+                    }
+                    OldGeneration::Removed => std::fs::remove_file(&a_rotated).unwrap(),
+                }
+                std::fs::rename(&log_path, cdir.join("0.log.20260101-000002")).unwrap();
+                std::fs::write(&log_path, b"2026-01-01T00:00:04Z stdout F c-0\n").unwrap();
+
+                let out = if finishing {
+                    // Attempt 1 starts: the follower of attempt 0 is superseded.
+                    std::fs::write(
+                        cdir.join("1.log"),
+                        b"2026-01-01T00:00:05Z stdout F new-attempt\n",
+                    )
+                    .unwrap();
+                    follower.stop_following();
+                    drain_to_done(&mut follower).0
+                } else {
+                    drain_live(&mut follower)
+                };
+                assert_eq!(
+                    out, "a-tail\nb-0\nb-1\nc-0\n",
+                    "finishing={finishing} old={old:?}: every retained generation, in order"
+                );
+            }
+        }
+    }
+
+    /// R5 finding 2: generations that can no longer be read are skipped without error,
+    /// and only kubelet's own rotated names are ever treated as generations.
+    ///
+    /// `A` (held) was removed, `B` exists only as `.gz`, `C` is retained and `D` is the
+    /// current file. Also present: a compression temp file, a plain file whose `.gz`
+    /// already exists (leftover of an interrupted compression), a logrotate-style
+    /// `0.log.1`, a symlink with a rotated name, and another attempt's rotated file. The
+    /// stream is `A`'s tail, `C`, `D`: `B`'s lines are not recoverable (kubelet's own
+    /// follower would not read `C` either, it reopens only `0.log`).
+    #[test]
+    fn compressed_removed_and_foreign_siblings_are_skipped_without_error() {
+        for finishing in [false, true] {
+            let (dir, root, cdir) =
+                final_drain_fixture("default_skip_2626", b"2026-01-01T00:00:01Z stdout F a-0\n");
+            let log_path = cdir.join("0.log");
+            let (mut follower, _) = follow_attempt0(&root, "default_skip_2626");
+            assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"a-0\n");
+
+            append(&log_path, b"2026-01-01T00:00:02Z stdout F a-tail\n");
+            std::fs::remove_file(&log_path).unwrap(); // A: removed, still held open
+            let line = |text: &str| format!("2026-01-01T00:00:03Z stdout F {text}\n");
+            std::fs::write(cdir.join("0.log.20260101-000002.gz"), b"\x1f\x8b B").unwrap();
+            std::fs::write(cdir.join("0.log.20260101-000003"), line("c-0")).unwrap();
+            std::fs::write(&log_path, line("d-0")).unwrap();
+            // Never generations:
+            std::fs::write(cdir.join("0.log.20260101-000002.tmp"), line("tmp")).unwrap();
+            std::fs::write(cdir.join("0.log.20260101-000000"), line("stale-plain")).unwrap();
+            std::fs::write(cdir.join("0.log.20260101-000000.gz"), b"\x1f\x8b").unwrap();
+            std::fs::write(cdir.join("0.log.1"), line("logrotate-style")).unwrap();
+            std::fs::write(cdir.join("1.log.20260101-000009"), line("other-attempt")).unwrap();
+            let outside = dir.path().join("outside.log");
+            std::fs::write(&outside, line("outside-the-directory")).unwrap();
+            std::os::unix::fs::symlink(&outside, cdir.join("0.log.20260101-000004")).unwrap();
+
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert_eq!(out, "a-tail\nc-0\nd-0\n", "finishing={finishing}");
+        }
+    }
+
+    /// R5 finding 3 (P1): copytruncate must not drop a CRI partial that was already
+    /// consumed. The follower buffered `stdout P prefix-`; the same inode is truncated;
+    /// the runtime continues the logical line with `stdout F suffix`. The client gets
+    /// `prefix-suffix`, for a running attempt and in the final drain. If the file stays
+    /// empty, the pending partial is flushed when the stream ends.
+    #[test]
+    fn copytruncate_preserves_an_already_consumed_cri_partial() {
+        let partial = "2026-01-01T00:00:01Z stdout P prefix-\n";
+        let full = "2026-01-01T00:00:02Z stdout F suffix\n";
+        // Unrelated stream: its own partial must survive the rewind too.
+        let err_partial = "2026-01-01T00:00:01Z stderr P err-\n";
+        let cases: [(&str, bool, String, &str); 4] = [
+            (
+                "live continuation",
+                false,
+                full.to_owned(),
+                "prefix-suffix\n",
+            ),
+            (
+                "final continuation",
+                true,
+                full.to_owned(),
+                "prefix-suffix\nerr-\n",
+            ),
+            ("final, emptied", true, String::new(), "prefix-\nerr-\n"),
+            (
+                "final, continuation without newline",
+                true,
+                full.trim_end().to_owned(),
+                "prefix-suffix\nerr-\n",
+            ),
+        ];
+        for (label, finishing, rewritten, want) in cases {
+            let (_dir, root, cdir) = final_drain_fixture(
+                "default_ctpartial_2727",
+                format!("{partial}{err_partial}").as_bytes(),
+            );
+            let log_path = cdir.join("0.log");
+            let (mut follower, _) = follow_attempt0(&root, "default_ctpartial_2727");
+            // The partials are consumed and buffered before the truncation.
+            let b1 = follower.poll_batch().unwrap();
+            assert!(b1.chunks.is_empty() && b1.wait_for_more, "{label}");
+
+            rewrite_in_place(&log_path, rewritten.as_bytes());
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert_eq!(out, want, "{label}");
+        }
+    }
+
+    /// R5 finding 4 (P1), the reviewer's ordering: a rewrite that lands inside the final
+    /// poll, between the prefix check and the read.
+    ///
+    /// The follower consumed `A`. The final poll's check still sees `A`; then the file
+    /// becomes `B + C` (same inode, `B` as long as `A`). Reading on from the stale offset
+    /// would yield `C`, and the later divergence check would append `B + C` to a batch
+    /// that already holds `C` (`A, C, B, C`). Nothing staged by a poll may be published
+    /// until that poll's view is known consistent: the stream is `A, B, C`.
+    ///
+    /// Both shapes: nothing unread at the check, and an unread record `D` at the check
+    /// (so a read at the stale offset really happens).
+    #[test]
+    fn final_drain_rewrite_between_check_and_read_publishes_nothing_stale() {
+        let a = "2026-01-01T00:00:01Z stdout F AAAA-1111\n";
+        let b = "2026-01-01T00:00:02Z stdout F BBBB-2222\n";
+        let c = "2026-01-01T00:00:03Z stdout F CCCC-3333\n";
+        let d = "2026-01-01T00:00:01Z stdout F DDDD-4444-unread-when-checked\n";
+        assert_eq!(a.len(), b.len());
+        for unread_at_check in [false, true] {
+            let (_dir, root, cdir) = final_drain_fixture("default_race_2828", a.as_bytes());
+            let log_path = cdir.join("0.log");
+            let (mut follower, _) = follow_attempt0(&root, "default_race_2828");
+            let b1 = follower.poll_batch().unwrap();
+            assert_eq!(b1.chunks.concat(), b"AAAA-1111\n");
+            assert!(b1.wait_for_more);
+            if unread_at_check {
+                append(&log_path, d.as_bytes());
+            }
+
+            let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (hook_fired, hook_log) = (Arc::clone(&fired), log_path.clone());
+            let rewritten = format!("{b}{c}");
+            follower.set_test_hook(move |point| {
+                if point == TestPoint::AfterPrefixCheck
+                    && hook_fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                {
+                    rewrite_in_place(&hook_log, rewritten.as_bytes());
+                }
+            });
+            follower.stop_following();
+            let (drained, polls) = drain_to_done(&mut follower);
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+            assert_eq!(
+                drained, "BBBB-2222\nCCCC-3333\n",
+                "unread_at_check={unread_at_check}: the rewritten file exactly once, in order"
+            );
+            assert!(
+                polls <= 3,
+                "unread_at_check={unread_at_check}: {polls} polls"
+            );
+        }
+    }
+
+    /// R5 finding 4 (P1), related case: the rewrite keeps the first and last 64 consumed
+    /// bytes *and* the file grows, so the sampled ends match and the length check sees an
+    /// append. The final drain re-verifies the whole consumed prefix whenever the file's
+    /// view changed, so the changed record in the middle is not silently omitted.
+    #[test]
+    fn final_drain_verifies_the_prefix_even_when_the_ends_match_and_the_file_grew() {
+        use std::os::unix::fs::FileExt;
+
+        let head = format!("2026-01-01T00:00:01Z stdout F HEAD-{}\n", "H".repeat(90));
+        let mid_v1 = format!("2026-01-01T00:00:02Z stdout F MID1-{}\n", "A".repeat(400));
+        let mid_v2 = format!("2026-01-01T00:00:02Z stdout F MID2-{}\n", "B".repeat(400));
+        let tail = format!("2026-01-01T00:00:03Z stdout F TAIL-{}\n", "T".repeat(90));
+        let grown = "2026-01-01T00:00:04Z stdout F GROWN\n";
+        assert_eq!(mid_v1.len(), mid_v2.len());
+        let (_dir, root, cdir) = final_drain_fixture(
+            "default_midgrow_2929",
+            format!("{head}{mid_v1}{tail}").as_bytes(),
+        );
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_midgrow_2929");
+        let b1 = follower.poll_batch().unwrap();
+        assert!(b1.wait_for_more);
+        assert!(
+            String::from_utf8(b1.chunks.concat())
+                .unwrap()
+                .contains("MID1-")
+        );
+
+        // Rewrite only the middle record in place and append: head and tail fingerprints
+        // of the consumed prefix are untouched and the file is longer.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap();
+        f.write_at(mid_v2.as_bytes(), head.len() as u64).unwrap();
+        drop(f);
+        append(&log_path, grown.as_bytes());
+
+        follower.stop_following();
+        let (drained, _) = drain_to_done(&mut follower);
+        let mut want = String::new();
+        for raw_line in format!("{head}{mid_v2}{tail}{grown}").lines() {
+            want.push_str(raw_line.splitn(4, ' ').nth(3).unwrap());
+            want.push('\n');
+        }
+        assert_eq!(
+            drained, want,
+            "the rewritten file exactly once: the changed middle record must not be omitted"
+        );
+    }
+
+    /// R5 finding 4 (P1), the staged bytes themselves: an unread record `LATE` is on disk
+    /// when the final drain validates the consumed prefix, and between that check and the
+    /// read the *middle* of the consumed prefix is rewritten in place. The sampled ends
+    /// still match after the read, so only comparing the file's view before and after the
+    /// read tells that `LATE` was staged against a prefix that is no longer the validated
+    /// one. It must not be published on its own ahead of the rewritten file.
+    #[test]
+    fn final_drain_discards_staged_bytes_when_the_prefix_changed_during_the_read() {
+        use std::os::unix::fs::FileExt;
+
+        let head = format!("2026-01-01T00:00:01Z stdout F HEAD-{}\n", "H".repeat(90));
+        let mid_v1 = format!("2026-01-01T00:00:02Z stdout F MID1-{}\n", "A".repeat(400));
+        let mid_v2 = format!("2026-01-01T00:00:02Z stdout F MID2-{}\n", "B".repeat(400));
+        let tail = format!("2026-01-01T00:00:03Z stdout F TAIL-{}\n", "T".repeat(90));
+        let late = "2026-01-01T00:00:04Z stdout F LATE\n";
+        assert_eq!(mid_v1.len(), mid_v2.len());
+        let (_dir, root, cdir) = final_drain_fixture(
+            "default_midrace_2930",
+            format!("{head}{mid_v1}{tail}").as_bytes(),
+        );
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_midrace_2930");
+        let b1 = follower.poll_batch().unwrap();
+        assert!(b1.wait_for_more);
+        assert!(
+            String::from_utf8(b1.chunks.concat())
+                .unwrap()
+                .contains("MID1-")
+        );
+        append(&log_path, late.as_bytes());
+
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (hook_fired, hook_log, hook_mid, hook_at) = (
+            Arc::clone(&fired),
+            log_path.clone(),
+            mid_v2.clone(),
+            head.len() as u64,
+        );
+        follower.set_test_hook(move |point| {
+            if point == TestPoint::AfterPrefixCheck
+                && hook_fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&hook_log)
+                    .unwrap();
+                f.write_at(hook_mid.as_bytes(), hook_at).unwrap();
+            }
+        });
+        follower.stop_following();
+        let (drained, _) = drain_to_done(&mut follower);
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let mut want = String::new();
+        for raw_line in format!("{head}{mid_v2}{tail}{late}").lines() {
+            want.push_str(raw_line.splitn(4, ' ').nth(3).unwrap());
+            want.push('\n');
+        }
+        assert_eq!(
+            drained, want,
+            "the rewritten file exactly once, in order: nothing staged before the rewrite \
+             may be published"
+        );
+    }
+
+    /// R5 finding 5 (P1): one poll, one raw-read budget, across every generation.
+    ///
+    /// The old inode holds ~60 KiB of unread records that `sinceTime` excludes (so reading
+    /// them emits nothing), and the rotated replacement holds more than a batch. Counting
+    /// *output* would let one poll read both; every poll's raw-read delta is asserted
+    /// here (`poll_counted`), for a running attempt and in the final drain.
+    #[test]
+    fn one_poll_reads_at_most_one_batch_across_generations() {
+        for finishing in [false, true] {
+            let (_dir, root, cdir) = final_drain_fixture(
+                "default_budget_3030",
+                b"2026-01-01T00:00:01Z stdout F excluded-first\n",
+            );
+            let log_path = cdir.join("0.log");
+            let target = ConfinedLogTarget::cri(
+                root.clone(),
+                "default_budget_3030".into(),
+                "app".into(),
+                "0.log".into(),
+            )
+            .unwrap();
+            let (mut follower, initial) = LogFollower::open_confined(
+                target,
+                LogOptions {
+                    follow: true,
+                    since_time: Timestamp::parse_rfc3339("2026-01-01T00:00:10Z"),
+                    ..LogOptions::default()
+                },
+                Timestamp::now(),
+            )
+            .unwrap();
+            assert!(initial.is_empty());
+            let b1 = poll_counted(&mut follower);
+            assert!(b1.chunks.is_empty() && b1.wait_for_more);
+
+            let (excluded, _) = cri_lines("2026-01-01T00:00:02Z", "excluded", 60 * 1024);
+            let (replacement, want) =
+                cri_lines("2026-01-01T00:00:20Z", "kept", 2 * BATCH_BYTES + 4321);
+            let rotated = cdir.join("0.log.20260101-000001");
+            std::fs::rename(&log_path, &rotated).unwrap();
+            append(&rotated, excluded.as_bytes());
+            std::fs::write(&log_path, &replacement).unwrap();
+
+            let read_before = follower.total_bytes_read();
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert!(
+                out == want,
+                "finishing={finishing}: got {} lines, want {}",
+                out.lines().count(),
+                want.lines().count()
+            );
+            // Nothing is read twice either: the old tail, the replacement, one small
+            // prefix digest and the fingerprint probes.
+            let read = follower.total_bytes_read() - read_before;
+            let payload = (excluded.len() + replacement.len()) as u64;
+            assert!(
+                read <= payload + 8 * 1024,
+                "finishing={finishing}: read {read} bytes for a {payload}-byte payload"
+            );
+        }
+    }
+
+    /// R5 finding 5 (P1): the full-prefix digest is incremental.
+    ///
+    /// A timestamp change at equal-length EOF (a `touch`, or the `ctime` change of the
+    /// rename that rotates the file) makes the follower re-verify the whole consumed
+    /// prefix. That used to be one unbounded `pread` loop inside a single poll; now every
+    /// poll stays within [`BATCH_BYTES`], the digest resumes across polls, and it still
+    /// catches a middle-of-file rewrite afterwards.
+    #[test]
+    fn prefix_digest_is_bounded_per_poll_and_resumable() {
+        use std::os::unix::fs::FileExt;
+
+        let (raw, want) = cri_lines("2026-01-01T00:00:01Z", "big", 5 * BATCH_BYTES + 999);
+        let (_dir, root, cdir) = final_drain_fixture("default_digest_3131", raw.as_bytes());
+        let log_path = cdir.join("0.log");
+        let (mut follower, _) = follow_attempt0(&root, "default_digest_3131");
+        assert!(drain_live(&mut follower) == want);
+        let prefix = raw.len() as u64;
+
+        // 1. Equal length, new mtime: verified over several bounded polls, no output.
+        std::fs::File::options()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let read_before = follower.total_bytes_read();
+        let mut polls = 0usize;
+        loop {
+            let b = poll_counted(&mut follower);
+            assert!(b.chunks.is_empty() && !b.done);
+            polls += 1;
+            if b.wait_for_more {
+                break;
+            }
+            assert!(polls < 32, "prefix digest never completed");
+        }
+        let read = follower.total_bytes_read() - read_before;
+        assert!(
+            polls >= 5,
+            "a {prefix}-byte prefix was verified in {polls} poll(s)"
+        );
+        assert!(
+            (prefix..=prefix + 16 * 1024).contains(&read),
+            "the digest read {read} bytes for a {prefix}-byte prefix"
+        );
+        // Verified: an idle poll costs only the fingerprint probe again.
+        let idle_before = follower.total_bytes_read();
+        assert!(poll_counted(&mut follower).wait_for_more);
+        assert!(follower.total_bytes_read() - idle_before <= 2 * FINGERPRINT_LEN as u64);
+
+        // 2. A same-length rewrite in the middle (ends untouched) is still detected by
+        //    the incremental digest, and the rewritten file is then re-read in batches.
+        let needle = "big-0002000";
+        let at = raw.find(needle).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap();
+        f.write_at(b"BIG", at as u64).unwrap();
+        drop(f);
+        let reread = drain_live(&mut follower);
+        assert!(
+            reread == want.replace(needle, "BIG-0002000"),
+            "middle rewrite not re-emitted exactly once ({} lines)",
+            reread.lines().count()
+        );
+
+        // 3. Rotation: the rename only changes the old inode's ctime. Verifying its
+        //    prefix and switching to the replacement stays within the budget per poll.
+        std::fs::rename(&log_path, cdir.join("0.log.20260101-000001")).unwrap();
+        std::fs::write(&log_path, b"2026-01-01T00:00:09Z stdout F after-rotate\n").unwrap();
+        assert_eq!(drain_live(&mut follower), "after-rotate\n");
     }
 }

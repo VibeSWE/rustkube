@@ -44,7 +44,9 @@ Exit criteria exercised (all through `kubectl <plugin>` dispatch):
      every decoy denied) by a live SubjectAccessReview. An external
      `--reference-kubeconfig` only ever receives GET/LIST fixture checks: who-can is never
      run against it (its permission check POSTs a SelfSubjectAccessReview), which the gate
-     proves from the HTTP methods the server actually received.
+     proves from the HTTP methods the server actually received. Those checks compare
+     content, not names: each pre-seeded Role/ClusterRole must carry the fixture's `rules`
+     and each binding its `roleRef` and `subjects`.
   7. `kubectl view-secret`: single key, `--all`, sole-key auto-select, stringData,
      multi-line values, missing secret/key errors, all equal to live decoded data.
   8. `kubectl stern deployment/<name>`: watch + follow across two pods, a container
@@ -105,6 +107,15 @@ NODE_NAME = "worker-1"
 PAUSE_IMAGE = "registry.k8s.io/pause:3.10.1"
 PLUGIN_ORDER = ("ctx", "ns", "tree", "neat", "who-can", "view-secret", "stern")
 RBAC_GROUP = "rbac.authorization.k8s.io"
+# kubectl resource name of each kind in `Gate._rbac_fixture_objects`.
+RBAC_FIXTURE_RESOURCES = {
+    "Namespace": "namespace",
+    "ServiceAccount": "serviceaccount",
+    "Role": "role",
+    "RoleBinding": "rolebinding",
+    "ClusterRole": "clusterrole",
+    "ClusterRoleBinding": "clusterrolebinding",
+}
 
 
 def expect(cond: object, msg: object = "assertion failed") -> None:
@@ -321,6 +332,9 @@ def self_test() -> int:
     # R3 P1-5 / R4 P1-6: --reference-kubeconfig MUST be strictly read-only (only HTTP GETs reach it,
     # the who-can plugin is never run against it), and --live-reference honours the sandbox guard.
     _self_test_reference_kubeconfig_readonly()
+    # R5 P1-6: ... and its fixtures are verified by content (rules, roleRef, subjects): a
+    # same-name RoleBinding with another subject, or a Role with another rule, MUST fail.
+    _self_test_reference_fixture_content()
     _self_test_live_reference_requires_sandbox()
     # P2-2: HarnessServer.__exit__ MUST run _kill() even if Interrupted fires during graceful shutdown.
     _self_test_harness_interrupt_cleanup()
@@ -532,16 +546,27 @@ def _self_test_krew_verify_immune_to_decoy_path() -> None:
 class _RecordingReference:
     """Loopback HTTP server standing in for an external reference API server in
     `--self-test`. It records the method and path of EVERY request it receives, answers the
-    `system:controller:*` RBAC lists from the golden, answers 404 for one configurable
-    resource, and accepts every write (2xx) so a mutation can never hide behind a failure."""
+    `system:controller:*` RBAC lists from the golden, serves the objects in `fixtures` (what
+    this "cluster" was pre-seeded with) as JSON, answers 404 for one configurable resource,
+    and accepts every write (2xx) so a mutation can never hide behind a failure."""
 
     RBAC_LIST = "/apis/rbac.authorization.k8s.io/v1/"
 
-    def __init__(self, controller_rbac: list[dict], *, missing_resource: str | None = None) -> None:
+    def __init__(
+        self,
+        controller_rbac: list[dict],
+        *,
+        missing_resource: str | None = None,
+        fixtures: list[dict] | None = None,
+    ) -> None:
         import http.server
         import threading
 
         self.requests: list[tuple[str, str]] = []
+        seeded = {
+            (o["metadata"].get("namespace") or "_cluster", RBAC_FIXTURE_RESOURCES[o["kind"]], o["metadata"]["name"]): o
+            for o in fixtures or []
+        }
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -561,6 +586,8 @@ class _RecordingReference:
                     body = json.dumps({"items": [o for o in controller_rbac if o["kind"] == kind]}).encode()
                 elif missing_resource is not None and len(parts) >= 2 and parts[-2] == missing_resource:
                     status, body = 404, b'{"reason":"NotFound"}'
+                elif parts[0] == "emulated" and tuple(parts[1:]) in seeded:
+                    body = json.dumps(seeded[tuple(parts[1:])]).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -603,7 +630,8 @@ class _RecordingReference:
 
 def _emulated_reference_kubectl(ref: _RecordingReference, args: tuple[str, ...]) -> tuple[int, str, str] | None:
     """What a kubectl invocation against the reference puts on the wire, as real HTTP
-    requests to the recording server: `get` is a GET; `who-can` first POSTs the
+    requests to the recording server: `get` is a GET whose stdout is the body the server
+    answered (the object as that "cluster" holds it); `who-can` first POSTs the
     SelfSubjectAccessReview of its permission check (proven against the real plugin by the
     live `external-reference-read-only` check); every other command is a write (POST).
     Returns `(rc, stdout, stderr)`, or None when the caller supplies the output."""
@@ -612,10 +640,10 @@ def _emulated_reference_kubectl(ref: _RecordingReference, args: tuple[str, ...])
         return 0, body.decode("utf-8"), ""
     if args[0] == "get":
         ns = args[args.index("-n") + 1] if "-n" in args else "_cluster"
-        status, _ = ref.send("GET", f"/emulated/{ns}/{args[1]}/{args[2]}")
+        status, body = ref.send("GET", f"/emulated/{ns}/{args[1]}/{args[2]}")
         if status == 404:
             return 1, "", f'Error from server (NotFound): {args[1]} "{args[2]}" not found\n'
-        return 0, f"{args[1]}/{args[2]}\n", ""
+        return 0, body.decode("utf-8"), ""
     if args[0] == "who-can":
         ref.send("POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", b"{}")
         ref.send("GET", ref.RBAC_LIST + "clusterrolebindings")
@@ -866,8 +894,10 @@ def _self_test_reference_kubeconfig_readonly() -> None:
         def ref_verbs(recorded: list[tuple[tuple[str, ...], Path | None]]) -> list[str]:
             return [a[0] for a, kc in recorded if kc is not None]
 
+        fixtures = Gate._rbac_fixture_objects("krew-rbac", "krew-rbac-other")
+
         # 1. Pre-seeded external cluster: only GET requests reach it, no plugin runs on it.
-        with _RecordingReference(controller_rbac) as ref:
+        with _RecordingReference(controller_rbac, fixtures=fixtures) as ref:
             gate, recorded = _mock_who_can_gate(tdp, golden, "ok", reference=fake_ref, ref_server=ref)
             detail = gate.test_who_can()
             expect(len(ref.requests) > 20, f"external reference fixtures were not checked: {len(ref.requests)} requests")
@@ -880,7 +910,7 @@ def _self_test_reference_kubeconfig_readonly() -> None:
             expect("read-only --reference-kubeconfig fixtures (GET/LIST only" in detail, f"reference check not reported: {detail!r}")
 
         # 2. A fixture object is missing: clean failure, still GET only.
-        with _RecordingReference(controller_rbac, missing_resource="clusterrolebinding") as ref:
+        with _RecordingReference(controller_rbac, missing_resource="clusterrolebinding", fixtures=fixtures) as ref:
             gate, recorded = _mock_who_can_gate(tdp, golden, "missing", reference=fake_ref, ref_server=ref)
             msg = ""
             try:
@@ -929,6 +959,88 @@ def _self_test_reference_kubeconfig_readonly() -> None:
             rejected = True
         expect(rejected, f"assert_read_only_requests accepted {bad!r}")
     Gate.assert_read_only_requests([("GET", "/api/v1/namespaces/x?timeout=32s", "get")])
+
+
+def _self_test_reference_fixture_content() -> None:
+    """R5 P1-6 regression: the read-only check of an external `--reference-kubeconfig`
+    compares what the fixtures GRANT, not just that objects with their names exist.
+
+    The recording server plays an external cluster whose fixtures were pre-seeded with one
+    deliberate difference that keeps every name intact. Checking with `kubectl get -o name`
+    reported such a cluster as verified. Each case must fail, name the object and the
+    differing field, and still send nothing but GETs. Differences that grant exactly the
+    same access (order of verbs/subjects, defaulted `apiGroup`s, server-added metadata)
+    must be accepted, so the comparison is exact without being brittle."""
+    golden = json.loads(GOLDEN_WHO_CAN_FILE.read_text(encoding="utf-8"))
+    controller_rbac = golden["upstream_controller_rbac"]
+    ns, other = "krew-rbac", "krew-rbac-other"
+
+    def seeded(mutate) -> list[dict]:
+        objs = json.loads(json.dumps(Gate._rbac_fixture_objects(ns, other)))
+        mutate({(o["kind"], o["metadata"].get("namespace", ""), o["metadata"]["name"]): o for o in objs})
+        return objs
+
+    def subject_renamed(by_key: dict) -> None:
+        # The reviewer's case: same RoleBinding name, subject `alice` replaced by `mallory`.
+        by_key[("RoleBinding", ns, "alice-reads")]["subjects"][0]["name"] = "mallory"
+
+    def subject_added(by_key: dict) -> None:
+        by_key[("ClusterRoleBinding", "", "krew-auditor")]["subjects"].append(
+            {"kind": "User", "apiGroup": RBAC_GROUP, "name": "mallory"}
+        )
+
+    def rule_widened(by_key: dict) -> None:
+        by_key[("Role", ns, "pod-reader")]["rules"][0]["verbs"].append("delete")
+
+    def rule_resource_names_dropped(by_key: dict) -> None:
+        del by_key[("Role", ns, "cm-app-config")]["rules"][0]["resourceNames"]
+
+    def role_ref_retargeted(by_key: dict) -> None:
+        by_key[("RoleBinding", ns, "dana-scale")]["roleRef"]["name"] = "krew-secret-admin"
+
+    def sa_subject_other_namespace(by_key: dict) -> None:
+        by_key[("ClusterRoleBinding", "", "krew-bot-secrets")]["subjects"][0]["namespace"] = other
+
+    def equivalent(by_key: dict) -> None:
+        # Same grants, different spelling: none of this may be reported.
+        by_key[("Role", ns, "pod-reader")]["rules"][0]["verbs"].reverse()
+        by_key[("RoleBinding", ns, "alice-reads")]["subjects"].reverse()
+        by_key[("ClusterRoleBinding", "", "krew-bot-secrets")]["subjects"][0]["apiGroup"] = ""
+        for subj in by_key[("RoleBinding", ns, "carol-app-config")]["subjects"]:
+            del subj["apiGroup"]  # a User subject defaults to the rbac.authorization.k8s.io group
+        for obj in by_key.values():
+            obj["metadata"].update({"uid": "0000", "resourceVersion": "7", "creationTimestamp": "2026-01-01T00:00:00Z"})
+
+    negatives = (
+        ("same-name RoleBinding, subject alice -> mallory", subject_renamed, "RoleBinding krew-rbac/alice-reads", "subjects"),
+        ("extra subject on a ClusterRoleBinding", subject_added, "ClusterRoleBinding krew-auditor", "subjects"),
+        ("extra verb in a Role rule", rule_widened, "Role krew-rbac/pod-reader", "rules"),
+        ("resourceNames scope dropped from a rule", rule_resource_names_dropped, "Role krew-rbac/cm-app-config", "rules"),
+        ("roleRef pointing at another role", role_ref_retargeted, "RoleBinding krew-rbac/dana-scale", "roleRef"),
+        ("ServiceAccount subject in another namespace", sa_subject_other_namespace, "ClusterRoleBinding krew-bot-secrets", "subjects"),
+    )
+    with tempfile.TemporaryDirectory(prefix="rk-ref-content-") as td:
+        tdp = Path(td)
+        fake_ref = tdp / "ext-ref.kubeconfig"
+        fake_ref.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+        for label, mutate, where, field in negatives:
+            with _RecordingReference(controller_rbac, fixtures=seeded(mutate)) as ref:
+                gate, _ = _mock_who_can_gate(tdp, golden, "tampered", reference=fake_ref, ref_server=ref)
+                msg = ""
+                try:
+                    gate.test_who_can()
+                except AssertionError as exc:
+                    msg = str(exc)
+                expect(
+                    f"{where} exists but differs from the gate's fixture in ['{field}']" in msg,
+                    f"external reference with {label} was accepted as verified fixtures: {msg[:300]!r}",
+                )
+                expect(ref.methods() == ["GET"], f"{label}: non-GET request sent while verifying: {ref.methods()!r}")
+        with _RecordingReference(controller_rbac, fixtures=seeded(equivalent)) as ref:
+            gate, _ = _mock_who_can_gate(tdp, golden, "equivalent", reference=fake_ref, ref_server=ref)
+            detail = gate.test_who_can()
+            expect("rules, roleRef and subjects compared" in detail, f"content comparison not reported: {detail!r}")
+            expect(ref.methods() == ["GET"], f"non-GET request sent while verifying: {ref.methods()!r}")
 
 
 def _self_test_live_reference_requires_sandbox() -> None:
@@ -2289,32 +2401,73 @@ class Gate:
             kubeconfig=kubeconfig,
         )
 
+    @staticmethod
+    def _rbac_grants(kind: str, obj: dict) -> dict[str, object]:
+        """What an RBAC object grants, in a form where only a real difference in who may do
+        what compares unequal: `rules` of a Role/ClusterRole, `roleRef` and `subjects` of a
+        binding. Order inside a rule's lists, order of rules and of subjects, absent versus
+        empty fields and the server-defaulted subject `apiGroup` do not matter. Empty for
+        kinds that grant nothing by themselves (Namespace, ServiceAccount)."""
+
+        def rule(r: dict) -> tuple:
+            fields = ("apiGroups", "resources", "verbs", "resourceNames", "nonResourceURLs")
+            return tuple((f, tuple(sorted(r.get(f) or []))) for f in fields)
+
+        def subject(s: dict) -> tuple:
+            s_kind = s.get("kind") or ""
+            default_group = "" if s_kind == "ServiceAccount" else RBAC_GROUP
+            return (s_kind, s.get("apiGroup") or default_group, s.get("namespace") or "", s.get("name") or "")
+
+        if kind in ("Role", "ClusterRole"):
+            return {"rules": sorted(rule(r) for r in obj.get("rules") or [])}
+        if kind in ("RoleBinding", "ClusterRoleBinding"):
+            ref = obj.get("roleRef") or {}
+            return {
+                "roleRef": (ref.get("apiGroup") or "", ref.get("kind") or "", ref.get("name") or ""),
+                "subjects": sorted(subject(s) for s in obj.get("subjects") or []),
+            }
+        return {}
+
     def _verify_reference_rbac_readonly(self, ns: str, other: str, *, kubeconfig: Path) -> None:
-        """Strictly read-only check that an external `--reference-kubeconfig` already has
-        the pre-seeded RBAC fixture objects. NEVER runs apply/create/patch/replace/delete."""
-        kind_to_resource = {
-            "Namespace": "namespace",
-            "ServiceAccount": "serviceaccount",
-            "Role": "role",
-            "RoleBinding": "rolebinding",
-            "ClusterRole": "clusterrole",
-            "ClusterRoleBinding": "clusterrolebinding",
-        }
+        """Strictly read-only check that an external `--reference-kubeconfig` already holds
+        the pre-seeded RBAC fixture objects WITH THE FIXTURE'S CONTENT: one `kubectl get -o
+        json` (HTTP GET) per object, then `rules` (Role/ClusterRole) or `roleRef` and
+        `subjects` (bindings) must equal the fixture's (see `_rbac_grants`). A same-name
+        object granting something else is a different cluster state, not a verified
+        fixture. NEVER runs apply/create/patch/replace/delete."""
         for obj in self._rbac_fixture_objects(ns, other):
             kind = obj["kind"]
             meta = obj["metadata"]
             name = meta["name"]
             obj_ns = meta.get("namespace")
-            cmd = ["get", kind_to_resource[kind], name]
+            where = f"{kind} {(obj_ns + '/') if obj_ns else ''}{name}"
+            cmd = ["get", RBAC_FIXTURE_RESOURCES[kind], name]
             if obj_ns:
                 cmd.extend(["-n", obj_ns])
-            cmd.extend(["-o", "name"])
+            cmd.extend(["-o", "json"])
             res = self.kubectl(*cmd, kubeconfig=kubeconfig)
             expect(
                 res.returncode == 0,
-                f"external --reference-kubeconfig is read-only and missing pre-seeded {kind} "
-                f"{(obj_ns + '/') if obj_ns else ''}{name} (pre-seed the fixture objects or pass "
+                f"external --reference-kubeconfig is read-only and missing pre-seeded {where} "
+                f"(pre-seed the fixture objects or pass "
                 f"--live-reference for a disposable local kube-apiserver): {res.stderr.strip()!r}",
+            )
+            want = self._rbac_grants(kind, obj)
+            if not want:
+                continue
+            try:
+                live = json.loads(res.stdout)
+            except ValueError:
+                live = None
+            expect(isinstance(live, dict), f"external --reference-kubeconfig returned no JSON object for {where}: {res.stdout[:200]!r}")
+            got = self._rbac_grants(kind, live)
+            changed = sorted(f for f in want if got.get(f) != want[f])
+            expect(
+                not changed,
+                f"external --reference-kubeconfig {where} exists but differs from the gate's fixture in {changed}: "
+                f"reference={ {f: got.get(f) for f in changed}!r} fixture={ {f: want[f] for f in changed}!r} "
+                "(the reference must hold exactly the fixture RBAC; re-seed it, or pass --live-reference "
+                "for a disposable local kube-apiserver)",
             )
 
     def _verify_reference_controller_rbac(self, golden_objs: list[dict], *, kubeconfig: Path) -> None:
@@ -2380,7 +2533,8 @@ class Gate:
     def _check_external_reference(self, ns: str, other: str, golden: dict, *, kubeconfig: Path) -> None:
         """EVERYTHING this gate sends to an external `--reference-kubeconfig`: `kubectl get`
         (HTTP GET/LIST) of the bootstrapped `system:controller:*` RBAC and of each
-        pre-seeded fixture object. No plugin, no create/apply/patch/replace/delete."""
+        pre-seeded fixture object, whose rules / roleRef / subjects must equal the fixture's.
+        No plugin, no create/apply/patch/replace/delete."""
         self._verify_reference_controller_rbac(golden["upstream_controller_rbac"], kubeconfig=kubeconfig)
         self._verify_reference_rbac_readonly(ns, other, kubeconfig=kubeconfig)
 
@@ -2551,12 +2705,44 @@ class Gate:
                 any(m == "POST" and "/selfsubjectaccessreviews" in t for m, t, _ in control),
                 f"request log did not record who-can's SelfSubjectAccessReview POST: {sorted({(m, t) for m, t, _ in control})[:20]!r}",
             )
+
+            # Control (R5 P1-6): the fixture check compares content. With real kubectl and
+            # the live server: give the `alice-reads` RoleBinding another subject and the
+            # `pod-reader` Role another verb under their unchanged names (written through
+            # the gate's OWN kubeconfig, restored below); the read-only check addressed to
+            # the "external" kubeconfig must now refuse both, still sending only GETs.
+            verified = len(seen)
+            for resource, obj_name, field, edit in (
+                ("rolebinding", "alice-reads", "subjects", lambda o: o["subjects"][0].update(name="mallory")),
+                ("role", "pod-reader", "rules", lambda o: o["rules"][0]["verbs"].append("delete")),
+            ):
+                original = self.get_json(resource, obj_name, "-n", ns)
+                tampered = json.loads(json.dumps(original))
+                edit(tampered)
+                self.ok("replace", "-f", "-", stdin=tampered)
+                try:
+                    refusal = ""
+                    try:
+                        self._verify_reference_rbac_readonly(ns, other, kubeconfig=ext_kc)
+                    except AssertionError as exc:
+                        refusal = str(exc)
+                finally:
+                    restore = self.get_json(resource, obj_name, "-n", ns)
+                    restore.update({k: original[k] for k in ("rules", "roleRef", "subjects") if k in original})
+                    self.ok("replace", "-f", "-", stdin=restore)
+                expect(
+                    f"{ns}/{obj_name} exists but differs from the gate's fixture in ['{field}']" in refusal,
+                    f"same-name {resource} {obj_name} with different {field} was accepted as a verified fixture: {refusal[:300]!r}",
+                )
+            self._verify_reference_rbac_readonly(ns, other, kubeconfig=ext_kc)  # restored: verified again
+            self.assert_read_only_requests(seen[verified:])
         finally:
             del self.kubectl, self.kubectl_bytes  # back to the class methods
             self.reference_kubeconfig, self.reference_owned = saved
         return (
             f"external-reference run sent {checked} requests ({len(fixtures)} fixtures + system:controller:* RBAC), "
-            "all HTTP GET per the server-side request log; control: who-can itself POSTs a SelfSubjectAccessReview"
+            "all HTTP GET per the server-side request log; controls: who-can itself POSTs a SelfSubjectAccessReview, "
+            "and a same-name RoleBinding / Role with another subject / rule is refused"
         )
 
     @staticmethod
@@ -2688,7 +2874,10 @@ class Gate:
         elif self.reference_owned:
             ref_note = " + disposable --live-reference"
         else:
-            ref_note = " + read-only --reference-kubeconfig fixtures (GET/LIST only; who-can is never run against it)"
+            ref_note = (
+                " + read-only --reference-kubeconfig fixtures (GET/LIST only; rules, roleRef and subjects compared; "
+                "who-can is never run against it)"
+            )
         return (
             f"8 queries + 2 errors RAW byte-exact (+complete json, 0 filtered rows) vs upstream kube-apiserver {up_ver} golden{ref_note}, "
             f"SSAR warning path, {total} listed subjects SAR-allowed, decoys denied"
@@ -2857,7 +3046,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--reference-kubeconfig",
         help="Optional external upstream kubeconfig whose bootstrapped system:controller:* RBAC and "
-        "pre-seeded fixture objects are verified with GET/LIST only (strictly read-only: nothing is "
+        "pre-seeded fixture objects (rules, roleRef and subjects, not just names) are verified with "
+        "GET/LIST only (strictly read-only: nothing is "
         "written and the who-can plugin, which POSTs a SelfSubjectAccessReview, is never run against "
         "it; use --live-reference to diff plugin output against upstream)",
     )

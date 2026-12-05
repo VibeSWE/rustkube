@@ -316,21 +316,15 @@ fn walk_confined_dirs(root_fd: BorrowedFd<'_>, dirs: &[String]) -> io::Result<Op
     Ok(cur)
 }
 
-/// Open the leaf regular file under `root_fd` step-by-step with `O_NOFOLLOW` on every
-/// component and `O_NONBLOCK` on the leaf, verifying `fstat` is a regular file (`S_ISREG`).
-pub(crate) fn open_confined_log_file(
-    root_fd: BorrowedFd<'_>,
-    dirs: &[String],
-    file_name: &str,
-) -> io::Result<File> {
+/// Open the leaf regular file `file_name` directly under the already-confined directory
+/// `parent` with `O_NOFOLLOW | O_NONBLOCK`, verifying `fstat` is a regular file.
+fn open_confined_leaf(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<File> {
     if !is_single_component(file_name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid log file name",
         ));
     }
-    let dir_guard = walk_confined_dirs(root_fd, dirs)?;
-    let parent = dir_guard.as_ref().map_or(root_fd, AsFd::as_fd);
     let fd = rustix::fs::openat(
         parent,
         file_name,
@@ -348,6 +342,44 @@ pub(crate) fn open_confined_log_file(
     Ok(File::from(fd))
 }
 
+/// Stat the leaf `file_name` directly under the already-confined directory `parent`
+/// without following a symlink, returning `(dev, ino)` only for a regular file.
+fn stat_confined_leaf(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<(u64, u64)> {
+    if !is_single_component(file_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid log file name",
+        ));
+    }
+    let st = rustix::fs::statat(parent, file_name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(map_confined_errno)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log target is not a regular file",
+        ));
+    }
+    Ok((st.st_dev, st.st_ino))
+}
+
+/// Open the leaf regular file under `root_fd` step-by-step with `O_NOFOLLOW` on every
+/// component and `O_NONBLOCK` on the leaf, verifying `fstat` is a regular file (`S_ISREG`).
+pub(crate) fn open_confined_log_file(
+    root_fd: BorrowedFd<'_>,
+    dirs: &[String],
+    file_name: &str,
+) -> io::Result<File> {
+    if !is_single_component(file_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid log file name",
+        ));
+    }
+    let dir_guard = walk_confined_dirs(root_fd, dirs)?;
+    let parent = dir_guard.as_ref().map_or(root_fd, AsFd::as_fd);
+    open_confined_leaf(parent, file_name)
+}
+
 /// Stat the leaf file under `root_fd` without following symlinks on any component,
 /// returning `(dev, ino)` only if the target is a regular file (`S_ISREG`).
 pub(crate) fn stat_confined_log_id(
@@ -363,15 +395,73 @@ pub(crate) fn stat_confined_log_id(
     }
     let dir_guard = walk_confined_dirs(root_fd, dirs)?;
     let parent = dir_guard.as_ref().map_or(root_fd, AsFd::as_fd);
-    let st = rustix::fs::statat(parent, file_name, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(map_confined_errno)?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "log target is not a regular file",
-        ));
+    stat_confined_leaf(parent, file_name)
+}
+
+/// One container log directory, reached from the pinned pod-log root by walking every
+/// component with `openat(O_NOFOLLOW | O_DIRECTORY)`.
+///
+/// A log follower uses it to look at the *retained generations* of one attempt (the
+/// rotated `<attempt>.log.<timestamp>` files next to `<attempt>.log`): every name is
+/// listed, statted and opened relative to this one descriptor, so all of them belong to
+/// the same directory instance and no path outside it is ever resolved.
+#[derive(Debug)]
+pub(crate) struct ConfinedLogDir(OwnedFd);
+
+impl ConfinedLogDir {
+    /// Walk `dirs` from `root_fd` (never following a symlink) and pin the leaf directory.
+    pub(crate) fn open(root_fd: BorrowedFd<'_>, dirs: &[String]) -> io::Result<Self> {
+        let fd = match walk_confined_dirs(root_fd, dirs)? {
+            Some(fd) => fd,
+            None => rustix::fs::openat(
+                root_fd,
+                ".",
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(map_confined_errno)?,
+        };
+        Ok(Self(fd))
     }
-    Ok((st.st_dev, st.st_ino))
+
+    /// Open the regular file `file_name` in this directory (`O_NOFOLLOW | O_NONBLOCK`).
+    pub(crate) fn open_file(&self, file_name: &str) -> io::Result<File> {
+        open_confined_leaf(self.0.as_fd(), file_name)
+    }
+
+    /// `(dev, ino)` of the regular file `file_name` in this directory (no symlinks).
+    pub(crate) fn stat_id(&self, file_name: &str) -> io::Result<(u64, u64)> {
+        stat_confined_leaf(self.0.as_fd(), file_name)
+    }
+
+    /// Every entry name in this directory that starts with `prefix`, unsorted.
+    ///
+    /// # Errors
+    /// I/O errors, or `InvalidData` once more than `max_scan` entries were examined (a
+    /// container log directory holds a handful of files; refuse to walk a huge one).
+    pub(crate) fn names_with_prefix(
+        &self,
+        prefix: &str,
+        max_scan: usize,
+    ) -> io::Result<Vec<String>> {
+        let dir = Dir::read_from(&self.0).map_err(io::Error::from)?;
+        let mut names = Vec::new();
+        for (scanned, entry) in dir.enumerate() {
+            if scanned >= max_scan {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "container log directory has too many entries",
+                ));
+            }
+            let entry = entry.map_err(io::Error::from)?;
+            if let Ok(name) = entry.file_name().to_str() {
+                if name.starts_with(prefix) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        Ok(names)
+    }
 }
 
 /// Exec / attach options (`command` is empty for attach).

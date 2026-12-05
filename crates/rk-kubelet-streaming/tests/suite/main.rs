@@ -1901,6 +1901,52 @@ async fn container_logs_follow_drains_final_rotation_when_superseded_by_restart(
     );
 }
 
+/// R5 P0-2: two completed rotations in the window before the followed attempt is
+/// superseded. The follower is caught up on `A`; attempt 0 rotates `A` -> `B` -> `C` the way
+/// kubelet's container log manager does (rename to `0.log.<timestamp>`, the previous
+/// rotated file compressed to `.gz` and removed), then attempt 1 starts. `B` is still on
+/// disk under its timestamp name, so the stream must be `A`'s tail, `B`, `C`, exactly once
+/// and in rotation order, with no line of `1.log` (reading only the open inode and the
+/// current `0.log` skipped every line unique to `B`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_delivers_every_generation_after_two_rotations_and_a_restart() {
+    let collected = Box::pin(follow_through_probe(
+        "rot-twice",
+        "2026-01-01T00:00:01Z stdout F a-first\n",
+        "a-first\n",
+        ProbeReport::Discovered,
+        Box::new(|log_path| {
+            // Rotation 1: A -> 0.log.<t1> (one more line lands in it), B = 0.log.
+            let a_rotated = log_path.with_file_name("0.log.20260101-000002");
+            std::fs::rename(log_path, &a_rotated)?;
+            OpenOptions::new()
+                .append(true)
+                .open(&a_rotated)?
+                .write_all(b"2026-01-01T00:00:02Z stdout F a-tail\n")?;
+            std::fs::write(log_path, "2026-01-01T00:00:03Z stdout F b-only-line\n")?;
+            // Rotation 2: A compressed (`.gz` written, plain file removed), B ->
+            // 0.log.<t2>, C = 0.log.
+            std::fs::write(
+                log_path.with_file_name("0.log.20260101-000002.gz"),
+                b"\x1f\x8b",
+            )?;
+            std::fs::remove_file(&a_rotated)?;
+            std::fs::rename(log_path, log_path.with_file_name("0.log.20260101-000003"))?;
+            std::fs::write(log_path, "2026-01-01T00:00:04Z stdout F c-last-line\n")?;
+            // The container restarts: attempt 1.
+            std::fs::write(
+                log_path.with_file_name("1.log"),
+                "2026-01-01T00:00:05Z stdout F new-attempt-line\n",
+            )
+        }),
+    ))
+    .await;
+    assert_eq!(
+        collected, "a-first\na-tail\nb-only-line\nc-last-line\n",
+        "every retained generation of the superseded attempt, once and in rotation order"
+    );
+}
+
 /// R4 P0-2: copytruncate at termination. The follower consumed `A`; in the probe window the
 /// same inode is truncated and rewritten with `B` (same byte length as `A`) followed by
 /// `C`, then the same attempt is reported `Terminated`. The stream must be `A, B, C` exactly
