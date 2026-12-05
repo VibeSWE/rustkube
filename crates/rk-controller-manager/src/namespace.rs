@@ -693,6 +693,13 @@ where
     ///    never lose the objects they depend on.
     /// 2. Only then is every other namespaced resource deleted and verified.
     pub async fn delete_all_content(&self, ns: &str) -> DeletionReport {
+        // Upstream discovers the namespaced resources anew on every pass
+        // (`discoverResourcesFn`): a kind served since the last pass (a
+        // freshly established CRD, a group this manager was not seeded
+        // with) must be emptied too, and an unreadable inventory is a
+        // discovery failure that holds finalization. The failure itself is
+        // read back through `discovery_error()` below.
+        let _refreshed = self.registry.refresh().await;
         let mut report = DeletionReport {
             discovery_error: self.registry.discovery_error(),
             ..DeletionReport::default()

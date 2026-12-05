@@ -1,6 +1,6 @@
 """Shared model of the served-surface gate (`tools/served-surface/surface.json`).
 
-The fixture has three hand-reviewed parts next to the recorded one:
+The fixture has two hand-reviewed parts next to the recorded one:
 
 ``upstream``
     What a stock kube-apiserver of the pinned release serves by default
@@ -13,25 +13,29 @@ The fixture has three hand-reviewed parts next to the recorded one:
     ``{"<group/version>": {"<rule>": "<build-graph node id>"}}``: the node that
     owns each resource. A rule is an exact discovery name (``pods/log``), a
     ``<resource>/*`` wildcard over that resource's subresources, or ``*``; the
-    most specific rule wins.
+    most specific rule wins. This is the ONLY place ownership is recorded; a
+    node's status is read from ``docs/build-graph/graph.yaml`` at test time.
 
-``reopen``
-    ``{"<group/version>/<name>": {"node": ..., "evidence": ...}}``: resources
-    whose owner is marked ``done`` in ``docs/build-graph/graph.yaml`` although
-    the shipped server does not serve them. It is the explicit ledger of nodes
-    the coordinator has to reopen; an entry is only legal while its owner is
-    still ``done`` and the resource is still unserved, so it can never hide a
-    regression or outlive the reopening.
+``missing``
+    Sorted ``<group/version>/<name>`` keys, one per line: the upstream
+    resources the shipped server does not serve yet. Everything else in
+    ``upstream`` is the SERVED BASELINE.
 
 ``compare`` implements the gate:
 
-* a resource owned by a ``done`` node must be served, with exactly the
-  upstream scope, kind, singular name, verbs, short names, categories and
-  response group / version;
-* a resource owned by a node that is not ``done`` (or listed in ``reopen``)
-  is expected-missing and must NOT be served;
-* nothing outside the upstream surface may be served;
-* every ``reopen`` entry must still be justified.
+* a resource of the served baseline must be served, with exactly the upstream
+  scope, kind, singular name, verbs, short names, categories and response
+  group / version, WHATEVER the status of its owner (reopening a node never
+  licenses dropping a resource);
+* a resource listed in ``missing`` passes only while it is not served AND its
+  owner is not ``done`` in the build graph: a node can only be marked ``done``
+  once all of its resources left the list;
+* a resource that is served but still listed in ``missing`` fails, so the
+  change that starts serving it deletes its line in the same commit;
+* nothing outside the upstream surface may be served.
+
+There is no ledger of exceptions. A branch that newly serves a resource
+deletes that resource's line(s) from ``missing`` and changes nothing else.
 
 `crates/rustkube-server-single/tests/suite/served_surface.rs` implements the
 same rules in Rust for the tier-1 run.
@@ -147,16 +151,30 @@ def graph_statuses(path: Path = GRAPH) -> dict[str, str]:
     return out
 
 
-def expected_surface(fixture: dict, statuses: dict[str, str]) -> dict:
-    """The served surface the fixture demands: every resource owned by a `done`
-    node that is not in the `reopen` ledger, exactly as upstream serves it."""
+def missing_problems(fixture: dict) -> list[str]:
+    """Shape errors of the `missing` list (sorted, unique, upstream keys)."""
+    missing = fixture.get("missing", [])
+    out = []
+    if "reopen" in fixture:
+        out.append("fixture: the `reopen` ledger is gone; list unserved resources in `missing`")
+    if list(missing) != sorted(set(missing)):
+        out.append("fixture: `missing` must be sorted and free of duplicates")
+    known = set(resource_keys(fixture["upstream"]))
+    for key in missing:
+        if key not in known:
+            out.append(f"{key}: listed in `missing` but not an upstream resource")
+    return out
+
+
+def expected_surface(fixture: dict) -> dict:
+    """The served surface the fixture demands: the served baseline (every
+    upstream resource not listed in `missing`), exactly as upstream serves it."""
     upstream = fixture["upstream"]
-    reopen = fixture.get("reopen", {})
+    missing = set(fixture.get("missing", []))
     resources: dict[str, dict] = {}
     for gv, rs in upstream["resources"].items():
         for name, want in rs.items():
-            node = owner_rule(fixture.get("owners", {}).get(gv, {}), name)
-            if f"{gv}/{name}" not in reopen and statuses.get(node) == "done":
+            if f"{gv}/{name}" not in missing:
                 resources.setdefault(gv, {})[name] = dict(want)
     groups = []
     for g in upstream["groups"]:
@@ -175,19 +193,21 @@ def expected_surface(fixture: dict, statuses: dict[str, str]) -> dict:
 def compare(fixture: dict, served: dict, statuses: dict[str, str]) -> tuple[list[str], dict]:
     """Returns `(failures, report)` of the served surface against the fixture."""
     upstream = fixture["upstream"]
-    reopen = fixture.get("reopen", {})
-    failures: list[str] = []
-    report = {"served": [], "expectedMissing": [], "reopen": [], "byGroupVersion": {}}
-    seen_reopen = set()
+    missing = set(fixture.get("missing", []))
+    failures: list[str] = missing_problems(fixture)
+    report = {"served": [], "missing": [], "missingByOwner": {}, "byGroupVersion": {}}
     served_res = served["resources"]
+    baseline_gvs = set()
 
     for gv, rs in upstream["resources"].items():
-        tally = report["byGroupVersion"].setdefault(gv, {"upstream": 0, "served": 0, "expectedMissing": 0, "reopen": 0})
+        tally = report["byGroupVersion"].setdefault(gv, {"upstream": 0, "served": 0, "missing": 0})
         for name, want in rs.items():
             key = f"{gv}/{name}"
             tally["upstream"] += 1
             node = owner_rule(fixture.get("owners", {}).get(gv, {}), name)
             got = served_res.get(gv, {}).get(name)
+            if key not in missing:
+                baseline_gvs.add(gv)
             if node is None:
                 failures.append(f"{key}: no owner rule in the fixture")
                 continue
@@ -195,58 +215,43 @@ def compare(fixture: dict, served: dict, statuses: dict[str, str]) -> tuple[list
             if status is None:
                 failures.append(f"{key}: owner {node!r} is not a node of the build graph")
                 continue
-            gap = reopen.get(key)
-            if gap is not None:
-                seen_reopen.add(key)
-                if gap.get("node") != node:
-                    failures.append(f"{key}: reopen entry names {gap.get('node')!r} but the owner is {node!r}")
-                if not str(gap.get("evidence", "")).strip():
-                    failures.append(f"{key}: reopen entry without evidence")
-                if status != "done":
-                    failures.append(f"{key}: reopen entry is stale, owner {node} is {status}: delete the entry")
-                elif got is not None:
-                    failures.append(f"{key}: listed in reopen but served: delete the entry (owner {node})")
-                else:
-                    tally["reopen"] += 1
-                    report["reopen"].append({"resource": key, "node": node})
-                continue
-            if status == "done":
-                if got is None:
-                    failures.append(f"{key}: owned by done node {node} but NOT served")
-                    continue
-                for f in COMPARED:
-                    if want.get(f) != got.get(f):
-                        failures.append(
-                            f"{key}: {f} differs from upstream (owner {node}): served {got.get(f)!r}, upstream {want.get(f)!r}"
-                        )
-                tally["served"] += 1
-                report["served"].append(key)
-            else:
+            if key in missing:
                 if got is not None:
                     failures.append(
-                        f"{key}: expected-missing (owner {node} is {status}) but served: mark the owner done or fix the owner rule"
+                        f"{key}: served but listed in `missing` (owner {node}): delete its line from `missing` in "
+                        "tools/served-surface/surface.json in the same change"
                     )
-                    continue
-                tally["expectedMissing"] += 1
-                report["expectedMissing"].append({"resource": key, "node": node, "status": status})
+                elif status == "done":
+                    failures.append(f"{key}: owned by done node {node} but NOT served")
+                else:
+                    tally["missing"] += 1
+                    report["missing"].append({"resource": key, "node": node, "status": status})
+                    report["missingByOwner"][node] = report["missingByOwner"].get(node, 0) + 1
+                continue
+            if got is None:
+                failures.append(f"{key}: in the served baseline (owner {node}, {status}) but NOT served")
+                continue
+            for f in COMPARED:
+                if want.get(f) != got.get(f):
+                    failures.append(
+                        f"{key}: {f} differs from upstream (owner {node}): served {got.get(f)!r}, upstream {want.get(f)!r}"
+                    )
+            tally["served"] += 1
+            report["served"].append(key)
 
-    for key in reopen:
-        if key not in seen_reopen:
-            failures.append(f"{key}: reopen entry does not name an upstream resource")
     for gv, rs in served_res.items():
         for name in rs:
             if name not in upstream["resources"].get(gv, {}):
                 failures.append(f"{gv}/{name}: served but not part of the upstream {upstream['kubernetesVersion']} surface")
 
     # Group / version lists follow from the resources: a group-version is
-    # served exactly when one of its resources is expected to be.
-    expect_gvs = {split_key(k, upstream["resources"])[0] for k in report["served"]}
-    want_core = [v for v in upstream["coreVersions"] if v in expect_gvs]
+    # served exactly when one of its resources is in the served baseline.
+    want_core = [v for v in upstream["coreVersions"] if v in baseline_gvs]
     if served.get("coreVersions") != want_core:
         failures.append(f"/api versions: served {served.get('coreVersions')!r}, expected {want_core!r}")
     want_groups = []
     for g in upstream["groups"]:
-        versions = [v for v in g["versions"] if f"{g['name']}/{v}" in expect_gvs]
+        versions = [v for v in g["versions"] if f"{g['name']}/{v}" in baseline_gvs]
         if versions:
             preferred = g["preferredVersion"] if g["preferredVersion"] in versions else versions[0]
             want_groups.append({"name": g["name"], "versions": versions, "preferredVersion": preferred})

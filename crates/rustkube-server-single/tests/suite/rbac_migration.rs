@@ -1,0 +1,469 @@
+//! The RBAC migration table (`rustkube_server_single::rbac_migration`)
+//! against INDEPENDENT historical fixtures, for every bootstrap plan.
+//!
+//! `tests/fixtures/rbac/controller-manager-role.<commit>.json` is
+//! `ClusterRole/system:rk-controller-manager` exactly as the server built
+//! from `<commit>` stored it (recorded from that binary with `kubectl get
+//! -o json`; `127db85` is no longer buildable, so its file is the only
+//! surviving record of the R1 role). Nothing in these files is derived from
+//! today's code, so a frozen literal that drifts from what old servers
+//! really wrote fails here.
+//!
+//! Every case rewinds one durable store to a historical state (bootstrap
+//! marker, migration marker, role, binding, controller identities), restarts
+//! the server on it — the upgrade boot — and checks what the migration did;
+//! one more restart checks the result is stable.
+
+use std::path::Path;
+
+use rk_api_rbac::PolicyRule;
+use rustkube_server_single::authz::{
+    KEY_RBAC_MIGRATION_MARKER, ROLE_CONTROLLER_MANAGER, ROLE_GARBAGE_COLLECTOR,
+    ROLE_NAMESPACE_CONTROLLER, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, garbage_collector_cluster_role,
+    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
+    namespace_controller_cluster_role_binding,
+};
+use rustkube_server_single::rbac_migration::{
+    controller_manager_rules_r1, controller_manager_rules_v4, controller_manager_rules_v5,
+    latest_marker,
+};
+
+use super::*;
+
+fn fixture_role(file: &str) -> ClusterRole {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/rbac")
+        .join(file);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut warnings = Vec::new();
+    rk_wire::decode(
+        &bytes,
+        rk_wire::WireFormat::Json,
+        &rk_wire::DecodeOptions::default(),
+        &mut warnings,
+    )
+    .unwrap_or_else(|e| panic!("decode {}: {e}", path.display()))
+}
+
+fn fixture_rules(file: &str) -> Vec<PolicyRule> {
+    let role = fixture_role(file);
+    assert_eq!(role.metadata.name, ROLE_CONTROLLER_MANAGER, "{file}");
+    role.rules.unwrap()
+}
+
+fn rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> PolicyRule {
+    let strs = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: strs(groups),
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    }
+}
+
+/// The frozen literals of the table equal what the old servers stored, and
+/// the two new roles equal upstream v1.37.3
+/// `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/testdata/controller-roles.yaml`.
+#[test]
+fn frozen_defaults_equal_the_recorded_roles_and_new_roles_equal_upstream() {
+    let (r1, v4, v5) = (
+        fixture_rules("controller-manager-role.127db85.json"),
+        fixture_rules("controller-manager-role.381ebd1.json"),
+        fixture_rules("controller-manager-role.bbdcad8.json"),
+    );
+    assert_eq!(controller_manager_rules_r1(), r1);
+    assert_eq!(controller_manager_rules_v4(), v4);
+    assert_eq!(controller_manager_rules_v5(), v5);
+    assert!(r1 != v4 && v4 != v5 && r1 != v5);
+    // This server still creates the `bbdcad8` role (it changed nothing in
+    // it): a fresh store and a migrated one hold the same role.
+    assert_eq!(controller_manager_cluster_role().rules, Some(v5));
+
+    assert_eq!(
+        garbage_collector_cluster_role().rules.unwrap(),
+        [
+            rule(
+                &["delete", "get", "list", "patch", "update", "watch"],
+                &["*"],
+                &["*"]
+            ),
+            rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"]
+            ),
+        ]
+    );
+    assert_eq!(
+        namespace_controller_cluster_role().rules.unwrap(),
+        [
+            rule(&["delete", "get", "list", "watch"], &[""], &["namespaces"]),
+            rule(
+                &["update"],
+                &[""],
+                &["namespaces/finalize", "namespaces/status"]
+            ),
+            rule(
+                &["delete", "deletecollection", "get", "list", "watch"],
+                &["*"],
+                &["*"]
+            ),
+        ]
+    );
+    for (binding, role, user) in [
+        (
+            garbage_collector_cluster_role_binding(),
+            ROLE_GARBAGE_COLLECTOR,
+            "system:controller:generic-garbage-collector",
+        ),
+        (
+            namespace_controller_cluster_role_binding(),
+            ROLE_NAMESPACE_CONTROLLER,
+            "system:controller:namespace-controller",
+        ),
+    ] {
+        assert_eq!(binding.role_ref.name, role);
+        assert_eq!(binding.role_ref.kind, "ClusterRole");
+        assert_eq!(binding.subjects.len(), 1);
+        assert_eq!(binding.subjects[0].kind, "User");
+        assert_eq!(binding.subjects[0].name, user);
+    }
+}
+
+/// The controller-manager role of a store before (or expected after) the
+/// upgrade boot.
+#[derive(Clone, Debug, PartialEq)]
+enum RoleState {
+    Absent,
+    Rules(Vec<PolicyRule>),
+}
+
+struct Case {
+    name: &'static str,
+    /// Bootstrap marker of the store (which bootstrap plan the boot takes).
+    bootstrap: &'static [u8],
+    /// Stored migration marker (`None`: never written).
+    marker: Option<&'static [u8]>,
+    /// `ClusterRole/system:rk-controller-manager` before the boot.
+    role: RoleState,
+    /// Whether its binding exists before the boot.
+    binding: bool,
+    /// Whether the GC / Namespace controller roles + bindings exist before.
+    identities: bool,
+    want_role: RoleState,
+    want_binding: bool,
+    want_identities: bool,
+    want_marker: Option<&'static [u8]>,
+}
+
+async fn set_object<T: ResourceObject + Clone>(remote: &RemoteClient, name: &str, want: Option<T>) {
+    let ctx = RequestContext::new(Identity::apiserver());
+    let existing = remote
+        .get_typed::<T>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+        .await;
+    match (existing, want) {
+        (Ok(_), None) => {
+            remote
+                .delete_typed::<T>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    name,
+                    &DeleteOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+        (Ok(have), Some(mut want)) => {
+            want.metadata_mut().resource_version = have.metadata().resource_version.clone();
+            remote
+                .update_typed(&ctx, &want, &UpdateOptions::default())
+                .await
+                .unwrap();
+        }
+        (Err(e), None) => assert!(e.is_not_found(), "{e}"),
+        (Err(e), Some(want)) => {
+            assert!(e.is_not_found(), "{e}");
+            remote
+                .create_typed(&ctx, &want, &CreateOptions::default())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn role_state(remote: &RemoteClient, name: &str) -> RoleState {
+    let ctx = RequestContext::new(Identity::apiserver());
+    match remote
+        .get_typed::<CrObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+        .await
+    {
+        Ok(r) => RoleState::Rules(r.0.rules.unwrap_or_default()),
+        Err(e) => {
+            assert!(e.is_not_found(), "{e}");
+            RoleState::Absent
+        }
+    }
+}
+
+async fn binding_exists(remote: &RemoteClient, name: &str) -> bool {
+    let ctx = RequestContext::new(Identity::apiserver());
+    match remote
+        .get_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            assert!(e.is_not_found(), "{e}");
+            false
+        }
+    }
+}
+
+/// Whether BOTH controller identities are fully granted (`None`: mixed).
+async fn identities(remote: &RemoteClient) -> Option<bool> {
+    let gc = role_state(remote, ROLE_GARBAGE_COLLECTOR).await;
+    let ns = role_state(remote, ROLE_NAMESPACE_CONTROLLER).await;
+    let bindings = (
+        binding_exists(remote, ROLE_GARBAGE_COLLECTOR).await,
+        binding_exists(remote, ROLE_NAMESPACE_CONTROLLER).await,
+    );
+    let granted = RoleState::Rules(garbage_collector_cluster_role().rules.unwrap()) == gc
+        && RoleState::Rules(namespace_controller_cluster_role().rules.unwrap()) == ns
+        && bindings == (true, true);
+    let absent =
+        gc == RoleState::Absent && ns == RoleState::Absent && bindings == (false, false);
+    match (granted, absent) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn cases() -> Vec<Case> {
+    const V3: &[u8] = b"v3-controller-manager";
+    const V4: &[u8] = b"v4-controller-manager";
+    const V5: &[u8] = b"v5-controller-manager";
+    const V6: &[u8] = b"v6-controller-identities";
+    const FUTURE: &[u8] = b"v9-written-by-a-newer-server";
+    let r1 = fixture_rules("controller-manager-role.127db85.json");
+    let v4 = fixture_rules("controller-manager-role.381ebd1.json");
+    let v5 = fixture_rules("controller-manager-role.bbdcad8.json");
+    // An operator narrowed (dropped the last rule) and extended each default.
+    let edited = |base: &[PolicyRule]| {
+        let mut rules = base.to_vec();
+        rules.pop();
+        rules.push(rule(&["get"], &["example.com"], &["widgets"]));
+        rules
+    };
+    let rules = |r: &[PolicyRule]| RoleState::Rules(r.to_vec());
+    let steady = MARKER_V3_COMPLETE;
+    let case = |name,
+                bootstrap,
+                marker,
+                role: &RoleState,
+                binding,
+                identities,
+                want_role: &RoleState,
+                want_binding,
+                want_identities,
+                want_marker| Case {
+        name,
+        bootstrap,
+        marker,
+        role: role.clone(),
+        binding,
+        identities,
+        want_role: want_role.clone(),
+        want_binding,
+        want_identities,
+        want_marker,
+    };
+    let (absent, now) = (RoleState::Absent, rules(&v5));
+    vec![
+        // --- no migration marker: stores older than `12500f7` -------------
+        case("pre-controller-manager store (v3-complete, Steady): granted once",
+            steady, None, &absent, false, false, &now, true, true, Some(V6)),
+        case("pre-controller-manager store (v2-complete, MigrateV3): granted once",
+            MARKER_V2_COMPLETE, None, &absent, false, false, &now, true, true, Some(V6)),
+        case("127db85 store, untouched R1 role: R1 -> v4 -> v5",
+            steady, None, &rules(&r1), true, false, &now, true, true, Some(V6)),
+        case("127db85 store, operator-edited R1 role: preserved",
+            steady, None, &rules(&edited(&r1)), true, false, &rules(&edited(&r1)), true, true, Some(V6)),
+        // --- v3 marker: `12500f7` (granted, R1 not upgraded) ---------------
+        case("12500f7 store still holding the R1 role: upgraded",
+            steady, Some(V3), &rules(&r1), true, false, &now, true, true, Some(V6)),
+        case("12500f7 store with its own (v4) role: v4 -> v5",
+            steady, Some(V3), &rules(&v4), true, false, &now, true, true, Some(V6)),
+        case("12500f7 store, role and binding deleted by the operator: not recreated",
+            steady, Some(V3), &absent, false, false, &absent, false, true, Some(V6)),
+        case("12500f7 store, operator-edited role: preserved",
+            steady, Some(V3), &rules(&edited(&v4)), true, false, &rules(&edited(&v4)), true, true, Some(V6)),
+        // --- v4 marker: `381ebd1` -----------------------------------------
+        case("381ebd1 store, untouched v4 role: v4 -> v5",
+            steady, Some(V4), &rules(&v4), true, false, &now, true, true, Some(V6)),
+        case("381ebd1 store whose operator put the R1 rules back: preserved (R1 only matches before v4)",
+            steady, Some(V4), &rules(&r1), true, false, &rules(&r1), true, true, Some(V6)),
+        case("381ebd1 store, operator-edited role: preserved",
+            steady, Some(V4), &rules(&edited(&v4)), true, false, &rules(&edited(&v4)), true, true, Some(V6)),
+        case("381ebd1 store, role deleted by the operator: not recreated",
+            steady, Some(V4), &absent, true, false, &absent, true, true, Some(V6)),
+        // --- v5 marker: `bbdcad8` -----------------------------------------
+        case("bbdcad8 store: role untouched, controller identities granted",
+            steady, Some(V5), &now, true, false, &now, true, true, Some(V6)),
+        case("bbdcad8 store whose operator went back to the v4 rules: preserved",
+            steady, Some(V5), &rules(&v4), true, false, &rules(&v4), true, true, Some(V6)),
+        case("bbdcad8 store, operator-edited role: preserved",
+            steady, Some(V5), &rules(&edited(&v5)), true, false, &rules(&edited(&v5)), true, true, Some(V6)),
+        // --- current marker: steady state ----------------------------------
+        case("steady: nothing is touched",
+            steady, Some(V6), &now, true, true, &now, true, true, Some(V6)),
+        case("steady: operator deleted the controller identities and narrowed the role: kept",
+            steady, Some(V6), &rules(&v4), false, false, &rules(&v4), false, false, Some(V6)),
+        // --- a marker this server does not know ----------------------------
+        case("unknown newer marker: nothing runs, the marker is not rewritten",
+            steady, Some(FUTURE), &rules(&r1), false, false, &rules(&r1), false, false, Some(FUTURE)),
+        case("empty marker value: unknown too",
+            steady, Some(b""), &rules(&v4), true, false, &rules(&v4), true, false, Some(b"")),
+        // --- full bootstrap resumed over an existing store -----------------
+        case("resumed full bootstrap, operator-edited role: preserved",
+            MARKER_IN_PROGRESS, None, &rules(&edited(&v5)), true, false, &rules(&edited(&v5)), true, true, Some(V6)),
+        case("resumed full bootstrap started by a 381ebd1 server: v4 -> v5",
+            MARKER_IN_PROGRESS, None, &rules(&v4), true, false, &now, true, true, Some(V6)),
+        case("resumed full bootstrap, nothing created yet: created",
+            MARKER_IN_PROGRESS, None, &absent, false, false, &now, true, true, Some(V6)),
+        case("resumed full bootstrap under an unknown marker: the role survives",
+            MARKER_IN_PROGRESS, Some(FUTURE), &rules(&edited(&r1)), true, false, &rules(&edited(&r1)), true, false, Some(FUTURE)),
+    ]
+}
+
+/// Finding 5 (P0): the role migration never overwrites an operator's role.
+/// Each historical default is matched only after its own marker, unknown
+/// markers stop the migration, and a resumed full bootstrap follows the
+/// same rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn role_migration_table_preserves_operator_edits_for_every_plan() {
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let template = controller_manager_cluster_role();
+
+    // Fresh boot (Full plan on an empty store): everything at its current
+    // default, the latest marker recorded.
+    let mut h = SingleNodeServer::start(durable()).await.unwrap();
+    {
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(
+            role_state(&remote, ROLE_CONTROLLER_MANAGER).await,
+            RoleState::Rules(fixture_rules("controller-manager-role.bbdcad8.json")),
+            "fresh"
+        );
+        assert!(binding_exists(&remote, ROLE_CONTROLLER_MANAGER).await);
+        assert_eq!(identities(&remote).await, Some(true), "fresh");
+        assert_eq!(
+            bootstrap_and_migration_markers(h.store()).await,
+            (
+                Some(MARKER_V3_COMPLETE.to_vec()),
+                Some(latest_marker().to_vec())
+            )
+        );
+    }
+
+    for case in cases() {
+        let name = case.name;
+        // Rewind the running store to the historical state.
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let role = match &case.role {
+            RoleState::Absent => None,
+            RoleState::Rules(rules) => {
+                let mut r = template.clone();
+                r.rules = Some(rules.clone());
+                Some(CrObj(r))
+            }
+        };
+        set_object(&remote, ROLE_CONTROLLER_MANAGER, role).await;
+        set_object(
+            &remote,
+            ROLE_CONTROLLER_MANAGER,
+            case.binding
+                .then(|| CrbObj(controller_manager_cluster_role_binding())),
+        )
+        .await;
+        let on = case.identities;
+        set_object(
+            &remote,
+            ROLE_GARBAGE_COLLECTOR,
+            on.then(|| CrObj(garbage_collector_cluster_role())),
+        )
+        .await;
+        set_object(
+            &remote,
+            ROLE_GARBAGE_COLLECTOR,
+            on.then(|| CrbObj(garbage_collector_cluster_role_binding())),
+        )
+        .await;
+        set_object(
+            &remote,
+            ROLE_NAMESPACE_CONTROLLER,
+            on.then(|| CrObj(namespace_controller_cluster_role())),
+        )
+        .await;
+        set_object(
+            &remote,
+            ROLE_NAMESPACE_CONTROLLER,
+            on.then(|| CrbObj(namespace_controller_cluster_role_binding())),
+        )
+        .await;
+        let marker = match case.marker {
+            Some(m) => TxnRequest::put(KEY_RBAC_MIGRATION_MARKER, m.to_vec()),
+            None => TxnRequest::delete(KEY_RBAC_MIGRATION_MARKER, None),
+        };
+        h.store().txn(marker).await.unwrap();
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_BOOTSTRAP_MARKER,
+                case.bootstrap.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        // The upgrade boot, then one more restart: same result both times.
+        for boot in ["upgrade boot", "restart after it"] {
+            h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            assert_eq!(
+                role_state(&remote, ROLE_CONTROLLER_MANAGER).await,
+                case.want_role,
+                "{name}: role ({boot})"
+            );
+            assert_eq!(
+                binding_exists(&remote, ROLE_CONTROLLER_MANAGER).await,
+                case.want_binding,
+                "{name}: binding ({boot})"
+            );
+            assert_eq!(
+                identities(&remote).await,
+                Some(case.want_identities),
+                "{name}: controller identities ({boot})"
+            );
+            assert_eq!(
+                bootstrap_and_migration_markers(h.store()).await,
+                (
+                    Some(MARKER_V3_COMPLETE.to_vec()),
+                    case.want_marker.map(<[u8]>::to_vec)
+                ),
+                "{name}: markers ({boot})"
+            );
+            if boot == "upgrade boot" {
+                h.shutdown().await.unwrap();
+            }
+        }
+    }
+    h.shutdown().await.unwrap();
+}

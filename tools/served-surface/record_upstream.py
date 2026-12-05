@@ -11,9 +11,9 @@ It boots the pinned `etcd` + `kube-apiserver`
 skew harness' sandbox-only `control-plane up --no-controllers`, reads the
 legacy discovery documents (`/version`, `/api`, `/api/v1`, `/apis` and every
 `/apis/<group>/<version>`) with the pinned `kubectl get --raw`, and rewrites
-only the `upstream` object of the fixture. The hand-maintained `owners`,
-`reopen` and `notes` objects are preserved byte-for-byte in meaning, and the
-run fails when a recorded resource has no owner rule.
+only the `upstream` object of the fixture. The hand-maintained `owners` rules
+and `missing` list are preserved, and the run fails when a recorded resource
+has no owner rule.
 
     SKEW_HARNESS_SANDBOX=1 python3 tools/served-surface/record_upstream.py
 
@@ -124,7 +124,7 @@ def main() -> int:
         return 0
     fixture["upstream"] = upstream
     fixture.setdefault("owners", {})
-    fixture.setdefault("reopen", {})
+    fixture.setdefault("missing", [])
     unowned = [key for key in surface.resource_keys(upstream) if surface.owner_of(fixture, key) is None]
     args.out.write_text(surface.dump(fixture))
     n = len(list(surface.resource_keys(upstream)))

@@ -168,6 +168,32 @@ pub fn only_replace_failed(job: &Job) -> bool {
         || job.spec.pod_failure_policy.is_some()
 }
 
+/// Upstream `names.MaxGeneratedNameLength`: the longest `generateName`
+/// prefix the API server keeps before appending its 5-character suffix.
+const MAX_GENERATED_NAME_LENGTH: usize = 58;
+
+/// Upstream `podGenerateNameWithIndex`: `<job>-<index>-`, with the JOB NAME
+/// truncated when the prefix exceeds [`MAX_GENERATED_NAME_LENGTH`] so the
+/// `-<index>-` suffix always survives (the API server's own truncation
+/// would cut the index off the end instead).
+#[must_use]
+pub fn pod_generate_name_with_index(job_name: &str, index: u32) -> String {
+    let suffix = format!("-{index}-");
+    let keep = MAX_GENERATED_NAME_LENGTH.saturating_sub(suffix.len());
+    let prefix = if job_name.len() + suffix.len() > MAX_GENERATED_NAME_LENGTH {
+        // Job names are DNS-1123 subdomains (ASCII); stay on a character
+        // boundary for anything else.
+        let mut end = keep.min(job_name.len());
+        while !job_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        job_name.get(..end).unwrap_or(job_name)
+    } else {
+        job_name
+    };
+    format!("{prefix}{suffix}")
+}
+
 /// The selector the Job's pods are matched with (the API-server default
 /// `batch.kubernetes.io/controller-uid=<uid>` when unset).
 #[must_use]
@@ -1781,24 +1807,41 @@ where
         failures: Option<(u32, u32)>,
     ) -> Result<bool, ControllerError> {
         let name = &job.metadata.name;
-        let generate = index.map_or_else(|| format!("{name}-"), |i| format!("{name}-{i}-"));
+        let generate = index.map_or_else(
+            || format!("{name}-"),
+            |i| pod_generate_name_with_index(name, i),
+        );
         let mut pod = pod_from_template(
             &job.spec.template,
             &job.metadata.namespace,
             generate,
             new_controller_ref(job),
         );
-        let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
-        for (k, v) in [
-            (CONTROLLER_UID_LABEL, job.metadata.uid.as_str()),
-            ("controller-uid", job.metadata.uid.as_str()),
-            (JOB_NAME_LABEL, name.as_str()),
-            ("job-name", name.as_str()),
-        ] {
-            labels.insert(k.to_owned(), v.to_owned());
+        // Upstream `manageJob` creates the Pod from the PREPARED template:
+        // the API server's Job strategy already generated the selector and
+        // the matching template labels (or, with `manualSelector: true`,
+        // validated the user's own, which may deliberately keep a previous
+        // Job's `controller-uid`). Those labels are never rewritten here.
+        // Only a Job stored without a selector (one that never passed the
+        // API server's defaulting, see [`effective_selector`]) gets the
+        // labels that default selector matches — and then only where the
+        // template does not set them.
+        if job.spec.selector.is_none() {
+            let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
+            for (k, v) in [
+                (CONTROLLER_UID_LABEL, job.metadata.uid.as_str()),
+                ("controller-uid", job.metadata.uid.as_str()),
+                (JOB_NAME_LABEL, name.as_str()),
+                ("job-name", name.as_str()),
+            ] {
+                labels.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+            }
         }
         if let Some(i) = index {
-            labels.insert(JOB_COMPLETION_INDEX.to_owned(), i.to_string());
+            pod.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert(JOB_COMPLETION_INDEX.to_owned(), i.to_string());
             let ann = pod.metadata.annotations.get_or_insert_with(BTreeMap::new);
             ann.insert(JOB_COMPLETION_INDEX.to_owned(), i.to_string());
             if let Some((f, ignored)) = failures {
@@ -1813,9 +1856,17 @@ where
             pod.spec.hostname = format!("{name}-{i}");
             add_index_env(&mut pod);
         }
-        pod.metadata
+        // Upstream `appendJobCompletionFinalizerIfNotFound`.
+        if !pod
+            .metadata
             .finalizers
-            .push(JOB_TRACKING_FINALIZER.to_owned());
+            .iter()
+            .any(|f| f == JOB_TRACKING_FINALIZER)
+        {
+            pod.metadata
+                .finalizers
+                .push(JOB_TRACKING_FINALIZER.to_owned());
+        }
         match self
             .ctx
             .sink
@@ -2876,6 +2927,30 @@ mod tests {
     use super::*;
     use rk_api_batch::{PodFailurePolicyOnExitCodesRequirement, PodFailurePolicyRule};
     use rk_api_core::{ContainerState, ContainerStateTerminated, ContainerStatus};
+
+    #[test]
+    fn indexed_generate_name_truncates_the_job_name_not_the_index() {
+        // Upstream `TestPodGenerateNameWithIndex`.
+        assert_eq!(pod_generate_name_with_index("my-job", 1), "my-job-1-");
+        let long = "a".repeat(63);
+        for index in [0, 7, 42, 1_000, 99_999] {
+            let got = pod_generate_name_with_index(&long, index);
+            let suffix = format!("-{index}-");
+            assert_eq!(got.len(), 58, "{got}");
+            assert!(got.ends_with(&suffix), "{got}");
+            assert_eq!(got, format!("{}{suffix}", "a".repeat(58 - suffix.len())));
+        }
+        // Exactly at the limit: nothing is cut.
+        let fits = "b".repeat(55);
+        assert_eq!(
+            pod_generate_name_with_index(&fits, 0),
+            format!("{fits}-0-")
+        );
+        assert_eq!(
+            pod_generate_name_with_index(&"b".repeat(56), 0),
+            format!("{}-0-", "b".repeat(55))
+        );
+    }
 
     #[test]
     fn index_set_is_compact_intervals() {

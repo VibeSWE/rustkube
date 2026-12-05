@@ -43,6 +43,7 @@ pub mod node_graph;
 pub mod pki;
 #[cfg(target_os = "linux")]
 mod proxy_owner;
+pub mod rbac_migration;
 pub mod server;
 
 pub use audit::{

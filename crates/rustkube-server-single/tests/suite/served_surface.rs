@@ -7,22 +7,25 @@
 //!
 //! * `upstream`: what a stock `kube-apiserver` v1.37.3 serves by default
 //!   (recorded once by `tools/served-surface/record_upstream.py`);
-//! * `owners`: the build-graph node owning each resource;
-//! * `reopen`: the explicit ledger of resources whose owner is marked `done`
-//!   in `docs/build-graph/graph.yaml` but which the shipped server does not
-//!   serve yet.
+//! * `owners`: the build-graph node owning each resource (the only place
+//!   ownership is recorded; a node's status is read from
+//!   `docs/build-graph/graph.yaml` at test time);
+//! * `missing`: the upstream resources the shipped server does not serve
+//!   yet. Everything else in `upstream` is the served baseline.
 //!
 //! Rules (the same as `tools/served-surface/surface.py`, which the release
 //! binary gate `tools/served-surface/run.sh` applies):
 //!
-//! * a resource owned by a `done` node is served with exactly the upstream
+//! * a resource of the served baseline is served with exactly the upstream
 //!   scope, kind, singular name, verbs, short names, categories and
-//!   subresource response kind;
-//! * a resource owned by a node that is not `done` is expected-missing and
-//!   must NOT be served;
-//! * nothing outside the upstream surface is served;
-//! * a `reopen` entry is legal only while its owner is still `done` and the
-//!   resource is still unserved.
+//!   subresource response kind, whatever the status of its owner;
+//! * a resource listed in `missing` passes only while it is not served AND
+//!   its owner is not `done`;
+//! * a resource that is served but still listed in `missing` fails: the
+//!   change that starts serving it deletes its line in the same commit;
+//! * nothing outside the upstream surface is served.
+//!
+//! There is no ledger of exceptions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -218,19 +221,47 @@ async fn fetch_served(admin: Admin<'_>) -> Value {
 #[allow(clippy::too_many_lines)]
 fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>) -> Vec<String> {
     let upstream = &fixture["upstream"];
-    let empty = Map::new();
-    let reopen = fixture["reopen"].as_object().unwrap_or(&empty);
     let up_res = upstream["resources"].as_object().unwrap();
     let served_res = served["resources"].as_object().unwrap();
     let mut failures = Vec::new();
-    let mut seen_reopen = BTreeSet::new();
     let mut expect_gvs = BTreeSet::new();
+
+    // The `missing` list is a plain sorted list of upstream resource keys.
+    if fixture.get("reopen").is_some() {
+        failures.push(
+            "fixture: the `reopen` ledger is gone; list unserved resources in `missing`".to_owned(),
+        );
+    }
+    let listed: Vec<&str> = fixture["missing"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let missing: BTreeSet<&str> = listed.iter().copied().collect();
+    if listed != missing.iter().copied().collect::<Vec<_>>() {
+        failures.push("fixture: `missing` must be sorted and free of duplicates".to_owned());
+    }
+    for key in &listed {
+        let known = up_res.iter().any(|(gv, rs)| {
+            key.strip_prefix(gv.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|name| rs.get(name).is_some())
+        });
+        if !known {
+            failures.push(format!(
+                "{key}: listed in `missing` but not an upstream resource"
+            ));
+        }
+    }
 
     for (gv, rs) in up_res {
         let rules = fixture["owners"].get(gv).and_then(Value::as_object);
         for (name, want) in rs.as_object().unwrap() {
             let key = format!("{gv}/{name}");
             let got = served_res.get(gv).and_then(|m| m.get(name));
+            let is_missing = missing.contains(key.as_str());
+            if !is_missing {
+                expect_gvs.insert(gv.clone());
+            }
             let Some(node) = owner_rule(rules, name) else {
                 failures.push(format!("{key}: no owner rule in the fixture"));
                 continue;
@@ -241,55 +272,31 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
                 ));
                 continue;
             };
-            if let Some(gap) = reopen.get(&key) {
-                seen_reopen.insert(key.clone());
-                if gap["node"] != json!(node) {
+            if is_missing {
+                if got.is_some() {
                     failures.push(format!(
-                        "{key}: reopen entry names {} but the owner is {node:?}",
-                        gap["node"]
+                        "{key}: served but listed in `missing` (owner {node}): delete its line from `missing` in tools/served-surface/surface.json in the same change"
                     ));
-                }
-                if gap["evidence"].as_str().unwrap_or("").trim().is_empty() {
-                    failures.push(format!("{key}: reopen entry without evidence"));
-                }
-                if status != "done" {
-                    failures.push(format!(
-                        "{key}: reopen entry is stale, owner {node} is {status}: delete the entry"
-                    ));
-                } else if got.is_some() {
-                    failures.push(format!(
-                        "{key}: listed in reopen but served: delete the entry (owner {node})"
-                    ));
+                } else if status == "done" {
+                    failures.push(format!("{key}: owned by done node {node} but NOT served"));
                 }
                 continue;
             }
-            if status == "done" {
-                let Some(got) = got else {
-                    failures.push(format!("{key}: owned by done node {node} but NOT served"));
-                    continue;
-                };
-                for f in COMPARED {
-                    if want.get(f) != got.get(f) {
-                        failures.push(format!(
-                            "{key}: {f} differs from upstream (owner {node}): served {}, upstream {}",
-                            got.get(f).unwrap_or(&Value::Null),
-                            want.get(f).unwrap_or(&Value::Null),
-                        ));
-                    }
-                }
-                expect_gvs.insert(gv.clone());
-            } else if got.is_some() {
+            let Some(got) = got else {
                 failures.push(format!(
-                    "{key}: expected-missing (owner {node} is {status}) but served: mark the owner done or fix the owner rule"
+                    "{key}: in the served baseline (owner {node}, {status}) but NOT served"
                 ));
+                continue;
+            };
+            for f in COMPARED {
+                if want.get(f) != got.get(f) {
+                    failures.push(format!(
+                        "{key}: {f} differs from upstream (owner {node}): served {}, upstream {}",
+                        got.get(f).unwrap_or(&Value::Null),
+                        want.get(f).unwrap_or(&Value::Null),
+                    ));
+                }
             }
-        }
-    }
-    for key in reopen.keys() {
-        if !seen_reopen.contains(key) {
-            failures.push(format!(
-                "{key}: reopen entry does not name an upstream resource"
-            ));
         }
     }
     for (gv, rs) in served_res {
@@ -303,7 +310,8 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
         }
     }
 
-    // A group-version is served exactly when one of its resources is.
+    // A group-version is served exactly when one of its resources is in the
+    // served baseline.
     let want_core: Vec<&Value> = upstream["coreVersions"]
         .as_array()
         .unwrap()
@@ -357,11 +365,11 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
     failures
 }
 
-/// The gate itself, its negative controls (a done node's resource that is
-/// not served, a different verb set, an expected-missing resource that is
-/// served, a stale `reopen` entry) and a smoke of what the newly served
-/// kinds need from the shipped server: the system PriorityClasses, the Job
-/// strategy + controller, StorageClass update validation, CRDs.
+/// The gate itself, negative controls on the committed fixture (derived
+/// from it, so they keep working as the `missing` list shrinks) and a smoke
+/// of what the newly served kinds need from the shipped server: the system
+/// PriorityClasses, the Job strategy + controller, StorageClass update
+/// validation, CRDs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn served_surface_matches_upstream_for_done_nodes() {
@@ -400,24 +408,32 @@ async fn served_surface_matches_upstream_for_done_nodes() {
         assert!(removed.is_some(), "{gv}/{name} is served");
         s
     };
-    let f = compare(&fixture, &without("batch/v1", "jobs"), &statuses);
-    assert!(
-        f.contains(
-            &"batch/v1/jobs: owned by done node rk-controllers-workloads but NOT served".to_owned()
-        ),
-        "{f:?}"
-    );
-    let f = compare(
-        &fixture,
-        &without("storage.k8s.io/v1", "volumeattachments/status"),
-        &statuses,
-    );
-    assert_eq!(
-        f,
-        [
-            "storage.k8s.io/v1/volumeattachments/status: owned by done node rk-controllers-storage but NOT served"
-        ]
-    );
+    // (a) A baseline resource must stay served whatever its owner's status:
+    // with the owner reopened, in progress or done alike.
+    for status in ["todo", "in-progress", "done"] {
+        let mut st = statuses.clone();
+        st.insert("rk-controllers-workloads".to_owned(), status.to_owned());
+        assert_eq!(
+            compare(&fixture, &without("batch/v1", "jobs"), &st),
+            [format!(
+                "batch/v1/jobs: in the served baseline (owner rk-controllers-workloads, {status}) but NOT served"
+            )]
+        );
+    }
+    for (gv, name) in [
+        ("storage.k8s.io/v1", "volumeattachments/status"),
+        ("v1", "bindings"),
+        ("v1", "componentstatuses"),
+    ] {
+        let f = compare(&fixture, &without(gv, name), &statuses);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f.first()
+                .unwrap()
+                .starts_with(&format!("{gv}/{name}: in the served baseline (owner ")),
+            "{f:?}"
+        );
+    }
     let mut wrong = served.clone();
     wrong["resources"]["node.k8s.io/v1"]["runtimeclasses"]["verbs"] = json!(["get", "list"]);
     let f = compare(&fixture, &wrong, &statuses);
@@ -428,43 +444,44 @@ async fn served_surface_matches_upstream_for_done_nodes() {
         ),
         "{f:?}"
     );
-    let mut extra = served.clone();
-    extra["resources"]["batch/v1"]["cronjobs"] =
-        fixture["upstream"]["resources"]["batch/v1"]["cronjobs"].clone();
-    let f = compare(&fixture, &extra, &statuses);
-    assert_eq!(f.len(), 1, "{f:?}");
-    assert!(
-        f.first().unwrap().starts_with(
-            "batch/v1/cronjobs: expected-missing (owner rk-controllers-rest is todo) but served"
-        ),
-        "{f:?}"
-    );
     let mut unknown = served.clone();
     unknown["resources"]["v1"]["widgets"] = json!({});
     assert_eq!(
         compare(&fixture, &unknown, &statuses),
         ["v1/widgets: served but not part of the upstream \"v1.37.3\" surface"]
     );
-    // A `reopen` entry never hides a served resource, a regression of
-    // another resource or a reopened (no longer `done`) owner.
-    let mut ledger = fixture.clone();
-    ledger["reopen"]["batch/v1/jobs"] =
-        json!({ "node": "rk-controllers-workloads", "evidence": "GET -> 404" });
-    let f = compare(&ledger, &served, &statuses);
-    assert_eq!(
-        f,
-        [
-            "batch/v1/jobs: listed in reopen but served: delete the entry (owner rk-controllers-workloads)"
-        ]
-    );
-    let mut reopened = statuses.clone();
-    reopened.insert("rk-controllers-workloads".to_owned(), "todo".to_owned());
-    let f = compare(&ledger, &without("batch/v1", "jobs"), &reopened);
-    assert!(
-        f.iter().any(|m| m
-            == "batch/v1/jobs: reopen entry is stale, owner rk-controllers-workloads is todo: delete the entry"),
-        "{f:?}"
-    );
+    // (b) + (c) on every resource still listed as missing: serving it
+    // without deleting its line fails, and so does marking its owner done.
+    for key in fixture["missing"].as_array().unwrap() {
+        let key = key.as_str().unwrap();
+        let (gv, name) = fixture["upstream"]["resources"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter_map(|gv| Some((gv.as_str(), key.strip_prefix(gv.as_str())?.strip_prefix('/')?)))
+            .max_by_key(|(gv, _)| gv.len())
+            .unwrap();
+        let node = owner_rule(fixture["owners"].get(gv).and_then(Value::as_object), name).unwrap();
+        let mut extra = served.clone();
+        if extra["resources"].get(gv).is_none() {
+            extra["resources"][gv] = json!({});
+        }
+        extra["resources"][gv][name] = fixture["upstream"]["resources"][gv][name].clone();
+        let f = compare(&fixture, &extra, &statuses);
+        assert!(
+            f.iter().any(|m| m.starts_with(&format!(
+                "{key}: served but listed in `missing` (owner {node}): delete its line"
+            ))),
+            "{f:?}"
+        );
+        let mut done = statuses.clone();
+        done.insert(node.to_owned(), "done".to_owned());
+        let f = compare(&fixture, &served, &done);
+        assert!(
+            f.contains(&format!("{key}: owned by done node {node} but NOT served")),
+            "{f:?}"
+        );
+    }
 
     // --- what the newly served kinds need from the shipped server --------
     // Bootstrap: the two system PriorityClasses, as upstream creates them.
@@ -701,6 +718,128 @@ async fn served_surface_matches_upstream_for_done_nodes() {
     assert_eq!(doc["resources"][0]["name"], "widgets");
 
     h.shutdown().await.unwrap();
+}
+
+/// The four rules on a SYNTHETIC fixture and graph, independent of the
+/// committed ones (the same scenario as `CompareTest` in
+/// `tools/served-surface/test_unit.py`): `core` is done, `workloads` was
+/// reopened but `batch/v1/jobs` is in the served baseline, `logs` and `rest`
+/// are unfinished and own the `missing` resources.
+#[test]
+fn comparison_rules_on_a_synthetic_fixture() {
+    let res = |kind: &str| json!({ "kind": kind, "namespaced": true, "singularName": "", "verbs": ["get", "list"] });
+    let fixture = json!({
+        "upstream": {
+            "kubernetesVersion": "v9.9.9",
+            "coreVersions": ["v1"],
+            "groups": [
+                { "name": "apps", "versions": ["v1"], "preferredVersion": "v1" },
+                { "name": "batch", "versions": ["v1"], "preferredVersion": "v1" },
+                { "name": "rest.example", "versions": ["v1"], "preferredVersion": "v1" },
+            ],
+            "resources": {
+                "v1": { "pods": res("Pod"), "pods/log": res("Pod"), "pods/status": res("Pod") },
+                "apps/v1": { "deployments": res("Deployment") },
+                "batch/v1": { "cronjobs": res("CronJob"), "jobs": res("Job") },
+                "rest.example/v1": { "things": res("Thing") },
+            },
+        },
+        "owners": {
+            "v1": { "*": "core", "pods/log": "logs" },
+            "apps/v1": { "*": "core" },
+            "batch/v1": { "jobs": "workloads", "cronjobs": "rest" },
+            "rest.example/v1": { "*": "rest" },
+        },
+        "missing": ["batch/v1/cronjobs", "rest.example/v1/things", "v1/pods/log"],
+    });
+    let served = json!({
+        "coreVersions": ["v1"],
+        "groups": [
+            { "name": "apps", "versions": ["v1"], "preferredVersion": "v1" },
+            { "name": "batch", "versions": ["v1"], "preferredVersion": "v1" },
+        ],
+        "resources": {
+            "v1": { "pods": res("Pod"), "pods/status": res("Pod") },
+            "apps/v1": { "deployments": res("Deployment") },
+            "batch/v1": { "jobs": res("Job") },
+        },
+    });
+    let statuses: BTreeMap<String, String> = [
+        ("core", "done"),
+        ("workloads", "todo"),
+        ("logs", "in-progress"),
+        ("rest", "todo"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let with = |node: &str, status: &str| {
+        let mut st = statuses.clone();
+        st.insert(node.to_owned(), status.to_owned());
+        st
+    };
+    assert_eq!(compare(&fixture, &served, &statuses), [] as [&str; 0]);
+
+    // (a) a baseline resource stays served whatever its owner's status.
+    let mut s = served.clone();
+    s["resources"]["batch/v1"].as_object_mut().unwrap().remove("jobs");
+    assert_eq!(
+        compare(&fixture, &s, &statuses),
+        ["batch/v1/jobs: in the served baseline (owner workloads, todo) but NOT served"]
+    );
+    let mut s = served.clone();
+    s["resources"]["v1"].as_object_mut().unwrap().remove("pods/status");
+    assert_eq!(
+        compare(&fixture, &s, &statuses),
+        ["v1/pods/status: in the served baseline (owner core, done) but NOT served"]
+    );
+    // (b) an unserved resource passes only while its owner is not done.
+    assert_eq!(
+        compare(&fixture, &served, &with("logs", "done")),
+        ["v1/pods/log: owned by done node logs but NOT served"]
+    );
+    assert_eq!(compare(&fixture, &served, &with("logs", "blocked")), [] as [&str; 0]);
+    // (c) served but listed as missing: the fixture changes in the same
+    // commit, by exactly one deleted line.
+    let mut s = served.clone();
+    s["resources"]["batch/v1"]["cronjobs"] = res("CronJob");
+    let f = compare(&fixture, &s, &statuses);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(
+        f.first()
+            .unwrap()
+            .starts_with("batch/v1/cronjobs: served but listed in `missing` (owner rest): delete its line"),
+        "{f:?}"
+    );
+    let mut fixed = fixture.clone();
+    fixed["missing"] = json!(["rest.example/v1/things", "v1/pods/log"]);
+    assert_eq!(compare(&fixed, &s, &statuses), [] as [&str; 0]);
+    // (d) the list is not a ledger: sorted upstream keys, nothing else.
+    let mut bad = fixture.clone();
+    bad["missing"] = json!(["v1/pods/log", "batch/v1/cronjobs", "rest.example/v1/things"]);
+    assert_eq!(
+        compare(&bad, &served, &statuses),
+        ["fixture: `missing` must be sorted and free of duplicates"]
+    );
+    bad["missing"] = json!(["batch/v1/cronjobs", "batch/v1/nope", "rest.example/v1/things", "v1/pods/log"]);
+    assert_eq!(
+        compare(&bad, &served, &statuses),
+        ["batch/v1/nope: listed in `missing` but not an upstream resource"]
+    );
+    let mut bad = fixture.clone();
+    bad["reopen"] = json!({});
+    assert_eq!(
+        compare(&bad, &served, &statuses),
+        ["fixture: the `reopen` ledger is gone; list unserved resources in `missing`"]
+    );
+    // A group whose every resource is missing is not served at all.
+    let mut s = served.clone();
+    s["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "rest.example", "versions": ["v1"], "preferredVersion": "v1" }));
+    let f = compare(&fixture, &s, &statuses);
+    assert!(f.iter().any(|m| m.starts_with("/apis groups:")), "{f:?}");
 }
 
 #[test]
