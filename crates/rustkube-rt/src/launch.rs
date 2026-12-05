@@ -1522,31 +1522,55 @@ fn verify_volume_flags(fd: &OwnedFd, read_only: bool) -> io::Result<()> {
     check_volume_flags(rustix::fs::fstatvfs(fd)?.f_flag, read_only)
 }
 
-/// Opens every source beneath the pinned volume root, then attaches the binds
-/// one at a time in [`next_mount`] order, **re-resolving** every pending
-/// destination after each attach (a child is resolved only once its lexical
-/// and resolved parents are mounted). Each bind is a non-recursive clone of
-/// the pinned source (`open_tree` + `move_mount`) onto the pinned
-/// destination with [`pod_volume_attrs`]; its effective flags are verified
-/// on the attached fd. Finally every destination must still resolve to
-/// exactly its own attached mount (mount-id equality): nothing shadowed,
-/// nothing redirected.
-fn apply_bind_mounts(
-    rootfs: BorrowedFd<'_>,
+/// A bind mount source opened beneath [`PinnedVolumeRoot`] and cloned into a
+/// detached mount tree (`open_tree(OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)`)
+/// **before** `unshare(CLONE_NEWNS)`: Linux's `open_tree` returns `EINVAL`
+/// when given an fd from another mount namespace, whereas a detached tree has
+/// no mount namespace and can be `move_mount`ed after `unshare(CLONE_NEWNS)`.
+#[derive(Debug)]
+struct StagedMount {
+    tree: rk_mount::DetachedTree,
+    is_dir: bool,
+}
+
+/// Opens every bind source beneath the pinned `--volume-root` and clones each
+/// into a detached [`rk_mount::DetachedTree`] while still in `vroot`'s mount
+/// namespace.
+fn prepare_bind_mounts(
     vroot: Option<&PinnedVolumeRoot>,
     mounts: &[LaunchMount],
-) -> io::Result<Vec<AppliedMount>> {
-    use rustix::fs::{FileType, OFlags};
+) -> io::Result<Vec<Option<StagedMount>>> {
+    use rustix::fs::FileType;
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
     let vroot = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
-    let mut sources = Vec::with_capacity(mounts.len());
+    let mut staged = Vec::with_capacity(mounts.len());
     for m in mounts {
         let fd = step("open mount source", open_mount_source(vroot, m))?;
         let is_dir =
             FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
-        sources.push((fd, is_dir));
+        let tree = rk_mount::clone_tree(&fd, false).map_err(rk_err("bind mount (open_tree)"))?;
+        staged.push(Some(StagedMount { tree, is_dir }));
+    }
+    Ok(staged)
+}
+
+/// Attaches the pre-cloned detached bind trees one at a time in [`next_mount`]
+/// order, **re-resolving** every pending destination after each attach (a child
+/// is resolved only once its lexical and resolved parents are mounted). Each
+/// detached tree is attached (`move_mount`) onto the pinned destination with
+/// [`pod_volume_attrs`]; its effective flags are verified on the attached fd.
+/// Finally every destination must still resolve to exactly its own attached
+/// mount (mount-id equality): nothing shadowed, nothing redirected.
+fn apply_bind_mounts(
+    rootfs: BorrowedFd<'_>,
+    mounts: &[LaunchMount],
+    staged: &mut [Option<StagedMount>],
+) -> io::Result<Vec<AppliedMount>> {
+    use rustix::fs::OFlags;
+    if mounts.is_empty() {
+        return Ok(Vec::new());
     }
     let mut pending: Vec<usize> = (0..mounts.len()).collect();
     let mut applied: Vec<AppliedMount> = Vec::with_capacity(mounts.len());
@@ -1557,16 +1581,17 @@ fn apply_bind_mounts(
             keys.push(step("order mounts", dest_key(rootfs, &m.container_path))?);
         }
         let i = pending.remove(next_mount(&keys).min(pending.len() - 1));
-        let (Some(m), Some((src, is_dir))) = (mounts.get(i), sources.get(i)) else {
+        let (Some(m), Some(src)) = (mounts.get(i), staged.get_mut(i).and_then(Option::take)) else {
             return Err(bad("mount index"));
         };
         let target = step(
             "open mount target",
-            open_mount_target(rootfs, &m.container_path, *is_dir),
+            open_mount_target(rootfs, &m.container_path, src.is_dir),
         )?;
-        let attached = rk_mount::clone_tree(src, false)
-            .and_then(|t| t.attach(&target, &pod_volume_attrs(m.read_only)))
-            .map_err(rk_err("bind mount (open_tree + move_mount)"))?;
+        let attached = src
+            .tree
+            .attach(&target, &pod_volume_attrs(m.read_only))
+            .map_err(rk_err("bind mount (move_mount)"))?;
         let mount_id = rk_mount::mount_id(attached.root()).map_err(rk_err("mount id"))?;
         let fd = attached.into_fd();
         verify_volume_flags(&fd, m.read_only)?;
@@ -1810,7 +1835,7 @@ struct RootfsSetup {
 fn setup_rootfs(
     spec: &LaunchSpec,
     root: &Path,
-    vroot: Option<&PinnedVolumeRoot>,
+    staged: &mut [Option<StagedMount>],
     mountinfo: &OwnedFd,
 ) -> io::Result<RootfsSetup> {
     use rustix::fs::Mode;
@@ -1850,7 +1875,7 @@ fn setup_rootfs(
             None,
         );
     }
-    let applied = apply_bind_mounts(rootfd.as_fd(), vroot, &spec.mounts)?;
+    let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged)?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
     }
@@ -1869,6 +1894,18 @@ fn setup_rootfs(
 
 fn build_mounts(spec: &LaunchSpec, vroot: Option<&PinnedVolumeRoot>) -> io::Result<()> {
     use rustix::fs::Mode;
+    if spec.readonly_rootfs && spec.rootfs.is_none() {
+        return Err(bad("readonly_rootfs requires a rootfs"));
+    }
+    if !spec.mounts.is_empty() && spec.rootfs.is_none() {
+        return Err(bad("mounts require a rootfs"));
+    }
+    // Clone every bind source into a detached mount tree while still in
+    // `vroot`'s mount namespace: Linux `open_tree(OPEN_TREE_CLONE)` rejects
+    // fds belonging to a different mount namespace with `EINVAL`, whereas a
+    // detached tree has no mount namespace and attaches cleanly after
+    // `unshare(CLONE_NEWNS)`.
+    let mut staged = prepare_bind_mounts(vroot, &spec.mounts)?;
     let mut uf = UnshareFlags::NEWNS;
     if spec.cgroup.is_some() {
         uf |= UnshareFlags::NEWCGROUP;
@@ -1881,20 +1918,14 @@ fn build_mounts(spec: &LaunchSpec, vroot: Option<&PinnedVolumeRoot>) -> io::Resu
             MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
         ),
     )?;
-    if spec.readonly_rootfs && spec.rootfs.is_none() {
-        return Err(bad("readonly_rootfs requires a rootfs"));
-    }
     let setup = match &spec.rootfs {
         Some(root) => {
             // P1-2 / P0-2: captured before any container mount exists (see
             // `open_trusted_mountinfo`); never the container's own `/proc`.
             let mountinfo = open_trusted_mountinfo()?;
-            Some(setup_rootfs(spec, root, vroot, &mountinfo)?)
+            Some(setup_rootfs(spec, root, &mut staged, &mountinfo)?)
         }
         None => {
-            if !spec.mounts.is_empty() {
-                return Err(bad("mounts require a rootfs"));
-            }
             step(
                 "mount /proc",
                 rustix::mount::mount(
@@ -3738,6 +3769,27 @@ mod tests {
         };
         let e = run_container(ours.as_fd(), &spec).unwrap_err();
         assert!(e.to_string().contains("requires a rootfs"), "{e}");
+    }
+
+    #[test]
+    fn prepare_bind_mounts_checks_vroot_and_build_mounts_checks_rootfs() {
+        assert!(prepare_bind_mounts(None, &[]).unwrap().is_empty());
+        let m = LaunchMount {
+            source_root: PathBuf::from("/v/pods/u1/volumes/v"),
+            sub_path: String::new(),
+            container_path: PathBuf::from("/data"),
+            read_only: true,
+            root_identity: Some((1, 2)),
+            subpath_symlinks_beneath: false,
+        };
+        let e = prepare_bind_mounts(None, std::slice::from_ref(&m)).unwrap_err();
+        assert!(e.to_string().contains("--volume-root"), "{e}");
+        let spec = LaunchSpec {
+            mounts: vec![m],
+            ..LaunchSpec::default()
+        };
+        let e = build_mounts(&spec, None).unwrap_err();
+        assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
     }
 
     #[test]

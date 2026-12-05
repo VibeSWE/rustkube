@@ -939,6 +939,8 @@ fn validate_fresh_dir(fd: &OwnedFd) -> Result<(u64, u64), String> {
             }
         }
         Err(Errno::NOENT) => {
+            rustix::fs::seek(fd, rustix::fs::SeekFrom::Start(0))
+                .map_err(|e| format!("lseek dir: {e}"))?;
             let dir = rustix::fs::Dir::read_from(fd).map_err(|e| format!("readdir: {e}"))?;
             for ent in dir {
                 let ent = ent.map_err(|e| format!("readdir: {e}"))?;
@@ -958,12 +960,23 @@ fn validate_fresh_dir(fd: &OwnedFd) -> Result<(u64, u64), String> {
 
 /// `true` once the directory behind the pinned `fd` has been removed
 /// (`rmdir`ed), wherever its name went: `st_nlink == 0` (tmpfs, ext4, ...)
-/// or `getdents` refused with `ENOENT` — the VFS marks an `rmdir`ed inode
-/// dead (`S_DEAD`) on every filesystem, including cgroupfs / kernfs, which
-/// keeps reporting `st_nlink == 2` for a removed directory.
+/// or `getdents` from offset 0 returns `ENOENT` / zero entries — the VFS
+/// marks an `rmdir`ed inode dead (`S_DEAD`) on every filesystem, including
+/// cgroupfs / kernfs, which keeps reporting `st_nlink == 2` for a removed
+/// directory.
 fn dir_is_removed(fd: &OwnedFd) -> Result<bool, Errno> {
     if rustix::fs::fstat(fd)?.st_nlink == 0 {
         return Ok(true);
+    }
+    // Rewind the open-file-description offset to 0 before reading: an earlier
+    // `remove_descendants` (or prior check) advances `fd`'s cursor to EOF,
+    // where kernfs/cgroupfs returns 0 bytes instead of `ENOENT` even on an
+    // `S_DEAD` directory. At offset 0, every live directory has at least `.`
+    // and `..`, so `None` (0 entries) also proves removal.
+    match rustix::fs::seek(fd, rustix::fs::SeekFrom::Start(0)) {
+        Ok(_) => {}
+        Err(Errno::NOENT) => return Ok(true),
+        Err(e) => return Err(e),
     }
     let mut dir = match rustix::fs::Dir::read_from(fd) {
         Ok(d) => d,
@@ -971,9 +984,9 @@ fn dir_is_removed(fd: &OwnedFd) -> Result<bool, Errno> {
         Err(e) => return Err(e),
     };
     match dir.read() {
-        Some(Err(Errno::NOENT)) => Ok(true),
+        Some(Err(Errno::NOENT)) | None => Ok(true),
         Some(Err(e)) => Err(e),
-        Some(Ok(_)) | None => Ok(false),
+        Some(Ok(_)) => Ok(false),
     }
 }
 
@@ -1390,6 +1403,10 @@ fn remove_descendants(dir: &OwnedFd, shown: &Path, depth: usize) -> Result<(), R
     if depth > CGROUP_MAX_DEPTH {
         return Err(RemoveErr::Io(shown.to_path_buf(), Errno::LOOP));
     }
+    // Always rewind the directory cursor to offset 0 so a prior `dir_is_removed`
+    // probe or an earlier retry pass never leaves this scan starting at EOF.
+    rustix::fs::seek(dir, rustix::fs::SeekFrom::Start(0))
+        .map_err(|e| RemoveErr::Io(shown.to_path_buf(), e))?;
     let entries =
         rustix::fs::Dir::read_from(dir).map_err(|e| RemoveErr::Io(shown.to_path_buf(), e))?;
     let mut subdirs: Vec<std::ffi::CString> = Vec::new();
@@ -3060,9 +3077,61 @@ mod tests {
         assert!(run.path().join(OWNED_CGROUP_STATE_FILE).exists());
     }
 
+    /// Regression: reading a pinned directory fd all the way to EOF (as
+    /// `remove_descendants` / earlier passes do) must not break subsequent
+    /// `dir_is_removed` checks or `remove_descendants` retries.
+    #[test]
+    fn dir_is_removed_and_remove_descendants_rewind_after_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let owned = OwnedCgroup::create(&parent).unwrap();
+        let nested = owned.path().join("pod-1").join("ctr-1");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // Drain the pinned fd all the way to EOF before probing or removing.
+        let count = rustix::fs::Dir::read_from(&owned.fd)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len();
+        assert!(count >= 3, "saw ., .., and pod-1 (got {count})");
+        assert!(
+            !dir_is_removed(&owned.fd).unwrap(),
+            "live dir still reports not-removed after EOF rewind"
+        );
+
+        // Drain to EOF again, then verify `remove_descendants` rewinds and
+        // still removes the nested subtree.
+        let _ = rustix::fs::Dir::read_from(&owned.fd)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        remove_descendants(&owned.fd, owned.path(), 0).unwrap();
+        assert!(!owned.path().join("pod-1").exists(), "descendants removed");
+
+        // Drain to EOF right before removing the directory itself, then verify
+        // `dir_is_removed` still detects removal.
+        let _ = rustix::fs::Dir::read_from(&owned.fd)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        std::fs::remove_dir(owned.path()).unwrap();
+        assert!(
+            dir_is_removed(&owned.fd).unwrap(),
+            "removed dir detected even when fd was previously read to EOF"
+        );
+
+        // Full `reap` with nested children also succeeds end-to-end.
+        let owned2 = OwnedCgroup::create(&parent).unwrap();
+        std::fs::create_dir_all(owned2.path().join("pod-2/ctr-2")).unwrap();
+        owned2.reap(Duration::from_millis(200)).unwrap();
+        assert!(!owned2.path().exists());
+    }
+
     /// `dir_is_removed` on cgroupfs too (kernfs keeps `st_nlink == 2` for a
-    /// removed directory; the `S_DEAD` `getdents` check catches it). Runs
-    /// only where this process may create a child of its own cgroup.
+    /// removed directory; the `S_DEAD` `getdents` check catches it even when
+    /// the fd was previously read all the way to EOF). Runs only where this
+    /// process may create a child of its own cgroup.
     #[test]
     fn dir_is_removed_detects_an_rmdired_cgroupfs_directory() {
         let Some(own) = std::fs::read_to_string("/proc/self/cgroup")
@@ -3082,8 +3151,23 @@ mod tests {
         let fd = rustix::fs::open(&probe, dir_open_flags(), Mode::empty()).unwrap();
         assert!(!dir_is_removed(&fd).unwrap());
         assert!(validate_fresh_dir(&fd).is_ok(), "a fresh cgroup validates");
+        // Simulate `remove_descendants` advancing `fd`'s open-file-description
+        // offset all the way to EOF before `rmdir` + `dir_is_removed`.
+        let entries = rustix::fs::Dir::read_from(&fd)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!entries.is_empty(), "cgroupfs dir has entries");
+        assert!(!dir_is_removed(&fd).unwrap(), "still live after EOF drain");
+        let _ = rustix::fs::Dir::read_from(&fd)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         std::fs::remove_dir(&probe).unwrap();
-        assert!(dir_is_removed(&fd).unwrap(), "removed cgroup detected");
+        assert!(
+            dir_is_removed(&fd).unwrap(),
+            "removed cgroup detected after EOF drain"
+        );
     }
 
     /// R4 P1-7 (a): an unreadable / missing procfs is an ERROR, never

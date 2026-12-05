@@ -182,8 +182,27 @@ pub struct Stack {
     pub kill_list: Vec<OwnedFd>,
 }
 
+fn bin_override(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 fn rt_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rustkube-rt"))
+    if let Some(p) = bin_override("RUSTKUBE_RT_BIN") {
+        return p;
+    }
+    let compiled = PathBuf::from(env!("CARGO_BIN_EXE_rustkube-rt"));
+    if compiled.exists() {
+        return compiled;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("rustkube-rt");
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+    compiled
 }
 
 impl Stack {
@@ -199,8 +218,15 @@ impl Stack {
             ))
         });
         let name = format!("rk-test-anchor-{tag}-{}", std::process::id());
-        let real_anchor = rt_bin().with_file_name("rustkube-anchor");
-        let (mut cmd, anchor_bin) = if real_anchor.exists() {
+        let rt = rt_bin();
+        let launch = bin_override("RUSTKUBE_LAUNCH_BIN")
+            .unwrap_or_else(|| rt.with_file_name("rustkube-launch"));
+        let explicit_anchor = bin_override("RUSTKUBE_ANCHOR_BIN");
+        let real_anchor = explicit_anchor
+            .clone()
+            .unwrap_or_else(|| rt.with_file_name("rustkube-anchor"));
+        let use_real_anchor = explicit_anchor.is_some() || real_anchor.exists();
+        let (mut cmd, anchor_bin) = if use_real_anchor {
             (
                 Command::new(&real_anchor),
                 "rustkube-anchor(release bin)".to_owned(),
@@ -211,13 +237,13 @@ impl Stack {
             (c, "test-binary(role=anchor)".to_owned())
         };
         let mut rt_args: Vec<OsString> = vec![
-            rt_bin().into(),
+            rt.into(),
             "--anchor".into(),
             name.clone().into(),
             "--run-dir".into(),
             run_dir.clone().into(),
             "--launch".into(),
-            rt_bin().with_file_name("rustkube-launch").into(),
+            launch.into(),
             "--isolation".into(),
             o.isolation.into(),
             "--log-root".into(),
@@ -240,7 +266,7 @@ impl Stack {
         .env_remove("RK_TEST_ROLE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-        if real_anchor.exists() {
+        if use_real_anchor {
             cmd.env_remove("RK_TEST_ROLE");
         } else {
             cmd.env("RK_TEST_ROLE", "anchor");
