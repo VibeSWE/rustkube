@@ -63,6 +63,11 @@ pub const RESOURCE_CLAIM_MAX_RESERVED_FOR: usize = 256;
 /// `firstAvailable` alternative can be chosen instead of failing at PreBind).
 pub const MAX_ALLOCATION_RESULTS: usize = 32;
 
+/// Kubernetes `resource.FirstAvailableDeviceRequestMaxSize`: upper bound on
+/// `firstAvailable` alternatives per request, used for prioritized-list
+/// scoring (`FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE - index`).
+pub const FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE: i64 = 8;
+
 /// Finalizer protecting an allocated `ResourceClaim` from deletion while its
 /// devices are in use (upstream `resourceapi.Finalizer`).
 pub const DELETE_PROTECTION_FINALIZER: &str = "resource.kubernetes.io/delete-protection";
@@ -307,6 +312,9 @@ pub struct DraDeviceInput {
     pub binding_conditions: Vec<String>,
     /// `Device.bindingFailureConditions`.
     pub binding_failure_conditions: Vec<String>,
+    /// `true` when `Device.consumesCounters` is non-empty (unsupported here:
+    /// excluded so shared pool counters can never be over-allocated).
+    pub consumes_counters: bool,
 }
 
 /// Node visibility of a `ResourceSlice`.
@@ -506,6 +514,23 @@ pub struct DraConsumerRef {
     pub uid: String,
 }
 
+/// Mirror of `resource.k8s.io/v1.AllocatedDeviceStatus` (conditions used to
+/// verify `bindingConditions` / `bindingFailureConditions` on already-allocated
+/// claims).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DraAllocatedDeviceStatus {
+    /// Driver name.
+    pub driver: String,
+    /// Pool name.
+    pub pool: String,
+    /// Device name.
+    pub device: String,
+    /// Optional `shareID` (canonical lowercase UUID).
+    pub share_id: Option<String>,
+    /// `(condition_type, status)` pairs (e.g. `("Ready", "True")`).
+    pub conditions: Vec<(String, String)>,
+}
+
 /// Mirror of `resource.k8s.io/v1.ResourceClaim`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResourceClaimInput {
@@ -531,6 +556,8 @@ pub struct ResourceClaimInput {
     pub allocation: Option<DraClaimAllocation>,
     /// `status.reservedFor`.
     pub reserved_for: Vec<DraConsumerRef>,
+    /// `status.devices` (driver-reported allocated device conditions).
+    pub device_statuses: Vec<DraAllocatedDeviceStatus>,
 }
 
 impl ResourceClaimInput {
@@ -709,6 +736,7 @@ struct SlotInfo {
     req: u32,
     n_subs: u32,
     cand_base: u32,
+    is_first_available: bool,
 }
 
 /// Cached static match state per `(sub-request slot, inventory device)`.
@@ -778,6 +806,11 @@ struct AssumedClaimEntry {
     consumer: DraConsumerRef,
     /// `Some` when this reservation allocates a previously unallocated claim.
     allocation: Option<DraClaimAllocation>,
+    /// `Some(base_rv)` when a status write's outcome could not be confirmed
+    /// (lost response + failed reconciliation GET): kept charged across
+    /// `unreserve` until a newer watch event (`rv > base_rv`), deletion,
+    /// replacement UID, or reconciliation GET (`rv >= base_rv`) resolves it.
+    unresolved_base_rv: Option<u64>,
 }
 
 /// Last state of a claim written (or reconciled) by this scheduler, kept
@@ -917,6 +950,12 @@ pub struct DraState {
     assumed: BTreeMap<String, Vec<AssumedClaimEntry>>,
     /// `claim_key` -> state this scheduler persisted, until observed.
     persisted: BTreeMap<String, PersistedWrite>,
+    /// `claim_key` -> highest deleted `resourceVersion` watermark (prevents a
+    /// late completion for a deleted claim from resurrecting a ghost charge).
+    deleted_claim_rv: BTreeMap<String, u64>,
+    /// Superseded / deleted claim UIDs (prevents a late completion for an
+    /// older incarnation from discarding a replacement claim's allocation).
+    superseded_claim_uids: BTreeSet<String>,
     inventory: Inventory,
     generation: u64,
 }
@@ -973,16 +1012,38 @@ impl DraState {
     /// Adds or replaces a `ResourceClaim` as observed by the informer. A
     /// persisted-write record for the same UID is dropped once this
     /// observation is at least as new; a different UID (replacement claim)
-    /// drops it too.
+    /// drops it too and marks the previous UID superseded.
     pub fn upsert_resource_claim(&mut self, claim: ResourceClaimInput) {
         let key = claim.key();
         let observed = claim.rv();
-        if self
-            .persisted
-            .get(&key)
-            .is_some_and(|p| p.uid != claim.uid || observed >= p.rv)
-        {
-            self.persisted.remove(&key);
+        if let Some(prev) = self.claims.get(&key) {
+            if !prev.uid.is_empty() && prev.uid != claim.uid {
+                self.superseded_claim_uids.insert(prev.uid.clone());
+            }
+        }
+        if let Some(p) = self.persisted.get(&key) {
+            if p.uid != claim.uid {
+                if !p.uid.is_empty() {
+                    self.superseded_claim_uids.insert(p.uid.clone());
+                }
+                self.persisted.remove(&key);
+            } else if observed >= p.rv {
+                self.persisted.remove(&key);
+            }
+        }
+        if let Some(entries) = self.assumed.get_mut(&key) {
+            entries.retain(|e| {
+                if !e.claim_uid.is_empty() && !claim.uid.is_empty() && e.claim_uid != claim.uid {
+                    return false;
+                }
+                if let Some(base_rv) = e.unresolved_base_rv {
+                    return observed <= base_rv;
+                }
+                true
+            });
+            if entries.is_empty() {
+                self.assumed.remove(&key);
+            }
         }
         self.claims.insert(key, claim);
     }
@@ -991,9 +1052,37 @@ impl DraState {
     /// devices are free, and every assumption / persisted record for it is
     /// dropped.
     pub fn remove_resource_claim(&mut self, key: &str) -> bool {
+        self.remove_resource_claim_at(key, "", 0)
+    }
+
+    /// Removes a `ResourceClaim` with explicit `(uid, rv)` deletion metadata,
+    /// recording the deletion watermark and superseded UID so late PreBind
+    /// completions can never resurrect a ghost charge.
+    pub fn remove_resource_claim_at(&mut self, key: &str, uid: &str, rv: u64) -> bool {
+        let mut watermark = rv;
+        if !uid.is_empty() {
+            self.superseded_claim_uids.insert(uid.to_owned());
+        }
         self.assumed.remove(key);
-        self.persisted.remove(key);
-        self.claims.remove(key).is_some()
+        if let Some(p) = self.persisted.remove(key) {
+            if !p.uid.is_empty() {
+                self.superseded_claim_uids.insert(p.uid);
+            }
+            watermark = watermark.max(p.rv);
+        }
+        let removed = match self.claims.remove(key) {
+            Some(c) => {
+                if !c.uid.is_empty() {
+                    self.superseded_claim_uids.insert(c.uid.clone());
+                }
+                watermark = watermark.max(c.rv());
+                true
+            }
+            None => false,
+        };
+        let entry = self.deleted_claim_rv.entry(key.to_owned()).or_insert(0);
+        *entry = (*entry).max(watermark);
+        removed
     }
 
     /// Gets a `ResourceClaim` by `namespace/name` key (informer view).
@@ -1051,6 +1140,13 @@ impl DraState {
             .into_iter()
             .flatten()
             .filter(move |e| uid.is_none_or(|u| u == e.claim_uid))
+    }
+
+    /// Effective allocation of `claim_key` (persisted-write record, informer
+    /// `status.allocation`, or an in-flight assumed allocation).
+    #[must_use]
+    pub fn effective_allocation_of<'a>(&'a self, key: &str) -> Option<&'a DraClaimAllocation> {
+        self.effective_allocation(key)
     }
 
     /// Effective allocation of `claim_key` (persisted-write record, informer
@@ -1147,6 +1243,19 @@ impl DraState {
     /// `removed_pod_uids` as released (preemption simulation).
     #[must_use]
     pub fn usage(&self, removed_pod_uids: &[&str]) -> DraUsage {
+        self.usage_for_pod(removed_pod_uids, &[])
+    }
+
+    /// Like [`Self::usage`], but keeps claims in `keep_charged_claims` (the
+    /// incoming preemptor's own already-allocated claims) charged even if
+    /// their sole current consumer is in `removed_pod_uids`, preventing the
+    /// preemptor's unallocated claims from double-allocating its own devices.
+    #[must_use]
+    pub fn usage_for_pod(
+        &self,
+        removed_pod_uids: &[&str],
+        keep_charged_claims: &[String],
+    ) -> DraUsage {
         let n = self.inventory.devices.len();
         let mut usage = DraUsage {
             generation: self.generation,
@@ -1157,7 +1266,11 @@ impl DraState {
         keys.extend(self.persisted.keys().map(String::as_str));
         keys.extend(self.assumed.keys().map(String::as_str));
         for key in keys {
-            if !removed_pod_uids.is_empty() && self.claim_freed_by_removals(key, removed_pod_uids) {
+            let keep = keep_charged_claims.iter().any(|k| k == key);
+            if !keep
+                && !removed_pod_uids.is_empty()
+                && self.claim_freed_by_removals(key, removed_pod_uids)
+            {
                 continue;
             }
             let Some(alloc) = self.effective_allocation(key) else {
@@ -1211,6 +1324,145 @@ impl DraState {
             .is_some_and(|owner| !owner.is_empty() && removed_pod_uids.contains(&owner))
     }
 
+    /// `true` when every `bindingConditions` on `alloc` is reported `"True"` in
+    /// `status.devices` and no `bindingFailureConditions` is reported `"True"`.
+    fn binding_conditions_satisfied(&self, key: &str, alloc: &DraClaimAllocation) -> bool {
+        let statuses = self
+            .claims
+            .get(key)
+            .map_or(&[][..], |c| c.device_statuses.as_slice());
+        for res in &alloc.results {
+            if res.binding_conditions.is_empty() && res.binding_failure_conditions.is_empty() {
+                continue;
+            }
+            let status = statuses.iter().find(|s| {
+                s.driver == res.driver
+                    && s.pool == res.pool
+                    && s.device == res.device
+                    && s.share_id == res.share_id
+            });
+            let cond_is_true = |cond: &str| {
+                status.is_some_and(|st| st.conditions.iter().any(|(t, v)| t == cond && v == "True"))
+            };
+            if res
+                .binding_failure_conditions
+                .iter()
+                .any(|c| cond_is_true(c))
+            {
+                return false;
+            }
+            if !res.binding_conditions.iter().all(|c| cond_is_true(c)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Zero-allocation check that `pod_uid` either already appears in
+    /// `key`'s effective `reservedFor` or there is room below
+    /// [`RESOURCE_CLAIM_MAX_RESERVED_FOR`] after excluding `removed_pod_uids`.
+    fn reserved_capacity_ok(&self, key: &str, pod_uid: &str, removed_pod_uids: &[&str]) -> bool {
+        let persisted_uids: Option<&[String]> =
+            self.persisted_view(key).map(|p| p.reserved_for.as_slice());
+        let claim_refs: &[DraConsumerRef] = if persisted_uids.is_some() {
+            &[]
+        } else {
+            self.claims
+                .get(key)
+                .map_or(&[][..], |c| c.reserved_for.as_slice())
+        };
+        let mut live = 0usize;
+        if let Some(puids) = persisted_uids {
+            for (i, u) in puids.iter().enumerate() {
+                let u = u.as_str();
+                if u == pod_uid {
+                    return true;
+                }
+                if removed_pod_uids.contains(&u) {
+                    continue;
+                }
+                if puids.iter().take(i).any(|prev| prev == u) {
+                    continue;
+                }
+                live += 1;
+            }
+        } else {
+            for (i, r) in claim_refs.iter().enumerate() {
+                let u = r.uid.as_str();
+                if u == pod_uid {
+                    return true;
+                }
+                if removed_pod_uids.contains(&u) {
+                    continue;
+                }
+                if claim_refs.iter().take(i).any(|prev| prev.uid == u) {
+                    continue;
+                }
+                live += 1;
+            }
+        }
+        let cur_uid = self.current_uid(key);
+        if let Some(entries) = self.assumed.get(key) {
+            for (i, e) in entries.iter().enumerate() {
+                if !cur_uid.is_none_or(|u| u == e.claim_uid) {
+                    continue;
+                }
+                let u = e.consumer.uid.as_str();
+                if u == pod_uid {
+                    return true;
+                }
+                if removed_pod_uids.contains(&u) {
+                    continue;
+                }
+                let in_base = match persisted_uids {
+                    Some(puids) => puids.iter().any(|p| p == u),
+                    None => claim_refs.iter().any(|r| r.uid == u),
+                };
+                if in_base {
+                    continue;
+                }
+                let in_prev_assumed = entries.iter().take(i).any(|prev| {
+                    cur_uid.is_none_or(|cu| cu == prev.claim_uid) && prev.consumer.uid == u
+                });
+                if in_prev_assumed {
+                    continue;
+                }
+                live += 1;
+            }
+        }
+        live < RESOURCE_CLAIM_MAX_RESERVED_FOR
+    }
+
+    /// `firstAvailable` preference score contributed by already-allocated claims.
+    fn allocated_first_available_rank(&self, prefilter: &DraPodPreFilter) -> i64 {
+        let mut rank = 0i64;
+        for key in &prefilter.allocated_claims {
+            let (Some(claim), Some(alloc)) = (self.claims.get(key), self.effective_allocation(key))
+            else {
+                continue;
+            };
+            for req in &claim.requests {
+                let DraRequestMode::FirstAvailable(subs) = &req.mode else {
+                    continue;
+                };
+                for res in &alloc.results {
+                    if let Some((parent, sub_name)) = res.request.split_once('/') {
+                        if parent == req.name {
+                            if let Some(idx) = subs.iter().position(|s| s.name == sub_name) {
+                                let delta = FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE
+                                    .saturating_sub(i64::try_from(idx).unwrap_or(i64::MAX))
+                                    .max(0);
+                                rank = rank.saturating_add(delta);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rank
+    }
+
     /// Checks the pod's already-allocated claims against `node`.
     fn check_allocated(
         &self,
@@ -1223,20 +1475,16 @@ impl DraState {
             let Some(alloc) = self.effective_allocation(key) else {
                 return Err(FailReason::DraClaimNotFound);
             };
+            if !self.binding_conditions_satisfied(key, alloc) {
+                return Err(FailReason::DraCannotAllocate);
+            }
             if let Some(terms) = alloc.node_selector.as_deref() {
                 if !matches_node_selector_terms(terms, &node.labels, node.name, interner) {
                     return Err(FailReason::DraNodeMismatch);
                 }
             }
-            let reserved = self.effective_reserved_uids(key);
-            if !reserved.contains(prefilter.pod_uid.as_str()) {
-                let live = reserved
-                    .iter()
-                    .filter(|u| !removed_pod_uids.contains(u))
-                    .count();
-                if live >= RESOURCE_CLAIM_MAX_RESERVED_FOR {
-                    return Err(FailReason::DraReservedForFull);
-                }
+            if !self.reserved_capacity_ok(key, prefilter.pod_uid.as_str(), removed_pod_uids) {
+                return Err(FailReason::DraReservedForFull);
             }
         }
         Ok(())
@@ -1272,8 +1520,9 @@ impl DraState {
         self.check_allocated(node, interner, prefilter, removed_pod_uids)?;
         scratch.picks.clear();
         scratch.consumed.clear();
+        let alloc_rank = self.allocated_first_available_rank(prefilter);
         if prefilter.unallocated_claims.is_empty() {
-            return Ok(0);
+            return Ok(alloc_rank);
         }
         if usage.generation != self.generation {
             return Err(err_cold(ErrorKind::InvalidInput, "DRA usage is stale").into_eval());
@@ -1307,7 +1556,7 @@ impl DraState {
             has_incomplete_visible,
         };
         if solver.solve(0)? {
-            Ok(solver.rank())
+            Ok(alloc_rank.saturating_add(solver.rank()))
         } else {
             Err(FailReason::DraCannotAllocate.into())
         }
@@ -1328,6 +1577,7 @@ impl DraState {
                     req: u32::try_from(ri).unwrap_or(u32::MAX),
                     n_subs,
                     cand_base: base,
+                    is_first_available: matches!(req.mode, DraRequestMode::FirstAvailable(_)),
                 });
                 base = base.saturating_add(n_subs);
             }
@@ -1466,7 +1716,7 @@ impl DraState {
         removed_pod_uids: &[&str],
         eval: &mut E,
     ) -> Result<DraPodAllocationPlan, DraAllocError> {
-        let usage = self.usage(removed_pod_uids);
+        let usage = self.usage_for_pod(removed_pod_uids, &prefilter.allocated_claims);
         let mut scratch = DraScratch::new();
         let rank = self.solve_node(
             snap,
@@ -1563,20 +1813,76 @@ impl DraState {
                     claim_uid,
                     consumer: consumer.clone(),
                     allocation: alloc.cloned(),
+                    unresolved_base_rv: None,
                 });
         }
         Ok(())
     }
 
-    /// Drops the in-flight reservations owned by `(owner_uid, attempt)`.
-    /// Call it only once the attempt's PreBind can no longer write (its bind
-    /// completion arrived), after recording what it persisted via
-    /// [`Self::record_persisted`]. Returns `true` if one was released.
+    /// Marks `(owner_uid, attempt)`'s reservation on `(claim_key, claim_uid)`
+    /// as unresolved at `base_rv` (lost status response + failed reconcile
+    /// GET): it stays charged across [`Self::unreserve`] until a watch event
+    /// (`rv > base_rv`), deletion, replacement UID, or reconciliation GET
+    /// (`rv >= base_rv`) resolves the claim's outcome.
+    pub fn mark_unresolved(
+        &mut self,
+        owner_uid: &str,
+        attempt: u64,
+        claim_key: &str,
+        claim_uid: &str,
+        base_rv: u64,
+    ) -> bool {
+        let Some(entries) = self.assumed.get_mut(claim_key) else {
+            return false;
+        };
+        let mut marked = false;
+        for e in entries.iter_mut() {
+            if &*e.owner_uid == owner_uid
+                && e.attempt == attempt
+                && (claim_uid.is_empty() || e.claim_uid.is_empty() || e.claim_uid == claim_uid)
+            {
+                e.unresolved_base_rv = Some(base_rv);
+                marked = true;
+            }
+        }
+        marked
+    }
+
+    /// Clears unresolved assumed entries for `(key, claim_uid)` once a fresh
+    /// reconciliation `GET` observed `observed_rv >= base_rv`.
+    pub fn clear_unresolved(&mut self, key: &str, claim_uid: &str, observed_rv: u64) -> bool {
+        let Some(entries) = self.assumed.get_mut(key) else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|e| {
+            let Some(base_rv) = e.unresolved_base_rv else {
+                return true;
+            };
+            let same_uid =
+                claim_uid.is_empty() || e.claim_uid.is_empty() || e.claim_uid == claim_uid;
+            !(same_uid && observed_rv >= base_rv)
+        });
+        let changed = entries.len() != before;
+        if entries.is_empty() {
+            self.assumed.remove(key);
+        }
+        changed
+    }
+
+    /// Drops the resolved in-flight reservations owned by
+    /// `(owner_uid, attempt)`. Reservations marked via [`Self::mark_unresolved`]
+    /// stay charged until resolved by watch or reconciliation. Returns `true`
+    /// if any reservation was released.
     pub fn unreserve(&mut self, owner_uid: &str, attempt: u64) -> bool {
         let mut released = false;
         self.assumed.retain(|_, entries| {
             let before = entries.len();
-            entries.retain(|e| !(&*e.owner_uid == owner_uid && e.attempt == attempt));
+            entries.retain(|e| {
+                !(&*e.owner_uid == owner_uid
+                    && e.attempt == attempt
+                    && e.unresolved_base_rv.is_none())
+            });
             released |= entries.len() != before;
             !entries.is_empty()
         });
@@ -1589,6 +1895,9 @@ impl DraState {
     /// `rv` (or newer), the claim's deletion, or a replacement UID — so a
     /// bind completing before the claim watch catches up can never
     /// double-book its devices.
+    ///
+    /// Rejects (returns `false`) completions for superseded or deleted claim
+    /// UIDs, or when a replacement claim already exists at `key`.
     pub fn record_persisted(
         &mut self,
         key: &str,
@@ -1596,19 +1905,38 @@ impl DraState {
         rv: u64,
         allocation: Option<DraClaimAllocation>,
         reserved_for: Vec<String>,
-    ) {
+    ) -> bool {
+        if !claim_uid.is_empty() && self.superseded_claim_uids.contains(claim_uid) {
+            return false;
+        }
         if let Some(c) = self.claims.get(key) {
+            if !c.uid.is_empty() && !claim_uid.is_empty() && c.uid != claim_uid {
+                return false;
+            }
             if c.uid == claim_uid && c.rv() >= rv {
-                return;
+                self.clear_unresolved(key, claim_uid, rv);
+                return false;
+            }
+        } else if self
+            .deleted_claim_rv
+            .get(key)
+            .is_some_and(|&del_rv| rv <= del_rv)
+        {
+            return false;
+        }
+        if let Some(p) = self.persisted.get(key) {
+            if p.uid == claim_uid && p.rv >= rv {
+                self.clear_unresolved(key, claim_uid, rv);
+                return false;
+            }
+            if !p.uid.is_empty() && !claim_uid.is_empty() && p.uid != claim_uid {
+                if rv <= p.rv {
+                    return false;
+                }
+                self.superseded_claim_uids.insert(p.uid.clone());
             }
         }
-        if self
-            .persisted
-            .get(key)
-            .is_some_and(|p| p.uid == claim_uid && p.rv >= rv)
-        {
-            return;
-        }
+        self.clear_unresolved(key, claim_uid, rv);
         self.persisted.insert(
             key.to_owned(),
             PersistedWrite {
@@ -1618,6 +1946,7 @@ impl DraState {
                 reserved_for,
             },
         );
+        true
     }
 
     /// Number of claims with in-flight assumed reservations.
@@ -1661,12 +1990,14 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
         state.claims.get(key)
     }
 
-    /// `firstAvailable` preference: per request with alternatives,
-    /// `n_subs - 1 - chosen_index` (earlier alternatives score higher).
+    /// `firstAvailable` preference: per `firstAvailable` request,
+    /// `FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE - chosen_index` (matching
+    /// upstream Kubernetes: e.g. `8` vs `7` for 2 alternatives, normalizing
+    /// to `100` vs `87`).
     fn rank(&self) -> i64 {
         let mut rank = 0i64;
         for slot in &self.s.slots {
-            if slot.n_subs <= 1 {
+            if !slot.is_first_available {
                 continue;
             }
             if let Some(p) = self
@@ -1675,8 +2006,10 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
                 .iter()
                 .find(|p| p.claim == slot.claim && p.req == slot.req)
             {
-                let chosen = p.sub.min(slot.n_subs - 1);
-                rank = rank.saturating_add(i64::from(slot.n_subs - 1 - chosen));
+                let delta = FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE
+                    .saturating_sub(i64::from(p.sub))
+                    .max(0);
+                rank = rank.saturating_add(delta);
             }
         }
         rank
@@ -2091,7 +2424,10 @@ fn static_match<E: DeviceSelectorEval>(
     dev: &DraDeviceInput,
     eval: &mut E,
 ) -> Result<bool, Error> {
-    if !dev.binding_conditions.is_empty() {
+    if !dev.binding_conditions.is_empty()
+        || !dev.binding_failure_conditions.is_empty()
+        || dev.consumes_counters
+    {
         return Ok(false);
     }
     if !device_taints_tolerated(&dev.taints, &sub.tolerations) {
@@ -2304,20 +2640,14 @@ fn device_selection(
     })
 }
 
-/// `AllocationResult.nodeSelector`: pinned to the node (`metadata.name`)
-/// only when some selected device requires that specific node; otherwise
-/// the conjunction of every selected device's node selector (`None` when
-/// all devices are available on all nodes).
+/// `AllocationResult.nodeSelector`: conjunction of every selected device's
+/// node selector, conjoined with `metadata.name In [node_name]` whenever some
+/// selected device is pinned to that node (`None` when all devices are
+/// available on all nodes).
 fn allocation_node_selector(
     selections: &[Selection],
     node_name: &str,
 ) -> Option<Vec<NodeSelectorTermInput>> {
-    if selections.contains(&Selection::Node) {
-        return Some(vec![NodeSelectorTermInput {
-            match_expressions: Vec::new(),
-            match_fields: vec![RequirementInput::new("metadata.name", "In", &[node_name])],
-        }]);
-    }
     let mut acc: Option<Vec<NodeSelectorTermInput>> = None;
     let mut seen: Vec<&[NodeSelectorTermInput]> = Vec::new();
     for sel in selections {
@@ -2349,6 +2679,23 @@ fn allocation_node_selector(
                     }
                 }
                 out
+            }
+        });
+    }
+    if selections.contains(&Selection::Node) {
+        let node_req = RequirementInput::new("metadata.name", "In", &[node_name]);
+        acc = Some(match acc {
+            None => vec![NodeSelectorTermInput {
+                match_expressions: Vec::new(),
+                match_fields: vec![node_req],
+            }],
+            Some(mut terms) => {
+                for t in &mut terms {
+                    if !t.match_fields.contains(&node_req) {
+                        t.match_fields.push(node_req.clone());
+                    }
+                }
+                terms
             }
         });
     }

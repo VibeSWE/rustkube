@@ -775,7 +775,7 @@ impl<'a> Evaluator<'a, '_, '_> {
                         return Ok(CelValue::Bool(false));
                     };
                     let mark = bytes_buf.len();
-                    let found = select_field_opt(haystack, k, None, bytes_buf, cost);
+                    let found = select_field_opt(haystack, k, None, false, bytes_buf, cost);
                     bytes_buf.truncate(mark);
                     Ok(CelValue::Bool(found?.is_some()))
                 }
@@ -976,6 +976,7 @@ impl<'a> Evaluator<'a, '_, '_> {
                 &inner,
                 field,
                 result_ty,
+                !test_only,
                 &mut self.scratch.bytes_buf,
                 self.cost,
             )?;
@@ -990,6 +991,7 @@ impl<'a> Evaluator<'a, '_, '_> {
             &target,
             field,
             result_ty,
+            !test_only,
             &mut self.scratch.bytes_buf,
             self.cost,
         )?;
@@ -2030,10 +2032,18 @@ fn select_doc_object_field<'a>(
     v: ValueRef<'a>,
     schema_ty: Option<&'a CelType>,
     field: &str,
+    default_empty_map: bool,
     bytes_buf: &mut Vec<u8>,
 ) -> Result<Option<CelValue<'a>>, CelError> {
     match schema_ty {
         Some(CelType::Object(obj)) => {
+            let empty_fallback = || {
+                if default_empty_map && obj.is_default_empty_map() {
+                    Ok(Some(CelValue::Map(Vec::new())))
+                } else {
+                    Ok(None)
+                }
+            };
             let (raw_key, child_ty, is_nullable) =
                 if let Some((rk, ft)) = obj.lookup_cel_field(field) {
                     (rk, Some(ft), obj.is_field_nullable(rk))
@@ -2043,18 +2053,18 @@ fn select_doc_object_field<'a>(
                     } else if let Some(ap) = obj.additional_properties() {
                         (field, Some(ap), false)
                     } else {
-                        return Ok(None);
+                        return empty_fallback();
                     }
                 } else if let Some(ap) = obj.additional_properties() {
                     (field, Some(ap), false)
                 } else {
-                    return Ok(None);
+                    return empty_fallback();
                 };
             let Some(fv) = v.field(raw_key) else {
-                return Ok(None);
+                return empty_fallback();
             };
             if is_nullable && matches!(fv.raw(), DynNode::Null) {
-                return Ok(None);
+                return empty_fallback();
             }
             CelValue::from_doc_typed_scratch(fv, child_ty, bytes_buf).map(Some)
         }
@@ -2070,12 +2080,13 @@ fn select_field_opt<'a>(
     target: &CelValue<'a>,
     field: &str,
     _result_ty: Option<&'a CelType>,
+    default_empty_map: bool,
     bytes_buf: &mut Vec<u8>,
     cost: &mut CostTracker,
 ) -> Result<Option<CelValue<'a>>, CelError> {
     match target {
         CelValue::DocRef(v, ty) if matches!(v.raw(), DynNode::Object(_)) => {
-            select_doc_object_field(*v, *ty, field, bytes_buf)
+            select_doc_object_field(*v, *ty, field, default_empty_map, bytes_buf)
         }
         CelValue::Map(entries) => {
             let needle = CelValue::Str(field);
@@ -2123,7 +2134,7 @@ fn index_value_opt<'a>(
                         "object index must be string",
                     ));
                 };
-                select_doc_object_field(*v, *ty, k, bytes_buf)
+                select_doc_object_field(*v, *ty, k, true, bytes_buf)
             }
             _ => Err(err_cold(
                 CelErrorKind::TypeError,

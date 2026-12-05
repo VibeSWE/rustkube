@@ -158,6 +158,21 @@ impl RvTracker {
         }
     }
 
+    /// `true` when `(key, uid, rv)` is known deleted, superseded by another
+    /// UID, or at/below the deletion or seed-list floor watermark.
+    pub(crate) fn is_stale_or_deleted(&self, key: &str, uid: &str, rv: u64) -> bool {
+        match self.known.get(key) {
+            Some(entry) => {
+                if entry.deleted {
+                    let wm = entry.rv.unwrap_or(0).max(self.floor);
+                    return rv <= wm || (!uid.is_empty() && entry.uid == uid);
+                }
+                !uid.is_empty() && !entry.uid.is_empty() && entry.uid != uid
+            }
+            None => rv <= self.floor,
+        }
+    }
+
     /// Retained tombstones (diagnostics / tests).
     #[cfg(test)]
     fn tombstones(&self) -> usize {

@@ -375,10 +375,11 @@ fn unschedulable_diagnosis_path_is_allocation_free() {
 #[test]
 fn dra_steady_state_solve_node_is_allocation_free() {
     use rk_scheduler_core::{
-        AcceptAllSelectors, DeviceClassInput, DraAllocationMode, DraAttributeValue, DraCapacity,
-        DraConstraintInput, DraDeviceInput, DraNodeSelection, DraRequestInput, DraRequestMode,
-        DraScratch, DraState, DraSubRequestInput, NANO, PodDraClaimRef, ResourceClaimInput,
-        ResourceSliceInput,
+        AcceptAllSelectors, DeviceClassInput, DraAllocatedDevice, DraAllocationMode,
+        DraAttributeValue, DraCapacity, DraClaimAllocation, DraConstraintInput, DraConsumerRef,
+        DraDeviceInput, DraNodeSelection, DraRequestInput, DraRequestMode, DraScratch, DraState,
+        DraSubRequestInput, FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE, NANO, PodDraClaimRef,
+        RequirementInput, ResourceClaimInput, ResourceSliceInput,
     };
 
     let mut snap = ClusterSnapshot::new();
@@ -432,14 +433,74 @@ fn dra_steady_state_solve_node_is_allocation_free() {
         }],
         ..ResourceClaimInput::default()
     });
+    // Also include an already-allocated claim with existing consumers and a
+    // `nodeSelector` to prove `check_allocated` performs zero allocations too.
+    dra.upsert_resource_claim(ResourceClaimInput {
+        namespace: "ns".to_owned(),
+        name: "c-alloc".to_owned(),
+        uid: "uid-c-alloc".to_owned(),
+        resource_version: "2".to_owned(),
+        requests: vec![DraRequestInput {
+            name: "pre".to_owned(),
+            mode: DraRequestMode::FirstAvailable(vec![
+                DraSubRequestInput {
+                    name: "fast".to_owned(),
+                    device_class_name: "gpu".to_owned(),
+                    ..DraSubRequestInput::default()
+                },
+                DraSubRequestInput {
+                    name: "slow".to_owned(),
+                    device_class_name: "gpu".to_owned(),
+                    ..DraSubRequestInput::default()
+                },
+            ]),
+        }],
+        allocation: Some(DraClaimAllocation {
+            results: vec![DraAllocatedDevice {
+                request: "pre/slow".to_owned(),
+                driver: "gpu.example.com".to_owned(),
+                pool: "n1".to_owned(),
+                device: "g7".to_owned(),
+                share_id: Some("00000000-0000-5000-8000-000000000001".to_owned()),
+                consumed_capacity: vec![("memory".to_owned(), 10 * NANO)],
+                ..DraAllocatedDevice::default()
+            }],
+            node_selector: Some(vec![NodeSelectorTermInput {
+                match_expressions: Vec::new(),
+                match_fields: vec![RequirementInput::new("metadata.name", "In", &["n1"])],
+            }]),
+        }),
+        reserved_for: vec![
+            DraConsumerRef {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: "other-1".to_owned(),
+                uid: "uid-other-1".to_owned(),
+            },
+            DraConsumerRef {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: "other-2".to_owned(),
+                uid: "uid-other-2".to_owned(),
+            },
+        ],
+        ..ResourceClaimInput::default()
+    });
     let pf = dra
         .prefilter_pod(
             "pod-uid",
-            &[PodDraClaimRef {
-                pod_claim_name: "gpu".to_owned(),
-                claim_key: "ns/c1".to_owned(),
-                from_template: false,
-            }],
+            &[
+                PodDraClaimRef {
+                    pod_claim_name: "gpu".to_owned(),
+                    claim_key: "ns/c1".to_owned(),
+                    from_template: false,
+                },
+                PodDraClaimRef {
+                    pod_claim_name: "pre".to_owned(),
+                    claim_key: "ns/c-alloc".to_owned(),
+                    from_template: false,
+                },
+            ],
         )
         .unwrap();
     let usage = dra.usage(&[]);
@@ -450,7 +511,8 @@ fn dra_steady_state_solve_node_is_allocation_free() {
     dra.solve_node(&snap, n1, &pf, &[], &usage, &mut eval, &mut scratch)
         .unwrap();
 
-    // Steady-state node evaluation must perform zero heap allocations.
+    // Steady-state node evaluation (unallocated + already-allocated claims)
+    // must perform zero heap allocations.
     let (res, calls, bytes) = measure_allocs(|| {
         let mut last = 0i64;
         for _ in 0..50 {
@@ -461,10 +523,13 @@ fn dra_steady_state_solve_node_is_allocation_free() {
         }
         last
     });
-    assert_eq!(res, 0);
+    assert_eq!(
+        res,
+        FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE + (FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE - 1)
+    );
     assert_eq!(
         (calls, bytes),
         (0, 0),
-        "steady-state DRA solve_node must not allocate"
+        "steady-state DRA solve_node (including already-allocated claims) must not allocate"
     );
 }

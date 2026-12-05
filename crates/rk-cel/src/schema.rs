@@ -43,6 +43,10 @@ pub enum CelStringFormat {
 const OBJ_FLAG_PRESERVE_UNKNOWN: u8 = 1 << 0;
 const OBJ_FLAG_EMBEDDED_RESOURCE: u8 = 1 << 1;
 const OBJ_FLAG_NULLABLE: u8 = 1 << 2;
+/// When set, indexing/selecting an absent key on this object returns an empty
+/// map `{}` instead of a missing-key error (Kubernetes DRA `device.attributes`
+/// / `device.capacity` domain lookup semantics).
+const OBJ_FLAG_DEFAULT_EMPTY_MAP: u8 = 1 << 3;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct ListMapKeys(Vec<String>);
@@ -246,6 +250,19 @@ impl ObjectSchema {
         self
     }
 
+    /// When enabled, looking up an absent key on this object returns an empty
+    /// map `{}` (Kubernetes DRA domain-map semantics for `device.attributes`
+    /// and `device.capacity`).
+    #[must_use]
+    pub fn with_default_empty_map(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.flags |= OBJ_FLAG_DEFAULT_EMPTY_MAP;
+        } else {
+            self.flags &= !OBJ_FLAG_DEFAULT_EMPTY_MAP;
+        }
+        self
+    }
+
     /// Sets typed `additionalProperties`.
     #[must_use]
     pub fn with_additional_properties(mut self, val_ty: CelType) -> Self {
@@ -377,6 +394,12 @@ impl ObjectSchema {
     #[must_use]
     pub const fn is_nullable(&self) -> bool {
         (self.flags & OBJ_FLAG_NULLABLE) != 0
+    }
+
+    /// Returns `true` if absent keys default to an empty map `{}`.
+    #[must_use]
+    pub const fn is_default_empty_map(&self) -> bool {
+        (self.flags & OBJ_FLAG_DEFAULT_EMPTY_MAP) != 0
     }
 
     /// Returns the `maxProperties` bound (`None` when unbounded).

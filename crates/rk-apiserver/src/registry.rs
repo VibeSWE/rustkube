@@ -68,10 +68,19 @@ pub enum ResourceId {
     /// `apiregistration.k8s.io/v1` `apiservices` (opt-in: served only by a
     /// pipeline built with the aggregation layer enabled, never in [`ALL`]).
     ApiServices,
+    /// `resource.k8s.io/v1` `deviceclasses` (opt-in: served only when dynamic
+    /// resource allocation is enabled, never in [`ALL`]).
+    DeviceClasses,
     /// `resource.k8s.io/v1` `resourceclaims` (opt-in: served only by a
     /// pipeline built with dynamic resource allocation enabled, never in
     /// [`ALL`]).
     ResourceClaims,
+    /// `resource.k8s.io/v1` `resourceclaimtemplates` (opt-in: served only when
+    /// dynamic resource allocation is enabled, never in [`ALL`]).
+    ResourceClaimTemplates,
+    /// `resource.k8s.io/v1` `resourceslices` (opt-in: served only when dynamic
+    /// resource allocation is enabled, never in [`ALL`]).
+    ResourceSlices,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -410,12 +419,25 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
     ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
 
 // ---- resource.k8s.io/v1 (opt-in) -------------------------------------------
-// Upstream `pkg/registry/resource/resourceclaim/storage`: `/status` carries the
-// allocation and `reservedFor`; the claim spec is immutable, so no generation
-// bump is observable.
+// Upstream `pkg/registry/resource/*`: `deviceclasses`, `resourceclaims`
+// (`/status` carries allocation and `reservedFor`), `resourceclaimtemplates`
+// and `resourceslices`.
+def!(DEVICECLASSES, DeviceClasses, "resource.k8s.io", "v1", "deviceclasses",
+    "deviceclass", "DeviceClass", "DeviceClassList", ns = false,
+    prefix = "/registry/deviceclasses/", sub = 0, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
 def!(RESOURCECLAIMS, ResourceClaims, "resource.k8s.io", "v1", "resourceclaims",
     "resourceclaim", "ResourceClaim", "ResourceClaimList", ns = true,
     prefix = "/registry/resourceclaims/", sub = SUB_STATUS, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCECLAIMTEMPLATES, ResourceClaimTemplates, "resource.k8s.io", "v1",
+    "resourceclaimtemplates", "resourceclaimtemplate", "ResourceClaimTemplate",
+    "ResourceClaimTemplateList", ns = true,
+    prefix = "/registry/resourceclaimtemplates/", sub = 0, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
+    "resourceslice", "ResourceSlice", "ResourceSliceList", ns = false,
+    prefix = "/registry/resourceslices/", sub = 0, gen = false, ret = false,
     cou = false, uu = true, ttl = 0, short = [], fields = []);
 
 /// Every registered resource in discovery order.
@@ -490,7 +512,7 @@ pub fn lookup_with(
     lookup_opt(group, version, resource, crds, false)
 }
 
-/// [`lookup_opt`] plus the opt-in [`RESOURCECLAIMS`] when
+/// [`lookup_opt`] plus the opt-in `resource.k8s.io/v1` kinds when
 /// `dynamic_resources`.
 #[must_use]
 pub fn lookup_served(
@@ -502,11 +524,17 @@ pub fn lookup_served(
     dynamic_resources: bool,
 ) -> Option<&'static ResourceDef> {
     lookup_opt(group, version, resource, crds, aggregation).or_else(|| {
-        (dynamic_resources
-            && RESOURCECLAIMS.group == group
-            && RESOURCECLAIMS.version == version
-            && RESOURCECLAIMS.resource == resource)
-            .then_some(&RESOURCECLAIMS)
+        if !dynamic_resources {
+            return None;
+        }
+        const DRA: [&ResourceDef; 4] = [
+            &DEVICECLASSES,
+            &RESOURCECLAIMS,
+            &RESOURCECLAIMTEMPLATES,
+            &RESOURCESLICES,
+        ];
+        DRA.into_iter()
+            .find(|d| d.group == group && d.version == version && d.resource == resource)
     })
 }
 
@@ -701,8 +729,20 @@ macro_rules! with_kind {
                 type $K = $crate::kind::types::APIService;
                 $body
             }
+            __Rid::DeviceClasses => {
+                type $K = $crate::kind::types::DeviceClass;
+                $body
+            }
             __Rid::ResourceClaims => {
                 type $K = $crate::kind::types::ResourceClaim;
+                $body
+            }
+            __Rid::ResourceClaimTemplates => {
+                type $K = $crate::kind::types::ResourceClaimTemplate;
+                $body
+            }
+            __Rid::ResourceSlices => {
+                type $K = $crate::kind::types::ResourceSlice;
                 $body
             }
         }

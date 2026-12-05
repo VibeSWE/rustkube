@@ -45,13 +45,13 @@ use rk_dyndoc::DynDoc;
 use rk_informer::InformerEvent;
 use rk_scheduler_core::{
     ClusterSnapshot, DELETE_PROTECTION_FINALIZER, DeviceClassInput, DeviceSelectorEval,
-    DraAllocError, DraAllocatedDevice, DraAllocationMode, DraAttributeValue, DraCapacity,
-    DraClaimAllocation, DraConstraintInput, DraConsumerRef, DraDeviceInput, DraDeviceTaint,
-    DraDeviceToleration, DraDeviceView, DraNodeSelection, DraNodeSolution, DraPodAllocationPlan,
-    DraPodPreFilter, DraRequestInput, DraRequestMode, DraRequestPolicy, DraScratch, DraState,
-    DraSubRequestInput, DraUsage, DraValidRange, Error, ErrorKind, ExtVerdict, FailReason, NANO,
-    NodeExtension, NodeId, NodeSelectorTermInput, PodDraClaimRef, RequirementInput,
-    ResourceClaimInput, ResourceSliceInput,
+    DraAllocError, DraAllocatedDevice, DraAllocatedDeviceStatus, DraAllocationMode,
+    DraAttributeValue, DraCapacity, DraClaimAllocation, DraConstraintInput, DraConsumerRef,
+    DraDeviceInput, DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraNodeSelection,
+    DraNodeSolution, DraPodAllocationPlan, DraPodPreFilter, DraRequestInput, DraRequestMode,
+    DraRequestPolicy, DraScratch, DraState, DraSubRequestInput, DraUsage, DraValidRange, Error,
+    ErrorKind, ExtVerdict, FailReason, NANO, NodeExtension, NodeId, NodeSelectorTermInput,
+    PodDraClaimRef, RequirementInput, ResourceClaimInput, ResourceSliceInput,
 };
 
 use crate::objects::{
@@ -349,12 +349,18 @@ impl DraCelEvaluator {
                 format!("DRA device doc encode: {e}"),
             )
         })?;
+        let cap_schema = ObjectSchema::new()
+            .with_additional_properties(CelType::map_bounded(domain_str(), CelType::Quantity, 64))
+            .with_default_empty_map(true);
         let schema = CelType::object(
             ObjectSchema::new()
                 .with_field("driver", domain_str())
                 .with_field("allowMultipleAllocations", CelType::Bool)
-                .with_field("attributes", CelType::object(attr_schema))
-                .with_field("capacity", capacity_type()),
+                .with_field(
+                    "attributes",
+                    CelType::object(attr_schema.with_default_empty_map(true)),
+                )
+                .with_field("capacity", CelType::object(cap_schema)),
         );
         Ok((doc, schema))
     }
@@ -576,7 +582,8 @@ impl DraControllerState {
                 let key = format!("{}/{}", o.0.metadata.namespace, o.0.metadata.name);
                 if del {
                     self.raw_claims.remove(&key);
-                    self.core.remove_resource_claim(&key);
+                    self.core
+                        .remove_resource_claim_at(&key, &o.0.metadata.uid, claim_rv(&o.0));
                 } else {
                     // Never regress the raw snapshot below a newer object this
                     // scheduler wrote itself (same UID).
@@ -737,12 +744,25 @@ impl DraControllerState {
                 claim: Arc::clone(raw),
                 set_allocation: Some(alloc.clone()),
                 config,
+                expected_allocation: None,
+                expected_api_allocation: None,
             });
         }
         for key in &plan.existing_claims {
             let Some(raw) = self.raw_claims.get(key) else {
                 return Err(format!("resource claim {key} disappeared before Reserve"));
             };
+            let Some(expected) = self.core.effective_allocation_of(key).cloned() else {
+                return Err(format!(
+                    "resource claim {key} lost allocation before Reserve"
+                ));
+            };
+            let expected_api = raw
+                .status
+                .allocation
+                .as_deref()
+                .filter(|a| allocation_from_api(a) == expected)
+                .cloned();
             let already_reserved = raw
                 .status
                 .reserved_for
@@ -753,6 +773,8 @@ impl DraControllerState {
                     claim: Arc::clone(raw),
                     set_allocation: None,
                     config: Vec::new(),
+                    expected_allocation: Some(expected),
+                    expected_api_allocation: expected_api,
                 });
             }
         }
@@ -867,12 +889,26 @@ impl DraControllerState {
     /// anything changed.
     pub fn finish_attempt(&mut self, pod_uid: &str, attempt: u64, log: &DraWriteLog) -> bool {
         let mut changed = false;
+        if let Some(f) = log.in_flight.as_ref().filter(|f| f.updates_status) {
+            let key = format!("{}/{}", f.namespace, f.name);
+            if !self.rv.claim.is_stale_or_deleted(&key, &f.uid, f.base_rv) {
+                self.core
+                    .mark_unresolved(pod_uid, attempt, &key, &f.uid, f.base_rv);
+            }
+        }
         for entry in &log.entries {
             let Some(last) = entry.last.as_ref() else {
                 continue;
             };
             let key = format!("{}/{}", last.metadata.namespace, last.metadata.name);
             let rv = claim_rv(last);
+            if self
+                .rv
+                .claim
+                .is_stale_or_deleted(&key, &last.metadata.uid, rv)
+            {
+                continue;
+            }
             let allocation = last.status.allocation.as_deref().map(allocation_from_api);
             let reserved = last
                 .status
@@ -880,18 +916,56 @@ impl DraControllerState {
                 .iter()
                 .map(|r| r.uid.clone())
                 .collect();
-            self.core
-                .record_persisted(&key, &last.metadata.uid, rv, allocation, reserved);
-            let replace_raw = self
-                .raw_claims
-                .get(&key)
-                .is_none_or(|r| r.metadata.uid == last.metadata.uid && claim_rv(r) < rv);
-            if replace_raw {
-                self.raw_claims.insert(key, Arc::clone(last));
+            let accepted =
+                self.core
+                    .record_persisted(&key, &last.metadata.uid, rv, allocation, reserved);
+            if accepted {
+                let replace_raw = self
+                    .raw_claims
+                    .get(&key)
+                    .is_none_or(|r| r.metadata.uid == last.metadata.uid && claim_rv(r) < rv);
+                if replace_raw {
+                    self.raw_claims.insert(key, Arc::clone(last));
+                }
+                changed = true;
             }
-            changed = true;
         }
         changed | self.core.unreserve(pod_uid, attempt)
+    }
+
+    /// Reconciles a claim from a fresh server `GET` (establishing the outcome
+    /// of any previously unresolved status write for that claim). Returns
+    /// `true` when the DRA state changed.
+    pub fn reconcile_claim(&mut self, claim: &ResourceClaim) -> bool {
+        let key = format!("{}/{}", claim.metadata.namespace, claim.metadata.name);
+        let rv = claim_rv(claim);
+        if self
+            .rv
+            .claim
+            .is_stale_or_deleted(&key, &claim.metadata.uid, rv)
+        {
+            return false;
+        }
+        let cleared = self.core.clear_unresolved(&key, &claim.metadata.uid, rv);
+        let allocation = claim.status.allocation.as_deref().map(allocation_from_api);
+        let reserved = claim
+            .status
+            .reserved_for
+            .iter()
+            .map(|r| r.uid.clone())
+            .collect();
+        let accepted =
+            self.core
+                .record_persisted(&key, &claim.metadata.uid, rv, allocation, reserved);
+        if accepted
+            && self
+                .raw_claims
+                .get(&key)
+                .is_none_or(|r| r.metadata.uid == claim.metadata.uid && claim_rv(r) < rv)
+        {
+            self.raw_claims.insert(key, Arc::new(claim.clone()));
+        }
+        cleared || accepted
     }
 
     /// Reverts in-memory DRA reservations for `(pod_uid, attempt)` without a
@@ -925,6 +999,13 @@ pub struct DraClaimUpdate {
     pub set_allocation: Option<DraClaimAllocation>,
     /// `AllocationResult.devices.config` for `set_allocation`.
     pub config: Vec<DeviceAllocationConfiguration>,
+    /// Exact Filter-selected allocation for an already-allocated claim:
+    /// verified before accepting or appending `reservedFor` on every attempt
+    /// and conflict refresh `GET`.
+    pub expected_allocation: Option<DraClaimAllocation>,
+    /// Exact API `AllocationResult` from the Filter-time snapshot (includes
+    /// `allocationTimestamp` and `devices.config`) when available.
+    pub expected_api_allocation: Option<AllocationResult>,
 }
 
 /// One claim this PreBind attempt touched, with the last server state it
@@ -939,6 +1020,10 @@ pub struct DraLogEntry {
     pub uid: String,
     /// The allocation this attempt wrote to `status.allocation`.
     pub our_allocation: Option<DraClaimAllocation>,
+    /// Full API `AllocationResult` returned by the server for our status write
+    /// (devices, shareIDs, consumedCapacity, nodeSelector, config,
+    /// allocationTimestamp); rollback requires full equality before clearing.
+    pub our_api_allocation: Option<AllocationResult>,
     /// This attempt added the delete-protection finalizer.
     pub added_finalizer: bool,
     /// This attempt added its consumer to `status.reservedFor`.
@@ -958,6 +1043,13 @@ pub struct DraInFlightWrite {
     pub uid: String,
     /// The write sets this allocation.
     pub allocation: Option<DraClaimAllocation>,
+    /// Exact API `AllocationResult` sent in the in-flight status write.
+    pub api_allocation: Option<AllocationResult>,
+    /// `resourceVersion` of the claim snapshot the write was issued against.
+    pub base_rv: u64,
+    /// `true` when the in-flight write mutates `/status` (allocation /
+    /// `reservedFor`), as opposed to a metadata-only finalizer update.
+    pub updates_status: bool,
     /// The write adds the finalizer (absent from the pre-write snapshot).
     pub adds_finalizer: bool,
 }
@@ -1163,7 +1255,10 @@ impl NodeExtension for DraFilter<'_> {
         if removed_pod_uids.is_empty() {
             return self.filter(node, name);
         }
-        let usage = self.state.core.usage(removed_pod_uids);
+        let usage = self
+            .state
+            .core
+            .usage_for_pod(removed_pod_uids, &self.prefilter.allocated_claims);
         let res = self.state.core.solve_node(
             self.snap,
             node,
@@ -1306,6 +1401,15 @@ fn record_written(
     e.last = Some(Arc::new(written.clone()));
 }
 
+/// Full semantic equality of two API `AllocationResult`s (devices, shareIDs,
+/// exact `consumedCapacity`, tolerations, binding conditions, `nodeSelector`,
+/// `devices.config`, and `allocationTimestamp`).
+fn allocation_results_equal(a: &AllocationResult, b: &AllocationResult) -> bool {
+    a.allocation_timestamp == b.allocation_timestamp
+        && a.devices.config == b.devices.config
+        && allocation_from_api(a) == allocation_from_api(b)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn write_claim<C: RkClient>(
     client: &C,
@@ -1338,7 +1442,7 @@ async fn write_claim<C: RkClient>(
             .any(|r| r.uid == plan.consumer.uid);
         if let Some(alloc) = &u.set_allocation {
             if let Some(existing) = current.status.allocation.as_deref() {
-                if allocation_from_api(existing).same_devices(alloc) && consumer_present {
+                if &allocation_from_api(existing) == alloc && consumer_present {
                     return Ok(());
                 }
                 return Err(format!(
@@ -1354,6 +1458,7 @@ async fn write_claim<C: RkClient>(
                     plan,
                     &current,
                     DraInFlightWrite {
+                        base_rv: claim_rv(&current),
                         adds_finalizer: true,
                         ..DraInFlightWrite::default()
                     },
@@ -1381,18 +1486,33 @@ async fn write_claim<C: RkClient>(
                     }
                 }
             }
-        } else if consumer_present {
-            return Ok(());
-        } else if current.status.allocation.is_none() {
-            return Err(format!("ResourceClaim {ns}/{name} is no longer allocated"));
+        } else {
+            let Some(existing) = current.status.allocation.as_deref() else {
+                return Err(format!("ResourceClaim {ns}/{name} is no longer allocated"));
+            };
+            let matches_expected = if let Some(expected_api) = &u.expected_api_allocation {
+                allocation_results_equal(existing, expected_api)
+            } else if let Some(expected) = &u.expected_allocation {
+                &allocation_from_api(existing) == expected
+            } else {
+                true
+            };
+            if !matches_expected {
+                return Err(format!(
+                    "ResourceClaim {ns}/{name} allocation changed before PreBind"
+                ));
+            }
+            if consumer_present {
+                return Ok(());
+            }
         }
         let mut upd = current.clone();
-        if let Some(alloc) = &u.set_allocation {
-            upd.status.allocation = Some(Box::new(allocation_to_api(
-                alloc,
-                &u.config,
-                SystemTime::now(),
-            )));
+        let written_alloc = u
+            .set_allocation
+            .as_ref()
+            .map(|alloc| allocation_to_api(alloc, &u.config, SystemTime::now()));
+        if let Some(alloc_api) = &written_alloc {
+            upd.status.allocation = Some(Box::new(alloc_api.clone()));
         }
         if !consumer_present {
             upd.status
@@ -1409,6 +1529,9 @@ async fn write_claim<C: RkClient>(
             &current,
             DraInFlightWrite {
                 allocation: u.set_allocation.clone(),
+                api_allocation: written_alloc.clone(),
+                base_rv: claim_rv(&current),
+                updates_status: true,
                 ..DraInFlightWrite::default()
             },
         );
@@ -1421,6 +1544,12 @@ async fn write_claim<C: RkClient>(
                     e.consumer_added = true;
                     if u.set_allocation.is_some() {
                         e.our_allocation.clone_from(&u.set_allocation);
+                        e.our_api_allocation =
+                            o.0.status
+                                .allocation
+                                .as_deref()
+                                .cloned()
+                                .or_else(|| written_alloc.clone());
                     }
                 });
                 return Ok(());
@@ -1473,30 +1602,48 @@ pub async fn rollback_dra_claims<C: RkClient>(
 
 async fn rollback_inner<C: RkClient>(client: &C, ctx: &RequestContext, plan: &DraPreBindPlan) {
     let consumer = plan.consumer.uid.clone();
-    let in_flight = plan.lock_log().in_flight.take();
+    let in_flight = plan.lock_log().in_flight.clone();
     if let Some(f) = in_flight {
-        if let Ok(c) = get_claim(client, ctx, &f.namespace, &f.name).await {
-            if c.metadata.uid == f.uid {
-                let snapshot_had_finalizer = plan
-                    .updates
-                    .iter()
-                    .find(|u| u.claim.metadata.uid == f.uid)
-                    .is_some_and(|u| has_finalizer(&u.claim));
-                record_written(plan, &c, |e| {
-                    if c.status.reserved_for.iter().any(|r| r.uid == consumer) {
-                        e.consumer_added = true;
-                    }
-                    if let (Some(ours), Some(cur)) =
-                        (f.allocation.as_ref(), c.status.allocation.as_deref())
-                    {
-                        if allocation_from_api(cur).same_devices(ours) {
-                            e.our_allocation = Some(ours.clone());
+        match get_claim(client, ctx, &f.namespace, &f.name).await {
+            Ok(c) => {
+                plan.lock_log().in_flight = None;
+                if c.metadata.uid == f.uid {
+                    let snapshot_had_finalizer = plan
+                        .updates
+                        .iter()
+                        .find(|u| u.claim.metadata.uid == f.uid)
+                        .is_some_and(|u| has_finalizer(&u.claim));
+                    record_written(plan, &c, |e| {
+                        if c.status.reserved_for.iter().any(|r| r.uid == consumer) {
+                            e.consumer_added = true;
                         }
-                    }
-                    if f.adds_finalizer && has_finalizer(&c) && !snapshot_had_finalizer {
-                        e.added_finalizer = true;
-                    }
-                });
+                        if let Some(cur) = c.status.allocation.as_deref() {
+                            let matched = match (&f.api_allocation, &f.allocation) {
+                                (Some(sent), _) => allocation_results_equal(cur, sent),
+                                (None, Some(ours)) => &allocation_from_api(cur) == ours,
+                                (None, None) => false,
+                            };
+                            if matched {
+                                e.our_api_allocation = Some(cur.clone());
+                                e.our_allocation = f
+                                    .allocation
+                                    .clone()
+                                    .or_else(|| Some(allocation_from_api(cur)));
+                            }
+                        }
+                        if f.adds_finalizer && has_finalizer(&c) && !snapshot_had_finalizer {
+                            e.added_finalizer = true;
+                        }
+                    });
+                }
+            }
+            Err(e) if e.is_not_found() => {
+                plan.lock_log().in_flight = None;
+            }
+            Err(_) => {
+                // Reconciliation GET failed: preserve `in_flight` so
+                // `finish_attempt` keeps the device charged until a watch
+                // event or subsequent reconciliation establishes the outcome.
             }
         }
     }
@@ -1517,12 +1664,19 @@ async fn rollback_inner<C: RkClient>(client: &C, ctx: &RequestContext, plan: &Dr
                 upd.status.reserved_for.retain(|r| r.uid != consumer);
                 changed |= upd.status.reserved_for.len() != before;
             }
-            let ours = entry.our_allocation.as_ref().is_some_and(|a| {
-                upd.status
+            let ours = match (&entry.our_api_allocation, &entry.our_allocation) {
+                (Some(api_a), _) => upd
+                    .status
                     .allocation
                     .as_deref()
-                    .is_some_and(|cur| allocation_from_api(cur).same_devices(a))
-            });
+                    .is_some_and(|cur| allocation_results_equal(cur, api_a)),
+                (None, Some(a)) => upd
+                    .status
+                    .allocation
+                    .as_deref()
+                    .is_some_and(|cur| &allocation_from_api(cur) == a),
+                (None, None) => false,
+            };
             if ours && upd.status.reserved_for.is_empty() {
                 upd.status.allocation = None;
                 changed = true;
@@ -1704,6 +1858,7 @@ fn device_to_input(d: &Device) -> DraDeviceInput {
         binds_to_node: d.binds_to_node == Some(true),
         binding_conditions: d.binding_conditions.clone(),
         binding_failure_conditions: d.binding_failure_conditions.clone(),
+        consumes_counters: !d.consumes_counters.is_empty(),
     }
 }
 
@@ -1768,6 +1923,25 @@ pub fn resource_claim_to_input(rc: &ResourceClaim) -> ResourceClaimInput {
         })
         .collect();
 
+    let device_statuses = rc
+        .status
+        .devices
+        .iter()
+        .map(|d| DraAllocatedDeviceStatus {
+            driver: d.driver.clone(),
+            pool: d.pool.clone(),
+            device: d.device.clone(),
+            share_id: d.share_id.as_deref().map(str::to_ascii_lowercase),
+            conditions: d
+                .conditions
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|c| (c.type_.clone(), c.status.clone()))
+                .collect(),
+        })
+        .collect();
+
     ResourceClaimInput {
         namespace: rc.metadata.namespace.clone(),
         name: rc.metadata.name.clone(),
@@ -1779,6 +1953,7 @@ pub fn resource_claim_to_input(rc: &ResourceClaim) -> ResourceClaimInput {
         constraints,
         allocation,
         reserved_for,
+        device_statuses,
     }
 }
 

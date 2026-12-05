@@ -289,10 +289,23 @@ pub enum BindVerdict {
 }
 
 /// Decides an ambiguous bind from a fresh `GET` of the pod (`None` = `404`).
+///
+/// If the same pod UID is still observed pending (`spec.nodeName` empty, not
+/// deleting, not terminal), the in-flight `pods/binding` request may still
+/// commit on the apiserver: classify as [`BindVerdict::Unknown`] so the bind
+/// ticket keeps reconciling rather than prematurely rolling back DRA claims.
 #[must_use]
 pub fn bind_verdict(observed: Option<&Pod>, uid: &str, node: &str) -> BindVerdict {
     match observed {
         Some(p) if p.metadata.uid == uid && p.spec.node_name == node => BindVerdict::Bound,
+        Some(p)
+            if p.metadata.uid == uid
+                && p.spec.node_name.is_empty()
+                && p.metadata.deletion_timestamp.is_none()
+                && !matches!(p.status.phase.as_str(), "Succeeded" | "Failed") =>
+        {
+            BindVerdict::Unknown
+        }
         _ => BindVerdict::NotBound,
     }
 }
