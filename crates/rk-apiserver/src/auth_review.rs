@@ -13,6 +13,7 @@
 //! * `core/v1`:
 //!   - `POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token`
 
+use rk_admission::AdmissionObject;
 use rk_api_authentication::{
     SelfSubjectReview, TokenRequest, TokenReview, TokenReviewStatus, UserInfo,
 };
@@ -238,6 +239,23 @@ where
         Ok(Some(reply))
     }
 
+    async fn admit_review_typed<T>(
+        &self,
+        group: &str,
+        resource: &str,
+        ns: &str,
+        obj: AdmissionObject,
+        w: &WriteOpts<'_>,
+        extract: impl FnOnce(AdmissionObject) -> Option<T>,
+    ) -> ApiResult<T> {
+        let out = self
+            .admit_review_create(group, resource, ns, obj, w)
+            .await?;
+        extract(out).ok_or_else(|| {
+            ApiError::internal(format!("{resource} admission replaced the review object"))
+        })
+    }
+
     async fn handle_authn_review(
         &self,
         info: &RequestInfo<'_>,
@@ -256,15 +274,20 @@ where
                     "SelfSubjectReview",
                 )?;
                 let tm = TypeMeta::new("authentication.k8s.io/v1", "SelfSubjectReview");
-                self.admit_review_create(
-                    "authentication.k8s.io",
-                    "selfsubjectreviews",
-                    "",
-                    tm.clone(),
-                    &mut review.metadata,
-                    &w,
-                )
-                .await?;
+                review.type_meta = tm.clone();
+                let mut review = self
+                    .admit_review_typed(
+                        "authentication.k8s.io",
+                        "selfsubjectreviews",
+                        "",
+                        AdmissionObject::self_subject_review(review),
+                        &w,
+                        |o| match o {
+                            AdmissionObject::SelfSubjectReview(r) => Some(*r),
+                            _ => None,
+                        },
+                    )
+                    .await?;
                 review.type_meta = tm;
                 review.status.user_info = rk_authn::identity_to_user_info(req.identity);
                 with_warnings_for_review(
@@ -281,45 +304,65 @@ where
                     "TokenReview",
                 )?;
                 let tm = TypeMeta::new("authentication.k8s.io/v1", "TokenReview");
-                self.admit_review_create(
-                    "authentication.k8s.io",
-                    "tokenreviews",
-                    "",
-                    tm.clone(),
-                    &mut review.metadata,
-                    &w,
-                )
-                .await?;
+                review.type_meta = tm.clone();
+                let review = self
+                    .admit_review_typed(
+                        "authentication.k8s.io",
+                        "tokenreviews",
+                        "",
+                        AdmissionObject::token_review(review),
+                        &w,
+                        |o| match o {
+                            AdmissionObject::TokenReview(r) => Some(*r),
+                            _ => None,
+                        },
+                    )
+                    .await?;
                 if review.spec.token.is_empty() {
                     return Err(empty_token_review_error());
                 }
-                let mut out = if let Some(chain) = self.token_authenticator() {
-                    let bearer = format!("Bearer {}", review.spec.token);
-                    let bound = match peek_bound_claims(Some(&bearer)) {
-                        Some(claims) => self.prefetch(&claims).await?,
-                        None => BoundObjects::default(),
-                    };
-                    chain.handle_token_review(&review, &bound, &SystemClock)
-                } else if let Some(issuer) = &self.token_issuer {
-                    let bearer = format!("Bearer {}", review.spec.token);
-                    let bound = match peek_bound_claims(Some(&bearer)) {
-                        Some(claims) => self.prefetch(&claims).await?,
-                        None => BoundObjects::default(),
-                    };
-                    issuer.handle_token_review(&review, &bound, &SystemClock)
+                let mut out = if let Some(reviewer) = self.token_reviewer() {
+                    if let Some(fut) = reviewer.review_token(&review) {
+                        fut.await?
+                    } else {
+                        self.evaluate_token_review_fallback(review).await?
+                    }
                 } else {
-                    review.status = TokenReviewStatus {
-                        authenticated: false,
-                        user: UserInfo::default(),
-                        audiences: Vec::new(),
-                        error: "token authentication failed".to_owned(),
-                    };
-                    review
+                    self.evaluate_token_review_fallback(review).await?
                 };
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
             }
             _ => Err(ApiError::route_not_found()),
+        }
+    }
+
+    async fn evaluate_token_review_fallback(
+        &self,
+        mut review: TokenReview,
+    ) -> ApiResult<TokenReview> {
+        if let Some(chain) = self.token_authenticator() {
+            let bearer = format!("Bearer {}", review.spec.token);
+            let bound = match peek_bound_claims(Some(&bearer)) {
+                Some(claims) => self.prefetch(&claims).await?,
+                None => BoundObjects::default(),
+            };
+            Ok(chain.handle_token_review(&review, &bound, &SystemClock))
+        } else if let Some(issuer) = &self.token_issuer {
+            let bearer = format!("Bearer {}", review.spec.token);
+            let bound = match peek_bound_claims(Some(&bearer)) {
+                Some(claims) => self.prefetch(&claims).await?,
+                None => BoundObjects::default(),
+            };
+            Ok(issuer.handle_token_review(&review, &bound, &SystemClock))
+        } else {
+            review.status = TokenReviewStatus {
+                authenticated: false,
+                user: UserInfo::default(),
+                audiences: Vec::new(),
+                error: "token authentication failed".to_owned(),
+            };
+            Ok(review)
         }
     }
 
@@ -332,100 +375,106 @@ where
         pretty: bool,
     ) -> ApiResult<RestReply> {
         let w = WriteOpts::new(req.identity, info.query.dry_run());
+        let g = "authorization.k8s.io";
+        let av = "authorization.k8s.io/v1";
         match info.resource {
             "selfsubjectaccessreviews" => {
-                let (mut review, warnings) =
+                let (mut r, warn) =
                     decode_body_for_review::<SelfSubjectAccessReview>(req, &info.query)?;
-                check_review_type_meta(
-                    &review.type_meta,
-                    "authorization.k8s.io/v1",
-                    "SelfSubjectAccessReview",
-                )?;
-                let tm = TypeMeta::new("authorization.k8s.io/v1", "SelfSubjectAccessReview");
-                self.admit_review_create(
-                    "authorization.k8s.io",
-                    "selfsubjectaccessreviews",
-                    "",
-                    tm.clone(),
-                    &mut review.metadata,
-                    &w,
-                )
-                .await?;
+                check_review_type_meta(&r.type_meta, av, "SelfSubjectAccessReview")?;
+                let tm = TypeMeta::new(av, "SelfSubjectAccessReview");
+                r.type_meta = tm.clone();
+                let r = self
+                    .admit_review_typed(
+                        g,
+                        "selfsubjectaccessreviews",
+                        "",
+                        AdmissionObject::self_subject_access_review(r),
+                        &w,
+                        |o| match o {
+                            AdmissionObject::SelfSubjectAccessReview(v) => Some(*v),
+                            _ => None,
+                        },
+                    )
+                    .await?;
                 let mut out =
-                    self_subject_access_review(&AuthzBridge(&*self.authz), req.identity, review)
+                    self_subject_access_review(&AuthzBridge(&*self.authz), req.identity, r)
                         .map_err(|e| review_error("SelfSubjectAccessReview", &e))?;
                 out.type_meta = tm;
-                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
+                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warn)
             }
             "selfsubjectrulesreviews" => {
-                let (mut review, warnings) =
+                let (mut r, warn) =
                     decode_body_for_review::<SelfSubjectRulesReview>(req, &info.query)?;
-                check_review_type_meta(
-                    &review.type_meta,
-                    "authorization.k8s.io/v1",
-                    "SelfSubjectRulesReview",
-                )?;
-                let tm = TypeMeta::new("authorization.k8s.io/v1", "SelfSubjectRulesReview");
-                self.admit_review_create(
-                    "authorization.k8s.io",
-                    "selfsubjectrulesreviews",
-                    "",
-                    tm.clone(),
-                    &mut review.metadata,
-                    &w,
-                )
-                .await?;
+                check_review_type_meta(&r.type_meta, av, "SelfSubjectRulesReview")?;
+                let tm = TypeMeta::new(av, "SelfSubjectRulesReview");
+                r.type_meta = tm.clone();
+                let r = self
+                    .admit_review_typed(
+                        g,
+                        "selfsubjectrulesreviews",
+                        "",
+                        AdmissionObject::self_subject_rules_review(r),
+                        &w,
+                        |o| match o {
+                            AdmissionObject::SelfSubjectRulesReview(v) => Some(*v),
+                            _ => None,
+                        },
+                    )
+                    .await?;
                 let mut out =
-                    self_subject_rules_review(&AuthzBridge(&*self.authz), req.identity, review)
+                    self_subject_rules_review(&AuthzBridge(&*self.authz), req.identity, r)
                         .map_err(|e| review_error("SelfSubjectRulesReview", &e))?;
                 out.type_meta = tm;
-                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
+                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warn)
             }
             "subjectaccessreviews" => {
-                let (mut review, warnings) =
+                let (mut r, warn) =
                     decode_body_for_review::<SubjectAccessReview>(req, &info.query)?;
-                check_review_type_meta(
-                    &review.type_meta,
-                    "authorization.k8s.io/v1",
-                    "SubjectAccessReview",
-                )?;
-                let tm = TypeMeta::new("authorization.k8s.io/v1", "SubjectAccessReview");
-                self.admit_review_create(
-                    "authorization.k8s.io",
-                    "subjectaccessreviews",
-                    "",
-                    tm.clone(),
-                    &mut review.metadata,
-                    &w,
-                )
-                .await?;
-                let mut out = subject_access_review(&AuthzBridge(&*self.authz), review)
+                check_review_type_meta(&r.type_meta, av, "SubjectAccessReview")?;
+                let tm = TypeMeta::new(av, "SubjectAccessReview");
+                r.type_meta = tm.clone();
+                let r = self
+                    .admit_review_typed(
+                        g,
+                        "subjectaccessreviews",
+                        "",
+                        AdmissionObject::subject_access_review(r),
+                        &w,
+                        |o| match o {
+                            AdmissionObject::SubjectAccessReview(v) => Some(*v),
+                            _ => None,
+                        },
+                    )
+                    .await?;
+                let mut out = subject_access_review(&AuthzBridge(&*self.authz), r)
                     .map_err(|e| review_error("SubjectAccessReview", &e))?;
                 out.type_meta = tm;
-                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
+                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warn)
             }
             "localsubjectaccessreviews" => {
-                let (mut review, warnings) =
+                let (mut r, warn) =
                     decode_body_for_review::<LocalSubjectAccessReview>(req, &info.query)?;
-                check_review_type_meta(
-                    &review.type_meta,
-                    "authorization.k8s.io/v1",
-                    "LocalSubjectAccessReview",
-                )?;
-                let tm = TypeMeta::new("authorization.k8s.io/v1", "LocalSubjectAccessReview");
-                self.admit_review_create(
-                    "authorization.k8s.io",
-                    "localsubjectaccessreviews",
-                    ns,
-                    tm.clone(),
-                    &mut review.metadata,
-                    &w,
-                )
-                .await?;
-                let mut out = local_subject_access_review(&AuthzBridge(&*self.authz), ns, review)
+                check_review_type_meta(&r.type_meta, av, "LocalSubjectAccessReview")?;
+                let tm = TypeMeta::new(av, "LocalSubjectAccessReview");
+                r.type_meta = tm.clone();
+                let r = self
+                    .admit_review_typed(
+                        g,
+                        "localsubjectaccessreviews",
+                        ns,
+                        AdmissionObject::local_subject_access_review(r),
+                        &w,
+                        |o| match o {
+                            AdmissionObject::LocalSubjectAccessReview(v) => Some(*v),
+                            _ => None,
+                        },
+                    )
+                    .await?;
+                let mut out = local_subject_access_review(&AuthzBridge(&*self.authz), ns, r)
                     .map_err(|e| review_error("LocalSubjectAccessReview", &e))?;
                 out.type_meta = tm;
-                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
+                with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warn)
             }
             _ => Err(ApiError::route_not_found()),
         }
@@ -589,10 +638,11 @@ where
 mod tests {
     use std::sync::Arc;
 
+    use rk_admission::AdmissionObject;
     use rk_api_core::{Namespace, Secret, ServiceAccount};
     use rk_api_meta::{DeleteOptions, ObjectMeta};
     use rk_api_rbac::{PolicyRule, Role, RoleBinding, RoleRef, Subject};
-    use rk_authn::{ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing};
+    use rk_authn::{BoundObjectKind, ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing};
     use rk_authz::{
         Attributes, Authorizer as _, AuthorizerChain, AuthorizerResult, AuthzRequest,
         Decision as RbacDecision, RbacAuthorizer, RbacObjectCache, ResourceAttrs, RuleResolution,
@@ -600,9 +650,10 @@ mod tests {
     };
     use rk_client_api::Identity;
     use rk_mvcc_cacher::MvccCacher;
+    use rk_store_api::KvStore as _;
     use rk_wire::Method;
 
-    use crate::auth::{Authorizer, AuthzAttributes, Decision};
+    use crate::auth::{Authorizer, AuthzAttributes, BoundObjectSource, BoundObjects, Decision};
     use crate::pipeline::{ApiPipeline, WriteOpts};
     use crate::rest::RestRequest;
 
@@ -1767,5 +1818,914 @@ mod tests {
             .into_response()
             .expect("resp");
         assert_eq!(r_withdrawn.code, 404);
+    }
+
+    // R3 P1-1 regression: dropping/cancelling an RBAC delete future mid-await
+    // (or hitting an ambiguous storage error) arms `RbacWriteGuard` before the
+    // txn is awaited so subsequent `ensure_rbac_fresh()` does NOT take the
+    // clean fast path, reloads RBAC from storage, and enforces the revocation.
+    // A definitive CAS conflict disarms without marking dirty.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cancelled_rbac_delete_marks_dirty_and_enforces_revocation() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct AsyncCommitCancelStore {
+            inner: MvccCacher,
+            list_calls: Arc<AtomicUsize>,
+            hang_next_delete: Arc<AtomicBool>,
+            fail_next_write: Arc<AtomicBool>,
+            conflict_next_write: Arc<AtomicBool>,
+            delete_committed: Arc<Notify>,
+        }
+
+        impl rk_store_api::KvStore for AsyncCommitCancelStore {
+            type Watch = <MvccCacher as rk_store_api::KvStore>::Watch;
+
+            fn current_revision(&self) -> rk_store_api::Revision {
+                self.inner.current_revision()
+            }
+
+            fn compacted_revision(&self) -> rk_store_api::Revision {
+                self.inner.compacted_revision()
+            }
+
+            async fn read_index(&self) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+                self.inner.read_index().await
+            }
+
+            async fn get(
+                &self,
+                key: &[u8],
+                at: Option<rk_store_api::Revision>,
+            ) -> Result<
+                (Option<rk_store_api::KvEntry>, rk_store_api::Revision),
+                rk_store_api::StoreError,
+            > {
+                self.inner.get(key, at).await
+            }
+
+            async fn list_page(
+                &self,
+                prefix: &[u8],
+                start_after: Option<&[u8]>,
+                limit: usize,
+                at: Option<rk_store_api::Revision>,
+            ) -> Result<rk_store_api::ListPage, rk_store_api::StoreError> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_page(prefix, start_after, limit, at).await
+            }
+
+            async fn txn(
+                &self,
+                req: rk_store_api::TxnRequest,
+            ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
+                if self.conflict_next_write.swap(false, Ordering::AcqRel) {
+                    return Ok(rk_store_api::TxnOutcome::Conflict {
+                        rev: self.inner.current_revision(),
+                        current: None,
+                    });
+                }
+                if self.fail_next_write.swap(false, Ordering::AcqRel) {
+                    return Err(rk_store_api::StoreError::Transient(
+                        "ambiguous transport error after proposal",
+                    ));
+                }
+                if self.hang_next_delete.swap(false, Ordering::AcqRel) {
+                    // Commit the deletion in storage, notify the test, then
+                    // pend forever so the caller cancels/drops the future while
+                    // awaiting `store.txn(req)`.
+                    let outcome = self.inner.txn(req).await;
+                    assert!(
+                        matches!(outcome, Ok(rk_store_api::TxnOutcome::Committed { .. })),
+                        "expected delete commit in backing store, got: {outcome:?}"
+                    );
+                    self.delete_committed.notify_one();
+                    return core::future::pending().await;
+                }
+                self.inner.txn(req).await
+            }
+
+            async fn batch_txn(
+                &self,
+                req: rk_store_api::BatchTxnRequest,
+            ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+                self.inner.batch_txn(req).await
+            }
+
+            async fn compact(
+                &self,
+                rev: rk_store_api::Revision,
+            ) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+                self.inner.compact(rev).await
+            }
+
+            fn subscribe(
+                &self,
+                prefix: &[u8],
+                from_rev: rk_store_api::Revision,
+            ) -> Result<Self::Watch, rk_store_api::StoreError> {
+                self.inner.subscribe(prefix, from_rev)
+            }
+
+            fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+                self.inner.watch_list(prefix)
+            }
+        }
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let hang_next_delete = Arc::new(AtomicBool::new(false));
+        let fail_next_write = Arc::new(AtomicBool::new(false));
+        let conflict_next_write = Arc::new(AtomicBool::new(false));
+        let delete_committed = Arc::new(Notify::new());
+        let backing = AsyncCommitCancelStore {
+            inner: MvccCacher::new(),
+            list_calls: Arc::clone(&list_calls),
+            hang_next_delete: Arc::clone(&hang_next_delete),
+            fail_next_write: Arc::clone(&fail_next_write),
+            conflict_next_write: Arc::clone(&conflict_next_write),
+            delete_committed: Arc::clone(&delete_committed),
+        };
+        let snap_store = Arc::new(SnapshotStore::new(
+            RbacObjectCache::with_bootstrap_policy().compile(),
+        ));
+        let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&snap_store)));
+        let chain =
+            AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)]).expect("chain");
+        let pipe = ApiPipeline::new(backing)
+            .with_authorizer(TestRbac(chain))
+            .with_rbac_snapshot_store(snap_store)
+            .with_auth_apis();
+
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let opts = WriteOpts::new(&admin, false);
+        pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: ObjectMeta {
+                    name: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            },
+            &opts,
+        )
+        .await
+        .expect("ns");
+        let sa_id = grant_cm_reader(&pipe, &admin).await;
+        assert!(!pipe.rbac_is_dirty(), "clean after grant");
+
+        let r_before = pipe
+            .handle(&get_json("/api/v1/namespaces/demo/configmaps", &sa_id))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_before.code, 200);
+
+        // Definitive CAS conflict on an RBAC write must disarm without marking dirty.
+        conflict_next_write.store(true, Ordering::Release);
+        let conflict_res = pipe
+            .write::<RoleBinding>(
+                "reader-cm",
+                "/registry/rolebindings/demo/reader-cm",
+                rk_store_api::ExpectRev::Any,
+                rk_store_api::WriteOp::Delete,
+            )
+            .await
+            .expect("conflict maps to Ok(None)");
+        assert!(conflict_res.is_none());
+        assert!(
+            !pipe.rbac_is_dirty(),
+            "definitive CAS conflict must not mark RBAC dirty"
+        );
+
+        // Ambiguous storage error on an RBAC write must leave guard armed -> dirty.
+        fail_next_write.store(true, Ordering::Release);
+        let err_res = pipe
+            .write::<RoleBinding>(
+                "reader-cm",
+                "/registry/rolebindings/demo/reader-cm",
+                rk_store_api::ExpectRev::Any,
+                rk_store_api::WriteOp::Delete,
+            )
+            .await;
+        assert!(err_res.is_err());
+        assert!(
+            pipe.rbac_is_dirty(),
+            "ambiguous storage error must mark RBAC dirty"
+        );
+        pipe.ensure_rbac_fresh().await.expect("recover dirty");
+        assert!(!pipe.rbac_is_dirty(), "clean after refresh");
+
+        // Now start deleting RoleBinding, wait for backing store commit, and
+        // CANCEL/DROP the delete future mid-await so `commit(rev)` never runs!
+        hang_next_delete.store(true, Ordering::Release);
+        {
+            let del_opts = DeleteOptions::default();
+            let del_fut = pipe.delete::<RoleBinding>("demo", "reader-cm", &del_opts, &opts);
+            tokio::pin!(del_fut);
+            tokio::select! {
+                _ = &mut del_fut => panic!("delete future should have hung until cancelled"),
+                () = delete_committed.notified() => {
+                    // Drop `del_fut` here while still awaiting `store.txn(req)`.
+                }
+            }
+        }
+
+        assert!(
+            pipe.rbac_is_dirty(),
+            "dropping armed RBAC write guard mid-await must mark RBAC dirty"
+        );
+        let lists_before = list_calls.load(Ordering::SeqCst);
+        pipe.ensure_rbac_fresh()
+            .await
+            .expect("ensure_rbac_fresh must reload RBAC");
+        assert!(
+            list_calls.load(Ordering::SeqCst) > lists_before,
+            "ensure_rbac_fresh must NOT take the clean fast path after cancelled RBAC write"
+        );
+        assert!(
+            !pipe.rbac_is_dirty(),
+            "dirty generation must clear once fresh pinned read publishes"
+        );
+
+        let r_after = pipe
+            .handle(&get_json("/api/v1/namespaces/demo/configmaps", &sa_id))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(
+            r_after.code, 403,
+            "committed revocation from cancelled RBAC delete must be enforced"
+        );
+    }
+
+    // R3 P1-2 regression: `ApiPipeline::refresh_rbac_snapshot()` (used by
+    // harness `POST /rbac/sync`) reads at one pinned revision and passes
+    // through the monotonic `RbacSyncState` gate so an older snapshot read can
+    // never overwrite a newer published revision.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn refresh_rbac_snapshot_enforces_monotonic_revision_gate() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        struct PausingListStore {
+            inner: MvccCacher,
+            pause_once: Arc<AtomicBool>,
+            paused: Arc<Notify>,
+            resume: Arc<Notify>,
+        }
+
+        impl rk_store_api::KvStore for PausingListStore {
+            type Watch = <MvccCacher as rk_store_api::KvStore>::Watch;
+
+            fn current_revision(&self) -> rk_store_api::Revision {
+                self.inner.current_revision()
+            }
+
+            fn compacted_revision(&self) -> rk_store_api::Revision {
+                self.inner.compacted_revision()
+            }
+
+            async fn read_index(&self) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+                self.inner.read_index().await
+            }
+
+            async fn get(
+                &self,
+                key: &[u8],
+                at: Option<rk_store_api::Revision>,
+            ) -> Result<
+                (Option<rk_store_api::KvEntry>, rk_store_api::Revision),
+                rk_store_api::StoreError,
+            > {
+                self.inner.get(key, at).await
+            }
+
+            async fn list_page(
+                &self,
+                prefix: &[u8],
+                start_after: Option<&[u8]>,
+                limit: usize,
+                at: Option<rk_store_api::Revision>,
+            ) -> Result<rk_store_api::ListPage, rk_store_api::StoreError> {
+                let page = self.inner.list_page(prefix, start_after, limit, at).await?;
+                if at.is_some() && self.pause_once.swap(false, Ordering::AcqRel) {
+                    self.paused.notify_one();
+                    self.resume.notified().await;
+                }
+                Ok(page)
+            }
+
+            async fn txn(
+                &self,
+                req: rk_store_api::TxnRequest,
+            ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
+                self.inner.txn(req).await
+            }
+
+            async fn batch_txn(
+                &self,
+                req: rk_store_api::BatchTxnRequest,
+            ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+                self.inner.batch_txn(req).await
+            }
+
+            async fn compact(
+                &self,
+                rev: rk_store_api::Revision,
+            ) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+                self.inner.compact(rev).await
+            }
+
+            fn subscribe(
+                &self,
+                prefix: &[u8],
+                from_rev: rk_store_api::Revision,
+            ) -> Result<Self::Watch, rk_store_api::StoreError> {
+                self.inner.subscribe(prefix, from_rev)
+            }
+
+            fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+                self.inner.watch_list(prefix)
+            }
+        }
+
+        let pause_once = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let backing = PausingListStore {
+            inner: MvccCacher::new(),
+            pause_once: Arc::clone(&pause_once),
+            paused: Arc::clone(&paused),
+            resume: Arc::clone(&resume),
+        };
+        let snap_store = Arc::new(SnapshotStore::new(
+            RbacObjectCache::with_bootstrap_policy().compile(),
+        ));
+        let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&snap_store)));
+        let chain =
+            AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)]).expect("chain");
+        let pipe = Arc::new(
+            ApiPipeline::new(backing)
+                .with_authorizer(TestRbac(chain))
+                .with_rbac_snapshot_store(Arc::clone(&snap_store))
+                .with_auth_apis(),
+        );
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let opts = WriteOpts::new(&admin, false);
+        pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: ObjectMeta {
+                    name: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            },
+            &opts,
+        )
+        .await
+        .expect("ns");
+        let sa_id = grant_cm_reader(&pipe, &admin).await;
+
+        // Start a `/rbac/sync` refresh that reads at the pre-revocation
+        // revision and pauses before publishing.
+        pause_once.store(true, Ordering::Release);
+        let pipe_sync = Arc::clone(&pipe);
+        let sync_task = tokio::spawn(async move { pipe_sync.refresh_rbac_snapshot().await });
+        paused.notified().await;
+
+        // While the older sync is paused, publish a strictly newer revoked
+        // snapshot into `RbacSyncState`.
+        let newer_rev = rk_store_api::Revision(pipe.store().current_revision().get() + 10);
+        let revoked_snap = RbacObjectCache::with_bootstrap_policy().compile();
+        assert!(pipe.publish_rbac_snapshot(revoked_snap, newer_rev));
+        let gen_after_revoke = snap_store.generation();
+
+        // Resume the older refresh -> monotonic gate must reject overwriting
+        // the newer revoked snapshot!
+        resume.notify_one();
+        sync_task
+            .await
+            .expect("join")
+            .expect("refresh completes cleanly");
+        assert_eq!(
+            snap_store.generation(),
+            gen_after_revoke,
+            "older refresh_rbac_snapshot must not overwrite a newer published revision"
+        );
+        let r_revoked = pipe
+            .handle(&get_json("/api/v1/namespaces/demo/configmaps", &sa_id))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(
+            r_revoked.code, 403,
+            "revoked permission must stay denied after stale refresh_rbac_snapshot"
+        );
+    }
+
+    // R3 P1-4 regression: `TokenReview` invokes
+    // `ChainAuthenticator::authenticate_token_with_audiences` directly using
+    // `ChainAuthenticator`'s own `BoundObjectSource` (not the serving
+    // pipeline's store), so HTTPS and `TokenReview` always agree when the two
+    // bound-object sources diverge.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn token_review_uses_chain_authenticator_bound_object_source() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleBoundSource {
+            allow_live: Arc<AtomicBool>,
+            sa_uid: String,
+            secret_uid: String,
+        }
+
+        impl crate::auth::BoundObjectSource for ToggleBoundSource {
+            fn prefetch<'a>(
+                &'a self,
+                claims: &'a rk_authn::KubernetesClaims,
+            ) -> crate::auth::BoundFuture<'a> {
+                Box::pin(async move {
+                    let mut out = BoundObjects::default();
+                    if self.allow_live.load(Ordering::Acquire) {
+                        out.insert(
+                            BoundObjectKind::ServiceAccount,
+                            &claims.namespace,
+                            &claims.serviceaccount.name,
+                            rk_authn::BoundObjectRecord::new(self.sa_uid.clone()),
+                        );
+                        if let Some(sec) = &claims.secret {
+                            out.insert(
+                                BoundObjectKind::Secret,
+                                &claims.namespace,
+                                &sec.name,
+                                rk_authn::BoundObjectRecord::new(self.secret_uid.clone()),
+                            );
+                        }
+                    }
+                    Ok(out)
+                })
+            }
+        }
+
+        let key = SigningKey::generate().expect("key");
+        let issuer = Arc::new(
+            ServiceAccountTokenAuthenticator::new(
+                "https://kubernetes.default.svc.cluster.local",
+                Arc::new(SigningKeyRing::new(key)),
+            )
+            .expect("issuer"),
+        );
+        let auth_chain =
+            rk_authn::AuthenticatorChain::new().with_service_account(Arc::clone(&issuer));
+
+        let pipe = ApiPipeline::new(MvccCacher::new())
+            .with_token_issuer(Arc::clone(&issuer))
+            .with_auth_apis();
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: ObjectMeta {
+                    name: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            },
+            &opts,
+        )
+        .await
+        .expect("ns");
+        let sa = pipe
+            .create::<ServiceAccount>(
+                "demo",
+                ServiceAccount {
+                    metadata: ObjectMeta {
+                        name: "bound-sa".to_owned(),
+                        namespace: "demo".to_owned(),
+                        ..ObjectMeta::default()
+                    },
+                    ..ServiceAccount::default()
+                },
+                &opts,
+            )
+            .await
+            .expect("sa");
+        let secret = pipe
+            .create::<Secret>(
+                "demo",
+                Secret {
+                    metadata: ObjectMeta {
+                        name: "bound-sec".to_owned(),
+                        namespace: "demo".to_owned(),
+                        ..ObjectMeta::default()
+                    },
+                    ..Secret::default()
+                },
+                &opts,
+            )
+            .await
+            .expect("secret");
+
+        // Issue a Secret-bound token while both objects exist in `pipe`'s store.
+        let tr_body = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "spec": {
+                "expirationSeconds": 600,
+                "boundObjectRef": {
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "name": secret.metadata.name,
+                    "uid": secret.metadata.uid
+                }
+            }
+        })
+        .to_string();
+        let r_tr = pipe
+            .handle(&post_json(
+                "/api/v1/namespaces/demo/serviceaccounts/bound-sa/token",
+                tr_body.as_bytes(),
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_tr.code, 201);
+        let tr_json: serde_json::Value = serde_json::from_slice(&r_tr.body).expect("json");
+        let token = tr_json["status"]["token"].as_str().expect("token");
+
+        // Attach a `ChainAuthenticator` whose `BoundObjectSource` reports the
+        // bound objects missing even though `pipe`'s own store still holds them.
+        let allow_live = Arc::new(AtomicBool::new(false));
+        let custom_source: Arc<dyn BoundObjectSource> = Arc::new(ToggleBoundSource {
+            allow_live: Arc::clone(&allow_live),
+            sa_uid: sa.metadata.uid.clone(),
+            secret_uid: secret.metadata.uid.clone(),
+        });
+        let chain_authn = Arc::new(crate::auth::ChainAuthenticator::new(
+            auth_chain,
+            custom_source,
+        ));
+        let pipe = pipe.with_chain_authenticator(Arc::clone(&chain_authn));
+
+        // HTTPS rejects the token via `ChainAuthenticator`'s BoundObjectSource.
+        let bearer = format!("Bearer {token}");
+        let creds = crate::auth::Credentials {
+            client_cert_chain: &[],
+            authorization: Some(&bearer),
+        };
+        assert!(
+            crate::auth::Authenticator::authenticate(chain_authn.as_ref(), &creds)
+                .await
+                .is_err(),
+            "HTTPS authentication must reject token when ChainAuthenticator's BoundObjectSource marks it missing"
+        );
+
+        // `TokenReview` must invoke `ChainAuthenticator::authenticate_token_with_audiences`
+        // directly and ALSO return `authenticated: false`!
+        let rev_body = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "spec": { "token": token }
+        })
+        .to_string();
+        let r_rev_denied = pipe
+            .handle(&post_json(
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                rev_body.as_bytes(),
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_rev_denied.code, 201);
+        let v_denied: serde_json::Value = serde_json::from_slice(&r_rev_denied.body).expect("json");
+        assert!(
+            !v_denied["status"]["authenticated"]
+                .as_bool()
+                .unwrap_or(false),
+            "TokenReview must consult ChainAuthenticator's BoundObjectSource, got: {v_denied}"
+        );
+
+        // Once `ChainAuthenticator`'s BoundObjectSource reports live matching
+        // records, both HTTPS and TokenReview authenticate the token.
+        allow_live.store(true, Ordering::Release);
+        assert!(
+            crate::auth::Authenticator::authenticate(chain_authn.as_ref(), &creds)
+                .await
+                .is_ok()
+        );
+        let r_rev_ok = pipe
+            .handle(&post_json(
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                rev_body.as_bytes(),
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_rev_ok.code, 201);
+        let v_ok: serde_json::Value = serde_json::from_slice(&r_rev_ok.body).expect("json");
+        assert_eq!(v_ok["status"]["authenticated"], true, "{v_ok}");
+        assert_eq!(
+            v_ok["status"]["user"]["username"],
+            "system:serviceaccount:demo:bound-sa"
+        );
+    }
+
+    // R3 P1-5 regression: full decoded review objects are passed through BOTH
+    // mutating and validating admission, and review handlers evaluate the
+    // post-mutation admitted spec (e.g., mutated `TokenReview.spec.audiences`
+    // and `SubjectAccessReview.spec.resourceAttributes`).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn review_admission_inspects_and_mutates_full_review_specs() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReviewSpecAdmission {
+            mutate_specs: Arc<AtomicBool>,
+            seen_variants: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+
+        impl crate::admission::AdmissionPlugin for ReviewSpecAdmission {
+            fn admit(
+                &self,
+                _attrs: &rk_admission::AdmissionAttributes,
+                obj: &mut AdmissionObject,
+                _old: Option<&AdmissionObject>,
+            ) -> Result<(), rk_admission::AdmissionError> {
+                if !self.mutate_specs.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                match obj {
+                    AdmissionObject::TokenReview(tr) => {
+                        tr.spec.audiences = vec!["mutated-audience.example".to_owned()];
+                    }
+                    AdmissionObject::SubjectAccessReview(sar) => {
+                        if let Some(ra) = sar.spec.resource_attributes.as_deref_mut() {
+                            if ra.resource == "configmaps" {
+                                ra.resource = "pods".to_owned();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn validate(
+                &self,
+                attrs: &rk_admission::AdmissionAttributes,
+                obj: &AdmissionObject,
+                _old: Option<&AdmissionObject>,
+            ) -> Result<(), rk_admission::AdmissionError> {
+                let variant = match obj {
+                    AdmissionObject::SelfSubjectReview(_) => "SelfSubjectReview",
+                    AdmissionObject::TokenReview(_) => "TokenReview",
+                    AdmissionObject::SelfSubjectAccessReview(_) => "SelfSubjectAccessReview",
+                    AdmissionObject::SelfSubjectRulesReview(_) => "SelfSubjectRulesReview",
+                    AdmissionObject::SubjectAccessReview(_) => "SubjectAccessReview",
+                    AdmissionObject::LocalSubjectAccessReview(_) => "LocalSubjectAccessReview",
+                    _ => "Other",
+                };
+                self.seen_variants.lock().expect("lock").push(variant);
+
+                if let Some(sar) = obj.as_subject_access_review() {
+                    if sar
+                        .spec
+                        .resource_attributes
+                        .as_deref()
+                        .is_some_and(|ra| ra.resource == "secrets")
+                    {
+                        return Err(rk_admission::AdmissionError::forbidden(
+                            "ReviewSpecPolicy",
+                            rk_api_meta::GroupResource::new(&attrs.gvr.group, &attrs.gvr.resource),
+                            &attrs.name,
+                            "SubjectAccessReview for secrets is blocked by admission",
+                        ));
+                    }
+                }
+                if let Some(tr) = obj.as_token_review() {
+                    if tr.spec.audiences.iter().any(|a| a == "forbidden-aud") {
+                        return Err(rk_admission::AdmissionError::forbidden(
+                            "ReviewSpecPolicy",
+                            rk_api_meta::GroupResource::new(&attrs.gvr.group, &attrs.gvr.resource),
+                            &attrs.name,
+                            "TokenReview audience forbidden-aud is blocked by admission",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mutate_specs = Arc::new(AtomicBool::new(false));
+        let seen_variants = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plugin = Arc::new(ReviewSpecAdmission {
+            mutate_specs: Arc::clone(&mutate_specs),
+            seen_variants: Arc::clone(&seen_variants),
+        });
+        let pipe = build_pipeline()
+            .await
+            .with_config(crate::pipeline::PipelineConfig {
+                elide_noop_updates: true,
+                admission: Some(rk_admission::AdmissionChain::new()),
+            })
+            .with_admission_plugin(plugin);
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let _sa_id = grant_cm_reader(&pipe, &admin).await;
+
+        // Issue a valid ServiceAccount token for `demo/reader`.
+        let r_tr = pipe
+            .handle(&post_json(
+                "/api/v1/namespaces/demo/serviceaccounts/reader/token",
+                br#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#,
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_tr.code, 201);
+        let tr_json: serde_json::Value = serde_json::from_slice(&r_tr.body).expect("json");
+        let token = tr_json["status"]["token"].as_str().expect("token");
+
+        // (a) Validating plugin sees full `spec` on SubjectAccessReview & TokenReview.
+        let sar_secrets = br#"{"apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview","spec":{"user":"system:serviceaccount:demo:reader","resourceAttributes":{"namespace":"demo","verb":"list","resource":"secrets"}}}"#;
+        let r_sar_blocked = pipe
+            .handle(&post_json(
+                "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+                sar_secrets,
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_sar_blocked.code, 403);
+        assert!(
+            String::from_utf8_lossy(&r_sar_blocked.body)
+                .contains("SubjectAccessReview for secrets is blocked by admission")
+        );
+
+        let tr_forbidden_aud = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "spec": { "token": token, "audiences": ["forbidden-aud"] }
+        })
+        .to_string();
+        let r_tr_blocked = pipe
+            .handle(&post_json(
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                tr_forbidden_aud.as_bytes(),
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_tr_blocked.code, 403);
+        assert!(
+            String::from_utf8_lossy(&r_tr_blocked.body)
+                .contains("TokenReview audience forbidden-aud is blocked by admission")
+        );
+
+        // Baseline without mutation: SAR for `configmaps` is allowed; TokenReview succeeds.
+        let sar_cm = br#"{"apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview","spec":{"user":"system:serviceaccount:demo:reader","resourceAttributes":{"namespace":"demo","verb":"list","resource":"configmaps"}}}"#;
+        let r_sar_ok = pipe
+            .handle(&post_json(
+                "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+                sar_cm,
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_sar_ok.code, 201);
+        let v_sar_ok: serde_json::Value = serde_json::from_slice(&r_sar_ok.body).expect("json");
+        assert_eq!(v_sar_ok["status"]["allowed"], true, "{v_sar_ok}");
+
+        let tr_ok = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "spec": { "token": token }
+        })
+        .to_string();
+        let r_tr_ok = pipe
+            .handle(&post_json(
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                tr_ok.as_bytes(),
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_tr_ok.code, 201);
+        let v_tr_ok: serde_json::Value = serde_json::from_slice(&r_tr_ok.body).expect("json");
+        assert_eq!(v_tr_ok["status"]["authenticated"], true, "{v_tr_ok}");
+
+        // (b) Enable mutating plugin: SAR resource `configmaps` -> `pods` (denied),
+        // TokenReview audiences -> `["mutated-audience.example"]` (unauthenticated).
+        mutate_specs.store(true, Ordering::Release);
+
+        let r_sar_mut = pipe
+            .handle(&post_json(
+                "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+                sar_cm,
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_sar_mut.code, 201);
+        let v_sar_mut: serde_json::Value = serde_json::from_slice(&r_sar_mut.body).expect("json");
+        assert_eq!(
+            v_sar_mut["spec"]["resourceAttributes"]["resource"], "pods",
+            "mutated SAR spec must be preserved: {v_sar_mut}"
+        );
+        assert_eq!(
+            v_sar_mut["status"]["allowed"], false,
+            "SAR handler must evaluate post-mutation resourceAttributes (pods = denied): {v_sar_mut}"
+        );
+
+        let r_tr_mut = pipe
+            .handle(&post_json(
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                tr_ok.as_bytes(),
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("resp");
+        assert_eq!(r_tr_mut.code, 201);
+        let v_tr_mut: serde_json::Value = serde_json::from_slice(&r_tr_mut.body).expect("json");
+        assert_eq!(
+            v_tr_mut["spec"]["audiences"],
+            serde_json::json!(["mutated-audience.example"]),
+            "mutated TokenReview audiences must be preserved: {v_tr_mut}"
+        );
+        assert!(
+            !v_tr_mut["status"]["authenticated"]
+                .as_bool()
+                .unwrap_or(false),
+            "TokenReview handler must evaluate post-mutation audiences: {v_tr_mut}"
+        );
+
+        // Verify all 6 virtual review kinds arrive as full typed AdmissionObject variants.
+        mutate_specs.store(false, Ordering::Release);
+        seen_variants.lock().expect("lock").clear();
+        for (target, body, expected_variant) in [
+            (
+                "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+                br#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#.as_slice(),
+                "SelfSubjectReview",
+            ),
+            (
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                tr_ok.as_bytes(),
+                "TokenReview",
+            ),
+            (
+                "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+                br#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":{"namespace":"demo","verb":"list","resource":"configmaps"}}}"#.as_slice(),
+                "SelfSubjectAccessReview",
+            ),
+            (
+                "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+                br#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectRulesReview","spec":{"namespace":"demo"}}"#.as_slice(),
+                "SelfSubjectRulesReview",
+            ),
+            (
+                "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+                sar_cm.as_slice(),
+                "SubjectAccessReview",
+            ),
+            (
+                "/apis/authorization.k8s.io/v1/namespaces/demo/localsubjectaccessreviews",
+                br#"{"apiVersion":"authorization.k8s.io/v1","kind":"LocalSubjectAccessReview","metadata":{"namespace":"demo"},"spec":{"user":"alice","resourceAttributes":{"namespace":"demo","verb":"list","resource":"configmaps"}}}"#.as_slice(),
+                "LocalSubjectAccessReview",
+            ),
+        ] {
+            let r = pipe
+                .handle(&post_json(target, body, &admin))
+                .await
+                .into_response()
+                .expect("resp");
+            assert_eq!(r.code, 201, "expected 201 for {target}");
+            assert_eq!(
+                seen_variants.lock().expect("lock").last().copied(),
+                Some(expected_variant),
+                "expected typed AdmissionObject::{expected_variant} for {target}"
+            );
+        }
     }
 }

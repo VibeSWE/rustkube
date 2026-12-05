@@ -5,7 +5,10 @@ use core::fmt;
 use std::borrow::Cow;
 
 use rk_api_apps::{DaemonSet, Deployment, ReplicaSet};
-use rk_api_authentication::TokenRequest;
+use rk_api_authentication::{SelfSubjectReview, TokenRequest, TokenReview};
+use rk_api_authorization::{
+    LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview, SubjectAccessReview,
+};
 use rk_api_coordination::Lease;
 use rk_api_core::{
     Binding, ConfigMap, Namespace, Node, NodeProxyOptions, PersistentVolumeClaim, Pod,
@@ -344,6 +347,18 @@ pub enum AdmissionObject {
     PersistentVolumeClaim(Box<PersistentVolumeClaim>),
     /// `authentication.k8s.io/v1` `TokenRequest` (`serviceaccounts/token` payload).
     TokenRequest(Box<TokenRequest>),
+    /// `authentication.k8s.io/v1` `SelfSubjectReview`.
+    SelfSubjectReview(Box<SelfSubjectReview>),
+    /// `authentication.k8s.io/v1` `TokenReview`.
+    TokenReview(Box<TokenReview>),
+    /// `authorization.k8s.io/v1` `SelfSubjectAccessReview`.
+    SelfSubjectAccessReview(Box<SelfSubjectAccessReview>),
+    /// `authorization.k8s.io/v1` `SelfSubjectRulesReview`.
+    SelfSubjectRulesReview(Box<SelfSubjectRulesReview>),
+    /// `authorization.k8s.io/v1` `SubjectAccessReview`.
+    SubjectAccessReview(Box<SubjectAccessReview>),
+    /// `authorization.k8s.io/v1` `LocalSubjectAccessReview`.
+    LocalSubjectAccessReview(Box<LocalSubjectAccessReview>),
     /// `coordination.k8s.io/v1` `Lease`.
     Lease(Box<Lease>),
     /// `policy/v1` `Eviction` (`pods/eviction` subresource payload).
@@ -425,6 +440,42 @@ impl AdmissionObject {
         Self::TokenRequest(Box::new(tr))
     }
 
+    /// Wraps a [`SelfSubjectReview`].
+    #[must_use]
+    pub fn self_subject_review(review: SelfSubjectReview) -> Self {
+        Self::SelfSubjectReview(Box::new(review))
+    }
+
+    /// Wraps a [`TokenReview`].
+    #[must_use]
+    pub fn token_review(review: TokenReview) -> Self {
+        Self::TokenReview(Box::new(review))
+    }
+
+    /// Wraps a [`SelfSubjectAccessReview`].
+    #[must_use]
+    pub fn self_subject_access_review(review: SelfSubjectAccessReview) -> Self {
+        Self::SelfSubjectAccessReview(Box::new(review))
+    }
+
+    /// Wraps a [`SelfSubjectRulesReview`].
+    #[must_use]
+    pub fn self_subject_rules_review(review: SelfSubjectRulesReview) -> Self {
+        Self::SelfSubjectRulesReview(Box::new(review))
+    }
+
+    /// Wraps a [`SubjectAccessReview`].
+    #[must_use]
+    pub fn subject_access_review(review: SubjectAccessReview) -> Self {
+        Self::SubjectAccessReview(Box::new(review))
+    }
+
+    /// Wraps a [`LocalSubjectAccessReview`].
+    #[must_use]
+    pub fn local_subject_access_review(review: LocalSubjectAccessReview) -> Self {
+        Self::LocalSubjectAccessReview(Box::new(review))
+    }
+
     /// Wraps a [`Lease`].
     #[must_use]
     pub fn lease(lease: Lease) -> Self {
@@ -491,6 +542,12 @@ impl AdmissionObject {
             Self::Binding(o) => &o.metadata,
             Self::PersistentVolumeClaim(o) => &o.metadata,
             Self::TokenRequest(o) => &o.metadata,
+            Self::SelfSubjectReview(o) => &o.metadata,
+            Self::TokenReview(o) => &o.metadata,
+            Self::SelfSubjectAccessReview(o) => &o.metadata,
+            Self::SelfSubjectRulesReview(o) => &o.metadata,
+            Self::SubjectAccessReview(o) => &o.metadata,
+            Self::LocalSubjectAccessReview(o) => &o.metadata,
             Self::Lease(o) => &o.metadata,
             Self::Eviction(o) => &o.metadata,
             Self::PriorityClass(o) => &o.metadata,
@@ -517,6 +574,12 @@ impl AdmissionObject {
             Self::Binding(o) => &mut o.metadata,
             Self::PersistentVolumeClaim(o) => &mut o.metadata,
             Self::TokenRequest(o) => &mut o.metadata,
+            Self::SelfSubjectReview(o) => &mut o.metadata,
+            Self::TokenReview(o) => &mut o.metadata,
+            Self::SelfSubjectAccessReview(o) => &mut o.metadata,
+            Self::SelfSubjectRulesReview(o) => &mut o.metadata,
+            Self::SubjectAccessReview(o) => &mut o.metadata,
+            Self::LocalSubjectAccessReview(o) => &mut o.metadata,
             Self::Lease(o) => &mut o.metadata,
             Self::Eviction(o) => &mut o.metadata,
             Self::PriorityClass(o) => &mut o.metadata,
@@ -588,6 +651,126 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&SelfSubjectReview)` if this object is a [`SelfSubjectReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_self_subject_review(&self) -> Option<&SelfSubjectReview> {
+        match self {
+            Self::SelfSubjectReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut SelfSubjectReview)` if this object is a [`SelfSubjectReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_self_subject_review_mut(&mut self) -> Option<&mut SelfSubjectReview> {
+        match self {
+            Self::SelfSubjectReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&TokenReview)` if this object is a [`TokenReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_token_review(&self) -> Option<&TokenReview> {
+        match self {
+            Self::TokenReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut TokenReview)` if this object is a [`TokenReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_token_review_mut(&mut self) -> Option<&mut TokenReview> {
+        match self {
+            Self::TokenReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&SelfSubjectAccessReview)` if this object is a [`SelfSubjectAccessReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_self_subject_access_review(&self) -> Option<&SelfSubjectAccessReview> {
+        match self {
+            Self::SelfSubjectAccessReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut SelfSubjectAccessReview)` if this object is a [`SelfSubjectAccessReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_self_subject_access_review_mut(&mut self) -> Option<&mut SelfSubjectAccessReview> {
+        match self {
+            Self::SelfSubjectAccessReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&SelfSubjectRulesReview)` if this object is a [`SelfSubjectRulesReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_self_subject_rules_review(&self) -> Option<&SelfSubjectRulesReview> {
+        match self {
+            Self::SelfSubjectRulesReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut SelfSubjectRulesReview)` if this object is a [`SelfSubjectRulesReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_self_subject_rules_review_mut(&mut self) -> Option<&mut SelfSubjectRulesReview> {
+        match self {
+            Self::SelfSubjectRulesReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&SubjectAccessReview)` if this object is a [`SubjectAccessReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_subject_access_review(&self) -> Option<&SubjectAccessReview> {
+        match self {
+            Self::SubjectAccessReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut SubjectAccessReview)` if this object is a [`SubjectAccessReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_subject_access_review_mut(&mut self) -> Option<&mut SubjectAccessReview> {
+        match self {
+            Self::SubjectAccessReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&LocalSubjectAccessReview)` if this object is a [`LocalSubjectAccessReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_local_subject_access_review(&self) -> Option<&LocalSubjectAccessReview> {
+        match self {
+            Self::LocalSubjectAccessReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut LocalSubjectAccessReview)` if this object is a [`LocalSubjectAccessReview`].
+    #[inline]
+    #[must_use]
+    pub fn as_local_subject_access_review_mut(&mut self) -> Option<&mut LocalSubjectAccessReview> {
+        match self {
+            Self::LocalSubjectAccessReview(r) => Some(r),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&Lease)` if this object is a [`Lease`].
     #[inline]
     #[must_use]
@@ -644,7 +827,14 @@ impl AdmissionObject {
     pub fn is_known_cluster_scoped(&self) -> bool {
         matches!(
             self,
-            Self::Namespace(_) | Self::Node(_) | Self::PriorityClass(_)
+            Self::Namespace(_)
+                | Self::Node(_)
+                | Self::PriorityClass(_)
+                | Self::SelfSubjectReview(_)
+                | Self::TokenReview(_)
+                | Self::SelfSubjectAccessReview(_)
+                | Self::SelfSubjectRulesReview(_)
+                | Self::SubjectAccessReview(_)
         )
     }
 }

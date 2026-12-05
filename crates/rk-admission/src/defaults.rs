@@ -45,6 +45,12 @@ pub fn apply_object_defaults(attrs: &AdmissionAttributes, obj: &mut AdmissionObj
         AdmissionObject::DaemonSet(ds) => rk_api_apps::defaults::apply_defaults_daemon_set(ds),
         AdmissionObject::ServiceAccount(_)
         | AdmissionObject::Binding(_)
+        | AdmissionObject::SelfSubjectReview(_)
+        | AdmissionObject::TokenReview(_)
+        | AdmissionObject::SelfSubjectAccessReview(_)
+        | AdmissionObject::SelfSubjectRulesReview(_)
+        | AdmissionObject::SubjectAccessReview(_)
+        | AdmissionObject::LocalSubjectAccessReview(_)
         | AdmissionObject::Lease(_)
         | AdmissionObject::Eviction(_)
         | AdmissionObject::PriorityClass(_)

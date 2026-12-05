@@ -289,6 +289,11 @@ pub struct ApiPipeline<S: KvStore> {
     /// `TokenReview` (evaluates both ServiceAccount JWTs and bootstrap/static
     /// bearer tokens identically to HTTPS authentication).
     pub(crate) token_chain: RwLock<Option<Arc<rk_authn::AuthenticatorChain>>>,
+    /// Optional full server [`crate::auth::Authenticator`] (typically
+    /// [`crate::auth::ChainAuthenticator`]) whose [`Authenticator::review_token`]
+    /// invokes `ChainAuthenticator::authenticate_token_with_audiences` directly
+    /// with the server's own [`crate::auth::BoundObjectSource`].
+    pub(crate) token_reviewer: RwLock<Option<Arc<dyn crate::auth::Authenticator>>>,
     /// Optional live RBAC snapshot store refreshed synchronously after every
     /// committed `rbac.authorization.k8s.io` write.
     pub(crate) rbac_store: Option<Arc<rk_authz::SnapshotStore>>,
@@ -403,6 +408,7 @@ impl<S: KvStore> ApiPipeline<S> {
             admission_plugins: Vec::new(),
             token_issuer: None,
             token_chain: RwLock::new(None),
+            token_reviewer: RwLock::new(None),
             rbac_store: None,
             rbac_sync: crate::rbac::RbacSyncState::default(),
         }
@@ -487,6 +493,38 @@ impl<S: KvStore> ApiPipeline<S> {
         self.set_token_authenticator(chain);
         self.catalog.set_auth_apis(true);
         self
+    }
+
+    /// Configures the full [`crate::auth::ChainAuthenticator`] used by
+    /// `authentication.k8s.io/v1` `TokenReview` (invoking
+    /// [`crate::auth::ChainAuthenticator::authenticate_token_with_audiences`]
+    /// directly with its configured [`crate::auth::BoundObjectSource`]), and
+    /// enables auth APIs in discovery and OpenAPI.
+    #[must_use]
+    pub fn with_chain_authenticator(self, authn: Arc<crate::auth::ChainAuthenticator>) -> Self {
+        self.set_token_authenticator(authn.authenticator_chain());
+        self.set_token_reviewer(authn);
+        self.catalog.set_auth_apis(true);
+        self
+    }
+
+    /// Installs (or replaces) the [`crate::auth::Authenticator`] consulted by
+    /// `TokenReview` on a shared pipeline (invoked automatically by
+    /// [`crate::ApiServer::with_authenticator`]) so `TokenReview` shares the
+    /// exact [`crate::auth::BoundObjectSource`] used by HTTPS authentication.
+    pub fn set_token_reviewer(&self, authn: Arc<dyn crate::auth::Authenticator>) {
+        let mut w = self
+            .token_reviewer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *w = Some(authn);
+    }
+
+    pub(crate) fn token_reviewer(&self) -> Option<Arc<dyn crate::auth::Authenticator>> {
+        self.token_reviewer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Installs (or replaces) the [`rk_authn::AuthenticatorChain`] consulted
@@ -759,16 +797,23 @@ impl<S: KvStore> ApiPipeline<S> {
             op,
             return_flags: NO_RETURN,
         };
+        let rbac_guard = self.begin_rbac_write::<K>();
         match self.store.txn(req).await {
             Ok(TxnOutcome::Committed { rev, .. }) => {
+                rbac_guard.commit(rev);
                 if K::DEF.group == "rbac.authorization.k8s.io" && self.rbac_store.is_some() {
-                    self.mark_rbac_dirty(rev);
                     self.refresh_rbac_snapshot().await?;
                 }
                 Ok(Some(rev))
             }
-            Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
-            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+            Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => {
+                rbac_guard.disarm_conflict();
+                Ok(None)
+            }
+            Err(e) => {
+                drop(rbac_guard);
+                Err(ApiError::store(qr::<K>(), name, &e))
+            }
         }
     }
 
@@ -795,16 +840,23 @@ impl<S: KvStore> ApiPipeline<S> {
         });
         ops.extend_from_slice(side);
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+        let rbac_guard = self.begin_rbac_write::<K>();
         match self.store.batch_txn(req).await {
             Ok(r) => {
+                rbac_guard.commit(r.rev);
                 if K::DEF.group == "rbac.authorization.k8s.io" && self.rbac_store.is_some() {
-                    self.mark_rbac_dirty(r.rev);
                     self.refresh_rbac_snapshot().await?;
                 }
                 Ok(Some(r.rev))
             }
-            Err(StoreError::Conflict { .. }) => Ok(None),
-            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+            Err(StoreError::Conflict { .. }) => {
+                rbac_guard.disarm_conflict();
+                Ok(None)
+            }
+            Err(e) => {
+                drop(rbac_guard);
+                Err(ApiError::store(qr::<K>(), name, &e))
+            }
         }
     }
 

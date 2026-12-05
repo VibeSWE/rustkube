@@ -448,6 +448,25 @@ impl ClusterPki {
         }
     }
 
+    /// Builds the cluster's ServiceAccount JWT issuer and verifier backed by
+    /// the persistent `sa.key` signing key.
+    ///
+    /// # Errors
+    /// [`ServerError`] if the signing key or authenticator cannot be initialized.
+    pub fn service_account_token_authenticator(
+        &self,
+    ) -> Result<Arc<ServiceAccountTokenAuthenticator>, ServerError> {
+        let sa_key = SigningKey::from_pkcs8_der(
+            Zeroizing::new(self.sa_signing_key.pkcs8_der().to_vec()),
+            Some(self.sa_signing_key.kid().to_owned()),
+        )
+        .map_err(|e| err_pki(format!("clone SA signing key: {e}")))?;
+        let ring = Arc::new(SigningKeyRing::new(sa_key));
+        let sa_auth = ServiceAccountTokenAuthenticator::new(SA_ISSUER, ring)
+            .map_err(|e| err_pki(format!("SA token authenticator: {e}")))?;
+        Ok(Arc::new(sa_auth))
+    }
+
     /// Builds the full [`AuthenticatorChain`]:
     /// X.509 mTLS -> bound ServiceAccount JWT -> bootstrap token, with
     /// **anonymous authentication disabled** (401 Unauthorized).
@@ -455,20 +474,23 @@ impl ClusterPki {
     /// # Errors
     /// [`ServerError`] if authenticator initialization fails.
     pub fn authenticator_chain(&self) -> Result<AuthenticatorChain, ServerError> {
+        let sa_auth = self.service_account_token_authenticator()?;
+        self.authenticator_chain_with_sa(sa_auth)
+    }
+
+    /// Same as [`Self::authenticator_chain`], reusing a shared
+    /// [`ServiceAccountTokenAuthenticator`] instance (e.g., the issuer wired
+    /// into [`rk_apiserver::ApiPipeline::with_token_issuer`]).
+    ///
+    /// # Errors
+    /// [`ServerError`] if authenticator initialization fails.
+    pub fn authenticator_chain_with_sa(
+        &self,
+        sa_auth: Arc<ServiceAccountTokenAuthenticator>,
+    ) -> Result<AuthenticatorChain, ServerError> {
         let ca_bundle = CaBundle::from_single_der(self.ca.cert_der())
             .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?;
         let x509 = Arc::new(X509Authenticator::new(ca_bundle));
-
-        let sa_key = SigningKey::from_pkcs8_der(
-            Zeroizing::new(self.sa_signing_key.pkcs8_der().to_vec()),
-            Some(self.sa_signing_key.kid().to_owned()),
-        )
-        .map_err(|e| err_pki(format!("clone SA signing key: {e}")))?;
-        let ring = Arc::new(SigningKeyRing::new(sa_key));
-        let sa_auth = Arc::new(
-            ServiceAccountTokenAuthenticator::new(SA_ISSUER, ring)
-                .map_err(|e| err_pki(format!("SA token authenticator: {e}")))?,
-        );
         let bootstrap = Arc::new(BootstrapTokenAuthenticator::default());
 
         Ok(AuthenticatorChain::new()

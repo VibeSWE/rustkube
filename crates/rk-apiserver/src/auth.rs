@@ -48,11 +48,28 @@ pub struct Credentials<'a> {
 /// Boxed authentication future.
 pub type AuthFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<Identity>> + Send + 'a>>;
 
+/// Boxed `TokenReview` evaluation future.
+pub type TokenReviewFuture<'a> =
+    Pin<Box<dyn Future<Output = ApiResult<rk_api_authentication::TokenReview>> + Send + 'a>>;
+
 /// Request authenticator.
 pub trait Authenticator: Send + Sync {
     /// Resolves the caller, or fails with `401 Unauthorized` (or the
     /// storage error that prevented bound-object validation).
     fn authenticate<'a>(&'a self, creds: &'a Credentials<'a>) -> AuthFuture<'a>;
+
+    /// Evaluates a `authentication.k8s.io/v1` `TokenReview` directly through
+    /// this authenticator's verification chain and [`BoundObjectSource`] so
+    /// `TokenReview` and HTTPS bearer authentication always agree on
+    /// bound-object revocation. Returns `None` when this authenticator does
+    /// not evaluate bearer tokens.
+    fn review_token<'a>(
+        &'a self,
+        review: &'a rk_api_authentication::TokenReview,
+    ) -> Option<TokenReviewFuture<'a>> {
+        let _ = review;
+        None
+    }
 
     /// Underlying [`AuthenticatorChain`] used for audience-aware
     /// `authentication.k8s.io/v1` `TokenReview` so `TokenReview` and HTTPS
@@ -214,6 +231,13 @@ impl Authenticator for ChainAuthenticator {
                 .map(|o| o.identity)
                 .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
         })
+    }
+
+    fn review_token<'a>(
+        &'a self,
+        review: &'a rk_api_authentication::TokenReview,
+    ) -> Option<TokenReviewFuture<'a>> {
+        Some(Box::pin(self.authenticate_token_with_audiences(review)))
     }
 
     fn token_review_chain(&self) -> Option<Arc<AuthenticatorChain>> {

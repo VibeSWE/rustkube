@@ -1393,6 +1393,7 @@ dependencies = [
  "proptest",
  "rk-api-apps",
  "rk-api-authentication",
+ "rk-api-authorization",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",

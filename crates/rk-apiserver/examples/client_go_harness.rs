@@ -29,7 +29,7 @@ use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
-    ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision, ListParams,
+    ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision,
     ObservedImpersonation, ObservedRequest, PipelineConfig, ResourceInfo, TlsConfig, VersionInfo,
     WriteOpts,
 };
@@ -487,51 +487,6 @@ async fn seed_bootstrap_rbac(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), S
     Ok(())
 }
 
-async fn sync_rbac_snapshot(
-    pipeline: &ApiPipeline<MvccCacher>,
-    store: &SnapshotStore,
-) -> Result<serde_json::Value, String> {
-    let lp = ListParams::default();
-    let (_, crs) = pipeline
-        .list::<ClusterRole>("", &lp)
-        .await
-        .map_err(|e| format!("list ClusterRole: {e}"))?;
-    let (_, crbs) = pipeline
-        .list::<ClusterRoleBinding>("", &lp)
-        .await
-        .map_err(|e| format!("list ClusterRoleBinding: {e}"))?;
-    let (_, roles) = pipeline
-        .list::<Role>("", &lp)
-        .await
-        .map_err(|e| format!("list Role: {e}"))?;
-    let (_, rbs) = pipeline
-        .list::<RoleBinding>("", &lp)
-        .await
-        .map_err(|e| format!("list RoleBinding: {e}"))?;
-    let counts = (crs.len(), crbs.len(), roles.len(), rbs.len());
-    let mut cache = RbacObjectCache::new();
-    for cr in crs {
-        cache.upsert_cluster_role(cr);
-    }
-    for crb in crbs {
-        cache.upsert_cluster_role_binding(crb);
-    }
-    for r in roles {
-        cache.upsert_role(r);
-    }
-    for rb in rbs {
-        cache.upsert_role_binding(rb);
-    }
-    let generation = store.store(cache.compile());
-    Ok(serde_json::json!({
-        "generation": generation,
-        "cluster_roles": counts.0,
-        "cluster_role_bindings": counts.1,
-        "roles": counts.2,
-        "role_bindings": counts.3,
-    }))
-}
-
 fn requests_snapshot_json(requests: &RequestLog) -> String {
     let snapshot = {
         let guard = requests
@@ -643,11 +598,19 @@ async fn handle_admin_conn(
             )
         }
         ("POST", "/rbac/sync") => match rbac_store {
-            Some(store) => match sync_rbac_snapshot(pipeline, store).await {
-                Ok(val) => ("200 OK", val.to_string(), false),
+            Some(store) => match pipeline.refresh_rbac_snapshot().await {
+                Ok(()) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "generation": store.generation(),
+                        "revision": pipeline.store().current_revision().get(),
+                    })
+                    .to_string(),
+                    false,
+                ),
                 Err(e) => (
                     "500 Internal Server Error",
-                    serde_json::json!({ "error": e }).to_string(),
+                    serde_json::json!({ "error": e.to_string() }).to_string(),
                     false,
                 ),
             },
@@ -674,6 +637,7 @@ async fn handle_admin_conn(
     should_shutdown
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<(), String> {
     let args = parse_args()?;
     let api_std = bind_ephemeral()?;
@@ -740,9 +704,12 @@ fn main() -> Result<(), String> {
             args.enable_admission,
         )
         .await?;
-        if let Some(store) = &rbac_store {
+        if rbac_store.is_some() {
             Box::pin(seed_bootstrap_rbac(&pipeline)).await?;
-            sync_rbac_snapshot(&pipeline, store).await?;
+            pipeline
+                .refresh_rbac_snapshot()
+                .await
+                .map_err(|e| format!("refresh RBAC snapshot: {e}"))?;
         }
 
         let ca_bundle =
@@ -804,4 +771,121 @@ fn main() -> Result<(), String> {
         server.shutdown().await;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_rbac::{PolicyRule, RoleRef, Subject as RbacSubject};
+
+    #[tokio::test]
+    async fn rbac_sync_endpoint_routes_through_pipeline_monotonic_gate() {
+        let store = Arc::new(SnapshotStore::new(
+            RbacObjectCache::with_bootstrap_policy().compile(),
+        ));
+        let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));
+        let chain =
+            AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)]).expect("chain");
+        let pipeline = Arc::new(
+            ApiPipeline::new(MvccCacher::new())
+                .with_authorizer(RbacChainAdapter { chain })
+                .with_rbac_snapshot_store(Arc::clone(&store))
+                .with_auth_apis(),
+        );
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let opts = WriteOpts::new(&admin, false);
+        pipeline
+            .create::<Namespace>(
+                "",
+                Namespace {
+                    metadata: ObjectMeta {
+                        name: "demo".to_owned(),
+                        ..ObjectMeta::default()
+                    },
+                    ..Namespace::default()
+                },
+                &opts,
+            )
+            .await
+            .expect("ns");
+        pipeline
+            .create::<Role>(
+                "demo",
+                Role {
+                    metadata: ObjectMeta {
+                        name: "cm-reader".to_owned(),
+                        namespace: "demo".to_owned(),
+                        ..ObjectMeta::default()
+                    },
+                    rules: Some(vec![PolicyRule {
+                        verbs: Some(vec!["list".to_owned()]),
+                        api_groups: vec![String::new()],
+                        resources: vec!["configmaps".to_owned()],
+                        ..PolicyRule::default()
+                    }]),
+                    ..Role::default()
+                },
+                &opts,
+            )
+            .await
+            .expect("role");
+        pipeline
+            .create::<RoleBinding>(
+                "demo",
+                RoleBinding {
+                    metadata: ObjectMeta {
+                        name: "alice-cm".to_owned(),
+                        namespace: "demo".to_owned(),
+                        ..ObjectMeta::default()
+                    },
+                    subjects: vec![RbacSubject {
+                        kind: "User".to_owned(),
+                        name: "alice".to_owned(),
+                        namespace: String::new(),
+                        api_group: "rbac.authorization.k8s.io".to_owned(),
+                    }],
+                    role_ref: RoleRef {
+                        api_group: "rbac.authorization.k8s.io".to_owned(),
+                        kind: "Role".to_owned(),
+                        name: "cm-reader".to_owned(),
+                    },
+                    ..RoleBinding::default()
+                },
+                &opts,
+            )
+            .await
+            .expect("rb");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests: RequestLog = Arc::new(Mutex::new(RequestRing::new()));
+
+        let pipe_srv = Arc::clone(&pipeline);
+        let store_srv = Arc::clone(&store);
+        let reqs_srv = Arc::clone(&requests);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_admin_conn(stream, &pipe_srv, &reqs_srv, Some(store_srv.as_ref())).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(b"POST /rbac/sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.expect("read");
+        assert!(!srv.await.expect("join"));
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK from /rbac/sync, got: {resp_str}"
+        );
+        let (_, body) = resp_str.split_once("\r\n\r\n").expect("http split");
+        let v: serde_json::Value = serde_json::from_str(body).expect("json");
+        assert!(v["generation"].as_u64().unwrap_or(0) >= 1, "{v}");
+        assert!(v["revision"].as_u64().unwrap_or(0) >= 1, "{v}");
+    }
 }

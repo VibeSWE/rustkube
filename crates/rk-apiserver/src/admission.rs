@@ -16,7 +16,7 @@ use rk_admission::{
 };
 use rk_api_authentication::TokenRequest;
 use rk_api_core::{LimitRange, Namespace, Pod, ServiceAccount};
-use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
+use rk_api_meta::ObjectMeta;
 use rk_api_scheduling::PriorityClass;
 use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
@@ -390,28 +390,24 @@ impl<S: KvStore> ApiPipeline<S> {
     /// CREATE admission (mutating + validating) of a virtual auth/authz review
     /// object (`SelfSubjectReview`, `TokenReview`, `SelfSubjectAccessReview`,
     /// `SelfSubjectRulesReview`, `SubjectAccessReview`,
-    /// `LocalSubjectAccessReview`).
+    /// `LocalSubjectAccessReview`). Passes the full decoded review object
+    /// through both phases and returns the post-mutation admitted object.
     pub(crate) async fn admit_review_create(
         &self,
         group: &str,
         resource: &str,
         ns: &str,
-        type_meta: TypeMeta,
-        meta: &mut ObjectMeta,
+        mut obj: AdmissionObject,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<AdmissionObject> {
         if !self.admits() {
-            return Ok(());
+            return Ok(obj);
         }
         let gvr = GroupVersionResource::new(group, "v1", resource);
         let attrs = AdmissionAttributes::new(gvr, AdmissionOperation::Create, w.identity.clone())
             .with_namespace(ns)
-            .with_name(meta.name.as_str())
+            .with_name(obj.metadata().name.as_str())
             .with_dry_run(w.dry_run);
-        let mut obj = AdmissionObject::Other(Box::new(PartialObjectMetadata {
-            type_meta,
-            metadata: meta.clone(),
-        }));
         if let Some(chain) = self.cfg.admission {
             let snap = self.snapshot(ns, &obj).await?;
             chain
@@ -430,10 +426,7 @@ impl<S: KvStore> ApiPipeline<S> {
         for p in &self.admission_plugins {
             p.validate(&attrs, &obj, None).map_err(|e| rejected(&e))?;
         }
-        if let AdmissionObject::Other(pm) = obj {
-            *meta = pm.metadata;
-        }
-        Ok(())
+        Ok(obj)
     }
     /// subresource (upstream `ConnectResource`, `rest.go`): the decoded
     /// options object (`PodExecOptions` with its `command` / `container` /

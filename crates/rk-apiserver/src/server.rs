@@ -322,10 +322,12 @@ where
     /// Request authenticator.
     #[must_use]
     pub fn with_authenticator(mut self, authn: impl Authenticator + 'static) -> Self {
+        let authn: Arc<dyn Authenticator> = Arc::new(authn);
         if let Some(chain) = authn.token_review_chain() {
             self.pipeline.set_token_authenticator(chain);
         }
-        self.authn = Arc::new(authn);
+        self.pipeline.set_token_reviewer(Arc::clone(&authn));
+        self.authn = authn;
         self
     }
 
