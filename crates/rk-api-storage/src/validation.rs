@@ -9,14 +9,14 @@
 //! and `CSIServiceAccountTokenSecrets` GA, `VolumeLimitScaling` beta-on,
 //! `CSIVolumeHealth` alpha-off).
 //!
-//! One upstream rule is not ported: `spec.source.inlineVolumeSpec` of a
-//! VolumeAttachment is not run through `ValidatePersistentVolumeSpec`
-//! (`rk_api_core` has no PersistentVolume spec validator yet).
+//! `spec.source.inlineVolumeSpec` of a VolumeAttachment runs through
+//! `ValidatePersistentVolumeSpec` in inline mode
+//! ([`rk_api_core::validation::validate_inline_persistent_volume_spec`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_core::core_v1::TopologySelectorTerm;
-use rk_api_meta::Quantity;
+use rk_api_meta::{ObjectMeta, Quantity};
 use rk_api_meta::generated::meta_v1::LabelSelector;
 
 use crate::storage_v1::{
@@ -37,6 +37,17 @@ const CSI_DRIVER_NAME_MAX_LENGTH: usize = 63;
 
 fn metadata_path() -> FieldPath {
     FieldPath::new("metadata")
+}
+
+/// `rest.BeforeUpdate` -> `validateCommonFields` for a cluster-scoped kind
+/// named by a DNS subdomain: `ValidateObjectMeta` then
+/// `ValidateObjectMetaUpdate` (immutable `uid` / `name` /
+/// `creationTimestamp`, no new finalizers while deleting), which upstream
+/// runs **before** the strategy's `ValidateUpdate`.
+fn validate_common_update_fields(new: &ObjectMeta, old: &ObjectMeta) -> ErrorList {
+    let mut errs = validate_object_meta(new, false, name_is_dns_subdomain, &metadata_path());
+    errs.append(validate_object_meta_update(new, old, &metadata_path()));
+    errs
 }
 
 fn len_i64(n: usize) -> i64 {
@@ -297,7 +308,11 @@ fn validate_volume_attachment_source(src: &VolumeAttachmentSource, path: &FieldP
             "must specify non empty persistentVolumeName",
         )
         .into(),
-        _ => ErrorList::new(),
+        (Some(spec), None) => rk_api_core::validation::validate_inline_persistent_volume_spec(
+            spec,
+            &path.child("inlineVolumeSpec"),
+        ),
+        (None, Some(_)) => ErrorList::new(),
     }
 }
 
@@ -376,15 +391,17 @@ pub fn validate_volume_attachment(va: &VolumeAttachment) -> ErrorList {
     errs
 }
 
+/// `rest.BeforeUpdate` common-field validation followed by
 /// `ValidateVolumeAttachmentUpdate` (main and `/status` strategies): the
-/// object stays valid and `spec` is immutable.
+/// object's identity is unchanged, it stays valid and `spec` is immutable.
 #[must_use]
 pub fn validate_volume_attachment_update(
     new: &VolumeAttachment,
     old: &VolumeAttachment,
 ) -> ErrorList {
-    let mut errs = validate_volume_attachment(new);
-    errs.append(validate_immutable_field(
+    let mut errs = validate_common_update_fields(&new.metadata, &old.metadata);
+    errs.append(validate_volume_attachment(new));
+    errs.append(validate_immutable_field_semantic(
         &new.spec,
         &old.spec,
         &FieldPath::new("spec"),
@@ -451,15 +468,20 @@ pub fn validate_csi_node(n: &CSINode) -> ErrorList {
     errs
 }
 
+/// `rest.BeforeUpdate` common-field validation followed by
 /// `ValidateCSINodeUpdate`: a driver kept across the update may only change
-/// its `allocatable` (`MutableCSINodeAllocatableCount`).
+/// its `allocatable` (`MutableCSINodeAllocatableCount`). The comparison is
+/// `apiequality.Semantic.DeepEqual`: an absent `topologyKeys` equals `[]`.
 #[must_use]
 pub fn validate_csi_node_update(new: &CSINode, old: &CSINode) -> ErrorList {
-    let mut errs = validate_csi_node(new);
+    let mut errs = validate_common_update_fields(&new.metadata, &old.metadata);
+    errs.append(validate_csi_node(new));
     let dp = FieldPath::new("spec").child("drivers");
     for o in old.spec.drivers.iter().flatten() {
         for n in new.spec.drivers.iter().flatten() {
-            if o.name == n.name && (o.node_id != n.node_id || o.topology_keys != n.topology_keys) {
+            let keys_eq = o.topology_keys.as_deref().unwrap_or_default()
+                == n.topology_keys.as_deref().unwrap_or_default();
+            if o.name == n.name && (o.node_id != n.node_id || !keys_eq) {
                 errs.push(FieldError::immutable(&dp, BadValue::Omitted));
             }
         }
@@ -719,12 +741,23 @@ fn validate_nonnegative_quantity(q: &Quantity, path: &FieldPath) -> ErrorList {
     ErrorList::new()
 }
 
-/// `ValidateCSIStorageCapacity`.
+/// `ValidateCSIStorageCapacity` with the create options
+/// (`AllowInvalidLabelValueInSelector: false`).
 #[must_use]
 pub fn validate_csi_storage_capacity(c: &CSIStorageCapacity) -> ErrorList {
+    validate_csi_storage_capacity_with_options(c, LabelSelectorValidationOptions::default())
+}
+
+/// `ValidateCSIStorageCapacity(capacity, opts)`.
+#[must_use]
+pub fn validate_csi_storage_capacity_with_options(
+    c: &CSIStorageCapacity,
+    opts: LabelSelectorValidationOptions,
+) -> ErrorList {
     let mut errs = validate_object_meta(&c.metadata, true, name_is_dns_subdomain, &metadata_path());
-    errs.append(validate_label_selector(
+    errs.append(validate_label_selector_with_options(
         c.node_topology.as_deref(),
+        opts,
         &FieldPath::new("nodeTopology"),
     ));
     errs.append(invalid_each(
@@ -743,18 +776,30 @@ pub fn validate_csi_storage_capacity(c: &CSIStorageCapacity) -> ErrorList {
 
 /// `csiStorageCapacityStrategy.ValidateUpdate`: the object stays valid and
 /// `nodeTopology` / `storageClassName` are immutable.
+///
+/// * The selector options come from the **stored** object
+///   (`hasInvalidLabelValueInLabelSelector(old)`): a legacy `nodeTopology`
+///   whose `matchExpressions` values are not valid label values stays
+///   updatable (e.g. its `capacity`).
+/// * `nodeTopology` is compared with `apiequality.Semantic.DeepEqual`: an
+///   omitted `matchLabels` equals `{}`.
 #[must_use]
 pub fn validate_csi_storage_capacity_update(
     new: &CSIStorageCapacity,
     old: &CSIStorageCapacity,
 ) -> ErrorList {
-    let mut errs = validate_csi_storage_capacity(new);
+    let opts = LabelSelectorValidationOptions {
+        allow_invalid_label_value_in_selector: label_selector_has_invalid_label_value(
+            old.node_topology.as_deref(),
+        ),
+    };
+    let mut errs = validate_csi_storage_capacity_with_options(new, opts);
     errs.append(validate_object_meta_update(
         &new.metadata,
         &old.metadata,
         &metadata_path(),
     ));
-    if new.node_topology != old.node_topology {
+    if !rk_api_meta::semantic::semantic_eq(&new.node_topology, &old.node_topology) {
         errs.push(FieldError::invalid(
             &FieldPath::new("nodeTopology"),
             new.node_topology.as_deref().map_or(BadValue::Null, |s| {

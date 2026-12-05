@@ -17,7 +17,10 @@
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
 //!   stripped from `ClusterRole/system:node` (as is `serviceaccounts`); the
 //!   graph-backed Node authorizer permits named `get` ONLY for objects
-//!   referenced by a Pod bound to `<node-name>`.
+//!   referenced by a Pod bound to `<node-name>`. `storage.k8s.io`
+//!   `volumeattachments` are stripped likewise ([`crate::node_role`]): the
+//!   Node authorizer permits a named `get` ONLY of an attachment whose
+//!   `spec.nodeName` is `<node-name>`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,7 +42,9 @@ use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
-use crate::node_graph::{NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS};
+use crate::node_graph::{
+    NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS, PREFIX_VOLUME_ATTACHMENTS,
+};
 
 /// Server-private `RaftStore` key storing the durable 2-state bootstrap
 /// marker outside all Kubernetes API resource prefixes so no API caller
@@ -824,7 +829,8 @@ fn is_node_graph_scoped_resource(resource: &str) -> bool {
 
 /// Strips unrestricted core-group `secrets`, `configmaps`,
 /// `persistentvolumeclaims`, `persistentvolumes`, `serviceaccounts` (and every `<resource>/*`
-/// subresource) from `rules` IN PLACE, dropping rules left with neither
+/// subresource) and `storage.k8s.io` `volumeattachments` (see
+/// [`crate::node_role`]) from `rules` IN PLACE, dropping rules left with neither
 /// `resources` nor `nonResourceURLs`. Every other (possibly admin-edited) rule
 /// is preserved verbatim, so narrowing a persisted `ClusterRole/system:node`
 /// never restores an admin-revoked grant.
@@ -833,6 +839,10 @@ pub fn strip_node_scoped_resources(rules: &mut Vec<PolicyRule>) {
         if rule.api_groups.iter().any(String::is_empty) {
             rule.resources
                 .retain(|r| !is_node_graph_scoped_resource(r.as_str()));
+        }
+        if rule.api_groups.iter().any(|g| g == crate::node_role::STORAGE_GROUP) {
+            rule.resources
+                .retain(|r| !crate::node_role::is_volume_attachment_resource(r.as_str()));
         }
     }
     rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
@@ -1045,11 +1055,29 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
 /// and the very same [`NodeAuthorizer`] rules are evaluated over it. Edge
 /// parity with the live graph is therefore by construction: Secrets,
 /// ConfigMaps, PVCs, generic ephemeral PVCs, reciprocally bound PVs, the PVs'
-/// node-side CSI Secrets and ServiceAccounts (`get` and `token`).
-fn snapshot_graph(store: &RaftStore, node: &str, namespace: &str, all_ns: bool) -> NodeGraph {
+/// node-side CSI Secrets and ServiceAccounts (`get` and `token`). A
+/// `volumeattachments` request reads only the VolumeAttachments
+/// (`attachments`): their edge to a node does not depend on Pods.
+fn snapshot_graph(
+    store: &RaftStore,
+    node: &str,
+    namespace: &str,
+    all_ns: bool,
+    attachments: bool,
+) -> NodeGraph {
     let snap = store.mvcc().snapshot();
     let graph = NodeGraph::new();
     let opts = rk_wire::DecodeOptions::default();
+    if attachments {
+        for e in snap.iter_prefix(PREFIX_VOLUME_ATTACHMENTS) {
+            if let Ok(va) =
+                rk_wire::decode_protobuf::<rk_api_storage::VolumeAttachment>(&e.value, &opts)
+            {
+                crate::node_graph::apply_volume_attachment(&graph, &va);
+            }
+        }
+        return graph;
+    }
     let ns_prefix;
     let pods_prefix: &[u8] = if all_ns {
         PREFIX_PODS
@@ -1084,7 +1112,7 @@ fn snapshot_graph(store: &RaftStore, node: &str, namespace: &str, all_ns: bool) 
 ///
 /// A graph decision on a graph-gated object (Secrets, ConfigMaps, PVCs,
 /// PVs, ServiceAccounts, `serviceaccounts/token`,
-/// `persistentvolumeclaims/status`) — **Allow as well as deny** — is used
+/// `persistentvolumeclaims/status`, VolumeAttachments) — **Allow as well as deny** — is used
 /// ONLY while the graph is provably current: it has applied every
 /// acknowledged Pod / PVC / PV write ([`NodeGraphFeed::is_current`], measured
 /// against the feeder's own watch, so unrelated writes such as Lease
@@ -1111,7 +1139,14 @@ impl GraphNodeAuthorizer {
                 .strip_prefix(NODE_USER_PREFIX)
                 .unwrap_or_default();
             let all_ns = matches!(r.resource, "secrets" | "persistentvolumes");
-            let graph = snapshot_graph(&self.store, node, attrs.request.namespace, all_ns);
+            let attachments = r.resource == "volumeattachments";
+            let graph = snapshot_graph(
+                &self.store,
+                node,
+                attrs.request.namespace,
+                all_ns,
+                attachments,
+            );
             let mut res =
                 RbacTraitAuthorizer::explain(&self.node.with_graph(Arc::new(graph)), attrs);
             if res.decision == RbacDecision::Allow {

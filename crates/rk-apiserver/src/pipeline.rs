@@ -2911,4 +2911,84 @@ mod tests {
         assert!(n.starts_with("web-"));
         assert_eq!(p.generate_name(&"x".repeat(80)).len(), 63);
     }
+
+    /// Served-surface R2 finding 2 (`rest.BeforeUpdate` ->
+    /// `validateCommonFields`): on every registered kind and every update
+    /// mode, a write never changes `metadata.uid` and never adds a finalizer
+    /// to an object being deleted. `KNOWN_GAPS` is the explicit ledger of
+    /// kinds registered before the served-surface change whose update
+    /// validator omits `ValidateObjectMetaUpdate`: an entry must still fail
+    /// (ratchet), and no kind outside it may.
+    #[test]
+    fn every_kind_runs_common_object_meta_update_validation() {
+        const KNOWN_GAPS: &[(&str, &str, &str)] = &[];
+
+        fn stored<K: ApiKind>() -> K {
+            let mut old = K::default();
+            let m = old.meta_mut();
+            m.name = "x".to_owned();
+            if K::DEF.namespaced {
+                m.namespace = "ns".to_owned();
+            }
+            m.uid = "11111111-1111-4111-8111-111111111111".to_owned();
+            m.resource_version = "7".to_owned();
+            old
+        }
+
+        fn audit<K: ApiKind>(gaps: &mut Vec<(String, String, String)>) {
+            let mut modes = vec![(UpdateMode::Main, "")];
+            // `/status` of a kind without `STATUS_RESET` is written onto a
+            // copy of the stored object ([`status_base`]): its metadata
+            // cannot change by construction.
+            if K::DEF.sub & crate::registry::SUB_STATUS != 0 && K::STATUS_RESET.is_some() {
+                modes.push((UpdateMode::Status, "status"));
+            }
+            if K::DEF.sub & crate::registry::SUB_FINALIZE != 0 {
+                modes.push((UpdateMode::Finalize, "finalize"));
+            }
+            if K::DEF.sub & crate::registry::SUB_APPROVAL != 0 {
+                modes.push((UpdateMode::Approval, "approval"));
+            }
+            for (mode, sub) in modes {
+                // 1. A different, non-empty UID.
+                let old = stored::<K>();
+                let mut new = old.clone();
+                new.meta_mut().uid = "22222222-2222-4222-8222-222222222222".to_owned();
+                let kept = match before_update(&old, new, mode) {
+                    Ok(n) => n.meta().uid == old.meta().uid,
+                    Err(e) => e.message().contains("metadata.uid: Invalid value"),
+                };
+                if !kept {
+                    gaps.push((K::DEF.resource.to_owned(), sub.to_owned(), "uid".to_owned()));
+                }
+                // 2. A new finalizer while the object is being deleted.
+                let mut old = stored::<K>();
+                old.meta_mut().deletion_timestamp = Some(Time::default());
+                old.meta_mut().finalizers = vec!["example.com/a".to_owned()];
+                let mut new = old.clone();
+                new.meta_mut().finalizers.push("example.com/b".to_owned());
+                let kept = match before_update(&old, new, mode) {
+                    Ok(n) => n.meta().finalizers == old.meta().finalizers,
+                    Err(e) => e.message().contains("metadata.finalizers: Forbidden"),
+                };
+                if !kept {
+                    gaps.push((
+                        K::DEF.resource.to_owned(),
+                        sub.to_owned(),
+                        "finalizers".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let mut gaps = Vec::new();
+        for def in crate::registry::ALL {
+            crate::with_kind!(def.id, |K| audit::<K>(&mut gaps));
+        }
+        let known: Vec<(String, String, String)> = KNOWN_GAPS
+            .iter()
+            .map(|(r, s, w)| ((*r).to_owned(), (*s).to_owned(), (*w).to_owned()))
+            .collect();
+        assert_eq!(gaps, known, "(resource, subresource, check) without ValidateObjectMetaUpdate");
+    }
 }

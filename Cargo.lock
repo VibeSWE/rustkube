@@ -2473,6 +2473,7 @@ dependencies = [
  "rk-api-meta",
  "rk-api-rbac",
  "rk-api-scheduling",
+ "rk-api-storage",
  "rk-apiserver",
  "rk-authn",
  "rk-authz",

@@ -40,6 +40,7 @@ mod https;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod node_graph;
+pub mod node_role;
 pub mod pki;
 #[cfg(target_os = "linux")]
 mod proxy_owner;

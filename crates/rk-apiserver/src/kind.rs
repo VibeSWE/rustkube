@@ -2269,6 +2269,7 @@ api_kind!(
     VolumeAttachment,
     rk_api_storage::VolumeAttachmentList,
     VOLUMEATTACHMENTS {
+    defaults!(rk_api_storage::defaults::apply_defaults_volume_attachment);
     validators!(
         rk_api_storage::validation::validate_volume_attachment,
         rk_api_storage::validation::validate_volume_attachment_update

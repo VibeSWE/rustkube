@@ -22,6 +22,10 @@
 //! * the Pod's `ServiceAccount` (`get serviceaccounts` and
 //!   `serviceaccounts/token`).
 //!
+//! Independently of Pods it keeps one `VolumeAttachment` name ->
+//! `spec.nodeName` entry per attachment
+//! ([`NodeGraph::upsert_volume_attachment`]).
+//!
 //! Every mutation is `O(edges of the changed object)`: a Pod upsert removes
 //! the Pod's previous edges and adds its new ones; a PVC / PV upsert replaces
 //! one map entry. Reads take a shared [`RwLock`] and perform only `&str`
@@ -45,6 +49,10 @@
 //! * `coordination.k8s.io` `leases`: only `kube-node-lease/<node>`
 //!   (`create` is name-less and left to `NodeRestriction`);
 //! * `storage.k8s.io` `csinodes`: only `<node>`;
+//! * `storage.k8s.io` `volumeattachments`: named `get` ONLY, and only for an
+//!   attachment whose `spec.nodeName` is the node (upstream's
+//!   VolumeAttachment -> Node graph edge): a kubelet never reads another
+//!   node's attachment, whose `status.attachmentMetadata` is driver-supplied;
 //! * `nodes` / `nodes/status` writes (`update`, `patch`, `delete`) only on
 //!   the node's own object;
 //! * everything else: upstream `NodeRules()` (pods / services / endpoints /
@@ -278,6 +286,8 @@ struct GraphInner {
     pvc_volume: HashMap<String, HashMap<String, PvcBinding>>,
     /// PV name -> claim reference + node-side CSI secrets.
     pvs: HashMap<String, PvInfo>,
+    /// `VolumeAttachment` name -> `spec.nodeName`.
+    attachments: HashMap<String, String>,
 }
 
 impl GraphInner {
@@ -402,6 +412,12 @@ pub enum GraphObject<'a> {
     ServiceAccount {
         /// Namespace.
         namespace: &'a str,
+        /// Name.
+        name: &'a str,
+    },
+    /// Cluster-scoped `storage.k8s.io` VolumeAttachment (reachable from the
+    /// node its `spec.nodeName` names, with or without Pods).
+    VolumeAttachment {
         /// Name.
         name: &'a str,
     },
@@ -534,7 +550,26 @@ impl NodeGraph {
         self.write().pvs.remove(name);
     }
 
-    /// Replaces the whole graph (initial list / relist).
+    /// Adds or replaces the `VolumeAttachment` `name` attached to `node`
+    /// (its `spec.nodeName`; an empty node name removes the entry, so an
+    /// attachment naming no node is reachable from none).
+    pub fn upsert_volume_attachment(&self, name: &str, node: &str) {
+        let mut g = self.write();
+        if node.is_empty() {
+            g.attachments.remove(name);
+        } else if g.attachments.get(name).is_none_or(|n| n != node) {
+            g.attachments.insert(name.to_owned(), node.to_owned());
+        }
+    }
+
+    /// Removes the `VolumeAttachment` `name`.
+    pub fn delete_volume_attachment(&self, name: &str) {
+        self.write().attachments.remove(name);
+    }
+
+    /// Replaces the whole graph (initial list / relist). `VolumeAttachment`
+    /// entries are dropped with the rest: re-add them with
+    /// [`Self::upsert_volume_attachment`].
     pub fn replace_all<'a>(
         &self,
         pods: impl IntoIterator<Item = &'a Pod>,
@@ -591,6 +626,11 @@ impl NodeGraph {
     #[must_use]
     pub fn has_path(&self, node: &str, object: GraphObject<'_>) -> bool {
         let g = self.read();
+        if let GraphObject::VolumeAttachment { name } = object {
+            // Not Pod-derived: a node without any bound Pod still reads its
+            // own attachments.
+            return g.attachments.get(name).is_some_and(|n| n == node);
+        }
         let Some(edges) = g.nodes.get(node) else {
             return false;
         };
@@ -612,6 +652,7 @@ impl NodeGraph {
             GraphObject::ServiceAccount { namespace, name } => {
                 ns_contains(&edges.service_accounts, namespace, name)
             }
+            GraphObject::VolumeAttachment { .. } => false,
         }
     }
 }
@@ -659,9 +700,10 @@ pub fn node_rules() -> Vec<Rule> {
         Rule::new(["get", "create", "update", "patch", "delete"])
             .groups(["coordination.k8s.io"])
             .resources(["leases"]),
-        Rule::new(["get"])
-            .groups(["storage.k8s.io"])
-            .resources(["volumeattachments"]),
+        // `get volumeattachments` is deliberately NOT a static rule: like
+        // upstream's `vaResource` case it is decided along the attachment ->
+        // node edge only ([`GraphObject::VolumeAttachment`]), so nothing can
+        // fall through to an unrestricted grant.
         Rule::new(READ)
             .groups(["storage.k8s.io"])
             .resources(["csidrivers"]),
@@ -713,7 +755,7 @@ impl NodeAuthorizer {
 
     /// Decides ONLY the graph-scoped resources (Secrets, ConfigMaps, PVCs,
     /// PVs, ServiceAccounts, `persistentvolumeclaims/status`,
-    /// `serviceaccounts/token`) and
+    /// `serviceaccounts/token`, `storage.k8s.io` VolumeAttachments) and
     /// has no opinion on anything else, leaving `NodeRules()` to RBAC
     /// (a single-node server whose `ClusterRole/system:node` binding is
     /// admin-editable).
@@ -751,23 +793,27 @@ impl NodeAuthorizer {
     /// `true` when `attrs` is a request of a served node identity whose
     /// decision depends on the graph (core-group `secrets`, `configmaps`,
     /// `persistentvolumeclaims` (+`/status`), `persistentvolumes`,
-    /// `serviceaccounts` (+`/token`)): exactly the requests a stale graph
-    /// could decide wrongly.
+    /// `serviceaccounts` (+`/token`) and `storage.k8s.io`
+    /// `volumeattachments`): exactly the requests a stale graph could decide
+    /// wrongly.
     #[must_use]
     pub fn is_graph_gated(&self, attrs: &Attributes<'_>) -> bool {
         let Target::Resource(res) = attrs.request.target else {
             return false;
         };
-        res.group.is_empty()
-            && matches!(
+        let gated = match res.group {
+            "" => matches!(
                 res.resource,
                 "secrets"
                     | "configmaps"
                     | "persistentvolumeclaims"
                     | "persistentvolumes"
                     | "serviceaccounts"
-            )
-            && self.node_name(attrs).is_some()
+            ),
+            "storage.k8s.io" => res.resource == "volumeattachments",
+            _ => false,
+        };
+        gated && self.node_name(attrs).is_some()
     }
 
     /// `Some(node)` when the caller is a node identity served by this authorizer.
@@ -840,6 +886,12 @@ impl NodeAuthorizer {
                     name,
                 })
             }
+            // Upstream `vaResource` -> `authorizeGet(vaVertexType)`: a named
+            // `get` of an attachment whose `spec.nodeName` is this node.
+            ("storage.k8s.io", "volumeattachments", "") => {
+                self.get_only(node, verb, res.name, |name| GraphObject::VolumeAttachment { name })
+            }
+            ("storage.k8s.io", "volumeattachments", _) => (NO, "cannot get subresource"),
             _ if self.graph_only => (NO, ""),
             ("coordination.k8s.io", "leases", "") => {
                 if !matches!(verb, "get" | "create" | "update" | "patch" | "delete") {
@@ -1387,6 +1439,65 @@ mod tests {
         assert_eq!(decide(&graph_only, u, &nodes, "get", "ns", sa("sa-b")), NO);
         graph.delete_pod("ns", "pa");
         assert_eq!(decide(&authz, u, &nodes, "get", "ns", sa("sa-a")), NO);
+    }
+
+    /// Served-surface R2 finding 1: a kubelet reads only the
+    /// VolumeAttachments attached to its own node (two node identities
+    /// against two attachments), in both authorizer modes, and never through
+    /// `list` / `watch`, a subresource or a write.
+    #[test]
+    fn volume_attachment_get_follows_spec_node_name() {
+        let graph = Arc::new(NodeGraph::new());
+        graph.upsert_volume_attachment("va-a", "a");
+        graph.upsert_volume_attachment("va-b", "b");
+        let g = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let va = |n| ResourceAttrs::new("storage.k8s.io", "volumeattachments").name(n);
+        for graph_only in [false, true] {
+            let authz = NodeAuthorizer::new(Arc::clone(&graph)).graph_only(graph_only);
+            for (user, own, other) in [
+                ("system:node:a", "va-a", "va-b"),
+                ("system:node:b", "va-b", "va-a"),
+            ] {
+                let d = |verb, attrs| decide(&authz, user, &g, verb, "", attrs);
+                assert_eq!(d("get", va(own)), Decision::Allow, "{user} {graph_only}");
+                assert_eq!(d("get", va(other)), NO, "{user} {graph_only}");
+                assert_eq!(d("get", va("absent")), NO);
+                for verb in ["list", "watch", "update", "patch", "delete", "create"] {
+                    assert_eq!(d(verb, va(own)), NO, "{verb}");
+                    assert_eq!(d(verb, va("")), NO, "{verb}");
+                }
+                assert_eq!(d("get", va(own).subresource("status")), NO);
+                assert_eq!(d("update", va(own).subresource("status")), NO);
+            }
+            assert!(authz.is_graph_gated(&Attributes::new(AuthzRequest {
+                user: UserInfo::new("system:node:a", &g),
+                verb: "get",
+                namespace: "",
+                target: Target::Resource(va("va-a")),
+            })));
+        }
+        // The static rules carry no `volumeattachments` grant to fall
+        // through to.
+        assert!(node_rules().iter().all(|r| {
+            !r.allows(&AuthzRequest {
+                user: UserInfo::new("system:node:a", &g),
+                verb: "get",
+                namespace: "",
+                target: Target::Resource(va("va-b")),
+            })
+        }));
+        // Re-attaching to another node moves the edge; deletion removes it.
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        graph.upsert_volume_attachment("va-a", "b");
+        assert_eq!(decide(&authz, "system:node:a", &g, "get", "", va("va-a")), NO);
+        assert_eq!(
+            decide(&authz, "system:node:b", &g, "get", "", va("va-a")),
+            Decision::Allow
+        );
+        graph.delete_volume_attachment("va-a");
+        assert_eq!(decide(&authz, "system:node:b", &g, "get", "", va("va-a")), NO);
+        graph.upsert_volume_attachment("va-b", "");
+        assert_eq!(decide(&authz, "system:node:b", &g, "get", "", va("va-b")), NO);
     }
 
     #[test]
