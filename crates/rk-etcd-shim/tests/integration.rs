@@ -2755,6 +2755,16 @@ async fn fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision() 
     handle.shutdown().await;
 }
 
+/// Serializes the Unix-socket tests against the tests that fork `bash`/`git`.
+///
+/// Under plain `cargo test` every test shares one process, so a child forked by a
+/// parallel `runner_*` test holds duplicates of a UDS test's listening socket and
+/// `<path>.lock` `flock` descriptors until its `execve` closes them: a stale socket
+/// then looks live and a released lock still held (spurious `AddrInUse`). nextest
+/// runs each test in its own process and never interleaves them.
+#[cfg(unix)]
+static FORK_VS_UDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3036,6 +3046,7 @@ async fn assert_compacted_below_two(client: &mut EtcdClient) {
 #[cfg(unix)]
 #[tokio::test]
 async fn serves_on_unix_domain_socket_and_removes_it_on_shutdown() {
+    let _serial = FORK_VS_UDS.lock().await;
     use tokio::net::UnixStream;
     let dir = unique_temp_dir("uds");
     let path = dir.join("etcd.sock");
@@ -3089,6 +3100,7 @@ fn dev_ino(path: &std::path::Path) -> (u64, u64) {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_bind_refuses_live_socket_and_non_socket_paths() {
+    let _serial = FORK_VS_UDS.lock().await;
     let dir = unique_temp_dir("uds-live");
     let path = dir.join("etcd.sock");
     let (_backend, first) = EtcdShim::in_memory(ShimConfig::default())
@@ -3137,6 +3149,7 @@ async fn unix_socket_bind_refuses_live_socket_and_non_socket_paths() {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_cleanup_never_removes_a_replacement() {
+    let _serial = FORK_VS_UDS.lock().await;
     let dir = unique_temp_dir("uds-replace");
     let path = dir.join("etcd.sock");
 
@@ -3213,6 +3226,7 @@ async fn unix_socket_cleanup_never_removes_a_replacement() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unix_socket_concurrent_binds_never_unlink_winner() {
+    let _serial = FORK_VS_UDS.lock().await;
     let dir = unique_temp_dir("uds-race");
     let path = dir.join("etcd.sock");
 
@@ -3365,6 +3379,7 @@ fn correctness_runner_script() -> std::path::PathBuf {
 #[cfg(unix)]
 #[test]
 fn runner_classifies_timeouts_and_deepcopy_crashes() {
+    let _serial = FORK_VS_UDS.blocking_lock();
     use std::process::Command;
 
     let script = correctness_runner_script();
@@ -3732,6 +3747,7 @@ FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t3.456s\n";
 #[cfg(unix)]
 #[test]
 fn runner_rejects_untracked_files_in_k8s_dir() {
+    let _serial = FORK_VS_UDS.blocking_lock();
     use std::process::Command;
 
     let script = correctness_runner_script();
@@ -3812,6 +3828,7 @@ fn runner_rejects_untracked_files_in_k8s_dir() {
 #[cfg(unix)]
 #[test]
 fn runner_rejects_option_like_flag_values() {
+    let _serial = FORK_VS_UDS.blocking_lock();
     use std::process::Command;
 
     let script = correctness_runner_script();
