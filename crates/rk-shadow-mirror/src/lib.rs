@@ -21,6 +21,15 @@
 //!   replayed as a finalizer-retaining target termination, and watchers +
 //!   custom resources are torn down only after CONFIRMED source removal and
 //!   confirmed target instance cleanup.
+//! * **Dedicated target, source-authoritative convergence:** the target is a
+//!   dedicated shadow cluster. For every mirrored (non-excluded) GVR the
+//!   source is authoritative and the steady-state object sets are equal, so
+//!   a target object with no same-name source object is pruned and a
+//!   same-name target object is overwritten, whoever created it. Provenance
+//!   (the source-uid annotation, uid pins, fresh source `GET`s) decides WHICH
+//!   incarnation a write or delete may touch and WHEN, never whether an
+//!   unmatched target object is kept. Objects that must survive on the
+//!   target belong to an excluded GVR (`--exclude-gvr`).
 //! * **`410 Gone` relist & orphan pruning:** initial sync, `410 Gone`/`Expired`
 //!   relists, transient disconnect recoveries, and periodic reconciles compute
 //!   exact key diffs and prune target orphans deleted during disconnects.

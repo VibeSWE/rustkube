@@ -640,3 +640,35 @@ fn r15_p1_remove_kind_only_removes_its_own_plural() {
         "removing the registered plural removes the kind"
     );
 }
+
+/// R16 (Astra R15 P2): a missing target CRD stops being a dependent of its
+/// owners on the path where NO other incarnation is retained (the pin
+/// matched, or nothing was cached). Its owner later changing its mapping
+/// must not queue a relist of the gone CRD.
+#[tokio::test]
+async fn r16_p2_missing_target_crd_is_unlinked_from_its_owners_without_a_retained_identity() {
+    let source = Cluster::start().await;
+    let target = Cluster::start().await;
+    let crd_r = crd_res();
+    let (ctx, _root) = test_ctx(&source, &target);
+    let key = ObjectKey::cluster(CRD_NAME);
+    let _ = ctx.owners.record_dependent(
+        &crd_r,
+        &key,
+        vec![crate::owners::OwnerUse {
+            source_uid: "crd-owner-src".to_owned(),
+            target_uid: None,
+        }],
+    );
+    assert_eq!(ctx.owners.dependents_of("crd-owner-src").len(), 1);
+    assert!(ctx.crd_idents.get(CRD_NAME).is_none(), "nothing retained");
+
+    let torn = teardown_target_crd(&ctx, &crd_r, CRD_NAME, CrdPin::SourceUid("gone-src-uid"))
+        .await
+        .expect("a missing target CRD is a clean no-delete teardown");
+    assert_eq!(torn, TornDown::NotDeleted);
+    assert!(
+        ctx.owners.dependents_of("crd-owner-src").is_empty(),
+        "the gone CRD is no longer indexed as a dependent of its owner"
+    );
+}

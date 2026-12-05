@@ -2134,10 +2134,14 @@ async fn forget_missing_crd(
         ctx.owners.forget_mapping(&retained.source_uid);
         ctx.owners
             .forget_target_uid(&retained.target_uid, Some(retained.source_uid.as_str()));
-        // R15 P2: the gone CRD is no longer a dependent of its own owners.
-        ctx.owners
-            .forget_dependent(&crd_res.gvr, &ObjectKey::cluster(name));
     }
+    // R15/R16 P2: on EVERY missing-target path (a pin that matched the
+    // retained identity cleared it above, so this cannot live inside the
+    // retained block) the gone CRD stops being a dependent of its own
+    // owners; a same-name source replacement records its owners afresh
+    // when it is applied.
+    ctx.owners
+        .forget_dependent(&crd_res.gvr, &ObjectKey::cluster(name));
     if let Some(gr) = gr.as_ref() {
         ctx.owners.forget_collection(gr);
     }
