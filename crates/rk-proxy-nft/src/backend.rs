@@ -17,10 +17,11 @@ use crate::error::{ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_ENOENT, NftErr
 use crate::transaction::{NftOp, NftTransaction};
 use crate::wire::{
     BaseChainHook, BatchAckOutcome, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, NFNL_MSG_BATCH_BEGIN,
-    NFNL_MSG_BATCH_END, NFPROTO_INET, NftExpr, SetElemData, SetSpec, decode_batch_headers,
-    encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
-    parse_batch_ack, parse_chain_dump_datagram, parse_genid_reply, parse_set_dump_datagram,
-    validate_nft_name,
+    NFNL_MSG_BATCH_END, NFPROTO_INET, NftExpr, SetElemData, SetSpec, TableOwnerProbe,
+    decode_batch_headers, encode_getchain_dump_request, encode_getgen_request,
+    encode_getset_dump_request, encode_gettable_dump_request, parse_batch_ack,
+    parse_chain_dump_datagram, parse_genid_reply, parse_set_dump_datagram,
+    parse_table_dump_datagram, validate_nft_name,
 };
 
 /// Default `SO_RCVTIMEO` bound applied to `NETLINK_NETFILTER` sockets.
@@ -70,6 +71,20 @@ pub trait NftBackend: Send + Sync {
     /// Returns an empty [`TableInventory`] when `table` does not exist (`ENOENT`).
     fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError>;
 
+    /// R4 P1-3: whether `inet <table>` exists and, if so, its
+    /// `NFTA_TABLE_USERDATA` owner marker (`NFT_MSG_GETTABLE`).
+    ///
+    /// The default (a backend that cannot tell) fails with
+    /// [`NftErrorKind::Unsupported`]: the applier then never creates the
+    /// table exclusively and never claims ownership of it.
+    fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+        Err(NftError::new(
+            NftErrorKind::Unsupported,
+            "probe_table_owner",
+            format!("backend cannot read the owner marker of inet {table}"),
+        ))
+    }
+
     /// Maximum wire bytes per self-contained `NFNL_MSG_BATCH_BEGIN..END` datagram.
     fn max_datagram_bytes(&self) -> usize {
         DEFAULT_MAX_NETLINK_DATAGRAM_BYTES
@@ -95,6 +110,10 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
 
     fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
         (**self).list_table_objects(table)
+    }
+
+    fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+        (**self).probe_table_owner(table)
     }
 
     fn max_datagram_bytes(&self) -> usize {
@@ -256,6 +275,43 @@ impl NetlinkNftBackend {
                         } =>
                 {
                     return Ok(Vec::new());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// R4 P1-3: `NFT_MSG_GETTABLE` dump of `inet`, reduced to `table`'s
+    /// presence and owner marker.
+    fn dump_table_owner_locked(sock: &OwnedFd, table: &str) -> Result<TableOwnerProbe, NftError> {
+        validate_nft_name("table", table)?;
+        let (req, seq) = encode_gettable_dump_request(NFPROTO_INET)?;
+        Self::send_exact(sock, &req, "NFT_MSG_GETTABLE send", false)?;
+        let mut probe = TableOwnerProbe::Absent;
+        let mut recv_buf = vec![0u8; 32_768];
+        loop {
+            let (n, _) =
+                rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
+                    NftError::from_os_errno(e, NftErrorKind::Io, "NFT_MSG_GETTABLE recv")
+                })?;
+            if n == 0 {
+                return Err(NftError::new(
+                    NftErrorKind::Protocol,
+                    "NFT_MSG_GETTABLE recv",
+                    "unexpected EOF before NLMSG_DONE",
+                ));
+            }
+            let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
+            match parse_table_dump_datagram(slice, seq, table, &mut probe) {
+                Ok(true) => return Ok(probe),
+                Ok(false) => {}
+                Err(err)
+                    if err.kind()
+                        == NftErrorKind::Kernel {
+                            errno: ERRNO_ENOENT,
+                        } =>
+                {
+                    return Ok(TableOwnerProbe::Absent);
                 }
                 Err(err) => return Err(err),
             }
@@ -566,6 +622,25 @@ impl NftBackend for NetlinkNftBackend {
         self.list_table_objects_locked(&sock, table)
     }
 
+    fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+        let sock = self.sock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut retries = 0usize;
+        loop {
+            match Self::dump_table_owner_locked(&sock, table) {
+                Err(err)
+                    if err.kind()
+                        == NftErrorKind::Kernel {
+                            errno: ERRNO_EAGAIN,
+                        }
+                        && retries < self.max_genid_retries =>
+                {
+                    retries += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
     fn max_datagram_bytes(&self) -> usize {
         self.max_datagram_bytes
     }
@@ -602,6 +677,8 @@ pub struct FakeTableState {
     pub chains: BTreeMap<String, FakeChainState>,
     /// Sets/maps indexed by name.
     pub sets: BTreeMap<String, FakeSetState>,
+    /// `NFTA_TABLE_USERDATA` set at creation (R4 P1-3 owner marker).
+    pub userdata: Option<Vec<u8>>,
 }
 
 /// Record of one committed transaction in [`FakeNftBackend`].
@@ -636,6 +713,8 @@ struct FakeNftInner {
     state: FakeNftState,
     history: Vec<FakeBatchRecord>,
     injected_errors: VecDeque<Option<NftError>>,
+    /// Upcoming commits that apply, then report `AmbiguousCommit`.
+    ambiguous_after_commit: usize,
     max_genid_retries: usize,
     max_datagram_bytes: usize,
 }
@@ -667,6 +746,7 @@ impl FakeNftBackend {
                 state: FakeNftState::default(),
                 history: Vec::new(),
                 injected_errors: VecDeque::new(),
+                ambiguous_after_commit: 0,
                 max_genid_retries: DEFAULT_MAX_GENID_RETRIES,
                 max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
             }),
@@ -720,6 +800,31 @@ impl FakeNftBackend {
             guard.injected_errors.push_back(None);
         }
         guard.injected_errors.push_back(Some(err));
+    }
+
+    /// R4 P1-3: the next `n` successful [`Self::apply_transaction`] commits
+    /// are applied to the state and THEN reported as
+    /// [`NftErrorKind::AmbiguousCommit`] (a lost ACK after the kernel
+    /// committed).
+    pub fn ambiguous_after_next_commits(&self, n: usize) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.ambiguous_after_commit = n;
+    }
+
+    /// R4 P1-3: creates an empty `(family, name)` table out of band (as a
+    /// foreign tool would), carrying `userdata` as its
+    /// `NFTA_TABLE_USERDATA` (`None`: no marker).
+    pub fn seed_foreign_table(&self, family: u8, name: &str, userdata: Option<Vec<u8>>) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state.tables.insert(
+            (family, name.to_owned()),
+            FakeTableState {
+                family,
+                userdata,
+                ..FakeTableState::default()
+            },
+        );
+        guard.state.genid = guard.state.genid.wrapping_add(1);
     }
 
     /// Returns a cloned snapshot of the current in-memory kernel table state.
@@ -812,6 +917,14 @@ impl NftBackend for FakeNftBackend {
                 wire: finalized.wire,
                 transaction: txn.clone(),
             });
+            if guard.ambiguous_after_commit > 0 {
+                guard.ambiguous_after_commit -= 1;
+                return Err(NftError::new(
+                    NftErrorKind::AmbiguousCommit,
+                    "FakeNftBackend::apply_transaction",
+                    "simulated lost ACK after commit",
+                ));
+            }
 
             return Ok(CommitStats {
                 ops: txn.len(),
@@ -850,6 +963,17 @@ impl NftBackend for FakeNftBackend {
         })
     }
 
+    fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard
+            .state
+            .tables
+            .get(&(NFPROTO_INET, table.to_owned()))
+            .map_or(TableOwnerProbe::Absent, |t| TableOwnerProbe::Present {
+                userdata: t.userdata.clone(),
+            }))
+    }
+
     fn max_datagram_bytes(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.max_datagram_bytes
@@ -873,6 +997,33 @@ fn apply_ops_to_fake_state(state: &mut FakeNftState, ops: &[NftOp]) -> Result<()
     Ok(())
 }
 
+/// `NLM_F_CREATE | NLM_F_EXCL` `NEWTABLE`: `EEXIST` on any same-named table.
+fn fake_create_table_exclusive(
+    state: &mut FakeNftState,
+    family: u8,
+    name: &str,
+    owner: &[u8],
+) -> Result<(), NftError> {
+    validate_nft_name("table", name)?;
+    let key = (family, name.to_owned());
+    if state.tables.contains_key(&key) {
+        return Err(NftError::kernel(
+            ERRNO_EEXIST,
+            format!("NEWTABLE(excl) {name}"),
+            "table already exists",
+        ));
+    }
+    state.tables.insert(
+        key,
+        FakeTableState {
+            family,
+            userdata: Some(owner.to_vec()),
+            ..FakeTableState::default()
+        },
+    );
+    Ok(())
+}
+
 fn apply_one_fake_op(state: &mut FakeNftState, op: &NftOp) -> Result<(), NftError> {
     match op {
         NftOp::AddTable { family, name } => {
@@ -884,8 +1035,14 @@ fn apply_one_fake_op(state: &mut FakeNftState, op: &NftOp) -> Result<(), NftErro
                     family: *family,
                     chains: BTreeMap::new(),
                     sets: BTreeMap::new(),
+                    userdata: None,
                 });
         }
+        NftOp::CreateTableExclusive {
+            family,
+            name,
+            owner,
+        } => fake_create_table_exclusive(state, *family, name, owner)?,
         NftOp::DeleteTable { family, name } => {
             validate_nft_name("table", name)?;
             if state.tables.remove(&(*family, name.clone())).is_none() {

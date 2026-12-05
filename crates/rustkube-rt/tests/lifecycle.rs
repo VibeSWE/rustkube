@@ -357,8 +357,9 @@ fn id_reuse_after_drain() {
 /// octal escapes decoded), or `mountinfo` is unreadable; only a mount-free
 /// tree is deleted. An empty [`common::MountGuard`] releases nothing.
 fn teardown_refuses_mounted_trees() {
-    let dir = std::env::temp_dir().join(format!("rk-guard-unit {}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // P0 (R4): exclusive `0700` scratch (a space in the name exercises the
+    // `\040` mountinfo escape); never `remove_dir_all` at startup.
+    let dir = common::private_tempdir("guard unit");
     std::fs::create_dir_all(dir.join("rootfs/usr")).unwrap();
     std::fs::write(dir.join("rootfs/usr/keep"), b"keep").unwrap();
     let canon = std::fs::canonicalize(&dir).unwrap();

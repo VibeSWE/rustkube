@@ -562,6 +562,16 @@ impl Rt {
                 "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
             ));
         }
+        // R4 P1-1: the creating isolation mode is durable BEFORE the
+        // container is journaled, so no journaled container lacks it.
+        self.iso_ledger
+            .record(id, self.cfg.isolation)
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::Internal,
+                    format!("persist isolation ledger: {e}"),
+                )
+            })?;
         self.append(EventKind::ContainerCreated(Box::new(spec)))
             .map_err(|e| journal_err(&e))?;
         Ok(())
@@ -623,6 +633,7 @@ impl Rt {
         let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, id));
         self.append(EventKind::ContainerRemoved(*id))
             .map_err(|e| journal_err(&e))?;
+        self.iso_ledger.forget(id);
         if let Some(leaf) = leaf {
             let _ = self.remove_leaf(*id, leaf);
         }
@@ -808,6 +819,44 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R4 P1-1: `CreateContainer` durably records the creating
+    /// `--isolation` mode in the ledger next to the journal (before the
+    /// container is journaled); `RemoveContainer` forgets it.
+    #[test]
+    fn create_records_and_remove_forgets_isolation_mode() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("isoledger-create");
+        let pod = PodUid::new("p1").unwrap();
+        let id = ContainerId::new("c1").unwrap();
+        rt.create_sandbox(&crate::api::SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+        })
+        .unwrap();
+        rt.create_container(ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })
+        .unwrap();
+        assert_eq!(rt.iso_ledger.mode_of(&id), Some(Isolation::None));
+        let ledger = dir.join("journal").join(crate::isoledger::LEDGER_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&ledger).unwrap(),
+            "rk-isolation-ledger v1\nnone c1\n"
+        );
+        rt.remove_container(&id).unwrap();
+        assert_eq!(rt.iso_ledger.mode_of(&id), None);
+        assert_eq!(
+            std::fs::read_to_string(&ledger).unwrap(),
+            "rk-isolation-ledger v1\n"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
 
     /// R4: a pod UID whose previous incarnation's cgroup is still parked in
     /// `busy_pods` cannot be recreated (one synchronous cleanup pass, then a retryable

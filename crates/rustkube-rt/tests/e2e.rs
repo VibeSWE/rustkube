@@ -323,7 +323,12 @@ fn ec2_rootfs_identity_exec() {
         },
     );
     exit_of(&wait_exit(&mut ev, rw, Duration::from_secs(10)));
-    let _ = std::fs::remove_file("/usr/.rk-ro-probe");
+    // P1-4 (R4): never unlink anything on the host; the read-only bind must
+    // have refused the probe in the first place.
+    assert!(
+        !Path::new("/usr/.rk-ro-probe").exists(),
+        "host /usr written"
+    );
     Stack::wait_log(&mut c, rw, "root-");
     let text = std::fs::read_to_string(c.container_status(rw).unwrap().log_path).unwrap();
     assert!(
@@ -445,37 +450,6 @@ fn check_symlinked_proc_refused(s: &Stack, c: &mut Client, pod: &PodUid) {
         "nothing mounted or created through the symlink"
     );
     drop(evil);
-}
-
-/// Creates a fresh private scratch directory exclusively (`mkdir` with mode
-/// `0700` fails on any pre-existing path, like `mkdtemp`), then checks it is
-/// a real directory owned by us with exactly `0700`.
-fn private_tempdir(tag: &str) -> PathBuf {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let mut seed = [0u8; 8];
-    std::fs::File::open("/dev/urandom")
-        .unwrap()
-        .read_exact(&mut seed)
-        .unwrap();
-    let seed = u64::from_le_bytes(seed);
-    for attempt in 0u64..64 {
-        let p = std::env::temp_dir().join(format!(
-            "rk-rt-{tag}-{:016x}",
-            seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        ));
-        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
-            Ok(()) => {
-                let m = std::fs::symlink_metadata(&p).unwrap();
-                assert!(m.is_dir(), "{p:?} is not a directory");
-                assert_eq!(m.uid(), rustix::process::geteuid().as_raw());
-                assert_eq!(m.mode() & 0o7777, 0o700, "{p:?}");
-                return p;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => panic!("mkdir {p:?}: {e}"),
-        }
-    }
-    panic!("no unique private tempdir for {tag}");
 }
 
 /// A pinned `MountSpec` for `src` (identity taken from the live directory).
@@ -609,7 +583,7 @@ fn check_volume_rejections(
 /// * `/proc` destinations are refused at create, and a symlink alias into
 ///   procfs is refused at launch.
 fn volume_bind_mounts() {
-    let scratch = private_tempdir("vols");
+    let scratch = common::private_tempdir("vols");
     let vroot = scratch.join("pods");
     let vr = vroot.to_string_lossy().into_owned();
     let mut s = stack("vols", &["--volume-root", &vr]);
@@ -722,22 +696,26 @@ fn is_mount_point(p: &Path) -> bool {
 /// helper and a real [`Stack`]'s `Drop` — and the data under the mount
 /// survives.
 fn teardown_mount_guards() {
-    let dir = private_tempdir("guard");
-    // (a) Read-only bind, detached by the guard while unwinding.
-    let target = dir.join("ro-usr");
+    let dir = common::private_tempdir("guard");
+    // (a) Read-only bind, detached by the guard while unwinding. P1-4 (R4):
+    // the bind source is a private fixture inside the `0700` scratch dir (no
+    // host tree is ever touched), and the bind + tracking + `EROFS` checks run
+    // OUTSIDE `catch_unwind`, so a failure there is a real failure; only the
+    // already-verified guard moves into the intentional panic.
+    let fixture = dir.join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
+    std::fs::write(fixture.join("keep"), b"keep").unwrap();
+    let target = dir.join("ro-bind");
     std::fs::create_dir(&target).unwrap();
-    let t = target.clone();
+    let mut g = MountGuard::new();
+    g.bind_ro(&fixture, &target).unwrap();
+    assert_eq!(g.tracked(), std::slice::from_ref(&target));
+    assert!(is_mount_point(&target));
+    assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"keep");
+    let e = std::fs::write(target.join(".rk-guard-probe"), b"x").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(30), "EROFS through the bind: {e}");
     let unwound = std::panic::catch_unwind(move || {
-        let mut g = MountGuard::new();
-        g.bind_ro(Path::new("/usr"), &t).unwrap();
-        assert_eq!(g.tracked(), std::slice::from_ref(&t));
-        assert!(is_mount_point(&t));
-        let e = std::fs::write(t.join(".rk-guard-probe"), b"x").unwrap_err();
-        assert_eq!(
-            e.raw_os_error(),
-            Some(30),
-            "EROFS through the host bind: {e}"
-        );
+        let _g = g;
         panic!("simulated assertion failure inside a test case");
     });
     assert!(unwound.is_err());
@@ -745,7 +723,8 @@ fn teardown_mount_guards() {
         !is_mount_point(&target),
         "guard detached the bind on unwind"
     );
-    assert!(!Path::new("/usr/.rk-guard-probe").exists());
+    assert!(!fixture.join(".rk-guard-probe").exists());
+    assert_eq!(std::fs::read(fixture.join("keep")).unwrap(), b"keep");
 
     // (b) The helper refuses while a mount remains beneath the tree.
     let tree = dir.join("stack");

@@ -676,32 +676,18 @@ fn connect_err(socket: &Path, e: &io::Error) -> io::Error {
 pub const ROOTFS_OVERLAY_FLAGS: rustkube_oci::MountFlags = rustkube_oci::MountFlags::NODEV;
 
 /// `MS_REMOUNT | MS_BIND` flags that add `MS_NODEV` to a mount whose
-/// current `fstatvfs` flags are `have`, never clearing an existing
-/// restriction (`ro`, `nosuid`, `noexec`, the atime policy).
+/// current per-mount flags are `inherited` ([`rk_mount::inherited_mount_flags`]
+/// of the pinned fd), never clearing an existing restriction (`ro`,
+/// `nosuid`, `noexec`, `nosymfollow`, the atime policy).
 #[must_use]
-pub fn nodev_remount_flags(have: rustix::fs::StatVfsMountFlags) -> rustkube_oci::MountFlags {
-    use rustix::fs::StatVfsMountFlags as S;
-    use rustkube_oci::MountFlags as M;
-    let mut flags = M::BIND | M::NODEV;
-    for (st, ms) in [
-        (S::RDONLY, M::RDONLY),
-        (S::NOSUID, M::NOSUID),
-        (S::NOEXEC, M::NOEXEC),
-        (S::NOATIME, M::NOATIME),
-        (S::NODIRATIME, M::NODIRATIME),
-        (S::RELATIME, M::RELATIME),
-        (S::SYNCHRONOUS, M::SYNCHRONOUS),
-    ] {
-        flags.set(ms, have.contains(st));
-    }
-    if !have.intersects(S::NOATIME | S::RELATIME) {
-        flags |= M::STRICTATIME;
-    }
-    flags
+pub fn nodev_remount_flags(inherited: rustkube_oci::MountFlags) -> rustkube_oci::MountFlags {
+    inherited | rustkube_oci::MountFlags::BIND | rustkube_oci::MountFlags::NODEV
 }
 
 /// Makes the mounted rootfs at `merged` `nodev` (remounting it through a
-/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV`.
+/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV`. R4 P1-2: the
+/// remount flags come from the pinned fd via [`rk_mount::inherited_mount_flags`]
+/// so `MS_NOSYMFOLLOW` (and every other restriction) is kept.
 fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
     use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
     let io_err = |what: &str, e: rustix::io::Errno| rt_err(what, &io::Error::from(e));
@@ -711,12 +697,11 @@ fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
         Mode::empty(),
     )
     .map_err(|e| io_err("open rootfs", e))?;
-    let have = rustix::fs::fstatvfs(&fd)
-        .map_err(|e| io_err("fstatvfs rootfs", e))?
-        .f_flag;
-    if !have.contains(StatVfsMountFlags::NODEV) {
+    let inherited = rk_mount::inherited_mount_flags(&fd)
+        .map_err(|e| rt_err("fstatvfs rootfs", &io::Error::other(e)))?;
+    if !inherited.contains(rustkube_oci::MountFlags::NODEV) {
         let target = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
-        rustix::mount::mount_remount(target.as_str(), nodev_remount_flags(have), "")
+        rustix::mount::mount_remount(target.as_str(), nodev_remount_flags(inherited), "")
             .map_err(|e| io_err("remount rootfs nodev", e))?;
     }
     let now = rustix::fs::fstatvfs(&fd)
@@ -1635,15 +1620,31 @@ mod tests {
         use rustix::fs::StatVfsMountFlags as S;
         use rustkube_oci::MountFlags as M;
         assert!(ROOTFS_OVERLAY_FLAGS.contains(M::NODEV));
-        let f = nodev_remount_flags(S::empty());
+        let nodev = |have: S| nodev_remount_flags(rk_mount::mount_flags_from_statvfs(have));
+        let f = nodev(S::empty());
         assert_eq!(f, M::BIND | M::NODEV | M::STRICTATIME);
-        let f = nodev_remount_flags(S::RDONLY | S::NOSUID | S::NOEXEC | S::RELATIME);
+        let f = nodev(S::RDONLY | S::NOSUID | S::NOEXEC | S::RELATIME);
         assert_eq!(
             f,
             M::BIND | M::NODEV | M::RDONLY | M::NOSUID | M::NOEXEC | M::RELATIME
         );
-        assert!(nodev_remount_flags(S::NOATIME).contains(M::NOATIME | M::NODEV));
-        assert!(!nodev_remount_flags(S::NOATIME).contains(M::STRICTATIME));
+        assert!(nodev(S::NOATIME).contains(M::NOATIME | M::NODEV));
+        assert!(!nodev(S::NOATIME).contains(M::STRICTATIME));
+    }
+
+    /// R4 P1-2: the reused-overlay `nodev` remount keeps `MS_NOSYMFOLLOW`
+    /// (`ST_NOSYMFOLLOW` on the pinned fd) instead of clearing it.
+    #[test]
+    fn rootfs_nodev_remount_preserves_nosymfollow() {
+        use rustix::fs::StatVfsMountFlags as S;
+        use rustkube_oci::MountFlags as M;
+        let have = rk_mount::ST_NOSYMFOLLOW | S::NOSUID | S::RELATIME;
+        let f = nodev_remount_flags(rk_mount::mount_flags_from_statvfs(have));
+        assert!(
+            f.contains(M::NOSYMFOLLOW | M::NOSUID | M::NODEV | M::BIND),
+            "{f:?}"
+        );
+        assert!(!f.contains(M::RDONLY));
     }
 
     fn container_cfg() -> ContainerConfig {

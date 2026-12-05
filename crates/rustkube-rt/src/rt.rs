@@ -284,6 +284,9 @@ pub struct Rt {
     /// startup, or at first use when the kubelet creates it lazily) and
     /// retained for the life of this rt (P1-1).
     pub(crate) volume_root_pin: Option<crate::launch::PinnedVolumeRoot>,
+    /// R4 P1-1: the `--isolation` mode each container was created under
+    /// (durable, next to the journal); start / exec refuse a weaker mode.
+    pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
 }
 
 /// Name of the API socket inside the run dir.
@@ -466,7 +469,10 @@ impl Rt {
         journal: Journal,
         anchor: OwnedFd,
     ) -> io::Result<Self> {
+        let iso_ledger =
+            crate::isoledger::IsolationLedger::load_at(journal.dir_fd(), journal.state())?;
         let rt = Rt {
+            iso_ledger,
             epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
             anchor,
             listener: None,

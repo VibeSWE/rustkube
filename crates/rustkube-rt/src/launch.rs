@@ -1663,9 +1663,14 @@ fn make_rootfs_readonly(
             covered.push(t.id);
             continue;
         }
+        // R4 P1-2: the remount flags come from the pinned fd's live
+        // per-mount flags (keeping `MS_NOSYMFOLLOW`), not the mountinfo text.
+        let flags = readonly_remount_flags(
+            rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?,
+        );
         step(
             "remount read-only",
-            rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), t.flags, ""),
+            rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
         )?;
     }
     let info = step("re-read trusted mountinfo", read_trusted_mountinfo(mi))?;
@@ -1681,6 +1686,23 @@ fn make_rootfs_readonly(
         }
     }
     Ok(())
+}
+
+/// `MS_REMOUNT | MS_BIND` flags for `readOnlyRootFilesystem`: the mount's
+/// `inherited` per-mount flags ([`rk_mount::inherited_mount_flags`] of the
+/// pinned fd) plus `MS_RDONLY`, never clearing a restriction such as
+/// `MS_NOSYMFOLLOW` (R4 P1-2).
+#[must_use]
+pub fn readonly_remount_flags(inherited: MountFlags) -> MountFlags {
+    inherited | MountFlags::BIND | MountFlags::RDONLY
+}
+
+/// `MS_REMOUNT | MS_BIND` flags adding `MS_NODEV` to the `inherited`
+/// per-mount flags (P0-2), never clearing a restriction such as
+/// `MS_NOSYMFOLLOW` (R4 P1-2).
+#[must_use]
+pub fn nodev_remount_flags(inherited: MountFlags) -> MountFlags {
+    inherited | MountFlags::BIND | MountFlags::NODEV
 }
 
 /// `ST_RDONLY` check of the container's actual root mount.
@@ -1760,9 +1782,8 @@ fn harden_rootfs_nodev(rootfd: &OwnedFd, mi: &OwnedFd) -> io::Result<()> {
             }
             fd
         };
-        let flags = rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?
-            | MountFlags::BIND
-            | MountFlags::NODEV;
+        let flags =
+            nodev_remount_flags(rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?);
         step(
             "remount rootfs nodev",
             rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
@@ -1961,6 +1982,7 @@ fn parse_mountinfo_line(line: &str) -> Option<(u64, PathBuf, MountFlags, bool)> 
             "nodiratime" => MountFlags::NODIRATIME,
             "relatime" => MountFlags::RELATIME,
             "strictatime" => MountFlags::STRICTATIME,
+            "nosymfollow" => MountFlags::NOSYMFOLLOW,
             _ => MountFlags::empty(),
         };
     }
@@ -3277,6 +3299,37 @@ mod tests {
         assert!(e.to_string().contains("ST_NOSUID"), "{e}");
         assert!(check_volume_flags(F::NODEV | F::NOSUID, true).is_err());
         assert!(check_volume_flags(F::RDONLY, true).is_err());
+    }
+
+    /// R4 P1-2: the read-only and `nodev` rootfs remounts build on the pinned
+    /// fd's inherited flags ([`rk_mount::inherited_mount_flags`] /
+    /// [`rk_mount::mount_flags_from_statvfs`]), so `MS_NOSYMFOLLOW` is never
+    /// cleared; `mountinfo`'s `nosymfollow` option is recognised too.
+    #[test]
+    fn rootfs_remounts_preserve_nosymfollow() {
+        use rustix::fs::StatVfsMountFlags as S;
+        let inherited = rk_mount::mount_flags_from_statvfs(
+            rk_mount::ST_NOSYMFOLLOW | S::NOSUID | S::NODEV | S::RELATIME,
+        );
+        let ro = readonly_remount_flags(inherited);
+        assert!(
+            ro.contains(
+                MountFlags::NOSYMFOLLOW
+                    | MountFlags::RDONLY
+                    | MountFlags::BIND
+                    | MountFlags::NOSUID
+            ),
+            "{ro:?}"
+        );
+        let nd = nodev_remount_flags(rk_mount::mount_flags_from_statvfs(rk_mount::ST_NOSYMFOLLOW));
+        assert!(nd.contains(MountFlags::NOSYMFOLLOW | MountFlags::NODEV | MountFlags::BIND));
+        assert!(!nd.contains(MountFlags::RDONLY));
+        let mi = "40 1 0:20 / /r rw,nosuid,nosymfollow - overlay o rw\n";
+        let t = mounts_under(mi, Path::new("/r"));
+        assert!(
+            t[0].flags
+                .contains(MountFlags::NOSYMFOLLOW | MountFlags::NOSUID)
+        );
     }
 
     /// P1-2: the read-only root is computed from the **host-path** trusted

@@ -11,8 +11,11 @@
 //! when the holder exits — however it exits — so a crash never strands it.
 //!
 //! [`crate::ProxyNftApplier::teardown_owned`] issues `DeleteTable` only with
-//! a matching [`TableOwnership`] and only when that applier itself programmed
-//! the table: no instance ever deletes a table it never established.
+//! a matching [`TableOwnership`] and only when that applier itself created
+//! the table (R4 P1-3: an exclusive `NLM_F_EXCL` create carrying its
+//! per-instance `NFTA_TABLE_USERDATA` owner marker, verified against the
+//! live table after an ambiguous commit): no instance ever deletes a table
+//! it never established, even a same-named one it programmed rules into.
 
 use rustix::fd::OwnedFd;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};

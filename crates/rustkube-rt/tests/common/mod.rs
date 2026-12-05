@@ -188,9 +188,8 @@ fn rt_bin() -> PathBuf {
 
 impl Stack {
     pub fn start(tag: &str, o: Opts) -> Self {
-        let dir = std::env::temp_dir().join(format!("rk-rt-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        // P0 (R4): exclusive `0700` dir; never `remove_dir_all` at startup.
+        let dir = private_tempdir(tag);
         let run_dir = dir.join("run");
         let log_root = dir.join("logs");
         let cgroup = o.cgroup.then(|| {
@@ -521,6 +520,43 @@ impl Drop for MountGuard {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// Creates a fresh private scratch directory exclusively (`mkdir` with mode
+/// `0700` fails on any pre-existing path, like `mkdtemp`), then checks it is
+/// a real directory owned by us with exactly `0700`.
+///
+/// P0 (R4): every test scratch tree comes from here. A predictable name plus a
+/// startup `remove_dir_all` would recurse through a stale mount left by an
+/// interrupted run; an exclusive fresh name never meets one, so test startup
+/// never deletes anything.
+pub fn private_tempdir(tag: &str) -> PathBuf {
+    use std::io::Read;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let mut seed = [0u8; 8];
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut seed)
+        .unwrap();
+    let seed = u64::from_le_bytes(seed);
+    for attempt in 0u64..64 {
+        let p = std::env::temp_dir().join(format!(
+            "rk-rt-{tag}-{:016x}",
+            seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => {
+                let m = fs::symlink_metadata(&p).unwrap();
+                assert!(m.is_dir(), "{p:?} is not a directory");
+                assert_eq!(m.uid(), rustix::process::geteuid().as_raw());
+                assert_eq!(m.mode() & 0o7777, 0o700, "{p:?}");
+                return p;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("mkdir {p:?}: {e}"),
+        }
+    }
+    panic!("no unique private tempdir for {tag}");
 }
 
 /// Mount points (field 5 of `/proc/self/mountinfo`, unescaped) at or

@@ -1002,6 +1002,26 @@ impl Rt {
         }
     }
 
+    /// R4 P1-1: refuses to `what` container `id` when the active
+    /// `--isolation` mode is weaker than the one it was created under (or,
+    /// under `none`, when that mode is unknown) — see
+    /// [`crate::isoledger::refuse_isolation_downgrade`]. Checked before any
+    /// launcher argument is built, for start **and** exec.
+    ///
+    /// # Errors
+    /// `FailedPrecondition`.
+    pub(crate) fn refuse_isolation_downgrade(
+        &self,
+        id: &ContainerId,
+        what: &str,
+    ) -> Result<(), ApiErr> {
+        crate::isoledger::refuse_isolation_downgrade(
+            self.iso_ledger.mode_of(id),
+            self.cfg.isolation,
+            what,
+        )
+    }
+
     /// `StartContainer`: launch → `Store`/`StoreAck` → epoll adoption → journal
     /// `ContainerStarted` → commit ACK to the launcher (see the module docs).
     ///
@@ -1023,6 +1043,7 @@ impl Rt {
         }
         let spec = rec.spec.clone();
         refuse_weaker_isolation(&spec, self.cfg.isolation, "launch")?;
+        self.refuse_isolation_downgrade(&id, "launch")?;
         let pod = spec
             .pod_uid
             .clone()
@@ -1202,6 +1223,7 @@ impl Rt {
             .map(|r| r.spec.clone())
             .unwrap_or_default();
         refuse_weaker_isolation(&spec, self.cfg.isolation, "exec into")?;
+        self.refuse_isolation_downgrade(&id, "exec into")?;
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf, None);
         ls.argv = argv.into_iter().map(OsString::from).collect();
         ls.tty = tty;
@@ -1738,6 +1760,125 @@ mod tests {
         assert!(refuse_weaker_isolation(&full, Isolation::Full, "launch").is_ok());
         drop(std::fs::remove_dir_all(&dir));
         drop(std::fs::remove_dir_all(&dir2));
+    }
+
+    /// R4 P1-1: journals `spec` in pod `p1` on a fresh `--isolation none` rt,
+    /// with `created` written to the isolation ledger first (as the creating
+    /// rt's `CreateContainer` does; `None` = a pre-ledger, legacy record), then
+    /// reopens that journal + ledger in a NEW rt generation under
+    /// `--isolation none`.
+    fn reopen_under_none(
+        tag: &str,
+        spec: &ContainerSpec,
+        created: Option<Isolation>,
+    ) -> (crate::rt::Rt, Vec<PathBuf>) {
+        use crate::journal::{Journal, JournalLimits};
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt(tag);
+        rt.append(EventKind::SandboxCreated(Box::new(
+            crate::api::SandboxSpec {
+                pod_uid: spec.pod_uid.clone().unwrap(),
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+            },
+        )))
+        .unwrap();
+        if let Some(iso) = created {
+            rt.iso_ledger.record(spec.id.unwrap(), iso).unwrap();
+        }
+        rt.append(EventKind::ContainerCreated(Box::new(spec.clone())))
+            .unwrap();
+        drop(rt);
+        let (mut rt, _peer2, dir2) = crate::rt::testkit::rt(&format!("{tag}-none"));
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        rt.journal = Journal::open(&dir.join("journal"), JournalLimits::default())
+            .unwrap()
+            .0;
+        rt.iso_ledger =
+            crate::isoledger::IsolationLedger::load_at(rt.journal.dir_fd(), rt.journal.state())
+                .unwrap();
+        (rt, vec![dir, dir2])
+    }
+
+    /// A spec with no isolation field at all: empty rootfs, uid/gid 0, no
+    /// groups, `capabilities = 0` (under `full`: drop EVERY capability).
+    fn plain_spec() -> ContainerSpec {
+        ContainerSpec {
+            id: Some(ContainerId::new("c1").unwrap()),
+            pod_uid: Some(PodUid::new("p1").unwrap()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        }
+    }
+
+    /// R4 P1-1 (a): a plain container (empty rootfs, uid/gid 0, no groups,
+    /// `capabilities = 0`) created under `--isolation full` passes every
+    /// spec-field check, yet start AND exec are refused once the runtime is
+    /// reopened under `--isolation none` (which would run it with full
+    /// capabilities and no namespaces); it stays `Created`.
+    #[test]
+    fn plain_container_created_under_full_refused_under_none() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        // The spec alone cannot tell: the field check passes under `none`.
+        assert!(refuse_weaker_isolation(&spec, Isolation::None, "launch").is_ok());
+        let (mut rt, dirs) = reopen_under_none("isoledger-full", &spec, Some(Isolation::Full));
+        assert_eq!(rt.iso_ledger.mode_of(&id), Some(Isolation::Full), "durable");
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(
+            msg.contains("launch") && msg.contains("created under --isolation full"),
+            "{msg}"
+        );
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert_eq!(
+            rt.journal.state().containers.get(&id).unwrap().state,
+            ContainerState::Created
+        );
+        // The exec path's gate (checked before any launcher argument is built).
+        let (code, msg) = rt.refuse_isolation_downgrade(&id, "exec into").unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(
+            msg.contains("exec into") && msg.contains("--isolation full"),
+            "{msg}"
+        );
+        // The same runtime state under `full` is fine.
+        rt.cfg.isolation = Isolation::Full;
+        rt.refuse_isolation_downgrade(&id, "launch").unwrap();
+        rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
+        drop(rt);
+        for d in dirs {
+            drop(std::fs::remove_dir_all(d));
+        }
+    }
+
+    /// R4 P1-1 (b): a legacy record (journaled before the isolation ledger:
+    /// its creating mode is unknown) is refused on start and exec under
+    /// `--isolation none` — it must be recreated — while one created under
+    /// `none` itself still starts there.
+    #[test]
+    fn legacy_unknown_isolation_refused_under_none() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        let (mut rt, dirs) = reopen_under_none("isoledger-legacy", &spec, None);
+        assert_eq!(rt.iso_ledger.mode_of(&id), None, "unknown");
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(msg.contains("unknown") && msg.contains("recreate"), "{msg}");
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert!(rt.refuse_isolation_downgrade(&id, "exec into").is_err());
+        rt.cfg.isolation = Isolation::Full;
+        rt.refuse_isolation_downgrade(&id, "launch").unwrap();
+        drop(rt);
+        // Created under `none`: the ledger gate passes under `none`.
+        let (rt, more) = reopen_under_none("isoledger-none", &spec, Some(Isolation::None));
+        rt.refuse_isolation_downgrade(&id, "launch").unwrap();
+        rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
+        drop(rt);
+        for d in dirs.into_iter().chain(more) {
+            drop(std::fs::remove_dir_all(d));
+        }
     }
 
     /// P1-7: a launcher's structured setup error is surfaced verbatim; only

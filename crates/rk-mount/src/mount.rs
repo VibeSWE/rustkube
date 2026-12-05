@@ -148,7 +148,14 @@ pub const ST_NOSYMFOLLOW: StatVfsMountFlags = StatVfsMountFlags::from_bits_retai
 /// [`Error::Sys`] if `fstatvfs` fails.
 pub fn inherited_mount_flags(fd: impl AsFd) -> Result<MountFlags> {
     let vfs = fs::fstatvfs(fd).map_err(Error::sys("fstatvfs"))?;
-    let have = vfs.f_flag;
+    Ok(mount_flags_from_statvfs(vfs.f_flag))
+}
+
+/// The pure half of [`inherited_mount_flags`]: `fstatvfs` `f_flag` bits as
+/// the `MS_*` flags a `MS_REMOUNT | MS_BIND` must carry to keep them
+/// (including [`ST_NOSYMFOLLOW`] -> `MS_NOSYMFOLLOW`).
+#[must_use]
+pub fn mount_flags_from_statvfs(have: StatVfsMountFlags) -> MountFlags {
     let mut flags = MountFlags::empty();
     for (st, ms) in [
         (StatVfsMountFlags::RDONLY, MountFlags::RDONLY),
@@ -167,7 +174,7 @@ pub fn inherited_mount_flags(fd: impl AsFd) -> Result<MountFlags> {
         // The kernel defaults a remount to `relatime`; keep `strictatime`.
         flags |= MountFlags::STRICTATIME;
     }
-    Ok(flags)
+    flags
 }
 
 /// Mount ID (`statx(STATX_MNT_ID)`, the `/proc/self/mountinfo` ID) of the
@@ -656,5 +663,16 @@ mod tests {
     fn st_nosymfollow_matches_kernel_abi() {
         assert_eq!(ST_NOSYMFOLLOW.bits(), 0x2000);
         assert_eq!(MountFlags::NOSYMFOLLOW.bits(), 256);
+    }
+
+    /// R4 P1-2: `ST_NOSYMFOLLOW` survives the statvfs -> `MS_*` mapping
+    /// every pinned-fd remount builds on.
+    #[test]
+    fn statvfs_mapping_preserves_nosymfollow() {
+        let f = mount_flags_from_statvfs(ST_NOSYMFOLLOW | StatVfsMountFlags::NOSUID);
+        assert!(f.contains(MountFlags::NOSYMFOLLOW | MountFlags::NOSUID));
+        assert!(
+            !mount_flags_from_statvfs(StatVfsMountFlags::empty()).contains(MountFlags::NOSYMFOLLOW)
+        );
     }
 }

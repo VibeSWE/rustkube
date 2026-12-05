@@ -105,6 +105,7 @@ pub mod crilog;
 pub mod exitinfo;
 pub mod handlers;
 pub mod ids;
+pub mod isoledger;
 pub mod journal;
 pub mod launch;
 pub mod pleg;

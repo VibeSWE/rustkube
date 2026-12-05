@@ -1142,6 +1142,13 @@ impl Journal {
         Ok(out)
     }
 
+    /// The pinned journal directory (R4 P1-1: the isolation ledger lives
+    /// next to the journal, reached through this fd only).
+    #[must_use]
+    pub fn dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.dir_fd)
+    }
+
     /// Rebuilt durable state.
     #[must_use]
     pub fn state(&self) -> &State {

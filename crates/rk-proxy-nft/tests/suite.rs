@@ -12168,3 +12168,296 @@ fn r20_p2_1_cleaner_error_backfills_unfiltered_addrs_into_deferred_concrete_targ
         "host-origin 10.0.0.5 -> 203.0.113.21:53 MUST also be evicted on retry; batches={batches:?}"
     );
 }
+
+/// R4 P1-3: exclusive, owner-marked table creation and marker-verified
+/// ownership.
+#[allow(clippy::unwrap_used)]
+mod r4_p1_3_table_owner {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rk_proxy_model::ProxyConfig;
+    use rk_proxy_nft::{
+        CommitStats, FakeNftBackend, NFPROTO_INET, NFT_MSG_NEWTABLE, NFTA_TABLE_USERDATA,
+        NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NftBackend, NftBatch, NftError, NftErrorKind,
+        NftOp, NftTransaction, OWNER_MARKER_PREFIX, ProxyNftApplier, TableInventory,
+        TableOwnerProbe, TableOwnership, decode_batch_headers, nft_msg_type, nla_iter,
+        parse_table_dump_datagram,
+    };
+
+    fn unique(tag: &str) -> String {
+        format!("rk_r4own_{tag}_{}", std::process::id())
+    }
+
+    fn applier<B: NftBackend>(b: B, table: &str) -> ProxyNftApplier<B> {
+        ProxyNftApplier::with_proxy_config(b, table, &ProxyConfig::for_node("n1")).unwrap()
+    }
+
+    fn live(b: &FakeNftBackend, t: &str) -> TableOwnerProbe {
+        b.probe_table_owner(t).unwrap()
+    }
+
+    fn nla(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(4 + payload.len()).unwrap();
+        let mut v = Vec::new();
+        v.extend_from_slice(&len.to_ne_bytes());
+        v.extend_from_slice(&kind.to_ne_bytes());
+        v.extend_from_slice(payload);
+        while v.len() % 4 != 0 {
+            v.push(0);
+        }
+        v
+    }
+
+    fn nlmsg(msg_type: u16, flags: u16, seq: u32, body: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(16 + body.len()).unwrap();
+        let mut v = Vec::new();
+        v.extend_from_slice(&len.to_ne_bytes());
+        v.extend_from_slice(&msg_type.to_ne_bytes());
+        v.extend_from_slice(&flags.to_ne_bytes());
+        v.extend_from_slice(&seq.to_ne_bytes());
+        v.extend_from_slice(&0u32.to_ne_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn newtable(seq: u32, name: &str, userdata: Option<&[u8]>) -> Vec<u8> {
+        let mut body = vec![NFPROTO_INET, 0, 0, 0];
+        let mut n = name.as_bytes().to_vec();
+        n.push(0);
+        body.extend(nla(1, &n));
+        if let Some(u) = userdata {
+            body.extend(nla(NFTA_TABLE_USERDATA, u));
+        }
+        nlmsg(nft_msg_type(NFT_MSG_NEWTABLE), 0x2, seq, &body)
+    }
+
+    /// Wire: the exclusive create is `NLM_F_REQUEST | NLM_F_CREATE |
+    /// NLM_F_EXCL` with the marker as `NFTA_TABLE_USERDATA` (6); a bad
+    /// marker is refused before anything is queued.
+    #[test]
+    fn exclusive_create_wire_carries_excl_and_userdata() {
+        assert_eq!(NFTA_TABLE_USERDATA, 6);
+        let mut batch = NftBatch::new();
+        batch
+            .create_table_exclusive(NFPROTO_INET, "t_excl", b"owner-x")
+            .unwrap();
+        let fin = batch.finalize().unwrap();
+        let headers = decode_batch_headers(&fin.wire).unwrap();
+        let h = headers.get(1).unwrap();
+        assert_eq!(h.msg_type, nft_msg_type(NFT_MSG_NEWTABLE));
+        assert_eq!(
+            h.flags & (NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL),
+            NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL
+        );
+        // Second message: 16 B nlmsghdr + 4 B nfgenmsg, then attributes.
+        let first_len = usize::try_from(u32::from_ne_bytes(
+            fin.wire.get(..4).unwrap().try_into().unwrap(),
+        ))
+        .unwrap();
+        let start = (first_len + 3) & !3;
+        let len2 = usize::try_from(u32::from_ne_bytes(
+            fin.wire.get(start..start + 4).unwrap().try_into().unwrap(),
+        ))
+        .unwrap();
+        let attrs = fin.wire.get(start + 20..start + len2).unwrap();
+        let ud: Vec<&[u8]> = nla_iter(attrs)
+            .filter_map(Result::ok)
+            .filter(|(k, _)| *k == NFTA_TABLE_USERDATA)
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(ud, [b"owner-x".as_slice()]);
+        let mut b = NftBatch::new();
+        assert!(b.create_table_exclusive(NFPROTO_INET, "t", b"").is_err());
+        assert!(
+            b.create_table_exclusive(NFPROTO_INET, "t", &[7u8; 257])
+                .is_err()
+        );
+        assert!(b.is_empty());
+    }
+
+    /// Wire: a `GETTABLE` dump yields exactly the named table's marker.
+    #[test]
+    fn table_dump_parse_reports_presence_and_marker() {
+        let seq = 77;
+        let mut dgram = newtable(seq, "other", Some(b"theirs"));
+        dgram.extend(newtable(seq, "mine", Some(b"ours")));
+        dgram.extend(newtable(seq, "bare", None));
+        dgram.extend(nlmsg(3, 0x2, seq, &0i32.to_ne_bytes()));
+        for (t, want) in [
+            (
+                "mine",
+                TableOwnerProbe::Present {
+                    userdata: Some(b"ours".to_vec()),
+                },
+            ),
+            ("bare", TableOwnerProbe::Present { userdata: None }),
+            ("absent", TableOwnerProbe::Absent),
+        ] {
+            let mut p = TableOwnerProbe::Absent;
+            assert!(parse_table_dump_datagram(&dgram, seq, t, &mut p).unwrap());
+            assert_eq!(p, want, "{t}");
+        }
+    }
+
+    /// A fresh table is created exclusively with this instance's unique
+    /// marker; later full syncs only re-assert it idempotently.
+    #[test]
+    fn fresh_table_is_created_exclusively_with_unique_marker() {
+        let t = unique("fresh");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(Arc::clone(&b), &t);
+        let other = applier(Arc::clone(&b), "rk_r4own_other");
+        assert!(a.owner_marker().starts_with(OWNER_MARKER_PREFIX.as_bytes()));
+        assert_ne!(a.owner_marker(), other.owner_marker(), "per-instance");
+        a.bootstrap().unwrap();
+        assert!(a.owns_programmed_table());
+        let first = b
+            .history()
+            .first()
+            .unwrap()
+            .transaction
+            .ops
+            .first()
+            .cloned();
+        assert!(
+            matches!(&first, Some(NftOp::CreateTableExclusive { name, owner, .. })
+                if *name == t && owner.as_slice() == a.owner_marker()),
+            "{first:?}"
+        );
+        assert_eq!(
+            live(&b, &t),
+            TableOwnerProbe::Present {
+                userdata: Some(a.owner_marker().to_vec())
+            }
+        );
+        let n = b.batch_count();
+        a.bootstrap().unwrap();
+        assert!(
+            b.history().iter().skip(n).all(|r| !r
+                .transaction
+                .ops
+                .iter()
+                .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))),
+            "an owned table is never re-created exclusively"
+        );
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_some());
+        assert_eq!(live(&b, &t), TableOwnerProbe::Absent);
+    }
+
+    /// (a) The first (exclusive-create) batch is ambiguous but DID commit:
+    /// the live table carries our exact marker, so the applier owns it and
+    /// teardown deletes it.
+    #[test]
+    fn ambiguous_first_batch_with_our_marker_is_owned_and_deleted() {
+        let t = unique("amb_ours");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(Arc::clone(&b), &t);
+        b.ambiguous_after_next_commits(1);
+        let err = a.bootstrap().unwrap_err();
+        assert!(err.is_ambiguous_commit(), "{err}");
+        assert!(
+            a.owns_programmed_table(),
+            "marker verified on the live table"
+        );
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_some());
+        assert_eq!(live(&b, &t), TableOwnerProbe::Absent, "deleted");
+    }
+
+    /// Commits nothing on its first batch: instead a foreign same-named
+    /// table (`marker`) appears, and the batch reports `AmbiguousCommit`.
+    struct ForeignRaceBackend {
+        inner: Arc<FakeNftBackend>,
+        table: String,
+        marker: Option<Vec<u8>>,
+        fired: AtomicBool,
+    }
+
+    impl NftBackend for ForeignRaceBackend {
+        fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                self.inner
+                    .seed_foreign_table(NFPROTO_INET, &self.table, self.marker.clone());
+                return Err(NftError::new(
+                    NftErrorKind::AmbiguousCommit,
+                    "race",
+                    "lost ACK; a foreign table won the create",
+                ));
+            }
+            self.inner.apply_transaction(txn)
+        }
+        fn get_genid(&self) -> Result<u32, NftError> {
+            self.inner.get_genid()
+        }
+        fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
+            self.inner.list_table_objects(table)
+        }
+        fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
+    }
+
+    /// (b) The first batch is ambiguous and the live table carries NO
+    /// marker or ANOTHER instance's marker: never owned, never deleted —
+    /// neither by `teardown_owned` nor after later syncs programmed into it.
+    #[test]
+    fn ambiguous_first_batch_without_our_marker_is_never_owned_or_deleted() {
+        for (tag, marker) in [
+            ("none", None),
+            (
+                "other",
+                Some(format!("{OWNER_MARKER_PREFIX}someone-else").into_bytes()),
+            ),
+        ] {
+            let t = unique(tag);
+            let inner = Arc::new(FakeNftBackend::new());
+            let b = ForeignRaceBackend {
+                inner: Arc::clone(&inner),
+                table: t.clone(),
+                marker: marker.clone(),
+                fired: AtomicBool::new(false),
+            };
+            let mut a = applier(b, &t);
+            let err = a.bootstrap().unwrap_err();
+            assert!(err.is_ambiguous_commit(), "{err}");
+            assert!(!a.owns_programmed_table(), "{tag}: foreign table claimed");
+            // A later full sync programs into the existing table idempotently
+            // (never `NLM_F_EXCL`) and still does not own it.
+            a.bootstrap().unwrap();
+            assert!(!a.owns_programmed_table(), "{tag}");
+            let own = TableOwnership::acquire(&t).unwrap();
+            assert!(a.teardown_owned(&own).unwrap().is_none(), "{tag}");
+            assert_eq!(
+                live(&inner, &t),
+                TableOwnerProbe::Present {
+                    userdata: marker.clone()
+                },
+                "{tag}: foreign table survives with its marker"
+            );
+        }
+    }
+
+    /// A pre-existing foreign table (no marker) is programmed idempotently,
+    /// even across an ambiguous batch, and is never deleted by teardown.
+    #[test]
+    fn preexisting_foreign_table_is_never_owned() {
+        let t = unique("pre");
+        let b = Arc::new(FakeNftBackend::new());
+        b.seed_foreign_table(NFPROTO_INET, &t, None);
+        let mut a = applier(Arc::clone(&b), &t);
+        b.ambiguous_after_next_commits(1);
+        assert!(a.bootstrap().unwrap_err().is_ambiguous_commit());
+        assert!(!a.owns_programmed_table());
+        assert!(b.history().iter().all(|r| {
+            !r.transaction
+                .ops
+                .iter()
+                .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
+        }));
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_none());
+        assert_eq!(live(&b, &t), TableOwnerProbe::Present { userdata: None });
+    }
+}
