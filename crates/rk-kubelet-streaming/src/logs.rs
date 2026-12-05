@@ -204,6 +204,23 @@ impl Timestamp {
             .checked_sub(tz_offset_secs)?;
         Some(Self { secs, nanos })
     }
+
+    /// Format as upstream Kubernetes `RFC3339NanoFixed` UTC
+    /// (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`, always 9 zero-padded fractional digits).
+    pub fn write_rfc3339_nano_utc(self, out: &mut Vec<u8>) {
+        use std::io::Write as _;
+        let days = self.secs.div_euclid(86_400);
+        let sod = u32::try_from(self.secs.rem_euclid(86_400)).unwrap_or(0);
+        let (year, month, day) = civil_from_days(days);
+        let hour = sod / 3600;
+        let minute = (sod % 3600) / 60;
+        let second = sod % 60;
+        let nanos = self.nanos.min(999_999_999);
+        drop(write!(
+            out,
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z"
+        ));
+    }
 }
 
 fn parse_u32(digits: &[u8]) -> Option<u32> {
@@ -249,6 +266,25 @@ const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// Howard Hinnant's `civil_from_days`: inverse of [`days_from_civil`].
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        year,
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
 }
 
 /// Parsed query options for `/containerLogs/{namespace}/{pod}/{container}`.
@@ -491,18 +527,18 @@ pub struct LogicalLine {
 
 impl LogicalLine {
     fn format_bytes(&self, include_timestamps: bool) -> Bytes {
-        let prefix = if include_timestamps && self.emit_timestamp {
-            self.timestamp.as_ref().map(|(_, r)| r.as_bytes())
+        let ts = if include_timestamps && self.emit_timestamp {
+            self.timestamp.as_ref().map(|(t, _)| *t)
         } else {
             None
         };
         let mut out = Vec::with_capacity(
             self.payload.len()
                 + usize::from(self.trailing_newline)
-                + prefix.map_or(0, |p| p.len() + 1),
+                + if ts.is_some() { 31 } else { 0 },
         );
-        if let Some(raw_ts) = prefix {
-            out.extend_from_slice(raw_ts);
+        if let Some(t) = ts {
+            t.write_rfc3339_nano_utc(&mut out);
             out.push(b' ');
         }
         out.extend_from_slice(&self.payload);
@@ -1908,7 +1944,41 @@ mod tests {
         }
         assert_eq!(
             rendered,
-            b"2026-01-01T00:00:01Z 0123456789abcdefXYZ!@#$%^&*()_+END\n"
+            b"2026-01-01T00:00:01.000000000Z 0123456789abcdefXYZ!@#$%^&*()_+END\n"
+        );
+    }
+
+    #[test]
+    fn timestamps_format_matches_upstream_rfc3339_nano_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("0.log");
+        std::fs::write(
+            &log_path,
+            concat!(
+                "2026-01-01T00:00:01Z stdout F zero-frac\n",
+                "2026-01-01T00:00:02.5Z stdout F short-frac\n",
+                "2024-02-29T23:59:59.000000042Z stdout F leap-day\n",
+                "2026-03-01T14:34:56.123456+02:00 stdout F tz-offset\n",
+                "2026-03-01T12:34:56.123456789Z stdout F full-nano\n",
+            ),
+        )
+        .unwrap();
+        let target =
+            ConfinedLogTarget::new(dir.path().to_path_buf(), Vec::new(), "0.log".into()).unwrap();
+        let opts = LogOptions {
+            timestamps: true,
+            ..LogOptions::default()
+        };
+        let got = read_log_snapshot(target, opts, Timestamp::now()).unwrap();
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            concat!(
+                "2026-01-01T00:00:01.000000000Z zero-frac\n",
+                "2026-01-01T00:00:02.500000000Z short-frac\n",
+                "2024-02-29T23:59:59.000000042Z leap-day\n",
+                "2026-03-01T12:34:56.123456000Z tz-offset\n",
+                "2026-03-01T12:34:56.123456789Z full-nano\n",
+            )
         );
     }
 
