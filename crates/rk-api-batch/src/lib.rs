@@ -6,6 +6,10 @@
 //! * Every primary-version generated type is re-exported at the crate root; each
 //!   served kind carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and
 //!   `type_meta()`.
+//! * [`defaults`]: the upstream `SetDefaults_Job` port (idempotent).
+//! * [`validation`]: upstream `ValidateJobCreate` / `ValidateJobUpdate` /
+//!   `ValidateJobUpdateStatus` ports plus the Job strategy's selector
+//!   generation, returning `rk_api_meta::validation::ErrorList`.
 //!
 //! Zero async, zero I/O, zero `unsafe`.
 
@@ -21,6 +25,8 @@
     )
 )]
 
+pub mod defaults;
+pub mod validation;
 #[rustfmt::skip]
 #[allow(
     clippy::cast_possible_truncation,

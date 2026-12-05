@@ -1,6 +1,6 @@
 [package]
 name = "rk-api-node"
-description = "Tier 0: generated node.k8s.io/v1 API types and descriptor tables (zero async, zero I/O)."
+description = "Tier 0: generated node.k8s.io/v1 API types and descriptor tables plus upstream-exact RuntimeClass validation (zero async, zero I/O)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -3313,7 +3313,7 @@ mod tests {
                 "/api/v1/namespaces/{namespace}/pods": { "get": { "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.core.v1.PodList" } } }, "parameters": [{ "$ref": "#/parameters/limit-1NfNmdNH" }] } },
                 "/api/v1/namespaces/{namespace}/pods/{name}/log": { "get": { "responses": {} } },
                 "/api/v1/componentstatuses": { "get": { "responses": {} } },
-                "/apis/batch/v1/jobs": { "get": { "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.batch.v1.JobList" } } } } },
+                "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas": { "get": { "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.flowcontrol.v1.FlowSchemaList" } } } } },
                 "/apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale": { "get": { "responses": {} } },
                 "/logs/": { "get": { "responses": {} } }
             },
@@ -3324,11 +3324,11 @@ mod tests {
             "definitions": {
                 "io.k8s.api.core.v1.PodList": { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.core.v1.Pod" } } } },
                 "io.k8s.api.core.v1.Pod": { "type": "object", "x-kubernetes-group-version-kind": [{ "group": "", "kind": "Pod", "version": "v1" }] },
-                "io.k8s.api.batch.v1.JobList": { "type": "object" },
-                "io.k8s.api.batch.v1.Job": { "type": "object", "x-kubernetes-group-version-kind": [{ "group": "batch", "kind": "Job", "version": "v1" }] },
+                "io.k8s.api.flowcontrol.v1.FlowSchemaList": { "type": "object" },
+                "io.k8s.api.flowcontrol.v1.FlowSchema": { "type": "object", "x-kubernetes-group-version-kind": [{ "group": "flowcontrol.apiserver.k8s.io", "kind": "FlowSchema", "version": "v1" }] },
                 "io.k8s.apimachinery.pkg.apis.meta.v1.DeleteOptions": { "type": "object", "x-kubernetes-group-version-kind": [
                     { "group": "", "kind": "DeleteOptions", "version": "v1" },
-                    { "group": "batch", "kind": "DeleteOptions", "version": "v1" }
+                    { "group": "flowcontrol.apiserver.k8s.io", "kind": "DeleteOptions", "version": "v1" }
                 ] }
             }
         })
@@ -3388,7 +3388,7 @@ mod tests {
         for gone in [
             "/api/v1/namespaces/{namespace}/pods/{name}/log",
             "/api/v1/componentstatuses",
-            "/apis/batch/v1/jobs",
+            "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas",
             "/logs/",
         ] {
             assert!(!paths.contains_key(gone), "{gone}");
@@ -3396,8 +3396,8 @@ mod tests {
         let defs = p["definitions"].as_object().unwrap();
         assert!(defs.contains_key("io.k8s.api.core.v1.Pod"));
         assert!(defs.contains_key("io.k8s.api.core.v1.PodList"));
-        assert!(!defs.contains_key("io.k8s.api.batch.v1.Job"));
-        assert!(!defs.contains_key("io.k8s.api.batch.v1.JobList"));
+        assert!(!defs.contains_key("io.k8s.api.flowcontrol.v1.FlowSchema"));
+        assert!(!defs.contains_key("io.k8s.api.flowcontrol.v1.FlowSchemaList"));
         assert_eq!(
             defs["io.k8s.apimachinery.pkg.apis.meta.v1.DeleteOptions"][GVK_EXT],
             json!([{ "group": "", "kind": "DeleteOptions", "version": "v1" }])
@@ -3481,7 +3481,7 @@ mod tests {
             ("/api/v1/namespaces/{namespace}/pods/{name}/binding", true),
             ("/api/v1/namespaces/{namespace}/pods/{name}/exec", false),
             ("/apis/apps/", true),
-            ("/apis/batch/", false),
+            ("/apis/flowcontrol.apiserver.k8s.io/", false),
             ("/apis/apps/v1beta1/", false),
             ("/version/", true),
             ("/.well-known/openid-configuration/", false),

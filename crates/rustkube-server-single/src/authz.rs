@@ -204,13 +204,20 @@ pub const KEY_RBAC_MIGRATION_MARKER: &[u8] =
 /// `system:rk-controller-manager` were granted once. Present ⇒ never granted
 /// again, so an admin who later deletes or narrows them keeps that decision.
 pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
-/// Migration marker (current): on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
+/// Migration marker: on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
 /// an **exact** `127db85` R1 controller-manager `ClusterRole` was upgraded in
 /// place (`resourceVersion`-guarded). A fresh marker because `12500f7` already
 /// wrote `v3-controller-manager` *without* that upgrade, so an R1 -> `12500f7`
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
+/// Migration marker (current): on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
+/// an **exact** v4 controller-manager `ClusterRole`
+/// ([`controller_manager_cluster_role_v4`]) was upgraded in place to the
+/// role that also covers the Job controller (`batch` `jobs/status`), which
+/// the server runs since `batch/v1` Jobs are served. Administrator deletions
+/// and customisations are preserved, as before.
+pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -509,17 +516,18 @@ pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
 /// default-ServiceAccount controller is the single owner of `default`
 /// ServiceAccounts (it applies `--no-automount-default-sa-token`
 /// consistently; two racing creators would not).
-pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
     rk_controller_manager::ControllerName::ReplicaSet,
     rk_controller_manager::ControllerName::Deployment,
     rk_controller_manager::ControllerName::EndpointSlice,
     rk_controller_manager::ControllerName::Namespace,
     rk_controller_manager::ControllerName::RootCaPublisher,
     rk_controller_manager::ControllerName::GarbageCollector,
+    rk_controller_manager::ControllerName::Job,
 ];
 
 /// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
-/// (the only `create` grants): ReplicaSet → pods, Deployment → replicasets,
+/// (the only `create` grants): ReplicaSet / Job → pods, Deployment → replicasets,
 /// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
 /// configmaps, every controller → events.
 pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
@@ -533,6 +541,17 @@ pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
 
 /// Status / finalize subresources [`CORE_CONTROLLERS`] write.
 pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
+    ("", "namespaces/finalize"),
+    ("", "namespaces/status"),
+    ("apps", "deployments/status"),
+    ("apps", "replicasets/status"),
+    ("batch", "jobs/status"),
+];
+
+/// [`CONTROLLER_MANAGER_SUBRESOURCES`] of the v4 role (before the Job
+/// controller ran in the server): frozen, see
+/// [`controller_manager_cluster_role_v4`].
+const CONTROLLER_MANAGER_SUBRESOURCES_V4: &[(&str, &str)] = &[
     ("", "namespaces/finalize"),
     ("", "namespaces/status"),
     ("apps", "deployments/status"),
@@ -559,8 +578,27 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   (namespace cleanup); cluster-scoped RBAC stays read-only.
 /// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
 ///   cluster-wide `create` on jobs, networkpolicies, ...).
+/// * **Job** creates and deletes pods (covered above) and writes
+///   `jobs/status`.
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
+    derive_controller_manager_cluster_role(CONTROLLER_MANAGER_SUBRESOURCES)
+}
+
+/// The **exact** `ClusterRole/system:rk-controller-manager` every server
+/// from the least-privilege rewrite up to the one that started the Job
+/// controller created (migration marker
+/// [`MIGRATION_V4_CONTROLLER_MANAGER`]): the current role without the
+/// `batch` `jobs/status` grant. Kept only so the one-time v5 migration can
+/// recognise an untouched v4 role (rules equal **exactly**) and replace it
+/// in place; any other rule set is an administrator's decision and is
+/// preserved.
+#[must_use]
+pub fn controller_manager_cluster_role_v4() -> ClusterRole {
+    derive_controller_manager_cluster_role(CONTROLLER_MANAGER_SUBRESOURCES_V4)
+}
+
+fn derive_controller_manager_cluster_role(subresources: &[(&str, &str)]) -> ClusterRole {
     const RBAC: &str = "rbac.authorization.k8s.io";
     let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     let mut rbac_ns = Vec::new();
@@ -628,7 +666,7 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
         rules.push(rule(&["create"], g, rs));
     }
     let mut subs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &(g, r) in CONTROLLER_MANAGER_SUBRESOURCES {
+    for &(g, r) in subresources {
         subs.entry(g).or_default().push(r);
     }
     for (g, rs) in subs {
@@ -958,6 +996,13 @@ impl BootstrapPhaseAuthorizer {
             // restart: exactly `default/kubernetes`, never a collection.
             ("discovery.k8s.io", "endpointslices", "delete") => {
                 attrs.request.namespace == "default" && res.name == "kubernetes"
+            }
+            // The two system PriorityClasses (created when absent).
+            ("scheduling.k8s.io", "priorityclasses", "create") => {
+                res.name.is_empty()
+                    || rk_api_scheduling::validation::SYSTEM_PRIORITY_CLASSES
+                        .iter()
+                        .any(|(n, _)| *n == res.name)
             }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (

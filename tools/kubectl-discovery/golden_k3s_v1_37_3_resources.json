@@ -1,6 +1,6 @@
 {
   "kubernetesVersion": "v1.37.3",
-  "source": "Independent frozen K3s v1.37.3 / upstream Kubernetes v1.37.3 per-version /apis/{group}/{version} APIResourceList metadata for the 8 Phase-1 served groups beyond core v1 (api-resources-core / raw-api-v1-resources) and apps/v1 (raw-apis-apps-v1).",
+  "source": "Independent frozen K3s v1.37.3 / upstream Kubernetes v1.37.3 per-version /apis/{group}/{version} APIResourceList metadata for the 12 served groups beyond core v1 (api-resources-core / raw-api-v1-resources) and apps/v1 (raw-apis-apps-v1).",
   "groupVersions": {
     "autoscaling/v1": {
       "kind": "APIResourceList",
@@ -34,6 +34,167 @@
           "singularName": "",
           "namespaced": true,
           "kind": "HorizontalPodAutoscaler",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    "batch/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "batch/v1",
+      "resources": [
+        {
+          "name": "cronjobs",
+          "singularName": "cronjob",
+          "namespaced": true,
+          "kind": "CronJob",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "cj"
+          ],
+          "categories": [
+            "all"
+          ]
+        },
+        {
+          "name": "cronjobs/status",
+          "singularName": "",
+          "namespaced": true,
+          "kind": "CronJob",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "jobs",
+          "singularName": "job",
+          "namespaced": true,
+          "kind": "Job",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "categories": [
+            "all"
+          ]
+        },
+        {
+          "name": "jobs/status",
+          "singularName": "",
+          "namespaced": true,
+          "kind": "Job",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    "certificates.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "certificates.k8s.io/v1",
+      "resources": [
+        {
+          "name": "certificatesigningrequests",
+          "singularName": "certificatesigningrequest",
+          "namespaced": false,
+          "kind": "CertificateSigningRequest",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "csr"
+          ]
+        },
+        {
+          "name": "certificatesigningrequests/approval",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "CertificateSigningRequest",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "certificatesigningrequests/status",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "CertificateSigningRequest",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "clustertrustbundles",
+          "singularName": "clustertrustbundle",
+          "namespaced": false,
+          "kind": "ClusterTrustBundle",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "podcertificaterequests",
+          "singularName": "podcertificaterequest",
+          "namespaced": true,
+          "kind": "PodCertificateRequest",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "podcertificaterequests/status",
+          "singularName": "",
+          "namespaced": true,
+          "kind": "PodCertificateRequest",
           "verbs": [
             "get",
             "patch",
@@ -232,6 +393,29 @@
         }
       ]
     },
+    "node.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "node.k8s.io/v1",
+      "resources": [
+        {
+          "name": "runtimeclasses",
+          "singularName": "runtimeclass",
+          "namespaced": false,
+          "kind": "RuntimeClass",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        }
+      ]
+    },
     "policy/v1": {
       "kind": "APIResourceList",
       "apiVersion": "v1",
@@ -362,6 +546,137 @@
           ],
           "shortNames": [
             "pc"
+          ]
+        }
+      ]
+    },
+    "storage.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "storage.k8s.io/v1",
+      "resources": [
+        {
+          "name": "csidrivers",
+          "singularName": "csidriver",
+          "namespaced": false,
+          "kind": "CSIDriver",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "csinodes",
+          "singularName": "csinode",
+          "namespaced": false,
+          "kind": "CSINode",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "csinodes/status",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "CSINode",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "csistoragecapacities",
+          "singularName": "csistoragecapacity",
+          "namespaced": true,
+          "kind": "CSIStorageCapacity",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "storageclasses",
+          "singularName": "storageclass",
+          "namespaced": false,
+          "kind": "StorageClass",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "sc"
+          ]
+        },
+        {
+          "name": "volumeattachments",
+          "singularName": "volumeattachment",
+          "namespaced": false,
+          "kind": "VolumeAttachment",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "volumeattachments/status",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "VolumeAttachment",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "volumeattributesclasses",
+          "singularName": "volumeattributesclass",
+          "namespaced": false,
+          "kind": "VolumeAttributesClass",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "vac"
           ]
         }
       ]

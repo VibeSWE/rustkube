@@ -62,6 +62,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Server
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
+mod served_surface;
+
 macro_rules! test_obj {
     ($name:ident, $inner:ty, $group:expr, $version:expr, $resource:expr, $kind:expr, $ns:expr) => {
         #[derive(Clone, Debug, Default)]
@@ -285,6 +287,29 @@ async fn raw_https_request(
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
+/// Like [`raw_https_request`], sending `body`.
+async fn raw_https_request_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+    body: Bytes,
+) -> Result<(u16, String), String> {
+    let (status, _headers, body) = raw_https_exchange_body(
+        addr,
+        method,
+        path,
+        ca_pem,
+        client_cert_pem,
+        extra_headers,
+        body,
+    )
+    .await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
 /// Like [`raw_https_request`], returning the response headers and raw body bytes.
 async fn raw_https_exchange(
     addr: SocketAddr,
@@ -293,6 +318,28 @@ async fn raw_https_exchange(
     ca_pem: &str,
     client_cert_pem: Option<(&str, &str)>,
     extra_headers: &[(&str, &str)],
+) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
+    raw_https_exchange_body(
+        addr,
+        method,
+        path,
+        ca_pem,
+        client_cert_pem,
+        extra_headers,
+        Bytes::new(),
+    )
+    .await
+}
+
+/// [`raw_https_exchange`] with a request body.
+async fn raw_https_exchange_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+    body: Bytes,
 ) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
     let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
     let mut roots = rustls::RootCertStore::empty();
@@ -348,7 +395,7 @@ async fn raw_https_exchange(
         req_b = req_b.header(*k, *v);
     }
     let req = req_b
-        .body(Empty::<Bytes>::new())
+        .body(http_body_util::Full::new(body))
         .map_err(|e| e.to_string())?;
     let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
@@ -7007,7 +7054,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     pre_upgrade_marker: &'static [u8],
 ) {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -7017,7 +7064,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     };
     let upgraded = (
         Some(MARKER_V3_COMPLETE.to_vec()),
-        Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
     );
 
     // 1. Fresh boot: full bootstrap creates both, records the migration and
@@ -7079,7 +7126,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
 async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
         controller_manager_cluster_role, controller_manager_cluster_role_r1,
     };
     let dir = TempDir::new().unwrap();
@@ -7147,7 +7194,7 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
             .unwrap();
         assert_eq!(
             m.map(|e| e.value.to_vec()),
-            Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+            Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
             "{what}"
         );
         h.shutdown().await.unwrap();
@@ -7157,6 +7204,112 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
         let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
         assert_eq!(get_role(remote).await.0.rules, want, "{what} after restart");
         h.shutdown().await.unwrap();
+    }
+}
+
+/// served-surface: a store written by a server from before the Job
+/// controller ran in the shipped server carries the `v4-controller-manager`
+/// marker and the **exact** v4 `system:rk-controller-manager` role (no
+/// `batch` `jobs/status`). The upgrade boot replaces its rules in place and
+/// records the v5 marker; a role an administrator customised is preserved
+/// untouched (the marker is still written), and later restarts never touch
+/// either again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_surface_v4_controller_manager_role_gains_jobs_status_custom_role_preserved() {
+    use rk_api_rbac::PolicyRule;
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        controller_manager_cluster_role_v4,
+    };
+    let grants_jobs_status = |rules: &Option<Vec<PolicyRule>>| {
+        rules.iter().flatten().any(|r| {
+            r.api_groups.iter().any(|g| g == "batch")
+                && r.resources.iter().any(|x| x == "jobs/status")
+        })
+    };
+    let v4 = controller_manager_cluster_role_v4();
+    let current = controller_manager_cluster_role();
+    assert!(!grants_jobs_status(&v4.rules), "the frozen v4 role");
+    assert!(grants_jobs_status(&current.rules), "the current role");
+    // The v4 role is the current one minus exactly that grant.
+    let without_jobs_status: Vec<PolicyRule> = current
+        .rules
+        .clone()
+        .unwrap()
+        .into_iter()
+        .filter(|r| !r.resources.iter().any(|x| x == "jobs/status"))
+        .collect();
+    assert_eq!(v4.rules.as_deref(), Some(without_jobs_status.as_slice()));
+
+    let mut custom_rules = v4.rules.clone().unwrap();
+    custom_rules.push(PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["widgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    });
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let get_role = |remote: RemoteClient| async move {
+        remote
+            .get_typed::<CrObj>(
+                &RequestContext::new(Identity::apiserver()),
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap()
+    };
+    for (rules, want, what) in [
+        (v4.rules.clone(), current.rules.clone(), "exact v4 role"),
+        (
+            Some(custom_rules.clone()),
+            Some(custom_rules.clone()),
+            "customised role",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        // Make the store look like a v4 cluster.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let mut role = get_role(remote.clone()).await;
+        role.0.rules = rules;
+        remote
+            .update_typed(&admin_ctx, &role, &UpdateOptions::default())
+            .await
+            .unwrap();
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V4_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        for boot in ["upgrade boot", "restart after the v5 marker"] {
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            assert_eq!(get_role(remote).await.0.rules, want, "{what}: {boot}");
+            let (m, _) = h
+                .store()
+                .get(KEY_RBAC_MIGRATION_MARKER, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                m.map(|e| e.value.to_vec()),
+                Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
+                "{what}: {boot}"
+            );
+            h.shutdown().await.unwrap();
+        }
     }
 }
 
@@ -7171,7 +7324,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
-        MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
         controller_manager_cluster_role_r1,
     };
     #[derive(Clone, Copy, Debug)]
@@ -7293,7 +7446,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
                 .unwrap();
             assert_eq!(
                 m.map(|e| e.value.to_vec()),
-                Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+                Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
                 "{prior:?} after {boot}"
             );
             h.shutdown().await.unwrap();

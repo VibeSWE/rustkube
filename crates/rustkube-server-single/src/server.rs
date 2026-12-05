@@ -354,10 +354,14 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
+        // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
+        // resources they declare are served by the external pipeline only
+        // (bootstrap never touches them).
         let pipeline = Arc::new(
             new_pipeline(&store, audited_authz)
                 .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer)),
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds(),
         );
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
@@ -453,6 +457,12 @@ impl SingleNodeServer {
             shutdown_store(store).await;
             return Err(e);
         }
+
+        // Reload persisted CRDs (and resume interrupted CRD finalizations)
+        // before any HTTPS accept. A failure does not abort startup: custom
+        // resources and discovery answer `503` and the load is retried by
+        // the next request, while built-in resources stay served.
+        let _retried_lazily = pipeline.load_crds().await;
 
         // Refresh SnapshotStore atomically from storage at ONE single consistent revision
         // so persisted RBAC (including restrictions and deletions) is 100% authoritative.
