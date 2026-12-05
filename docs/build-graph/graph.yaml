@@ -1708,7 +1708,7 @@
   title: Core kubectl matrix green on v1.36/v1.37/v1.38
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-discovery
   - test-kubectl-crud
