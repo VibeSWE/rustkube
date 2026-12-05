@@ -3,7 +3,7 @@
   title: Back up K3s etcd, join token and server TLS dir off-cluster
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: Scheduled `k3s etcd-snapshot` plus a copy of /var/lib/rancher/k3s/server/{tls,token} stored off the three mini PCs.
@@ -18,12 +18,17 @@
   - neon
   - astra
   notes: Hard gate for anything that touches live K3s hardware or config (spikes with I/O stress, foreign node join, controller swap).
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 17:34 CST: on-demand k3s etcd-snapshot taken before rustkube work (22.6 MB, sha256 recorded off-repo)'
+  - 'GPG AES-256 archive (snapshot + TLS + token) stored off-cluster in encrypted off-site storage (checksum verify: 0 diffs) + local copy'
+  - 'All 3 servers configured with etcd-snapshot-schedule-cron "17 */6 * * *" retention 28; first scheduled run fired 18:17 on all 3; rolling restarts Ready <10s, etcd readyz ok, 0 pod restarts'
 - id: ops-k3s-restore-drill
   kind: ops
   title: Prove the K3s backup restores
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on:
   - ops-k3s-etcd-backup
   soft_after: []
@@ -39,6 +44,11 @@
   - fable
   - astra
   notes: Not in the roadmap. An untested backup is not a rollback point; this gates every write-capable interop step.
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 18:31 CST: downloaded archive from off-site storage, verified sha256, decrypted inside egress-blocked Lima VM (nftables drop verified blocking internet/tailnet/DNS), restored via --cluster-reset --cluster-reset-restore-path (~3 min end-to-end; gotcha: pass --token not --token-file)'
+  - 'Object counts restored vs live: CRDs 28/28, Services 43/43, Namespaces 28/28, Deployments 49/49, StatefulSets 17/17, DaemonSets 4/4, ConfigMaps 63/63, Secrets 89/89, PVCs 26/26, PVs 26/26, Ingresses 10/10, CRs 38/39 (delta: post-backup K3s ETCDSnapshotFile)'
+  - 'Secrets-free runbook kept off-repo alongside the backup (documents local-path/SeaweedFS & external state exclusion); drill VM destroyed afterwards'
 - id: tool-baseline-harness
   kind: tooling
   title: Re-runnable K3s/RustKube measurement harness
@@ -92,7 +102,7 @@
   title: Export real-object corpus and API usage census from K3s
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on:
   - ops-k3s-etcd-backup
   soft_after: []
@@ -109,12 +119,17 @@
   - astra
   notes: Read-only. Drives codec tests and tells us which API surface the real workloads actually use, so build order follows usage not the doc
     outline.
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 18:44 CST (read-only): exported 32 group-versions, 99 listable GVRs, 1,565 objects (48 MB) — JSON 99/99 GVRs, Protobuf 67/67 built-in GVRs (32 CRD GVRs 406 expected), discovery (legacy + v2), OpenAPI v2 + v3, raw /metrics from 3 apiservers, gvr-index.json, SHA256SUMS'
+  - 'census.md ranks 258 apiserver_request_total series (31,734 reqs across 3 servers; post-17:57 restart window, will refresh with 24h baseline; no UA/CT labels without audit logging)'
+  - 'SECRETS RULE: raw corpus stays local/rk-test-node only (never committed or copied to gboat); sandbox/CI uses the redacted corpus copy via RK_K3S_CORPUS env var'
 - id: ops-test-node-provision
   kind: ops
   title: Provision dedicated test node (4th host or KVM guest)
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: A Linux >= 6.15 btrfs+LUKS Tailscale machine that is not a K3s server and can be wiped at will.
@@ -128,6 +143,10 @@
   - fable
   notes: All three mini PCs are K3s etcd voters; never demote one to get a test node. A KVM guest on a mini PC is acceptable for everything except
     the NVMe spike.
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 18:45 CST: Lima/QEMU guest rk-test-node on a homelab host (Fedora 44, kernel 6.19.10, cgroup2fs, btrfs root, 4 vCPU / 8 GiB / 60 GiB, host LUKS root, no host mounts, not a K3s node)'
+  - 'Reachable over the private tailnet; scripted re-image (~3-4 min); shell via limactl shell rk-test-node'
 - id: workspace-ci-guardrails
   kind: tooling
   title: 4-tier workspace skeleton, dep-lint, CI tiers, empty ledger
