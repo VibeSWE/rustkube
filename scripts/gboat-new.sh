@@ -11,7 +11,7 @@ GBOAT_TYPE="${GBOAT_TYPE:-large}"
 GBOAT_TTL="${GBOAT_TTL:-1200}"
 GBOAT_NAME="${GBOAT_NAME:-}"
 GBOAT_WAIT_TIMEOUT="${GBOAT_WAIT_TIMEOUT:-300}"
-GBOAT_SNAPSHOTS="${GBOAT_SNAPSHOTS:-rustkube-dev-v10-a rustkube-dev-v10-b rustkube-dev-v10-c rustkube-dev-v10-d rustkube-dev-v10-e rustkube-dev-v10-f rustkube-dev-v10-g}"
+GBOAT_SNAPSHOTS="${GBOAT_SNAPSHOTS:-rustkube-dev-v10-a rustkube-dev-v10-b rustkube-dev-v10-c rustkube-dev-v10-d rustkube-dev-v10-e rustkube-dev-v10-f rustkube-dev-v10-g rustkube-dev-v10-h}"
 GBOAT_NO_FALLBACK="${GBOAT_NO_FALLBACK:-0}"
 EXPLICIT_FROM=""
 
