@@ -33,6 +33,18 @@
 //!   [`storage::AttachDetachController`] (CSI `VolumeAttachment`s, safe
 //!   detach, `volumesAttached`, CSINode limits), sharing `rk-volume-binding`
 //!   with the scheduler's `VolumeBinding` plugin.
+//! * **[`workloads`] (Phase 2, on by default):**
+//!   [`workloads::DaemonSetController`] (selector / affinity / taint
+//!   placement, RollingUpdate `maxSurge`/`maxUnavailable`, OnDelete),
+//!   [`workloads::StatefulSetController`] (OrderedReady / Parallel,
+//!   stable identity, claim templates + retention policy, partitioned
+//!   RollingUpdate, OnDelete), [`workloads::JobController`] (NonIndexed /
+//!   Indexed, backoff, pod failure policy, suspend, deadline, TTL after
+//!   finished), [`workloads::DisruptionController`] (PodDisruptionBudget
+//!   status) and [`workloads::NodeLifecycleController`] (grace periods,
+//!   condition taints, zone-rate-limited NoExecute tainting, taint
+//!   eviction), all sharing `ControllerRevision` history and a
+//!   [`workloads::DeadlineTimer`] on the injected runtime clock.
 //! * **[`manager::ControllerManager`]:** unified runner with shared
 //!   informers, optional fenced leader election, per-controller graceful
 //!   shutdown, and `--dry-run`.
@@ -63,6 +75,7 @@ pub mod serviceaccount;
 pub mod sink;
 pub mod storage;
 pub mod util;
+pub mod workloads;
 
 pub use deployment::DeploymentController;
 pub use endpointslice::EndpointSliceController;

@@ -8,15 +8,18 @@
 
 use core::ops::{Deref, DerefMut};
 
-use rk_api_apps::{Deployment, ReplicaSet};
+use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use rk_api_autoscaling::Scale;
+use rk_api_batch::Job;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret,
-    Service, ServiceAccount,
+    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    ReplicationController, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
+use rk_api_policy::PodDisruptionBudget;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
@@ -123,6 +126,63 @@ api_kind!(
     "apps/v1",
     "Deployment",
     "deployments",
+    true
+);
+api_kind!(
+    StatefulSet,
+    "apps",
+    "v1",
+    "apps/v1",
+    "StatefulSet",
+    "statefulsets",
+    true
+);
+api_kind!(
+    DaemonSet,
+    "apps",
+    "v1",
+    "apps/v1",
+    "DaemonSet",
+    "daemonsets",
+    true
+);
+api_kind!(
+    ControllerRevision,
+    "apps",
+    "v1",
+    "apps/v1",
+    "ControllerRevision",
+    "controllerrevisions",
+    true
+);
+api_kind!(Job, "batch", "v1", "batch/v1", "Job", "jobs", true);
+api_kind!(
+    ReplicationController,
+    "",
+    "v1",
+    "v1",
+    "ReplicationController",
+    "replicationcontrollers",
+    true
+);
+// The `/scale` subresource body of any scalable kind (generic PDB scale
+// lookup); its served resource is the parent's.
+api_kind!(
+    Scale,
+    "autoscaling",
+    "v1",
+    "autoscaling/v1",
+    "Scale",
+    "scale",
+    true
+);
+api_kind!(
+    PodDisruptionBudget,
+    "policy",
+    "v1",
+    "policy/v1",
+    "PodDisruptionBudget",
+    "poddisruptionbudgets",
     true
 );
 api_kind!(

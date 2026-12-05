@@ -1,6 +1,6 @@
 [package]
 name = "rk-controller-manager"
-description = "Tier 2: kube-controller-manager core controllers (Deployment, ReplicaSet, EndpointSlice, Namespace, ServiceAccount, root-CA publisher, cycle-safe GC) plus the Track 09 storage controllers (PV/PVC binder, PVC/PV protection, attach/detach) over shared informers with fenced leader election and dry-run writes."
+description = "Tier 2: kube-controller-manager core controllers (Deployment, ReplicaSet, EndpointSlice, Namespace, ServiceAccount, root-CA publisher, cycle-safe GC), the workload controllers (StatefulSet, DaemonSet, Job, Disruption, NodeLifecycle + taint eviction), and the Track 09 storage controllers (PV/PVC binder, PVC/PV protection, attach/detach) over shared informers with fenced leader election and dry-run writes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,13 @@ publish.workspace = true
 # `cargo xtask dep-lint`), zero HTTP/TLS crates.
 [dependencies]
 rk-api-apps.workspace = true
+rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
 rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-discovery.workspace = true
 rk-api-meta.workspace = true
+rk-api-policy.workspace = true
 rk-api-storage.workspace = true
 rk-client-api.workspace = true
 rk-controller-runtime.workspace = true

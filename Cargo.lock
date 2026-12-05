@@ -1793,10 +1793,13 @@ version = "0.0.1"
 dependencies = [
  "rk-admission",
  "rk-api-apps",
+ "rk-api-autoscaling",
+ "rk-api-batch",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-meta",
+ "rk-api-policy",
  "rk-api-storage",
  "rk-client-api",
  "rk-controller-runtime",
