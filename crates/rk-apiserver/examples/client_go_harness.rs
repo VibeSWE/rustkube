@@ -74,8 +74,9 @@ use rk_controller_manager::{
 use rk_kubelet_streaming::auth::{AuthzAdapter, ChainAuthenticator as KubeletAuthn};
 use rk_kubelet_streaming::backend::{BoxFuture, locate_cri_log_confined};
 use rk_kubelet_streaming::{
-    BackendError, ConfinedLogTarget, ContainerRef, KubeletServer, ObservedKubeletUpgrade, PodRef,
-    ProcessIo, ProcessStdio, ServerLimits, StreamRequest, StreamingBackend, TlsMaterial,
+    AttemptState, BackendError, ConfinedLogTarget, ContainerRef, KubeletServer,
+    ObservedKubeletUpgrade, PodRef, ProcessIo, ProcessStdio, ServerLimits, StreamRequest,
+    StreamingBackend, TlsMaterial,
 };
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
 use rk_store_api::KvStore as _;
@@ -2758,6 +2759,38 @@ struct HarnessStreamingBackend {
     log_root: PathBuf,
     exec_attach: Option<Arc<ExecAttachManager>>,
     port_map: Arc<BTreeMap<u16, u16>>,
+    pipeline: Arc<ApiPipeline<MvccCacher>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl HarnessStreamingBackend {
+    fn new(
+        log_root: PathBuf,
+        exec_attach: Option<Arc<ExecAttachManager>>,
+        ports: &BTreeMap<u16, u16>,
+        pipeline: &Arc<ApiPipeline<MvccCacher>>,
+    ) -> Self {
+        Self {
+            log_root,
+            exec_attach,
+            port_map: Arc::new(ports.clone()),
+            pipeline: Arc::clone(pipeline),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
+
+fn container_is_terminated(pod: &Pod, container: &str) -> bool {
+    if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
+        return true;
+    }
+    pod.status
+        .container_statuses
+        .iter()
+        .chain(pod.status.init_container_statuses.iter())
+        .chain(pod.status.ephemeral_container_statuses.iter())
+        .find(|cs| cs.name == container)
+        .is_some_and(|cs| cs.state.terminated.is_some())
 }
 
 impl StreamingBackend for HarnessStreamingBackend {
@@ -2826,7 +2859,35 @@ impl StreamingBackend for HarnessStreamingBackend {
         target: &ContainerRef,
         previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
-        locate_cri_log_confined(&self.log_root, target, previous, None)
+        let live_pod = self
+            .runtime
+            .block_on(
+                self.pipeline
+                    .get::<Pod>(&target.pod.namespace, &target.pod.name, ""),
+            )
+            .ok();
+        let matching_pod = live_pod.as_ref().filter(|pod| {
+            target
+                .pod
+                .uid
+                .as_deref()
+                .is_none_or(|req| pod.metadata.uid.is_empty() || pod.metadata.uid == req)
+        });
+        let mut resolved_ref = target.clone();
+        if resolved_ref.pod.uid.is_none() {
+            if let Some(pod) = matching_pod {
+                if !pod.metadata.uid.is_empty() {
+                    resolved_ref.pod.uid = Some(pod.metadata.uid.clone());
+                }
+            }
+        }
+        let mut confined = locate_cri_log_confined(&self.log_root, &resolved_ref, previous, None)?;
+        if !previous
+            && matching_pod.is_some_and(|pod| container_is_terminated(pod, &target.container))
+        {
+            confined = confined.with_attempt_state(AttemptState::Terminated);
+        }
+        Ok(confined)
     }
 }
 
@@ -3629,6 +3690,27 @@ fn prepare_kubelet_dirs(
     })
 }
 
+type KubeletAuthPair = (
+    Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator>,
+    Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer>,
+);
+
+fn build_kubelet_auth(ca_der: &[u8]) -> Result<KubeletAuthPair, String> {
+    let kubelet_ca_bundle =
+        CaBundle::from_single_der(ca_der).map_err(|e| format!("kubelet CA bundle: {e}"))?;
+    let kubelet_chain =
+        AuthenticatorChain::new().with_x509(Arc::new(X509Authenticator::new(kubelet_ca_bundle)));
+    let kubelet_lookup: Arc<dyn rk_authn::BoundObjectLookup> =
+        Arc::new(InMemoryBoundObjectStore::new());
+    let kauthn: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator> =
+        Arc::new(KubeletAuthn::new(Arc::new(kubelet_chain), kubelet_lookup));
+    let kauthz: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer> =
+        Arc::new(AuthzAdapter::new(Arc::new(PrivilegedGroups::new(vec![
+            "system:masters".to_owned(),
+        ]))));
+    Ok((kauthn, kauthz))
+}
+
 async fn start_kubelet_node_proxy(
     args: &Args,
     pipeline: &Arc<ApiPipeline<MvccCacher>>,
@@ -3647,23 +3729,13 @@ async fn start_kubelet_node_proxy(
     let kubelet_serving =
         kubelet_serving.ok_or_else(|| "missing kubelet serving cert".to_owned())?;
     let kubelet_client = kubelet_client.ok_or_else(|| "missing kubelet client cert".to_owned())?;
-    let kubelet_ca_bundle =
-        CaBundle::from_single_der(ca_der).map_err(|e| format!("kubelet CA bundle: {e}"))?;
-    let kubelet_chain =
-        AuthenticatorChain::new().with_x509(Arc::new(X509Authenticator::new(kubelet_ca_bundle)));
-    let kubelet_lookup: Arc<dyn rk_authn::BoundObjectLookup> =
-        Arc::new(InMemoryBoundObjectStore::new());
-    let kauthn: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator> =
-        Arc::new(KubeletAuthn::new(Arc::new(kubelet_chain), kubelet_lookup));
-    let kauthz: Arc<dyn rk_kubelet_streaming::auth::KubeletAuthorizer> =
-        Arc::new(AuthzAdapter::new(Arc::new(PrivilegedGroups::new(vec![
-            "system:masters".to_owned(),
-        ]))));
-    let backend: Arc<dyn StreamingBackend> = Arc::new(HarnessStreamingBackend {
-        log_root: log_root.clone(),
-        exec_attach: exec_attach.clone(),
-        port_map: Arc::new(args.pod_backend_ports.clone()),
-    });
+    let (kauthn, kauthz) = build_kubelet_auth(ca_der)?;
+    let backend: Arc<dyn StreamingBackend> = Arc::new(HarnessStreamingBackend::new(
+        log_root.clone(),
+        exec_attach.clone(),
+        &args.pod_backend_ports,
+        pipeline,
+    ));
     let kubelet_requests: KubeletRequestLog = Arc::new(Mutex::new(KubeletRequestRing::new()));
     let kobs_log = Arc::clone(&kubelet_requests);
     let upgrade_observer: rk_kubelet_streaming::UpgradeObserver = Arc::new(move |rec| {

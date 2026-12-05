@@ -892,6 +892,10 @@ pub struct LogFollower {
     cutoff: Option<Timestamp>,
     remaining_bytes: Option<usize>,
     pending_rotation: bool,
+    /// Set by [`Self::stop_following_same_attempt`]: once the open descriptor reaches EOF,
+    /// perform one confined check of `self.file_name` for a final rotated replacement
+    /// inode (or in-place truncation) and drain it to EOF before marking `done`.
+    drain_final_rotation: bool,
     done: bool,
     total_bytes_read: u64,
 }
@@ -966,6 +970,7 @@ impl LogFollower {
             cutoff,
             remaining_bytes,
             pending_rotation: false,
+            drain_final_rotation: false,
             done: false,
             total_bytes_read: 0,
         };
@@ -1010,6 +1015,15 @@ impl LogFollower {
         }
     }
 
+    /// True when `current` reports that this *exact* followed attempt (`rel_dirs` +
+    /// `file_name`) transitioned to [`crate::AttemptState::Terminated`].
+    #[must_use]
+    pub fn same_attempt_terminated(&self, current: &ConfinedLogTarget) -> bool {
+        current.is_terminated()
+            && current.dirs == self.rel_dirs
+            && current.file_name == self.file_name
+    }
+
     /// Whether `current` (a fresh non-`previous` resolution of the same container) shows
     /// the followed container attempt has ended: either superseded by a newer attempt or
     /// recreated pod ([`Self::superseded_by`]), or reported
@@ -1017,17 +1031,25 @@ impl LogFollower {
     /// completed Job/Pod).
     #[must_use]
     pub fn attempt_ended(&self, current: &ConfinedLogTarget) -> bool {
-        self.superseded_by(current)
-            || (current.is_terminated()
-                && current.dirs == self.rel_dirs
-                && current.file_name == self.file_name)
+        self.superseded_by(current) || self.same_attempt_terminated(current)
     }
 
     /// Stop following: subsequent [`Self::poll_batch`] calls drain whatever is still
-    /// readable from the open file, flush any partial `P` line exactly like a non-follow
-    /// EOF, and then report `done` (kubelet's behaviour once the followed container exits).
+    /// readable from the already-open file, flush any partial `P` line exactly like a
+    /// non-follow EOF, and then report `done` (used when superseded by a newer attempt,
+    /// `previous=true`, or when the container log directory is gone).
     pub fn stop_following(&mut self) {
         self.opts.follow = false;
+        self.drain_final_rotation = false;
+    }
+
+    /// Stop following after the *same* container attempt transitioned to
+    /// [`crate::AttemptState::Terminated`]: drain the open descriptor AND check its
+    /// confined filename (`<attempt>.log`) for a final rotated replacement inode before
+    /// flushing partials and reporting `done`.
+    pub fn stop_following_same_attempt(&mut self) {
+        self.opts.follow = false;
+        self.drain_final_rotation = true;
     }
 
     #[cfg(test)]
@@ -1363,15 +1385,7 @@ impl LogFollower {
         }
 
         if !self.opts.follow {
-            let mut parsed = Vec::new();
-            self.flush_remaining(&mut parsed);
-            self.emit_lines(&parsed, &mut chunks, &mut emitted);
-            self.done = true;
-            return Ok(LogBatch {
-                chunks,
-                wait_for_more: false,
-                done: true,
-            });
+            return self.finish_non_follow_eof(chunks, emitted, drained_bytes);
         }
 
         // At EOF in follow mode: inspect the confined path for inode rotation or truncation.
@@ -1412,6 +1426,68 @@ impl LogFollower {
                 done: false,
             }),
         }
+    }
+
+    fn finish_non_follow_eof(
+        &mut self,
+        mut chunks: Vec<Bytes>,
+        mut emitted: usize,
+        drained_bytes: usize,
+    ) -> io::Result<LogBatch> {
+        if self.drain_final_rotation {
+            let action =
+                self.check_rotation_or_truncation(&mut chunks, &mut emitted, drained_bytes)?;
+            if self.done {
+                self.drain_final_rotation = false;
+                return Ok(LogBatch {
+                    chunks,
+                    wait_for_more: false,
+                    done: true,
+                });
+            }
+            match action {
+                RotationAction::MoreOldFd => {
+                    return Ok(LogBatch {
+                        chunks,
+                        wait_for_more: false,
+                        done: false,
+                    });
+                }
+                RotationAction::SwitchedOrRewound => {
+                    // Replacement inode (or rewound truncated file) opened for this same
+                    // terminated attempt: drain it to EOF without looping indefinitely.
+                    self.drain_final_rotation = false;
+                    let budget = BATCH_BYTES.saturating_sub(emitted);
+                    if budget == 0 {
+                        return Ok(LogBatch {
+                            chunks,
+                            wait_for_more: false,
+                            done: false,
+                        });
+                    }
+                    let (new_eof, _) = self.drain_file(&mut chunks, &mut emitted, budget, None)?;
+                    if self.done || !new_eof {
+                        return Ok(LogBatch {
+                            chunks,
+                            wait_for_more: false,
+                            done: self.done,
+                        });
+                    }
+                }
+                RotationAction::WaitAtEof => {
+                    self.drain_final_rotation = false;
+                }
+            }
+        }
+        let mut parsed = Vec::new();
+        self.flush_remaining(&mut parsed);
+        self.emit_lines(&parsed, &mut chunks, &mut emitted);
+        self.done = true;
+        Ok(LogBatch {
+            chunks,
+            wait_for_more: false,
+            done: true,
+        })
     }
 
     /// Drain bytes from `self.file` up to `max_bytes`. Returns `(hit_eof, bytes_read)`.
@@ -1899,13 +1975,22 @@ pub(crate) async fn prepare_log_stream(
                 break;
             }
             if batch.wait_for_more {
-                if liveness
+                match liveness
                     .container_exited(&backend, &target, &follower)
                     .await
                 {
-                    // Drain the exited instance's remaining bytes, then end with EOF.
-                    follower.stop_following();
-                    continue;
+                    FollowExit::StillRunning => {}
+                    FollowExit::SameAttemptTerminated => {
+                        // Drain the exited attempt's open fd AND check its confined
+                        // filename for a final rotated replacement inode before EOF.
+                        follower.stop_following_same_attempt();
+                        continue;
+                    }
+                    FollowExit::SupersededOrGone => {
+                        // Drain the superseded/gone instance's open fd, then end with EOF.
+                        follower.stop_following();
+                        continue;
+                    }
                 }
                 tokio::select! {
                     () = tx.closed() => break,
@@ -1916,6 +2001,16 @@ pub(crate) async fn prepare_log_stream(
         }
     });
     Ok((rx, driver))
+}
+
+/// Outcome of a follow liveness probe once the stream is caught up at EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowExit {
+    StillRunning,
+    /// The *same* container attempt transitioned to [`crate::AttemptState::Terminated`].
+    SameAttemptTerminated,
+    /// Superseded by a newer restart / recreated pod, `previous=true`, or container gone.
+    SupersededOrGone,
 }
 
 /// Tracks whether a caught-up `follow=true` stream still follows the container's live
@@ -1935,20 +2030,20 @@ impl FollowLiveness {
         }
     }
 
-    /// True once the followed instance is known to have exited: always for `previous=true`
-    /// (a terminated instance never grows), otherwise when a throttled re-resolution shows
-    /// a newer attempt / different pod directory, or keeps returning `NotFound`.
+    /// Classify whether the followed instance has exited: `SupersededOrGone` for
+    /// `previous=true`, newer attempts / different pod directories, or repeated `Gone`;
+    /// `SameAttemptTerminated` when the exact same attempt reports `Terminated`.
     async fn container_exited(
         &mut self,
         backend: &Arc<dyn StreamingBackend>,
         target: &ContainerRef,
         follower: &LogFollower,
-    ) -> bool {
+    ) -> FollowExit {
         if self.previous {
-            return true;
+            return FollowExit::SupersededOrGone;
         }
         if self.last_check.elapsed() < CONTAINER_STATE_CHECK_PERIOD {
-            return false;
+            return FollowExit::StillRunning;
         }
         self.last_check = tokio::time::Instant::now();
         let backend = Arc::clone(backend);
@@ -1957,20 +2052,30 @@ impl FollowLiveness {
         match resolved {
             Ok(Ok(ContainerLogStatus::Active(current))) => {
                 self.misses = 0;
-                follower.attempt_ended(&current)
+                if follower.superseded_by(&current) {
+                    FollowExit::SupersededOrGone
+                } else if follower.same_attempt_terminated(&current) {
+                    FollowExit::SameAttemptTerminated
+                } else {
+                    FollowExit::StillRunning
+                }
             }
             Ok(Ok(ContainerLogStatus::Rotating)) => {
                 // Container directory still exists; only the numeric log file is absent
                 // during a slow rotation gap. Never treat this as container exit.
                 self.misses = 0;
-                false
+                FollowExit::StillRunning
             }
             Ok(Ok(ContainerLogStatus::Gone)) => {
                 self.misses = self.misses.saturating_add(1);
-                self.misses >= CONTAINER_GONE_AFTER_MISSES
+                if self.misses >= CONTAINER_GONE_AFTER_MISSES {
+                    FollowExit::SupersededOrGone
+                } else {
+                    FollowExit::StillRunning
+                }
             }
             // Transient resolution failures never end a healthy stream.
-            Ok(Err(_)) | Err(_) => false,
+            Ok(Err(_)) | Err(_) => FollowExit::StillRunning,
         }
     }
 }
@@ -2585,6 +2690,7 @@ mod tests {
             cutoff: None,
             remaining_bytes: Some(1),
             pending_rotation: false,
+            drain_final_rotation: false,
             done: false,
             total_bytes_read: 0,
         };
@@ -2833,6 +2939,7 @@ mod tests {
                 cutoff: None,
                 remaining_bytes: None,
                 pending_rotation: false,
+                drain_final_rotation: false,
                 done: false,
                 total_bytes_read: 0,
             }
@@ -3149,5 +3256,121 @@ mod tests {
             "middle-of-file rewrite during a multi-batch drain was missed"
         );
         assert!(!s1.contains("MID1-"), "stale MID1 re-emitted after rewind");
+    }
+
+    /// P1-2: when the *same* container attempt terminates right after a final CRI rotation
+    /// (EOF on old `0.log` -> rename `0.log` -> write final line to replacement `0.log` ->
+    /// same attempt reported `Terminated`), `stop_following_same_attempt` drains any
+    /// remaining bytes on the old fd, switches to the replacement inode, and delivers the
+    /// final line before returning `done=true`. By contrast, `stop_following` (superseded
+    /// by a newer attempt) drains only the already-open fd and does not reopen `0.log`.
+    #[test]
+    fn same_attempt_termination_drains_rotated_replacement_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pods");
+        let cdir = root.join("default_rotterm_1313").join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let log_path = cdir.join("0.log");
+        std::fs::write(&log_path, b"2026-01-01T00:00:01Z stdout F before-rot\n").unwrap();
+
+        let target = ConfinedLogTarget::cri(
+            root.clone(),
+            "default_rotterm_1313".into(),
+            "app".into(),
+            "0.log".into(),
+        )
+        .unwrap();
+        let (mut follower, _) = LogFollower::open_confined(
+            target.clone(),
+            LogOptions {
+                follow: true,
+                ..LogOptions::default()
+            },
+            Timestamp::now(),
+        )
+        .unwrap();
+
+        // 1. Reach EOF on the initial `0.log` inode.
+        let b1 = follower.poll_batch().unwrap();
+        assert_eq!(b1.chunks.concat(), b"before-rot\n");
+        assert!(b1.wait_for_more && !b1.done);
+
+        // 2. Rotate `0.log` -> `0.log.1`, flush one trailing line to the old inode,
+        //    create replacement `0.log` with a final line + trailing partial, and report
+        //    the same attempt `Terminated`.
+        let rotated = cdir.join("0.log.1");
+        std::fs::rename(&log_path, &rotated).unwrap();
+        {
+            let mut old = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&rotated)
+                .unwrap();
+            writeln!(old, "2026-01-01T00:00:02Z stdout F tail-on-old-inode").unwrap();
+            old.flush().unwrap();
+        }
+        std::fs::write(
+            &log_path,
+            b"2026-01-01T00:00:03Z stdout F final-after-rotate\n2026-01-01T00:00:04Z stdout P final-partial",
+        )
+        .unwrap();
+
+        let term_target = target.with_attempt_state(crate::AttemptState::Terminated);
+        assert!(follower.same_attempt_terminated(&term_target));
+        assert!(!follower.superseded_by(&term_target));
+        follower.stop_following_same_attempt();
+
+        let mut drained = Vec::new();
+        let mut saw_done = false;
+        for _ in 0..8 {
+            let b = follower.poll_batch().unwrap();
+            drained.extend(b.chunks.concat());
+            if b.done {
+                saw_done = true;
+                break;
+            }
+        }
+        assert!(
+            saw_done,
+            "follower never returned done=true after final rotation drain"
+        );
+        assert_eq!(
+            String::from_utf8(drained).unwrap(),
+            "tail-on-old-inode\nfinal-after-rotate\nfinal-partial\n"
+        );
+
+        // 3. Verify `stop_following()` (superseded by newer attempt) does NOT switch to a
+        //    replacement inode at `0.log`.
+        let cdir2 = root.join("default_superseded_1414").join("app");
+        std::fs::create_dir_all(&cdir2).unwrap();
+        let log_path2 = cdir2.join("0.log");
+        std::fs::write(&log_path2, b"2026-01-01T00:00:01Z stdout F old-attempt\n").unwrap();
+        let target2 = ConfinedLogTarget::cri(
+            root,
+            "default_superseded_1414".into(),
+            "app".into(),
+            "0.log".into(),
+        )
+        .unwrap();
+        let (mut f2, _) = LogFollower::open_confined(
+            target2,
+            LogOptions {
+                follow: true,
+                ..LogOptions::default()
+            },
+            Timestamp::now(),
+        )
+        .unwrap();
+        let b2 = f2.poll_batch().unwrap();
+        assert_eq!(b2.chunks.concat(), b"old-attempt\n");
+        assert!(b2.wait_for_more && !b2.done);
+        std::fs::rename(&log_path2, cdir2.join("0.log.1")).unwrap();
+        std::fs::write(&log_path2, b"2026-01-01T00:00:02Z stdout F must-not-read\n").unwrap();
+        f2.stop_following();
+        let b3 = f2.poll_batch().unwrap();
+        assert!(b3.done && !b3.wait_for_more);
+        assert!(
+            b3.chunks.is_empty(),
+            "superseded stop_following must not reopen replacement inode"
+        );
     }
 }

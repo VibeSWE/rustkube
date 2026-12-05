@@ -1668,6 +1668,104 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
     rig.handle.shutdown().await;
 }
 
+/// R3 P1-2: when a followed container rotates `0.log` right before terminating on the
+/// same attempt, `/containerLogs?follow=true` drains both the old inode and the rotated
+/// replacement `0.log` before ending cleanly with EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination() {
+    let rig = TestRig::start(ServerLimits {
+        log_poll_interval: Duration::from_millis(15),
+        ..ServerLimits::default()
+    })
+    .await;
+
+    let log_dir = rig
+        .log_root
+        .join("default_rot-job_0002-beef")
+        .join("worker");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join("0.log");
+    std::fs::write(
+        &log_path,
+        "2026-01-01T00:00:01Z stdout F before-final-rot\n",
+    )
+    .unwrap();
+    rig.log_resolver.set(
+        "default",
+        "rot-job",
+        "worker",
+        ContainerLogState {
+            pod_uid: "0002-beef".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+            current_state: AttemptState::Running,
+        },
+    );
+
+    let (mut sender, task) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/containerLogs/default/rot-job/worker?follow=true")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(task);
+    let mut body = resp.into_body();
+
+    let mut collected = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !collected.contains("before-final-rot\n") {
+            let frame = body.frame().await.expect("stream ended early").unwrap();
+            if let Ok(data) = frame.into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for initial line before final rotation");
+
+    // Rotate `0.log`, write a final line to the replacement `0.log`, and immediately
+    // transition the same attempt to `Terminated`.
+    std::fs::rename(&log_path, log_dir.join("0.log.1")).unwrap();
+    std::fs::write(
+        &log_path,
+        "2026-01-01T00:00:02Z stdout F final-line-after-rotate\n",
+    )
+    .unwrap();
+    rig.log_resolver.set(
+        "default",
+        "rot-job",
+        "worker",
+        ContainerLogState {
+            pod_uid: "0002-beef".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+            current_state: AttemptState::Terminated,
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("follow stream hung after final rotation + termination");
+    assert_eq!(
+        collected, "before-final-rot\nfinal-line-after-rotate\n",
+        "final line in rotated replacement 0.log must be delivered before EOF"
+    );
+
+    rig.handle.shutdown().await;
+}
+
 /// P1-2: Under filesystem-only discovery (`locate_cri_log_confined(..., None)`), a slow
 /// log rotation where `0.log` is renamed away and NOT reopened until AFTER 2+ liveness
 /// check intervals (`CONTAINER_STATE_CHECK_PERIOD`) must keep the follow stream open and
