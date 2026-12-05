@@ -23,7 +23,10 @@ type kindSpec struct {
 	subresources []string
 }
 
-var all = []string{"all"}
+var (
+	all    = []string{"all"}
+	apiExt = []string{"api-extensions"}
+)
 
 var curatedKinds = []kindSpec{
 	// core/v1 (pkg/registry/core/*/storage).
@@ -60,8 +63,14 @@ var curatedKinds = []kindSpec{
 	{"authorization/v1", "SubjectAccessReview", "subjectaccessreviews", false, false, nil, nil, nil},
 	// autoscaling/v1 (Scale is the `scale` subresource payload, not a resource).
 	{"autoscaling/v1", "HorizontalPodAutoscaler", "horizontalpodautoscalers", true, true, []string{"hpa"}, all, []string{"status"}},
+	// autoscaling/v2.
+	{"autoscaling/v2", "HorizontalPodAutoscaler", "horizontalpodautoscalers", true, true, []string{"hpa"}, all, []string{"status"}},
 	// coordination.k8s.io/v1.
 	{"coordination/v1", "Lease", "leases", true, true, nil, nil, nil},
+	// coordination.k8s.io/v1beta1.
+	{"coordination/v1beta1", "LeaseCandidate", "leasecandidates", true, true, nil, nil, nil},
+	// coordination.k8s.io/v1alpha2.
+	{"coordination/v1alpha2", "LeaseCandidate", "leasecandidates", true, true, nil, nil, nil},
 	// discovery.k8s.io/v1.
 	{"discovery/v1", "EndpointSlice", "endpointslices", true, true, nil, nil, nil},
 	// events.k8s.io/v1.
@@ -79,6 +88,83 @@ var curatedKinds = []kindSpec{
 	{"rbac/v1", "ClusterRoleBinding", "clusterrolebindings", false, true, nil, nil, nil},
 	{"rbac/v1", "Role", "roles", true, true, nil, nil, nil},
 	{"rbac/v1", "RoleBinding", "rolebindings", true, true, nil, nil, nil},
+	// scheduling.k8s.io/v1.
+	{"scheduling/v1", "PriorityClass", "priorityclasses", false, true, []string{"pc"}, nil, nil},
+	// scheduling.k8s.io/v1beta1.
+	{"scheduling/v1beta1", "PodGroup", "podgroups", true, true, nil, nil, []string{"status"}},
+	{"scheduling/v1beta1", "Workload", "workloads", true, true, nil, nil, nil},
+	// scheduling.k8s.io/v1alpha3.
+	{"scheduling/v1alpha3", "CompositePodGroup", "compositepodgroups", true, true, nil, nil, []string{"status"}},
+	{"scheduling/v1alpha3", "PodGroup", "podgroups", true, true, nil, nil, []string{"status"}},
+	{"scheduling/v1alpha3", "Workload", "workloads", true, true, nil, nil, nil},
+	// batch/v1.
+	{"batch/v1", "CronJob", "cronjobs", true, true, []string{"cj"}, all, []string{"status"}},
+	{"batch/v1", "Job", "jobs", true, true, nil, all, []string{"status"}},
+	// storage.k8s.io/v1.
+	{"storage/v1", "CSIDriver", "csidrivers", false, true, nil, nil, nil},
+	{"storage/v1", "CSINode", "csinodes", false, true, nil, nil, []string{"status"}},
+	{"storage/v1", "CSIStorageCapacity", "csistoragecapacities", true, true, nil, nil, nil},
+	{"storage/v1", "StorageClass", "storageclasses", false, true, []string{"sc"}, nil, nil},
+	{"storage/v1", "VolumeAttachment", "volumeattachments", false, true, nil, nil, []string{"status"}},
+	{"storage/v1", "VolumeAttributesClass", "volumeattributesclasses", false, true, []string{"vac"}, nil, nil},
+	// node.k8s.io/v1.
+	{"node/v1", "RuntimeClass", "runtimeclasses", false, true, nil, nil, nil},
+	// certificates.k8s.io/v1.
+	{"certificates/v1", "CertificateSigningRequest", "certificatesigningrequests", false, true, []string{"csr"}, nil, []string{"approval", "status"}},
+	{"certificates/v1", "ClusterTrustBundle", "clustertrustbundles", false, true, nil, nil, nil},
+	{"certificates/v1", "PodCertificateRequest", "podcertificaterequests", true, true, nil, nil, []string{"status"}},
+	// certificates.k8s.io/v1beta1.
+	{"certificates/v1beta1", "ClusterTrustBundle", "clustertrustbundles", false, true, nil, nil, nil},
+	{"certificates/v1beta1", "PodCertificateRequest", "podcertificaterequests", true, true, nil, nil, []string{"status"}},
+	// admissionregistration.k8s.io/v1.
+	{"admissionregistration/v1", "MutatingAdmissionPolicy", "mutatingadmissionpolicies", false, true, nil, apiExt, nil},
+	{"admissionregistration/v1", "MutatingAdmissionPolicyBinding", "mutatingadmissionpolicybindings", false, true, nil, apiExt, nil},
+	{"admissionregistration/v1", "MutatingWebhookConfiguration", "mutatingwebhookconfigurations", false, true, nil, apiExt, nil},
+	{"admissionregistration/v1", "ValidatingAdmissionPolicy", "validatingadmissionpolicies", false, true, nil, apiExt, []string{"status"}},
+	{"admissionregistration/v1", "ValidatingAdmissionPolicyBinding", "validatingadmissionpolicybindings", false, true, nil, apiExt, nil},
+	{"admissionregistration/v1", "ValidatingWebhookConfiguration", "validatingwebhookconfigurations", false, true, nil, apiExt, nil},
+	// admissionregistration.k8s.io/v1beta1.
+	{"admissionregistration/v1beta1", "MutatingAdmissionPolicy", "mutatingadmissionpolicies", false, true, nil, apiExt, nil},
+	{"admissionregistration/v1beta1", "MutatingAdmissionPolicyBinding", "mutatingadmissionpolicybindings", false, true, nil, apiExt, nil},
+	// admissionregistration.k8s.io/v1alpha1.
+	{"admissionregistration/v1alpha1", "MutatingAdmissionPolicy", "mutatingadmissionpolicies", false, true, nil, apiExt, nil},
+	{"admissionregistration/v1alpha1", "MutatingAdmissionPolicyBinding", "mutatingadmissionpolicybindings", false, true, nil, apiExt, nil},
+	// flowcontrol.apiserver.k8s.io/v1.
+	{"flowcontrol/v1", "FlowSchema", "flowschemas", false, true, nil, nil, []string{"status"}},
+	{"flowcontrol/v1", "PriorityLevelConfiguration", "prioritylevelconfigurations", false, true, nil, nil, []string{"status"}},
+	// internal.apiserver.k8s.io/v1alpha1.
+	{"internal/v1alpha1", "StorageVersion", "storageversions", false, true, nil, nil, []string{"status"}},
+	// lifecycle.k8s.io/v1alpha1.
+	{"lifecycle/v1alpha1", "Eviction", "evictions", true, true, nil, nil, []string{"status"}},
+	{"lifecycle/v1alpha1", "EvictionRequest", "evictionrequests", true, true, nil, nil, []string{"status"}},
+	// resource.k8s.io/v1.
+	{"resource/v1", "DeviceClass", "deviceclasses", false, true, nil, nil, nil},
+	{"resource/v1", "DeviceTaintRule", "devicetaintrules", false, true, nil, nil, []string{"status"}},
+	{"resource/v1", "ResourceClaim", "resourceclaims", true, true, nil, nil, []string{"status"}},
+	{"resource/v1", "ResourceClaimTemplate", "resourceclaimtemplates", true, true, nil, nil, nil},
+	{"resource/v1", "ResourceSlice", "resourceslices", false, true, nil, nil, nil},
+	// resource.k8s.io/v1beta2.
+	{"resource/v1beta2", "DeviceClass", "deviceclasses", false, true, nil, nil, nil},
+	{"resource/v1beta2", "DeviceTaintRule", "devicetaintrules", false, true, nil, nil, []string{"status"}},
+	{"resource/v1beta2", "ResourceClaim", "resourceclaims", true, true, nil, nil, []string{"status"}},
+	{"resource/v1beta2", "ResourceClaimTemplate", "resourceclaimtemplates", true, true, nil, nil, nil},
+	{"resource/v1beta2", "ResourceSlice", "resourceslices", false, true, nil, nil, nil},
+	// resource.k8s.io/v1beta1.
+	{"resource/v1beta1", "DeviceClass", "deviceclasses", false, true, nil, nil, nil},
+	{"resource/v1beta1", "ResourceClaim", "resourceclaims", true, true, nil, nil, []string{"status"}},
+	{"resource/v1beta1", "ResourceClaimTemplate", "resourceclaimtemplates", true, true, nil, nil, nil},
+	{"resource/v1beta1", "ResourceSlice", "resourceslices", false, true, nil, nil, nil},
+	// resource.k8s.io/v1alpha3.
+	{"resource/v1alpha3", "DeviceTaintRule", "devicetaintrules", false, true, nil, nil, []string{"status"}},
+	{"resource/v1alpha3", "ResourcePoolStatusRequest", "resourcepoolstatusrequests", false, true, nil, nil, []string{"status"}},
+	// storagemigration.k8s.io/v1.
+	{"storagemigration/v1", "StorageVersionMigration", "storageversionmigrations", false, true, nil, nil, []string{"status"}},
+	// storagemigration.k8s.io/v1beta1.
+	{"storagemigration/v1beta1", "StorageVersionMigration", "storageversionmigrations", false, true, nil, nil, []string{"status"}},
+	// apiextensions.k8s.io/v1.
+	{"apiextensions/v1", "CustomResourceDefinition", "customresourcedefinitions", false, true, []string{"crd", "crds"}, apiExt, []string{"status"}},
+	// apiregistration.k8s.io/v1.
+	{"apiregistration/v1", "APIService", "apiservices", false, true, nil, apiExt, []string{"status"}},
 }
 
 func nonNil(s []string) []string {
@@ -277,6 +363,116 @@ var curatedDefaults = []defaultSpec{
 	{"rbac/v1", "SetDefaults_ClusterRoleBinding", "rbac/v1.ClusterRoleBinding", "rbac/v1.RoleRef", "apiGroup", "set_if_empty", `"rbac.authorization.k8s.io"`, "", ""},
 	{"rbac/v1", "SetDefaults_RoleBinding", "rbac/v1.RoleBinding", "rbac/v1.RoleRef", "apiGroup", "set_if_empty", `"rbac.authorization.k8s.io"`, "", ""},
 	{"rbac/v1", "SetDefaults_Subject", "", "rbac/v1.Subject", "apiGroup", "computed", "", "rbacSubject.apiGroupFromKind", ""},
+	// autoscaling/v2.
+	{"autoscaling/v2", "SetDefaults_HorizontalPodAutoscaler", "", "autoscaling/v2.HorizontalPodAutoscalerSpec", "minReplicas", "set_if_nil", "1", "", ""},
+	{"autoscaling/v2", "SetDefaults_HorizontalPodAutoscaler", "", "autoscaling/v2.HorizontalPodAutoscalerSpec", "metrics", "computed", "", "hpaV2.defaultCpuUtilization", ""},
+	{"autoscaling/v2", "SetDefaults_HorizontalPodAutoscalerBehavior", "", "autoscaling/v2.HorizontalPodAutoscalerBehavior", "scaleUp", "computed", "", "hpaV2.scaleUpRules", ""},
+	{"autoscaling/v2", "SetDefaults_HorizontalPodAutoscalerBehavior", "", "autoscaling/v2.HorizontalPodAutoscalerBehavior", "scaleDown", "computed", "", "hpaV2.scaleDownRules", ""},
+	// scheduling.k8s.io/v1.
+	{"scheduling/v1", "SetDefaults_PriorityClass", "", "scheduling/v1.PriorityClass", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", ""},
+	// scheduling.k8s.io/v1beta1.
+	{"scheduling/v1beta1", "SetDefaults_PriorityClass", "", "scheduling/v1beta1.PriorityClass", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", ""},
+	{"scheduling/v1beta1", "SetDefaults_PodGroup", "", "scheduling/v1beta1.PodGroupSpec", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", "PodGroupPreemptionPolicy"},
+	// scheduling.k8s.io/v1alpha3.
+	{"scheduling/v1alpha3", "SetDefaults_PodGroup", "", "scheduling/v1alpha3.PodGroupSpec", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", "PodGroupPreemptionPolicy"},
+	{"scheduling/v1alpha3", "SetDefaults_CompositePodGroup", "", "scheduling/v1alpha3.CompositePodGroupSpec", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", "PodGroupPreemptionPolicy"},
+	// batch/v1.
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "completions", "computed", "1", "job.completionsWhenBothNil", ""},
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "parallelism", "set_if_nil", "1", "", ""},
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "backoffLimit", "computed", "6", "job.backoffLimit", ""},
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "meta/v1.ObjectMeta", "labels", "computed", "", "job.labelsFromTemplateLabels", ""},
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "completionMode", "set_if_nil", `"NonIndexed"`, "", ""},
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "suspend", "set_if_nil", "false", "", ""},
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "podReplacementPolicy", "computed", `"TerminatingOrFailed"`, "job.podReplacementPolicy", ""},
+	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "manualSelector", "set_if_nil", "false", "", ""},
+	{"batch/v1", "SetDefaults_CronJob", "batch/v1.CronJob", "batch/v1.CronJobSpec", "concurrencyPolicy", "set_if_empty", `"Allow"`, "", ""},
+	{"batch/v1", "SetDefaults_CronJob", "batch/v1.CronJob", "batch/v1.CronJobSpec", "suspend", "set_if_nil", "false", "", ""},
+	{"batch/v1", "SetDefaults_CronJob", "batch/v1.CronJob", "batch/v1.CronJobSpec", "successfulJobsHistoryLimit", "set_if_nil", "3", "", ""},
+	{"batch/v1", "SetDefaults_CronJob", "batch/v1.CronJob", "batch/v1.CronJobSpec", "failedJobsHistoryLimit", "set_if_nil", "1", "", ""},
+	{"batch/v1", "SetDefaults_PodFailurePolicyOnPodConditionsPattern", "", "batch/v1.PodFailurePolicyOnPodConditionsPattern", "status", "set_if_empty", `"True"`, "", ""},
+	// storage.k8s.io/v1.
+	{"storage/v1", "SetDefaults_StorageClass", "", "storage/v1.StorageClass", "reclaimPolicy", "set_if_nil", `"Delete"`, "", ""},
+	{"storage/v1", "SetDefaults_StorageClass", "", "storage/v1.StorageClass", "volumeBindingMode", "set_if_nil", `"Immediate"`, "", ""},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "attachRequired", "set_if_nil", "true", "", ""},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "podInfoOnMount", "set_if_nil", "false", "", ""},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "storageCapacity", "set_if_nil", "false", "", ""},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "fsGroupPolicy", "set_if_nil", `"ReadWriteOnceWithFSType"`, "", ""},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "volumeLifecycleModes", "computed", `["Persistent"]`, "csiDriver.defaultVolumeLifecycleModes", ""},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "requiresRepublish", "set_if_nil", "false", "", ""},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "seLinuxMount", "set_if_nil", "false", "", "SELinuxMountReadWriteOncePod"},
+	{"storage/v1", "SetDefaults_CSIDriver", "", "storage/v1.CSIDriverSpec", "preventPodSchedulingIfMissing", "set_if_nil", "false", "", "VolumeLimitScaling"},
+	// admissionregistration.k8s.io/v1.
+	{"admissionregistration/v1", "SetDefaults_ValidatingWebhook", "", "admissionregistration/v1.ValidatingWebhook", "failurePolicy", "set_if_nil", `"Fail"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_ValidatingWebhook", "", "admissionregistration/v1.ValidatingWebhook", "matchPolicy", "set_if_nil", `"Equivalent"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_ValidatingWebhook", "", "admissionregistration/v1.ValidatingWebhook", "namespaceSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1", "SetDefaults_ValidatingWebhook", "", "admissionregistration/v1.ValidatingWebhook", "objectSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1", "SetDefaults_ValidatingWebhook", "", "admissionregistration/v1.ValidatingWebhook", "timeoutSeconds", "set_if_nil", "10", "", ""},
+	{"admissionregistration/v1", "SetDefaults_MutatingWebhook", "", "admissionregistration/v1.MutatingWebhook", "failurePolicy", "set_if_nil", `"Fail"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_MutatingWebhook", "", "admissionregistration/v1.MutatingWebhook", "matchPolicy", "set_if_nil", `"Equivalent"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_MutatingWebhook", "", "admissionregistration/v1.MutatingWebhook", "namespaceSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1", "SetDefaults_MutatingWebhook", "", "admissionregistration/v1.MutatingWebhook", "objectSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1", "SetDefaults_MutatingWebhook", "", "admissionregistration/v1.MutatingWebhook", "timeoutSeconds", "set_if_nil", "10", "", ""},
+	{"admissionregistration/v1", "SetDefaults_MutatingWebhook", "", "admissionregistration/v1.MutatingWebhook", "reinvocationPolicy", "set_if_nil", `"Never"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_Rule", "", "admissionregistration/v1.Rule", "scope", "set_if_nil", `"*"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_ServiceReference", "", "admissionregistration/v1.ServiceReference", "port", "set_if_nil", "443", "", ""},
+	{"admissionregistration/v1", "SetDefaults_ValidatingAdmissionPolicySpec", "", "admissionregistration/v1.ValidatingAdmissionPolicySpec", "failurePolicy", "set_if_nil", `"Fail"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_MatchResources", "", "admissionregistration/v1.MatchResources", "matchPolicy", "set_if_nil", `"Equivalent"`, "", ""},
+	{"admissionregistration/v1", "SetDefaults_MatchResources", "", "admissionregistration/v1.MatchResources", "namespaceSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1", "SetDefaults_MatchResources", "", "admissionregistration/v1.MatchResources", "objectSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1", "SetDefaults_MutatingAdmissionPolicySpec", "", "admissionregistration/v1.MutatingAdmissionPolicySpec", "failurePolicy", "set_if_nil", `"Fail"`, "", ""},
+	// admissionregistration.k8s.io/v1beta1.
+	{"admissionregistration/v1beta1", "SetDefaults_MutatingAdmissionPolicySpec", "", "admissionregistration/v1beta1.MutatingAdmissionPolicySpec", "failurePolicy", "set_if_nil", `"Fail"`, "", ""},
+	{"admissionregistration/v1beta1", "SetDefaults_MatchResources", "", "admissionregistration/v1beta1.MatchResources", "matchPolicy", "set_if_nil", `"Equivalent"`, "", ""},
+	{"admissionregistration/v1beta1", "SetDefaults_MatchResources", "", "admissionregistration/v1beta1.MatchResources", "namespaceSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1beta1", "SetDefaults_MatchResources", "", "admissionregistration/v1beta1.MatchResources", "objectSelector", "allocate_if_nil", "{}", "", ""},
+	// admissionregistration.k8s.io/v1alpha1.
+	{"admissionregistration/v1alpha1", "SetDefaults_MutatingAdmissionPolicySpec", "", "admissionregistration/v1alpha1.MutatingAdmissionPolicySpec", "failurePolicy", "set_if_nil", `"Fail"`, "", ""},
+	{"admissionregistration/v1alpha1", "SetDefaults_MatchResources", "", "admissionregistration/v1alpha1.MatchResources", "matchPolicy", "set_if_nil", `"Equivalent"`, "", ""},
+	{"admissionregistration/v1alpha1", "SetDefaults_MatchResources", "", "admissionregistration/v1alpha1.MatchResources", "namespaceSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1alpha1", "SetDefaults_MatchResources", "", "admissionregistration/v1alpha1.MatchResources", "objectSelector", "allocate_if_nil", "{}", "", ""},
+	{"admissionregistration/v1alpha1", "SetDefaults_ParamRef", "", "admissionregistration/v1alpha1.ParamRef", "parameterNotFoundAction", "set_if_nil", `"Deny"`, "", ""},
+	// flowcontrol.apiserver.k8s.io/v1.
+	{"flowcontrol/v1", "SetDefaults_FlowSchemaSpec", "", "flowcontrol/v1.FlowSchemaSpec", "matchingPrecedence", "set_if_empty", "1000", "", ""},
+	{"flowcontrol/v1", "SetDefaults_ExemptPriorityLevelConfiguration", "", "flowcontrol/v1.ExemptPriorityLevelConfiguration", "nominalConcurrencyShares", "set_if_nil", "0", "", ""},
+	{"flowcontrol/v1", "SetDefaults_ExemptPriorityLevelConfiguration", "", "flowcontrol/v1.ExemptPriorityLevelConfiguration", "lendablePercent", "set_if_nil", "0", "", ""},
+	{"flowcontrol/v1", "SetDefaults_LimitedPriorityLevelConfiguration", "", "flowcontrol/v1.LimitedPriorityLevelConfiguration", "nominalConcurrencyShares", "set_if_nil", "30", "", ""},
+	{"flowcontrol/v1", "SetDefaults_LimitedPriorityLevelConfiguration", "", "flowcontrol/v1.LimitedPriorityLevelConfiguration", "lendablePercent", "set_if_nil", "0", "", ""},
+	{"flowcontrol/v1", "SetDefaults_QueuingConfiguration", "", "flowcontrol/v1.QueuingConfiguration", "handSize", "set_if_empty", "8", "", ""},
+	{"flowcontrol/v1", "SetDefaults_QueuingConfiguration", "", "flowcontrol/v1.QueuingConfiguration", "queues", "set_if_empty", "64", "", ""},
+	{"flowcontrol/v1", "SetDefaults_QueuingConfiguration", "", "flowcontrol/v1.QueuingConfiguration", "queueLengthLimit", "set_if_empty", "50", "", ""},
+	// resource.k8s.io/v1.
+	{"resource/v1", "SetDefaults_ExactDeviceRequest", "", "resource/v1.ExactDeviceRequest", "allocationMode", "set_if_empty", `"ExactCount"`, "", ""},
+	{"resource/v1", "SetDefaults_ExactDeviceRequest", "", "resource/v1.ExactDeviceRequest", "count", "computed", "1", "resource.exactCountDefault", ""},
+	{"resource/v1", "SetDefaults_DeviceSubRequest", "", "resource/v1.DeviceSubRequest", "allocationMode", "set_if_empty", `"ExactCount"`, "", ""},
+	{"resource/v1", "SetDefaults_DeviceSubRequest", "", "resource/v1.DeviceSubRequest", "count", "computed", "1", "resource.exactCountDefault", ""},
+	{"resource/v1", "SetDefaults_DeviceTaint", "", "resource/v1.DeviceTaint", "timeAdded", "computed", "", "resource.deviceTaintTimeAdded", ""},
+	// resource.k8s.io/v1beta2.
+	{"resource/v1beta2", "SetDefaults_ExactDeviceRequest", "", "resource/v1beta2.ExactDeviceRequest", "allocationMode", "set_if_empty", `"ExactCount"`, "", ""},
+	{"resource/v1beta2", "SetDefaults_ExactDeviceRequest", "", "resource/v1beta2.ExactDeviceRequest", "count", "computed", "1", "resource.exactCountDefault", ""},
+	{"resource/v1beta2", "SetDefaults_DeviceSubRequest", "", "resource/v1beta2.DeviceSubRequest", "allocationMode", "set_if_empty", `"ExactCount"`, "", ""},
+	{"resource/v1beta2", "SetDefaults_DeviceSubRequest", "", "resource/v1beta2.DeviceSubRequest", "count", "computed", "1", "resource.exactCountDefault", ""},
+	{"resource/v1beta2", "SetDefaults_DeviceTaint", "", "resource/v1beta2.DeviceTaint", "timeAdded", "computed", "", "resource.deviceTaintTimeAdded", ""},
+	// resource.k8s.io/v1beta1.
+	{"resource/v1beta1", "SetDefaults_DeviceRequest", "", "resource/v1beta1.DeviceRequest", "allocationMode", "computed", `"ExactCount"`, "resourceV1beta1.deviceRequestAllocationMode", ""},
+	{"resource/v1beta1", "SetDefaults_DeviceRequest", "", "resource/v1beta1.DeviceRequest", "count", "computed", "1", "resourceV1beta1.deviceRequestCount", ""},
+	{"resource/v1beta1", "SetDefaults_DeviceSubRequest", "", "resource/v1beta1.DeviceSubRequest", "allocationMode", "set_if_empty", `"ExactCount"`, "", ""},
+	{"resource/v1beta1", "SetDefaults_DeviceSubRequest", "", "resource/v1beta1.DeviceSubRequest", "count", "computed", "1", "resource.exactCountDefault", ""},
+	{"resource/v1beta1", "SetDefaults_DeviceTaint", "", "resource/v1beta1.DeviceTaint", "timeAdded", "computed", "", "resource.deviceTaintTimeAdded", ""},
+	// resource.k8s.io/v1alpha3.
+	{"resource/v1alpha3", "SetDefaults_DeviceTaint", "", "resource/v1alpha3.DeviceTaint", "timeAdded", "computed", "", "resource.deviceTaintTimeAdded", ""},
+	{"resource/v1alpha3", "SetDefaults_ResourcePoolStatusRequestSpec", "", "resource/v1alpha3.ResourcePoolStatusRequestSpec", "limit", "set_if_nil", "100", "", ""},
+	// certificates.k8s.io/v1beta1.
+	{"certificates/v1beta1", "SetDefaults_CertificateSigningRequestSpec", "", "certificates/v1beta1.CertificateSigningRequestSpec", "usages", "computed", `["digital signature","key encipherment"]`, "certificatesV1beta1.csrUsages", ""},
+	{"certificates/v1beta1", "SetDefaults_CertificateSigningRequestSpec", "", "certificates/v1beta1.CertificateSigningRequestSpec", "signerName", "computed", "", "certificatesV1beta1.csrSignerName", ""},
+	{"certificates/v1beta1", "SetDefaults_CertificateSigningRequestCondition", "", "certificates/v1beta1.CertificateSigningRequestCondition", "status", "set_if_empty", `"True"`, "", ""},
+	// apiextensions.k8s.io/v1.
+	{"apiextensions/v1", "SetDefaults_CustomResourceDefinition", "apiextensions/v1.CustomResourceDefinition", "apiextensions/v1.CustomResourceDefinitionStatus", "storedVersions", "computed", "", "crd.storedVersionsFromSpec", ""},
+	{"apiextensions/v1", "SetDefaults_CustomResourceDefinitionSpec", "", "apiextensions/v1.CustomResourceDefinitionNames", "singular", "computed", "", "crd.singularFromKind", ""},
+	{"apiextensions/v1", "SetDefaults_CustomResourceDefinitionSpec", "", "apiextensions/v1.CustomResourceDefinitionNames", "listKind", "computed", "", "crd.listKindFromKind", ""},
+	{"apiextensions/v1", "SetDefaults_CustomResourceDefinitionSpec", "", "apiextensions/v1.CustomResourceDefinitionSpec", "conversion", "computed", `{"strategy":"None"}`, "crd.defaultConversion", ""},
+	{"apiextensions/v1", "SetDefaults_ServiceReference", "", "apiextensions/v1.ServiceReference", "port", "set_if_nil", "443", "", ""},
+	// apiregistration.k8s.io/v1.
+	{"apiregistration/v1", "SetDefaults_ServiceReference", "", "apiregistration/v1.ServiceReference", "port", "set_if_nil", "443", "", ""},
 }
 
 func (x *extractor) msgByRef(ref string) *msgState {

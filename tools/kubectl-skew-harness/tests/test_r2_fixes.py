@@ -11,6 +11,7 @@
 7. `diff` client validation against the pinned matrix and documented exit codes
 """
 
+import importlib.util
 import io
 import json
 import os
@@ -30,9 +31,9 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tests"))
 
-from skewharness import cli, controlplane, proto, util
+from skewharness import cli, controlplane, engine, proto, util
 from skewharness.diffing import DiffError, diff_dirs, known_client_ids
-from skewharness.dsl import bg_stop, k, py
+from skewharness.dsl import bg_start, bg_stop, k, py
 from skewharness.engine import Res, cleanup_bg, run_step
 from skewharness.groups import Group
 from skewharness.groups import watch as w
@@ -351,6 +352,73 @@ class StrictWatch410(unittest.TestCase):
         self.assertFalse(w._bookmark_checks(http_res(b"BOOKMARK"), ctx)[0])
 
 
+class StrictWatchListOrdering(unittest.TestCase):
+    @staticmethod
+    def _added(name: str, rv: str) -> dict:
+        return {"type": "ADDED", "object": {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"name": name, "resourceVersion": rv}}}
+
+    @staticmethod
+    def _progress_bm(rv: str) -> dict:
+        return {"type": "BOOKMARK", "object": {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"resourceVersion": rv}}}
+
+    @staticmethod
+    def _end_bm(rv: str) -> dict:
+        return {
+            "type": "BOOKMARK",
+            "object": {
+                "kind": "ConfigMap",
+                "apiVersion": "v1",
+                "metadata": {"resourceVersion": rv, "annotations": {w.INITIAL_EVENTS_END: "true"}},
+            },
+        }
+
+    def test_accepts_exact_seeded_added_then_end_bookmark_and_trailing_progress(self):
+        good = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12")]
+        ok, desc = w._initial_events_end(Res(0, data=good), None)
+        self.assertTrue(ok)
+        self.assertEqual(desc, "2 initial ADDED events then a BOOKMARK annotated k8s.io/initial-events-end=true")
+        self.assertTrue(w._bookmark_covers_initial(Res(0, data=good), None)[0])
+
+        # Reverse order of seeded objects + optional progress bookmark after end bookmark is valid.
+        good_rev = [self._added("w3b", "11"), self._added("w3a", "10"), self._end_bm("11"), self._progress_bm("15")]
+        self.assertTrue(w._initial_events_end(Res(0, data=good_rev), None)[0])
+        self.assertTrue(w._bookmark_covers_initial(Res(0, data=good_rev), None)[0])
+
+    def test_rejects_added_after_end_bookmark_and_interleaved_progress(self):
+        # Exact P1-1 regression: ADDED w3a, progress bookmark, end bookmark, then ADDED w3b.
+        repro = [self._added("w3a", "10"), self._progress_bm("11"), self._end_bm("12"), self._added("w3b", "13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=repro), None)[0])
+
+        # Extra ADDED after the end bookmark must also be rejected.
+        extra_after = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12"), self._added("w3c", "13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=extra_after), None)[0])
+
+        # Duplicate seeded object (missing w3b) or wrong object name before end bookmark.
+        dup_before = [self._added("w3a", "10"), self._added("w3a", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=dup_before), None)[0])
+        wrong_name = [self._added("w3a", "10"), self._added("w3x", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=wrong_name), None)[0])
+
+        # Progress bookmark before initial events shifts end bookmark off index 2.
+        early_bm = [self._progress_bm("9"), self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=early_bm), None)[0])
+
+        # Duplicate end bookmark or non-bookmark event after end bookmark.
+        dup_end = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12"), self._end_bm("13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=dup_end), None)[0])
+        mod_after = [
+            self._added("w3a", "10"),
+            self._added("w3b", "11"),
+            self._end_bm("12"),
+            {"type": "MODIFIED", "object": {"kind": "ConfigMap", "metadata": {"name": "w3a", "resourceVersion": "13"}}},
+        ]
+        self.assertFalse(w._initial_events_end(Res(0, data=mod_after), None)[0])
+
+        # End bookmark RV older than initial ADDED RV fails _bookmark_covers_initial.
+        stale_bm = [self._added("w3a", "10"), self._added("w3b", "12"), self._end_bm("11")]
+        self.assertFalse(w._bookmark_covers_initial(Res(0, data=stale_bm), None)[0])
+
+
 # ---- 4. process groups -------------------------------------------------------------------
 
 LEADER_EXITS = 'sleep 60 & echo $! > "$1"; exit 0'
@@ -433,6 +501,127 @@ class ProcessGroupsAlwaysKilled(unittest.TestCase):
         rc, out, err = util.run_in_group(["sh", "-c", "cat; echo err >&2; exit 3"], "in\n", 10, dict(os.environ), self.tmp)
         self.assertEqual((rc, out, err), (3, "in\n", "err\n"))
 
+    def test_run_in_group_sigterm_between_spawn_and_register(self):
+        real_popen = subprocess.Popen
+        real_register = util.register_child
+        spawned: list[subprocess.Popen] = []
+        events: list[str] = []
+        registered_pgids: list[int | None] = []
+        sleep = shutil.which("sleep") or "/bin/sleep"
+
+        def cleanup_spawned():
+            for p in spawned:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                for pipe in (p.stdin, p.stdout, p.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                util.unregister_child(p)
+
+        self.addCleanup(cleanup_spawned)
+
+        def racing_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            events.append("spawned")
+            os.kill(os.getpid(), signal.SIGTERM)
+            events.append("sigterm_sent")
+            return proc
+
+        def spying_register(p, pgid=None):
+            res = real_register(p, pgid=pgid)
+            self.assertIn(p, util._CHILDREN)
+            registered_pgids.append(util.child_pgid(p))
+            events.append("registered")
+            return res
+
+        with cli.SignalGuard() as guard, _redirect(io.StringIO()), \
+                mock.patch.object(util.subprocess, "Popen", side_effect=racing_popen), \
+                mock.patch.object(util, "register_child", side_effect=spying_register):
+            with self.assertRaises(cli.Interrupted) as cm:
+                util.run_in_group([sleep, "60"], None, 30, dict(os.environ), self.tmp)
+            events.append("interrupted")
+            with guard.deferred():
+                util.kill_children(grace=0.5)
+
+        self.assertEqual(len(spawned), 1)
+        proc = spawned[0]
+        self.assertEqual(cm.exception.signum, signal.SIGTERM)
+        self.assertEqual(cm.exception.exit_code, 143)
+        self.assertEqual(guard.received, signal.SIGTERM)
+        self.assertEqual(events, ["spawned", "sigterm_sent", "registered", "interrupted"])
+        self.assertEqual(registered_pgids, [proc.pid])
+        self.assertIsNotNone(proc.poll(), "spawned child was not reaped after SIGTERM")
+        self.assertTrue(wait_dead(proc.pid), "spawned child survived SIGTERM during spawn-to-register window")
+        self.assertFalse(util.group_alive(proc.pid), "spawned process group survived SIGTERM")
+        self.assertNotIn(proc, util._CHILDREN)
+
+    def test_bg_start_sigterm_between_spawn_and_register(self):
+        real_popen = subprocess.Popen
+        real_register = engine.register_child
+        spawned: list[subprocess.Popen] = []
+        events: list[str] = []
+        ctx = make_ctx(self.tmp)
+        fake = self.tmp / "kubectl"
+        fake.write_text("#!/bin/sh\nexec sleep 60\n")
+        fake.chmod(0o755)
+        ctx.bins["kubectl"] = str(fake)
+
+        def cleanup_spawned():
+            for p in spawned:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                util.unregister_child(p)
+
+        self.addCleanup(cleanup_spawned)
+
+        def racing_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            events.append("spawned")
+            os.kill(os.getpid(), signal.SIGTERM)
+            events.append("sigterm_sent")
+            return proc
+
+        def spying_register(p, pgid=None):
+            res = real_register(p, pgid=pgid)
+            events.append("registered")
+            return res
+
+        with cli.SignalGuard() as guard, _redirect(io.StringIO()), \
+                mock.patch.object(engine.subprocess, "Popen", side_effect=racing_popen), \
+                mock.patch.object(engine, "register_child", side_effect=spying_register):
+            with self.assertRaises(cli.Interrupted) as cm:
+                run_step(bg_start("bg-race", "get", "cm"), ctx)
+            events.append("interrupted")
+            self.assertEqual(len(spawned), 1)
+            self.assertIn(spawned[0], util._CHILDREN)
+            with guard.deferred():
+                killed = util.kill_children(grace=0.5)
+
+        proc = spawned[0]
+        self.assertEqual(cm.exception.signum, signal.SIGTERM)
+        self.assertEqual(events, ["spawned", "sigterm_sent", "registered", "interrupted"])
+        self.assertEqual(killed, 1)
+        self.assertIsNotNone(proc.poll())
+        self.assertTrue(wait_dead(proc.pid))
+        self.assertFalse(util.group_alive(proc.pid))
+
 
 class ControlPlaneRollback(unittest.TestCase):
     def setUp(self):
@@ -491,6 +680,90 @@ class ControlPlaneRollback(unittest.TestCase):
         worker = read_pid(pidf)
         self.addCleanup(lambda: os.kill(worker, signal.SIGKILL) if controlplane._alive(worker) else None)
         self.assertTrue(wait_dead(worker))
+
+    def test_control_plane_up_sigterm_between_spawn_and_register(self):
+        real_popen = subprocess.Popen
+        real_rollback = controlplane.rollback_started
+        spawned: list[subprocess.Popen] = []
+        sleep = shutil.which("sleep") or "/bin/sleep"
+
+        def cleanup_spawned():
+            for p in spawned:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        self.addCleanup(cleanup_spawned)
+
+        class UnhandledSigterm(BaseException):
+            pass
+
+        def outer_sigterm(signum, frame):
+            raise UnhandledSigterm(signum)
+
+        old_handler = signal.signal(signal.SIGTERM, outer_sigterm)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_handler)
+
+        for action, inner_name, daemon in (("up", "_up", "etcd"), ("k3s-up", "_k3s_up", "k3s")):
+            with self.subTest(action=action):
+                run_dir = self.tmp / action
+                events: list[str] = []
+                active_guards_during_spawn: list[int] = []
+                rollback_stopped: list[list[str]] = []
+                case_spawned: list[subprocess.Popen] = []
+
+                class TrackingList(list):
+                    def append(self, item):
+                        super().append(item)
+                        events.append("registered")
+
+                def racing_popen(*args, **kwargs):
+                    active_guards_during_spawn.append(len(util._ACTIVE_GUARDS))
+                    proc = real_popen(*args, **kwargs)
+                    spawned.append(proc)
+                    case_spawned.append(proc)
+                    events.append("spawned")
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    events.append("sigterm_sent")
+                    return proc
+
+                def spying_rollback(d=None, grace=10):
+                    events.append("rollback")
+                    stopped = real_rollback(d, grace=grace)
+                    rollback_stopped.append(stopped)
+                    return stopped
+
+                def fake_inner(d, *_rest):
+                    controlplane._spawn(d, daemon, [sleep, "60"])
+                    raise AssertionError("Interrupted should have been raised on exit from _spawn")
+
+                tracked = TrackingList()
+                with mock.patch.dict(os.environ, {"SKEW_HARNESS_SANDBOX": "1"}), \
+                        mock.patch.object(controlplane, "_STARTED", tracked), \
+                        mock.patch.object(controlplane, inner_name, fake_inner), \
+                        mock.patch.object(controlplane, "_require_ports_free", lambda ports: None), \
+                        mock.patch.object(controlplane.subprocess, "Popen", side_effect=racing_popen), \
+                        mock.patch.object(controlplane, "rollback_started", side_effect=spying_rollback), \
+                        _redirect(io.StringIO()):
+                    rc = cli.main(["control-plane", action, "--dir", str(run_dir)])
+
+                self.assertEqual(rc, 128 + signal.SIGTERM)
+                self.assertEqual(active_guards_during_spawn, [1])
+                self.assertEqual(util._ACTIVE_GUARDS, [])
+                self.assertEqual(events, ["spawned", "sigterm_sent", "registered", "rollback"])
+                self.assertEqual(rollback_stopped, [[daemon]])
+                self.assertEqual(len(case_spawned), 1)
+                proc = case_spawned[0]
+                self.assertIsNotNone(proc.poll(), f"spawned {daemon} daemon was not reaped on rollback")
+                self.assertTrue(wait_dead(proc.pid), f"spawned {daemon} daemon survived SIGTERM rollback")
+                self.assertFalse(util.group_alive(proc.pid), f"spawned {daemon} process group survived rollback")
+                self.assertEqual(tracked, [])
+                self.assertFalse((run_dir / f"{daemon}.pid").exists())
 
 
 # ---- 5. protobuf strictness --------------------------------------------------------------
@@ -678,6 +951,73 @@ class DiffExitCodes(unittest.TestCase):
         self.assertEqual(diff_rc(str(self.exp), str(self.act), "--client", "helm-4"), 2)  # pinned, but no transcripts
         self.assertEqual(diff_rc(str(self.exp)), 2)  # argparse: missing positional
         self.assertEqual(diff_rc(str(self.exp), str(self.act), "--max-lines", "many"), 2)
+
+
+# ---- 8. kubectl-watch: strict LIST-before-WATCH request ordering ---------------------------
+
+def _load_test_watch():
+    path = HERE.parent / "kubectl-watch" / "test_watch.py"
+    spec = importlib.util.spec_from_file_location("rk_test_watch_r3", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class StrictListBeforeWatchOrder(unittest.TestCase):
+    COLLECTION = "/api/v1/namespaces/watch-1-37/configmaps"
+    ITEM = "/api/v1/namespaces/watch-1-37/configmaps/res-auto"
+    SELECTOR = "res=auto"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tw = _load_test_watch()
+
+    def _req(self, target: str, *, method: str = "GET", status: int = 200) -> dict:
+        return {"method": method, "status": status, "target": target}
+
+    def test_accepts_list_then_watch_with_exact_path_and_selector(self):
+        list_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto")
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        self.assertEqual(
+            self.tw._find_list_before_watch([list_req, watch_req], self.COLLECTION, self.SELECTOR),
+            (list_req, watch_req),
+        )
+        # Explicit watch=false on LIST is also accepted.
+        list_false = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&watch=false")
+        self.assertEqual(
+            self.tw._find_list_before_watch([list_false, watch_req], self.COLLECTION, self.SELECTOR),
+            (list_false, watch_req),
+        )
+
+    def test_rejects_watch_before_list(self):
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        list_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto")
+        self.assertIsNone(
+            self.tw._find_list_before_watch([watch_req, list_req], self.COLLECTION, self.SELECTOR)
+        )
+        # Even if a second WATCH appears after the trailing LIST, the first matching WATCH had no prior LIST.
+        self.assertIsNone(
+            self.tw._find_list_before_watch([watch_req, list_req, watch_req], self.COLLECTION, self.SELECTOR)
+        )
+
+    def test_rejects_item_get_instead_of_collection_list(self):
+        item_get = self._req(f"{self.ITEM}?labelSelector=res%3Dauto")
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        self.assertIsNone(
+            self.tw._find_list_before_watch([item_get, watch_req], self.COLLECTION, self.SELECTOR)
+        )
+        # Also reject non-200 LIST, wrong selector, or missing selector.
+        for bad_list in (
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto", status=500),
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dother"),
+            self._req(f"{self.COLLECTION}"),
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&watch="),
+        ):
+            self.assertIsNone(
+                self.tw._find_list_before_watch([bad_list, watch_req], self.COLLECTION, self.SELECTOR),
+                bad_list,
+            )
 
 
 if __name__ == "__main__":

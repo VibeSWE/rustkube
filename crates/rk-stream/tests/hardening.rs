@@ -7,6 +7,10 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -14,11 +18,15 @@ use rk_stream::spdy::frame::{self, Frame, goaway, kind, rst};
 use rk_stream::spdy::headers::HeaderEncoder;
 use rk_stream::spdy::session::{MAX_TRAILING_HEADER_BYTES, MAX_TRAILING_HEADER_FRAMES};
 use rk_stream::spdy::{Headers, Session, SessionConfig, exec::ExecStreams};
+use rk_stream::ws::{
+    ExecCodec, ExecWsConfig, ExecWsOptions, Message, WsCodec, serve_exec, serve_exec_with_options,
+};
 use rk_stream::{
     Channel, ChannelMsg, ChannelSet, Error, Role, StreamOptions, StreamProtocol, TerminalSize,
     channel::status,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(20);
@@ -822,4 +830,1284 @@ async fn spdy_exec_stdout_reset_does_not_stop_stdin_or_resize() {
             }),
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_serve_exec_full_channel_still_detects_peer_disconnect() {
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let opts = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: false,
+    };
+    // Tiny ChannelSet capacity=2; the consumer does not read `backend.rx` until after the
+    // disconnect, so `wire_set.tx` fills!
+    let (wire_set, mut backend) = ChannelSet::pair(2);
+    let server_task = tokio::spawn(serve_exec(
+        server_io,
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        Some(opts),
+        1024 * 1024,
+    ));
+
+    // Client sends 3 stdin frames (fills capacity=2 + 1 pending in exec_read_loop), then drops IO.
+    let mut client_io = client_io;
+    let mut ws = rk_stream::ws::WsCodec::new(Role::Client, 1024 * 1024);
+    let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+    let mut out = BytesMut::new();
+    for _ in 0..3 {
+        codec
+            .encode(
+                &ChannelMsg::Data(Channel::Stdin, Bytes::from_static(b"fill-channel")),
+                &mut ws,
+                &mut out,
+            )
+            .unwrap();
+    }
+    client_io.write_all(&out).await.unwrap();
+    client_io.flush().await.unwrap();
+    // Wait briefly so the server fills `wire_set.tx` and enters backpressure.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(client_io);
+
+    // Every frame decoded before the disconnect is still owed to the consumer (P1-2): once
+    // it reads them, the pump finishes promptly.
+    let mut got = 0usize;
+    timeout(Duration::from_secs(1), async {
+        while let Some(msg) = backend.rx.recv().await {
+            assert_eq!(
+                msg,
+                ChannelMsg::Data(Channel::Stdin, Bytes::from_static(b"fill-channel"))
+            );
+            got += 1;
+        }
+    })
+    .await
+    .expect("buffered frames were not delivered after peer disconnect");
+    assert_eq!(got, 3);
+    timeout(Duration::from_secs(1), server_task)
+        .await
+        .expect("ws serve_exec hung on peer disconnect while tx channel was full")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_serve_exec_5_queued_events_and_close_terminates_cleanly() {
+    let opts = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: false,
+    };
+
+    // Part A: cap=2 channel + 5 data events + Close with default config -> Close echoed at
+    // once (consumer paused), then all 5 events delivered in order before the pump ends.
+    {
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (wire_set, mut backend) = ChannelSet::pair(2);
+        let server_task = tokio::spawn(serve_exec(
+            server_io,
+            Role::Server,
+            ExecCodec::new(StreamProtocol::V5, Role::Server),
+            wire_set,
+            Some(opts),
+            1024 * 1024,
+        ));
+
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let mut out = BytesMut::new();
+        for i in 0..5u8 {
+            codec
+                .encode(
+                    &ChannelMsg::Data(Channel::Stdin, Bytes::from(vec![b'a' + i; 32])),
+                    &mut ws,
+                    &mut out,
+                )
+                .unwrap();
+        }
+        ws.encode(&Message::Close(Some((1000, Bytes::new()))), &mut out);
+        client_io.write_all(&out).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        // Server must echo Close(1000) and exit cleanly without hanging.
+        let mut read_buf = BytesMut::new();
+        let mut saw_close = false;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                while let Some(msg) = ws.decode(&mut read_buf).unwrap() {
+                    if matches!(msg, Message::Close(Some((1000, _)))) {
+                        saw_close = true;
+                        return;
+                    }
+                }
+                if client_io.read_buf(&mut read_buf).await.unwrap() == 0 {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for Close echo");
+        assert!(saw_close, "server did not echo Close(1000)");
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(1), async {
+            while let Some(msg) = backend.rx.recv().await {
+                got.push(msg);
+            }
+        })
+        .await
+        .expect("queued events were not delivered after Close");
+        let want: Vec<_> = (0..5u8)
+            .map(|i| ChannelMsg::Data(Channel::Stdin, Bytes::from(vec![b'a' + i; 32])))
+            .collect();
+        assert_eq!(got, want, "Close dropped already-decoded events");
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("serve_exec hung after 5 queued events + Close")
+            .unwrap()
+            .unwrap();
+    }
+
+    // Part B: 5 data events exceeding cap=2 (queued, reads still live) and a silent peer
+    // that never answers Ping -> terminates via Pong timeout within < 1s!
+    {
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (wire_set, _backend) = ChannelSet::pair(2);
+        let cfg = ExecWsConfig {
+            max_pending_events: 8,
+            max_pending_bytes: 1024 * 1024,
+            backpressure_ping_interval: Duration::from_millis(40),
+            pong_timeout: Some(Duration::from_millis(150)),
+            close_send_timeout: Duration::from_secs(1),
+        };
+        let server_task = tokio::spawn(serve_exec_with_options(
+            server_io,
+            Role::Server,
+            ExecCodec::new(StreamProtocol::V5, Role::Server),
+            wire_set,
+            Some(opts),
+            1024 * 1024,
+            ExecWsOptions {
+                config: cfg,
+                ..ExecWsOptions::default()
+            },
+        ));
+
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let mut out = BytesMut::new();
+        for i in 0..5u8 {
+            codec
+                .encode(
+                    &ChannelMsg::Data(Channel::Stdin, Bytes::from(vec![b'x' + (i % 3); 64])),
+                    &mut ws,
+                    &mut out,
+                )
+                .unwrap();
+        }
+        // The peer then goes silent: it never answers Ping frames (nor reads at all).
+        client_io.write_all(&out).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let res = timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("serve_exec hung past Pong timeout with >cap queued events")
+            .unwrap();
+        assert_eq!(res, Err(Error::ConnectionClosed));
+        drop(client_io);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_serve_exec_backpressured_resizes_never_reverse_order() {
+    let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let opts = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: true,
+    };
+    let (wire_set, mut backend) = ChannelSet::pair(2);
+    let server_task = tokio::spawn(serve_exec(
+        server_io,
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        Some(opts),
+        1024 * 1024,
+    ));
+
+    let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+    let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+    let mut out = BytesMut::new();
+    // Fill capacity=2 with two stdin frames so the VERY FIRST backpressured message is Resize(80,24),
+    // followed immediately by Resize(120,40)!
+    for payload in [b"one".as_slice(), b"two".as_slice()] {
+        codec
+            .encode(
+                &ChannelMsg::Data(Channel::Stdin, Bytes::copy_from_slice(payload)),
+                &mut ws,
+                &mut out,
+            )
+            .unwrap();
+    }
+    codec
+        .encode(
+            &ChannelMsg::Resize(TerminalSize {
+                width: 80,
+                height: 24,
+            }),
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+    codec
+        .encode(
+            &ChannelMsg::Resize(TerminalSize {
+                width: 120,
+                height: 40,
+            }),
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+    client_io.write_all(&out).await.unwrap();
+    client_io.flush().await.unwrap();
+
+    // Give reader a moment to fill tx (2 slots) and coalesce both backpressured resizes.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut resizes = Vec::new();
+    let mut saw_data = 0usize;
+    timeout(Duration::from_secs(1), async {
+        while saw_data < 2 || resizes.is_empty() {
+            let msg = backend.rx.recv().await.expect("backend.rx closed early");
+            match msg {
+                ChannelMsg::Resize(sz) => resizes.push(sz),
+                ChannelMsg::Data(Channel::Stdin, _) => saw_data += 1,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out draining backend.rx");
+
+    // Now send Close(1000) and confirm no stale (80, 24) arrives afterwards.
+    let mut close_out = BytesMut::new();
+    ws.encode(&Message::Close(Some((1000, Bytes::new()))), &mut close_out);
+    client_io.write_all(&close_out).await.unwrap();
+    client_io.flush().await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        while let Some(msg) = backend.rx.recv().await {
+            if let ChannelMsg::Resize(sz) = msg {
+                resizes.push(sz);
+            }
+        }
+    })
+    .await
+    .expect("timed out draining remaining backend.rx");
+
+    assert!(
+        !resizes.is_empty(),
+        "expected at least one resize to be delivered"
+    );
+    assert_eq!(
+        resizes.last().copied(),
+        Some(TerminalSize {
+            width: 120,
+            height: 40
+        }),
+        "resizes were reversed under backpressure: {resizes:?}"
+    );
+    // Ensure (80, 24) never appeared AFTER (120, 40).
+    let pos_120 = resizes.iter().position(|&s| {
+        s == TerminalSize {
+            width: 120,
+            height: 40,
+        }
+    });
+    let pos_80 = resizes.iter().rposition(|&s| {
+        s == TerminalSize {
+            width: 80,
+            height: 24,
+        }
+    });
+    if let (Some(p120), Some(p80)) = (pos_120, pos_80) {
+        assert!(
+            p80 < p120,
+            "older resize (80,24) delivered after newer (120,40): {resizes:?}"
+        );
+    }
+
+    drop(backend.tx);
+    timeout(Duration::from_secs(1), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_serve_exec_full_ctrl_queue_still_flushes_close_echo() {
+    let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let opts = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: false,
+    };
+    let (wire_set, mut backend) = ChannelSet::pair(2);
+    let server_task = tokio::spawn(serve_exec(
+        server_io,
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        Some(opts),
+        1024 * 1024,
+    ));
+
+    let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+    let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+    let mut out = BytesMut::new();
+    // Fill tx (cap=2) + 1 queued so inbound backpressure is active.
+    for _ in 0..3 {
+        codec
+            .encode(
+                &ChannelMsg::Data(Channel::Stdin, Bytes::from_static(b"fill")),
+                &mut ws,
+                &mut out,
+            )
+            .unwrap();
+    }
+    // Flood 8 Pings (> ctrl channel capacity 4) immediately followed by Close(1000) in one burst!
+    for i in 0..8u8 {
+        ws.encode(&Message::Ping(Bytes::from(vec![i])), &mut out);
+    }
+    ws.encode(&Message::Close(Some((1000, Bytes::new()))), &mut out);
+    client_io.write_all(&out).await.unwrap();
+    client_io.flush().await.unwrap();
+
+    // Client MUST receive the Close(1000) echo even though ctrl queue was saturated by Pings!
+    let mut read_buf = BytesMut::new();
+    let mut saw_close = false;
+    timeout(Duration::from_secs(1), async {
+        loop {
+            while let Some(msg) = ws.decode(&mut read_buf).unwrap() {
+                if matches!(msg, Message::Close(Some((1000, _)))) {
+                    saw_close = true;
+                    return;
+                }
+            }
+            if client_io.read_buf(&mut read_buf).await.unwrap() == 0 {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Close echo after full ctrl queue");
+    assert!(
+        saw_close,
+        "Close(1000) echo was dropped when ctrl queue was full"
+    );
+
+    let mut got = 0usize;
+    timeout(Duration::from_secs(1), async {
+        while let Some(msg) = backend.rx.recv().await {
+            assert_eq!(
+                msg,
+                ChannelMsg::Data(Channel::Stdin, Bytes::from_static(b"fill"))
+            );
+            got += 1;
+        }
+    })
+    .await
+    .expect("queued events were not delivered after Close");
+    assert_eq!(got, 3);
+    timeout(Duration::from_secs(1), server_task)
+        .await
+        .expect("serve_exec hung after Close echo")
+        .unwrap()
+        .unwrap();
+}
+
+// -----------------------------------------------------------------------------
+// Astra 6.2 R4: WebSocket exec backpressure, Close drain and write deadlines.
+// -----------------------------------------------------------------------------
+
+const EXEC_OPTS: StreamOptions = StreamOptions {
+    stdin: true,
+    stdout: true,
+    stderr: false,
+    tty: false,
+};
+
+fn stdin(fill: u8, len: usize) -> ChannelMsg {
+    ChannelMsg::Data(Channel::Stdin, Bytes::from(vec![fill; len]))
+}
+
+/// Client → server WebSocket frames for `msgs` (v5).
+fn client_frames(msgs: &[ChannelMsg]) -> BytesMut {
+    let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+    let mut ws = WsCodec::new(Role::Client, 1 << 20);
+    let mut out = BytesMut::new();
+    for msg in msgs {
+        codec.encode(msg, &mut ws, &mut out).unwrap();
+    }
+    out
+}
+
+fn close_frame(ws: &mut WsCodec, out: &mut BytesMut) {
+    ws.encode(&Message::Close(Some((1000, Bytes::new()))), out);
+}
+
+/// A client that answers every server `Ping` with a `Pong` (counting them) and writes
+/// whatever frames the test hands it.
+struct ResponsivePeer {
+    cmd: mpsc::Sender<BytesMut>,
+    task: tokio::task::JoinHandle<bool>,
+}
+
+impl ResponsivePeer {
+    fn spawn(io: DuplexStream) -> (Self, Arc<AtomicUsize>) {
+        let pongs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&pongs);
+        let (cmd, mut cmd_rx) = mpsc::channel::<BytesMut>(16);
+        let task = tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(io);
+            let mut ws = WsCodec::new(Role::Client, 1 << 20);
+            let mut rbuf = BytesMut::new();
+            let mut saw_close = false;
+            let mut cmd_open = true;
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv(), if cmd_open => match cmd {
+                        Some(bytes) => wr.write_all(&bytes).await.unwrap(),
+                        None => cmd_open = false,
+                    },
+                    n = rd.read_buf(&mut rbuf) => {
+                        if n.unwrap() == 0 {
+                            return saw_close;
+                        }
+                        while let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                            match msg {
+                                Message::Ping(p) => {
+                                    let mut out = BytesMut::new();
+                                    ws.encode(&Message::Pong(p), &mut out);
+                                    wr.write_all(&out).await.unwrap();
+                                    counter.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Message::Close(_) => saw_close = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (Self { cmd, task }, pongs)
+    }
+
+    async fn send(&self, msgs: &[ChannelMsg]) {
+        self.cmd.send(client_frames(msgs)).await.unwrap();
+    }
+
+    async fn send_close(&self) {
+        let mut out = BytesMut::new();
+        close_frame(&mut WsCodec::new(Role::Client, 1 << 20), &mut out);
+        self.cmd.send(out).await.unwrap();
+    }
+
+    /// Whether the peer saw the server's Close before EOF.
+    async fn finish(self) -> bool {
+        drop(self.cmd);
+        timeout(T, self.task).await.unwrap().unwrap()
+    }
+}
+
+/// Read `io` until a `Pong` carrying `want` arrives (`true`) or `within` elapses.
+async fn wait_for_pong(
+    io: &mut DuplexStream,
+    ws: &mut WsCodec,
+    rbuf: &mut BytesMut,
+    want: &[u8],
+    within: Duration,
+) -> bool {
+    timeout(within, async {
+        loop {
+            while let Some(msg) = ws.decode(rbuf).unwrap() {
+                if matches!(&msg, Message::Pong(p) if &p[..] == want) {
+                    return;
+                }
+            }
+            if io.read_buf(rbuf).await.unwrap() == 0 {
+                std::future::pending::<()>().await;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// P1-1: a responsive peer whose stdin fills the inbound queue (consumer paused) keeps
+/// answering Pings and is never timed out; its `Resize` is delivered immediately; when a
+/// further data frame parks (socket reads paused) the Pong deadline is suspended rather
+/// than enforced; and once the consumer resumes every stdin byte arrives intact, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_responsive_peer_with_full_stdin_queue_is_never_timed_out() {
+    const CHUNK: usize = 8 * 1024;
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let (wire_set, mut backend) = ChannelSet::pair(2);
+    let (resize_tx, mut resize_rx) = tokio::sync::watch::channel(None);
+    let cfg = ExecWsConfig {
+        max_pending_events: 64,
+        max_pending_bytes: 8 * CHUNK,
+        backpressure_ping_interval: Duration::from_millis(30),
+        pong_timeout: Some(Duration::from_millis(150)),
+        close_send_timeout: Duration::from_secs(1),
+    };
+    let server_task = tokio::spawn(serve_exec_with_options(
+        server_io,
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        Some(StreamOptions {
+            tty: true,
+            ..EXEC_OPTS
+        }),
+        1 << 20,
+        ExecWsOptions {
+            config: cfg,
+            resize_tx: Some(resize_tx),
+            ..ExecWsOptions::default()
+        },
+    ));
+    let (peer, pongs) = ResponsivePeer::spawn(client_io);
+
+    // Phase 1: 2 frames fill `set.tx`, 8 more fill the queue to exactly `max_pending_bytes`.
+    let phase1: Vec<_> = (0..10u8).map(|i| stdin(i, CHUNK)).collect();
+    peer.send(&phase1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !server_task.is_finished(),
+        "responsive peer was timed out with a full stdin queue"
+    );
+    assert!(
+        pongs.load(Ordering::SeqCst) >= 2,
+        "no liveness Ping/Pong was exchanged under backpressure"
+    );
+
+    // A Resize sent now is read and delivered at once despite the full stdin queue.
+    let want = TerminalSize {
+        width: 132,
+        height: 43,
+    };
+    peer.send(&[ChannelMsg::Resize(want)]).await;
+    timeout(
+        Duration::from_millis(500),
+        resize_rx.wait_for(|s| *s == Some(want)),
+    )
+    .await
+    .expect("Resize was blocked behind the full stdin queue")
+    .unwrap();
+
+    // Phase 2: one more frame does not fit and parks, pausing reads. The peer keeps
+    // answering, but its Pongs sit unread: the deadline is suspended, not enforced.
+    peer.send(&[stdin(10, CHUNK)]).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !server_task.is_finished(),
+        "responsive peer was timed out while socket reads were paused"
+    );
+
+    // Phase 3: the consumer resumes: every stdin frame arrives intact and in order.
+    for i in 0..11u8 {
+        let msg = timeout(Duration::from_secs(1), backend.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg, stdin(i, CHUNK), "stdin frame {i}");
+    }
+    // Reads resumed and the queued Pongs cleared the deadline.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !server_task.is_finished(),
+        "responsive peer was timed out after reads resumed"
+    );
+
+    peer.send_close().await;
+    assert_eq!(
+        timeout(Duration::from_secs(1), backend.rx.recv())
+            .await
+            .unwrap(),
+        None
+    );
+    timeout(Duration::from_secs(1), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(peer.finish().await, "peer never saw the Close echo");
+}
+
+/// P1-1 / P2-5: `max_pending_bytes` is strict. With a 1 MiB cap and `set.tx` full, a
+/// second 600 KiB frame is never queued next to the first: it parks and socket reads
+/// pause, so a Ping sent behind it stays unanswered until the consumer frees room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_max_pending_bytes_is_strict_for_600kib_frames() {
+    const BIG: usize = 600 * 1024;
+    let (mut client_io, server_io) = tokio::io::duplex(4 << 20);
+    let (wire_set, mut backend) = ChannelSet::pair(1);
+    let cfg = ExecWsConfig {
+        max_pending_events: 16,
+        max_pending_bytes: 1024 * 1024,
+        backpressure_ping_interval: Duration::from_secs(60),
+        pong_timeout: Some(Duration::from_secs(60)),
+        close_send_timeout: Duration::from_secs(1),
+    };
+    let server_task = tokio::spawn(serve_exec_with_options(
+        server_io,
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        Some(EXEC_OPTS),
+        1 << 20,
+        ExecWsOptions {
+            config: cfg,
+            ..ExecWsOptions::default()
+        },
+    ));
+
+    // f0 -> `set.tx`; f1 -> queue (600 KiB); f2 would make 1200 KiB > 1 MiB -> parked.
+    let mut out = client_frames(&[stdin(0, BIG), stdin(1, BIG), stdin(2, BIG)]);
+    let mut ws = WsCodec::new(Role::Client, 1 << 20);
+    ws.encode(&Message::Ping(Bytes::from_static(b"probe")), &mut out);
+    client_io.write_all(&out).await.unwrap();
+
+    let mut rbuf = BytesMut::new();
+    assert!(
+        !wait_for_pong(
+            &mut client_io,
+            &mut ws,
+            &mut rbuf,
+            b"probe",
+            Duration::from_millis(400)
+        )
+        .await,
+        "the Ping behind the parked frame was read: two 600 KiB frames shared a 1 MiB queue"
+    );
+
+    // The consumer takes f0: f1 moves to `set.tx`, f2 now fits, reads resume -> Pong.
+    assert_eq!(backend.rx.recv().await.unwrap(), stdin(0, BIG));
+    assert!(
+        wait_for_pong(
+            &mut client_io,
+            &mut ws,
+            &mut rbuf,
+            b"probe",
+            Duration::from_secs(2)
+        )
+        .await,
+        "socket reads did not resume once the queue had room"
+    );
+    assert_eq!(backend.rx.recv().await.unwrap(), stdin(1, BIG));
+    assert_eq!(backend.rx.recv().await.unwrap(), stdin(2, BIG));
+
+    let mut out = BytesMut::new();
+    close_frame(&mut ws, &mut out);
+    client_io.write_all(&out).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), backend.rx.recv())
+            .await
+            .unwrap(),
+        None
+    );
+    timeout(Duration::from_secs(1), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// P1-2: a clean Close never drops already-decoded events. The client's consumer is
+/// paused while the server sends stdout, a final `Status` and Close; the Close is echoed
+/// at once, and when the consumer resumes it still receives every stdout frame and the
+/// `Status`, in order, before `rx` ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_close_preserves_buffered_stdout_and_status() {
+    let (client_io, mut server_io) = tokio::io::duplex(1 << 20);
+    let (wire_set, mut app) = ChannelSet::pair(2);
+    let client_task = tokio::spawn(serve_exec(
+        client_io,
+        Role::Client,
+        ExecCodec::new(StreamProtocol::V5, Role::Client),
+        wire_set,
+        None,
+        1 << 20,
+    ));
+
+    let server_codec = ExecCodec::new(StreamProtocol::V5, Role::Server);
+    let mut ws = WsCodec::new(Role::Server, 1 << 20);
+    let mut out = BytesMut::new();
+    let mut want = Vec::new();
+    for i in 0..10u32 {
+        let msg = ChannelMsg::Data(Channel::Stdout, Bytes::from(format!("out-{i}")));
+        server_codec.encode(&msg, &mut ws, &mut out).unwrap();
+        want.push(msg);
+    }
+    let exit = ChannelMsg::Status(status::exit_code(7));
+    server_codec.encode(&exit, &mut ws, &mut out).unwrap();
+    want.push(exit);
+    close_frame(&mut ws, &mut out);
+    server_io.write_all(&out).await.unwrap();
+
+    // The Close is echoed while the consumer is still paused.
+    let mut rbuf = BytesMut::new();
+    timeout(Duration::from_secs(1), async {
+        loop {
+            while let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                if matches!(msg, Message::Close(Some((1000, _)))) {
+                    return;
+                }
+            }
+            assert!(
+                server_io.read_buf(&mut rbuf).await.unwrap() > 0,
+                "EOF before the Close echo"
+            );
+        }
+    })
+    .await
+    .expect("Close was not echoed promptly");
+
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(1), async {
+        while let Some(msg) = app.rx.recv().await {
+            got.push(msg);
+        }
+    })
+    .await
+    .expect("buffered events were not delivered after Close");
+    assert_eq!(got, want, "Close dropped buffered stdout / Status");
+    timeout(Duration::from_secs(1), client_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// A transport whose reads work but whose writes, flushes and shutdown never make
+/// progress (a peer that stopped reading, with full socket buffers).
+struct StalledWriter(DuplexStream);
+
+impl AsyncRead for StalledWriter {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StalledWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+/// P1-3: a socket write that never completes cannot outlive `pong_timeout` once a
+/// liveness Ping is requested — whether the stall hits an earlier frame (the ready
+/// signal) or the Ping itself (whose deadline starts before the write).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_stalled_socket_writer_terminates_within_pong_timeout() {
+    for ready in [Some(EXEC_OPTS), None] {
+        let (_peer, server_io) = tokio::io::duplex(64 * 1024);
+        let (wire_set, _backend) = ChannelSet::pair(2);
+        let (ping_tx, ping_rx) = mpsc::channel(1);
+        let cfg = ExecWsConfig {
+            pong_timeout: Some(Duration::from_millis(200)),
+            ..ExecWsConfig::default()
+        };
+        let server_task = tokio::spawn(serve_exec_with_options(
+            StalledWriter(server_io),
+            Role::Server,
+            ExecCodec::new(StreamProtocol::V5, Role::Server),
+            wire_set,
+            ready,
+            1 << 20,
+            ExecWsOptions {
+                config: cfg,
+                ping_rx: Some(ping_rx),
+                ..ExecWsOptions::default()
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        ping_tx.send(()).await.unwrap();
+        let res = timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("a stalled socket write outlived pong_timeout")
+            .unwrap();
+        assert_eq!(res, Err(Error::ConnectionClosed), "ready={ready:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "ready={ready:?}: took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// P1-3: with the writer stalled and its queue full, the Close reply cannot be queued:
+/// the bounded wait expires and the pump reports that error — it neither hangs nor
+/// claims a clean close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_close_reply_into_stalled_full_ctrl_queue_is_an_error() {
+    let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+    let (wire_set, _backend) = ChannelSet::pair(2);
+    let cfg = ExecWsConfig {
+        pong_timeout: Some(Duration::from_millis(300)),
+        close_send_timeout: Duration::from_millis(100),
+        ..ExecWsConfig::default()
+    };
+    // The ready signal is the first write and it stalls: the writer never drains `ctrl`.
+    let server_task = tokio::spawn(serve_exec_with_options(
+        StalledWriter(server_io),
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        Some(EXEC_OPTS),
+        1 << 20,
+        ExecWsOptions {
+            config: cfg,
+            ..ExecWsOptions::default()
+        },
+    ));
+    let mut ws = WsCodec::new(Role::Client, 1 << 20);
+    let mut out = BytesMut::new();
+    for i in 0..8u8 {
+        ws.encode(&Message::Ping(Bytes::from(vec![i])), &mut out);
+    }
+    close_frame(&mut ws, &mut out);
+    peer.write_all(&out).await.unwrap();
+    let res = timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("pump hung on a Close reply it could not queue")
+        .unwrap();
+    assert_eq!(res, Err(Error::Io(std::io::ErrorKind::TimedOut)));
+}
+
+/// P1-3 / P2-6: ordinary open + data + peer Close needs no Tokio time driver — the pump
+/// runs to completion on a current-thread runtime built WITHOUT `enable_time()`.
+#[test]
+fn ws_ordinary_exec_and_close_need_no_time_driver() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (wire_set, mut backend) = ChannelSet::pair(8);
+        let server = serve_exec(
+            server_io,
+            Role::Server,
+            ExecCodec::new(StreamProtocol::V5, Role::Server),
+            wire_set,
+            Some(EXEC_OPTS),
+            1 << 20,
+        );
+        let app = async {
+            backend
+                .tx
+                .send(ChannelMsg::Data(
+                    Channel::Stdout,
+                    Bytes::from_static(b"hello"),
+                ))
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while let Some(msg) = backend.rx.recv().await {
+                got.push(msg);
+            }
+            got
+        };
+        let client = async {
+            let out = client_frames(&[stdin(1, 3), stdin(2, 3), ChannelMsg::Close(Channel::Stdin)]);
+            client_io.write_all(&out).await.unwrap();
+            let mut ws = WsCodec::new(Role::Client, 1 << 20);
+            let mut rbuf = BytesMut::new();
+            let mut frames = Vec::new();
+            let mut closed = false;
+            loop {
+                while let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                    let hello = matches!(&msg, Message::Binary(b) if &b[..] == b"\x01hello");
+                    frames.push(msg);
+                    if hello && !closed {
+                        closed = true;
+                        let mut out = BytesMut::new();
+                        close_frame(&mut ws, &mut out);
+                        client_io.write_all(&out).await.unwrap();
+                    }
+                }
+                if client_io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                    return frames;
+                }
+            }
+        };
+        let (res, got, frames) = tokio::join!(server, app, client);
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            got,
+            [stdin(1, 3), stdin(2, 3), ChannelMsg::Close(Channel::Stdin)]
+        );
+        assert_eq!(
+            frames.last(),
+            Some(&Message::Close(Some((1000, Bytes::new())))),
+            "{frames:?}"
+        );
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Astra 6.2 R5: Ping flush ordering, write deadline vs. paused reads, timer-free Close.
+// -----------------------------------------------------------------------------
+
+/// A write gate shared by a test and [`GatedIo`]: while closed, writes and flushes park
+/// (registering the waker) until the test opens it.
+#[derive(Clone, Default)]
+struct Gate(Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>);
+
+impl Gate {
+    fn set_closed(&self, closed: bool) {
+        let waker = {
+            let mut g = self.0.lock().unwrap();
+            g.0 = closed;
+            if closed { None } else { g.1.take() }
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn poll_open(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut g = self.0.lock().unwrap();
+        if g.0 {
+            g.1 = Some(cx.waker().clone());
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+}
+
+/// A transport whose writes and flushes wait for a [`Gate`].
+struct GatedIo {
+    io: DuplexStream,
+    gate: Gate,
+}
+
+impl AsyncRead for GatedIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GatedIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        std::task::ready!(this.gate.poll_open(cx));
+        Pin::new(&mut this.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(this.gate.poll_open(cx));
+        Pin::new(&mut this.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+/// R5 P1-1: a Ping requested while a data write is pending (inside the write deadline
+/// guard) is put on the wire as soon as that write completes — before the writer idles —
+/// so a responsive peer answers it and is never timed out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_ping_requested_during_pending_write_is_sent_before_idle() {
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let gate = Gate::default();
+    gate.set_closed(true);
+    let (wire_set, mut backend) = ChannelSet::pair(4);
+    let (ping_tx, ping_rx) = mpsc::channel(1);
+    let cfg = ExecWsConfig {
+        backpressure_ping_interval: Duration::from_secs(60),
+        pong_timeout: Some(Duration::from_millis(300)),
+        ..ExecWsConfig::default()
+    };
+    let server_task = tokio::spawn(serve_exec_with_options(
+        GatedIo {
+            io: server_io,
+            gate: gate.clone(),
+        },
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        None,
+        1 << 20,
+        ExecWsOptions {
+            config: cfg,
+            ping_rx: Some(ping_rx),
+            ..ExecWsOptions::default()
+        },
+    ));
+    let (peer, pongs) = ResponsivePeer::spawn(client_io);
+
+    // A stdout write starts and stays pending on the closed gate...
+    backend
+        .tx
+        .send(ChannelMsg::Data(
+            Channel::Stdout,
+            Bytes::from_static(b"out"),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // ...a Ping is requested meanwhile (its deadline starts now)...
+    ping_tx.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // ...and the write completes well before `pong_timeout`.
+    gate.set_closed(false);
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        pongs.load(Ordering::SeqCst) >= 1,
+        "the Ping requested during a pending write never reached the wire"
+    );
+    assert!(
+        !server_task.is_finished(),
+        "a responsive peer was timed out: the Ping was not sent before idling"
+    );
+
+    peer.send_close().await;
+    assert_eq!(
+        timeout(Duration::from_secs(1), backend.rx.recv())
+            .await
+            .unwrap(),
+        None
+    );
+    timeout(Duration::from_secs(1), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(peer.finish().await, "peer never saw the Close echo");
+}
+
+/// R5 P1-2: paused socket reads suspend only the Pong wait, never an in-progress write.
+/// With an inbound frame parked (reads paused) AND the socket writer stalled, a requested
+/// Ping's write still terminates within `pong_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_stalled_write_with_paused_reads_terminates_within_pong_timeout() {
+    let (mut client_io, server_io) = tokio::io::duplex(1 << 20);
+    let (wire_set, _backend) = ChannelSet::pair(1);
+    let (ping_tx, ping_rx) = mpsc::channel(1);
+    let cfg = ExecWsConfig {
+        max_pending_events: 1,
+        max_pending_bytes: 1024,
+        backpressure_ping_interval: Duration::from_secs(60),
+        pong_timeout: Some(Duration::from_millis(200)),
+        close_send_timeout: Duration::from_secs(1),
+    };
+    let server_task = tokio::spawn(serve_exec_with_options(
+        StalledWriter(server_io),
+        Role::Server,
+        ExecCodec::new(StreamProtocol::V5, Role::Server),
+        wire_set,
+        None,
+        1 << 20,
+        ExecWsOptions {
+            config: cfg,
+            ping_rx: Some(ping_rx),
+            ..ExecWsOptions::default()
+        },
+    ));
+
+    // f0 -> `set.tx` (never consumed), f1 -> queue, f2 parks: socket reads pause.
+    client_io
+        .write_all(&client_frames(&[stdin(0, 64), stdin(1, 64), stdin(2, 64)]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!server_task.is_finished());
+
+    let started = std::time::Instant::now();
+    ping_tx.send(()).await.unwrap();
+    let res = timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("a stalled socket write outlived pong_timeout while reads were paused")
+        .unwrap();
+    assert_eq!(res, Err(Error::ConnectionClosed));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// A transport whose every write, flush and shutdown returns `Poll::Pending` once (waking
+/// itself immediately) before making progress.
+struct YieldOnce {
+    io: DuplexStream,
+    write: bool,
+    flush: bool,
+    shutdown: bool,
+}
+
+impl YieldOnce {
+    fn new(io: DuplexStream) -> Self {
+        Self {
+            io,
+            write: false,
+            flush: false,
+            shutdown: false,
+        }
+    }
+}
+
+/// Alternate: `Pending` (self-woken) on one call, ready on the next.
+fn yield_once(yielded: &mut bool, cx: &mut Context<'_>) -> Poll<()> {
+    if *yielded {
+        *yielded = false;
+        Poll::Ready(())
+    } else {
+        *yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl AsyncRead for YieldOnce {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for YieldOnce {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        std::task::ready!(yield_once(&mut this.write, cx));
+        Pin::new(&mut this.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(yield_once(&mut this.flush, cx));
+        Pin::new(&mut this.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(yield_once(&mut this.shutdown, cx));
+        Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
+/// R5 P1-4: plain `serve_exec` arms no deadline, so an ordinary Close completes on a
+/// current-thread runtime WITHOUT `enable_time()` even when the transport's Close write,
+/// flush and shutdown each return `Poll::Pending` once (no `sleep_until`, no panic).
+#[test]
+fn ws_serve_exec_close_over_pending_transport_needs_no_time_driver() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (wire_set, mut backend) = ChannelSet::pair(8);
+        let server = serve_exec(
+            YieldOnce::new(server_io),
+            Role::Server,
+            ExecCodec::new(StreamProtocol::V5, Role::Server),
+            wire_set,
+            Some(EXEC_OPTS),
+            1 << 20,
+        );
+        let app = async {
+            backend
+                .tx
+                .send(ChannelMsg::Data(
+                    Channel::Stdout,
+                    Bytes::from_static(b"hello"),
+                ))
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while let Some(msg) = backend.rx.recv().await {
+                got.push(msg);
+            }
+            got
+        };
+        let client = async {
+            client_io
+                .write_all(&client_frames(&[stdin(1, 3)]))
+                .await
+                .unwrap();
+            let mut ws = WsCodec::new(Role::Client, 1 << 20);
+            let mut rbuf = BytesMut::new();
+            let mut frames = Vec::new();
+            let mut closed = false;
+            loop {
+                while let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                    let hello = matches!(&msg, Message::Binary(b) if &b[..] == b"\x01hello");
+                    frames.push(msg);
+                    if hello && !closed {
+                        closed = true;
+                        let mut out = BytesMut::new();
+                        close_frame(&mut ws, &mut out);
+                        client_io.write_all(&out).await.unwrap();
+                    }
+                }
+                if client_io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                    return frames;
+                }
+            }
+        };
+        let (res, got, frames) = tokio::join!(server, app, client);
+        assert_eq!(res, Ok(()));
+        assert_eq!(got, [stdin(1, 3)]);
+        assert_eq!(
+            frames.last(),
+            Some(&Message::Close(Some((1000, Bytes::new())))),
+            "{frames:?}"
+        );
+    });
 }

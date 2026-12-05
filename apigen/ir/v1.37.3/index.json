@@ -11,12 +11,42 @@
    "path": "k8s.io/apimachinery",
    "version": "v0.37.3",
    "sum": "h1:0fC5KINyhJo/QZBIkJ2IeqdWtrI+0WGNAFMnTE8HIjI="
+  },
+  {
+   "path": "k8s.io/apiextensions-apiserver",
+   "version": "v0.37.3",
+   "sum": "h1:U66onuXqgzTNfIhH1v7f/kE7MaChTk4nwefHDK9eILo="
+  },
+  {
+   "path": "k8s.io/kube-aggregator",
+   "version": "v0.37.3",
+   "sum": "h1:ih3FF1SUbJEW5lYTBA99Q1mrwLwReYDppPD3XV3TvS4="
   }
  ],
  "openapi_v3": [
   {
    "file": "api__v1_openapi.json",
    "sha256": "d09ab224a98fb9c0e7fd128b6f395f66b23d43b6635272109dcaaafc4a3dd9c9"
+  },
+  {
+   "file": "apis__admissionregistration.k8s.io__v1_openapi.json",
+   "sha256": "4a54b50b7562d3b220cd2e7fd9547bac9585982968f692bc96e99fdcca42dbc3"
+  },
+  {
+   "file": "apis__admissionregistration.k8s.io__v1alpha1_openapi.json",
+   "sha256": "7d41dcbcf2de444ad4d1d0feaee329aaa8d7a6ac53242e996fdab0e376660222"
+  },
+  {
+   "file": "apis__admissionregistration.k8s.io__v1beta1_openapi.json",
+   "sha256": "9109b819da37019a7c83d957029dbacbf8e34b5c2902e2f97c0f5ce80a38e421"
+  },
+  {
+   "file": "apis__apiextensions.k8s.io__v1_openapi.json",
+   "sha256": "41d85b9f6f2757d35b6645086d5bcadf4904a8f0133b00d77e2576b3feb47d56"
+  },
+  {
+   "file": "apis__apiregistration.k8s.io__v1_openapi.json",
+   "sha256": "a8e1310237c1b7a484ab98cd594f1d98e46e6d4c6ae7d7c9fd2c86f4cd91a19c"
   },
   {
    "file": "apis__apps__v1_openapi.json",
@@ -35,8 +65,32 @@
    "sha256": "424e756aa03460e09e39ead79c767dcb0450d0647dd1a4302598d3961c159898"
   },
   {
+   "file": "apis__autoscaling__v2_openapi.json",
+   "sha256": "9c0e4bd6cb82e135feddc7c36459d6bebcdd166409e1df64782582420d2db062"
+  },
+  {
+   "file": "apis__batch__v1_openapi.json",
+   "sha256": "39e41a47689d58ed0ba29c7e576fd88a47917b5c00dd2efaab71c9cf90a6b5f7"
+  },
+  {
+   "file": "apis__certificates.k8s.io__v1_openapi.json",
+   "sha256": "ec9984a600f4e8116faa04e64980bfda39ae4ec30333324900c59e0a8b43b4f8"
+  },
+  {
+   "file": "apis__certificates.k8s.io__v1beta1_openapi.json",
+   "sha256": "862c93b791e05332c611c53d6e5ad9aca897e948f268053d0a92d608160567dd"
+  },
+  {
    "file": "apis__coordination.k8s.io__v1_openapi.json",
    "sha256": "7799819c8dcc9d851cf8ba6150a8e5d4769299391bf7c04b61fe434533b0a2b3"
+  },
+  {
+   "file": "apis__coordination.k8s.io__v1alpha2_openapi.json",
+   "sha256": "ac7ddea6f340e6b15dc9a64a71b66f9cb8ede1915fc21374425b43fc13d27915"
+  },
+  {
+   "file": "apis__coordination.k8s.io__v1beta1_openapi.json",
+   "sha256": "2b24466baffd395c0a88a6e655c2574277c7dc3ffabadbe3ea3480a02f3f8be8"
   },
   {
    "file": "apis__discovery.k8s.io__v1_openapi.json",
@@ -47,8 +101,24 @@
    "sha256": "d987e47b95996c84d6bd05a30e7064e377793641a442d28f884324d6e2e71693"
   },
   {
+   "file": "apis__flowcontrol.apiserver.k8s.io__v1_openapi.json",
+   "sha256": "39016db91b91e617f59cd40e8e8c96b657b583e142c92843f0b603fc99661e27"
+  },
+  {
+   "file": "apis__internal.apiserver.k8s.io__v1alpha1_openapi.json",
+   "sha256": "a8cfae049ce35813a609c15a043850af2f38d458d96f45ca3e6749ce8d945fea"
+  },
+  {
+   "file": "apis__lifecycle.k8s.io__v1alpha1_openapi.json",
+   "sha256": "affaa294525704e113d4e059eb298cb328bd6c2c46e518fcc270ff11845b030f"
+  },
+  {
    "file": "apis__networking.k8s.io__v1_openapi.json",
    "sha256": "253b343c3cae24b9c42df30842b55f54d0aed3b30d91c35aa25bf0511f6c7848"
+  },
+  {
+   "file": "apis__node.k8s.io__v1_openapi.json",
+   "sha256": "d36da40a20d350140016227fe371b3b87dcb8493cd0e56ee3b6e5c14680f0d24"
   },
   {
    "file": "apis__policy__v1_openapi.json",
@@ -57,6 +127,46 @@
   {
    "file": "apis__rbac.authorization.k8s.io__v1_openapi.json",
    "sha256": "58efa60097c0c4bfbde12e27bc14c00bbfd86e927feea109e5e368baee5c6fc0"
+  },
+  {
+   "file": "apis__resource.k8s.io__v1_openapi.json",
+   "sha256": "743996fbedf996cea03b243e83e23b2d254b80d4a0cdcbf8ed8e9874bc449ab6"
+  },
+  {
+   "file": "apis__resource.k8s.io__v1alpha3_openapi.json",
+   "sha256": "9d1665130f5a036c0a2075d89ba08d5500330b23ae27ca3cafda5f0aafeb8fed"
+  },
+  {
+   "file": "apis__resource.k8s.io__v1beta1_openapi.json",
+   "sha256": "c43f1056ca52f2a8d9c7b0c1123315c7863bf4c797ff8461cbdb0963f0080fd0"
+  },
+  {
+   "file": "apis__resource.k8s.io__v1beta2_openapi.json",
+   "sha256": "5b8bbb8c7a14ab015145739dab1486572dc41571c8bd4490dc4f0d9417b7411a"
+  },
+  {
+   "file": "apis__scheduling.k8s.io__v1_openapi.json",
+   "sha256": "c95d06aaea2dbf186b67bd7d1854ee7d06b0be37a8441eb264c6d5db05c33259"
+  },
+  {
+   "file": "apis__scheduling.k8s.io__v1alpha3_openapi.json",
+   "sha256": "f82d942f2614cfd2a5e93f331b2f3bdc84205de7a93dda801aee813f886f39fc"
+  },
+  {
+   "file": "apis__scheduling.k8s.io__v1beta1_openapi.json",
+   "sha256": "9a63eba6a0a0bf0bd6111c0d909a5079c663899783a89d4beaff996db5aa544b"
+  },
+  {
+   "file": "apis__storage.k8s.io__v1_openapi.json",
+   "sha256": "96c4f09112d51adc3d64c73f782927e88956ba6db4fa74b12fff2cf23ea7e5fe"
+  },
+  {
+   "file": "apis__storagemigration.k8s.io__v1_openapi.json",
+   "sha256": "65b0af315e396248fc1b88ac7b9c852f8e4c60350acb95ca1e2eaec4b04d19c7"
+  },
+  {
+   "file": "apis__storagemigration.k8s.io__v1beta1_openapi.json",
+   "sha256": "cdd86caa43e1f1095240ff429bf8cc34bad101155a57ee8f16739ab452703819"
   }
  ],
  "well_known": [
@@ -100,6 +210,20 @@
     "MarshalJSON@intstr.go",
     "UnmarshalCBOR@intstr.go",
     "UnmarshalJSON@intstr.go",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "json",
+   "go": "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1.JSON",
+   "proto": "k8s.io.apiextensions_apiserver.pkg.apis.apiextensions.v1.JSON",
+   "json": "arbitrary raw JSON value or null",
+   "methods": [
+    "MarshalCBOR@marshal.go",
+    "MarshalJSON@marshal.go",
+    "UnmarshalCBOR@marshal.go",
+    "UnmarshalJSON@marshal.go",
     "json.Marshaler",
     "json.Unmarshaler"
    ]
@@ -197,14 +321,14 @@
   {
    "key": "meta/v1",
    "file": "meta_v1.json",
-   "sha256": "40b42877aaad541d7526f4cd584c47925cce4dd39fabaee5679569595e8bfccb",
-   "messages": 38,
-   "fields": 162
+   "sha256": "c42b149361ac7b2518ed082902d241ed8e30bbc390ded7258982577c58cf0fbf",
+   "messages": 39,
+   "fields": 164
   },
   {
    "key": "core/v1",
    "file": "core_v1.json",
-   "sha256": "eb708fe9c24fd51788ea347dddfeadd78101c0019806dc36ea8ba79e6b542d23",
+   "sha256": "f5a3352faf39fe7797cdba54a7be218a92b8ed55993ef5f6f3d2b98a39795d8f",
    "messages": 243,
    "fields": 1069
   },
@@ -237,11 +361,32 @@
    "fields": 26
   },
   {
+   "key": "autoscaling/v2",
+   "file": "autoscaling_v2.json",
+   "sha256": "145e44001230f4ae5b19d51657d6da61f77c9eacf0aaa9a0b6c468cf2a093055",
+   "messages": 24,
+   "fields": 81
+  },
+  {
    "key": "coordination/v1",
    "file": "coordination_v1.json",
    "sha256": "d9d2c1b0d8a252fd9c826afff8d1a22091873dd3b4b2029c06b276fb33952c10",
    "messages": 3,
    "fields": 13
+  },
+  {
+   "key": "coordination/v1beta1",
+   "file": "coordination_v1beta1.json",
+   "sha256": "257f614c075a25d4ecc97fb4a2680782da9097d4c0e8cf857aebe79a9a95e02b",
+   "messages": 6,
+   "fields": 25
+  },
+  {
+   "key": "coordination/v1alpha2",
+   "file": "coordination_v1alpha2.json",
+   "sha256": "391ea759f1834fd35b74f2371c509ef36a7248ef87f71fdea0e74e0a50aac5f2",
+   "messages": 3,
+   "fields": 12
   },
   {
    "key": "discovery/v1",
@@ -277,6 +422,160 @@
    "sha256": "c7952a2d3e6180c53ba7c96c844cde90b21bc733fa47acc4d346f97e9f3b2273",
    "messages": 12,
    "fields": 40
+  },
+  {
+   "key": "scheduling/v1",
+   "file": "scheduling_v1.json",
+   "sha256": "f8d8a29188d89d8765014bce093338611e2b4a8183e9a295a04b93dfbb222c96",
+   "messages": 2,
+   "fields": 9
+  },
+  {
+   "key": "scheduling/v1beta1",
+   "file": "scheduling_v1beta1.json",
+   "sha256": "5682ea8d51106b0ba88e95d50278c6d6fd414a5e2cd0c8415b67de9b6d501d8e",
+   "messages": 30,
+   "fields": 76
+  },
+  {
+   "key": "scheduling/v1alpha3",
+   "file": "scheduling_v1alpha3.json",
+   "sha256": "1326ae39e7ac46eca6774004ccf1b424e3b05dc3bb399db93226aa2a066ce89a",
+   "messages": 40,
+   "fields": 92
+  },
+  {
+   "key": "batch/v1",
+   "file": "batch_v1.json",
+   "sha256": "76d4d8e5f11b3d04b85cea1e8c1d684fa9cd2a0fb3bee90adda1d542d8584b9d",
+   "messages": 18,
+   "fields": 79
+  },
+  {
+   "key": "storage/v1",
+   "file": "storage_v1.json",
+   "sha256": "bf3affe13658de4977b3325cca6832212e722a7b5a6094f0e7a4bbab3afac599",
+   "messages": 24,
+   "fields": 88
+  },
+  {
+   "key": "node/v1",
+   "file": "node_v1.json",
+   "sha256": "a0e925fe1b609415e22322cb409e036d555913f29a8aa5e0711d8de3ab87605c",
+   "messages": 4,
+   "fields": 11
+  },
+  {
+   "key": "certificates/v1",
+   "file": "certificates_v1.json",
+   "sha256": "8366dc8b3ba0c275c7eab006a6fca02df97e5607b625ba796464398bfee784c7",
+   "messages": 12,
+   "fields": 53
+  },
+  {
+   "key": "certificates/v1beta1",
+   "file": "certificates_v1beta1.json",
+   "sha256": "e7e490ff019db43610525a5439798c3580869b2b2a78e1441987d0694f7c34a2",
+   "messages": 12,
+   "fields": 55
+  },
+  {
+   "key": "admissionregistration/v1",
+   "file": "admissionregistration_v1.json",
+   "sha256": "4d68fec599c8e1d76f56838b9cbca3c6a6ddbb36eab3a9a7cdf88fb7a38ee050",
+   "messages": 36,
+   "fields": 128
+  },
+  {
+   "key": "admissionregistration/v1beta1",
+   "file": "admissionregistration_v1beta1.json",
+   "sha256": "ef725d76a205168c6ad23a96fc5a686779b8b5ac0d7396ce7672a834958cb92d",
+   "messages": 34,
+   "fields": 122
+  },
+  {
+   "key": "admissionregistration/v1alpha1",
+   "file": "admissionregistration_v1alpha1.json",
+   "sha256": "8e4838e267af2fca4d74082c25358bfeca7897e7757bbb2ad7d9a01b973402e0",
+   "messages": 26,
+   "fields": 80
+  },
+  {
+   "key": "flowcontrol/v1",
+   "file": "flowcontrol_v1.json",
+   "sha256": "7ffcd28f9f8122b6ed7611b624357be4f79975a8cadfc1518211a02091c20a10",
+   "messages": 23,
+   "fields": 64
+  },
+  {
+   "key": "internal/v1alpha1",
+   "file": "internal_v1alpha1.json",
+   "sha256": "4fa3d2aaac24759051d01dbc0bd1a2851f59da6c4e66188b1e7ed6faa2db3af0",
+   "messages": 6,
+   "fields": 20
+  },
+  {
+   "key": "lifecycle/v1alpha1",
+   "file": "lifecycle_v1alpha1.json",
+   "sha256": "22c97005dc6bb24396b29fda32322512b200b6a65fb93985fe4c3b726ab6fa6b",
+   "messages": 15,
+   "fields": 42
+  },
+  {
+   "key": "resource/v1",
+   "file": "resource_v1.json",
+   "sha256": "9328ce389b748e2082a8ad1808aa80469b6b86246e22dbbdcfdbf20832ad0070",
+   "messages": 52,
+   "fields": 180
+  },
+  {
+   "key": "resource/v1beta2",
+   "file": "resource_v1beta2.json",
+   "sha256": "49e2786be5e6f4efc02e514c16356a42736bf0aefb406464b83716b4848d55b5",
+   "messages": 52,
+   "fields": 180
+  },
+  {
+   "key": "resource/v1beta1",
+   "file": "resource_v1beta1.json",
+   "sha256": "96a2ffbe87da6d031955395847927b699ec0bca5bd4e38244d910ba794fbf16f",
+   "messages": 47,
+   "fields": 167
+  },
+  {
+   "key": "resource/v1alpha3",
+   "file": "resource_v1alpha3.json",
+   "sha256": "817f2ca990307434d8be30e8379bb7c26de336844dcf043752c34e092f130f14",
+   "messages": 14,
+   "fields": 54
+  },
+  {
+   "key": "storagemigration/v1",
+   "file": "storagemigration_v1.json",
+   "sha256": "bb5e6dee74acb304ab2f139f30741e2ec339af07c791922a329428a07cef9d70",
+   "messages": 4,
+   "fields": 10
+  },
+  {
+   "key": "storagemigration/v1beta1",
+   "file": "storagemigration_v1beta1.json",
+   "sha256": "13bad7f059ff48d23c4a53e98a0d66256e20eb4982e7b0245d4acd9be23e0db5",
+   "messages": 4,
+   "fields": 10
+  },
+  {
+   "key": "apiextensions/v1",
+   "file": "apiextensions_v1.json",
+   "sha256": "b04c3a90e562f9002b1fba29e1209d3e8ee3bd90fc4b77ef2e40e86311523bac",
+   "messages": 26,
+   "fields": 129
+  },
+  {
+   "key": "apiregistration/v1",
+   "file": "apiregistration_v1.json",
+   "sha256": "d91927d6b1c27289e2bb5869681cc98b328cfe51f581f74ea41c14ee4244ad03",
+   "messages": 6,
+   "fields": 23
   }
  ]
 }

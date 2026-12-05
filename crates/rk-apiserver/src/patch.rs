@@ -1,0 +1,230 @@
+//! PATCH bodies, applied by [`rk_ssa`] over the canonical JSON form of an
+//! object (`k8s.io/apiserver/pkg/endpoints/handlers/patch.go`):
+//!
+//! * `application/json-patch+json`: RFC 6902 with the upstream budgets
+//!   (`maxJSONPatchOperations` 10 000 → `413`, `JSONPatchMaxCopyBytes`
+//!   3 MiB copy-bomb guard → `422`).
+//! * `application/merge-patch+json`: RFC 7386.
+//! * `application/strategic-merge-patch+json`: real strategic merge patch
+//!   driven by the generated `patchStrategy` / `patchMergeKey` tables of
+//!   every served group (merge-keyed lists such as `spec.containers` merge
+//!   by `name`, `$patch` / `$retainKeys` / `$setElementOrder` /
+//!   `$deleteFromPrimitiveList` directives honoured).
+//!
+//! `fieldValidation` (`Ignore` / `Warn` / `Strict`) is forwarded to the
+//! patch decoder (duplicate / unknown patch members) and then to the typed
+//! decode of the patched object (unknown fields).
+//!
+//! Server-side apply (`application/apply-patch+yaml`) is served by
+//! [`crate::ssa`] (structured merge diff with field ownership);
+//! `application/apply-patch+cbor` is `415`.
+
+use rk_api_meta::schema::Message;
+use rk_ssa::{
+    DynDoc, GroupTables, MessageDescriptor, PatchLimits, PatchOptions, Registry, group_tables,
+};
+
+use crate::error::{ApiError, ApiResult};
+
+/// Patch flavours served by the pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchKind {
+    /// RFC 6902.
+    Json,
+    /// RFC 7386.
+    Merge,
+    /// Kubernetes strategic merge patch.
+    Strategic,
+}
+
+impl PatchKind {
+    const fn ssa(self) -> rk_ssa::PatchKind {
+        match self {
+            Self::Json => rk_ssa::PatchKind::JsonPatch,
+            Self::Merge => rk_ssa::PatchKind::MergePatch,
+            Self::Strategic => rk_ssa::PatchKind::StrategicMergePatch,
+        }
+    }
+}
+
+/// Descriptor tables of every group served by `rk-apiserver` (strategic
+/// merge patch resolves nested messages across groups, e.g. `Scale` →
+/// `ObjectMeta`).
+pub static SERVED_GROUPS: [GroupTables; 11] = [
+    group_tables!(rk_api_meta::generated::meta_v1),
+    group_tables!(rk_api_core::generated::core_v1),
+    group_tables!(rk_api_apps::generated::apps_v1),
+    group_tables!(rk_api_autoscaling::generated::autoscaling_v1),
+    group_tables!(rk_api_coordination::generated::coordination_v1),
+    group_tables!(rk_api_discovery::generated::discovery_v1),
+    group_tables!(rk_api_events::generated::events_v1),
+    group_tables!(rk_api_networking::generated::networking_v1),
+    group_tables!(rk_api_policy::generated::policy_v1),
+    group_tables!(rk_api_rbac::generated::rbac_v1),
+    group_tables!(rk_api_scheduling::generated::scheduling_v1),
+];
+
+/// Strategic-merge registry over [`SERVED_GROUPS`].
+pub static SERVED: Registry = Registry::new(&SERVED_GROUPS);
+
+/// Strategic-merge descriptor of message `M`.
+#[must_use]
+pub fn descriptor<M: Message>() -> Option<MessageDescriptor> {
+    MessageDescriptor::new(&SERVED, M::MSG)
+}
+
+const fn ssa_validation(v: rk_wire::FieldValidation) -> rk_ssa::FieldValidation {
+    match v {
+        rk_wire::FieldValidation::Ignore => rk_ssa::FieldValidation::Ignore,
+        rk_wire::FieldValidation::Warn => rk_ssa::FieldValidation::Warn,
+        rk_wire::FieldValidation::Strict => rk_ssa::FieldValidation::Strict,
+    }
+}
+
+/// Applies `patch` of `kind` to the JSON document `current` (the stored
+/// object of type `M`), returning the patched canonical JSON and the
+/// strict-decoding warnings.
+pub fn apply<M: Message>(
+    kind: PatchKind,
+    current: &[u8],
+    patch: &[u8],
+    validation: rk_wire::FieldValidation,
+) -> ApiResult<(Vec<u8>, Vec<String>)> {
+    let doc = DynDoc::parse(current)
+        .map_err(|e| ApiError::internal(format!("failed to decode current object: {e}")))?;
+    let opts = PatchOptions {
+        limits: PatchLimits::default(),
+        field_validation: ssa_validation(validation),
+    };
+    let out = rk_ssa::apply_patch_with_options(kind.ssa(), &doc, patch, descriptor::<M>(), &opts)
+        .map_err(|e| ApiError::from_status(e.to_status()))?;
+    let mut json = Vec::with_capacity(current.len() + patch.len());
+    out.doc.encode_canonical(&mut json);
+    Ok((json, out.warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_apps::Deployment;
+    use rk_api_core::ConfigMap;
+    use rk_wire::FieldValidation as Fv;
+
+    fn json(v: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(v).unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)]
+    fn every_served_kind_has_a_descriptor() {
+        for def in crate::registry::ALL {
+            crate::with_kind!(def.id, |K| assert!(
+                descriptor::<K>().is_some(),
+                "{}",
+                def.resource
+            ));
+        }
+        assert!(descriptor::<rk_api_autoscaling::Scale>().is_some());
+    }
+
+    #[test]
+    fn merge_and_json_patch() {
+        let cur = br#"{"a":{"b":1,"c":2},"l":[1,2]}"#;
+        let (out, _) = apply::<ConfigMap>(
+            PatchKind::Merge,
+            cur,
+            br#"{"a":{"b":null,"d":3},"l":[9]}"#,
+            Fv::Warn,
+        )
+        .unwrap();
+        assert_eq!(json(&out), json(br#"{"a":{"c":2,"d":3},"l":[9]}"#));
+        let (out, _) = apply::<ConfigMap>(
+            PatchKind::Json,
+            br#"{"metadata":{"labels":{"a":"1"}},"l":[1]}"#,
+            br#"[{"op":"add","path":"/metadata/labels/b","value":"2"},
+                 {"op":"replace","path":"/metadata/labels/a","value":"x"},
+                 {"op":"add","path":"/l/-","value":2},
+                 {"op":"test","path":"/l/1","value":2},
+                 {"op":"remove","path":"/l/0"}]"#,
+            Fv::Warn,
+        )
+        .unwrap();
+        assert_eq!(
+            json(&out),
+            json(br#"{"metadata":{"labels":{"a":"x","b":"2"}},"l":[2]}"#)
+        );
+        let e = apply::<ConfigMap>(
+            PatchKind::Json,
+            cur,
+            br#"[{"op":"remove","path":"/nope"}]"#,
+            Fv::Warn,
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), 422);
+    }
+
+    #[test]
+    fn json_patch_copy_bomb_is_rejected() {
+        // Each copy doubles the document; 30 doublings of 1 KiB blows far
+        // past the 3 MiB `JSONPatchMaxCopyBytes` budget.
+        let seed = "x".repeat(1024);
+        let cur = format!(r#"{{"data":{{"a":"{seed}"}},"l":[]}}"#);
+        let mut ops = vec![r#"{"op":"add","path":"/l/-","value":"seed"}"#.to_owned()];
+        ops.push(r#"{"op":"copy","from":"/data","path":"/l/-"}"#.to_owned());
+        for _ in 0..30 {
+            ops.push(r#"{"op":"copy","from":"/l","path":"/l/-"}"#.to_owned());
+        }
+        let body = format!("[{}]", ops.join(","));
+        let e = apply::<ConfigMap>(PatchKind::Json, cur.as_bytes(), body.as_bytes(), Fv::Warn)
+            .unwrap_err();
+        assert_eq!(e.code(), 422, "{}", e.message());
+    }
+
+    #[test]
+    fn strategic_merge_preserves_sibling_containers() {
+        let cur = br#"{"apiVersion":"apps/v1","kind":"Deployment","spec":{"template":{"spec":{"containers":[{"name":"app","image":"app:1"},{"name":"sidecar","image":"side:1"}]}}}}"#;
+        let (out, _) = apply::<Deployment>(
+            PatchKind::Strategic,
+            cur,
+            br#"{"spec":{"template":{"spec":{"containers":[{"name":"app","image":"app:2"}]}}}}"#,
+            Fv::Warn,
+        )
+        .unwrap();
+        let v = json(&out);
+        let cs = v["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(cs.len(), 2);
+        assert_eq!(cs[0]["image"], "app:2");
+        assert_eq!(cs[1]["name"], "sidecar");
+        assert_eq!(cs[1]["image"], "side:1");
+        // A plain merge patch replaces the list.
+        let (out, _) = apply::<Deployment>(
+            PatchKind::Merge,
+            cur,
+            br#"{"spec":{"template":{"spec":{"containers":[{"name":"app","image":"app:2"}]}}}}"#,
+            Fv::Warn,
+        )
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(
+            v["spec"]["template"]["spec"]["containers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn field_validation_modes() {
+        let cur = br#"{"data":{"a":"1"}}"#;
+        let dup = br#"{"data":{"a":"2"},"data":{"a":"3"}}"#;
+        let (_, w) = apply::<ConfigMap>(PatchKind::Merge, cur, dup, Fv::Warn).unwrap();
+        assert!(!w.is_empty());
+        let (_, w) = apply::<ConfigMap>(PatchKind::Merge, cur, dup, Fv::Ignore).unwrap();
+        assert!(w.is_empty());
+        let e = apply::<ConfigMap>(PatchKind::Merge, cur, dup, Fv::Strict).unwrap_err();
+        assert_eq!(e.code(), 422);
+    }
+}

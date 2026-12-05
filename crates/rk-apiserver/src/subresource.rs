@@ -1,0 +1,584 @@
+//! Subresources with bespoke REST storage: `/scale`, `pods/binding` and
+//! `pods/eviction`.
+//!
+//! * `/scale` honours `metadata.uid` / `metadata.resourceVersion`
+//!   preconditions, rejects negative replicas, and runs admission on the
+//!   `Scale` objects (sub-resource `scale`) instead of the parent kind.
+//! * `pods/binding` and `pods/eviction` run CREATE admission on their
+//!   payloads (`Binding` / `Eviction`).
+//! * `pods/eviction` follows upstream `EvictionREST.Create`: the
+//!   `deleteOptions.preconditions` (`uid` / `resourceVersion`) are verified
+//!   **before** any PodDisruptionBudget is decremented. Every delete (PDB
+//!   ignored, no matching PDB, or after the decrement) is pinned to the
+//!   observed pod `resourceVersion`, so a pod whose labels / phase /
+//!   readiness changed after the PDB decision is re-evaluated: a conflict
+//!   re-reads the pod and retries, never charging the same budget twice
+//!   (the pod is already in its `disruptedPods`). Unready pods honour
+//!   `unhealthyPodEvictionPolicy` (`AlwaysAllow`, or the default
+//!   `IfHealthyBudget` when `currentHealthy >= desiredHealthy > 0`), a
+//!   conflict then surfacing as `429 TooManyRequests` unless the client
+//!   supplied its own `resourceVersion` precondition.
+
+use std::collections::{BTreeMap, HashSet};
+
+use rk_admission::{AdmissionObject, AdmissionOperation};
+use rk_api_autoscaling::{Scale, ScaleSpec, ScaleStatus};
+use rk_api_core::{Binding, Pod, PodCondition};
+use rk_api_meta::validation::{ErrorList, FieldPath};
+use rk_api_meta::{DeleteOptions, ObjectMeta, Preconditions};
+use rk_api_policy::{Eviction, PodDisruptionBudget};
+use rk_store_api::{ExpectRev, KvStore};
+
+use crate::admission::Admit;
+use crate::error::{ApiError, ApiResult, gr};
+use crate::kind::{ApiKind, label_lookup};
+use crate::pipeline::{
+    ApiPipeline, MAX_RETRIES, UpdateMode, WriteOpts, check_preconditions, encode_stored, qr,
+    rv_string,
+};
+use crate::registry;
+
+/// `MaxDisruptedPodSize` of the eviction REST.
+const MAX_DISRUPTED_PODS: usize = 2000;
+
+/// `autoscaling/v1.Scale` view of `obj`.
+pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
+    let view = obj.scale().ok_or_else(ApiError::route_not_found)?;
+    let m = obj.meta();
+    Ok(Scale {
+        type_meta: rk_api_meta::TypeMeta::new("autoscaling/v1", "Scale"),
+        metadata: ObjectMeta {
+            name: m.name.clone(),
+            namespace: m.namespace.clone(),
+            uid: m.uid.clone(),
+            resource_version: m.resource_version.clone(),
+            creation_timestamp: m.creation_timestamp,
+            ..ObjectMeta::default()
+        },
+        spec: ScaleSpec {
+            replicas: view.spec_replicas,
+        },
+        status: ScaleStatus {
+            replicas: view.status_replicas,
+            selector: view.selector,
+        },
+    })
+}
+
+/// A `/scale` write's name must match the URL and its replicas must be
+/// non-negative.
+fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+    if scale.metadata.name != name {
+        return Err(ApiError::bad_request(format!(
+            "the name of the object ({}) does not match the name on the URL ({name})",
+            scale.metadata.name
+        )));
+    }
+    if scale.spec.replicas < 0 {
+        let mut errs = ErrorList::new();
+        errs.append(rk_api_meta::validation::validate_nonnegative_field(
+            i64::from(scale.spec.replicas),
+            &FieldPath::new("spec").child("replicas"),
+        ));
+        return Err(ApiError::invalid("autoscaling", "Scale", name, &errs));
+    }
+    Ok(())
+}
+
+/// `rest.EnsureObjectNamespaceMatchesRequestNamespace` on an applied
+/// `Scale` (upstream `patcher.applyPatch`): a non-empty namespace other
+/// than the URL's is a `400`.
+fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
+    let got = &scale.metadata.namespace;
+    let want = if K::DEF.namespaced { ns } else { "" };
+    if got.is_empty() || got == want || want.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(
+        "the namespace of the provided object does not match the namespace sent on the request",
+    ))
+}
+
+/// The `Scale`'s `metadata.uid` precondition against the parent.
+fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<()> {
+    let uid = &scale.metadata.uid;
+    if uid.is_empty() || *uid == obj.meta().uid {
+        return Ok(());
+    }
+    let scale_gr = format!("{}/scale", K::DEF.resource);
+    Err(ApiError::conflict(
+        gr(K::DEF.group, &scale_gr),
+        name,
+        &format!(
+            "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
+            obj.meta().uid
+        ),
+    ))
+}
+
+fn bind_conflict(name: &str, why: &str) -> ApiError {
+    ApiError::conflict(gr("", "pods/binding"), name, why)
+}
+
+/// `podutil.UpdatePodCondition` for `PodScheduled=True`.
+fn set_scheduled(pod: &mut Pod, now: rk_api_meta::Time) {
+    let conds = &mut pod.status.conditions;
+    if let Some(c) = conds.iter_mut().find(|c| c.type_ == "PodScheduled") {
+        if c.status != "True" {
+            c.last_transition_time = now;
+        }
+        "True".clone_into(&mut c.status);
+        c.reason.clear();
+        c.message.clear();
+    } else {
+        conds.push(PodCondition {
+            type_: "PodScheduled".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: now,
+            ..PodCondition::default()
+        });
+    }
+}
+
+/// A PDB with a `nil` selector selects nothing; an empty one selects every
+/// pod (`policy/v1`).
+fn pdb_selects(pdb: &PodDisruptionBudget, pod: &Pod) -> bool {
+    let Some(sel) = pdb.spec.selector.as_deref() else {
+        return false;
+    };
+    let Some(s) = rk_wire::table::selector_string(Some(sel)) else {
+        return true;
+    };
+    rk_meta_soa::LabelSelector::parse(&s)
+        .is_ok_and(|parsed| parsed.matches_with(label_lookup(&pod.metadata)))
+}
+
+/// `podutil.IsPodReady`.
+fn is_pod_ready(pod: &Pod) -> bool {
+    pod.status
+        .conditions
+        .iter()
+        .any(|c| c.type_ == "Ready" && c.status == "True")
+}
+
+/// `policyv1.AlwaysAllow` unhealthy-pod eviction policy.
+const ALWAYS_ALLOW: &str = "AlwaysAllow";
+
+fn pin_resource_version(opts: &mut DeleteOptions, rv: &str) {
+    opts.preconditions
+        .get_or_insert_with(|| Box::new(Preconditions::default()))
+        .resource_version = Some(rv.to_owned());
+}
+
+/// `canIgnorePDB`.
+fn can_ignore_pdb(pod: &Pod) -> bool {
+    pod.metadata.deletion_timestamp.is_some()
+        || matches!(
+            pod.status.phase.as_str(),
+            "Succeeded" | "Failed" | "Pending"
+        )
+}
+
+impl<S: KvStore> ApiPipeline<S> {
+    /// GET `/scale`.
+    pub async fn get_scale<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Scale> {
+        let obj = self.get::<K>(ns, name, "").await?;
+        scale_of(&obj)
+    }
+
+    /// PUT `/scale`: sets `spec.replicas` through the main update strategy.
+    pub async fn update_scale<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &Scale,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Scale> {
+        check_scale_namespace::<K>(ns, scale)?;
+        check_scale(name, scale)?;
+        let rv = &scale.metadata.resource_version;
+        for _ in 0..MAX_RETRIES {
+            let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
+            check_scale_uid(&obj, scale, name)?;
+            if !rv.is_empty() && crate::rest::parse_rv_u64(rv) != Some(entry.mod_rev.get()) {
+                return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
+            }
+            self.admit_scale(&obj, scale, ns, name, w).await?;
+            if !obj.set_replicas(scale.spec.replicas) {
+                return Err(ApiError::route_not_found());
+            }
+            obj.meta_mut().resource_version = rv_string(entry.mod_rev);
+            match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
+                Ok((out, _)) => return scale_of(&out),
+                Err(e) if e.code() == 409 && rv.is_empty() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    /// Server-side apply PATCH of `/scale` (`application/apply-patch+yaml`
+    /// with an `autoscaling/v1.Scale` configuration): applied in `Scale`
+    /// space against the parent's `spec.replicas` ownership
+    /// ([`crate::ssa::apply_scale`]), then written through the main update
+    /// strategy pinned to the revision the apply was computed from. A
+    /// configuration's non-empty `metadata.resourceVersion` must equal that
+    /// revision (else a final `409`); a lost race re-applies unless the
+    /// configuration pins a resourceVersion.
+    pub(crate) async fn apply_scale<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        req: &crate::ssa::ApplyRequest<'_>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(Scale, Vec<String>)> {
+        for _ in 0..MAX_RETRIES {
+            let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
+            obj.stamp_type_meta();
+            let live_scale = scale_of(&obj)?;
+            let out = crate::ssa::apply_scale(&obj, &live_scale, req)?;
+            let scale = &out.obj.scale;
+            check_scale_namespace::<K>(ns, scale)?;
+            check_scale(name, scale)?;
+            check_scale_uid(&obj, scale, name)?;
+            let read_rv = rv_string(entry.mod_rev);
+            let pinned =
+                crate::rest::check_apply_rv(qr::<K>(), name, out.pinned.as_deref(), entry.mod_rev)?;
+            self.admit_scale(&obj, scale, ns, name, w).await?;
+            if !obj.set_replicas(scale.spec.replicas) {
+                return Err(ApiError::route_not_found());
+            }
+            obj.meta_mut().managed_fields = out.obj.parent_managed;
+            obj.meta_mut().resource_version = read_rv;
+            match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
+                Ok((written, _)) => return Ok((scale_of(&written)?, out.warnings)),
+                Err(e) if !pinned && e.is_storage_race() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    /// Admission of a `/scale` write on the `Scale` objects (sub-resource
+    /// `scale`) instead of the parent kind.
+    async fn admit_scale<K: ApiKind>(
+        &self,
+        obj: &K,
+        scale: &Scale,
+        ns: &str,
+        name: &str,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        let old_scale = scale_of(obj)?;
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+        };
+        let old_ao = AdmissionObject::other(old_scale.metadata.clone());
+        let mut ao = AdmissionObject::other(scale.metadata.clone());
+        self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
+            .await?;
+        self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
+            .await
+    }
+
+    /// POST `pods/{name}/binding`.
+    pub async fn bind(
+        &self,
+        ns: &str,
+        name: &str,
+        b: &Binding,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if !b.metadata.name.is_empty() && b.metadata.name != name {
+            return Err(ApiError::bad_request(
+                "name in URL does not match name in Binding object",
+            ));
+        }
+        let errs = rk_api_core::validation::validate_binding(b);
+        if !errs.is_empty() {
+            return Err(ApiError::invalid("", "Binding", name, &errs));
+        }
+        self.admit_pod_subresource(ns, name, "binding", AdmissionObject::binding(b.clone()), w)
+            .await?;
+        let key = registry::PODS.key(ns, name);
+        for _ in 0..MAX_RETRIES {
+            let (entry, old) = self.fetch_obj::<Pod>(ns, name).await?;
+            let m = &old.metadata;
+            if !b.metadata.uid.is_empty() && b.metadata.uid != m.uid {
+                return Err(ApiError::precondition_uid(
+                    "",
+                    "Pod",
+                    name,
+                    &b.metadata.uid,
+                    &m.uid,
+                ));
+            }
+            if !b.metadata.resource_version.is_empty()
+                && b.metadata.resource_version != m.resource_version
+            {
+                return Err(ApiError::precondition_rv(
+                    "",
+                    "Pod",
+                    name,
+                    &b.metadata.resource_version,
+                    &m.resource_version,
+                ));
+            }
+            if m.deletion_timestamp.is_some() {
+                return Err(bind_conflict(
+                    name,
+                    &format!("pod {name} is being deleted, cannot be assigned to a host"),
+                ));
+            }
+            if !old.spec.node_name.is_empty() {
+                return Err(bind_conflict(
+                    name,
+                    &format!(
+                        "pod {name} is already assigned to node {:?}",
+                        old.spec.node_name
+                    ),
+                ));
+            }
+            if !old.spec.scheduling_gates.is_empty() {
+                return Err(bind_conflict(
+                    name,
+                    &format!("pod {name} has non-empty .spec.schedulingGates"),
+                ));
+            }
+            let mut new = old.clone();
+            b.target.name.clone_into(&mut new.spec.node_name);
+            if let Some(ann) = b.metadata.annotations.as_ref().filter(|a| !a.is_empty()) {
+                new.metadata
+                    .annotations
+                    .get_or_insert_with(BTreeMap::new)
+                    .extend(ann.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            set_scheduled(&mut new, self.now());
+            if w.dry_run {
+                return Ok(());
+            }
+            let value = encode_stored(&mut new)?;
+            if self
+                .write::<Pod>(
+                    name,
+                    &key,
+                    ExpectRev::Exact(entry.mod_rev),
+                    crate::pipeline::put_value::<Pod>(value),
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<Pod>(), name))
+    }
+
+    /// POST `pods/{name}/eviction`: PDB-guarded delete (see the module
+    /// docs for the exact upstream flow).
+    pub async fn evict(
+        &self,
+        ns: &str,
+        name: &str,
+        ev: &Eviction,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if !ev.metadata.name.is_empty() && ev.metadata.name != name {
+            return Err(ApiError::bad_request(
+                "name in URL does not match name in Eviction object",
+            ));
+        }
+        let mut orig = ev.delete_options.as_deref().cloned().unwrap_or_default();
+        let dry_run = w.dry_run || !orig.dry_run.is_empty();
+        let wo = WriteOpts::new(w.identity, dry_run);
+        self.admit_pod_subresource(
+            ns,
+            name,
+            "eviction",
+            AdmissionObject::eviction(ev.clone()),
+            &wo,
+        )
+        .await?;
+        let user_rv = orig
+            .preconditions
+            .as_ref()
+            .and_then(|p| p.resource_version.as_deref())
+            .is_some_and(|r| !r.is_empty());
+        // Every PDB incarnation (name, uid) this request already charged for
+        // the pod: a delete that loses a CAS race after the decrement
+        // re-reads the pod and retries without charging any budget twice
+        // (also when the pod's labels move it A -> B -> A across conflicts).
+        // A charge only counts while the same incarnation still records the
+        // pod in `status.disruptedPods`: a budget re-created under the name,
+        // or one whose controller already dropped the pod, is re-checked.
+        let mut charged: HashSet<(String, String)> = HashSet::new();
+        for _ in 0..MAX_RETRIES {
+            let (_, pod) = self.fetch_obj::<Pod>(ns, name).await?;
+            // Preconditions first: a mismatching uid / resourceVersion must
+            // never consume a disruption.
+            check_preconditions(&pod, &orig)?;
+            // Pin the uid observed on the first attempt for every retry: a
+            // pod replaced under the same name is a `409` precondition
+            // failure, never silently evicted with the old pod's charge.
+            let pre = orig
+                .preconditions
+                .get_or_insert_with(|| Box::new(Preconditions::default()));
+            if pre.uid.is_none() {
+                pre.uid = Some(pod.metadata.uid.clone());
+            }
+            let mut opts = orig.clone();
+            // Every delete below is pinned to the observed pod state (the
+            // PDB decision — ignorable, selected budget, readiness — was
+            // made against it); a conflict re-evaluates from scratch.
+            if !user_rv {
+                pin_resource_version(&mut opts, &pod.metadata.resource_version);
+            }
+            if can_ignore_pdb(&pod) {
+                match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+                    Err(e) if e.code() == 409 && !user_rv => continue,
+                    r => return r.map(drop),
+                }
+            }
+            let Some((entry, pdb)) = self.pod_pdb(ns, &pod).await? else {
+                match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+                    Err(e) if e.code() == 409 && !user_rv => continue,
+                    r => return r.map(drop),
+                }
+            };
+            let pdb_name = pdb.metadata.name.clone();
+            let pdb_id = (pdb_name.clone(), pdb.metadata.uid.clone());
+            // Dry-run never records the pod in `disruptedPods`, so a
+            // simulated charge is never reused: every dry-run retry re-checks
+            // the live budget (it may have dropped to 0 allowed disruptions).
+            let still_charged = !pdb_id.1.is_empty()
+                && charged.contains(&pdb_id)
+                && pdb
+                    .status
+                    .disrupted_pods
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(&pod.metadata.name));
+            let unhealthy_ok = !is_pod_ready(&pod)
+                && (pdb.spec.unhealthy_pod_eviction_policy.as_deref() == Some(ALWAYS_ALLOW)
+                    || (pdb.status.current_healthy >= pdb.status.desired_healthy
+                        && pdb.status.desired_healthy > 0));
+            if !unhealthy_ok && !still_charged {
+                if !self.check_and_decrement(&pod, entry, pdb, dry_run).await? {
+                    // PDB CAS race: re-read pod and budget.
+                    continue;
+                }
+                // Only a real, persisted PDB decrement is ever recorded: a
+                // dry-run charge must never let a retry skip the budget
+                // check (another eviction may have consumed the last
+                // allowance and recorded this pod in `disruptedPods`).
+                if !dry_run {
+                    charged.insert(pdb_id);
+                }
+            }
+            match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+                Err(e) if e.code() == 409 && unhealthy_ok && !user_rv => {
+                    return Err(ApiError::disruption_budget(&format!(
+                        "The disruption budget {pdb_name} is still being processed by the server."
+                    )));
+                }
+                // The pod changed after the budget was charged: re-read it
+                // and reconcile (the charge is not repeated).
+                Err(e) if e.code() == 409 && !user_rv => {}
+                r => return r.map(drop),
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<Pod>(), name))
+    }
+
+    /// The single PodDisruptionBudget selecting `pod` (`500` for several).
+    async fn pod_pdb(
+        &self,
+        ns: &str,
+        pod: &Pod,
+    ) -> ApiResult<Option<(rk_store_api::KvEntry, PodDisruptionBudget)>> {
+        let prefix = registry::PODDISRUPTIONBUDGETS.collection_prefix(ns);
+        // Every page at one pinned revision: a store that paginates must
+        // never hide a selecting budget on a later page.
+        let (entries, _) = self
+            .list_entries(&prefix, None)
+            .await
+            .map_err(|e| ApiError::store(qr::<PodDisruptionBudget>(), "", &e))?;
+        let mut matching = Vec::new();
+        for e in &entries {
+            let pdb = crate::pipeline::decode_stored::<PodDisruptionBudget>(e)?;
+            if pdb_selects(&pdb, pod) {
+                matching.push((e.clone(), pdb));
+            }
+        }
+        match matching.len() {
+            0 => Ok(None),
+            1 => Ok(matching.pop()),
+            _ => Err(ApiError::internal(
+                "This pod has more than one PodDisruptionBudget, which the eviction subresource does not support.",
+            )),
+        }
+    }
+
+    /// `checkAndDecrement`: `Ok(false)` on a PDB CAS race (retry).
+    async fn check_and_decrement(
+        &self,
+        pod: &Pod,
+        entry: rk_store_api::KvEntry,
+        mut pdb: PodDisruptionBudget,
+        dry_run: bool,
+    ) -> ApiResult<bool> {
+        let ns = pod.metadata.namespace.as_str();
+        let name = pdb.metadata.name.clone();
+        if pdb.status.observed_generation < pdb.metadata.generation {
+            return Err(ApiError::disruption_budget(&format!(
+                "The disruption budget {name} is still being processed by the server."
+            )));
+        }
+        if pdb.status.disruptions_allowed < 0 {
+            return Err(ApiError::forbidden(
+                qr::<Pod>(),
+                &pod.metadata.name,
+                "pdb disruptions allowed is negative",
+            ));
+        }
+        if pdb
+            .status
+            .disrupted_pods
+            .as_ref()
+            .is_some_and(|m| m.len() > MAX_DISRUPTED_PODS)
+        {
+            return Err(ApiError::forbidden(
+                qr::<Pod>(),
+                &pod.metadata.name,
+                "DisruptedPods map too big - too many evictions not confirmed by PDB controller",
+            ));
+        }
+        if pdb.status.disruptions_allowed == 0 {
+            return Err(ApiError::disruption_budget(&format!(
+                "The disruption budget {name} needs {} healthy pods and has {} currently",
+                pdb.status.desired_healthy, pdb.status.current_healthy
+            )));
+        }
+        pdb.status.disruptions_allowed -= 1;
+        if dry_run {
+            return Ok(true);
+        }
+        pdb.status
+            .disrupted_pods
+            .get_or_insert_with(BTreeMap::new)
+            .insert(pod.metadata.name.clone(), self.now());
+        let key = registry::PODDISRUPTIONBUDGETS.key(ns, &name);
+        let value = encode_stored(&mut pdb)?;
+        Ok(self
+            .write::<PodDisruptionBudget>(
+                &name,
+                &key,
+                ExpectRev::Exact(entry.mod_rev),
+                crate::pipeline::put_value::<PodDisruptionBudget>(value),
+            )
+            .await?
+            .is_some())
+    }
+}

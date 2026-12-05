@@ -1,0 +1,1452 @@
+//! Upgrade-aware connect subresources (build-graph node
+//! `rk-apiserver-node-proxy`): `pods/log`, `pods/exec`, `pods/attach`,
+//! `pods/portforward` and `pods|services|nodes/proxy`.
+//!
+//! Request flow (every step completes before the next one starts; nothing
+//! is read from storage, admitted or dialed for a request an earlier step
+//! refused):
+//!
+//! 1. **Authorize** ([`route`]): the method verb (`requestinfo.go`) on
+//!    `<resource>/<subresource>` with the raw `{[scheme:]name[:port]}` name;
+//!    `exec` / `attach` / `portforward` additionally require `create`
+//!    (`AuthorizePodWebsocketUpgradeCreatePermission`, v1.35+ default), so a
+//!    WebSocket `GET` needs both `get` and `create`. Denials are a `403`
+//!    `Status` (unauthenticated callers were already rejected with `401` by
+//!    the server's authenticator).
+//! 2. **Validate** the method (`405`), `dryRun` (refused with `400` on every
+//!    connect route, upstream `ConnectResource`, before even the target name
+//!    is validated), the HTTP/1.1 upgrade
+//!    (`Upgrade: websocket` with `Sec-WebSocket-Version: 13`, a 16-byte key
+//!    and a subprotocol offer, or `Upgrade: SPDY/3.1`; a non-upgrade stream
+//!    request is a `400`) and decode the options query ([`options`]).
+//! 3. **Admit** (every connect route, not `pods/log`): mutating then
+//!    validating `CONNECT` admission through the pipeline's configured chain
+//!    and plugins, with the decoded options object (`PodExecOptions` with
+//!    its `command` / `container` / stream flags, `PodPortForwardOptions`,
+//!    `*ProxyOptions` with the `path`, …); whatever a mutating plugin left in
+//!    it is what every later step uses.
+//! 4. **Resolve** the target from storage ([`target`]): the Pod (`404`),
+//!    its container (sole container by default, `400` when ambiguous), its
+//!    node (`400` when unscheduled; `pods/log` answers `204`), the Node's
+//!    preferred address + `daemonEndpoints.kubeletEndpoint.port` + declared
+//!    WebSocket support, or the Service's ready EndpointSlice endpoint backed
+//!    by a pod of the namespace. Proxies refuse non-global-unicast
+//!    destinations and `spec.hostNetwork` pods unless explicitly allowed.
+//! 5. **Dial** ([`transport`]) with bounded connect / TLS / upload-idle /
+//!    response-head timeouts: kubelets over mTLS whose serving certificate
+//!    must chain to the configured kubelet CA and match the node address (IP
+//!    or DNS SAN); any verification failure is a `502` and no request byte is
+//!    ever sent.
+//! 6. **Relay**: logs and proxied responses stream through ([`ProxyBody`],
+//!    never buffered; proxies drop the backend's CORS policy headers). An
+//!    upstream `101` is validated strictly (`Connection: Upgrade`, the
+//!    `Upgrade` token, `Sec-WebSocket-Accept`, the negotiated subprotocol /
+//!    stream protocol) — a stream request the kubelet answers without
+//!    switching is a `502` (or the kubelet's error `Status`) — and both
+//!    upgraded connections are spliced with bounded buffers, half-close in
+//!    both directions and an inactivity deadline; tunnels end with either
+//!    side, when idle, or at server shutdown ([`NodeProxy::active_tunnels`]).
+//!
+//! **Stream translation** ([`translate`], upstream
+//! `TranslateStreamCloseWebsocketRequests` / `PortForwardWebsockets`): a
+//! kubelet whose Node does not declare `ExtendWebSocketsToKubelet` is only
+//! ever spoken to over SPDY/3.1. WebSocket exec / attach (`v5`–`v1`
+//! `.channel.k8s.io`) and port-forward (`v4` / `v5.channel.k8s.io` framing
+//! or the `SPDY/3.1+portforward.k8s.io` tunnel) clients are then terminated
+//! at the API server and bridged onto one SPDY session. The transport is
+//! chosen from the Node object **before** the single upstream request is
+//! sent, so an exec is never started twice. WebSocket `pods/log`
+//! (`binary.k8s.io` / `base64.binary.k8s.io`) is framed at the API server
+//! from the kubelet's plain `/containerLogs` stream.
+//!
+//! **Admitted port allowlists**: a SPDY port-forward client (raw SPDY/3.1
+//! or `SPDY/3.1+portforward.k8s.io` over WebSocket) names each port in its
+//! stream headers, so with admitted `PodPortForwardOptions.ports` its
+//! session is terminated at the API server and only stream pairs for
+//! admitted ports reach the kubelet ([`translate::spdy_port_forward`]); the
+//! kubelet additionally enforces the forwarded `?port=` list. Channel
+//! framings index the admitted list itself.
+//!
+//! Proxied requests never carry the caller's `Authorization` /
+//! `Impersonate-*` / `X-Remote-*` headers or any hop-by-hop field
+//! ([`headers`]); proxied paths are cleaned, a bare `…/proxy` `GET` / `HEAD`
+//! is redirected to `…/proxy/`, and backend `Location` headers are rewritten
+//! under the proxy prefix.
+
+pub mod headers;
+pub mod options;
+pub mod route;
+pub mod target;
+pub mod tls;
+pub mod translate;
+pub mod transport;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Request, Response, StatusCode, Version};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Incoming;
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper_util::rt::TokioIo;
+use rk_admission::ConnectOptions;
+use rk_api_core::{NodeProxyOptions, PodProxyOptions, ServiceProxyOptions};
+use rk_api_meta::Status;
+use rk_client_api::Identity;
+use rk_store_api::KvStore;
+use rk_stream::StreamProtocol;
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tokio_rustls::TlsConnector;
+
+pub use route::{ProxyKind, ProxyRoute, SchemeNamePort, split_scheme_name_port, verb_for};
+pub use target::KUBELET_WEBSOCKETS_FEATURE;
+pub use tls::{KubeletClientConfig, NodeProxyConfig};
+pub use transport::ProxyBody;
+
+use self::options::{LogOptions, PortForwardOptions, Query, StreamOptions};
+use self::route::{is_dns1123_label, is_dns1123_subdomain};
+use self::target::{Host, KubeletEndpoint, Upstream, Via};
+use self::translate::{LogFraming, PortForwardFraming};
+use self::transport::{
+    BoxError, ConnGuard, Dialer, ReqBody, TunnelCount, TunnelGuard, bad_gateway,
+};
+use crate::auth::{AuthzAttributes, check};
+use crate::error::{ApiError, ApiResult, gr};
+use crate::pipeline::ApiPipeline;
+use crate::registry;
+use crate::server::ResBody;
+
+/// `X-Stream-Protocol-Version` (SPDY stream protocol negotiation).
+const STREAM_PROTOCOL: &str = "x-stream-protocol-version";
+/// Most bytes of a kubelet error body surfaced in a `Status` message.
+const MAX_ERROR_BODY: usize = 4096;
+/// Largest WebSocket message accepted from (and sent to) a client whose
+/// stream is translated at the API server.
+pub const MAX_WS_MESSAGE: usize = 1 << 20;
+
+/// The validated upgrade a client asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Upgrade {
+    /// RFC 6455 WebSocket (`key` is the client's `Sec-WebSocket-Key`).
+    WebSocket { key: String, protocols: Vec<String> },
+    /// `SPDY/3.1` (offered `X-Stream-Protocol-Version`s).
+    Spdy { protocols: Vec<String> },
+}
+
+/// A SPDY port-forward client terminated at the API server.
+#[derive(Debug)]
+enum SpdyClient {
+    /// Raw `Upgrade: SPDY/3.1` (offered `X-Stream-Protocol-Version`s).
+    Raw { protocols: Vec<String> },
+    /// `SPDY/3.1+portforward.k8s.io` over WebSocket (`Sec-WebSocket-Key`).
+    WebSocket { key: String },
+}
+
+/// The decoded options query of one request (upstream `NewConnectOptions`
+/// / `PodLogOptions`).
+#[derive(Debug)]
+enum Decoded {
+    Log(LogOptions),
+    Stream(StreamOptions),
+    PortForward(PortForwardOptions),
+    /// `*ProxyOptions`: the backend path (the URL rest after `…/proxy/`,
+    /// without its leading `/`, like upstream's joined request parts).
+    Proxy {
+        path: String,
+    },
+}
+
+impl Decoded {
+    fn parse(kind: ProxyKind, q: &Query, route: &ProxyRoute) -> ApiResult<Self> {
+        Ok(match kind {
+            ProxyKind::PodLog => Self::Log(LogOptions::parse(q, route.target()?.name)?),
+            ProxyKind::PodExec => Self::Stream(StreamOptions::parse(q, true)?),
+            ProxyKind::PodAttach => Self::Stream(StreamOptions::parse(q, false)?),
+            ProxyKind::PodPortForward => Self::PortForward(PortForwardOptions::parse(q)?),
+            // Canonical before admission: a validator approving
+            // `allowed/../secret` would otherwise admit `/secret`.
+            ProxyKind::PodProxy | ProxyKind::ServiceProxy | ProxyKind::NodeProxy => Self::Proxy {
+                path: proxy_path(&route.rest)?,
+            },
+        })
+    }
+
+    /// The `CONNECT` admission object of a connect route (`None` for
+    /// `pods/log`, which is not admitted).
+    fn to_connect(&self, kind: ProxyKind) -> Option<ConnectOptions> {
+        Some(match (kind, self) {
+            (ProxyKind::PodExec, Self::Stream(o)) => o.to_connect(true),
+            (ProxyKind::PodAttach, Self::Stream(o)) => o.to_connect(false),
+            (ProxyKind::PodPortForward, Self::PortForward(o)) => o.to_connect(),
+            (ProxyKind::PodProxy, Self::Proxy { path: p }) => {
+                ConnectOptions::PodProxy(PodProxyOptions {
+                    type_meta: options::type_meta("PodProxyOptions"),
+                    path: p.clone(),
+                })
+            }
+            (ProxyKind::ServiceProxy, Self::Proxy { path: p }) => {
+                ConnectOptions::ServiceProxy(ServiceProxyOptions {
+                    type_meta: options::type_meta("ServiceProxyOptions"),
+                    path: p.clone(),
+                })
+            }
+            (ProxyKind::NodeProxy, Self::Proxy { path: p }) => {
+                ConnectOptions::NodeProxy(NodeProxyOptions {
+                    type_meta: options::type_meta("NodeProxyOptions"),
+                    path: p.clone(),
+                })
+            }
+            _ => return None,
+        })
+    }
+
+    /// The admitted (possibly mutated) options, re-validated.
+    fn from_connect(o: ConnectOptions) -> ApiResult<Self> {
+        Ok(match o {
+            o @ (ConnectOptions::PodExec(_) | ConnectOptions::PodAttach(_)) => {
+                Self::Stream(StreamOptions::from_connect(o)?)
+            }
+            o @ ConnectOptions::PodPortForward(_) => {
+                Self::PortForward(PortForwardOptions::from_connect(o)?)
+            }
+            ConnectOptions::PodProxy(PodProxyOptions { path, .. })
+            | ConnectOptions::ServiceProxy(ServiceProxyOptions { path, .. })
+            | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) => Self::Proxy {
+                path: proxy_path(&path)?,
+            },
+        })
+    }
+}
+
+/// The canonical `*ProxyOptions.path` of a raw proxied suffix (`""`, `/…` or
+/// an admission-supplied `…`): [`headers::clean_path`]-normalized (dot
+/// segments resolved, empty segments collapsed, trailing slash kept),
+/// without its leading `/` (like upstream's joined request parts).
+/// Idempotent, so admission, the backend request and every re-check agree
+/// on one path.
+///
+/// A literal `?` / `#` (or any ASCII control character) is a `400`: a
+/// request path never carries one (they arrive percent-encoded), so only a
+/// mutating plugin can introduce it — and the backend request would parse
+/// it as a query / fragment that validators never saw as such.
+fn proxy_path(raw: &str) -> ApiResult<String> {
+    if raw
+        .bytes()
+        .any(|b| b == b'?' || b == b'#' || b.is_ascii_control())
+    {
+        return Err(ApiError::bad_request(
+            "invalid characters in proxy path (literal '?', '#' or a control character)",
+        ));
+    }
+    let clean = headers::clean_path(&format!("/{raw}"))?;
+    Ok(clean.strip_prefix('/').unwrap_or(&clean).to_owned())
+}
+
+/// Re-canonicalizes admitted `*ProxyOptions` between mutating and
+/// validating `CONNECT` admission ([`ApiPipeline::admit_connect`]): a
+/// mutator can never hand validators (or the backend) an uncleaned path.
+fn canonical_connect(o: &mut ConnectOptions) -> ApiResult<()> {
+    if let ConnectOptions::PodProxy(PodProxyOptions { path, .. })
+    | ConnectOptions::ServiceProxy(ServiceProxyOptions { path, .. })
+    | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) = o
+    {
+        *path = proxy_path(path)?;
+    }
+    Ok(())
+}
+
+/// A resolved request target.
+#[derive(Debug)]
+struct Located {
+    up: Upstream,
+    /// Origin-form upstream target.
+    path_and_query: String,
+    /// Proxy kinds: the `Location` rewrite prefix.
+    prefix: String,
+    /// Kubelet targets: the node terminates WebSockets itself.
+    kubelet_websockets: bool,
+}
+
+/// The connect-subresource handler shared by every server connection.
+pub struct NodeProxy {
+    dialer: Dialer,
+    preferred_address_types: Vec<String>,
+    default_kubelet_port: u16,
+    tunnel_idle: Duration,
+    close_grace: Duration,
+    tunnels: Arc<TunnelCount>,
+}
+
+impl core::fmt::Debug for NodeProxy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodeProxy")
+            .field("preferred_address_types", &self.preferred_address_types)
+            .field("default_kubelet_port", &self.default_kubelet_port)
+            .field("tunnel_idle", &self.tunnel_idle)
+            .field("active_tunnels", &self.tunnels.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NodeProxy {
+    /// Builds the verified kubelet / backend TLS clients.
+    ///
+    /// # Errors
+    /// An empty kubelet CA bundle, a client certificate without its key (or
+    /// vice versa), or invalid certificates.
+    pub fn new(cfg: NodeProxyConfig) -> ApiResult<Self> {
+        let preferred_address_types = cfg.kubelet.preferred_address_types.clone();
+        let default_kubelet_port = cfg.kubelet.default_port;
+        let kubelet = TlsConnector::from(tls::kubelet_client(cfg.kubelet)?);
+        let backend = tls::backend_client(cfg.backend_ca)?.map(TlsConnector::from);
+        Ok(Self {
+            dialer: Dialer {
+                kubelet,
+                backend,
+                dial_timeout: cfg.dial_timeout,
+                header_timeout: cfg.response_header_timeout,
+                upload_idle_timeout: cfg.upload_idle_timeout,
+                max_headers: cfg.max_response_headers,
+                max_head_bytes: cfg.max_response_head_bytes,
+                allow_non_global_unicast: cfg.allow_non_global_unicast,
+            },
+            preferred_address_types,
+            default_kubelet_port,
+            tunnel_idle: cfg.tunnel_idle_timeout,
+            close_grace: cfg.stream_close_grace,
+            tunnels: Arc::new(TunnelCount::default()),
+        })
+    }
+
+    /// Upgraded tunnels currently spliced or translated (each ends with its
+    /// client, its upstream, its inactivity deadline, or server shutdown).
+    #[must_use]
+    pub fn active_tunnels(&self) -> usize {
+        self.tunnels.get()
+    }
+
+    /// Serves one routed connect-subresource request for `identity`.
+    pub(crate) async fn serve<S: KvStore>(
+        &self,
+        p: &ApiPipeline<S>,
+        identity: &Identity,
+        route: ProxyRoute,
+        req: Request<Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<Response<ResBody>> {
+        let method = req.method().clone();
+        p.ensure_rbac_fresh().await?;
+        authorize(p, identity, &route, &method, req.uri().path())?;
+        if !route.kind.allows(&method) {
+            return Err(ApiError::method_not_supported(
+                gr("", route.kind.resource()),
+                verb_for(&method),
+            ));
+        }
+        let raw_query = req.uri().query().unwrap_or("").to_owned();
+        let query = Query::parse(&raw_query)?;
+        // Before any name validation: `…/BadName/exec?dryRun=All` is a `400`.
+        if route.kind.is_connect() && query.has("dryRun") {
+            return Err(ApiError::bad_request("dryRun is not supported"));
+        }
+        validate_names(&route)?;
+        let upgrade = upgrade_of(&req, route.kind)?;
+        if route.kind.is_streaming() && upgrade.is_none() {
+            return Err(ApiError::bad_request("Upgrade request required"));
+        }
+        let mut opts = Decoded::parse(route.kind, &query, &route)?;
+        if let Some(connect) = opts.to_connect(route.kind) {
+            let def = match route.kind {
+                ProxyKind::ServiceProxy => &registry::SERVICES,
+                ProxyKind::NodeProxy => &registry::NODES,
+                _ => &registry::PODS,
+            };
+            let target = (
+                route.namespace.as_str(),
+                route.id.as_str(),
+                route.kind.subresource(),
+            );
+            // The admitted (possibly mutated) options drive everything that
+            // follows: container selection, the kubelet path / query, the
+            // channel set, the forwarded ports and the proxied path.
+            let admitted =
+                Box::pin(p.admit_connect(def, target, connect, identity, canonical_connect))
+                    .await?;
+            opts = Decoded::from_connect(admitted)?;
+        }
+        let Some(loc) = Box::pin(self.locate(p, &route, &opts, &raw_query)).await? else {
+            // `pods/log` of a pod without `spec.nodeName`: no content.
+            let mut r = Response::new(ResBody::Empty);
+            *r.status_mut() = StatusCode::NO_CONTENT;
+            return Ok(r);
+        };
+        let bare_root = route.kind.is_proxy() && route.rest.is_empty();
+        if bare_root && upgrade.is_none() && (method == Method::GET || method == Method::HEAD) {
+            let mut r = Response::new(ResBody::Empty);
+            *r.status_mut() = StatusCode::MOVED_PERMANENTLY;
+            let to = headers::root_redirect(req.uri().path(), req.uri().query());
+            r.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_str(&to)
+                    .map_err(|_bad| ApiError::bad_request("invalid proxy path"))?,
+            );
+            return Ok(r);
+        }
+        match (upgrade, opts) {
+            (Some(Upgrade::WebSocket { key, protocols }), Decoded::Log(_)) => {
+                let framing = LogFraming::negotiate(&protocols)?;
+                Box::pin(self.ws_logs(&route, &loc, &key, framing, req, stop)).await
+            }
+            (Some(Upgrade::WebSocket { key, protocols }), Decoded::Stream(o))
+                if !loc.kubelet_websockets =>
+            {
+                Box::pin(self.translate_exec(&route, &loc, &key, &protocols, &o, req, stop)).await
+            }
+            // Admitted ports restrict a SPDY port-forward (whose clients
+            // name each port in stream headers): its session is terminated
+            // here and only admitted pairs reach the kubelet.
+            (Some(Upgrade::Spdy { protocols }), Decoded::PortForward(o)) if !o.ports.is_empty() => {
+                let client = SpdyClient::Raw { protocols };
+                Box::pin(self.restricted_port_forward(&route, &loc, client, o, req, stop)).await
+            }
+            (Some(Upgrade::WebSocket { key, protocols }), Decoded::PortForward(o))
+                if !o.ports.is_empty()
+                    && PortForwardFraming::negotiate(&protocols, &o.ports).ok()
+                        == Some(PortForwardFraming::SpdyTunnel) =>
+            {
+                let client = SpdyClient::WebSocket { key };
+                Box::pin(self.restricted_port_forward(&route, &loc, client, o, req, stop)).await
+            }
+            (Some(Upgrade::WebSocket { key, protocols }), Decoded::PortForward(o))
+                if !loc.kubelet_websockets =>
+            {
+                let framing = PortForwardFraming::negotiate(&protocols, &o.ports)?;
+                Box::pin(self.translate_port_forward(&route, &loc, &key, framing, o, req, stop))
+                    .await
+            }
+            // Restricted channel framing against a WebSocket-capable
+            // kubelet: the upstream offer is pinned to the selected channel
+            // protocol (an offered `SPDY/3.1+portforward.k8s.io` tunnel would
+            // let the kubelet pick framing that names ports in-band, past the
+            // admitted list), and `verify_switch` accepts only that protocol.
+            (Some(Upgrade::WebSocket { key, protocols }), Decoded::PortForward(o))
+                if !o.ports.is_empty() =>
+            {
+                let framing = PortForwardFraming::negotiate(&protocols, &o.ports)?;
+                let pinned = Upgrade::WebSocket {
+                    key,
+                    protocols: vec![framing.name().to_owned()],
+                };
+                Box::pin(self.forward(&route, &method, &loc, Some(pinned), req, stop)).await
+            }
+            // `pods/log` ignores a SPDY upgrade (a plain `GET`).
+            (_, Decoded::Log(_)) => {
+                Box::pin(self.forward(&route, &method, &loc, None, req, stop)).await
+            }
+            (upgrade, _) => Box::pin(self.forward(&route, &method, &loc, upgrade, req, stop)).await,
+        }
+    }
+
+    /// Spawns a counted tunnel task: waits (stop-aware) for the client's
+    /// upgrade, then runs `run`.
+    fn spawn_tunnel<F, Fut>(
+        &self,
+        client: OnUpgrade,
+        stop: watch::Receiver<Option<Instant>>,
+        run: F,
+    ) where
+        F: FnOnce(TokioIo<Upgraded>, watch::Receiver<Option<Instant>>, Duration) -> Fut
+            + Send
+            + 'static,
+        Fut: core::future::Future<Output = ()> + Send + 'static,
+    {
+        let tunnel = TunnelGuard::new(Arc::clone(&self.tunnels));
+        let idle = self.tunnel_idle;
+        tokio::spawn(async move {
+            let _tunnel = tunnel;
+            let mut stop_wait = stop.clone();
+            let client = tokio::select! {
+                r = client => r,
+                () = transport::stopped(&mut stop_wait) => return,
+            };
+            let Ok(client) = client else {
+                return;
+            };
+            run(TokioIo::new(client), stop, idle).await;
+        });
+    }
+
+    /// The plain (non-translated) exchange: one upstream request, a
+    /// validated `101` spliced, or the response relayed.
+    async fn forward(
+        &self,
+        route: &ProxyRoute,
+        method: &Method,
+        loc: &Located,
+        upgrade: Option<Upgrade>,
+        mut req: Request<Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<Response<ResBody>> {
+        let client_upgrade = upgrade.as_ref().map(|_| hyper::upgrade::on(&mut req));
+        let upstream_req = build_request(
+            route,
+            method,
+            &loc.up,
+            &loc.path_and_query,
+            upgrade.as_ref(),
+            req,
+        )?;
+        let (mut resp, guard) = Box::pin(self.dialer.send(&loc.up, upstream_req)).await?;
+        if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let (Some(offered), Some(client_upgrade)) = (upgrade, client_upgrade) else {
+                return Err(bad_gateway("unsolicited 101 Switching Protocols"));
+            };
+            verify_switch(&offered, resp.headers(), route.kind.is_streaming())?;
+            let mut head = switching_head(resp.headers());
+            if route.kind.is_proxy() {
+                headers::strip_cors(head.headers_mut());
+            }
+            let upstream_io = hyper::upgrade::on(&mut resp)
+                .await
+                .map_err(|e| bad_gateway(format_args!("upgrade: {e}")))?;
+            drop(guard);
+            self.spawn_tunnel(client_upgrade, stop, move |client, stop, idle| {
+                transport::splice(client, TokioIo::new(upstream_io), stop, idle)
+            });
+            return Ok(head);
+        }
+        if route.kind.is_streaming() {
+            // An upgrade is required: the kubelet's error becomes a Status,
+            // any other non-switching answer a 502.
+            return Err(Box::pin(upstream_failure(resp, guard, route)).await);
+        }
+        if route.kind == ProxyKind::PodLog {
+            return Box::pin(log_response(resp, guard, route)).await;
+        }
+        let proxy = route
+            .kind
+            .is_proxy()
+            .then(|| (loc.up.authority(), loc.prefix.as_str()));
+        Ok(relay(
+            resp,
+            guard,
+            proxy.as_ref().map(|(a, p)| (a.as_str(), *p)),
+        ))
+    }
+
+    /// Dials the kubelet over SPDY/3.1 offering `protocols` and validates its
+    /// `101`; returns the upgraded connection and the chosen protocol.
+    async fn dial_spdy(
+        &self,
+        route: &ProxyRoute,
+        loc: &Located,
+        protocols: &[&'static str],
+    ) -> ApiResult<(Upgraded, String)> {
+        let req = spdy_request(&loc.up, &loc.path_and_query, protocols)?;
+        let (mut resp, guard) = Box::pin(self.dialer.send(&loc.up, req)).await?;
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Err(Box::pin(upstream_failure(resp, guard, route)).await);
+        }
+        let offered = Upgrade::Spdy {
+            protocols: protocols.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        verify_switch(&offered, resp.headers(), true)?;
+        let chosen = header_str(resp.headers(), STREAM_PROTOCOL)
+            .unwrap_or_default()
+            .to_owned();
+        let io = hyper::upgrade::on(&mut resp)
+            .await
+            .map_err(|e| bad_gateway(format_args!("upgrade: {e}")))?;
+        drop(guard);
+        Ok((io, chosen))
+    }
+
+    /// WebSocket exec / attach against a SPDY-only kubelet: the SPDY session
+    /// is established (one request: the exec starts exactly once) before the
+    /// client's `101` is sent; the channels are then bridged.
+    #[allow(clippy::too_many_arguments)]
+    async fn translate_exec(
+        &self,
+        route: &ProxyRoute,
+        loc: &Located,
+        key: &str,
+        offered: &[String],
+        opts: &StreamOptions,
+        mut req: Request<Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<Response<ResBody>> {
+        let ws = rk_stream::channel::negotiate(
+            offered.iter().map(String::as_str),
+            &StreamProtocol::WEBSOCKET_PREFERENCE,
+        )
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "none of the offered Sec-WebSocket-Protocol values is supported (want v5.channel.k8s.io … channel.k8s.io)",
+            )
+        })?;
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        drop(req);
+        let spdy_offer: Vec<&'static str> = StreamProtocol::SPDY_PREFERENCE
+            .iter()
+            .map(|p| p.name())
+            .collect();
+        let (upstream, chosen) = Box::pin(self.dial_spdy(route, loc, &spdy_offer)).await?;
+        let spdy = StreamProtocol::from_name(&chosen)
+            .filter(|p| p.supports_spdy())
+            .ok_or_else(|| bad_gateway("backend chose an unknown stream protocol"))?;
+        let channels = opts.channels();
+        let close_grace = self.close_grace;
+        self.spawn_tunnel(client_upgrade, stop, move |client, stop, idle| {
+            translate::exec(
+                client,
+                TokioIo::new(upstream),
+                (ws, spdy),
+                channels,
+                stop,
+                idle,
+                close_grace,
+            )
+        });
+        Ok(ws_accept(key, Some(ws.name())))
+    }
+
+    /// WebSocket port-forward against a SPDY-only kubelet: channel framing
+    /// (`v4` / `v5.channel.k8s.io`) is bridged onto per-port SPDY stream
+    /// pairs; the `SPDY/3.1+portforward.k8s.io` tunnel is spliced as bytes.
+    #[allow(clippy::too_many_arguments)]
+    async fn translate_port_forward(
+        &self,
+        route: &ProxyRoute,
+        loc: &Located,
+        key: &str,
+        framing: PortForwardFraming,
+        opts: PortForwardOptions,
+        mut req: Request<Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<Response<ResBody>> {
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        drop(req);
+        let (upstream, _chosen) =
+            Box::pin(self.dial_spdy(route, loc, &[rk_stream::spdy::portforward::PROTOCOL_V1]))
+                .await?;
+        let head = ws_accept(key, Some(framing.name()));
+        self.spawn_tunnel(client_upgrade, stop, move |client, stop, idle| async move {
+            match framing {
+                PortForwardFraming::SpdyTunnel => {
+                    let tunnel = rk_stream::ws::tunnel::WsTunnel::new(
+                        client,
+                        rk_stream::Role::Server,
+                        MAX_WS_MESSAGE,
+                    );
+                    transport::splice(tunnel, TokioIo::new(upstream), stop, idle).await;
+                }
+                PortForwardFraming::Channel { v5 } => {
+                    let upstream = TokioIo::new(upstream);
+                    translate::port_forward(client, upstream, opts.ports, v5, stop, idle).await;
+                }
+            }
+        });
+        Ok(head)
+    }
+
+    /// SPDY port-forward (raw SPDY/3.1 or `SPDY/3.1+portforward.k8s.io` over
+    /// WebSocket) with admitted ports: the kubelet is dialed over raw SPDY
+    /// (`?port=` = the admitted ports, enforced by the kubelet too) before
+    /// the client's `101`; the client's SPDY session is then terminated here
+    /// and only stream pairs for admitted ports are bridged
+    /// ([`translate::spdy_port_forward`]) — a client `SYN_STREAM` naming any
+    /// other port is answered on its error stream and never reaches the
+    /// kubelet.
+    async fn restricted_port_forward(
+        &self,
+        route: &ProxyRoute,
+        loc: &Located,
+        client: SpdyClient,
+        opts: PortForwardOptions,
+        mut req: Request<Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<Response<ResBody>> {
+        let pf = rk_stream::spdy::portforward::PROTOCOL_V1;
+        let head = match &client {
+            SpdyClient::Raw { protocols } => {
+                if !protocols.is_empty() && !protocols.iter().any(|p| p == pf) {
+                    return Err(ApiError::bad_request(
+                        "unsupported X-Stream-Protocol-Version (want portforward.k8s.io)",
+                    ));
+                }
+                spdy_accept(pf)
+            }
+            SpdyClient::WebSocket { key } => {
+                ws_accept(key, Some(PortForwardFraming::SpdyTunnel.name()))
+            }
+        };
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        drop(req);
+        let (upstream, _chosen) = Box::pin(self.dial_spdy(route, loc, &[pf])).await?;
+        let websocket = matches!(client, SpdyClient::WebSocket { .. });
+        let allowed = opts.ports;
+        self.spawn_tunnel(client_upgrade, stop, move |client, stop, idle| async move {
+            let upstream = TokioIo::new(upstream);
+            if websocket {
+                let tunnel = rk_stream::ws::tunnel::WsTunnel::new(
+                    client,
+                    rk_stream::Role::Server,
+                    MAX_WS_MESSAGE,
+                );
+                translate::spdy_port_forward(tunnel, upstream, allowed, stop, idle).await;
+            } else {
+                translate::spdy_port_forward(client, upstream, allowed, stop, idle).await;
+            }
+        });
+        Ok(head)
+    }
+
+    /// WebSocket `pods/log`: the kubelet's plain stream is framed at the API
+    /// server (`binary.k8s.io` binary messages, `base64.binary.k8s.io`
+    /// base64 text messages).
+    async fn ws_logs(
+        &self,
+        route: &ProxyRoute,
+        loc: &Located,
+        key: &str,
+        framing: LogFraming,
+        mut req: Request<Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<Response<ResBody>> {
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        let upstream_req =
+            build_request(route, &Method::GET, &loc.up, &loc.path_and_query, None, req)?;
+        let (resp, guard) = Box::pin(self.dialer.send(&loc.up, upstream_req)).await?;
+        if !resp.status().is_success() {
+            return Box::pin(log_response(resp, guard, route)).await;
+        }
+        let body = ProxyBody::new(resp.into_body(), guard);
+        self.spawn_tunnel(client_upgrade, stop, move |client, stop, idle| {
+            translate::logs(client, body, framing, stop, idle)
+        });
+        Ok(ws_accept(key, framing.name()))
+    }
+
+    /// Resolves the upstream, its origin-form target, the `Location` rewrite
+    /// prefix (proxy kinds) and the kubelet's WebSocket support; `None` for
+    /// `pods/log` of an unscheduled pod.
+    async fn locate<S: KvStore>(
+        &self,
+        p: &ApiPipeline<S>,
+        route: &ProxyRoute,
+        opts: &Decoded,
+        raw_query: &str,
+    ) -> ApiResult<Option<Located>> {
+        let ns = route.namespace.as_str();
+        let snp = route.target()?;
+        let allow = self.dialer.allow_non_global_unicast;
+        let with_query = |path: String, q: &str| {
+            if q.is_empty() {
+                path
+            } else {
+                format!("{path}?{q}")
+            }
+        };
+        let kubelet = |k: KubeletEndpoint, path_and_query: String| Located {
+            up: Upstream {
+                via: Via::Kubelet,
+                host: k.host,
+                port: k.port,
+                proxyable_only: false,
+            },
+            path_and_query,
+            prefix: String::new(),
+            kubelet_websockets: k.websockets,
+        };
+        let backend = |up: Upstream, path_and_query: String, prefix: String| Located {
+            up,
+            path_and_query,
+            prefix,
+            kubelet_websockets: false,
+        };
+        let located = match (route.kind, opts) {
+            (ProxyKind::PodLog, Decoded::Log(o)) => {
+                let pod = target::get_pod(p, ns, snp.name).await?;
+                let c = target::select_container(&pod, o.container.as_deref())?;
+                if pod.spec.node_name.is_empty() {
+                    return Ok(None);
+                }
+                let k = self.kubelet_of(p, &pod.spec.node_name).await?;
+                let path = format!("/containerLogs/{ns}/{}/{c}", snp.name);
+                kubelet(k, with_query(path, &o.kubelet_query()))
+            }
+            (ProxyKind::PodExec | ProxyKind::PodAttach, Decoded::Stream(o)) => {
+                let pod = target::get_pod(p, ns, snp.name).await?;
+                let c = target::select_container(&pod, o.container.as_deref())?;
+                let node = target::node_of(&pod)?;
+                let k = self.kubelet_of(p, node).await?;
+                let verb = if route.kind == ProxyKind::PodExec {
+                    "exec"
+                } else {
+                    "attach"
+                };
+                let path = format!("/{verb}/{ns}/{}/{c}", snp.name);
+                kubelet(k, with_query(path, &o.kubelet_query()))
+            }
+            (ProxyKind::PodPortForward, Decoded::PortForward(o)) => {
+                let pod = target::get_pod(p, ns, snp.name).await?;
+                let node = target::node_of(&pod)?;
+                let k = self.kubelet_of(p, node).await?;
+                let path = format!("/portForward/{ns}/{}", snp.name);
+                kubelet(k, with_query(path, &o.kubelet_query()))
+            }
+            (ProxyKind::PodProxy, Decoded::Proxy { path }) => {
+                let pod = target::get_pod(p, ns, snp.name).await?;
+                target::guard_host_network(&pod, allow)?;
+                let (ip, port) = target::pod_proxy_target(&pod, snp.scheme, snp.port)?;
+                let up = Upstream {
+                    via: Via::Backend {
+                        https: snp.scheme == "https",
+                    },
+                    host: Host::Ip(ip),
+                    port,
+                    proxyable_only: true,
+                };
+                let path = headers::clean_path(&format!("/{path}"))?;
+                let prefix = format!("/api/v1/namespaces/{ns}/pods/{}/proxy", route.id);
+                backend(up, with_query(path, raw_query), prefix)
+            }
+            (ProxyKind::ServiceProxy, Decoded::Proxy { path }) => {
+                let (ip, port) = target::service_target(p, ns, snp.name, snp.port, allow).await?;
+                let up = Upstream {
+                    via: Via::Backend {
+                        https: snp.scheme == "https",
+                    },
+                    host: Host::Ip(ip),
+                    port,
+                    proxyable_only: true,
+                };
+                let path = headers::clean_path(&format!("/{path}"))?;
+                let prefix = format!("/api/v1/namespaces/{ns}/services/{}/proxy", route.id);
+                backend(up, with_query(path, raw_query), prefix)
+            }
+            (ProxyKind::NodeProxy, Decoded::Proxy { path }) => {
+                let k = self.kubelet_of(p, snp.name).await?;
+                let up = target::node_proxy_target((k.host, k.port), snp.scheme, snp.port)?;
+                let path = headers::clean_path(&format!("/{path}"))?;
+                let prefix = format!("/api/v1/nodes/{}/proxy", route.id);
+                backend(up, with_query(path, raw_query), prefix)
+            }
+            _ => {
+                return Err(ApiError::internal(
+                    "node proxy: options do not match the route",
+                ));
+            }
+        };
+        Ok(Some(located))
+    }
+
+    async fn kubelet_of<S: KvStore>(
+        &self,
+        p: &ApiPipeline<S>,
+        node: &str,
+    ) -> ApiResult<KubeletEndpoint> {
+        target::kubelet_endpoint(
+            p,
+            node,
+            &self.preferred_address_types,
+            self.default_kubelet_port,
+        )
+        .await
+    }
+}
+
+/// Step 1: the method verb, plus `create` for streaming subresources.
+fn authorize<S: KvStore>(
+    p: &ApiPipeline<S>,
+    identity: &Identity,
+    route: &ProxyRoute,
+    method: &Method,
+    path: &str,
+) -> ApiResult<()> {
+    let attrs = |verb| AuthzAttributes {
+        identity,
+        verb,
+        resource_request: true,
+        api_group: "",
+        resource: route.kind.resource(),
+        subresource: route.kind.subresource(),
+        namespace: &route.namespace,
+        name: &route.id,
+        path,
+    };
+    let verb = verb_for(method);
+    check(&*p.authz, &attrs(verb))?;
+    if route.kind.is_streaming() && verb != "create" {
+        check(&*p.authz, &attrs("create"))?;
+    }
+    Ok(())
+}
+
+/// Names that cannot exist are `404`s (never storage keys).
+fn validate_names(route: &ProxyRoute) -> ApiResult<()> {
+    if route.kind != ProxyKind::NodeProxy && !is_dns1123_label(&route.namespace) {
+        return Err(ApiError::not_found(gr("", "namespaces"), &route.namespace));
+    }
+    let name = route.target()?.name;
+    let ok = match route.kind {
+        ProxyKind::ServiceProxy => is_dns1123_label(name),
+        _ => is_dns1123_subdomain(name),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(gr("", route.kind.resource()), name))
+    }
+}
+
+fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
+}
+
+/// A response field that must appear at most once (`Sec-WebSocket-Accept`,
+/// `Sec-WebSocket-Protocol`, `X-Stream-Protocol-Version` in a `101`):
+/// repeated lines are a `502`, never "first one wins".
+fn single_header<'a>(h: &'a HeaderMap, name: &str) -> ApiResult<Option<&'a str>> {
+    let mut all = h.get_all(name).iter();
+    let first = all.next();
+    if all.next().is_some() {
+        return Err(bad_gateway(format_args!(
+            "backend 101 Switching Protocols repeats {name}"
+        )));
+    }
+    Ok(first.and_then(|v| v.to_str().ok()).map(str::trim))
+}
+
+/// Step 2: the HTTP/1.1 upgrade the client asked for (`None` for a plain
+/// request), with RFC 6455 / SPDY handshake validation.
+fn upgrade_of(req: &Request<Incoming>, kind: ProxyKind) -> ApiResult<Option<Upgrade>> {
+    let h = req.headers();
+    let wants = headers::tokens(h, &header::CONNECTION)
+        .iter()
+        .any(|t| t == "upgrade");
+    let Some(proto) = h.get(header::UPGRADE) else {
+        return Ok(None);
+    };
+    if !wants {
+        return Ok(None);
+    }
+    if req.version() != Version::HTTP_11 {
+        return Err(ApiError::bad_request(
+            "connection upgrades require HTTP/1.1",
+        ));
+    }
+    let proto = proto
+        .to_str()
+        .map_err(|_bad| ApiError::bad_request("invalid Upgrade header"))?
+        .trim();
+    let offered = |name: &str| -> Vec<String> {
+        h.get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect()
+    };
+    if proto.eq_ignore_ascii_case("websocket") {
+        if req.method() != Method::GET {
+            return Err(ApiError::bad_request("WebSocket upgrades require GET"));
+        }
+        if header_str(h, "sec-websocket-version") != Some("13") {
+            return Err(ApiError::bad_request(
+                "unsupported Sec-WebSocket-Version (want 13)",
+            ));
+        }
+        let key = header_str(h, "sec-websocket-key").unwrap_or("");
+        let valid_key = base64::engine::general_purpose::STANDARD
+            .decode(key)
+            .is_ok_and(|k| k.len() == 16);
+        if !valid_key {
+            return Err(ApiError::bad_request("invalid Sec-WebSocket-Key"));
+        }
+        let protocols = offered("sec-websocket-protocol");
+        if kind.is_streaming() && protocols.is_empty() {
+            return Err(ApiError::bad_request(
+                "missing Sec-WebSocket-Protocol (e.g. v5.channel.k8s.io)",
+            ));
+        }
+        return Ok(Some(Upgrade::WebSocket {
+            key: key.to_owned(),
+            protocols,
+        }));
+    }
+    if proto.eq_ignore_ascii_case(rk_stream::spdy::UPGRADE_PROTOCOL) {
+        return Ok(Some(Upgrade::Spdy {
+            protocols: offered(STREAM_PROTOCOL),
+        }));
+    }
+    Err(ApiError::bad_request(format!(
+        "unsupported upgrade protocol {proto:?} (want websocket or SPDY/3.1)"
+    )))
+}
+
+fn set(h: &mut HeaderMap, name: &'static str, v: &str) -> ApiResult<()> {
+    let v =
+        HeaderValue::from_str(v).map_err(|_bad| ApiError::bad_request("invalid header value"))?;
+    h.insert(HeaderName::from_static(name), v);
+    Ok(())
+}
+
+fn empty_body() -> ReqBody {
+    Empty::<Bytes>::new()
+        .map_err(|never: core::convert::Infallible| match never {})
+        .boxed()
+}
+
+/// The upstream request: fresh, allow-listed headers for kubelet streams and
+/// logs; the client's headers minus hop-by-hop fields and credentials for
+/// proxies. Upgrades carry exactly `Connection: Upgrade` + the protocol.
+fn build_request(
+    route: &ProxyRoute,
+    method: &Method,
+    up: &Upstream,
+    path_and_query: &str,
+    upgrade: Option<&Upgrade>,
+    req: Request<Incoming>,
+) -> ApiResult<Request<ReqBody>> {
+    let (parts, body) = req.into_parts();
+    let mut h = if route.kind.is_proxy() {
+        let mut h = parts.headers;
+        headers::strip_hop_by_hop(&mut h);
+        headers::strip_credentials(&mut h);
+        h
+    } else {
+        let mut h = HeaderMap::new();
+        for name in [header::USER_AGENT, header::ACCEPT] {
+            if let Some(v) = parts.headers.get(&name) {
+                h.insert(name, v.clone());
+            }
+        }
+        if upgrade.is_some() {
+            for name in [
+                "sec-websocket-key",
+                "sec-websocket-version",
+                STREAM_PROTOCOL,
+            ] {
+                for v in parts.headers.get_all(name) {
+                    h.append(HeaderName::from_static(name), v.clone());
+                }
+            }
+        }
+        h
+    };
+    h.remove(header::HOST);
+    set(&mut h, "host", &up.authority())?;
+    match upgrade {
+        Some(Upgrade::WebSocket { protocols, .. }) => {
+            set(&mut h, "connection", "Upgrade")?;
+            set(&mut h, "upgrade", "websocket")?;
+            // Exactly the offer `verify_switch` checks the answer against
+            // (possibly pinned to one locally selected protocol), never the
+            // client's raw header lines.
+            h.remove("sec-websocket-protocol");
+            if !protocols.is_empty() {
+                set(&mut h, "sec-websocket-protocol", &protocols.join(", "))?;
+            }
+        }
+        Some(Upgrade::Spdy { .. }) => {
+            set(&mut h, "connection", "Upgrade")?;
+            set(&mut h, "upgrade", rk_stream::spdy::UPGRADE_PROTOCOL)?;
+        }
+        None => {}
+    }
+    let body: ReqBody = if route.kind.is_proxy() && upgrade.is_none() {
+        body.map_err(BoxError::from).boxed()
+    } else {
+        drop(body);
+        empty_body()
+    };
+    let upstream_method = if route.kind == ProxyKind::PodLog {
+        Method::GET
+    } else {
+        method.clone()
+    };
+    let mut out = Request::new(body);
+    *out.method_mut() = upstream_method;
+    *out.uri_mut() = path_and_query
+        .parse()
+        .map_err(|_bad| ApiError::bad_request("invalid proxy path"))?;
+    *out.headers_mut() = h;
+    Ok(out)
+}
+
+/// A kubelet SPDY/3.1 upgrade request (`POST`, like client-go's SPDY
+/// executor) offering `protocols` (one `X-Stream-Protocol-Version` line
+/// each).
+fn spdy_request(
+    up: &Upstream,
+    path_and_query: &str,
+    protocols: &[&'static str],
+) -> ApiResult<Request<ReqBody>> {
+    let mut h = HeaderMap::new();
+    set(&mut h, "host", &up.authority())?;
+    set(&mut h, "connection", "Upgrade")?;
+    set(&mut h, "upgrade", rk_stream::spdy::UPGRADE_PROTOCOL)?;
+    for p in protocols {
+        h.append(
+            HeaderName::from_static(STREAM_PROTOCOL),
+            HeaderValue::from_static(p),
+        );
+    }
+    let mut out = Request::new(empty_body());
+    *out.method_mut() = Method::POST;
+    *out.uri_mut() = path_and_query
+        .parse()
+        .map_err(|_bad| ApiError::bad_request("invalid proxy path"))?;
+    *out.headers_mut() = h;
+    Ok(out)
+}
+
+/// Validates the upstream `101` against what was offered: `Connection:
+/// Upgrade`, the `Upgrade` token, the RFC 6455 accept key, and the
+/// negotiated subprotocol / stream protocol — which a `streaming`
+/// subresource requires.
+fn verify_switch(offered: &Upgrade, h: &HeaderMap, streaming: bool) -> ApiResult<()> {
+    if !headers::tokens(h, &header::CONNECTION)
+        .iter()
+        .any(|t| t == "upgrade")
+    {
+        return Err(bad_gateway(
+            "backend 101 Switching Protocols lacks Connection: Upgrade",
+        ));
+    }
+    let proto = header_str(h, "upgrade").unwrap_or("");
+    match offered {
+        Upgrade::WebSocket { key, protocols } => {
+            if !proto.eq_ignore_ascii_case("websocket") {
+                return Err(bad_gateway("backend switched to an unexpected protocol"));
+            }
+            let want = rk_stream::ws::handshake::accept_key(key);
+            if single_header(h, "sec-websocket-accept")? != Some(want.as_str()) {
+                return Err(bad_gateway("backend sent an invalid Sec-WebSocket-Accept"));
+            }
+            match single_header(h, "sec-websocket-protocol")? {
+                Some(chosen) if protocols.iter().any(|p| p == chosen) => {}
+                Some(_) => {
+                    return Err(bad_gateway(
+                        "backend chose a subprotocol the client did not offer",
+                    ));
+                }
+                None if streaming => {
+                    return Err(bad_gateway("backend did not select a subprotocol"));
+                }
+                None => {}
+            }
+        }
+        Upgrade::Spdy { protocols } => {
+            if !proto.eq_ignore_ascii_case(rk_stream::spdy::UPGRADE_PROTOCOL) {
+                return Err(bad_gateway("backend switched to an unexpected protocol"));
+            }
+            match single_header(h, STREAM_PROTOCOL)? {
+                Some(chosen) if protocols.is_empty() || protocols.iter().any(|p| p == chosen) => {}
+                Some(_) => {
+                    return Err(bad_gateway(
+                        "backend chose a stream protocol the client did not offer",
+                    ));
+                }
+                None if streaming && !protocols.is_empty() => {
+                    return Err(bad_gateway("backend did not select a stream protocol"));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The client-facing `101`: the upstream's end-to-end fields plus exactly
+/// `Connection: Upgrade` and its `Upgrade` token.
+fn switching_head(h: &HeaderMap) -> Response<ResBody> {
+    let mut out = h.clone();
+    let proto = out.get(header::UPGRADE).cloned();
+    headers::strip_hop_by_hop(&mut out);
+    out.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    if let Some(p) = proto {
+        out.insert(header::UPGRADE, p);
+    }
+    let mut resp = Response::new(ResBody::Empty);
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    *resp.headers_mut() = out;
+    resp
+}
+
+/// The API server's own WebSocket `101` (translated streams).
+fn ws_accept(key: &str, protocol: Option<&str>) -> Response<ResBody> {
+    let mut resp = Response::new(ResBody::Empty);
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let h = resp.headers_mut();
+    h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    if let Ok(v) = HeaderValue::from_str(&rk_stream::ws::handshake::accept_key(key)) {
+        h.insert(HeaderName::from_static("sec-websocket-accept"), v);
+    }
+    if let Some(v) = protocol.and_then(|p| HeaderValue::from_str(p).ok()) {
+        h.insert(HeaderName::from_static("sec-websocket-protocol"), v);
+    }
+    resp
+}
+
+/// The API server's own SPDY/3.1 `101` (`protocol` chosen).
+fn spdy_accept(protocol: &'static str) -> Response<ResBody> {
+    let mut resp = Response::new(ResBody::Empty);
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let h = resp.headers_mut();
+    h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    h.insert(
+        header::UPGRADE,
+        HeaderValue::from_static(rk_stream::spdy::UPGRADE_PROTOCOL),
+    );
+    h.insert(
+        HeaderName::from_static(STREAM_PROTOCOL),
+        HeaderValue::from_static(protocol),
+    );
+    resp
+}
+
+/// Streams any upstream response back: hop-by-hop fields stripped and, for
+/// proxies, the backend's CORS policy dropped and `Location` rewritten under
+/// the proxy `prefix`.
+fn relay(
+    resp: Response<Incoming>,
+    guard: ConnGuard,
+    proxy: Option<(&str, &str)>,
+) -> Response<ResBody> {
+    let (mut parts, body) = resp.into_parts();
+    headers::strip_hop_by_hop(&mut parts.headers);
+    if let Some((authority, prefix)) = proxy {
+        headers::strip_cors(&mut parts.headers);
+        let rewritten = parts
+            .headers
+            .get(header::LOCATION)
+            .and_then(|l| headers::rewrite_location(l, authority, prefix));
+        if let Some(l) = rewritten {
+            parts.headers.insert(header::LOCATION, l);
+        }
+    }
+    Response::from_parts(parts, ResBody::Proxied(ProxyBody::new(body, guard)))
+}
+
+/// `pods/log`: a `2xx` streams through as `text/plain`; anything else
+/// becomes a `Status` (upstream `GenericHttpResponseChecker`).
+async fn log_response(
+    resp: Response<Incoming>,
+    guard: ConnGuard,
+    route: &ProxyRoute,
+) -> ApiResult<Response<ResBody>> {
+    if resp.status().is_success() {
+        let mut out = relay(resp, guard, None);
+        if !out.headers().contains_key(header::CONTENT_TYPE) {
+            out.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        }
+        return Ok(out);
+    }
+    Err(Box::pin(upstream_failure(resp, guard, route)).await)
+}
+
+/// A kubelet answer that is not what the request needs: `4xx` / `5xx`
+/// become a `Status` with the kubelet's code and (bounded) message; any
+/// other code (a `2xx` / `3xx` where a `101` was required) is a `502`.
+async fn upstream_failure(
+    resp: Response<Incoming>,
+    guard: ConnGuard,
+    route: &ProxyRoute,
+) -> ApiError {
+    let code = resp.status();
+    let what = format!(
+        "{}/{} {:?}",
+        route.kind.resource(),
+        route.kind.subresource(),
+        route.id
+    );
+    if !(code.is_client_error() || code.is_server_error()) {
+        drop(guard);
+        return bad_gateway(format_args!(
+            "the backend answered {code} instead of switching protocols for {what}"
+        ));
+    }
+    let mut body = resp.into_body();
+    let mut msg = Vec::new();
+    let read = async {
+        while msg.len() < MAX_ERROR_BODY {
+            match body.frame().await {
+                Some(Ok(f)) => {
+                    if let Ok(d) = f.into_data() {
+                        let room = MAX_ERROR_BODY - msg.len();
+                        msg.extend_from_slice(d.get(..room.min(d.len())).unwrap_or(&d));
+                    }
+                }
+                _ => break,
+            }
+        }
+    };
+    drop(tokio::time::timeout(Duration::from_secs(5), read).await);
+    drop(guard);
+    let text = String::from_utf8_lossy(&msg).trim().to_owned();
+    let reason = match code.as_u16() {
+        400 => "BadRequest",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "NotFound",
+        409 => "Conflict",
+        429 => "TooManyRequests",
+        500 => "InternalError",
+        503 => "ServiceUnavailable",
+        504 => "Timeout",
+        _ => "",
+    };
+    let message = if text.is_empty() {
+        format!("the kubelet returned {code} for {what}")
+    } else {
+        format!("{text} (kubelet returned {code} for {what})")
+    };
+    ApiError::from_status(Status::failure(i32::from(code.as_u16()), reason, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_switch_checks_accept_key_and_protocols() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==".to_owned();
+        let ws = Upgrade::WebSocket {
+            key: key.clone(),
+            protocols: vec!["v5.channel.k8s.io".into(), "v4.channel.k8s.io".into()],
+        };
+        let mut h = HeaderMap::new();
+        h.insert("connection", HeaderValue::from_static("Upgrade"));
+        h.insert("upgrade", HeaderValue::from_static("websocket"));
+        h.insert(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        h.insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("v5.channel.k8s.io"),
+        );
+        assert!(verify_switch(&ws, &h, true).is_ok());
+        // `Connection: Upgrade` is mandatory (any case, in a token list).
+        h.insert("connection", HeaderValue::from_static("keep-alive"));
+        assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
+        h.insert(
+            "connection",
+            HeaderValue::from_static("keep-alive, UPGRADE"),
+        );
+        assert!(verify_switch(&ws, &h, true).is_ok());
+        // A streaming subresource needs a negotiated subprotocol; a proxy
+        // upgrade does not.
+        h.remove("sec-websocket-protocol");
+        assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
+        assert!(verify_switch(&ws, &h, false).is_ok());
+        h.insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("v3.channel.k8s.io"),
+        );
+        assert_eq!(verify_switch(&ws, &h, false).unwrap_err().code(), 502);
+        h.insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        // Repeated accept / subprotocol lines are refused, even when the
+        // first one is valid.
+        h.insert(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        assert!(verify_switch(&ws, &h, true).is_ok());
+        h.append(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("v5.channel.k8s.io"),
+        );
+        assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
+        h.insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        h.append(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
+        h.insert("sec-websocket-accept", HeaderValue::from_static("bm9wZQ=="));
+        assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
+        let spdy = Upgrade::Spdy {
+            protocols: vec!["v4.channel.k8s.io".into()],
+        };
+        let mut h = HeaderMap::new();
+        h.insert("connection", HeaderValue::from_static("Upgrade"));
+        h.insert("upgrade", HeaderValue::from_static("SPDY/3.1"));
+        h.insert(
+            STREAM_PROTOCOL,
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        assert!(verify_switch(&spdy, &h, true).is_ok());
+        h.append(
+            STREAM_PROTOCOL,
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        assert_eq!(verify_switch(&spdy, &h, true).unwrap_err().code(), 502);
+        h.remove(STREAM_PROTOCOL);
+        assert_eq!(verify_switch(&spdy, &h, true).unwrap_err().code(), 502);
+        assert!(verify_switch(&spdy, &h, false).is_ok());
+        h.insert(
+            STREAM_PROTOCOL,
+            HeaderValue::from_static("v3.channel.k8s.io"),
+        );
+        assert_eq!(verify_switch(&spdy, &h, true).unwrap_err().code(), 502);
+        h.insert(
+            STREAM_PROTOCOL,
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        h.insert("upgrade", HeaderValue::from_static("websocket"));
+        assert_eq!(verify_switch(&spdy, &h, true).unwrap_err().code(), 502);
+    }
+
+    #[test]
+    fn ws_accept_answers_the_client_handshake() {
+        let r = ws_accept("dGhlIHNhbXBsZSBub25jZQ==", Some("v5.channel.k8s.io"));
+        assert_eq!(r.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            r.headers()["sec-websocket-accept"],
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        assert_eq!(r.headers()["sec-websocket-protocol"], "v5.channel.k8s.io");
+        assert_eq!(r.headers()["upgrade"], "websocket");
+        assert!(
+            ws_accept("dGhlIHNhbXBsZSBub25jZQ==", None)
+                .headers()
+                .get("sec-websocket-protocol")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn switching_head_keeps_only_the_upgrade_hop_fields() {
+        let mut h = HeaderMap::new();
+        h.insert("upgrade", HeaderValue::from_static("SPDY/3.1"));
+        h.insert("connection", HeaderValue::from_static("Upgrade, X-Junk"));
+        h.insert("x-junk", HeaderValue::from_static("1"));
+        h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        h.insert(
+            STREAM_PROTOCOL,
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        let r = switching_head(&h);
+        assert_eq!(r.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut keys: Vec<_> = r.headers().keys().map(HeaderName::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["connection", "upgrade", STREAM_PROTOCOL]);
+        assert_eq!(r.headers()["upgrade"], "SPDY/3.1");
+    }
+}

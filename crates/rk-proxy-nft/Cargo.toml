@@ -1,0 +1,21 @@
+[package]
+name = "rk-proxy-nft"
+description = "Tier-1 pure-Rust Linux netlink nf_tables transactional batch encoder and applier for rk-proxy (zero unsafe, zero libnftnl, zero nft subprocesses)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-proxy-model.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rk-api-core.workspace = true
+rk-api-discovery.workspace = true
+rk-api-meta.workspace = true
+
+[lints]
+workspace = true

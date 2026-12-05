@@ -170,6 +170,10 @@ pub struct FieldsV1(pub Vec<u8>);
 /// `runtime.RawExtension` stub.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RawExtension(pub Vec<u8>);
+
+/// `apiextensions/v1.JSON` stub.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Json(pub Vec<u8>);
 /// `interface{}` stub.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Any(pub Vec<u8>);
@@ -194,7 +198,7 @@ macro_rules! well_known {
     )*};
 }
 
-well_known!(Time, MicroTime, Duration, Quantity, IntOrString, FieldsV1, RawExtension, Any);
+well_known!(Time, MicroTime, Duration, Quantity, IntOrString, FieldsV1, RawExtension, Json, Any);
 "#;
 
 /// Library source for one generated crate: the stub well-known module (when

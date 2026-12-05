@@ -7,6 +7,9 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -20,9 +23,11 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_store_api::KvStore;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tonic::body::BoxBody;
 use tonic::codec::ProstCodec;
@@ -294,11 +299,15 @@ impl<S: KvStore> StreamingService<LeaseKeepAliveRequest> for LeaseKeepAliveSvc<S
         Box::pin(async move {
             let mut inbound = request.into_inner();
             let (tx, rx) = mpsc::channel(KEEPALIVE_CHANNEL_CAPACITY);
+            let shutdown = backend.shutdown_requested();
             tokio::spawn(async move {
+                tokio::pin!(shutdown);
                 loop {
                     let req = tokio::select! {
                         biased;
                         _ = tx.closed() => break,
+                        // Server shutdown: end the response stream so the connection drains.
+                        () = &mut shutdown => break,
                         msg = inbound.message() => match msg {
                             Ok(Some(req)) => req,
                             _ => break,
@@ -579,36 +588,217 @@ async fn handle_http_or_grpc(
         .unwrap_or_else(|e| Status::internal(e.to_string()).into_http()))
 }
 
-/// Handle to a running `rk-etcd-shim` TCP server and background lease expiry task.
+/// Where a running server listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerEndpoint {
+    /// A TCP socket address.
+    Tcp(SocketAddr),
+    /// A Unix-domain socket path (etcd's `unix://<path>` client URL form).
+    Unix(PathBuf),
+}
+
+/// Upper bound a graceful shutdown waits for in-flight connections (unary RPCs
+/// finishing, watch / keep-alive streams ending) before aborting the stragglers.
+pub const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long [`serve_on_unix_path`] probes an existing socket file for a live
+/// listener before treating it as one (a stale socket refuses immediately).
+#[cfg(unix)]
+const LIVE_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Keeps a server's listening endpoint claimed after its accept loop stopped.
+///
+/// For a Unix-domain socket listener it owns both the socket *file* and the
+/// exclusive `flock` on `<socket_path>.lock`: while the guard is alive no other
+/// `rk-etcd-shim` can reclaim the path (even after the accept loop stops accepting
+/// during graceful shutdown). Dropping the guard unlinks the socket while still
+/// holding the lock — and only while the path still names the very socket this
+/// server bound (same `(dev, ino)`), so an external replacement is never deleted —
+/// then closes the socket and releases the lock. A TCP listener has nothing to
+/// keep (the port is released with the socket).
+#[derive(Debug, Default)]
+#[must_use = "dropping the guard immediately removes a Unix socket file and releases its lock"]
+pub struct ListenerGuard {
+    // Held only for its `Drop` (unlinks the socket file under the lock, then unlocks).
+    #[cfg(unix)]
+    _unix_socket: Option<UnixSocketGuard>,
+}
+
+/// Unlinks the Unix socket file a server bound, iff it is still that socket, while
+/// holding an exclusive `flock` on `<path>.lock`.
+///
+/// It owns both a duplicate of the listening socket's descriptor (pinning its path's
+/// inode so a `(dev, ino)` match cannot collide with a recycled inode) and the
+/// exclusive lockfile descriptor. The accept loop stops listening with
+/// `shutdown(SHUT_RD)` ([`UnixAcceptor`]) so client connects are refused immediately
+/// during shutdown, while `_lock` keeps competing `rk-etcd-shim` instances from
+/// reclaiming the path until this guard drops (e.g. after `RaftStore::shutdown()`).
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixSocketGuard {
+    path: PathBuf,
+    socket: PathIdentity,
+    /// Dropped (closed) only after `Drop::drop` checked and unlinked the path.
+    _bound: std::os::unix::net::UnixListener,
+    /// Exclusive `flock` on `<path>.lock`. Declared last so `Drop::drop` unlinks
+    /// `path` and closes `_bound` while still holding the lock; never unlinked so
+    /// competing processes always serialize on the same inode.
+    _lock: std::fs::File,
+}
+
+#[cfg(unix)]
+impl UnixSocketGuard {
+    /// Captures the identity of the socket file `bound` was just bound to at `path`,
+    /// transferring ownership of its exclusive `flock` into the guard.
+    fn capture(
+        path: &Path,
+        bound: std::os::unix::net::UnixListener,
+        lock: std::fs::File,
+    ) -> std::io::Result<Self> {
+        let socket = PathIdentity::probe(path)?
+            .filter(|id| id.is_socket)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "Unix socket `{}` vanished right after bind",
+                    path.display()
+                ))
+            })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            socket,
+            _bound: bound,
+            _lock: lock,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        // Best-effort: removes the file while still holding `_lock` and `_bound`,
+        // only if it is still this very socket (same `(dev, ino)`). An external
+        // replacement socket or file is left untouched. `_lock` is released only
+        // after `drop` returns and `_bound` is closed.
+        drop(self.socket.unlink_if_unchanged(&self.path));
+    }
+}
+
+/// Handle to a running `rk-etcd-shim` server and background lease expiry task.
 #[derive(Debug)]
 pub struct ServerHandle {
-    addr: SocketAddr,
+    endpoint: ServerEndpoint,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    accept_task: JoinHandle<()>,
+    /// Hands the [`ListenerGuard`] back once draining finished (dropping the handle
+    /// also stops the server; the guard then drops at the end of the drain).
+    accept_task: JoinHandle<ListenerGuard>,
     expiry_task: JoinHandle<()>,
 }
 
 impl ServerHandle {
-    /// Local socket address the server is listening on.
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    /// Local TCP socket address the server is listening on (`None` for a
+    /// Unix-domain socket listener).
+    pub fn addr(&self) -> Option<SocketAddr> {
+        match &self.endpoint {
+            ServerEndpoint::Tcp(addr) => Some(*addr),
+            ServerEndpoint::Unix(_) => None,
+        }
     }
 
-    /// HTTP endpoint URL (e.g. `http://127.0.0.1:2379`).
+    /// Listening endpoint.
+    pub fn endpoint(&self) -> &ServerEndpoint {
+        &self.endpoint
+    }
+
+    /// Client URL (e.g. `http://127.0.0.1:2379` or `unix:///run/etcd.sock`).
     pub fn endpoint_url(&self) -> String {
-        format!("http://{}", self.addr)
+        match &self.endpoint {
+            ServerEndpoint::Tcp(addr) => format!("http://{addr}"),
+            ServerEndpoint::Unix(path) => format!("unix://{}", path.display()),
+        }
     }
 
-    /// Initiate graceful shutdown and wait for server tasks to terminate.
-    pub async fn shutdown(mut self) {
+    /// Graceful shutdown ([`Self::shutdown_retaining_listener`]), then releases the
+    /// endpoint: a Unix-domain socket file is removed before this returns.
+    pub async fn shutdown(self) {
+        drop(self.shutdown_retaining_listener().await);
+    }
+
+    /// Graceful, bounded shutdown that keeps the endpoint claimed:
+    ///
+    /// 1. stops accepting: new connection attempts are refused from now on;
+    /// 2. broadcasts shutdown ([`EtcdBackend::begin_shutdown`]): every watch and
+    ///    lease keep-alive stream ends, and every connection is asked to finish its
+    ///    in-flight requests and close;
+    /// 3. waits for all connections up to [`SHUTDOWN_DRAIN_DEADLINE`], then aborts
+    ///    the stragglers, and joins the lease expiry task.
+    ///
+    /// The returned [`ListenerGuard`] keeps a Unix socket file in place until it is
+    /// dropped — e.g. only after a durable store finished flushing — so a restarted
+    /// server cannot race a still-flushing predecessor for the same path.
+    pub async fn shutdown_retaining_listener(mut self) -> ListenerGuard {
         if let Some(tx) = self.shutdown_tx.take() {
             // Receiver may already have dropped if the accept loop exited early.
             #[allow(clippy::let_underscore_must_use)]
             let _ = tx.send(());
         }
-        // Best-effort join during server shutdown.
-        drop(self.accept_task.await);
-        drop(self.expiry_task.await);
+        // Best-effort join during server shutdown (a panicked accept loop already
+        // dropped, i.e. released, its guard while unwinding).
+        let guard = (&mut self.accept_task).await.unwrap_or_default();
+        drop((&mut self.expiry_task).await);
+        guard
+    }
+}
+
+/// A listening socket the accept loop can serve connections from.
+trait Acceptor: Send + 'static {
+    /// Accepted connection type.
+    type Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
+
+    /// Accepts the next connection.
+    fn accept_io(&self) -> impl Future<Output = std::io::Result<Self::Io>> + Send;
+
+    /// Stops listening: new connection attempts are refused from now on.
+    fn stop_accepting(self)
+    where
+        Self: Sized,
+    {
+        drop(self);
+    }
+}
+
+impl Acceptor for TcpListener {
+    type Io = TcpStream;
+
+    async fn accept_io(&self) -> std::io::Result<TcpStream> {
+        let (stream, _peer) = self.accept().await?;
+        // Best-effort TCP_NODELAY; connection still functions if unsupported.
+        drop(stream.set_nodelay(true));
+        Ok(stream)
+    }
+}
+
+/// Unix-domain listener whose socket is shared with a [`UnixSocketGuard`].
+#[cfg(unix)]
+struct UnixAcceptor(UnixListener);
+
+#[cfg(unix)]
+impl Acceptor for UnixAcceptor {
+    type Io = UnixStream;
+
+    async fn accept_io(&self) -> std::io::Result<UnixStream> {
+        self.0.accept().await.map(|(stream, _peer)| stream)
+    }
+
+    fn stop_accepting(self) {
+        // The guard's duplicate descriptor keeps the socket open (pinning its inode),
+        // so closing ours alone would leave connects queueing in the backlog.
+        // `shutdown(SHUT_RD)` on the listening socket makes every new `connect` fail
+        // with `ECONNREFUSED` instead. `shutdown(2)` works on any socket descriptor;
+        // std only exposes it on `UnixStream`, hence the descriptor conversion.
+        if let Ok(listener) = self.0.into_std() {
+            let socket = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(listener));
+            drop(socket.shutdown(std::net::Shutdown::Read));
+        }
     }
 }
 
@@ -662,7 +852,232 @@ pub fn serve_on_listener<S: KvStore>(
     if config.advertise_client_urls.is_empty() {
         config.advertise_client_urls = vec![format!("http://{addr}")];
     }
+    Ok(spawn_server(
+        store,
+        config,
+        listener,
+        ServerEndpoint::Tcp(addr),
+        ListenerGuard::default(),
+    ))
+}
 
+/// Serve `store` on a Unix-domain socket bound at `path` (etcd's
+/// `--listen-client-urls unix://<path>` form, used by the upstream Kubernetes
+/// integration framework).
+///
+/// Serializes bind, stale-socket cleanup, and shutdown teardown across competing
+/// servers via an exclusive non-blocking `flock` on sibling `<path>.lock` held inside
+/// [`ListenerGuard`] from before stale-socket probing until the guard drops. While
+/// another server holds the lock (running or flushing during shutdown), this fails
+/// immediately with [`std::io::ErrorKind::AddrInUse`].
+///
+/// Even without a lock holder (e.g. an external process owns `path`), an existing
+/// `path` is only ever replaced when it is a *stale* socket (connecting to it is
+/// refused). A live socket fails with [`std::io::ErrorKind::AddrInUse`] and is left
+/// untouched; anything that is not a socket (regular file, directory, symlink) fails
+/// with [`std::io::ErrorKind::AlreadyExists`] and is never unlinked. The bound socket
+/// file is removed again while still holding the lock once the server stops
+/// ([`ServerHandle::shutdown`], or when the [`ListenerGuard`] of
+/// [`ServerHandle::shutdown_retaining_listener`] drops), and only if `path` still
+/// names that very socket.
+///
+/// Updates `config.advertise_client_urls` if empty to `unix://<path>`.
+#[cfg(unix)]
+pub async fn serve_on_unix_path<S: KvStore>(
+    store: Arc<S>,
+    mut config: ShimConfig,
+    path: &Path,
+) -> std::io::Result<(Arc<EtcdBackend<S>>, ServerHandle)> {
+    // Refuse existing non-sockets up front so we do not create a sibling `.lock`
+    // next to a regular file, directory, or symlink; re-checked under the lock.
+    if PathIdentity::probe(path)?.is_some_and(|found| !found.is_socket) {
+        return Err(non_socket_exists_error(path));
+    }
+    let lock = acquire_unix_socket_lock(path)?;
+    claim_unix_socket_path(path).await?;
+    let bound = std::os::unix::net::UnixListener::bind(path)?;
+    let guard = UnixSocketGuard::capture(path, bound.try_clone()?, lock)?;
+    bound.set_nonblocking(true)?;
+    let listener = UnixAcceptor(UnixListener::from_std(bound)?);
+    if config.advertise_client_urls.is_empty() {
+        config.advertise_client_urls = vec![format!("unix://{}", path.display())];
+    }
+    Ok(spawn_server(
+        store,
+        config,
+        listener,
+        ServerEndpoint::Unix(path.to_path_buf()),
+        ListenerGuard {
+            _unix_socket: Some(guard),
+        },
+    ))
+}
+
+#[cfg(unix)]
+fn socket_lock_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn non_socket_exists_error(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "`{}` exists and is not a Unix socket; refusing to replace it",
+            path.display()
+        ),
+    )
+}
+
+/// Acquires a non-blocking exclusive `flock(2)` on `<path>.lock`.
+///
+/// The lockfile is intentionally never unlinked so concurrent starters and a
+/// shutting-down server always serialize on the same inode.
+#[cfg(unix)]
+fn acquire_unix_socket_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    use std::io::{Error, ErrorKind};
+
+    let lock_path = socket_lock_path(path);
+    let fd = rustix::fs::open(
+        &lock_path,
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(Error::from)?;
+    let file = std::fs::File::from(fd);
+    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "Unix socket `{}` is in use by another server (running or shutting down)",
+                path.display()
+            ),
+        )),
+        Err(e) => Err(Error::from(e)),
+    }
+}
+
+/// Makes `path` free for a new Unix socket (called while holding `<path>.lock`):
+/// absent is fine, a stale socket is unlinked, anything else (an external live
+/// socket, a non-socket) is refused untouched.
+#[cfg(unix)]
+async fn claim_unix_socket_path(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let Some(found) = PathIdentity::probe(path)? else {
+        return Ok(());
+    };
+    if !found.is_socket {
+        return Err(non_socket_exists_error(path));
+    }
+    let in_use = || {
+        Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "Unix socket `{}` is in use by a live listener",
+                path.display()
+            ),
+        )
+    };
+    match tokio::time::timeout(LIVE_SOCKET_PROBE_TIMEOUT, UnixStream::connect(path)).await {
+        // Accepted (or still pending in a full backlog): someone is serving on it.
+        Ok(Ok(_)) | Err(_) => Err(in_use()),
+        // Stale: unlink it, but only the very socket that was probed.
+        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+            if found.unlink_if_unchanged(path)? {
+                Ok(())
+            } else {
+                Err(in_use())
+            }
+        }
+        Ok(Err(e)) => Err(e),
+    }
+}
+
+/// Identity of whatever `path` names (never following a symlink).
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PathIdentity {
+    is_socket: bool,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl PathIdentity {
+    /// `None` when nothing exists at `path` (one `lstat`, no I/O on the target).
+    fn probe(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => Ok(Some(Self {
+                is_socket: m.file_type().is_socket(),
+                dev: m.dev(),
+                ino: m.ino(),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Unlinks `path` iff it still names this very file (`Ok(true)`, also when it
+    /// vanished meanwhile); `Ok(false)` when something else replaced it.
+    fn unlink_if_unchanged(self, path: &Path) -> std::io::Result<bool> {
+        match Self::probe(path)? {
+            None => Ok(true),
+            Some(now) if now == self => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(true),
+            },
+            Some(_replaced) => Ok(false),
+        }
+    }
+}
+
+/// Serves one accepted connection until it closes or the server stops; on stop the
+/// connection is asked to finish in-flight requests and close (the accept loop
+/// bounds the wait with [`SHUTDOWN_DRAIN_DEADLINE`]).
+async fn serve_connection<Io>(io: Io, routes: Routes, mut stop: watch::Receiver<bool>)
+where
+    Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new());
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(4096)
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(4 * 1024 * 1024)
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(20));
+
+    let svc = hyper::service::service_fn(move |req: HttpRequest<Incoming>| {
+        handle_http_or_grpc(routes.clone(), req)
+    });
+    let conn = builder.serve_connection(TokioIo::new(io), svc);
+    tokio::pin!(conn);
+    // `Err` only if the server dropped the sender: stopping as well.
+    let stopped = async move { drop(stop.wait_for(|stop| *stop).await) };
+    tokio::select! {
+        _ = &mut conn => {}
+        () = stopped => {
+            conn.as_mut().graceful_shutdown();
+            // Connection errors during the drain are irrelevant.
+            drop(conn.await);
+        }
+    }
+}
+
+fn spawn_server<S: KvStore, L: Acceptor>(
+    store: Arc<S>,
+    config: ShimConfig,
+    listener: L,
+    endpoint: ServerEndpoint,
+    listener_guard: ListenerGuard,
+) -> (Arc<EtcdBackend<S>>, ServerHandle) {
     let backend = Arc::new(EtcdBackend::new(store, config));
     let routes = build_grpc_routes(Arc::clone(&backend));
 
@@ -671,74 +1086,53 @@ pub fn serve_on_listener<S: KvStore>(
 
     let expiry_task = spawn_lease_expiry(Arc::clone(&backend), stop_rx.clone());
 
+    let drain_backend = Arc::clone(&backend);
     let accept_task = tokio::spawn(async move {
-        let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut conns: JoinSet<()> = JoinSet::new();
         loop {
             tokio::select! {
                 biased;
-                _ = &mut shutdown_oneshot => {
-                    // Receivers may already have been dropped during shutdown.
-                    #[allow(clippy::let_underscore_must_use)]
-                    let _ = stop_tx.send(true);
-                    break;
-                }
-                accept_res = listener.accept() => {
+                _ = &mut shutdown_oneshot => break,
+                // Reap finished connections so the set stays bounded.
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                accept_res = listener.accept_io() => {
                     match accept_res {
-                        Ok((stream, _peer)) => {
-                            // Best-effort TCP_NODELAY; connection still functions if unsupported.
-                            drop(stream.set_nodelay(true));
-                            let io = TokioIo::new(stream);
-                            let routes = routes.clone();
-                            let mut conn_stop = stop_rx.clone();
-                            conn_tasks.retain(|h| !h.is_finished());
-                            // PERF-ALLOW(spawn-in-loop): TCP accept loop spawns one connection task per accepted socket
-                            conn_tasks.push(tokio::spawn(async move {
-                                let mut builder = AutoBuilder::new(TokioExecutor::new());
-                                builder.http1().timer(TokioTimer::new());
-                                builder
-                                    .http2()
-                                    .timer(TokioTimer::new())
-                                    .max_concurrent_streams(4096)
-                                    .initial_stream_window_size(1024 * 1024)
-                                    .initial_connection_window_size(4 * 1024 * 1024)
-                                    .keep_alive_interval(Some(Duration::from_secs(30)))
-                                    .keep_alive_timeout(Duration::from_secs(20));
-
-                                let svc = hyper::service::service_fn(move |req: HttpRequest<Incoming>| {
-                                    handle_http_or_grpc(routes.clone(), req)
-                                });
-                                let conn = builder.serve_connection(io, svc);
-                                tokio::pin!(conn);
-                                tokio::select! {
-                                    _ = &mut conn => {}
-                                    _ = conn_stop.changed() => {
-                                        conn.as_mut().graceful_shutdown();
-                                        // Best-effort bounded drain on graceful server shutdown.
-                                        drop(tokio::time::timeout(Duration::from_secs(2), conn).await);
-                                    }
-                                }
-                            }));
+                        Ok(stream) => {
+                            // PERF-ALLOW(spawn-in-loop): accept loop spawns one connection task per accepted socket
+                            conns.spawn(serve_connection(stream, routes.clone(), stop_rx.clone()));
                         }
                         Err(_) => {
-                            // PERF-ALLOW(fast-polling-timer): transient TcpListener::accept error backoff, not a steady-state polling loop
+                            // PERF-ALLOW(fast-polling-timer): transient accept error backoff, not a steady-state polling loop
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     }
                 }
             }
         }
-        for handle in conn_tasks {
-            handle.abort();
+        // 1. Stop accepting: new connects are refused (a Unix socket *file* stays
+        //    until its guard drops).
+        listener.stop_accepting();
+        // 2. Broadcast: end long-lived streams, ask every connection to close.
+        drain_backend.begin_shutdown();
+        stop_tx.send_replace(true);
+        // 3. Bounded drain, then abort the stragglers.
+        let drained = tokio::time::timeout(SHUTDOWN_DRAIN_DEADLINE, async {
+            while conns.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            conns.shutdown().await;
         }
+        listener_guard
     });
 
-    Ok((
+    (
         backend,
         ServerHandle {
-            addr,
+            endpoint,
             shutdown_tx: Some(shutdown_tx),
             accept_task,
             expiry_task,
         },
-    ))
+    )
 }

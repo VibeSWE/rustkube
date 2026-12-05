@@ -1,0 +1,38 @@
+[package]
+name = "rk-kubelet"
+description = "Tier 2: RustKube kubelet core (build-graph node rk-kubelet-core) - Node registration, Lease heartbeats, PodUID-keyed pod workers, init/sidecar/app container lifecycle, probes, graceful termination, restart adoption and PodStatus/Event reporting, written strictly against RkClient."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 2 subsystem service (`cargo xtask dep-lint`): talks to the API server only
+# through `rk-client-api::RkClient` (never `rk-apiserver*` / `rk-store-*`), and only
+# to Tier-0/1 node libraries. The Tier-3 `rustkube-rt` runtime is reached through
+# the `PodRuntime` trait; its adapter lives in `rustkube-kubelet-rt`.
+[dependencies]
+bytes.workspace = true
+h2 = "0.4"
+http = "1"
+rk-api-authentication.workspace = true
+rk-api-coordination.workspace = true
+rk-api-core.workspace = true
+rk-api-meta.workspace = true
+rk-client-api.workspace = true
+rk-cni.workspace = true
+rk-informer.workspace = true
+rk-mount.workspace = true
+rk-projected.workspace = true
+rk-wire.workspace = true
+rustkube-oci.workspace = true
+# HTTPS probes (upstream skips certificate verification) and gRPC health probes.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

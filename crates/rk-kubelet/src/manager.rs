@@ -1,0 +1,1055 @@
+//! [`Kubelet`]: wires node registration, the Lease heartbeat, periodic /
+//! on-transition node status, the `spec.nodeName=<node>` pod informer, the
+//! UID-keyed pod workers, runtime lifecycle events (event-driven PLEG),
+//! probe results and restart adoption together.
+//!
+//! The kubelet only talks to the API through [`rk_client_api::RkClient`], so
+//! the same code serves K3s (`Remote`) and RustKube (`Loopback`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rk_client_api::{GetOptions, Identity, NamespaceScope, RequestContext, RkClient};
+use rk_informer::{InformerConfig, InformerEvent, SharedIndexInformer, ShutdownController};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::api::{PodObj, full_name};
+use crate::config::{KubeletConfig, defaults};
+use crate::context::{Deps, KubeletEnv, PodRegistry, PodUpdate, Shared, WorkerStage};
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::events::{EventRecorder, EventTarget, EventType, reason};
+use crate::lease::LeaseController;
+use crate::lifecycle::Backoff;
+use crate::node::{NodeHealth, NodeStatusOutcome, NodeStatusReporter, register_node};
+use crate::pod_worker::{cleanup_orphan, run_worker, teardown_pod_offline, teardown_pod_runtime};
+use crate::probes::{ProbeEvent, ProbeManager};
+use crate::runtime::{PodNetwork, PodRuntime, RuntimeEvent, RuntimeEventKind};
+use crate::status::StatusManager;
+use crate::volumes::VolumeManager;
+
+/// Probe-result queue depth.
+const PROBE_QUEUE: usize = 1024;
+
+/// Bound on a runtime reachability check (`list_sandboxes`) during the
+/// shutdown teardown: a WEDGED runtime (alive, but its listener stalled /
+/// never answering) is treated as unreachable past it, so the teardown
+/// promptly continues OFFLINE and the caller can go on to stop (and, if
+/// needed, `SIGKILL`) the runtime.
+pub const SHUTDOWN_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `list_sandboxes`, bounded by [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`] (a timeout
+/// is an error, i.e. "runtime unreachable").
+async fn list_sandboxes_bounded<R: PodRuntime>(rt: &R) -> Result<Vec<crate::runtime::SandboxInfo>> {
+    tokio::time::timeout(SHUTDOWN_RUNTIME_PROBE_TIMEOUT, rt.list_sandboxes())
+        .await
+        .unwrap_or_else(|_| {
+            Err(err(
+                ErrorKind::Runtime,
+                format!(
+                    "runtime did not answer list_sandboxes within {}ms (wedged)",
+                    SHUTDOWN_RUNTIME_PROBE_TIMEOUT.as_millis()
+                ),
+            ))
+        })
+}
+
+/// Counters exposed for tests / metrics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KubeletStats {
+    /// Lease renewals that succeeded.
+    pub lease_renewals: u64,
+    /// Lease renewal failures.
+    pub lease_failures: u64,
+    /// Node status writes.
+    pub node_status_updates: u64,
+    /// Orphaned runtime pods cleaned up at startup.
+    pub orphans_cleaned: u64,
+    /// Node re-registrations after the Node object disappeared.
+    pub node_reregistrations: u64,
+}
+
+/// The kubelet.
+pub struct Kubelet<E: KubeletEnv> {
+    shared: Arc<Shared<E>>,
+    shutdown_tx: watch::Sender<bool>,
+    health: Arc<NodeHealth>,
+    lease: Arc<LeaseController>,
+    informer: SharedIndexInformer<PodObj>,
+    informer_stop: ShutdownController,
+    probe_rx: Mutex<Option<mpsc::Receiver<ProbeEvent>>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    stats: Arc<Mutex<KubeletStats>>,
+    /// An orphan teardown (or the orphan inventory itself) failed: the
+    /// background sweep keeps retrying with back-off until it is clean.
+    orphans_pending: Arc<AtomicBool>,
+    /// `true` once this kubelet process has successfully published a `nodes/status`
+    /// update with `runtime_ready && network_ready`.
+    published_ready: Arc<AtomicBool>,
+}
+
+impl<E: KubeletEnv> core::fmt::Debug for Kubelet<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Kubelet")
+            .field("node", &self.shared.config.node_name)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Routes one informer event to the pod worker owning its UID.
+fn dispatch<E: KubeletEnv>(sh: &Arc<Shared<E>>, ev: &InformerEvent<PodObj>) {
+    match ev {
+        InformerEvent::Added(p) | InformerEvent::Resync(p) => upsert(sh, p, false),
+        InformerEvent::Modified { old, new } => {
+            if old.metadata.uid != new.metadata.uid {
+                // Delete + recreate collapsed into one event (relist): the
+                // old UID is gone, the new UID is a brand-new pod.
+                upsert(sh, old, true);
+            }
+            upsert(sh, new, false);
+        }
+        InformerEvent::Deleted(p) => upsert(sh, p, true),
+    }
+}
+
+fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) {
+    let uid = pod.metadata.uid.clone();
+    if uid.is_empty() {
+        return;
+    }
+    let mut senders = lock(&sh.senders);
+    if let Some(tx) = senders.get(&uid) {
+        tx.send_modify(|u| {
+            u.pod = Arc::clone(pod);
+            u.removed |= removed;
+        });
+        return;
+    }
+    if removed || *sh.shutdown.borrow() || lock(&sh.finished).contains(&uid) {
+        return;
+    }
+    let (tx, rx) = watch::channel(PodUpdate {
+        pod: Arc::clone(pod),
+        removed: false,
+    });
+    senders.insert(uid.clone(), tx);
+    let wake = sh.registry.register(&uid, &full_name(&pod.metadata));
+    let handle = tokio::spawn(run_worker(Arc::clone(sh), uid.clone(), rx, wake));
+    // Registered before `senders` is released so `shutdown` (which flips the
+    // flag, then drains `workers`) can never miss a just-spawned worker.
+    lock(&sh.workers).insert(uid, handle);
+    drop(senders);
+}
+
+impl<E: KubeletEnv> Kubelet<E> {
+    /// Builds a kubelet (nothing runs until [`Self::start`]).
+    ///
+    /// # Errors
+    /// Invalid node name / informer configuration.
+    pub fn new(deps: Deps<E>, config: KubeletConfig) -> Result<Self> {
+        let ctx = RequestContext::new(
+            Identity::node(&config.node_name).map_err(|e| Error::api("node identity", e))?,
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (probe_tx, probe_rx) = mpsc::channel(PROBE_QUEUE);
+        let mut icfg = InformerConfig::new()
+            .with_field_selector(format!("spec.nodeName={}", config.node_name));
+        icfg.request_context = ctx.clone();
+        let informer = SharedIndexInformer::new(icfg)
+            .map_err(|e| err(ErrorKind::Invalid, format!("pod informer: {e}")))?;
+        let lease = Arc::new(LeaseController::new(
+            config.node_name.clone(),
+            config.node_lease_duration_seconds,
+            Arc::clone(&deps.clock),
+        ));
+        let shared = Arc::new(Shared {
+            senders: Mutex::new(HashMap::new()),
+            workers: Mutex::new(HashMap::new()),
+            finished: Mutex::new(VecDeque::new()),
+            recorder: EventRecorder::new(
+                Arc::clone(&deps.client),
+                ctx.clone(),
+                &config.node_name,
+                Arc::clone(&deps.clock),
+            ),
+            status: StatusManager::new(Arc::clone(&deps.client), ctx.clone()),
+            probes: ProbeManager::new(probe_tx),
+            backoff: Backoff::new(
+                config.backoff_initial,
+                config.backoff_max,
+                config.backoff_reset,
+            ),
+            registry: PodRegistry::default(),
+            shutdown: shutdown_rx,
+            reaping: Mutex::new(HashSet::new()),
+            reaped: tokio::sync::Notify::new(),
+            sweep_lock: tokio::sync::Mutex::new(()),
+            deps,
+            config,
+            ctx,
+        });
+        Ok(Self {
+            shared,
+            shutdown_tx,
+            health: Arc::new(NodeHealth::default()),
+            lease,
+            informer,
+            informer_stop: ShutdownController::new(),
+            probe_rx: Mutex::new(Some(probe_rx)),
+            tasks: Mutex::new(Vec::new()),
+            stats: Arc::new(Mutex::new(KubeletStats::default())),
+            orphans_pending: Arc::new(AtomicBool::new(false)),
+            published_ready: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Node health inputs (runtime / network readiness, pressure).
+    #[must_use]
+    pub fn health(&self) -> &Arc<NodeHealth> {
+        &self.health
+    }
+
+    /// Lease controller.
+    #[must_use]
+    pub fn lease(&self) -> &Arc<LeaseController> {
+        &self.lease
+    }
+
+    /// Worker registry (stages by pod UID).
+    #[must_use]
+    pub fn registry(&self) -> &PodRegistry {
+        &self.shared.registry
+    }
+
+    /// Stage of a pod worker.
+    #[must_use]
+    pub fn stage(&self, pod_uid: &str) -> Option<WorkerStage> {
+        self.shared.registry.stage(pod_uid)
+    }
+
+    /// `(sent, failed)` event counters.
+    #[must_use]
+    pub fn event_counters(&self) -> (u64, u64) {
+        self.shared.recorder.counters()
+    }
+
+    /// Live pod-worker tasks (registered handles).
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        lock(&self.shared.workers).len()
+    }
+
+    /// Successful `pods/status` writes.
+    #[must_use]
+    pub fn status_writes(&self) -> u64 {
+        self.shared.status.writes()
+    }
+
+    /// Counters.
+    #[must_use]
+    pub fn stats(&self) -> KubeletStats {
+        *lock(&self.stats)
+    }
+
+    /// `true` when this kubelet instance's most recently committed `nodes/status`
+    /// update reported both runtime and network ready.
+    #[must_use]
+    pub fn last_published_ready(&self) -> bool {
+        self.published_ready.load(Ordering::Acquire)
+    }
+
+    /// `true` while orphaned pod state could not be fully released (a failed
+    /// teardown, an unreadable inventory, an undecidable owner lookup) and
+    /// the background orphan sweep is still retrying it.
+    #[must_use]
+    pub fn orphans_pending(&self) -> bool {
+        self.orphans_pending.load(Ordering::Acquire)
+    }
+
+    /// Probe manager (results by container id).
+    #[must_use]
+    pub fn probes(&self) -> &ProbeManager {
+        &self.shared.probes
+    }
+
+    /// Configuration.
+    #[must_use]
+    pub fn config(&self) -> &KubeletConfig {
+        &self.shared.config
+    }
+
+    fn spawn(&self, fut: impl core::future::Future<Output = ()> + Send + 'static) {
+        lock(&self.tasks).push(tokio::spawn(fut));
+    }
+
+    /// Registers the node, immediately starts the independent Lease
+    /// heartbeat, starts the pod informer, adopts running pods / removes
+    /// orphans once the informer synced, and starts every loop.
+    ///
+    /// # Errors
+    /// Node registration or informer sync failures (a failing Lease write
+    /// never blocks startup: the heartbeat retries with back-off).
+    pub async fn start(&self) -> Result<()> {
+        let sh = &self.shared;
+        let client = Arc::clone(&sh.deps.client);
+        check_health(sh, &self.health).await;
+        let node = register_node(
+            &*client,
+            &sh.ctx,
+            &sh.config,
+            self.health.snapshot(),
+            sh.deps.clock.now(),
+        )
+        .await?;
+        self.lease.set_node_uid(&node.metadata.uid);
+        // Upstream `kubelet.go`: the node lease controller runs on its own
+        // right after registration, independent of pod sync / orphan sweeps.
+        self.spawn(lease_loop(
+            Arc::clone(sh),
+            Arc::clone(&self.lease),
+            Arc::clone(&self.stats),
+        ));
+        let target = EventTarget::node(&sh.config.node_name, &node.metadata.uid);
+        sh.recorder
+            .record(
+                &target,
+                EventType::Normal,
+                reason::STARTING,
+                "Starting kubelet.",
+            )
+            .await;
+        self.spawn(node_status_loop(
+            Arc::clone(sh),
+            Arc::clone(&self.health),
+            Arc::clone(&self.lease),
+            Arc::clone(&self.stats),
+            Arc::clone(&self.published_ready),
+        ));
+
+        if let Some(events) = sh.deps.runtime.take_events() {
+            self.spawn(runtime_pump(Arc::clone(sh), events));
+        }
+        if let Some(rx) = lock(&self.probe_rx).take() {
+            self.spawn(probe_pump(Arc::clone(sh), rx));
+        }
+        self.start_informer();
+        self.informer
+            .wait_for_sync()
+            .await
+            .map_err(|e| err(ErrorKind::Api, format!("pod informer sync: {e}")))?;
+        // A failed startup sweep (or a single failed orphan teardown) never
+        // blocks startup and is never forgotten: it is marked pending and the
+        // background sweep retries it with back-off until everything leaked
+        // was released.
+        let _swept = Box::pin(self.recover_existing_pods()).await.is_err();
+        self.spawn(orphan_retry_loop(
+            Arc::clone(sh),
+            self.informer.clone(),
+            Arc::clone(&self.stats),
+            Arc::clone(&self.orphans_pending),
+        ));
+        Ok(())
+    }
+
+    fn start_informer(&self) {
+        let sh = Arc::clone(&self.shared);
+        let guard = self
+            .informer
+            .add_sync_handler(move |ev: &InformerEvent<PodObj>| dispatch(&sh, ev));
+        let informer = self.informer.clone();
+        let client = Arc::clone(&self.shared.deps.client);
+        let signal = self.informer_stop.signal();
+        self.spawn(async move {
+            let _guard = guard;
+            let _ended = informer.run(&*client, signal).await.is_err();
+        });
+    }
+
+    /// Restart adoption: pods in the API are adopted by their workers
+    /// (running containers keep running); runtime sandboxes, leaked runtime
+    /// leftovers ([`crate::runtime::PodRuntime::list_leaked_pod_uids`]) and
+    /// volume directories whose UID is no longer bound to this node are torn
+    /// down.
+    ///
+    /// Race-free by construction:
+    /// * it first waits for the pod informer's initial sync (calling it
+    ///   earlier never reaps anything);
+    /// * runtime and volume inventories are snapshotted **before** the set
+    ///   of known pods is read;
+    /// * immediately before each teardown the UID is re-checked against the
+    ///   informer cache, the live worker registry and (when the runtime knows
+    ///   the pod's name) a live API `GET`, and claimed under the worker lock
+    ///   so a pod arriving meanwhile is never killed — its worker simply
+    ///   waits for the claim to be released.
+    ///
+    /// Anything that could not be released — a failed teardown, an
+    /// unreadable leftover / volume inventory (e.g. an unreadable rootfs
+    /// owner marker), an owner lookup that failed — marks the sweep pending
+    /// ([`Self::orphans_pending`]); the background sweep retries it. Returns
+    /// the number of orphans released by this pass.
+    ///
+    /// # Errors
+    /// Informer sync or sandbox listing failures (also marked pending).
+    pub async fn recover_existing_pods(&self) -> Result<usize> {
+        sweep_orphans(
+            &self.shared,
+            &self.informer,
+            &self.stats,
+            &self.orphans_pending,
+        )
+        .await
+    }
+
+    /// Stops every loop and worker **without touching containers** (a
+    /// restarted kubelet adopts them). Workers are joined *before* the probe
+    /// workers are stopped, so an in-flight pod worker can never register a
+    /// new probe after `stop_all`.
+    ///
+    /// The shutdown flag is set and the worker handles are drained while
+    /// holding the worker-registration lock (`senders`, the lock `upsert`
+    /// spawns under), so no worker can be spawned after the drain began.
+    pub async fn shutdown(&self) {
+        let workers: Vec<JoinHandle<()>> = {
+            let senders = lock(&self.shared.senders);
+            let _sent = self.shutdown_tx.send(true).is_err();
+            let drained = lock(&self.shared.workers).drain().map(|(_, h)| h).collect();
+            drop(senders);
+            drained
+        };
+        self.informer_stop.shutdown();
+        for h in workers {
+            let _joined = h.await.is_err();
+        }
+        self.shared.probes.stop_all();
+        let tasks: Vec<JoinHandle<()>> = lock(&self.tasks).drain(..).collect();
+        for t in tasks {
+            t.abort();
+            let _joined = t.await.is_err();
+        }
+    }
+
+    /// Node-owned-runtime shutdown: after [`Self::shutdown`] (every pod worker
+    /// is joined, so nothing can recreate a sandbox), tears down **every**
+    /// pod the runtime still holds — running containers stopped, CNI `DEL`,
+    /// sandbox stopped and removed (netns unpinned, rootfs overlay unmounted,
+    /// pod cgroup removed) — while the runtime and CNI plugins are still up.
+    ///
+    /// Pod objects are never touched (the API keeps them, so a restarted
+    /// kubelet recreates their sandboxes) and volumes stay in place for the
+    /// restart to reuse. Used when the kubelet's process also owns the
+    /// runtime and is about to stop it: `kill`ing the runtime instead would
+    /// bypass CNI `DEL` and leak veths, IPAM leases, netns pins and mounts.
+    ///
+    /// **Runtime unreachable** (e.g. its supervisor was killed with live
+    /// pods and the runtime exited with it — or it is wedged and does not
+    /// answer `list_sandboxes` within [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`]):
+    /// the inventory never bails out.
+    /// Every pod known from the kubelet's in-memory state (pod cache, pod
+    /// workers) and the on-host inventory (leaked rootfs markers, pinned
+    /// sandbox namespaces) is torn down OFFLINE instead
+    /// (`teardown_pod_offline`): processes stopped through the pod cgroup,
+    /// CNI `DEL` through the still-pinned netns, netns unpinned, overlays
+    /// unmounted, pod cgroup removed. A pod whose online teardown fails
+    /// because the runtime died mid-way is retried offline as well.
+    ///
+    /// Every pod is attempted; returns how many were torn down.
+    ///
+    /// # Errors
+    /// Called before [`Self::shutdown`], an inventory could not be taken,
+    /// rootfs leftovers with unreadable owner markers remain, or any
+    /// teardown failed (the first error, after trying all of them).
+    pub async fn teardown_all_pods_for_shutdown(&self) -> Result<usize> {
+        if !*self.shutdown_tx.borrow() {
+            return Err(err(
+                ErrorKind::Invalid,
+                "teardown_all_pods_for_shutdown requires a stopped kubelet (call shutdown first)",
+            ));
+        }
+        let sh = &self.shared;
+        let _serial = sh.sweep_lock.lock().await;
+        let rt = &sh.deps.runtime;
+        let mut first_err: Option<Error> = None;
+        let mut uids: BTreeSet<String> = BTreeSet::new();
+        let mut offline = match list_sandboxes_bounded(rt.as_ref()).await {
+            Ok(list) => {
+                uids.extend(list.into_iter().map(|s| s.pod_uid));
+                false
+            }
+            Err(_) => true,
+        };
+        match rt.list_leaked_pod_uids().await {
+            Ok(inv) => {
+                uids.extend(inv.pod_uids);
+                if inv.unreadable_markers > 0 {
+                    first_err = Some(unreadable_markers_err(inv.unreadable_markers));
+                }
+            }
+            Err(e) => first_err = Some(e),
+        }
+        if offline {
+            self.extend_offline_inventory(&mut uids, &mut first_err)
+                .await;
+        }
+        let started_offline = offline;
+        let mut done = 0usize;
+        for uid in &uids {
+            match self.teardown_one_for_shutdown(uid, &mut offline).await {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if offline && !started_offline {
+            // The runtime died mid-teardown: also release the pods only the
+            // offline inventory knows.
+            let mut late = BTreeSet::new();
+            self.extend_offline_inventory(&mut late, &mut first_err)
+                .await;
+            for uid in late.difference(&uids) {
+                match self.teardown_one_for_shutdown(uid, &mut offline).await {
+                    Ok(()) => done += 1,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        // Nothing may be reported clean while owner-unknown rootfs remain.
+        if first_err.is_none() {
+            first_err = self.leftover_rootfs_error().await;
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(done),
+        }
+    }
+
+    /// Claims `uid` and tears its runtime state down — offline when the
+    /// runtime is (or turns out to be, mid-way) unreachable, which then
+    /// flips `offline` for the remaining pods.
+    async fn teardown_one_for_shutdown(&self, uid: &str, offline: &mut bool) -> Result<()> {
+        let sh = &self.shared;
+        if !lock(&sh.reaping).insert(uid.to_owned()) {
+            return Err(err(
+                ErrorKind::Runtime,
+                format!("pod {uid} is already being torn down"),
+            ));
+        }
+        let claim = Arc::new(ReapClaimGuard {
+            sh: Arc::clone(sh),
+            uid: uid.to_owned(),
+        });
+        if *offline {
+            return teardown_pod_offline(sh, uid, claim).await;
+        }
+        let res = teardown_pod_runtime(sh, uid, Arc::clone(&claim)).await;
+        if res.is_err()
+            && list_sandboxes_bounded(sh.deps.runtime.as_ref())
+                .await
+                .is_err()
+        {
+            // The runtime died mid-teardown: finish this pod (and every
+            // remaining one) offline.
+            *offline = true;
+            return teardown_pod_offline(sh, uid, claim).await;
+        }
+        res
+    }
+
+    /// `Some` while container rootfs leftovers remain after a shutdown
+    /// teardown (unreadable owner markers included).
+    async fn leftover_rootfs_error(&self) -> Option<Error> {
+        match self.shared.deps.runtime.list_leaked_pod_uids().await {
+            Ok(inv) if inv.unreadable_markers > 0 => {
+                Some(unreadable_markers_err(inv.unreadable_markers))
+            }
+            Ok(inv) if !inv.pod_uids.is_empty() => Some(err(
+                ErrorKind::Runtime,
+                format!(
+                    "rootfs of pods {:?} still present after teardown",
+                    inv.pod_uids
+                ),
+            )),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+
+    /// Adds every pod UID known WITHOUT the runtime: the pod cache, the pod
+    /// workers' registry and the runtime's offline (on-host) inventory.
+    async fn extend_offline_inventory(
+        &self,
+        uids: &mut BTreeSet<String>,
+        first_err: &mut Option<Error>,
+    ) {
+        let sh = &self.shared;
+        uids.extend(
+            self.informer
+                .lister()
+                .list_all()
+                .iter()
+                .map(|p| p.metadata.uid.clone())
+                .filter(|u| !u.is_empty()),
+        );
+        uids.extend(lock(&sh.senders).keys().cloned());
+        uids.extend(sh.registry.stages().into_keys());
+        match sh.deps.runtime.list_offline_pod_uids().await {
+            Ok(v) => uids.extend(v),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+        match sh.deps.runtime.list_leaked_pod_uids().await {
+            Ok(inv) => uids.extend(inv.pod_uids),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+}
+
+fn unreadable_markers_err(n: usize) -> Error {
+    err(
+        ErrorKind::Runtime,
+        format!("{n} container rootfs leftover(s) with an unreadable owner marker remain"),
+    )
+}
+
+/// Outcome of the final re-check of one orphan candidate.
+enum Claim<E: KubeletEnv> {
+    /// Claimed for teardown; the claim is released when the LAST clone of
+    /// the guard drops (the sweep's, and every one moved into a blocking
+    /// destructive job: runtime stop / removal, CNI `DEL`, volumes).
+    Claimed(Arc<ReapClaimGuard<E>>),
+    /// Owned by a live pod / worker: never touched.
+    Skip,
+    /// Already claimed by another teardown: never touched here, and the
+    /// sweep stays pending (its outcome is not this pass's to report).
+    Busy,
+    /// Ownership could not be decided (API error): never killed on doubt,
+    /// but re-checked by the next sweep.
+    Doubt,
+}
+
+/// RAII claim of one orphan UID in [`Shared::reaping`], shared via `Arc`.
+///
+/// `Drop` (of the last clone) **always** removes the UID and wakes every
+/// waiter ([`Shared::reaped`]) — after a finished `cleanup_orphan`, and
+/// equally when the sweep future is cancelled / dropped mid-await — so a
+/// UID is never stranded in `reaping` (which would block every later sweep
+/// and any pod worker for that UID forever).
+///
+/// `cleanup_orphan` hands a clone to EVERY destructive step (container
+/// stops, CNI `DEL`, sandbox stop / removal, volume teardown) as a
+/// [`crate::runtime::TeardownHold`], which blocking implementations move
+/// into their `spawn_blocking` job: dropping the sweep future while any of
+/// those jobs is queued or running keeps the UID claimed until the job
+/// actually finished, so a newly admitted pod worker for the UID can never
+/// create a sandbox, attachment or volumes that the abandoned teardown then
+/// destroys.
+struct ReapClaimGuard<E: KubeletEnv> {
+    sh: Arc<Shared<E>>,
+    uid: String,
+}
+
+impl<E: KubeletEnv> Drop for ReapClaimGuard<E> {
+    fn drop(&mut self) {
+        lock(&self.sh.reaping).remove(&self.uid);
+        self.sh.reaped.notify_waiters();
+    }
+}
+
+/// Arms the orphan retry unless the sweep ran to completion: a sweep
+/// cancelled mid-pass never leaves `pending` cleared by an earlier pass.
+struct SweepPending<'a> {
+    pending: &'a AtomicBool,
+    finished: bool,
+}
+
+impl Drop for SweepPending<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// One orphan sweep (see [`Kubelet::recover_existing_pods`]). Sets
+/// `pending` iff something could not be released (or decided).
+///
+/// Sweeps are strictly sequential ([`Shared::sweep_lock`], held for the
+/// whole pass): each pass re-inventories and re-tries every candidate, so
+/// its verdict is authoritative. Overlapping passes could otherwise skip a
+/// UID claimed by a sibling, and then overwrite the `pending = true` that
+/// sibling set when that UID's teardown failed. A UID still claimed by
+/// someone else (never expected while serialised) is left `pending` too.
+async fn sweep_orphans<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+    informer: &SharedIndexInformer<PodObj>,
+    stats: &Mutex<KubeletStats>,
+    pending: &AtomicBool,
+) -> Result<usize> {
+    let _serial = sh.sweep_lock.lock().await;
+    let mut armed = SweepPending {
+        pending,
+        finished: false,
+    };
+    informer
+        .wait_for_sync()
+        .await
+        .map_err(|e| err(ErrorKind::Api, format!("pod informer sync: {e}")))?;
+    let mut incomplete = false;
+    // 1. Inventories first.
+    let sandboxes = match sh.deps.runtime.list_sandboxes().await {
+        Ok(s) => s,
+        Err(e) => {
+            pending.store(true, Ordering::Release);
+            return Err(e);
+        }
+    };
+    let mut candidates: BTreeMap<String, Option<(String, String)>> = sandboxes
+        .into_iter()
+        .map(|s| (s.pod_uid, Some((s.namespace, s.name))))
+        .collect();
+    // Runtime leftovers without a sandbox record (a leaked overlay rootfs
+    // whose `pod-uid` marker outlived the sandbox and the volumes). An
+    // unreadable inventory is surfaced as pending (retried), never treated
+    // as "nothing leaked".
+    // An unreadable marker never hides the readable orphans: they are all
+    // released by this pass while the sweep stays pending for the rest.
+    match sh.deps.runtime.list_leaked_pod_uids().await {
+        Ok(inv) => {
+            if inv.unreadable_markers > 0 {
+                incomplete = true;
+            }
+            for uid in inv.pod_uids {
+                candidates.entry(uid).or_insert(None);
+            }
+        }
+        Err(_) => incomplete = true,
+    }
+    let vols = Arc::clone(&sh.deps.volumes);
+    let vol_pods = tokio::task::spawn_blocking(move || vols.list_pods())
+        .await
+        .map_err(|e| err(ErrorKind::Volume, e.to_string()))
+        .and_then(|r| r);
+    match vol_pods {
+        Ok(uids) => {
+            for uid in uids {
+                candidates.entry(uid).or_insert(None);
+            }
+        }
+        Err(_) => incomplete = true,
+    }
+    // 2. Then what the API (cache) knows.
+    let known: HashSet<String> = informer
+        .lister()
+        .list_all()
+        .iter()
+        .map(|p| p.metadata.uid.clone())
+        .collect();
+    candidates.retain(|u, _| !known.contains(u));
+    let mut cleaned = 0usize;
+    let mut released_any = false;
+    for (uid, named) in &candidates {
+        let claim = match claim_orphan(sh, informer, uid, named.as_ref()).await {
+            Claim::Claimed(guard) => guard,
+            Claim::Skip => continue,
+            Claim::Busy | Claim::Doubt => {
+                incomplete = true;
+                continue;
+            }
+        };
+        let res = cleanup_orphan(sh, uid, Arc::clone(&claim)).await;
+        drop(claim);
+        released_any = true;
+        if res.is_ok() {
+            cleaned += 1;
+        } else {
+            incomplete = true;
+        }
+    }
+    // A rootfs owner marker may have become unreadable between the
+    // inventory and the cleanup: `remove_sandbox` then finds no rootfs for
+    // the orphan (owner unknown) and succeeds, although the rootfs leaked —
+    // and the marker may be readable again by now. Re-check the inventory
+    // before clearing `pending`: any unreadable marker, OR any surviving
+    // readable leaked UID that no desired / live pod owns, keeps the sweep
+    // pending.
+    if !incomplete && released_any {
+        match sh.deps.runtime.list_leaked_pod_uids().await {
+            Ok(inv) if inv.unreadable_markers == 0 => {
+                if surviving_orphan(sh, informer, &inv.pod_uids) {
+                    incomplete = true;
+                }
+            }
+            _ => incomplete = true,
+        }
+    }
+    lock(stats).orphans_cleaned += u64::try_from(cleaned).unwrap_or(u64::MAX);
+    armed.finished = true;
+    pending.store(incomplete, Ordering::Release);
+    Ok(cleaned)
+}
+
+/// `true` when `leaked` holds a UID that neither the pod cache (desired
+/// pods) nor a pod worker (live pods) owns: an orphan survived the sweep.
+fn surviving_orphan<E: KubeletEnv>(
+    sh: &Shared<E>,
+    informer: &SharedIndexInformer<PodObj>,
+    leaked: &[String],
+) -> bool {
+    if leaked.is_empty() {
+        return false;
+    }
+    let known: HashSet<String> = informer
+        .lister()
+        .list_all()
+        .iter()
+        .map(|p| p.metadata.uid.clone())
+        .collect();
+    let senders = lock(&sh.senders);
+    leaked
+        .iter()
+        .any(|u| !known.contains(u) && !senders.contains_key(u))
+}
+
+/// Final re-check of an orphan candidate; on success the UID is marked as
+/// being reaped (atomically with respect to worker creation).
+async fn claim_orphan<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+    informer: &SharedIndexInformer<PodObj>,
+    uid: &str,
+    named: Option<&(String, String)>,
+) -> Claim<E> {
+    if let Some((ns, name)) = named.filter(|(_, n)| !n.is_empty()) {
+        let live = sh
+            .deps
+            .client
+            .get_typed::<PodObj>(
+                &sh.ctx,
+                NamespaceScope::namespaced(ns.as_str()),
+                name,
+                &GetOptions::default(),
+            )
+            .await;
+        match live {
+            Ok(p) if p.metadata.uid == uid => return Claim::Skip,
+            Ok(_) => {}
+            Err(e) if e.is_not_found() => {}
+            // Unknown: never kill on doubt (retried by the next sweep).
+            Err(_) => return Claim::Doubt,
+        }
+    }
+    let in_cache = informer
+        .lister()
+        .list_all()
+        .iter()
+        .any(|p| p.metadata.uid == uid);
+    let senders = lock(&sh.senders);
+    if in_cache || senders.contains_key(uid) {
+        return Claim::Skip;
+    }
+    // Exclusive: a concurrent sweep that already claimed this UID owns its
+    // teardown; a second claimant must skip it (and must never release the
+    // claim while the first teardown is still running).
+    let claimed = lock(&sh.reaping).insert(uid.to_owned());
+    drop(senders);
+    if claimed {
+        Claim::Claimed(Arc::new(ReapClaimGuard {
+            sh: Arc::clone(sh),
+            uid: uid.to_owned(),
+        }))
+    } else {
+        Claim::Busy
+    }
+}
+
+/// Retries a pending orphan sweep with back-off
+/// ([`defaults::CLEANUP_RETRY_INITIAL`] → [`defaults::CLEANUP_RETRY_MAX`])
+/// until every leaked pod was released; idle (one cheap flag check per
+/// [`defaults::CLEANUP_RETRY_MAX`]) otherwise.
+async fn orphan_retry_loop<E: KubeletEnv>(
+    sh: Arc<Shared<E>>,
+    informer: SharedIndexInformer<PodObj>,
+    stats: Arc<Mutex<KubeletStats>>,
+    pending: Arc<AtomicBool>,
+) {
+    let mut stop = sh.shutdown.clone();
+    let mut delay = defaults::CLEANUP_RETRY_INITIAL;
+    loop {
+        let wait = if pending.load(Ordering::Acquire) {
+            delay
+        } else {
+            defaults::CLEANUP_RETRY_MAX
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = stop.changed() => return,
+        }
+        if !pending.load(Ordering::Acquire) {
+            delay = defaults::CLEANUP_RETRY_INITIAL;
+            continue;
+        }
+        let swept = Box::pin(sweep_orphans(&sh, &informer, &stats, &pending)).await;
+        if swept.is_ok() && !pending.load(Ordering::Acquire) {
+            delay = defaults::CLEANUP_RETRY_INITIAL;
+        } else {
+            delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
+        }
+    }
+}
+
+async fn runtime_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<RuntimeEvent>) {
+    let mut stop = sh.shutdown.clone();
+    loop {
+        let ev = tokio::select! {
+            ev = rx.recv() => ev,
+            _ = stop.changed() => return,
+        };
+        let Some(ev) = ev else { return };
+        if ev.kind == RuntimeEventKind::ResyncAll {
+            sh.registry.wake_all();
+        } else if let Some(w) = sh.registry.waker(&ev.pod_uid) {
+            w.notify_one();
+        }
+    }
+}
+
+async fn probe_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<ProbeEvent>) {
+    let mut stop = sh.shutdown.clone();
+    loop {
+        let ev = tokio::select! {
+            ev = rx.recv() => ev,
+            _ = stop.changed() => return,
+        };
+        let Some(ev) = ev else { return };
+        if !ev.message.is_empty() {
+            let pod = lock(&sh.senders)
+                .get(&ev.pod_uid)
+                .map(|tx| Arc::clone(&tx.borrow().pod));
+            if let Some(pod) = pod {
+                let init = pod
+                    .spec
+                    .init_containers
+                    .iter()
+                    .any(|c| c.name == ev.container_name);
+                let fp = if init {
+                    format!("spec.initContainers{{{}}}", ev.container_name)
+                } else {
+                    format!("spec.containers{{{}}}", ev.container_name)
+                };
+                let target = EventTarget::pod(&pod, fp);
+                sh.recorder
+                    .record(&target, EventType::Warning, reason::UNHEALTHY, &ev.message)
+                    .await;
+            }
+        }
+        if ev.transition {
+            if let Some(w) = sh.registry.waker(&ev.pod_uid) {
+                w.notify_one();
+            }
+        }
+    }
+}
+
+/// Node Lease heartbeat: renews immediately, then every
+/// `lease_renew_interval`; failures retry with exponential back-off
+/// (200 ms → 7 s, upstream `nodelease` controller) instead of waiting a
+/// full interval.
+async fn lease_loop<E: KubeletEnv>(
+    sh: Arc<Shared<E>>,
+    lease: Arc<LeaseController>,
+    stats: Arc<Mutex<KubeletStats>>,
+) {
+    let mut stop = sh.shutdown.clone();
+    let initial_retry = Duration::from_millis(200);
+    let mut retry = initial_retry;
+    let mut delay = Duration::ZERO;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            _ = stop.changed() => return,
+        }
+        let ok = lease.renew(&*sh.deps.client, &sh.ctx).await.is_ok();
+        let mut s = lock(&stats);
+        if ok {
+            s.lease_renewals += 1;
+            delay = sh.config.lease_renew_interval;
+            retry = initial_retry;
+        } else {
+            s.lease_failures += 1;
+            delay = retry;
+            retry = (retry * 2).min(defaults::LEASE_RETRY_MAX);
+        }
+    }
+}
+
+/// Verified health inputs: the runtime answers `ListSandboxes`, the pod
+/// network reports a configured default network.
+async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
+    let runtime_ok = sh.deps.runtime.list_sandboxes().await.is_ok();
+    health.set_runtime_ready(runtime_ok);
+    let network_ok = sh.deps.network.ready().await;
+    health.set_network_ready(network_ok);
+}
+
+async fn node_status_loop<E: KubeletEnv>(
+    sh: Arc<Shared<E>>,
+    health: Arc<NodeHealth>,
+    lease: Arc<LeaseController>,
+    stats: Arc<Mutex<KubeletStats>>,
+    published_ready: Arc<AtomicBool>,
+) {
+    let mut stop = sh.shutdown.clone();
+    let mut reporter = NodeStatusReporter::default();
+    loop {
+        check_health(&sh, &health).await;
+        let snap = health.snapshot();
+        let out = reporter
+            .sync(
+                &*sh.deps.client,
+                &sh.ctx,
+                &sh.config,
+                snap,
+                sh.deps.clock.now(),
+            )
+            .await;
+        match out {
+            Ok(NodeStatusOutcome::Updated) => {
+                lock(&stats).node_status_updates += 1;
+                published_ready.store(snap.runtime_ready && snap.network_ready, Ordering::Release);
+            }
+            Err(e) if e.is_not_found() => {
+                // The Node object was deleted under us: register again.
+                if let Ok(node) = register_node(
+                    &*sh.deps.client,
+                    &sh.ctx,
+                    &sh.config,
+                    health.snapshot(),
+                    sh.deps.clock.now(),
+                )
+                .await
+                {
+                    lease.set_node_uid(&node.metadata.uid);
+                    reporter = NodeStatusReporter::default();
+                    lock(&stats).node_reregistrations += 1;
+                    continue;
+                }
+            }
+            Ok(NodeStatusOutcome::Skipped) | Err(_) => {}
+        }
+        tokio::select! {
+            () = tokio::time::sleep(sh.config.node_status_update_frequency) => {}
+            () = health.changed() => {}
+            _ = stop.changed() => return,
+        }
+    }
+}

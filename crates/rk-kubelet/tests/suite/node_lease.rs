@@ -1,0 +1,215 @@
+//! Node registration, node status and Lease heartbeat (409 / 404 recovery).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_api_coordination::Lease;
+use rk_api_core::core_v1 as v1;
+use rk_client_api::{ClientError, Identity, RequestContext};
+use rk_kubelet::config::TaintSpec;
+use rk_kubelet::fake::{FakeApiServer, FakeVerb};
+use rk_kubelet::lease::{LeaseController, LeaseOutcome};
+use rk_kubelet::{ManualClock, SharedClock};
+
+use crate::harness::{Harness, NODE, base_wall, config, wait_until};
+
+fn node_condition(n: &v1::Node, ty: &str) -> Option<(String, String)> {
+    n.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == ty)
+        .map(|c| (c.status.clone(), c.reason.clone()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn registers_node_with_capacity_labels_conditions_and_taints() {
+    let mut cfg = config();
+    cfg.taints = vec![TaintSpec {
+        key: "node.rustkube.io/worker".to_owned(),
+        value: "true".to_owned(),
+        effect: "NoSchedule".to_owned(),
+    }];
+    let h = Harness::start_with(cfg).await;
+    let n = h.api.get::<v1::Node>("", NODE).expect("node registered");
+    let labels = n.metadata.labels.clone().unwrap_or_default();
+    assert_eq!(
+        labels.get("kubernetes.io/hostname").map(String::as_str),
+        Some(NODE)
+    );
+    assert_eq!(
+        labels.get("kubernetes.io/os").map(String::as_str),
+        Some("linux")
+    );
+    assert!(labels.contains_key("kubernetes.io/arch"));
+    assert_eq!(n.spec.taints.len(), 1);
+    let cap = n.status.capacity.clone().unwrap_or_default();
+    for k in ["cpu", "memory", "pods", "ephemeral-storage"] {
+        assert!(cap.contains_key(k), "capacity {k}");
+    }
+    assert!(
+        n.status
+            .allocatable
+            .as_ref()
+            .is_some_and(|a| a.contains_key("cpu"))
+    );
+    assert!(
+        n.status
+            .addresses
+            .iter()
+            .any(|a| a.type_ == "InternalIP" && a.address == "192.168.1.10")
+    );
+    assert!(n.status.addresses.iter().any(|a| a.type_ == "Hostname"));
+    assert_eq!(n.status.node_info.kubelet_version, "v1.33.0-rustkube");
+    assert_eq!(n.status.daemon_endpoints.kubelet_endpoint.port, 10250);
+    for ty in [
+        "MemoryPressure",
+        "DiskPressure",
+        "PIDPressure",
+        "NetworkUnavailable",
+        "Ready",
+    ] {
+        assert!(node_condition(&n, ty).is_some(), "condition {ty}");
+    }
+    assert_eq!(
+        node_condition(&n, "Ready").map(|c| c.0),
+        Some("True".to_owned())
+    );
+    assert_eq!(
+        node_condition(&n, "MemoryPressure"),
+        Some(("False".to_owned(), "KubeletHasSufficientMemory".to_owned()))
+    );
+
+    // Lease created in kube-node-lease, owned by the Node.
+    let lease = h.api.get::<Lease>("kube-node-lease", NODE).expect("lease");
+    assert_eq!(lease.spec.holder_identity.as_deref(), Some(NODE));
+    assert_eq!(lease.spec.lease_duration_seconds, Some(40));
+    assert_eq!(
+        lease
+            .metadata
+            .owner_references
+            .first()
+            .map(|o| o.uid.clone()),
+        Some(n.metadata.uid.clone())
+    );
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_status_updates_on_condition_transition_and_periodically() {
+    let h = Harness::start().await;
+    wait_until("initial status", Duration::from_secs(5), || {
+        h.kubelet.stats().node_status_updates >= 1
+    })
+    .await;
+    h.kubelet.health().set_memory_pressure(true);
+    wait_until("MemoryPressure=True", Duration::from_secs(2), || {
+        h.api
+            .get::<v1::Node>("", NODE)
+            .and_then(|n| node_condition(&n, "MemoryPressure"))
+            .is_some_and(|c| c.0 == "True" && c.1 == "KubeletHasInsufficientMemory")
+    })
+    .await;
+    // Runtime readiness comes from the verified health check, not a setter.
+    h.rt.set_healthy(false);
+    wait_until("Ready=False", Duration::from_secs(30), || {
+        h.api
+            .get::<v1::Node>("", NODE)
+            .and_then(|n| node_condition(&n, "Ready"))
+            .is_some_and(|c| c.0 == "False")
+    })
+    .await;
+    // Unchanged status is only re-posted every nodeStatusReportFrequency (5m).
+    let before = h.kubelet.stats().node_status_updates;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(h.kubelet.stats().node_status_updates, before);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(h.kubelet.stats().node_status_updates > before);
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_is_renewed_every_ten_seconds() {
+    let h = Harness::start().await;
+    let first = h.api.get::<Lease>("kube-node-lease", NODE).expect("lease");
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let later = h.api.get::<Lease>("kube-node-lease", NODE).expect("lease");
+    assert!(h.kubelet.stats().lease_renewals >= 3);
+    assert_ne!(first.spec.renew_time, later.spec.renew_time);
+    assert_eq!(later.metadata.uid, first.metadata.uid);
+    h.kubelet.shutdown().await;
+}
+
+fn ctx() -> RequestContext {
+    RequestContext::new(Identity::node(NODE).expect("id"))
+}
+
+#[tokio::test]
+async fn lease_conflict_refetches_and_missing_lease_is_recreated() {
+    let clock = ManualClock::new(base_wall());
+    let shared: SharedClock = Arc::new(clock.clone());
+    let api = FakeApiServer::new(Arc::clone(&shared));
+    let lc = LeaseController::new(NODE, 40, shared);
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("create"),
+        LeaseOutcome::Created
+    );
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("renew"),
+        LeaseOutcome::Renewed
+    );
+
+    // Someone else wrote the lease: the cached RV is stale → 409 → refetch.
+    let mut other = api.get::<Lease>("kube-node-lease", NODE).expect("lease");
+    other
+        .metadata
+        .labels
+        .get_or_insert_with(Default::default)
+        .insert("touched".to_owned(), "yes".to_owned());
+    api.force_update(&other).expect("out-of-band write");
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("recover"),
+        LeaseOutcome::RecoveredConflict
+    );
+    let l = api.get::<Lease>("kube-node-lease", NODE).expect("lease");
+    assert_eq!(
+        l.metadata
+            .labels
+            .as_ref()
+            .and_then(|m| m.get("touched"))
+            .map(String::as_str),
+        Some("yes"),
+        "refetch preserves foreign changes"
+    );
+    assert_eq!(l.spec.holder_identity.as_deref(), Some(NODE));
+
+    // Lease deleted: update → 404 → create.
+    api.delete::<Lease>("kube-node-lease", NODE, None)
+        .expect("delete");
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("recreate"),
+        LeaseOutcome::Created
+    );
+    assert!(api.get::<Lease>("kube-node-lease", NODE).is_some());
+
+    // Injected transient 409 on update is also recovered.
+    api.inject_fault(
+        FakeVerb::Update,
+        "leases",
+        ClientError::from_status(rk_api_meta::Status::conflict(
+            rk_api_meta::GroupResource {
+                group: "coordination.k8s.io",
+                resource: "leases",
+            },
+            NODE,
+            "injected",
+        )),
+    );
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("recover injected"),
+        LeaseOutcome::RecoveredConflict
+    );
+}

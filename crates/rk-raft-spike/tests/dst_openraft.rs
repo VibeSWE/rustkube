@@ -11,7 +11,12 @@
 //!   per-peer `ReplicationCore`, state-machine worker) and relies on `tokio::sync` channels.
 
 #![cfg(feature = "openraft-engine")]
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::let_underscore_must_use,
+    clippy::map_err_ignore
+)]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};

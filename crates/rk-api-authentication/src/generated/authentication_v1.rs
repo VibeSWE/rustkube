@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -19,7 +19,7 @@ use rk_api_meta::wellknown as wk;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 311;
+pub const MSG_BASE: MsgId = 312;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 10;
@@ -45,7 +45,7 @@ pub struct BoundObjectReference {
 
 impl BoundObjectReference {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 311;
+    pub const MSG: MsgId = 312;
 }
 
 impl Value for BoundObjectReference {
@@ -60,7 +60,7 @@ impl Value for BoundObjectReference {
 }
 
 impl Message for BoundObjectReference {
-    const MSG: MsgId = 311;
+    const MSG: MsgId = 312;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -104,7 +104,7 @@ pub struct SelfSubjectReview {
 
 impl SelfSubjectReview {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 312;
+    pub const MSG: MsgId = 313;
 }
 
 impl Value for SelfSubjectReview {
@@ -119,8 +119,9 @@ impl Value for SelfSubjectReview {
 }
 
 impl Message for SelfSubjectReview {
-    const MSG: MsgId = 312;
+    const MSG: MsgId = 313;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SelfSubjectReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -157,7 +158,7 @@ pub struct SelfSubjectReviewStatus {
 
 impl SelfSubjectReviewStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 313;
+    pub const MSG: MsgId = 314;
 }
 
 impl Value for SelfSubjectReviewStatus {
@@ -172,7 +173,7 @@ impl Value for SelfSubjectReviewStatus {
 }
 
 impl Message for SelfSubjectReviewStatus {
-    const MSG: MsgId = 313;
+    const MSG: MsgId = 314;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -212,7 +213,7 @@ pub struct TokenRequest {
 
 impl TokenRequest {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 314;
+    pub const MSG: MsgId = 315;
 }
 
 impl Value for TokenRequest {
@@ -227,7 +228,7 @@ impl Value for TokenRequest {
 }
 
 impl Message for TokenRequest {
-    const MSG: MsgId = 314;
+    const MSG: MsgId = 315;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -273,7 +274,7 @@ pub struct TokenRequestSpec {
 
 impl TokenRequestSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 315;
+    pub const MSG: MsgId = 316;
 }
 
 impl Value for TokenRequestSpec {
@@ -288,7 +289,7 @@ impl Value for TokenRequestSpec {
 }
 
 impl Message for TokenRequestSpec {
-    const MSG: MsgId = 315;
+    const MSG: MsgId = 316;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -330,7 +331,7 @@ pub struct TokenRequestStatus {
 
 impl TokenRequestStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 316;
+    pub const MSG: MsgId = 317;
 }
 
 impl Value for TokenRequestStatus {
@@ -345,7 +346,7 @@ impl Value for TokenRequestStatus {
 }
 
 impl Message for TokenRequestStatus {
-    const MSG: MsgId = 316;
+    const MSG: MsgId = 317;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -387,7 +388,7 @@ pub struct TokenReview {
 
 impl TokenReview {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 317;
+    pub const MSG: MsgId = 318;
 }
 
 impl Value for TokenReview {
@@ -402,8 +403,9 @@ impl Value for TokenReview {
 }
 
 impl Message for TokenReview {
-    const MSG: MsgId = 317;
+    const MSG: MsgId = 318;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "TokenReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -444,7 +446,7 @@ pub struct TokenReviewSpec {
 
 impl TokenReviewSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 318;
+    pub const MSG: MsgId = 319;
 }
 
 impl Value for TokenReviewSpec {
@@ -459,7 +461,7 @@ impl Value for TokenReviewSpec {
 }
 
 impl Message for TokenReviewSpec {
-    const MSG: MsgId = 318;
+    const MSG: MsgId = 319;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -501,7 +503,7 @@ pub struct TokenReviewStatus {
 
 impl TokenReviewStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 319;
+    pub const MSG: MsgId = 320;
 }
 
 impl Value for TokenReviewStatus {
@@ -516,7 +518,7 @@ impl Value for TokenReviewStatus {
 }
 
 impl Message for TokenReviewStatus {
-    const MSG: MsgId = 319;
+    const MSG: MsgId = 320;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -562,7 +564,7 @@ pub struct UserInfo {
 
 impl UserInfo {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 320;
+    pub const MSG: MsgId = 321;
 }
 
 impl Value for UserInfo {
@@ -577,7 +579,7 @@ impl Value for UserInfo {
 }
 
 impl Message for UserInfo {
-    const MSG: MsgId = 320;
+    const MSG: MsgId = 321;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -621,16 +623,16 @@ pub static NAMES: [u8; 402] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 10] = [
-    MessageDesc::new(0, 20, 0, 4, 0, 4, 0, 4, 0), // 311 BoundObjectReference
-    MessageDesc::new(41, 17, 4, 3, 4, 2, 5, 2, 1), // 312 SelfSubjectReview
-    MessageDesc::new(72, 23, 7, 1, 6, 1, 8, 1, 0), // 313 SelfSubjectReviewStatus
-    MessageDesc::new(103, 12, 8, 4, 7, 3, 10, 3, 1), // 314 TokenRequest
-    MessageDesc::new(119, 16, 12, 4, 10, 4, 14, 5, 0), // 315 TokenRequestSpec
-    MessageDesc::new(187, 18, 16, 2, 14, 2, 20, 2, 0), // 316 TokenRequestStatus
-    MessageDesc::new(229, 11, 18, 4, 16, 3, 23, 3, 1), // 317 TokenReview
-    MessageDesc::new(240, 15, 22, 2, 19, 2, 27, 2, 0), // 318 TokenReviewSpec
-    MessageDesc::new(255, 17, 24, 4, 21, 4, 30, 4, 0), // 319 TokenReviewStatus
-    MessageDesc::new(290, 8, 28, 4, 25, 4, 35, 4, 0), // 320 UserInfo
+    MessageDesc::new(0, 20, 0, 4, 0, 4, 0, 4, 0), // 312 BoundObjectReference
+    MessageDesc::new(41, 17, 4, 3, 4, 2, 5, 2, 1), // 313 SelfSubjectReview
+    MessageDesc::new(72, 23, 7, 1, 6, 1, 8, 1, 0), // 314 SelfSubjectReviewStatus
+    MessageDesc::new(103, 12, 8, 4, 7, 3, 10, 3, 1), // 315 TokenRequest
+    MessageDesc::new(119, 16, 12, 4, 10, 4, 14, 5, 0), // 316 TokenRequestSpec
+    MessageDesc::new(187, 18, 16, 2, 14, 2, 20, 2, 0), // 317 TokenRequestStatus
+    MessageDesc::new(229, 11, 18, 4, 16, 3, 23, 3, 1), // 318 TokenReview
+    MessageDesc::new(240, 15, 22, 2, 19, 2, 27, 2, 0), // 319 TokenReviewSpec
+    MessageDesc::new(255, 17, 24, 4, 21, 4, 30, 4, 0), // 320 TokenReviewStatus
+    MessageDesc::new(290, 8, 28, 4, 25, 4, 35, 4, 0), // 321 UserInfo
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
@@ -642,35 +644,35 @@ pub static FIELDS: [FieldDesc; 32] = [
     FieldDesc::new(3, 34, 4, Kind::Str, Shape::Value, NO_MSG, 33), // name
     FieldDesc::new(4, 38, 3, Kind::Str, Shape::Value, NO_MSG, 33), // uid
     // SelfSubjectReview
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 58, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 66, 6, Kind::Msg, Shape::Value, 313, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 58, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 66, 6, Kind::Msg, Shape::Value, 314, 33), // status
     // SelfSubjectReviewStatus
-    FieldDesc::new(1, 95, 8, Kind::Msg, Shape::Value, 320, 33), // userInfo
+    FieldDesc::new(1, 95, 8, Kind::Msg, Shape::Value, 321, 33), // userInfo
     // TokenRequest
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 58, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 115, 4, Kind::Msg, Shape::Value, 315, 32), // spec
-    FieldDesc::new(3, 66, 6, Kind::Msg, Shape::Value, 316, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 58, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 115, 4, Kind::Msg, Shape::Value, 316, 32), // spec
+    FieldDesc::new(3, 66, 6, Kind::Msg, Shape::Value, 317, 33), // status
     // TokenRequestSpec
     FieldDesc::new(1, 135, 9, Kind::Str, Shape::List, NO_MSG, 40), // audiences
     FieldDesc::new(4, 144, 17, Kind::I64, Shape::Opt, NO_MSG, 32), // expirationSeconds
-    FieldDesc::new(3, 161, 14, Kind::Msg, Shape::Opt, 311, 32), // boundObjectRef
+    FieldDesc::new(3, 161, 14, Kind::Msg, Shape::Opt, 312, 32), // boundObjectRef
     FieldDesc::new(5, 175, 12, Kind::Str, Shape::MapList, NO_MSG, 121), // attestations
     // TokenRequestStatus
     FieldDesc::new(1, 205, 5, Kind::Str, Shape::Value, NO_MSG, 32), // token
     FieldDesc::new(2, 210, 19, Kind::Time, Shape::Value, NO_MSG, 32), // expirationTimestamp
     // TokenReview
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 58, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 115, 4, Kind::Msg, Shape::Value, 318, 0), // spec
-    FieldDesc::new(3, 66, 6, Kind::Msg, Shape::Value, 319, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 58, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 115, 4, Kind::Msg, Shape::Value, 319, 0), // spec
+    FieldDesc::new(3, 66, 6, Kind::Msg, Shape::Value, 320, 33), // status
     // TokenReviewSpec
     FieldDesc::new(1, 205, 5, Kind::Str, Shape::Value, NO_MSG, 1), // token
     FieldDesc::new(2, 135, 9, Kind::Str, Shape::List, NO_MSG, 33), // audiences
     // TokenReviewStatus
     FieldDesc::new(1, 272, 13, Kind::Bool, Shape::Value, NO_MSG, 33), // authenticated
-    FieldDesc::new(2, 95, 4, Kind::Msg, Shape::Value, 320, 33), // user
+    FieldDesc::new(2, 95, 4, Kind::Msg, Shape::Value, 321, 33), // user
     FieldDesc::new(4, 135, 9, Kind::Str, Shape::List, NO_MSG, 33), // audiences
     FieldDesc::new(3, 285, 5, Kind::Str, Shape::Value, NO_MSG, 33), // error
     // UserInfo
@@ -740,13 +742,13 @@ pub static NAME_LISTS: [NameRef; 0] = [
 #[rustfmt::skip]
 pub static SMP: [SmpMeta; 4] = [
     // TokenRequestSpec.audiences merge-key="" keys=[]
-    SmpMeta::new(315, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(316, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // TokenReviewSpec.audiences merge-key="" keys=[]
-    SmpMeta::new(318, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(319, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // TokenReviewStatus.audiences merge-key="" keys=[]
-    SmpMeta::new(319, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
-    // UserInfo.groups merge-key="" keys=[]
     SmpMeta::new(320, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    // UserInfo.groups merge-key="" keys=[]
+    SmpMeta::new(321, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
 ];
 
 /// Defaulting rules (`+default` markers and ported `SetDefaults_*`), sorted by
@@ -755,7 +757,7 @@ pub static SMP: [SmpMeta; 4] = [
 pub static DEFAULTS: [DefaultEntry; 1] = [
     // TokenRequestSpec.expirationSeconds = 3600 (SetDefaults_TokenRequestSpec)
     DefaultEntry {
-        msg: 315,
+        msg: 316,
         root: NO_MSG,
         value: NameRef::new(317, 4),
         func: NameRef::new(321, 28),
@@ -773,7 +775,7 @@ pub static DEFAULTS: [DefaultEntry; 1] = [
 pub static KINDS: [KindEntry; 2] = [
     // SelfSubjectReview
     KindEntry {
-        msg: 312,
+        msg: 313,
         list_msg: NO_MSG,
         group: NameRef::new(349, 21),
         version: NameRef::new(370, 2),
@@ -791,7 +793,7 @@ pub static KINDS: [KindEntry; 2] = [
     },
     // TokenReview
     KindEntry {
-        msg: 317,
+        msg: 318,
         list_msg: NO_MSG,
         group: NameRef::new(349, 21),
         version: NameRef::new(370, 2),

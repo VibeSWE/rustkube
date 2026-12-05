@@ -241,7 +241,13 @@ impl EffectiveNocow {
 /// Deployments that pre-provision the WAL directory must therefore ensure its immediate parent
 /// exists and grant the WAL process read (`r`) and search (`x`) on that parent.
 pub fn create_dir_durable(dir: &Path) -> Result<bool> {
-    let created = match fs::create_dir(dir) {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    let created = match builder.create(dir) {
         Ok(()) => true,
         Err(e)
             if e.kind() == io::ErrorKind::AlreadyExists
@@ -877,9 +883,20 @@ const _: () = assert!(core::mem::size_of::<LinuxStoreConfig>() <= 128);
 impl LinuxDirectStore {
     /// Opens the store read-only for recovery (module docs, steps 1–5).
     pub fn open(cfg: LinuxStoreConfig) -> Result<Self> {
-        let geo = cfg.geometry.validate()?;
+        cfg.geometry.validate()?;
         create_dir_durable(&cfg.dir)?;
         let dir_fd = open_dir(&cfg.dir)?;
+        Self::open_pinned(dir_fd, cfg)
+    }
+
+    /// [`Self::open`] on an **already opened** WAL directory fd: `cfg.dir` only names it
+    /// in diagnostics and is never resolved again, so a caller that pinned (and
+    /// identity-checked) the directory — e.g. relative to a locked data-dir fd — can never
+    /// be redirected by a path component (an ancestor symlink alias) re-pointed meanwhile.
+    /// The caller is responsible for the leaf's durable creation (its parent `fsync`);
+    /// this takes the directory's exclusive `flock` exactly like [`Self::open`].
+    pub fn open_pinned(dir_fd: OwnedFd, cfg: LinuxStoreConfig) -> Result<Self> {
+        let geo = cfg.geometry.validate()?;
         lock_exclusive(&dir_fd)?;
         let fs = fs_kind(&dir_fd)?;
         if fs.is_volatile() && !cfg.allow_volatile {

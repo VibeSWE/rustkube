@@ -1,0 +1,289 @@
+//! Flat arena-backed CEL AST (`ExprArena`) for cache-friendly, stack-safe compilation and evaluation.
+
+use crate::error::{CelError, CelErrorKind, err_cold};
+
+/// Compact 4-byte index into [`ExprArena::nodes`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) struct ExprId(pub(crate) u32);
+
+/// Sentinel meaning "no expression" (avoids `Option<ExprId>` niche bloat).
+pub(crate) const NO_EXPR: ExprId = ExprId(u32::MAX);
+
+impl ExprId {
+    #[inline]
+    pub(crate) const fn is_present(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub(crate) const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Unary prefix operators.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum UnaryOp {
+    Not,
+    Neg,
+}
+
+/// Binary operators in CEL.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+/// Standard CEL comprehension macro kind.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum CompKind {
+    All,
+    Exists,
+    ExistsOne,
+    Filter,
+    Map,
+    MapFilter,
+}
+
+/// Packed flag bits for [`Expr::Select`].
+pub(crate) const SELECT_TEST_ONLY: u8 = 1 << 0;
+pub(crate) const SELECT_OPTIONAL: u8 = 1 << 1;
+
+/// Flat AST node stored inside [`ExprArena::nodes`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Expr {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Double(f64),
+    /// Index into `ExprArena::strings`.
+    StringLit(u32),
+    /// Index into `ExprArena::bytes`.
+    BytesLit(u32),
+    /// Variable / namespace identifier index into `ExprArena::strings`.
+    Ident(u32),
+    /// List literal `[e0, e1, ...]`: slice inside `ExprArena::args`.
+    List {
+        start: u32,
+        len: u32,
+    },
+    /// Map literal `{k0: v0, ...}`: slice inside `ExprArena::map_entries`.
+    Map {
+        start: u32,
+        len: u32,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: ExprId,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    Ternary {
+        cond: ExprId,
+        then_br: ExprId,
+        else_br: ExprId,
+    },
+    /// `operand.field`, `has(operand.field)`, or `operand.?field`.
+    Select {
+        operand: ExprId,
+        field: u32,
+        flags: u8,
+    },
+    /// `operand[index]` or `operand[?index]`.
+    Index {
+        operand: ExprId,
+        index: ExprId,
+        optional: bool,
+    },
+    /// Global (`target == NO_EXPR`) or receiver (`target != NO_EXPR`) function call.
+    Call {
+        target: ExprId,
+        func: u32,
+        args_start: u32,
+        args_len: u32,
+    },
+    /// Expanded CEL macro comprehension (`all`, `exists`, `exists_one`, `filter`, `map`).
+    Comprehension {
+        iter_range: ExprId,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<Expr>() <= 24);
+
+/// Key-value pair in a CEL map literal.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct MapEntryExpr {
+    pub(crate) key: ExprId,
+    pub(crate) value: ExprId,
+}
+
+/// Contiguous arena holding all AST nodes and literal pools of a compiled CEL expression.
+#[derive(Clone, Debug)]
+pub(crate) struct ExprArena {
+    pub(crate) nodes: Vec<Expr>,
+    pub(crate) args: Vec<ExprId>,
+    pub(crate) map_entries: Vec<MapEntryExpr>,
+    pub(crate) strings: Vec<String>,
+    pub(crate) bytes: Vec<Vec<u8>>,
+    pub(crate) root: ExprId,
+}
+
+impl ExprArena {
+    pub(crate) fn new() -> Self {
+        Self {
+            nodes: Vec::with_capacity(16),
+            args: Vec::with_capacity(8),
+            map_entries: Vec::new(),
+            strings: Vec::with_capacity(8),
+            bytes: Vec::new(),
+            root: NO_EXPR,
+        }
+    }
+
+    pub(crate) fn push_node(&mut self, expr: Expr, max_nodes: usize) -> Result<ExprId, CelError> {
+        if self.nodes.len() >= max_nodes {
+            return Err(err_cold(
+                CelErrorKind::DepthLimitExceeded,
+                "CEL expression exceeds maximum AST node count",
+            ));
+        }
+        let id = u32::try_from(self.nodes.len())
+            .map_err(|_err| err_cold(CelErrorKind::DepthLimitExceeded, "AST arena overflow"))?;
+        self.nodes.push(expr);
+        Ok(ExprId(id))
+    }
+
+    pub(crate) fn intern_str(&mut self, s: &str) -> Result<u32, CelError> {
+        for (i, existing) in self.strings.iter().enumerate() {
+            if existing == s {
+                return u32::try_from(i).map_err(|_err| {
+                    err_cold(CelErrorKind::DepthLimitExceeded, "string pool overflow")
+                });
+            }
+        }
+        let id = u32::try_from(self.strings.len())
+            .map_err(|_err| err_cold(CelErrorKind::DepthLimitExceeded, "string pool overflow"))?;
+        self.strings.push(s.to_owned());
+        Ok(id)
+    }
+
+    pub(crate) fn push_bytes(&mut self, b: Vec<u8>) -> Result<u32, CelError> {
+        let id = u32::try_from(self.bytes.len())
+            .map_err(|_err| err_cold(CelErrorKind::DepthLimitExceeded, "bytes pool overflow"))?;
+        self.bytes.push(b);
+        Ok(id)
+    }
+
+    pub(crate) fn push_args(&mut self, slice: &[ExprId]) -> Result<(u32, u32), CelError> {
+        let start = u32::try_from(self.args.len())
+            .map_err(|_err| err_cold(CelErrorKind::DepthLimitExceeded, "args pool overflow"))?;
+        let len = u32::try_from(slice.len())
+            .map_err(|_err| err_cold(CelErrorKind::DepthLimitExceeded, "args len overflow"))?;
+        self.args.extend_from_slice(slice);
+        Ok((start, len))
+    }
+
+    pub(crate) fn push_map_entries(
+        &mut self,
+        slice: &[MapEntryExpr],
+    ) -> Result<(u32, u32), CelError> {
+        let start = u32::try_from(self.map_entries.len())
+            .map_err(|_err| err_cold(CelErrorKind::DepthLimitExceeded, "map pool overflow"))?;
+        let len = u32::try_from(slice.len())
+            .map_err(|_err| err_cold(CelErrorKind::DepthLimitExceeded, "map len overflow"))?;
+        self.map_entries.extend_from_slice(slice);
+        Ok((start, len))
+    }
+
+    #[inline]
+    pub(crate) fn node(&self, id: ExprId) -> Option<Expr> {
+        self.nodes.get(id.as_usize()).copied()
+    }
+
+    #[inline]
+    pub(crate) fn str_at(&self, idx: u32) -> &str {
+        self.strings.get(idx as usize).map_or("", String::as_str)
+    }
+
+    #[inline]
+    pub(crate) fn bytes_at(&self, idx: u32) -> &[u8] {
+        self.bytes.get(idx as usize).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn arg_slice(&self, start: u32, len: u32) -> &[ExprId] {
+        let s = start as usize;
+        let e = s.saturating_add(len as usize);
+        self.args.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(crate) fn map_slice(&self, start: u32, len: u32) -> &[MapEntryExpr] {
+        let s = start as usize;
+        let e = s.saturating_add(len as usize);
+        self.map_entries.get(s..e).unwrap_or(&[])
+    }
+
+    /// Collects every statically reachable string literal key when `id` is a string literal or a
+    /// tree of ternaries whose branches are all string literals. Returns `None` if any branch is
+    /// not a string literal or nesting exceeds `max_depth`.
+    pub(crate) fn collect_reachable_string_literals(
+        &self,
+        id: ExprId,
+        max_depth: usize,
+    ) -> Option<Vec<&str>> {
+        let mut out = Vec::with_capacity(2);
+        self.collect_string_literals_rec(id, 0, max_depth, &mut out)?;
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    fn collect_string_literals_rec<'a>(
+        &'a self,
+        id: ExprId,
+        depth: usize,
+        max_depth: usize,
+        out: &mut Vec<&'a str>,
+    ) -> Option<()> {
+        if depth > max_depth {
+            return None;
+        }
+        match self.node(id)? {
+            Expr::StringLit(idx) => {
+                let s = self.str_at(idx);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+                Some(())
+            }
+            Expr::Ternary {
+                then_br, else_br, ..
+            } => {
+                self.collect_string_literals_rec(then_br, depth + 1, max_depth, out)?;
+                self.collect_string_literals_rec(else_br, depth + 1, max_depth, out)?;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}

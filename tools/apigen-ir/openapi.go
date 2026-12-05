@@ -191,6 +191,12 @@ func isZeroJSON(v string) bool {
 }
 
 func (x *extractor) checkOpenAPIMsg(m *msgState, s *oaSchema, markerDefaults map[string]string) error {
+	if m.ir.JSONUnion != "" {
+		if len(s.Properties) != 0 {
+			return fmt.Errorf("JSON union %s expected opaque OpenAPI schema, got properties %v", m.ir.JSONUnion, s.Properties)
+		}
+		return nil
+	}
 	flat := x.flatJSON(m)
 	var props []string
 	for p := range s.Properties {
@@ -283,6 +289,7 @@ var oaWellKnownDefs = map[string]string{
 	"quantity":      "io.k8s.apimachinery.pkg.api.resource.Quantity",
 	"int_or_string": "io.k8s.apimachinery.pkg.util.intstr.IntOrString",
 	"raw_extension": "io.k8s.apimachinery.pkg.runtime.RawExtension",
+	"json":          "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSON",
 }
 
 // oaScalarTypes is the OpenAPI `type` / `format` of every scalar IR kind

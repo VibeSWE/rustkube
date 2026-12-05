@@ -9,14 +9,14 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 398;
+pub const MSG_BASE: MsgId = 432;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 12;
@@ -36,7 +36,7 @@ pub struct AggregationRule {
 
 impl AggregationRule {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 398;
+    pub const MSG: MsgId = 432;
 }
 
 impl Value for AggregationRule {
@@ -51,7 +51,7 @@ impl Value for AggregationRule {
 }
 
 impl Message for AggregationRule {
-    const MSG: MsgId = 398;
+    const MSG: MsgId = 432;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -91,7 +91,7 @@ pub struct ClusterRole {
 
 impl ClusterRole {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 399;
+    pub const MSG: MsgId = 433;
 }
 
 impl Value for ClusterRole {
@@ -106,8 +106,9 @@ impl Value for ClusterRole {
 }
 
 impl Message for ClusterRole {
-    const MSG: MsgId = 399;
+    const MSG: MsgId = 433;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRole"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -152,7 +153,7 @@ pub struct ClusterRoleBinding {
 
 impl ClusterRoleBinding {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 400;
+    pub const MSG: MsgId = 434;
 }
 
 impl Value for ClusterRoleBinding {
@@ -167,8 +168,9 @@ impl Value for ClusterRoleBinding {
 }
 
 impl Message for ClusterRoleBinding {
-    const MSG: MsgId = 400;
+    const MSG: MsgId = 434;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRoleBinding"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -211,7 +213,7 @@ pub struct ClusterRoleBindingList {
 
 impl ClusterRoleBindingList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 401;
+    pub const MSG: MsgId = 435;
 }
 
 impl Value for ClusterRoleBindingList {
@@ -226,8 +228,9 @@ impl Value for ClusterRoleBindingList {
 }
 
 impl Message for ClusterRoleBindingList {
-    const MSG: MsgId = 401;
+    const MSG: MsgId = 435;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRoleBindingList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -268,7 +271,7 @@ pub struct ClusterRoleList {
 
 impl ClusterRoleList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 402;
+    pub const MSG: MsgId = 436;
 }
 
 impl Value for ClusterRoleList {
@@ -283,8 +286,9 @@ impl Value for ClusterRoleList {
 }
 
 impl Message for ClusterRoleList {
-    const MSG: MsgId = 402;
+    const MSG: MsgId = 436;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRoleList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -329,7 +333,7 @@ pub struct PolicyRule {
 
 impl PolicyRule {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 403;
+    pub const MSG: MsgId = 437;
 }
 
 impl Value for PolicyRule {
@@ -344,7 +348,7 @@ impl Value for PolicyRule {
 }
 
 impl Message for PolicyRule {
-    const MSG: MsgId = 403;
+    const MSG: MsgId = 437;
     const FIELD_COUNT: u8 = 5;
 
     #[inline]
@@ -390,7 +394,7 @@ pub struct Role {
 
 impl Role {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 404;
+    pub const MSG: MsgId = 438;
 }
 
 impl Value for Role {
@@ -405,8 +409,9 @@ impl Value for Role {
 }
 
 impl Message for Role {
-    const MSG: MsgId = 404;
+    const MSG: MsgId = 438;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Role"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -449,7 +454,7 @@ pub struct RoleBinding {
 
 impl RoleBinding {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 405;
+    pub const MSG: MsgId = 439;
 }
 
 impl Value for RoleBinding {
@@ -464,8 +469,9 @@ impl Value for RoleBinding {
 }
 
 impl Message for RoleBinding {
-    const MSG: MsgId = 405;
+    const MSG: MsgId = 439;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "RoleBinding"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -508,7 +514,7 @@ pub struct RoleBindingList {
 
 impl RoleBindingList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 406;
+    pub const MSG: MsgId = 440;
 }
 
 impl Value for RoleBindingList {
@@ -523,8 +529,9 @@ impl Value for RoleBindingList {
 }
 
 impl Message for RoleBindingList {
-    const MSG: MsgId = 406;
+    const MSG: MsgId = 440;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "RoleBindingList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -565,7 +572,7 @@ pub struct RoleList {
 
 impl RoleList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 407;
+    pub const MSG: MsgId = 441;
 }
 
 impl Value for RoleList {
@@ -580,8 +587,9 @@ impl Value for RoleList {
 }
 
 impl Message for RoleList {
-    const MSG: MsgId = 407;
+    const MSG: MsgId = 441;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "RoleList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -622,7 +630,7 @@ pub struct RoleRef {
 
 impl RoleRef {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 408;
+    pub const MSG: MsgId = 442;
 }
 
 impl Value for RoleRef {
@@ -637,7 +645,7 @@ impl Value for RoleRef {
 }
 
 impl Message for RoleRef {
-    const MSG: MsgId = 408;
+    const MSG: MsgId = 442;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -681,7 +689,7 @@ pub struct Subject {
 
 impl Subject {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 409;
+    pub const MSG: MsgId = 443;
 }
 
 impl Value for Subject {
@@ -696,7 +704,7 @@ impl Value for Subject {
 }
 
 impl Message for Subject {
-    const MSG: MsgId = 409;
+    const MSG: MsgId = 443;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -740,43 +748,43 @@ pub static NAMES: [u8; 401] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 12] = [
-    MessageDesc::new(0, 15, 0, 1, 0, 1, 0, 1, 0), // 398 AggregationRule
-    MessageDesc::new(35, 11, 1, 4, 1, 3, 2, 3, 1), // 399 ClusterRole
-    MessageDesc::new(74, 18, 5, 4, 4, 3, 6, 3, 1), // 400 ClusterRoleBinding
-    MessageDesc::new(107, 22, 9, 3, 7, 2, 10, 2, 1), // 401 ClusterRoleBindingList
-    MessageDesc::new(134, 15, 12, 3, 9, 2, 13, 2, 1), // 402 ClusterRoleList
-    MessageDesc::new(149, 10, 15, 5, 11, 5, 16, 5, 0), // 403 PolicyRule
-    MessageDesc::new(22, 4, 20, 3, 16, 2, 22, 2, 1), // 404 Role
-    MessageDesc::new(81, 11, 23, 4, 18, 3, 25, 3, 1), // 405 RoleBinding
-    MessageDesc::new(114, 15, 27, 3, 21, 2, 29, 2, 1), // 406 RoleBindingList
-    MessageDesc::new(141, 8, 30, 3, 23, 2, 32, 2, 1), // 407 RoleList
-    MessageDesc::new(210, 7, 33, 3, 25, 3, 35, 3, 4), // 408 RoleRef
-    MessageDesc::new(225, 7, 36, 4, 28, 4, 39, 4, 4), // 409 Subject
+    MessageDesc::new(0, 15, 0, 1, 0, 1, 0, 1, 0), // 432 AggregationRule
+    MessageDesc::new(35, 11, 1, 4, 1, 3, 2, 3, 1), // 433 ClusterRole
+    MessageDesc::new(74, 18, 5, 4, 4, 3, 6, 3, 1), // 434 ClusterRoleBinding
+    MessageDesc::new(107, 22, 9, 3, 7, 2, 10, 2, 1), // 435 ClusterRoleBindingList
+    MessageDesc::new(134, 15, 12, 3, 9, 2, 13, 2, 1), // 436 ClusterRoleList
+    MessageDesc::new(149, 10, 15, 5, 11, 5, 16, 5, 0), // 437 PolicyRule
+    MessageDesc::new(22, 4, 20, 3, 16, 2, 22, 2, 1), // 438 Role
+    MessageDesc::new(81, 11, 23, 4, 18, 3, 25, 3, 1), // 439 RoleBinding
+    MessageDesc::new(114, 15, 27, 3, 21, 2, 29, 2, 1), // 440 RoleBindingList
+    MessageDesc::new(141, 8, 30, 3, 23, 2, 32, 2, 1), // 441 RoleList
+    MessageDesc::new(210, 7, 33, 3, 25, 3, 35, 3, 4), // 442 RoleRef
+    MessageDesc::new(225, 7, 36, 4, 28, 4, 39, 4, 4), // 443 Subject
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
 #[rustfmt::skip]
 pub static FIELDS: [FieldDesc; 40] = [
     // AggregationRule
-    FieldDesc::new(1, 15, 20, Kind::Msg, Shape::List, 12, 33), // clusterRoleSelectors
+    FieldDesc::new(1, 15, 20, Kind::Msg, Shape::List, 13, 33), // clusterRoleSelectors
     // ClusterRole
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 54, 5, Kind::Msg, Shape::List, 403, 40), // rules
-    FieldDesc::new(3, 59, 15, Kind::Msg, Shape::Opt, 398, 33), // aggregationRule
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 54, 5, Kind::Msg, Shape::List, 437, 40), // rules
+    FieldDesc::new(3, 59, 15, Kind::Msg, Shape::Opt, 432, 33), // aggregationRule
     // ClusterRoleBinding
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 92, 8, Kind::Msg, Shape::List, 409, 33), // subjects
-    FieldDesc::new(3, 100, 7, Kind::Msg, Shape::Value, 408, 0), // roleRef
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 92, 8, Kind::Msg, Shape::List, 443, 33), // subjects
+    FieldDesc::new(3, 100, 7, Kind::Msg, Shape::Value, 442, 0), // roleRef
     // ClusterRoleBindingList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 400, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 434, 8), // items
     // ClusterRoleList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 399, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 433, 8), // items
     // PolicyRule
     FieldDesc::new(1, 159, 5, Kind::Str, Shape::List, NO_MSG, 8), // verbs
     FieldDesc::new(2, 164, 9, Kind::Str, Shape::List, NO_MSG, 33), // apiGroups
@@ -784,22 +792,22 @@ pub static FIELDS: [FieldDesc; 40] = [
     FieldDesc::new(4, 182, 13, Kind::Str, Shape::List, NO_MSG, 33), // resourceNames
     FieldDesc::new(5, 195, 15, Kind::Str, Shape::List, NO_MSG, 33), // nonResourceURLs
     // Role
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 54, 5, Kind::Msg, Shape::List, 403, 40), // rules
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 54, 5, Kind::Msg, Shape::List, 437, 40), // rules
     // RoleBinding
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 92, 8, Kind::Msg, Shape::List, 409, 33), // subjects
-    FieldDesc::new(3, 100, 7, Kind::Msg, Shape::Value, 408, 0), // roleRef
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 92, 8, Kind::Msg, Shape::List, 443, 33), // subjects
+    FieldDesc::new(3, 100, 7, Kind::Msg, Shape::Value, 442, 0), // roleRef
     // RoleBindingList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 405, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 439, 8), // items
     // RoleList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 404, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 46, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 129, 5, Kind::Msg, Shape::List, 438, 8), // items
     // RoleRef
     FieldDesc::new(1, 164, 8, Kind::Str, Shape::Value, NO_MSG, 32), // apiGroup
     FieldDesc::new(2, 217, 4, Kind::Str, Shape::Value, NO_MSG, 0), // kind
@@ -879,25 +887,25 @@ pub static NAME_LISTS: [NameRef; 0] = [
 #[rustfmt::skip]
 pub static SMP: [SmpMeta; 10] = [
     // AggregationRule.clusterRoleSelectors merge-key="" keys=[]
-    SmpMeta::new(398, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(432, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ClusterRole.rules merge-key="" keys=[]
-    SmpMeta::new(399, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(433, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ClusterRoleBinding.subjects merge-key="" keys=[]
-    SmpMeta::new(400, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(434, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // PolicyRule.verbs merge-key="" keys=[]
-    SmpMeta::new(403, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(437, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // PolicyRule.apiGroups merge-key="" keys=[]
-    SmpMeta::new(403, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(437, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // PolicyRule.resources merge-key="" keys=[]
-    SmpMeta::new(403, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(437, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // PolicyRule.resourceNames merge-key="" keys=[]
-    SmpMeta::new(403, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(437, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // PolicyRule.nonResourceURLs merge-key="" keys=[]
-    SmpMeta::new(403, 4, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(437, 4, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // Role.rules merge-key="" keys=[]
-    SmpMeta::new(404, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(438, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // RoleBinding.subjects merge-key="" keys=[]
-    SmpMeta::new(405, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(439, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
 ];
 
 /// Defaulting rules (`+default` markers and ported `SetDefaults_*`), sorted by
@@ -906,8 +914,8 @@ pub static SMP: [SmpMeta; 10] = [
 pub static DEFAULTS: [DefaultEntry; 3] = [
     // RoleRef.apiGroup = "rbac.authorization.k8s.io" (SetDefaults_ClusterRoleBinding)
     DefaultEntry {
-        msg: 408,
-        root: 400, // ClusterRoleBinding
+        msg: 442,
+        root: 434, // ClusterRoleBinding
         value: NameRef::new(241, 27),
         func: NameRef::new(268, 30),
         rule: NameRef::NONE,
@@ -919,8 +927,8 @@ pub static DEFAULTS: [DefaultEntry; 3] = [
     },
     // RoleRef.apiGroup = "rbac.authorization.k8s.io" (SetDefaults_RoleBinding)
     DefaultEntry {
-        msg: 408,
-        root: 405, // RoleBinding
+        msg: 442,
+        root: 439, // RoleBinding
         value: NameRef::new(241, 27),
         func: NameRef::new(298, 23),
         rule: NameRef::NONE,
@@ -932,7 +940,7 @@ pub static DEFAULTS: [DefaultEntry; 3] = [
     },
     // Subject.apiGroup [rbacSubject.apiGroupFromKind] (SetDefaults_Subject)
     DefaultEntry {
-        msg: 409,
+        msg: 443,
         root: NO_MSG,
         value: NameRef::NONE,
         func: NameRef::new(321, 19),
@@ -950,8 +958,8 @@ pub static DEFAULTS: [DefaultEntry; 3] = [
 pub static KINDS: [KindEntry; 4] = [
     // ClusterRoleBinding
     KindEntry {
-        msg: 400,
-        list_msg: 401,
+        msg: 434,
+        list_msg: 435,
         group: NameRef::new(242, 25),
         version: NameRef::new(368, 2),
         kind: NameRef::new(74, 18),
@@ -968,8 +976,8 @@ pub static KINDS: [KindEntry; 4] = [
     },
     // ClusterRole
     KindEntry {
-        msg: 399,
-        list_msg: 402,
+        msg: 433,
+        list_msg: 436,
         group: NameRef::new(242, 25),
         version: NameRef::new(368, 2),
         kind: NameRef::new(35, 11),
@@ -986,8 +994,8 @@ pub static KINDS: [KindEntry; 4] = [
     },
     // RoleBinding
     KindEntry {
-        msg: 405,
-        list_msg: 406,
+        msg: 439,
+        list_msg: 440,
         group: NameRef::new(242, 25),
         version: NameRef::new(368, 2),
         kind: NameRef::new(81, 11),
@@ -1004,8 +1012,8 @@ pub static KINDS: [KindEntry; 4] = [
     },
     // Role
     KindEntry {
-        msg: 404,
-        list_msg: 407,
+        msg: 438,
+        list_msg: 441,
         group: NameRef::new(242, 25),
         version: NameRef::new(368, 2),
         kind: NameRef::new(22, 4),

@@ -52,8 +52,8 @@
       "rust_path": "rk_api_autoscaling::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
-      "deps": ["rk-api-meta"],
-      "groups": ["autoscaling/v1"]
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["autoscaling/v1", "autoscaling/v2"]
     },
     {
       "name": "rk-api-coordination",
@@ -62,7 +62,7 @@
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
       "deps": ["rk-api-meta"],
-      "groups": ["coordination/v1"]
+      "groups": ["coordination/v1", "coordination/v1beta1", "coordination/v1alpha2"]
     },
     {
       "name": "rk-api-discovery",
@@ -108,6 +108,127 @@
       "wellknown_path": "rk_api_meta::wellknown",
       "deps": ["rk-api-meta"],
       "groups": ["rbac/v1"]
+    },
+    {
+      "name": "rk-api-scheduling",
+      "out_dir": "crates/rk-api-scheduling/src/generated",
+      "rust_path": "rk_api_scheduling::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["scheduling/v1", "scheduling/v1beta1", "scheduling/v1alpha3"]
+    },
+    {
+      "name": "rk-api-batch",
+      "out_dir": "crates/rk-api-batch/src/generated",
+      "rust_path": "rk_api_batch::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core", "rk-api-scheduling"],
+      "groups": ["batch/v1"]
+    },
+    {
+      "name": "rk-api-storage",
+      "out_dir": "crates/rk-api-storage/src/generated",
+      "rust_path": "rk_api_storage::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["storage/v1"]
+    },
+    {
+      "name": "rk-api-node",
+      "out_dir": "crates/rk-api-node/src/generated",
+      "rust_path": "rk_api_node::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["node/v1"]
+    },
+    {
+      "name": "rk-api-certificates",
+      "out_dir": "crates/rk-api-certificates/src/generated",
+      "rust_path": "rk_api_certificates::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["certificates/v1", "certificates/v1beta1"]
+    },
+    {
+      "name": "rk-api-admissionregistration",
+      "out_dir": "crates/rk-api-admissionregistration/src/generated",
+      "rust_path": "rk_api_admissionregistration::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": [
+        "admissionregistration/v1",
+        "admissionregistration/v1beta1",
+        "admissionregistration/v1alpha1"
+      ]
+    },
+    {
+      "name": "rk-api-flowcontrol",
+      "out_dir": "crates/rk-api-flowcontrol/src/generated",
+      "rust_path": "rk_api_flowcontrol::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["flowcontrol/v1"]
+    },
+    {
+      "name": "rk-api-internal",
+      "out_dir": "crates/rk-api-internal/src/generated",
+      "rust_path": "rk_api_internal::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["internal/v1alpha1"]
+    },
+    {
+      "name": "rk-api-lifecycle",
+      "out_dir": "crates/rk-api-lifecycle/src/generated",
+      "rust_path": "rk_api_lifecycle::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["lifecycle/v1alpha1"]
+    },
+    {
+      "name": "rk-api-resource",
+      "out_dir": "crates/rk-api-resource/src/generated",
+      "rust_path": "rk_api_resource::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["resource/v1", "resource/v1beta2", "resource/v1beta1", "resource/v1alpha3"]
+    },
+    {
+      "name": "rk-api-storagemigration",
+      "out_dir": "crates/rk-api-storagemigration/src/generated",
+      "rust_path": "rk_api_storagemigration::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["storagemigration/v1", "storagemigration/v1beta1"]
+    },
+    {
+      "name": "rk-api-apiextensions",
+      "out_dir": "crates/rk-api-apiextensions/src/generated",
+      "rust_path": "rk_api_apiextensions::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["apiextensions/v1"]
+    },
+    {
+      "name": "rk-api-apiregistration",
+      "out_dir": "crates/rk-api-apiregistration/src/generated",
+      "rust_path": "rk_api_apiregistration::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["apiregistration/v1"]
     }
   ]
 }

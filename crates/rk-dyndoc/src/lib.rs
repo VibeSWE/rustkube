@@ -262,6 +262,18 @@ impl DynDoc {
         self.root
     }
 
+    /// Re-points the document root at an existing node `id` (O(1), no copy).
+    ///
+    /// Lets builders allocate a whole tree bottom-up with the `alloc_*` API
+    /// and then adopt its top node as the root in place, instead of deep
+    /// cloning it into a fresh arena with [`Self::replace_node_with_subtree`].
+    /// The previous root node stays in the arena, unreachable.
+    pub fn set_root(&mut self, id: NodeId) -> Result<(), Error> {
+        self.check_node_id(id)?;
+        self.root = id;
+        Ok(())
+    }
+
     /// Returns a zero-copy [`ValueRef`] pointing at the document root.
     #[must_use]
     pub fn root_ref(&self) -> ValueRef<'_> {
@@ -1106,8 +1118,24 @@ mod tests {
     }
 
     #[test]
+    fn set_root_adopts_built_tree_without_copy() {
+        let mut doc = DynDoc::null();
+        let one = doc.alloc_int(1).expect("int");
+        let arr = doc.alloc_array(&[one]).expect("array");
+        let nodes = doc.node_count();
+        doc.set_root(arr).expect("set_root");
+        assert_eq!(doc.node_count(), nodes);
+        assert_eq!(doc.root(), arr);
+        assert_eq!(doc.to_canonical_json(), "[1]");
+        assert_eq!(doc.compact().to_canonical_json(), "[1]");
+        let bogus = NodeId(u32::try_from(nodes).expect("small"));
+        assert!(doc.set_root(bogus).is_err());
+        assert_eq!(doc.root(), arr);
+    }
+
+    #[test]
     fn duplicate_key_last_write_wins_and_reports() {
-        struct DupTracker(Vec<String>);
+        struct DupTracker(Vec<String>, Vec<(String, u32, u32)>);
         impl ParseGuide for DupTracker {
             fn enter_object_field(&mut self, _key: &str) -> FieldAction {
                 FieldAction::Keep
@@ -1118,8 +1146,11 @@ mod tests {
             fn on_duplicate_key(&mut self, key: &str) {
                 self.0.push(key.to_owned());
             }
+            fn on_duplicate_key_span(&mut self, key: &str, first: NodeId, kept: NodeId) {
+                self.1.push((key.to_owned(), first.index(), kept.index()));
+            }
         }
-        let mut tracker = DupTracker(Vec::new());
+        let mut tracker = DupTracker(Vec::new(), Vec::new());
         let doc = DynDoc::parse_with_guide(
             br#"{"a":1,"b":2,"a":3,"a":4}"#,
             ParseLimits::default(),
@@ -1128,6 +1159,9 @@ mod tests {
         .expect("parse");
         assert_eq!(doc.get_path("a").and_then(ValueRef::as_i64), Some(4));
         assert_eq!(tracker.0, vec!["a", "a"]);
+        // One span per duplicated key: first occurrence (node 1) and the
+        // retained last occurrence (node 4); `b` is not duplicated.
+        assert_eq!(tracker.1, vec![("a".to_owned(), 1, 4)]);
     }
 
     #[test]

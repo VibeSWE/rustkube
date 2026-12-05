@@ -1,0 +1,74 @@
+//! # `rk-authn` — Tier 1 Zero-Trust Kubernetes Authentication & Local PKI
+//!
+//! Implements Track 04 §2.2 on a single `ring` crypto stack (ADR-020, zero async,
+//! zero `rk-store-*`, `#![forbid(unsafe_code)]`):
+//!
+//! * [`ca`] — Self-signed ECDSA P-256 Cluster Root CA bootstrap, X.509 v3 server/client
+//!   leaf certificate issuance, and atomic `0o600` private key persistence (`zeroize::Zeroizing`).
+//! * [`kubeconfig`] — Stock `kubectl`-compatible admin kubeconfig (`CN=rustkube-admin`,
+//!   `O=system:masters`) generation, YAML parsing, and cryptographic verification.
+//! * [`x509`] — Hot-reloaded [`X509Authenticator`] backed by `rustls-webpki` (`ring`)
+//!   mapping `Subject CN` -> username and `Subject O` -> groups with strict `clientAuth` EKU
+//!   enforcement and automatic `system:authenticated` membership.
+//! * [`jwt`] — Bound ServiceAccount ES256 JWT issuance & verification, multi-key `kid`
+//!   rotation ([`SigningKeyRing`]), instant revocation via [`BoundObjectLookup`], and
+//!   Kubernetes `authentication.k8s.io/v1` `TokenRequest` / `TokenReview` handlers.
+//! * [`oidc`] — Upstream-compatible OIDC discovery (`/.well-known/openid-configuration`)
+//!   and JWKS (`/openid/v1/jwks`) documents.
+//! * [`chain`] — [`AuthenticatorChain`] composing X.509, ServiceAccount JWT, and
+//!   constant-time (`subtle::ConstantTimeEq`) [`BootstrapTokenAuthenticator`] with
+//!   **anonymous requests denied by default (HTTP 401)**.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
+pub mod ca;
+pub mod chain;
+pub mod clock;
+pub mod der;
+pub mod error;
+pub mod jwt;
+pub mod kubeconfig;
+pub mod oidc;
+pub mod x509;
+
+pub use ca::{
+    CaBootstrapConfig, ClusterCa, DEFAULT_CA_VALIDITY_SECS, DEFAULT_LEAF_VALIDITY_SECS,
+    DEFAULT_NOT_BEFORE_SKEW_SECS, LeafCertSpec, LeafKeyUsage, SignedCertificate,
+    write_public_file_atomic, write_secret_file_atomic,
+};
+pub use chain::{
+    AuthMethod, AuthOutcome, AuthRequest, AuthenticatorChain, BOOTSTRAP_EXTRA_GROUP_PREFIX,
+    BOOTSTRAP_USER_PREFIX, BootstrapToken, BootstrapTokenAuthenticator, GROUP_SYSTEM_BOOTSTRAPPERS,
+    parse_bearer_header,
+};
+pub use clock::{Clock, FixedClock, SystemClock};
+pub use der::{
+    ParsedCertificate, decode_pem_all, decode_pem_single_secret, encode_pem, encode_secret_pem,
+    parse_certificate,
+};
+pub use error::{AuthError, AuthErrorKind, AuthResult};
+pub use jwt::{
+    AllowAllBoundObjects, BoundObjectKind, BoundObjectLookup, BoundObjectRecord,
+    DEFAULT_DELETION_GRACE_PERIOD_SECS, DEFAULT_TOKEN_EXPIRATION_SECS, EXTRA_CREDENTIAL_ID,
+    EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID, InMemoryBoundObjectStore,
+    IssueTokenParams, IssuedToken, JwsAlgorithm, KubernetesClaims, MAX_TOKEN_EXPIRATION_SECS,
+    MIN_TOKEN_EXPIRATION_SECS, NodeRef, ObjectRef, ServiceAccountClaims,
+    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, VerificationKey, VerifiedToken,
+    identity_to_user_info,
+};
+pub use kubeconfig::{
+    AdminKubeconfig, AdminKubeconfigOptions, DEFAULT_ADMIN_CN, DEFAULT_CLUSTER_NAME,
+    DEFAULT_CONTEXT_NAME,
+};
+pub use oidc::{Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument};
+pub use x509::{CaBundle, X509Authenticator};

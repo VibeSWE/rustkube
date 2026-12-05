@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 
 from .engine import Res
-from .util import kill_process_group, register_child, unregister_child
+from .util import defer_signals, kill_process_group, register_child, unregister_child
 
 
 def _winsize(fd: int, rows: int, cols: int) -> None:
@@ -35,8 +35,15 @@ def pty_exec(ctx, args: list[str], size=(40, 120), resize_to=None, resize_after:
     cmd = ctx.kubectl(*ctx.expand(args), verbose=verbose)
     master, slave = pty.openpty()
     _winsize(slave, *size)
-    p = register_child(subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=subprocess.PIPE, env=ctx.env(env), cwd=ctx.work,
-                                        start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)))
+    try:
+        with defer_signals():
+            p = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=subprocess.PIPE, env=ctx.env(env), cwd=ctx.work,
+                                 start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+            register_child(p, pgid=p.pid)
+    except BaseException:
+        os.close(slave)
+        os.close(master)
+        raise
     os.close(slave)
     assert p.stderr is not None
     out, err = b"", b""
@@ -140,8 +147,10 @@ def local_get(port_var: str, path: str, n: int = 1, host: str = "127.0.0.1", tim
 def attach_roundtrip(ctx, args: list[str], send: str, expect: str, env=None, timeout: float = 30, verbose: bool = False) -> Res:
     """`kubectl attach -i`: wait until the stream is up (kubectl prints its prompt hint on
     stderr), then write `send` and wait for `expect` on stdout; stdin stays open throughout."""
-    p = register_child(subprocess.Popen(ctx.kubectl(*ctx.expand(args), verbose=verbose), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, env=ctx.env(env), cwd=ctx.work, start_new_session=True))
+    with defer_signals():
+        p = subprocess.Popen(ctx.kubectl(*ctx.expand(args), verbose=verbose), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=ctx.env(env), cwd=ctx.work, start_new_session=True)
+        register_child(p, pgid=p.pid)
     out, err = b"", b""
     sent = False
     deadline = time.monotonic() + timeout

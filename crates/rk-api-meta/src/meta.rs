@@ -167,7 +167,7 @@ impl ListMeta {
 /// Each kind gets `API_VERSION`, `KIND`, `PLURAL`, `NAMESPACED` and
 /// `type_meta()`; its list kind gets `API_VERSION`, `KIND` and `type_meta()`.
 /// The generated crates cross-check every invocation against their `KINDS`
-/// descriptor table in tests.
+/// descriptor table and the generated [`crate::schema::Message::GVK`] in tests.
 #[macro_export]
 macro_rules! impl_kinds {
     (
@@ -220,9 +220,15 @@ macro_rules! impl_kinds {
                 assert_eq!($tbl::name(e.kind), Some(stringify!($kind)));
                 assert_eq!(e.msg, <$kind>::MSG);
                 assert_eq!(e.flags & KIND_NAMESPACED != 0, <$kind>::NAMESPACED);
+                let gvk = <$kind as $crate::schema::Message>::GVK.expect(stringify!($kind));
+                assert_eq!(gvk.kind, stringify!($kind));
+                assert!(gvk.matches_api_version(<$kind>::API_VERSION), "{gvk:?}");
                 $(
                     assert_eq!(e.list_msg, <$list>::MSG);
                     assert_eq!($tbl::name(e.list_kind), Some(stringify!($list)));
+                    let gvk = <$list as $crate::schema::Message>::GVK.expect(stringify!($list));
+                    assert_eq!(gvk.kind, stringify!($list));
+                    assert!(gvk.matches_api_version(<$list>::API_VERSION), "{gvk:?}");
                 )?
             )*
             assert_eq!(rows, $tbl::KINDS.len());

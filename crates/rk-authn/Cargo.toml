@@ -1,0 +1,32 @@
+[package]
+name = "rk-authn"
+description = "Tier 1: zero-trust authentication (local CA bootstrap, admin kubeconfig, hot-reloaded x509 client-cert auth, bound ServiceAccount JWTs, TokenRequest/TokenReview, OIDC/JWKS, constant-time bootstrap tokens, default-deny anonymous)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1: zero `rk-store-*`, single `ring` crypto stack (ADR-020), zero async runtime.
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+rk-api-authentication = { workspace = true }
+rk-api-meta = { workspace = true }
+rk-client-api = { workspace = true }
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = "2.6"
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = "3.27"
+
+[lints]
+workspace = true

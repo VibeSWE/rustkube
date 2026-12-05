@@ -1,0 +1,1622 @@
+//! Schema-aware static CEL type checker, `oldSelf` transition-rule detector, and
+//! compile-time regex pre-compilation pass.
+
+use std::collections::BTreeMap;
+
+use crate::ast::{
+    BinaryOp, CompKind, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY, UnaryOp,
+};
+use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1, err_msg2};
+use crate::regex_nfa::NfaRegex;
+use crate::schema::{CelListType, CelType, ObjectSchema};
+
+/// Static compilation environment binding `self`, optional `oldSelf`, and extra variables.
+#[derive(Clone, Debug)]
+pub struct CompileEnv {
+    /// Schema type of `self`.
+    pub self_type: CelType,
+    /// Extra named variables available in the expression (e.g., `object`, `request`, `params`).
+    pub vars: BTreeMap<String, CelType>,
+    /// Packed flags: bit 0 = `allow_old_self`, bit 1 = `optional_old_self`.
+    flags: u8,
+}
+
+const ENV_ALLOW_OLD_SELF: u8 = 1 << 0;
+const ENV_OPTIONAL_OLD_SELF: u8 = 1 << 1;
+
+const _: () = assert!(core::mem::size_of::<CompileEnv>() <= 64);
+
+impl Default for CompileEnv {
+    fn default() -> Self {
+        Self::new(CelType::Dyn)
+    }
+}
+
+impl CompileEnv {
+    /// Creates a compile environment with `self: self_type` and `oldSelf` enabled
+    /// with the same schema type (matching Kubernetes CRD `x-kubernetes-validations`).
+    #[must_use]
+    pub fn new(self_type: CelType) -> Self {
+        Self {
+            self_type,
+            vars: BTreeMap::new(),
+            flags: ENV_ALLOW_OLD_SELF,
+        }
+    }
+
+    /// Disables `oldSelf` binding (e.g., for non-transition validation contexts).
+    #[must_use]
+    pub const fn without_old_self(mut self) -> Self {
+        self.flags &= !ENV_ALLOW_OLD_SELF;
+        self
+    }
+
+    /// Enables Kubernetes `optionalOldSelf: true`, typing `oldSelf` as `optional_type(self_type)`.
+    #[must_use]
+    pub const fn with_optional_old_self(mut self, optional: bool) -> Self {
+        if optional {
+            self.flags |= ENV_ALLOW_OLD_SELF | ENV_OPTIONAL_OLD_SELF;
+        } else {
+            self.flags &= !ENV_OPTIONAL_OLD_SELF;
+        }
+        self
+    }
+
+    /// Binds an additional variable in scope.
+    #[must_use]
+    pub fn with_var(mut self, name: impl Into<String>, ty: CelType) -> Self {
+        self.vars.insert(name.into(), ty);
+        self
+    }
+
+    /// Returns `true` if `oldSelf` is in scope.
+    #[must_use]
+    pub const fn allows_old_self(&self) -> bool {
+        (self.flags & ENV_ALLOW_OLD_SELF) != 0
+    }
+
+    /// Returns `true` if `oldSelf` is typed as `optional_type(self_type)`.
+    #[must_use]
+    pub const fn is_optional_old_self(&self) -> bool {
+        (self.flags & ENV_OPTIONAL_OLD_SELF) != 0
+    }
+
+    /// Deterministic fingerprint of this compile environment.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = crate::schema::FnvHasher::new();
+        h.byte(self.flags);
+        h.u64(self.self_type.fingerprint());
+        h.u64(self.vars.len() as u64);
+        for (k, v) in &self.vars {
+            h.str(k);
+            h.u64(v.fingerprint());
+        }
+        h.finish()
+    }
+}
+
+/// Output of the static type checking pass.
+pub(crate) struct TypeCheckResult {
+    /// Inferred [`CelType`] for every [`ExprId`] in `arena.nodes`.
+    pub(crate) node_types: Vec<CelType>,
+    /// Pre-compiled constant regexes indexed by `(call_expr_id, compiled_regex)`.
+    pub(crate) compiled_regexes: Vec<(ExprId, NfaRegex)>,
+    /// `true` if `oldSelf` is referenced anywhere in the expression.
+    pub(crate) uses_old_self: bool,
+    /// Inferred type of the root expression.
+    pub(crate) root_type: CelType,
+}
+
+/// Runs static type checking, closed-schema field checking, `oldSelf` detection,
+/// and constant regex pre-compilation over `arena`, enforcing `max_depth`.
+pub(crate) fn typecheck(
+    arena: &ExprArena,
+    env: &CompileEnv,
+    max_depth: usize,
+) -> Result<TypeCheckResult, CelError> {
+    let mut tc = TypeChecker {
+        arena,
+        env,
+        node_types: vec![CelType::Dyn; arena.nodes.len()],
+        compiled_regexes: Vec::new(),
+        scopes: Vec::new(),
+        uses_old_self: false,
+        depth: 0,
+        max_depth,
+    };
+    let root_type = tc.check(arena.root)?;
+    Ok(TypeCheckResult {
+        node_types: tc.node_types,
+        compiled_regexes: tc.compiled_regexes,
+        uses_old_self: tc.uses_old_self,
+        root_type,
+    })
+}
+
+/// Built-in type identifier names recognized in CEL (e.g., `type(x) == int`).
+pub(crate) fn is_builtin_type_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "int"
+            | "uint"
+            | "double"
+            | "bool"
+            | "string"
+            | "bytes"
+            | "list"
+            | "map"
+            | "null_type"
+            | "type"
+    )
+}
+
+/// Built-in namespace prefixes (`lists`, `sets`, `format`, `optional`, `regex`, `ip`).
+pub(crate) fn is_builtin_namespace(name: &str) -> bool {
+    matches!(
+        name,
+        "lists" | "sets" | "format" | "optional" | "regex" | "ip"
+    )
+}
+
+struct TypeChecker<'a> {
+    arena: &'a ExprArena,
+    env: &'a CompileEnv,
+    node_types: Vec<CelType>,
+    compiled_regexes: Vec<(ExprId, NfaRegex)>,
+    scopes: Vec<(u32, CelType)>,
+    uses_old_self: bool,
+    depth: usize,
+    max_depth: usize,
+}
+
+impl<'a> TypeChecker<'a> {
+    fn check(&mut self, id: ExprId) -> Result<CelType, CelError> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            self.depth -= 1;
+            return Err(err_depth_limit(self.max_depth));
+        }
+        let res = self.check_inner(id);
+        self.depth -= 1;
+        res
+    }
+
+    fn check_inner(&mut self, id: ExprId) -> Result<CelType, CelError> {
+        let Some(expr) = self.arena.node(id) else {
+            return Err(err_cold(CelErrorKind::RuntimeError, "invalid AST node id"));
+        };
+        let ty = match expr {
+            Expr::Null => CelType::Null,
+            Expr::Bool(_) => CelType::Bool,
+            Expr::Int(_) => CelType::Int,
+            Expr::Uint(_) => CelType::Uint,
+            Expr::Double(_) => CelType::Double,
+            Expr::StringLit(idx) => {
+                let len = self.arena.str_at(idx).chars().count() as u64;
+                CelType::string_bounded(len)
+            }
+            Expr::BytesLit(idx) => {
+                let len = self.arena.bytes_at(idx).len() as u64;
+                CelType::bytes_bounded(len)
+            }
+            Expr::Ident(idx) => self.check_ident(idx)?,
+            Expr::List { start, len } => self.check_list(start, len)?,
+            Expr::Map { start, len } => self.check_map(start, len)?,
+            Expr::Unary { op, operand } => self.check_unary(op, operand)?,
+            Expr::Binary { op, lhs, rhs } => self.check_binary(op, lhs, rhs)?,
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => self.check_ternary(cond, then_br, else_br)?,
+            Expr::Select {
+                operand,
+                field,
+                flags,
+            } => self.check_select(operand, field, flags)?,
+            Expr::Index {
+                operand,
+                index,
+                optional,
+            } => self.check_index(operand, index, optional)?,
+            Expr::Call {
+                target,
+                func,
+                args_start,
+                args_len,
+            } => self.check_call(id, target, func, args_start, args_len)?,
+            Expr::Comprehension {
+                iter_range,
+                iter_var,
+                kind,
+                filter,
+                body,
+            } => self.check_comprehension(iter_range, iter_var, kind, filter, body)?,
+        };
+        if let Some(slot) = self.node_types.get_mut(id.as_usize()) {
+            *slot = ty.clone();
+        }
+        Ok(ty)
+    }
+
+    fn check_ident(&mut self, idx: u32) -> Result<CelType, CelError> {
+        // Check innermost comprehension scope first.
+        for (var_idx, ty) in self.scopes.iter().rev() {
+            if *var_idx == idx {
+                return Ok(ty.clone());
+            }
+        }
+        let name = self.arena.str_at(idx);
+        if name == "self" {
+            return Ok(self.env.self_type.clone());
+        }
+        if name == "oldSelf" {
+            if !self.env.allows_old_self() {
+                return Err(err_msg1(
+                    CelErrorKind::UnknownIdentifier,
+                    "oldSelf is not available in this validation environment",
+                    name,
+                ));
+            }
+            self.uses_old_self = true;
+            if self.env.is_optional_old_self() {
+                return Ok(CelType::optional(self.env.self_type.clone()));
+            }
+            return Ok(self.env.self_type.clone());
+        }
+        if let Some(ty) = self.env.vars.get(name) {
+            return Ok(ty.clone());
+        }
+        if is_builtin_type_ident(name) {
+            return Ok(CelType::Type);
+        }
+        if is_builtin_namespace(name) {
+            return Ok(CelType::Dyn);
+        }
+        Err(err_msg1(
+            CelErrorKind::UnknownIdentifier,
+            "undeclared identifier",
+            name,
+        ))
+    }
+
+    fn check_list(&mut self, start: u32, len: u32) -> Result<CelType, CelError> {
+        let elems = self.arena.arg_slice(start, len);
+        let mut elem_ty: Option<CelType> = None;
+        for &e in elems {
+            let t = self.check(e)?;
+            elem_ty = Some(match elem_ty {
+                None => t,
+                Some(prev) => unify_types(&prev, &t),
+            });
+        }
+        Ok(CelType::list_bounded(
+            elem_ty.unwrap_or(CelType::Dyn),
+            u64::from(len),
+        ))
+    }
+
+    fn check_map(&mut self, start: u32, len: u32) -> Result<CelType, CelError> {
+        let entries = self.arena.map_slice(start, len);
+        let mut key_ty: Option<CelType> = None;
+        let mut val_ty: Option<CelType> = None;
+        for entry in entries {
+            let kt = self.check(entry.key)?;
+            if !matches!(
+                kt,
+                CelType::String { .. }
+                    | CelType::Int
+                    | CelType::Uint
+                    | CelType::Bool
+                    | CelType::Dyn
+            ) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "map keys must be string, int, uint, or bool",
+                ));
+            }
+            let vt = self.check(entry.value)?;
+            key_ty = Some(match key_ty {
+                None => kt,
+                Some(prev) => unify_types(&prev, &kt),
+            });
+            val_ty = Some(match val_ty {
+                None => vt,
+                Some(prev) => unify_types(&prev, &vt),
+            });
+        }
+        Ok(CelType::map_bounded(
+            key_ty.unwrap_or(CelType::Dyn),
+            val_ty.unwrap_or(CelType::Dyn),
+            u64::from(len),
+        ))
+    }
+
+    fn check_unary(&mut self, op: UnaryOp, operand: ExprId) -> Result<CelType, CelError> {
+        let t = self.check(operand)?;
+        match op {
+            UnaryOp::Not => {
+                if !matches!(t, CelType::Bool | CelType::Dyn) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "operator '!' requires bool operand",
+                    ));
+                }
+                Ok(CelType::Bool)
+            }
+            UnaryOp::Neg => match t {
+                CelType::Int | CelType::IntOrString => Ok(CelType::Int),
+                CelType::Double => Ok(CelType::Double),
+                CelType::Dyn => Ok(CelType::Dyn),
+                _ => Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "unary '-' requires int or double operand",
+                )),
+            },
+        }
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Result<CelType, CelError> {
+        let lt = self.check(lhs)?;
+        let rt = self.check(rhs)?;
+        match op {
+            BinaryOp::Or | BinaryOp::And => {
+                if !matches!(lt, CelType::Bool | CelType::Dyn)
+                    || !matches!(rt, CelType::Bool | CelType::Dyn)
+                {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "logical operators '&&' and '||' require bool operands",
+                    ));
+                }
+                Ok(CelType::Bool)
+            }
+            BinaryOp::Eq | BinaryOp::Ne => Ok(CelType::Bool),
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                check_ordered_pair(&lt, &rt)?;
+                Ok(CelType::Bool)
+            }
+            BinaryOp::In => match &rt {
+                CelType::List(_) | CelType::Map(_) | CelType::Object(_) | CelType::Dyn => {
+                    Ok(CelType::Bool)
+                }
+                _ => Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "'in' operator requires list, map, or object on right-hand side",
+                )),
+            },
+            BinaryOp::Add => check_add(&lt, &rt),
+            BinaryOp::Sub => check_sub(&lt, &rt),
+            BinaryOp::Mul | BinaryOp::Div => check_mul_div(&lt, &rt),
+            BinaryOp::Rem => check_rem(&lt, &rt),
+        }
+    }
+
+    fn check_ternary(
+        &mut self,
+        cond: ExprId,
+        then_br: ExprId,
+        else_br: ExprId,
+    ) -> Result<CelType, CelError> {
+        let ct = self.check(cond)?;
+        if !matches!(ct, CelType::Bool | CelType::Dyn) {
+            return Err(err_cold(
+                CelErrorKind::TypeError,
+                "ternary condition must be bool",
+            ));
+        }
+        let tt = self.check(then_br)?;
+        let et = self.check(else_br)?;
+        Ok(unify_types(&tt, &et))
+    }
+
+    fn check_select(
+        &mut self,
+        operand: ExprId,
+        field_idx: u32,
+        flags: u8,
+    ) -> Result<CelType, CelError> {
+        let target_ty = self.check(operand)?;
+        let field = self.arena.str_at(field_idx);
+        let test_only = (flags & SELECT_TEST_ONLY) != 0;
+        let optional = (flags & SELECT_OPTIONAL) != 0;
+
+        // CEL optional chaining: once a receiver is `Optional<T>`, subsequent `.field`
+        // (whether `.?field` or `.field`) unwraps `T` and yields `Optional<FieldType>`.
+        let base_ty = match &target_ty {
+            CelType::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
+
+        let resolved = match base_ty {
+            CelType::Object(obj) => resolve_object_field_type(obj, field)?,
+            CelType::Map(ms) => {
+                if !matches!(ms.key, CelType::String { .. } | CelType::Dyn) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "field selection on map requires string key type",
+                    ));
+                }
+                ms.value.clone()
+            }
+            CelType::Dyn => CelType::Dyn,
+            _ => {
+                return Err(err_msg2(
+                    CelErrorKind::TypeError,
+                    "cannot select field '",
+                    field,
+                    "' on non-object value",
+                ));
+            }
+        };
+
+        if test_only {
+            Ok(CelType::Bool)
+        } else if optional || matches!(target_ty, CelType::Optional(_)) {
+            Ok(CelType::optional(resolved))
+        } else {
+            Ok(resolved)
+        }
+    }
+
+    fn check_index(
+        &mut self,
+        operand: ExprId,
+        index: ExprId,
+        optional: bool,
+    ) -> Result<CelType, CelError> {
+        let target_ty = self.check(operand)?;
+        let idx_ty = self.check(index)?;
+        // CEL optional chaining: propagate `Optional<T>` through subsequent `[index]`.
+        let base_ty = match &target_ty {
+            CelType::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
+
+        let elem = match base_ty {
+            CelType::List(ls) => {
+                if !matches!(idx_ty, CelType::Int | CelType::Uint | CelType::Dyn) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "list index must be int or uint",
+                    ));
+                }
+                ls.elem.clone()
+            }
+            CelType::Map(ms) => {
+                if !ms.key.is_assignable_from(&idx_ty) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "map index type does not match map key type",
+                    ));
+                }
+                ms.value.clone()
+            }
+            CelType::Object(obj) => {
+                if !matches!(idx_ty, CelType::String { .. } | CelType::Dyn) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "object index must be string",
+                    ));
+                }
+                if let Some(Expr::StringLit(s_idx)) = self.arena.node(index) {
+                    let key = self.arena.str_at(s_idx);
+                    resolve_object_field_type(obj, key)?
+                } else if let Some(ap) = obj.additional_properties() {
+                    if let Some(keys) = self
+                        .arena
+                        .collect_reachable_string_literals(index, self.max_depth)
+                    {
+                        let mut unified: Option<CelType> = None;
+                        for key in keys {
+                            let ft = resolve_object_field_type(obj, key)?;
+                            unified = Some(match unified {
+                                None => ft,
+                                Some(prev) => unify_types(&prev, &ft),
+                            });
+                        }
+                        unified.unwrap_or_else(|| ap.clone())
+                    } else {
+                        let mut unified = ap.clone();
+                        for (_name, field_ty) in obj.fields() {
+                            unified = unify_types(&unified, field_ty);
+                        }
+                        if obj.is_embedded_resource() {
+                            for k in ["apiVersion", "kind", "metadata"] {
+                                if obj.field(k).is_none() {
+                                    if let Some(ft) = ObjectSchema::embedded_resource_field_ref(k) {
+                                        unified = unify_types(&unified, ft);
+                                    }
+                                }
+                            }
+                        }
+                        unified
+                    }
+                } else {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "cannot index closed object schema with computed key",
+                    ));
+                }
+            }
+            CelType::Dyn => CelType::Dyn,
+            _ => {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "indexing is only supported on list, map, or object",
+                ));
+            }
+        };
+
+        if optional || matches!(target_ty, CelType::Optional(_)) {
+            Ok(CelType::optional(elem))
+        } else {
+            Ok(elem)
+        }
+    }
+
+    fn check_comprehension(
+        &mut self,
+        iter_range: ExprId,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<CelType, CelError> {
+        let range_ty = self.check(iter_range)?;
+        let (var_ty, max_items) = match &range_ty {
+            CelType::List(ls) => (ls.elem.clone(), ls.max_items),
+            CelType::Map(ms) => (ms.key.clone(), ms.max_properties),
+            CelType::Object(obj) => (
+                CelType::string(),
+                obj.max_properties().unwrap_or(crate::schema::UNBOUNDED),
+            ),
+            CelType::Dyn => (CelType::Dyn, crate::schema::UNBOUNDED),
+            _ => {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "comprehension target must be a list, map, or object",
+                ));
+            }
+        };
+
+        self.scopes.push((iter_var, var_ty.clone()));
+        let res = (|| {
+            if filter.is_present() {
+                let ft = self.check(filter)?;
+                if !matches!(ft, CelType::Bool | CelType::Dyn) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "comprehension filter predicate must return bool",
+                    ));
+                }
+            }
+            let bt = self.check(body)?;
+            match kind {
+                CompKind::All | CompKind::Exists | CompKind::ExistsOne => {
+                    if !matches!(bt, CelType::Bool | CelType::Dyn) {
+                        return Err(err_cold(
+                            CelErrorKind::TypeError,
+                            "predicate comprehension must return bool",
+                        ));
+                    }
+                    Ok(CelType::Bool)
+                }
+                CompKind::Filter => {
+                    if !matches!(bt, CelType::Bool | CelType::Dyn) {
+                        return Err(err_cold(
+                            CelErrorKind::TypeError,
+                            "filter() predicate must return bool",
+                        ));
+                    }
+                    Ok(CelType::list_bounded(var_ty, max_items))
+                }
+                CompKind::Map | CompKind::MapFilter => Ok(CelType::list_bounded(bt, max_items)),
+            }
+        })();
+        self.scopes.pop();
+        res
+    }
+
+    fn check_call(
+        &mut self,
+        call_id: ExprId,
+        target: ExprId,
+        func_idx: u32,
+        args_start: u32,
+        args_len: u32,
+    ) -> Result<CelType, CelError> {
+        let func = self.arena.str_at(func_idx);
+        let arg_ids = self.arena.arg_slice(args_start, args_len);
+
+        // Namespace-qualified calls: `lists.*`, `sets.*`, `format.*`, `optional.*`, `regex.*`, `ip.*`
+        if target.is_present() {
+            if let Some(Expr::Ident(ns_idx)) = self.arena.node(target) {
+                let ns = self.arena.str_at(ns_idx);
+                if is_builtin_namespace(ns) && !self.is_local_or_env_var(ns_idx, ns) {
+                    let arg_types = self.check_arg_types(arg_ids)?;
+                    return self.check_namespaced_call(call_id, ns, func, arg_ids, &arg_types);
+                }
+            }
+            let recv_ty = self.check(target)?;
+            let arg_types = self.check_arg_types(arg_ids)?;
+            return self.check_method_call(call_id, &recv_ty, func, arg_ids, &arg_types);
+        }
+
+        let arg_types = self.check_arg_types(arg_ids)?;
+        self.check_global_call(call_id, func, arg_ids, &arg_types)
+    }
+
+    fn is_local_or_env_var(&self, idx: u32, name: &str) -> bool {
+        if self.scopes.iter().any(|(v, _)| *v == idx) {
+            return true;
+        }
+        self.env.vars.contains_key(name)
+    }
+
+    fn check_arg_types(&mut self, arg_ids: &[ExprId]) -> Result<Vec<CelType>, CelError> {
+        let mut out = Vec::with_capacity(arg_ids.len());
+        for &id in arg_ids {
+            out.push(self.check(id)?);
+        }
+        Ok(out)
+    }
+
+    fn precompile_regex_if_literal(
+        &mut self,
+        call_id: ExprId,
+        pat_expr: ExprId,
+    ) -> Result<(), CelError> {
+        if let Some(Expr::StringLit(s_idx)) = self.arena.node(pat_expr) {
+            let pattern = self.arena.str_at(s_idx);
+            let compiled = NfaRegex::compile(pattern)?;
+            self.compiled_regexes.push((call_id, compiled));
+        }
+        Ok(())
+    }
+
+    fn check_namespaced_call(
+        &mut self,
+        call_id: ExprId,
+        ns: &str,
+        func: &str,
+        arg_ids: &[ExprId],
+        args: &[CelType],
+    ) -> Result<CelType, CelError> {
+        match (ns, func) {
+            ("lists", "range") => {
+                require_arity(func, args.len(), 1)?;
+                require_int(args.first(), "lists.range")?;
+                Ok(CelType::list(CelType::Int))
+            }
+            ("sets", "contains" | "equivalent" | "intersects") => {
+                require_arity(func, args.len(), 2)?;
+                require_list_or_dyn(args.first(), func)?;
+                require_list_or_dyn(args.get(1), func)?;
+                Ok(CelType::Bool)
+            }
+            (
+                "format",
+                "dns1123Label" | "dns1123Subdomain" | "dns1035Label" | "qualifiedName"
+                | "labelValue" | "uuid" | "uri" | "date" | "datetime",
+            ) => {
+                if args.is_empty() {
+                    Ok(CelType::Format)
+                } else if args.len() == 1 {
+                    require_string(args.first(), func)?;
+                    Ok(CelType::Bool)
+                } else {
+                    Err(err_msg1(
+                        CelErrorKind::TypeError,
+                        "invalid arity for format validator",
+                        func,
+                    ))
+                }
+            }
+            ("format", "named") => {
+                require_arity(func, args.len(), 1)?;
+                require_string(args.first(), "format.named")?;
+                Ok(CelType::optional(CelType::Format))
+            }
+            ("optional", "of" | "ofNonZeroValue") => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::optional(
+                    args.first().cloned().unwrap_or(CelType::Dyn),
+                ))
+            }
+            ("optional", "none") => {
+                require_arity(func, args.len(), 0)?;
+                Ok(CelType::optional(CelType::Dyn))
+            }
+            ("regex", "extract") => {
+                require_arity(func, args.len(), 2)?;
+                require_string(args.first(), "regex.extract")?;
+                require_string(args.get(1), "regex.extract")?;
+                if let Some(&pat_id) = arg_ids.get(1) {
+                    self.precompile_regex_if_literal(call_id, pat_id)?;
+                }
+                Ok(CelType::optional(CelType::string()))
+            }
+            ("regex", "extractAll") => {
+                require_arity(func, args.len(), 2)?;
+                require_string(args.first(), "regex.extractAll")?;
+                require_string(args.get(1), "regex.extractAll")?;
+                if let Some(&pat_id) = arg_ids.get(1) {
+                    self.precompile_regex_if_literal(call_id, pat_id)?;
+                }
+                Ok(CelType::list(CelType::string()))
+            }
+            ("regex", "replace") => {
+                if args.len() != 3 && args.len() != 4 {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "regex.replace expects 3 or 4 arguments",
+                    ));
+                }
+                require_string(args.first(), "regex.replace")?;
+                require_string(args.get(1), "regex.replace")?;
+                require_string(args.get(2), "regex.replace")?;
+                if args.len() == 4 {
+                    require_int(args.get(3), "regex.replace")?;
+                }
+                if let Some(&pat_id) = arg_ids.get(1) {
+                    self.precompile_regex_if_literal(call_id, pat_id)?;
+                }
+                Ok(CelType::string())
+            }
+            ("ip", "isCanonical") => {
+                require_arity(func, args.len(), 1)?;
+                require_string(args.first(), "ip.isCanonical")?;
+                Ok(CelType::Bool)
+            }
+            _ => Err(err_msg2(
+                CelErrorKind::UnknownIdentifier,
+                "unknown function ",
+                ns,
+                func,
+            )),
+        }
+    }
+
+    fn check_global_call(
+        &mut self,
+        call_id: ExprId,
+        func: &str,
+        arg_ids: &[ExprId],
+        args: &[CelType],
+    ) -> Result<CelType, CelError> {
+        match func {
+            "size" => {
+                require_arity(func, args.len(), 1)?;
+                match args.first() {
+                    Some(
+                        CelType::String { .. }
+                        | CelType::Bytes { .. }
+                        | CelType::List(_)
+                        | CelType::Map(_)
+                        | CelType::Object(_)
+                        | CelType::IntOrString
+                        | CelType::Dyn,
+                    ) => Ok(CelType::Int),
+                    _ => Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "size() requires string, bytes, list, map, or object",
+                    )),
+                }
+            }
+            "matches" => {
+                require_arity(func, args.len(), 2)?;
+                require_string(args.first(), "matches")?;
+                require_string(args.get(1), "matches")?;
+                if let Some(&pat_id) = arg_ids.get(1) {
+                    self.precompile_regex_if_literal(call_id, pat_id)?;
+                }
+                Ok(CelType::Bool)
+            }
+            "int" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::Int)
+            }
+            "uint" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::Uint)
+            }
+            "double" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::Double)
+            }
+            "string" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::string())
+            }
+            "bytes" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::bytes())
+            }
+            "bool" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::Bool)
+            }
+            "duration" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::Duration)
+            }
+            "timestamp" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::Timestamp)
+            }
+            "type" => {
+                require_arity(func, args.len(), 1)?;
+                Ok(CelType::Type)
+            }
+            "quantity" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(args.first(), "quantity")?;
+                Ok(CelType::Quantity)
+            }
+            "isQuantity" | "isURL" | "isIP" | "isCIDR" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(args.first(), func)?;
+                Ok(CelType::Bool)
+            }
+            "url" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(args.first(), "url")?;
+                Ok(CelType::Url)
+            }
+            "ip" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(args.first(), "ip")?;
+                Ok(CelType::Ip)
+            }
+            "cidr" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(args.first(), "cidr")?;
+                Ok(CelType::Cidr)
+            }
+            _ => Err(err_msg1(
+                CelErrorKind::UnknownIdentifier,
+                "unknown function",
+                func,
+            )),
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        call_id: ExprId,
+        recv: &CelType,
+        func: &str,
+        arg_ids: &[ExprId],
+        args: &[CelType],
+    ) -> Result<CelType, CelError> {
+        if func == "size" {
+            require_arity(func, args.len(), 0)?;
+            return Ok(CelType::Int);
+        }
+        if let Some(res) = self.try_check_string_method(call_id, recv, func, arg_ids, args)? {
+            return Ok(res);
+        }
+        if let Some(res) = try_check_k8s_ext_method(recv, func, args)? {
+            return Ok(res);
+        }
+        if let Some(res) = try_check_list_optional_time_method(recv, func, args)? {
+            return Ok(res);
+        }
+        Err(err_msg1(
+            CelErrorKind::UnknownIdentifier,
+            "unknown method",
+            func,
+        ))
+    }
+
+    fn try_check_string_method(
+        &mut self,
+        call_id: ExprId,
+        recv: &CelType,
+        func: &str,
+        arg_ids: &[ExprId],
+        args: &[CelType],
+    ) -> Result<Option<CelType>, CelError> {
+        let ty = match func {
+            "startsWith" | "endsWith" | "contains" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(Some(recv), func)?;
+                require_string(args.first(), func)?;
+                CelType::Bool
+            }
+            "matches" | "find" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(Some(recv), func)?;
+                require_string(args.first(), func)?;
+                if let Some(&pat_id) = arg_ids.first() {
+                    self.precompile_regex_if_literal(call_id, pat_id)?;
+                }
+                if func == "matches" {
+                    CelType::Bool
+                } else {
+                    CelType::string()
+                }
+            }
+            "lowerAscii" | "upperAscii" | "trim" => {
+                require_arity(func, args.len(), 0)?;
+                require_string(Some(recv), func)?;
+                recv.clone()
+            }
+            "split" | "findAll" => {
+                require_arity_range(func, args.len(), 1, 2)?;
+                require_string(Some(recv), func)?;
+                require_string(args.first(), func)?;
+                if args.len() == 2 {
+                    require_int(args.get(1), func)?;
+                }
+                if func == "findAll" {
+                    if let Some(&pat_id) = arg_ids.first() {
+                        self.precompile_regex_if_literal(call_id, pat_id)?;
+                    }
+                }
+                CelType::list(CelType::string())
+            }
+            "replace" => {
+                require_arity_range(func, args.len(), 2, 3)?;
+                require_string(Some(recv), "replace")?;
+                require_string(args.first(), "replace")?;
+                require_string(args.get(1), "replace")?;
+                if args.len() == 3 {
+                    require_int(args.get(2), "replace")?;
+                }
+                CelType::string()
+            }
+            "indexOf" | "lastIndexOf" => {
+                if matches!(recv, CelType::List(_)) {
+                    require_arity(func, args.len(), 1)?;
+                } else {
+                    require_arity_range(func, args.len(), 1, 2)?;
+                    require_string(Some(recv), func)?;
+                }
+                CelType::Int
+            }
+            "substring" => {
+                require_arity_range(func, args.len(), 1, 2)?;
+                require_string(Some(recv), "substring")?;
+                require_int(args.first(), "substring")?;
+                if args.len() == 2 {
+                    require_int(args.get(1), "substring")?;
+                }
+                CelType::string()
+            }
+            "charAt" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(Some(recv), "charAt")?;
+                require_int(args.first(), "charAt")?;
+                CelType::string_bounded(1)
+            }
+            "format" => {
+                require_arity(func, args.len(), 1)?;
+                require_string(Some(recv), "format")?;
+                require_list_or_dyn(args.first(), "format")?;
+                CelType::string()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(ty))
+    }
+}
+
+fn try_check_k8s_ext_method(
+    recv: &CelType,
+    func: &str,
+    args: &[CelType],
+) -> Result<Option<CelType>, CelError> {
+    if let Some(ty) = try_check_quantity_url_method(recv, func, args)? {
+        return Ok(Some(ty));
+    }
+    try_check_ip_cidr_format_method(recv, func, args)
+}
+
+fn try_check_quantity_url_method(
+    recv: &CelType,
+    func: &str,
+    args: &[CelType],
+) -> Result<Option<CelType>, CelError> {
+    let ty = match func {
+        "isGreaterThan" | "isLessThan" => {
+            require_arity(func, args.len(), 1)?;
+            require_quantity(Some(recv), func)?;
+            require_quantity(args.first(), func)?;
+            CelType::Bool
+        }
+        "compareTo" => {
+            require_arity(func, args.len(), 1)?;
+            require_quantity(Some(recv), func)?;
+            require_quantity(args.first(), func)?;
+            CelType::Int
+        }
+        "add" | "sub" => {
+            require_arity(func, args.len(), 1)?;
+            require_quantity(Some(recv), func)?;
+            if !matches!(
+                args.first(),
+                Some(CelType::Quantity | CelType::Int | CelType::Dyn)
+            ) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "quantity add/sub requires quantity or int argument",
+                ));
+            }
+            CelType::Quantity
+        }
+        "asInteger" | "sign" => {
+            require_arity(func, args.len(), 0)?;
+            require_quantity(Some(recv), func)?;
+            CelType::Int
+        }
+        "asApproximateFloat" => {
+            require_arity(func, args.len(), 0)?;
+            require_quantity(Some(recv), func)?;
+            CelType::Double
+        }
+        "isInteger" => {
+            require_arity(func, args.len(), 0)?;
+            require_quantity(Some(recv), func)?;
+            CelType::Bool
+        }
+        "getScheme" | "getHost" | "getHostname" | "getPort" | "getEscapedPath" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Url | CelType::Dyn) {
+                return Err(err_msg1(
+                    CelErrorKind::TypeError,
+                    "method requires URL receiver",
+                    func,
+                ));
+            }
+            CelType::string()
+        }
+        "getQuery" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Url | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "getQuery requires URL receiver",
+                ));
+            }
+            CelType::map(CelType::string(), CelType::list(CelType::string()))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ty))
+}
+
+fn try_check_ip_cidr_format_method(
+    recv: &CelType,
+    func: &str,
+    args: &[CelType],
+) -> Result<Option<CelType>, CelError> {
+    let ty = match func {
+        "family" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Ip | CelType::Cidr | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "family() requires IP or CIDR receiver",
+                ));
+            }
+            CelType::Int
+        }
+        "isUnspecified"
+        | "isLoopback"
+        | "isLinkLocalMulticast"
+        | "isLinkLocalUnicast"
+        | "isGlobalUnicast" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Ip | CelType::Dyn) {
+                return Err(err_msg1(
+                    CelErrorKind::TypeError,
+                    "method requires IP receiver",
+                    func,
+                ));
+            }
+            CelType::Bool
+        }
+        "isCanonical" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Ip | CelType::Cidr | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "isCanonical() requires IP or CIDR receiver",
+                ));
+            }
+            CelType::Bool
+        }
+        "containsIP" => {
+            require_arity(func, args.len(), 1)?;
+            if !matches!(recv, CelType::Cidr | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "containsIP requires CIDR receiver",
+                ));
+            }
+            if !matches!(
+                args.first(),
+                Some(CelType::Ip | CelType::String { .. } | CelType::Dyn)
+            ) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "containsIP requires IP or string argument",
+                ));
+            }
+            CelType::Bool
+        }
+        "containsCIDR" => {
+            require_arity(func, args.len(), 1)?;
+            if !matches!(recv, CelType::Cidr | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "containsCIDR requires CIDR receiver",
+                ));
+            }
+            if !matches!(
+                args.first(),
+                Some(CelType::Cidr | CelType::String { .. } | CelType::Dyn)
+            ) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "containsCIDR requires CIDR or string argument",
+                ));
+            }
+            CelType::Bool
+        }
+        "prefixLength" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Cidr | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "prefixLength requires CIDR receiver",
+                ));
+            }
+            CelType::Int
+        }
+        "ip" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Cidr | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "cidr.ip() requires CIDR receiver",
+                ));
+            }
+            CelType::Ip
+        }
+        "masked" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Cidr | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "cidr.masked() requires CIDR receiver",
+                ));
+            }
+            CelType::Cidr
+        }
+        "validate" => {
+            require_arity(func, args.len(), 1)?;
+            if !matches!(recv, CelType::Format | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "validate() requires Format receiver",
+                ));
+            }
+            require_string(args.first(), "validate")?;
+            CelType::optional(CelType::list(CelType::string()))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ty))
+}
+
+fn try_check_optional_method(
+    recv: &CelType,
+    func: &str,
+    args: &[CelType],
+) -> Result<Option<CelType>, CelError> {
+    let ty = match func {
+        "hasValue" => {
+            require_arity(func, args.len(), 0)?;
+            CelType::Bool
+        }
+        "value" => {
+            require_arity(func, args.len(), 0)?;
+            match recv {
+                CelType::Optional(inner) => inner.as_ref().clone(),
+                CelType::Dyn => CelType::Dyn,
+                _ => {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "value() requires optional",
+                    ));
+                }
+            }
+        }
+        "orValue" => {
+            require_arity(func, args.len(), 1)?;
+            let default_ty = args.first().cloned().unwrap_or(CelType::Dyn);
+            match recv {
+                CelType::Optional(inner) => unify_types(inner, &default_ty),
+                CelType::Dyn => CelType::Dyn,
+                _ => {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "orValue() requires optional",
+                    ));
+                }
+            }
+        }
+        "or" => {
+            require_arity(func, args.len(), 1)?;
+            let other_ty = args.first().cloned().unwrap_or(CelType::Dyn);
+            match recv {
+                CelType::Optional(_) => match &other_ty {
+                    CelType::Optional(_) | CelType::Dyn => unify_types(recv, &other_ty),
+                    _ => {
+                        return Err(err_cold(
+                            CelErrorKind::TypeError,
+                            "or() argument must be optional",
+                        ));
+                    }
+                },
+                CelType::Dyn => CelType::Dyn,
+                _ => {
+                    return Err(err_cold(CelErrorKind::TypeError, "or() requires optional"));
+                }
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ty))
+}
+
+fn try_check_list_optional_time_method(
+    recv: &CelType,
+    func: &str,
+    args: &[CelType],
+) -> Result<Option<CelType>, CelError> {
+    if let Some(ty) = try_check_optional_method(recv, func, args)? {
+        return Ok(Some(ty));
+    }
+    let ty = match func {
+        "join" => {
+            require_arity_range(func, args.len(), 0, 1)?;
+            require_list_or_dyn(Some(recv), "join")?;
+            if args.len() == 1 {
+                require_string(args.first(), "join")?;
+            }
+            CelType::string()
+        }
+        "isSorted" => {
+            require_arity(func, args.len(), 0)?;
+            require_list_or_dyn(Some(recv), "isSorted")?;
+            CelType::Bool
+        }
+        "min" | "max" | "sum" => {
+            require_arity(func, args.len(), 0)?;
+            require_list_or_dyn(Some(recv), func)?;
+            match recv {
+                CelType::List(ls) => ls.elem.clone(),
+                _ => CelType::Dyn,
+            }
+        }
+        "distinct" | "reverse" => {
+            require_arity(func, args.len(), 0)?;
+            require_list_or_dyn(Some(recv), func)?;
+            recv.clone()
+        }
+        "flatten" => {
+            require_arity_range(func, args.len(), 0, 1)?;
+            require_list_or_dyn(Some(recv), "flatten")?;
+            if args.len() == 1 {
+                require_int(args.first(), "flatten")?;
+            }
+            CelType::list(CelType::Dyn)
+        }
+        "slice" => {
+            require_arity(func, args.len(), 2)?;
+            require_list_or_dyn(Some(recv), "slice")?;
+            require_int(args.first(), "slice")?;
+            require_int(args.get(1), "slice")?;
+            recv.clone()
+        }
+        "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds" => {
+            if matches!(recv, CelType::Duration) {
+                require_arity(func, args.len(), 0)?;
+            } else {
+                require_arity_range(func, args.len(), 0, 1)?;
+                if !matches!(recv, CelType::Timestamp | CelType::Dyn) {
+                    return Err(err_msg1(
+                        CelErrorKind::TypeError,
+                        "requires duration or timestamp",
+                        func,
+                    ));
+                }
+                if args.len() == 1 {
+                    require_string(args.first(), func)?;
+                }
+            }
+            CelType::Int
+        }
+        "getFullYear" | "getMonth" | "getDayOfMonth" | "getDayOfWeek" | "getDayOfYear"
+        | "getDate" => {
+            require_arity_range(func, args.len(), 0, 1)?;
+            if !matches!(recv, CelType::Timestamp | CelType::Dyn) {
+                return Err(err_msg1(
+                    CelErrorKind::TypeError,
+                    "requires timestamp",
+                    func,
+                ));
+            }
+            if args.len() == 1 {
+                require_string(args.first(), func)?;
+            }
+            CelType::Int
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ty))
+}
+
+fn unify_types(a: &CelType, b: &CelType) -> CelType {
+    if a == b {
+        return a.clone();
+    }
+    match (a, b) {
+        (CelType::String { max_length: la }, CelType::String { max_length: lb }) => {
+            CelType::String {
+                max_length: (*la).max(*lb),
+            }
+        }
+        (CelType::Bytes { max_length: la }, CelType::Bytes { max_length: lb }) => CelType::Bytes {
+            max_length: (*la).max(*lb),
+        },
+        (CelType::Null, other) | (other, CelType::Null) => other.clone(),
+        (CelType::Optional(ia), CelType::Optional(ib)) => CelType::optional(unify_types(ia, ib)),
+        (CelType::Map(ma), CelType::Map(mb)) => CelType::map_bounded(
+            unify_types(&ma.key, &mb.key),
+            unify_types(&ma.value, &mb.value),
+            ma.max_properties.max(mb.max_properties),
+        ),
+        _ => CelType::Dyn,
+    }
+}
+
+fn check_ordered_pair(a: &CelType, b: &CelType) -> Result<(), CelError> {
+    if matches!(a, CelType::Dyn) || matches!(b, CelType::Dyn) {
+        return Ok(());
+    }
+    if a.is_numeric_or_dyn() && b.is_numeric_or_dyn() {
+        return Ok(());
+    }
+    let ok = matches!(
+        (a, b),
+        (CelType::String { .. }, CelType::String { .. })
+            | (CelType::String { .. }, CelType::IntOrString)
+            | (CelType::IntOrString, CelType::String { .. })
+            | (CelType::Bytes { .. }, CelType::Bytes { .. })
+            | (CelType::Bool, CelType::Bool)
+            | (CelType::Duration, CelType::Duration)
+            | (CelType::Timestamp, CelType::Timestamp)
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(err_cold(
+            CelErrorKind::TypeError,
+            "operands are not comparable with ordering operator",
+        ))
+    }
+}
+
+fn check_add(a: &CelType, b: &CelType) -> Result<CelType, CelError> {
+    if matches!(a, CelType::Dyn) || matches!(b, CelType::Dyn) {
+        return Ok(CelType::Dyn);
+    }
+    match (a, b) {
+        (CelType::Int, CelType::Int) => Ok(CelType::Int),
+        (CelType::Uint, CelType::Uint) => Ok(CelType::Uint),
+        (CelType::Double, CelType::Double) => Ok(CelType::Double),
+        (CelType::String { max_length: la }, CelType::String { max_length: lb }) => {
+            Ok(CelType::String {
+                max_length: la.saturating_add(*lb),
+            })
+        }
+        (CelType::Bytes { max_length: la }, CelType::Bytes { max_length: lb }) => {
+            Ok(CelType::Bytes {
+                max_length: la.saturating_add(*lb),
+            })
+        }
+        (CelType::List(la), CelType::List(lb)) => {
+            let elem = if la.max_items == 0 {
+                lb.elem.clone()
+            } else if lb.max_items == 0 {
+                la.elem.clone()
+            } else {
+                unify_types(&la.elem, &lb.elem)
+            };
+            let max_items = la.max_items.saturating_add(lb.max_items);
+            if la.list_type == CelListType::Map && !la.map_keys().is_empty() {
+                Ok(CelType::list_map(elem, la.map_keys().to_vec(), max_items))
+            } else if lb.list_type == CelListType::Map && !lb.map_keys().is_empty() {
+                Ok(CelType::list_map(elem, lb.map_keys().to_vec(), max_items))
+            } else if la.list_type != CelListType::Atomic {
+                Ok(CelType::list_with_type(elem, la.list_type, max_items))
+            } else if lb.list_type != CelListType::Atomic {
+                Ok(CelType::list_with_type(elem, lb.list_type, max_items))
+            } else {
+                Ok(CelType::list_bounded(elem, max_items))
+            }
+        }
+        (CelType::Duration, CelType::Duration) => Ok(CelType::Duration),
+        (CelType::Timestamp, CelType::Duration) | (CelType::Duration, CelType::Timestamp) => {
+            Ok(CelType::Timestamp)
+        }
+        (CelType::IntOrString, CelType::Int) | (CelType::Int, CelType::IntOrString) => {
+            Ok(CelType::Int)
+        }
+        (CelType::IntOrString, CelType::String { .. })
+        | (CelType::String { .. }, CelType::IntOrString) => Ok(CelType::string()),
+        (CelType::IntOrString, CelType::IntOrString) => Ok(CelType::Dyn),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "incompatible operand types for '+'",
+        )),
+    }
+}
+
+fn check_sub(a: &CelType, b: &CelType) -> Result<CelType, CelError> {
+    if matches!(a, CelType::Dyn) || matches!(b, CelType::Dyn) {
+        return Ok(CelType::Dyn);
+    }
+    match (a, b) {
+        (CelType::Int | CelType::IntOrString, CelType::Int | CelType::IntOrString) => {
+            Ok(CelType::Int)
+        }
+        (CelType::Uint, CelType::Uint) => Ok(CelType::Uint),
+        (CelType::Double, CelType::Double) => Ok(CelType::Double),
+        (CelType::Duration, CelType::Duration) | (CelType::Timestamp, CelType::Timestamp) => {
+            Ok(CelType::Duration)
+        }
+        (CelType::Timestamp, CelType::Duration) => Ok(CelType::Timestamp),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "incompatible operand types for '-'",
+        )),
+    }
+}
+
+fn check_mul_div(a: &CelType, b: &CelType) -> Result<CelType, CelError> {
+    if matches!(a, CelType::Dyn) || matches!(b, CelType::Dyn) {
+        return Ok(CelType::Dyn);
+    }
+    match (a, b) {
+        (CelType::Int | CelType::IntOrString, CelType::Int | CelType::IntOrString) => {
+            Ok(CelType::Int)
+        }
+        (CelType::Uint, CelType::Uint) => Ok(CelType::Uint),
+        (CelType::Double, CelType::Double) => Ok(CelType::Double),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "incompatible operand types for '*' or '/'",
+        )),
+    }
+}
+
+fn check_rem(a: &CelType, b: &CelType) -> Result<CelType, CelError> {
+    if matches!(a, CelType::Dyn) || matches!(b, CelType::Dyn) {
+        return Ok(CelType::Dyn);
+    }
+    match (a, b) {
+        (CelType::Int | CelType::IntOrString, CelType::Int | CelType::IntOrString) => {
+            Ok(CelType::Int)
+        }
+        (CelType::Uint, CelType::Uint) => Ok(CelType::Uint),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "operator '%' requires int or uint operands",
+        )),
+    }
+}
+
+/// Resolves a field on an [`ObjectSchema`] per Kubernetes CRD CEL visibility rules:
+/// 1. Explicitly declared properties (with CEL escaping support such as `x__dash__prop`).
+/// 2. Standard embedded-resource fields (`apiVersion`, `kind`, `metadata.{name,generateName}`)
+///    when `x-kubernetes-embedded-resource: true`.
+/// 3. `additionalProperties` if declared.
+///
+/// Unknown fields on `x-kubernetes-preserve-unknown-fields: true` or embedded resources
+/// are NOT exposed.
+fn resolve_object_field_type(obj: &ObjectSchema, field: &str) -> Result<CelType, CelError> {
+    if let Some((_, ft)) = obj.lookup_cel_field(field) {
+        return Ok(ft.clone());
+    }
+    if obj.is_embedded_resource() {
+        if let Some((_, ft)) = ObjectSchema::embedded_resource_field(field) {
+            return Ok(ft);
+        }
+    }
+    if let Some(ap) = obj.additional_properties() {
+        return Ok(ap.clone());
+    }
+    Err(err_msg1(
+        CelErrorKind::UnknownField,
+        "undefined field on closed object schema",
+        field,
+    ))
+}
+
+fn require_arity(func: &str, got: usize, expected: usize) -> Result<(), CelError> {
+    if got != expected {
+        return Err(err_msg1(
+            CelErrorKind::TypeError,
+            "wrong argument count for",
+            func,
+        ));
+    }
+    Ok(())
+}
+
+fn require_arity_range(func: &str, got: usize, min: usize, max: usize) -> Result<(), CelError> {
+    if got < min || got > max {
+        return Err(err_msg1(
+            CelErrorKind::TypeError,
+            "wrong argument count for",
+            func,
+        ));
+    }
+    Ok(())
+}
+
+fn require_string(ty: Option<&CelType>, func: &str) -> Result<(), CelError> {
+    match ty {
+        Some(CelType::String { .. } | CelType::Dyn | CelType::IntOrString) => Ok(()),
+        _ => Err(err_msg1(
+            CelErrorKind::TypeError,
+            "expected string argument for",
+            func,
+        )),
+    }
+}
+
+fn require_int(ty: Option<&CelType>, func: &str) -> Result<(), CelError> {
+    match ty {
+        Some(CelType::Int | CelType::Dyn | CelType::IntOrString) => Ok(()),
+        _ => Err(err_msg1(
+            CelErrorKind::TypeError,
+            "expected int argument for",
+            func,
+        )),
+    }
+}
+
+fn require_list_or_dyn(ty: Option<&CelType>, func: &str) -> Result<(), CelError> {
+    match ty {
+        Some(CelType::List(_) | CelType::Dyn) => Ok(()),
+        _ => Err(err_msg1(
+            CelErrorKind::TypeError,
+            "expected list argument for",
+            func,
+        )),
+    }
+}
+
+fn require_quantity(ty: Option<&CelType>, func: &str) -> Result<(), CelError> {
+    match ty {
+        Some(CelType::Quantity | CelType::Dyn) => Ok(()),
+        _ => Err(err_msg1(
+            CelErrorKind::TypeError,
+            "expected quantity argument for",
+            func,
+        )),
+    }
+}

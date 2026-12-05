@@ -42,7 +42,7 @@ pub use self::error::{Error, ErrorKind};
 pub use self::intstr::IntOrString;
 pub use self::micro_time::MicroTime;
 pub use self::quantity::{Format, Quantity, QuantityError};
-pub use self::raw::{Any, FieldsV1, RawExtension};
+pub use self::raw::{Any, FieldsV1, Json, RawExtension, scan_raw_field};
 pub use self::time::{GO_ZERO_TIME_SECS, Time};
 
 use crate::generated::schema::{Kind, Value, ValueVisitor, ValueVisitorMut, WellKnown};
@@ -68,6 +68,30 @@ pub fn is_valid_json(raw: &[u8]) -> bool {
 #[must_use]
 pub fn is_valid_json_utf8(raw: &[u8]) -> bool {
     core::str::from_utf8(raw).is_ok() && json::valid(raw)
+}
+
+/// Appends `s` as a JSON string exactly like Go's HTML-safe `encoding/json`
+/// (`\u003c`, `\u003e`, `\u0026`, `\u2028`, `\u2029`, short escapes for
+/// `\b \f \n \r \t`, `\u00XX` for other control bytes). Shared with the
+/// descriptor-driven codecs (`rk-wire`) so every string on the wire is escaped
+/// by the single differential-tested implementation.
+pub fn write_json_string(s: &str, out: &mut Vec<u8>) {
+    json::write_str(s, out);
+}
+
+/// Appends `f` exactly like Go `encoding/json` formats a `float64` (shortest
+/// round-trip digits, `e` notation below `1e-6` / from `1e21`, Go's
+/// `e+21` / `e-7` exponent spelling and tie-to-even digit choice).
+pub fn write_json_float(f: f64, out: &mut Vec<u8>) {
+    json::write_go_float(f, out);
+}
+
+/// Decodes the JSON string token starting at `b[start] == b'"'` into `out`
+/// with Go's replacement rules (each invalid UTF-8 byte and each unpaired
+/// surrogate becomes U+FFFD; raw control characters are rejected); returns
+/// the index just past the closing quote.
+pub fn decode_json_string(b: &[u8], start: usize, out: &mut String) -> Result<usize, Error> {
+    json::decode_str(b, start, out)
 }
 
 /// The wire codec every well-known type implements (see the module docs for
@@ -210,6 +234,7 @@ well_known!(
     IntOrString => fallible,
     FieldsV1 => fallible,
     RawExtension => fallible,
+    Json => fallible,
     Any => infallible,
 );
 

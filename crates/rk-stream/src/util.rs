@@ -39,7 +39,8 @@ where
 
 /// Like [`join2`], except that an error from `a` does not cancel `b`: `b` is driven to
 /// completion first (e.g. so a writer can flush the Close frame a failing reader queued
-/// for it), then `a`'s error is returned. An error from `b` still wins at once.
+/// for it), then `a`'s error is returned. An error from `b` still wins at once — unless
+/// `a` already failed, in which case `a`'s error (the root cause) is reported.
 pub(crate) async fn join2_drain<A, B>(a: A, b: B) -> Result<()>
 where
     A: Future<Output = Result<()>>,
@@ -58,8 +59,10 @@ where
         }
         if !b_done {
             if let Poll::Ready(res) = b.as_mut().poll(cx) {
-                res?;
                 b_done = true;
+                if let Err(err) = res {
+                    return Poll::Ready(Err(a_err.take().unwrap_or(err)));
+                }
             }
         }
         if a_done && b_done {

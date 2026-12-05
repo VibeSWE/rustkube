@@ -25,6 +25,8 @@ pub enum ErrorKind {
     /// CBOR payload (`FieldsV1` / `RawExtension`) upstream's decoder rejects,
     /// or (detail prefixed `unsupported CBOR`) one RustKube does not transcode.
     Cbor,
+    /// Canonical decoded value exceeded the caller's byte budget.
+    BudgetExceeded,
 }
 
 /// A well-known codec failure: one 8-byte pointer, so `Result<T, Error>` stays

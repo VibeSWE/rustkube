@@ -1,0 +1,23 @@
+[package]
+name = "rk-informer"
+description = "Tier 1: zero-copy SharedInformer hub with secondary indexes, resync, KEP-3157 WatchList, 410 Gone relist recovery, has_synced, and bounded memory over RkClient + rk-meta-soa."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1: zero `rk-store-*`, zero HTTP/TLS crates (`cargo xtask dep-lint`).
+[dependencies]
+rk-api-meta.workspace = true
+rk-client-api.workspace = true
+rk-meta-soa.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+proptest.workspace = true
+rk-client-api = { workspace = true, features = ["testutil"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

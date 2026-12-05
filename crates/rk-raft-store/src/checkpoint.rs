@@ -1,0 +1,1070 @@
+//! Atomic CRC32C checkpoints: format, [`CheckpointStore`] seam, the real
+//! [`DirCheckpointStore`] and recovery selection.
+//!
+//! ```text
+//!  "RKCK" | version u16 | flags u16 | term u64 | applied_index u64 | current_rev u64
+//!         | compacted_rev u64 | entry_count u64
+//!         | entry_count × (key, value, create_rev u64, mod_rev u64, version u64)
+//!         | crc32c u32                      (bytes = len u32, raw; little-endian)
+//! ```
+//!
+//! Entries are in strictly ascending key order (the snapshot's order); the decoder
+//! enforces it, so a checkpoint can never smuggle in a duplicate key.
+//!
+//! **Publication protocol** ([`DirCheckpointStore::publish`]): write
+//! `checkpoint-<index>.tmp` → `sync_all` → `rename` to `checkpoint-<index>.chk` →
+//! `fsync(dir)`. A crash leaves either no `.chk` or a complete one; leftover `.tmp`
+//! files are never read and are swept on open (only once the caller holds the store's
+//! exclusive lock, see [`DirCheckpointStore::open_with`]). A crash between the
+//! `rename` and the `fsync(dir)` can leave a `.chk` that is visible but not yet durable,
+//! so every open re-`fsync`s the directory ([`CheckpointStore::sync`]) **before** any
+//! discovered checkpoint becomes the WAL recovery floor. Reads are bounded by
+//! [`crate::RaftConfig::max_checkpoint_bytes`] (checked against the file length before a
+//! byte is read), so a huge corrupt or sparse file is skipped without exhausting memory.
+//! A `.chk` that fails its CRC (bit rot, a
+//! filesystem that broke the protocol) is skipped by [`load_latest`], which falls back
+//! to the next-newest valid checkpoint — the store retains
+//! [`crate::RaftConfig::retain_checkpoints`] of them and never lets the WAL recycle a
+//! record any retained checkpoint still needs.
+//!
+//! **Floor invariant:** every checkpoint file on disk has an index `>=` the WAL
+//! compaction floor. An open passes the WAL the minimum over all of them (capped at the
+//! restored one) and prunes corrupt and out-of-window ones only after the WAL accepted;
+//! a checkpoint job folds any removal that failed into the floor it advances to. So
+//! whichever checkpoints a later open selects — even after the newest rots — the WAL
+//! still holds every record above them.
+
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{AtFlags, Dir, Mode, OFlags};
+
+use rk_mvcc_cacher::MAX_KEY_VERSION;
+use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
+use rk_wal::crc32c;
+
+use crate::codec::{CodecError, Reader, put_bytes, put_u64};
+use crate::error::{ErrorKind, Result, codec_err, io_err};
+
+/// Checkpoint magic.
+pub const CHECKPOINT_MAGIC: [u8; 4] = *b"RKCK";
+/// Legacy v1 checkpoint format version (predated [`crate::NEVER_COMPACTED`]: an empty
+/// store's checkpoint recorded `compacted_rev == INITIAL_REVISION` even when never
+/// compacted).
+pub const CHECKPOINT_VERSION_V1: u16 = 1;
+/// Current v2 checkpoint format version: stores `compacted_rev = NEVER_COMPACTED (0)`
+/// when never compacted, preserving an explicit `Compact(INITIAL_REVISION)` verbatim.
+pub const CHECKPOINT_VERSION_V2: u16 = 2;
+/// Current checkpoint format version written by [`encode_checkpoint`].
+pub const CHECKPOINT_VERSION: u16 = CHECKPOINT_VERSION_V2;
+/// Fixed header length.
+pub const CHECKPOINT_HEADER_LEN: usize = 48;
+/// Smallest encoded entry (two empty byte fields + three `u64`s).
+const MIN_ENTRY_LEN: usize = 4 + 4 + 24;
+/// Default bound on one checkpoint file ([`crate::RaftConfig::max_checkpoint_bytes`]).
+pub const DEFAULT_MAX_CHECKPOINT_BYTES: u64 = 8 << 30;
+
+/// Checkpoint header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointMeta {
+    /// Term of the last applied entry.
+    pub term: u64,
+    /// Last log index whose effects the checkpoint contains.
+    pub applied_index: u64,
+    /// Head revision of the checkpointed keyspace.
+    pub current_rev: Revision,
+    /// Explicit (replicated) compaction floor at `applied_index`.
+    pub compacted_rev: Revision,
+}
+
+/// A decoded, verified checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Header.
+    pub meta: CheckpointMeta,
+    /// Live keyspace in ascending key order.
+    pub entries: Vec<KvEntry>,
+}
+
+const _: () = assert!(core::mem::size_of::<CheckpointMeta>() <= 32);
+const _: () = assert!(core::mem::size_of::<Checkpoint>() <= 64);
+
+/// The header revision predicate [`decode_checkpoint`] enforces — a head revision that
+/// fits the fixed-width revision space (`<= MAX_REVISION`) and a compaction floor at or
+/// below it. Exported so streaming verifiers (`rk-raft-store-snapshot`'s restore
+/// preflight) accept **exactly** the checkpoints the store's own decoder accepts (Astra
+/// 6.2 R4 P2-6): one predicate, never two copies that could drift apart.
+#[inline]
+#[must_use]
+pub const fn checkpoint_revisions_valid(current_rev: Revision, compacted_rev: Revision) -> bool {
+    current_rev.is_fixed_width() && compacted_rev.get() <= current_rev.get()
+}
+
+/// The per-entry predicate [`decode_checkpoint`] enforces against the checkpoint head
+/// `current_rev`: `INITIAL_REVISION < create_rev <= mod_rev <= current_rev` and exactly
+/// the versions a write can commit (`1..=rk_mvcc_cacher::MAX_KEY_VERSION`) — every
+/// committed entry checkpoints and restores, nothing else decodes. Shared with streaming
+/// verifiers like [`checkpoint_revisions_valid`].
+#[inline]
+#[must_use]
+pub const fn checkpoint_entry_valid(
+    create_rev: Revision,
+    mod_rev: Revision,
+    version: u64,
+    current_rev: Revision,
+) -> bool {
+    create_rev.get() > INITIAL_REVISION
+        && create_rev.get() <= mod_rev.get()
+        && mod_rev.get() <= current_rev.get()
+        && version >= 1
+        && version <= MAX_KEY_VERSION
+}
+
+/// Appends the encoded checkpoint of `entries` (ascending key order) to `out`.
+pub fn encode_checkpoint(
+    meta: &CheckpointMeta,
+    entries: &mut dyn Iterator<Item = &KvEntry>,
+    out: &mut Vec<u8>,
+) -> core::result::Result<(), CodecError> {
+    let start = out.len();
+    out.extend_from_slice(&CHECKPOINT_MAGIC);
+    out.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    put_u64(out, meta.term);
+    put_u64(out, meta.applied_index);
+    put_u64(out, meta.current_rev.get());
+    put_u64(out, meta.compacted_rev.get());
+    let count_at = out.len();
+    put_u64(out, 0);
+    let mut count: u64 = 0;
+    for e in entries {
+        if let Err(err) = put_bytes(out, &e.key).and_then(|()| put_bytes(out, &e.value)) {
+            out.truncate(start);
+            return Err(err);
+        }
+        put_u64(out, e.create_rev.get());
+        put_u64(out, e.mod_rev.get());
+        put_u64(out, e.version);
+        count = count.saturating_add(1);
+    }
+    if let Some(slot) = out.get_mut(count_at..count_at + 8) {
+        slot.copy_from_slice(&count.to_le_bytes());
+    }
+    let crc = crc32c(out.get(start..).unwrap_or_default());
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// Decodes and fully verifies a checkpoint (CRC, header, ascending keys, revision
+/// sanity, exact entry count, no trailing bytes). Never panics.
+pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecError> {
+    let mut r = Reader::checked(buf)?;
+    if r.take(4)? != CHECKPOINT_MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let version = r.u16()?;
+    if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
+        return Err(CodecError::BadVersion(version));
+    }
+    if r.u16()? != 0 {
+        return Err(CodecError::Invalid("unknown checkpoint flags"));
+    }
+    let term = r.u64()?;
+    let applied_index = r.u64()?;
+    let current_rev = Revision(r.u64()?);
+    let raw_compacted_rev = Revision(r.u64()?);
+    if !checkpoint_revisions_valid(current_rev, raw_compacted_rev) {
+        return Err(CodecError::Invalid("checkpoint revisions"));
+    }
+    // Legacy v1 checkpoints predated `NEVER_COMPACTED` (`0`) and recorded
+    // `compacted_rev == INITIAL_REVISION` on an empty store even when no `Compact`
+    // was ever committed. Normalize that legacy marker to `NEVER_COMPACTED`, while v2
+    // checkpoints preserve an explicit `Compact(INITIAL_REVISION)` verbatim.
+    let compacted_rev = if version == CHECKPOINT_VERSION_V1
+        && current_rev.get() == INITIAL_REVISION
+        && raw_compacted_rev.get() == INITIAL_REVISION
+    {
+        crate::NEVER_COMPACTED
+    } else {
+        raw_compacted_rev
+    };
+    let meta = CheckpointMeta {
+        term,
+        applied_index,
+        current_rev,
+        compacted_rev,
+    };
+    let count = usize::try_from(r.u64()?)
+        .ok()
+        .ok_or(CodecError::Truncated)?;
+    let mut entries: Vec<KvEntry> = Vec::with_capacity(count.min(r.remaining() / MIN_ENTRY_LEN));
+    for _ in 0..count {
+        let e = KvEntry {
+            key: r.bytes()?,
+            value: r.bytes()?,
+            create_rev: Revision(r.u64()?),
+            mod_rev: Revision(r.u64()?),
+            version: r.u64()?,
+        };
+        if !checkpoint_entry_valid(e.create_rev, e.mod_rev, e.version, meta.current_rev) {
+            return Err(CodecError::Invalid("checkpoint entry revisions"));
+        }
+        if entries.last().is_some_and(|p| p.key >= e.key) {
+            return Err(CodecError::Invalid(
+                "checkpoint keys not strictly ascending",
+            ));
+        }
+        entries.push(e);
+    }
+    r.finish()?;
+    Ok(Checkpoint { meta, entries })
+}
+
+/// Where checkpoints live. Implementations must make [`Self::publish`] **atomic and
+/// durable**: after `Ok`, a power cut never loses the checkpoint; after an error or a
+/// crash mid-call, [`Self::list`] shows either nothing new or the complete checkpoint.
+///
+/// **Binding:** [`crate::RaftCore::open`] binds the handle it recovered from to its own
+/// instance ([`Self::bind`]); a [`crate::CheckpointJob`] refuses
+/// ([`crate::ErrorKind::ForeignCheckpoint`]) to publish through any handle not bound to
+/// the core that began it, so a job of core A can never publish into B's store and mint
+/// a token A would accept. Implementations just remember the last owner they were given
+/// (`0` = unbound; a fresh or cloned handle is unbound).
+pub trait CheckpointStore {
+    /// Binds this handle to the [`crate::RaftCore`] instance `owner` (replacing any
+    /// earlier binding).
+    fn bind(&mut self, owner: u64);
+    /// The instance this handle is bound to (`0` = unbound).
+    fn bound_owner(&self) -> u64;
+    /// Indexes of every published checkpoint (any order; never partial ones).
+    fn list(&mut self) -> io::Result<Vec<u64>>;
+    /// Raw bytes of the checkpoint at `index`, failing (`InvalidData`) **without
+    /// reading it into memory** when it is longer than `max_len` bytes.
+    fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>>;
+    /// Atomically and durably publish `bytes` as the checkpoint at `index` (replacing one
+    /// already there). A failure after the file may have become visible is reported as an
+    /// [`AmbiguousPublish`] ([`is_ambiguous_publish`]); any other error means nothing
+    /// became visible.
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()>;
+    /// Durably remove the checkpoint at `index` (absent is not an error).
+    fn remove(&mut self, index: u64) -> io::Result<()>;
+    /// Makes every entry [`Self::list`] reports durable (e.g. `fsync(dir)` after a crash
+    /// between a `rename` and its directory `fsync`). Recovery calls it before trusting
+    /// any listed checkpoint as the WAL floor. Default: nothing to do.
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
+    fn bind(&mut self, owner: u64) {
+        (**self).bind(owner);
+    }
+    fn bound_owner(&self) -> u64 {
+        (**self).bound_owner()
+    }
+    fn list(&mut self) -> io::Result<Vec<u64>> {
+        (**self).list()
+    }
+    fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
+        (**self).read(index, max_len)
+    }
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+        (**self).publish(index, bytes)
+    }
+    fn remove(&mut self, index: u64) -> io::Result<()> {
+        (**self).remove(index)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        (**self).sync()
+    }
+}
+
+/// Payload of the `io::Error` a [`CheckpointStore::publish`] returns when it failed
+/// **after** the new file may already have become visible under its final name (the
+/// `rename` succeeded, the directory `fsync` failed): unlike a failure before the
+/// `rename`, the published bytes may be what the next open recovers. Callers that rely
+/// on "failed ⇒ not published" (an installed HA snapshot whose WAL reset marker must
+/// follow it) must treat it as fatal ([`is_ambiguous_publish`]).
+#[derive(Debug)]
+pub struct AmbiguousPublish(pub io::Error);
+
+impl core::fmt::Display for AmbiguousPublish {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "publish failed after the file became visible: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AmbiguousPublish {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Wraps a post-`rename` publish failure as an [`AmbiguousPublish`] (same `kind`).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn ambiguous_publish(cause: io::Error) -> io::Error {
+    io::Error::new(cause.kind(), AmbiguousPublish(cause))
+}
+
+/// `true` when a [`CheckpointStore::publish`] error may have left the file visible.
+#[must_use]
+pub fn is_ambiguous_publish(e: &io::Error) -> bool {
+    matches!(e.get_ref(), Some(inner) if inner.is::<AmbiguousPublish>())
+}
+
+/// The `InvalidData` error of a checkpoint longer than the configured bound.
+#[cold]
+#[inline(never)]
+pub(crate) fn too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "checkpoint exceeds max_checkpoint_bytes",
+    )
+}
+
+/// Volatile in-memory checkpoint store (unit tests; never durable).
+#[derive(Debug, Default)]
+pub struct MemCheckpointStore {
+    files: std::collections::BTreeMap<u64, Vec<u8>>,
+    owner: u64,
+}
+
+impl Clone for MemCheckpointStore {
+    /// A copy is a different store: it starts unbound.
+    fn clone(&self) -> Self {
+        MemCheckpointStore {
+            files: self.files.clone(),
+            owner: 0,
+        }
+    }
+}
+
+impl MemCheckpointStore {
+    /// Mutable raw bytes of a checkpoint (corruption tests).
+    pub fn bytes_mut(&mut self, index: u64) -> Option<&mut Vec<u8>> {
+        self.files.get_mut(&index)
+    }
+}
+
+impl CheckpointStore for MemCheckpointStore {
+    fn bind(&mut self, owner: u64) {
+        self.owner = owner;
+    }
+    fn bound_owner(&self) -> u64 {
+        self.owner
+    }
+    fn list(&mut self) -> io::Result<Vec<u64>> {
+        Ok(self.files.keys().copied().collect())
+    }
+    fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
+        let f = self
+            .files
+            .get(&index)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if u64::try_from(f.len()).unwrap_or(u64::MAX) > max_len {
+            return Err(too_large());
+        }
+        Ok(f.clone())
+    }
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+        self.files.insert(index, bytes.to_vec());
+        Ok(())
+    }
+    fn remove(&mut self, index: u64) -> io::Result<()> {
+        self.files.remove(&index);
+        Ok(())
+    }
+}
+
+const NAME_PREFIX: &str = "checkpoint-";
+const CHK_SUFFIX: &str = ".chk";
+const TMP_SUFFIX: &str = ".tmp";
+
+/// Canonical file name: `checkpoint-<20-digit index>.chk` (sorts by index).
+#[must_use]
+pub fn checkpoint_file_name(index: u64, tmp: bool) -> String {
+    let suffix = if tmp { TMP_SUFFIX } else { CHK_SUFFIX };
+    format!("{NAME_PREFIX}{index:020}{suffix}")
+}
+
+/// Parses a canonical name back to `(index, is_tmp)`.
+#[must_use]
+pub fn parse_checkpoint_file_name(name: &str) -> Option<(u64, bool)> {
+    let rest = name.strip_prefix(NAME_PREFIX)?;
+    let (digits, tmp) = if let Some(d) = rest.strip_suffix(CHK_SUFFIX) {
+        (d, false)
+    } else {
+        (rest.strip_suffix(TMP_SUFFIX)?, true)
+    };
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().map(|i| (i, tmp))
+}
+
+/// Real-filesystem [`CheckpointStore`]: tmp + `sync_all` + `rename` + `fsync(dir)`.
+///
+/// **Descriptor-pinned** (Astra 6.2 R4 P1-2): the checkpoint directory is opened **once**
+/// into an fd and every later operation — listing, reading, creating the temp file,
+/// `fsync`ing it, the `rename` into place, `unlink`, the directory `fsync` — runs
+/// `*at(2)` relative to that fd (`O_NOFOLLOW` on every name). No path is ever resolved
+/// again for the store's lifetime, so re-pointing an ancestor symlink alias (voter A →
+/// voter B) can never make a live store publish A's checkpoints into B's directory.
+///
+/// Blocking I/O: only ever called from the store's dedicated checkpoint / writer OS
+/// threads or from synchronous open, never inside an `async fn`.
+#[derive(Debug)]
+pub struct DirCheckpointStore {
+    /// Diagnostics only (never resolved after open).
+    dir: PathBuf,
+    fd: OwnedFd,
+    owner: u64,
+}
+
+/// [`DirCheckpointStore::open_with`] options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirCheckpointOptions {
+    /// Permit a volatile filesystem (`tmpfs` / `ramfs`) — in-memory tests only, never
+    /// in production. Mirrors [`rk_wal::LinuxStoreConfig::allow_volatile`]; the
+    /// production [`crate::RaftStore::open_linux`] applies the WAL's setting to both.
+    pub allow_volatile: bool,
+}
+
+const FILE_RDONLY: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
+impl DirCheckpointStore {
+    /// [`Self::open_with`] with the default options (a volatile filesystem is refused).
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with(dir, DirCheckpointOptions::default())
+    }
+
+    /// Creates the **leaf** `dir` durably, exactly like `rk-wal` creates its WAL directory
+    /// ([`rk_wal::device::create_dir_durable`]): `dir`'s immediate parent must already
+    /// exist (no recursive `mkdir -p`, whose intermediate ancestors could survive a crash
+    /// unsynced and would never be re-synced on retry), and that parent is **always**
+    /// re-`fsync`ed — also when `dir` already exists, because an earlier `mkdir` may have
+    /// crashed before its parent `fsync`. Then opens it (`O_NOFOLLOW`) **once** and
+    /// continues as [`Self::open_pinned`].
+    pub fn open_with(dir: impl Into<PathBuf>, opts: DirCheckpointOptions) -> Result<Self> {
+        let dir = dir.into();
+        rk_wal::device::create_dir_durable(&dir)
+            .map_err(|e| crate::error::wal_err("checkpoint dir creation", e))?;
+        let fd = rk_wal::device::open_dir(&dir)
+            .map_err(|e| crate::error::wal_err("open checkpoint dir", e))?;
+        Self::open_pinned(fd, dir, opts)
+    }
+
+    /// Takes the **already opened** checkpoint directory `fd` (`display` only names it in
+    /// diagnostics; it is never resolved): refuses a volatile filesystem unless
+    /// `opts.allow_volatile` ([`ErrorKind::VolatileFs`]), sweeps stale `.tmp` files and
+    /// **always** `fsync`s the directory, so a `.chk` whose `rename` was not yet durable
+    /// when a previous run crashed is durable before recovery trusts it as the WAL floor.
+    /// The caller owns the leaf's durable creation (its parent `fsync`).
+    ///
+    /// **Exclusivity:** the sweep unlinks every `.tmp`, so the caller must already own
+    /// the store exclusively — [`crate::RaftStore::open_linux`] takes `rk-wal`'s
+    /// exclusive `flock` first, so a rejected second opener never reaches this and can
+    /// never unlink the active writer's in-flight temp file.
+    pub fn open_pinned(
+        fd: OwnedFd,
+        display: impl Into<PathBuf>,
+        opts: DirCheckpointOptions,
+    ) -> Result<Self> {
+        let fs = rk_wal::device::fs_kind(&fd)
+            .map_err(|e| crate::error::wal_err("checkpoint dir filesystem", e))?;
+        if fs.is_volatile() && !opts.allow_volatile {
+            return Err(crate::error::err(
+                ErrorKind::VolatileFs,
+                "volatile filesystem (tmpfs/ramfs) cannot host durable checkpoints",
+            ));
+        }
+        let store = Self {
+            dir: display.into(),
+            fd,
+            owner: 0,
+        };
+        for (name, is_tmp) in store
+            .names()
+            .map_err(|e| io_err("read checkpoint dir", e))?
+        {
+            if is_tmp {
+                store
+                    .unlink(&name)
+                    .map_err(|e| io_err("sweep stale .tmp", e))?;
+            }
+        }
+        store
+            .sync_dir()
+            .map_err(|e| io_err("fsync checkpoint dir", e))?;
+        Ok(store)
+    }
+
+    /// The directory as it was named when opened (diagnostics only: the store never
+    /// resolves it again).
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The pinned directory fd every operation runs relative to.
+    #[must_use]
+    pub fn dir_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// Every canonical checkpoint name in the pinned directory as `(name, is_tmp)`.
+    fn names(&self) -> io::Result<Vec<(String, bool)>> {
+        let mut out = Vec::new();
+        for entry in Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            if let Some((_, tmp)) = entry
+                .file_name()
+                .to_str()
+                .ok()
+                .and_then(parse_checkpoint_file_name)
+            {
+                if let Ok(name) = entry.file_name().to_str() {
+                    out.push((name.to_owned(), tmp));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn unlink(&self, name: &str) -> io::Result<()> {
+        Ok(rustix::fs::unlinkat(&self.fd, name, AtFlags::empty())?)
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        Ok(rustix::fs::fsync(&self.fd)?)
+    }
+}
+
+impl CheckpointStore for DirCheckpointStore {
+    fn bind(&mut self, owner: u64) {
+        self.owner = owner;
+    }
+    fn bound_owner(&self) -> u64 {
+        self.owner
+    }
+    fn list(&mut self) -> io::Result<Vec<u64>> {
+        Ok(self
+            .names()?
+            .into_iter()
+            .filter(|(_, tmp)| !tmp)
+            .filter_map(|(n, _)| parse_checkpoint_file_name(&n).map(|(i, _)| i))
+            .collect())
+    }
+
+    fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
+        let name = checkpoint_file_name(index, false);
+        let f = File::from(rustix::fs::openat(
+            &self.fd,
+            name.as_str(),
+            FILE_RDONLY,
+            Mode::empty(),
+        )?);
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint is not a regular file",
+            ));
+        }
+        let len = m.len();
+        if len > max_len {
+            return Err(too_large());
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        f.take(max_len.saturating_add(1)).read_to_end(&mut buf)?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_len {
+            // Grew between `metadata` and the read: still bounded by `take`.
+            return Err(too_large());
+        }
+        Ok(buf)
+    }
+
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+        let tmp = checkpoint_file_name(index, true);
+        let target = checkpoint_file_name(index, false);
+        // Astra 6.2 R5 P1-4: exclusive creation, never `O_TRUNC` — a `.tmp` name that is
+        // already occupied (e.g. hard-linked to a durable `.chk` after the startup sweep)
+        // fails with `EEXIST` instead of truncating that inode.
+        let mut f = File::from(rustix::fs::openat(
+            &self.fd,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?);
+        let replaced =
+            rustix::fs::statat(&self.fd, target.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+        let written = f
+            .write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .and_then(|()| {
+                rustix::fs::renameat(&self.fd, tmp.as_str(), &self.fd, target.as_str())
+                    .map_err(io::Error::from)
+            });
+        drop(f);
+        if let Err(e) = written {
+            // The `.tmp` is ours (created `O_EXCL`): unlink it so a retry can recreate it.
+            drop(self.unlink(&tmp));
+            return Err(e);
+        }
+        self.sync_dir().map_err(|e| {
+            // The file is visible (maybe durably): roll a brand-new one back, best effort.
+            // Even a rollback that seems to succeed cannot prove the rename never reached
+            // the media after a failed directory `fsync`, so the error stays ambiguous.
+            if !replaced {
+                drop(self.unlink(&target));
+                drop(self.sync_dir());
+            }
+            ambiguous_publish(e)
+        })
+    }
+
+    fn remove(&mut self, index: u64) -> io::Result<()> {
+        match self.unlink(&checkpoint_file_name(index, false)) {
+            Ok(()) => self.sync_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_dir()
+    }
+}
+
+/// What [`load_latest`] found.
+#[derive(Debug, Default)]
+pub struct LoadedCheckpoints {
+    /// The newest checkpoint that decoded and verified.
+    pub latest: Option<Checkpoint>,
+    /// Indexes of the newest `retain` checkpoints that verified (descending).
+    pub retained_valid: Vec<u64>,
+    /// Published checkpoints skipped because they failed verification or could not be
+    /// read (newest first).
+    pub skipped: Vec<u64>,
+    /// Checkpoints older than every retained one, never read (descending): prunable.
+    pub stale: Vec<u64>,
+}
+
+/// Picks the highest-index checkpoint that reads and verifies, skipping corrupt,
+/// unreadable or oversized (`> max_bytes`, never read into memory) ones, and collects the
+/// newest `retain` (at least one) valid checkpoints; everything older is reported
+/// [`LoadedCheckpoints::stale`] without being read.
+pub fn load_latest(
+    store: &mut dyn CheckpointStore,
+    retain: usize,
+    max_bytes: u64,
+) -> Result<LoadedCheckpoints> {
+    let mut all = store.list().map_err(|e| io_err("list checkpoints", e))?;
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all.dedup();
+    let keep = retain.max(1);
+    let mut out = LoadedCheckpoints::default();
+    for index in all {
+        if out.retained_valid.len() >= keep {
+            out.stale.push(index);
+            continue;
+        }
+        let decoded = store
+            .read(index, max_bytes)
+            .ok()
+            .and_then(|raw| decode_checkpoint(&raw).ok())
+            .filter(|c| c.meta.applied_index == index);
+        match decoded {
+            Some(c) => {
+                out.retained_valid.push(index);
+                if out.latest.is_none() {
+                    out.latest = Some(c);
+                }
+            }
+            None => out.skipped.push(index),
+        }
+    }
+    Ok(out)
+}
+
+/// Reads and decodes the checkpoint at `index`, bounded by `max_bytes` (helper for
+/// tools and tests).
+pub fn read_checkpoint(
+    store: &mut dyn CheckpointStore,
+    index: u64,
+    max_bytes: u64,
+) -> Result<Checkpoint> {
+    let raw = store
+        .read(index, max_bytes)
+        .map_err(|e| io_err("read checkpoint", e))?;
+    let c = decode_checkpoint(&raw)
+        .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode checkpoint", e))?;
+    Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use bytes::Bytes;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn entries_strategy() -> impl Strategy<Value = Vec<KvEntry>> {
+        prop::collection::btree_map(
+            prop::collection::vec(any::<u8>(), 0..24),
+            (
+                prop::collection::vec(any::<u8>(), 0..64),
+                1u64..1000,
+                0u64..1000,
+                1u64..50,
+            ),
+            0..24,
+        )
+        .prop_map(|m| {
+            m.into_iter()
+                .map(|(k, (v, c, d, ver))| KvEntry {
+                    key: Bytes::from(k),
+                    value: Bytes::from(v),
+                    create_rev: Revision(INITIAL_REVISION + c),
+                    mod_rev: Revision(INITIAL_REVISION + c + d),
+                    version: ver,
+                })
+                .collect()
+        })
+    }
+
+    fn meta(index: u64) -> CheckpointMeta {
+        CheckpointMeta {
+            term: 3,
+            applied_index: index,
+            current_rev: Revision(INITIAL_REVISION + 5000),
+            compacted_rev: Revision(INITIAL_REVISION + 10),
+        }
+    }
+
+    fn encode(m: &CheckpointMeta, es: &[KvEntry]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_checkpoint(m, &mut es.iter(), &mut out).unwrap();
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        #[test]
+        fn checkpoint_round_trips(es in entries_strategy(), idx in 1u64..1 << 40) {
+            let raw = encode(&meta(idx), &es);
+            let c = decode_checkpoint(&raw).unwrap();
+            prop_assert_eq!(c.meta, meta(idx));
+            prop_assert_eq!(c.entries, es);
+        }
+
+        #[test]
+        fn arbitrary_bytes_never_panic(raw in prop::collection::vec(any::<u8>(), 0..512)) {
+            drop(decode_checkpoint(&raw));
+        }
+
+        #[test]
+        fn corruption_is_detected(es in entries_strategy(), at in any::<prop::sample::Index>(), bit in 0u8..8) {
+            let raw = encode(&meta(7), &es);
+            let i = at.index(raw.len());
+            let mut bad = raw.clone();
+            bad[i] ^= 1 << bit;
+            prop_assert!(decode_checkpoint(&bad).is_err());
+            prop_assert!(decode_checkpoint(&raw[..i]).is_err());
+        }
+    }
+
+    #[test]
+    fn names_round_trip_and_reject_junk() {
+        assert_eq!(
+            checkpoint_file_name(42, false),
+            "checkpoint-00000000000000000042.chk"
+        );
+        assert_eq!(
+            parse_checkpoint_file_name(&checkpoint_file_name(u64::MAX, true)),
+            Some((u64::MAX, true))
+        );
+        for junk in [
+            "checkpoint-42.chk",
+            "checkpoint-0000000000000000004x.chk",
+            "checkpoint-00000000000000000042.chk~",
+            "seg-00000000.wal",
+        ] {
+            assert_eq!(parse_checkpoint_file_name(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn load_latest_skips_corrupt_and_reports_retained() {
+        let mut s = MemCheckpointStore::default();
+        for idx in [5u64, 9, 12] {
+            s.publish(idx, &encode(&meta(idx), &[])).unwrap();
+        }
+        s.bytes_mut(12).unwrap()[10] ^= 1;
+        let l = load_latest(&mut s, 2, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        assert_eq!(l.latest.unwrap().meta.applied_index, 9);
+        assert_eq!(l.skipped, vec![12]);
+        // Retention counts *valid* checkpoints: a corrupt newest one never shrinks the
+        // window (it would let the WAL floor jump past a checkpoint the next open uses).
+        assert_eq!(l.retained_valid, vec![9, 5]);
+        assert!(l.stale.is_empty());
+        let l = load_latest(&mut s, 1, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        assert_eq!(l.retained_valid, vec![9]);
+        assert_eq!(l.stale, vec![5]);
+        // A checkpoint stored under the wrong index is rejected.
+        let raw = encode(&meta(1), &[]);
+        s.publish(20, &raw).unwrap();
+        assert_eq!(
+            load_latest(&mut s, 1, DEFAULT_MAX_CHECKPOINT_BYTES)
+                .unwrap()
+                .skipped,
+            vec![20, 12]
+        );
+    }
+
+    const VOLATILE_OK: DirCheckpointOptions = DirCheckpointOptions {
+        allow_volatile: true,
+    };
+
+    #[test]
+    fn dir_store_publishes_atomically_and_sweeps_tmp() {
+        let dir = std::env::temp_dir().join(format!("rk-raft-ckpt-unit-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        s.publish(3, b"abc").unwrap();
+        fs::write(dir.join(checkpoint_file_name(4, true)), b"torn").unwrap();
+        assert_eq!(s.list().unwrap(), vec![3]);
+        drop(s);
+        // Re-opening an existing directory re-syncs it (and its parent) and sweeps.
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        assert!(!dir.join(checkpoint_file_name(4, true)).exists());
+        assert_eq!(s.read(3, 3).unwrap(), b"abc");
+        // Bounded read: a file over the limit is refused before being read.
+        let e = s.read(3, 2).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        s.sync().unwrap();
+        s.remove(3).unwrap();
+        s.remove(3).unwrap();
+        assert!(s.list().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Astra 6.2 R4 P1-2: the store is opened through a symlink alias `link -> a`; the
+    /// alias is re-pointed at `b` afterwards. Every later publish, list, read, remove and
+    /// directory `fsync` runs relative to the pinned fd: nothing ever lands in `b`.
+    #[test]
+    fn pinned_dir_store_never_follows_a_rotated_alias() {
+        let root = std::env::temp_dir().join(format!("rk-raft-ckpt-pin-{}", std::process::id()));
+        drop(fs::remove_dir_all(&root));
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let mut s = DirCheckpointStore::open_with(link.join("ckpt"), VOLATILE_OK).unwrap();
+        fs::create_dir(b.join("ckpt")).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        s.publish(7, b"seven").unwrap();
+        s.publish(9, b"nine").unwrap();
+        s.remove(7).unwrap();
+        s.sync().unwrap();
+        assert_eq!(s.list().unwrap(), vec![9]);
+        assert_eq!(s.read(9, 64).unwrap(), b"nine");
+        assert!(
+            a.join("ckpt")
+                .join(checkpoint_file_name(9, false))
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_dir(b.join("ckpt")).unwrap().count(),
+            0,
+            "b untouched"
+        );
+        // A symlink planted under a checkpoint name is never followed.
+        std::os::unix::fs::symlink(
+            a.join("ckpt").join(checkpoint_file_name(9, false)),
+            a.join("ckpt").join(checkpoint_file_name(11, false)),
+        )
+        .unwrap();
+        assert!(s.read(11, 64).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Astra 6.2 R5 P1-4: a `.tmp` publication name hard-linked to a durable `.chk`
+    /// after the startup sweep makes `publish` fail with `EEXIST` — never `O_TRUNC` the
+    /// shared inode — and leaves the durable checkpoint's bytes intact.
+    #[test]
+    fn publish_never_truncates_a_hard_linked_tmp_name() {
+        let dir = std::env::temp_dir().join(format!("rk-raft-ckpt-excl-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        let durable = encode(&meta(5), &[]);
+        s.publish(5, &durable).unwrap();
+        let chk = dir.join(checkpoint_file_name(5, false));
+        let tmp = dir.join(checkpoint_file_name(9, true));
+        fs::hard_link(&chk, &tmp).unwrap();
+        let e = s.publish(9, &encode(&meta(9), &[])).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(fs::read(&chk).unwrap(), durable, "durable bytes intact");
+        assert_eq!(fs::read(&tmp).unwrap(), durable, "planted link untouched");
+        assert_eq!(s.list().unwrap(), vec![5]);
+        fs::remove_file(&tmp).unwrap();
+        s.publish(9, &encode(&meta(9), &[])).unwrap();
+        assert_eq!(fs::read(&chk).unwrap(), durable);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn huge_sparse_checkpoint_falls_back_without_reading_it() {
+        let dir = std::env::temp_dir().join(format!("rk-raft-ckpt-huge-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        s.publish(5, &encode(&meta(5), &[])).unwrap();
+        // A sparse 64 GiB "checkpoint": reading it would exhaust memory.
+        let huge = File::create(dir.join(checkpoint_file_name(9, false))).unwrap();
+        huge.set_len(64 << 30).unwrap();
+        drop(huge);
+        let l = load_latest(&mut s, 2, 1 << 20).unwrap();
+        assert_eq!(l.latest.unwrap().meta.applied_index, 5);
+        assert_eq!(l.skipped, vec![9]);
+        let e = read_checkpoint(&mut s, 9, 1 << 20).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn version_ceiling_matches_the_write_path() {
+        let e = KvEntry {
+            key: Bytes::from_static(b"/k"),
+            value: Bytes::new(),
+            create_rev: Revision(INITIAL_REVISION + 1),
+            mod_rev: Revision(INITIAL_REVISION + 1),
+            version: MAX_KEY_VERSION,
+        };
+        // The highest version a write can commit decodes …
+        let raw = encode(&meta(1), core::slice::from_ref(&e));
+        assert_eq!(decode_checkpoint(&raw).unwrap().entries, vec![e.clone()]);
+        // … one past it never does.
+        let raw = encode(
+            &meta(1),
+            &[KvEntry {
+                version: u64::MAX,
+                ..e
+            }],
+        );
+        assert!(matches!(
+            decode_checkpoint(&raw),
+            Err(CodecError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn leaf_dir_requires_an_existing_parent() {
+        let root = std::env::temp_dir().join(format!("rk-raft-ckpt-leaf-{}", std::process::id()));
+        drop(fs::remove_dir_all(&root));
+        // No recursive creation: a missing parent is refused, nothing created.
+        let e = DirCheckpointStore::open_with(root.join("ckpt"), VOLATILE_OK).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Wal, "{e}");
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        let s = DirCheckpointStore::open_with(root.join("ckpt"), VOLATILE_OK).unwrap();
+        assert_eq!(s.bound_owner(), 0, "a fresh handle is unbound");
+        assert!(root.join("ckpt").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_publish_errors_are_told_apart() {
+        let plain = io::Error::other("ENOSPC before rename");
+        assert!(!is_ambiguous_publish(&plain));
+        let amb = ambiguous_publish(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(is_ambiguous_publish(&amb));
+        assert_eq!(amb.kind(), io::ErrorKind::PermissionDenied);
+        // Wrapped into the crate error, the payload is still recognizable.
+        let e = io_err("publish snapshot", amb);
+        assert!(e.io().is_some_and(is_ambiguous_publish));
+    }
+
+    #[test]
+    fn mem_store_bounds_reads() {
+        let mut s = MemCheckpointStore::default();
+        s.publish(1, &[0u8; 100]).unwrap();
+        assert_eq!(s.read(1, 100).unwrap().len(), 100);
+        assert_eq!(
+            s.read(1, 99).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn version_v1_normalizes_empty_compacted_rev_while_v2_preserves_explicit_initial() {
+        let initial = Revision(INITIAL_REVISION);
+        let empty_explicit = CheckpointMeta {
+            term: 1,
+            applied_index: 1,
+            current_rev: initial,
+            compacted_rev: initial,
+        };
+        let v2_raw = encode(&empty_explicit, &[]);
+        assert_eq!(
+            u16::from_le_bytes([v2_raw[4], v2_raw[5]]),
+            CHECKPOINT_VERSION_V2
+        );
+        // v2 preserves explicit `Compact(INITIAL_REVISION)` on a fresh store verbatim.
+        assert_eq!(
+            decode_checkpoint(&v2_raw).unwrap().meta.compacted_rev,
+            initial
+        );
+
+        // v2 also round-trips `NEVER_COMPACTED` verbatim.
+        let empty_never = CheckpointMeta {
+            compacted_rev: crate::NEVER_COMPACTED,
+            ..empty_explicit
+        };
+        let v2_never = encode(&empty_never, &[]);
+        assert_eq!(
+            decode_checkpoint(&v2_never).unwrap().meta.compacted_rev,
+            crate::NEVER_COMPACTED
+        );
+
+        // Legacy v1 empty checkpoint with `compacted_rev == INITIAL_REVISION` normalizes to
+        // `NEVER_COMPACTED`.
+        let mut v1_raw = v2_raw.clone();
+        v1_raw[4..6].copy_from_slice(&CHECKPOINT_VERSION_V1.to_le_bytes());
+        let body_len = v1_raw.len() - 4;
+        let crc = crc32c(&v1_raw[..body_len]);
+        v1_raw[body_len..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint(&v1_raw).unwrap().meta.compacted_rev,
+            crate::NEVER_COMPACTED
+        );
+
+        // Unknown version is rejected with `BadVersion`.
+        let mut v3_raw = v2_raw;
+        v3_raw[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let crc = crc32c(&v3_raw[..body_len]);
+        v3_raw[body_len..].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            decode_checkpoint(&v3_raw),
+            Err(CodecError::BadVersion(3))
+        ));
+    }
+}

@@ -1,0 +1,456 @@
+//! Full pod lifecycle: init → KEP-753 sidecar → app, status, events,
+//! graceful deletion with reverse sidecar shutdown, and the delete + recreate
+//! (same name, new UID) race.
+
+use std::time::Duration;
+
+use rk_api_core::core_v1 as v1;
+use rk_kubelet::WorkerStage;
+use rk_kubelet::fake::ContainerScript;
+use rk_kubelet::runtime::ContainerInfo;
+
+use crate::harness::{Harness, condition, container, pod, status_of, wait_until, waiting_reason};
+
+fn sidecar(name: &str) -> v1::Container {
+    v1::Container {
+        restart_policy: Some("Always".to_owned()),
+        ..container(name)
+    }
+}
+
+fn full_pod(name: &str) -> v1::Pod {
+    let mut p = pod(name, vec![container("app")]);
+    p.spec.init_containers = vec![container("init"), sidecar("proxy")];
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn init_then_sidecar_then_app_reaches_running_ready() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "init",
+        ContainerScript::exits_after(Duration::from_secs(2), 0),
+    );
+    let created = h.create_pod(&full_pod("web"));
+    let uid = created.metadata.uid.clone();
+
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    let p = h.pod("web").expect("pod");
+    assert_eq!(p.status.phase, "Running");
+    assert_eq!(condition(&p, "Initialized").as_deref(), Some("True"));
+    assert_eq!(condition(&p, "ContainersReady").as_deref(), Some("True"));
+    assert_eq!(
+        condition(&p, "PodReadyToStartContainers").as_deref(),
+        Some("True")
+    );
+    assert_eq!(condition(&p, "PodScheduled").as_deref(), Some("True"));
+    assert_eq!(p.status.host_ip, "192.168.1.10");
+    assert!(p.status.pod_ip.starts_with("10.88."));
+    assert!(p.status.start_time.is_some());
+    assert_eq!(p.status.qos_class, "BestEffort");
+
+    // Strict ordering: init ran to completion before the sidecar, the
+    // sidecar started before the app.
+    let init_exit = h.op_index("exited init#0").expect("init exited");
+    let proxy_start = h.op_index("start proxy#0").expect("proxy started");
+    let app_start = h.op_index("start app#0").expect("app started");
+    assert!(init_exit < proxy_start && proxy_start < app_start);
+
+    let init = status_of(&p, "init").expect("init status");
+    let term = init.state.terminated.as_ref().expect("init terminated");
+    assert_eq!((term.exit_code, term.reason.as_str()), (0, "Completed"));
+    assert!(term.container_id.starts_with("rustkube://"));
+    let proxy = status_of(&p, "proxy").expect("sidecar status");
+    assert!(proxy.state.running.is_some());
+    assert_eq!(proxy.started, Some(true));
+    assert!(proxy.ready);
+    let app = status_of(&p, "app").expect("app status");
+    assert!(app.ready && app.state.running.is_some());
+    assert_eq!(app.restart_count, 0);
+    assert_eq!(app.image, "registry.local/app:1.0");
+    assert!(app.image_id.starts_with("registry.local/app@sha256:"));
+    assert!(app.container_id.starts_with("rustkube://k"));
+
+    for (r, m) in [
+        ("Pulling", "Pulling image \"registry.local/app:1.0\""),
+        (
+            "Pulled",
+            "Successfully pulled image \"registry.local/app:1.0\"",
+        ),
+        ("Created", "Created container app"),
+        ("Started", "Started container proxy"),
+    ] {
+        assert!(h.has_event(r, m), "event {r}: {m}");
+    }
+    assert_eq!(h.kubelet.stage(&uid), Some(WorkerStage::Syncing));
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_delete_stops_app_before_sidecar_and_removes_pod() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "init",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    let created = h.create_pod(&full_pod("web"));
+    let uid = created.metadata.uid.clone();
+    wait_until("Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    h.api
+        .delete::<v1::Pod>("default", "web", Some(30))
+        .expect("delete");
+    wait_until("pod removed from API", Duration::from_secs(60), || {
+        h.pod("web").is_none()
+    })
+    .await;
+    let names = h.rt.op_names();
+    let app_stop = names
+        .iter()
+        .position(|o| o.starts_with("stop app#0"))
+        .expect("app stopped");
+    let proxy_stop = names
+        .iter()
+        .position(|o| o.starts_with("stop proxy#0"))
+        .expect("sidecar stopped");
+    assert!(
+        app_stop < proxy_stop,
+        "sidecars stop after app containers: {names:?}"
+    );
+    assert!(names.iter().any(|o| o == &format!("remove_sandbox {uid}")));
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(h.net.teardowns().contains(&uid));
+    assert!(h.vols.teardowns().contains(&uid));
+    assert!(h.has_event("Killing", "Stopping container app"));
+    assert!(h.has_event("Killing", "Stopping container proxy"));
+    wait_until("worker forgotten", Duration::from_secs(5), || {
+        h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn job_with_sidecar_succeeds_and_sidecar_is_terminated() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(3), 0),
+    );
+    let mut p = pod("job", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    p.spec.init_containers = vec![sidecar("proxy")];
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until("Succeeded", Duration::from_secs(30), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    wait_until("Terminated", Duration::from_secs(30), || {
+        h.kubelet.stage(&uid) == Some(WorkerStage::Terminated)
+    })
+    .await;
+    let p = h
+        .pod("job")
+        .expect("terminal pods are not deleted by the kubelet");
+    assert_eq!(condition(&p, "Ready").as_deref(), Some("False"));
+    assert!(
+        h.op_index("stop proxy#0").is_some(),
+        "sidecar killed after the job finished"
+    );
+    assert!(h.rt.sandbox_uids().is_empty());
+    let app = status_of(&p, "app").expect("app");
+    assert_eq!(
+        app.state.terminated.as_ref().map(|t| t.reason.as_str()),
+        Some("Completed")
+    );
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_and_recreate_same_name_never_shares_state() {
+    let h = Harness::start().await;
+    // The old app ignores SIGTERM: its termination takes the full grace.
+    h.rt.script("app", ContainerScript::default().ignoring_sigterm());
+    let mut p1 = pod("web", vec![container("app")]);
+    p1.spec.termination_grace_period_seconds = Some(5);
+    let old = h.create_pod(&p1);
+    let old_uid = old.metadata.uid.clone();
+    wait_until("old running", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+
+    // Graceful delete, then a force delete + immediate recreate: the informer
+    // sees DELETED(uid1) and ADDED(uid2) back to back.
+    h.api
+        .delete::<v1::Pod>("default", "web", Some(5))
+        .expect("delete");
+    tokio::task::yield_now().await;
+    h.api
+        .delete::<v1::Pod>("default", "web", Some(0))
+        .expect("force delete");
+    let new = h.create_pod(&pod("web", vec![container("app")]));
+    let new_uid = new.metadata.uid.clone();
+    assert_ne!(old_uid, new_uid);
+
+    wait_until("new gated", Duration::from_secs(2), || {
+        h.kubelet.stage(&new_uid).is_some()
+    })
+    .await;
+    wait_until("new running", Duration::from_secs(60), || {
+        h.pod("web").is_some_and(|p| {
+            p.metadata.uid == new_uid && condition(&p, "Ready").as_deref() == Some("True")
+        })
+    })
+    .await;
+    let names = h.rt.op_names();
+    let old_removed = names
+        .iter()
+        .position(|o| *o == format!("remove_sandbox {old_uid}"))
+        .expect("old sandbox removed");
+    let new_created = names
+        .iter()
+        .position(|o| *o == format!("create_sandbox {new_uid}"))
+        .expect("new sandbox created");
+    assert!(
+        old_removed < new_created,
+        "new UID gated behind old termination: {names:?}"
+    );
+    assert!(
+        names.iter().any(|o| o.starts_with("sigkill")),
+        "old app escalated to SIGKILL"
+    );
+
+    // The surviving object belongs to uid2 and carries only uid2 containers.
+    let p = h.pod("web").expect("pod");
+    assert_eq!(p.metadata.uid, new_uid);
+    let app = status_of(&p, "app").expect("app");
+    let cid = app.container_id.trim_start_matches("rustkube://");
+    let owner =
+        h.rt.containers()
+            .into_iter()
+            .find(|c| c.id == cid)
+            .expect("container");
+    assert_eq!(owner.pod_uid, new_uid);
+    assert!(h.rt.containers().iter().all(|c| c.pod_uid != old_uid));
+    assert!(h.kubelet.stage(&old_uid).is_none());
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_reasons_while_creating() {
+    let h = Harness::start().await;
+    h.net.fail_setups(u32::MAX);
+    h.create_pod(&pod("web", vec![container("app")]));
+    wait_until("ContainerCreating", Duration::from_secs(10), || {
+        h.pod("web")
+            .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("ContainerCreating"))
+    })
+    .await;
+    let p = h.pod("web").expect("pod");
+    assert_eq!(p.status.phase, "Pending");
+    assert_eq!(
+        condition(&p, "PodReadyToStartContainers").as_deref(),
+        Some("False")
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// P1-6 (first-pod R1): a process that owns its runtime tears every pod's
+/// runtime state down on shutdown — containers stopped, CNI `DEL`, sandbox
+/// removed — while the Pod object stays in the API and volumes stay in
+/// place, so a restarted kubelet recreates the sandbox.
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
+    let mut h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    // Refused while the kubelet still runs (a live worker could recreate it).
+    assert!(h.kubelet.teardown_all_pods_for_shutdown().await.is_err());
+    assert_eq!(h.rt.sandbox_uids(), core::slice::from_ref(&uid));
+
+    h.kubelet.shutdown().await;
+    // Plain shutdown preserves everything for adoption.
+    assert_eq!(h.rt.sandbox_uids(), core::slice::from_ref(&uid));
+    assert!(h.rt.containers().iter().any(ContainerInfo::is_running));
+    let vol_teardowns = h.vols.teardowns().len();
+
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    assert!(h.rt.sandbox_uids().is_empty(), "sandbox removed");
+    assert!(
+        h.rt.containers().iter().all(|c| !c.is_running()),
+        "containers stopped"
+    );
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    assert!(!h.net.attached().contains(&uid), "attachment released");
+    assert_eq!(h.vols.teardowns().len(), vol_teardowns, "volumes kept");
+    let p = h.pod("web").expect("Pod object preserved in the API");
+    assert_eq!(p.metadata.uid, uid);
+    assert!(p.metadata.deletion_timestamp.is_none());
+    // Idempotent: nothing left to tear down.
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 0);
+
+    // A restarted kubelet recreates the pod's sandbox from the API object.
+    h.restart_kubelet().await;
+    wait_until("sandbox recreated", Duration::from_secs(30), || {
+        h.rt.sandbox_uids() == core::slice::from_ref(&uid)
+            && h.rt.containers().iter().any(ContainerInfo::is_running)
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// P1-6 (first-pod R2): the node-owned runtime died WITH a live pod (its
+/// supervisor was `kill -9`ed and rt exited with it): `list_sandboxes`
+/// fails, yet shutdown never bails out — every pod known in memory or on
+/// the host is torn down OFFLINE (processes killed via the pod cgroup, CNI
+/// `DEL`, netns unpinned, overlays + pod cgroup released).
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_with_a_dead_runtime_releases_every_pod_offline() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    assert!(h.rt.containers().iter().any(ContainerInfo::is_running));
+    assert!(h.net.attached().contains(&uid));
+
+    // The runtime is gone: its API is unreachable.
+    h.rt.set_healthy(false);
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    let ops = h.rt.op_names();
+    let kill = ops
+        .iter()
+        .position(|o| o == &format!("kill_pod_offline {uid}"));
+    let release = ops
+        .iter()
+        .position(|o| o == &format!("release_pod_offline {uid}"));
+    assert!(
+        kill.is_some() && release.is_some() && kill < release,
+        "offline kill before release: {ops:?}"
+    );
+    assert!(
+        h.rt.containers().iter().all(|c| !c.is_running()),
+        "pod processes stopped without the runtime"
+    );
+    assert!(
+        h.rt.sandbox_uids().is_empty(),
+        "netns pins / sandbox released"
+    );
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    assert!(!h.net.attached().contains(&uid), "attachment released");
+    assert!(h.pod("web").is_some(), "Pod object preserved");
+    // Idempotent.
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+
+    // P2 (R2): owner-unknown rootfs leftovers are never reported clean.
+    h.rt.set_unreadable_markers(1);
+    let e = h
+        .kubelet
+        .teardown_all_pods_for_shutdown()
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("unreadable owner marker"), "{e}");
+    h.rt.set_healthy(true);
+    assert!(h.kubelet.teardown_all_pods_for_shutdown().await.is_err());
+    h.rt.set_unreadable_markers(0);
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 0);
+}
+
+/// R3 P1-5: offline teardown whose CNI `DEL` FAILS retains the netns pin
+/// (the sandbox state is not released — the `DEL` must be retried against
+/// the same netns) and returns the error; the retry then completes.
+#[tokio::test(start_paused = true)]
+async fn offline_teardown_retains_the_netns_pin_when_cni_del_fails() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    h.rt.set_healthy(false);
+    h.net.fail_teardowns(1);
+
+    let e = h
+        .kubelet
+        .teardown_all_pods_for_shutdown()
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("injected failure"), "{e}");
+    let ops = h.rt.op_names();
+    assert!(
+        ops.contains(&format!("kill_pod_offline {uid}")),
+        "processes still stopped: {ops:?}"
+    );
+    assert!(
+        !ops.contains(&format!("release_pod_offline {uid}")),
+        "netns never unpinned after a failed DEL: {ops:?}"
+    );
+    assert_eq!(
+        h.rt.sandbox_uids(),
+        core::slice::from_ref(&uid),
+        "netns pin / sandbox state retained for the DEL retry"
+    );
+    assert!(h.net.attached().contains(&uid), "attachment still held");
+
+    // Retry: the DEL succeeds against the retained netns, then release.
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(!h.net.attached().contains(&uid));
+}
+
+/// R3 P1-4: a WEDGED runtime (alive, its API never answers) no longer
+/// blocks the shutdown teardown: `list_sandboxes` is bounded, the pod is
+/// torn down OFFLINE promptly, and the caller can go on to stop the
+/// runtime.
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_with_a_wedged_runtime_goes_offline_promptly() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    h.rt.set_wedged(true);
+    let t0 = tokio::time::Instant::now();
+    let done = tokio::time::timeout(
+        rk_kubelet::manager::SHUTDOWN_RUNTIME_PROBE_TIMEOUT * 3,
+        h.kubelet.teardown_all_pods_for_shutdown(),
+    )
+    .await
+    .expect("teardown never hangs on a wedged runtime");
+    assert_eq!(done.unwrap(), 1);
+    assert!(t0.elapsed() < rk_kubelet::manager::SHUTDOWN_RUNTIME_PROBE_TIMEOUT * 2);
+    let ops = h.rt.op_names();
+    assert!(
+        ops.contains(&format!("release_pod_offline {uid}")),
+        "torn down offline: {ops:?}"
+    );
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+}

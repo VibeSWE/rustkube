@@ -1,0 +1,737 @@
+//! Garbage-collector metadata monitors for registry kinds without a typed
+//! shared informer (upstream `GraphBuilder` monitors over metadata
+//! informers, attached for every discovered deletable resource and re-synced
+//! whenever discovery changes).
+//!
+//! Every [`ResourceInfo`] in the [`ResourceRegistry`] that is not already fed
+//! by a typed informer gets one monitor task: a cluster-wide, PAGED metadata
+//! `LIST` ([`LIST_PAGE_SIZE`] items per page, following `continue` tokens and
+//! restarting from page 1 on `410 Expired`) diffed against the previous
+//! snapshot, followed by a `WATCH` from the list's `resourceVersion`,
+//! relisting on any watch error or end. Each observation feeds the
+//! [`DependencyGraph`](crate::gc::DependencyGraph) and enqueues the resulting
+//! work items.
+//!
+//! # Initial-sync gate (fail closed)
+//!
+//! The collector defers all work while any monitor is unsynced
+//! ([`GcState::monitors_synced`]), so a dependent of a non-built-in kind
+//! (e.g. a `Job` blocking a `ConfigMap` owner) is always in the graph before
+//! a `foregroundDeletion` finalizer could be removed:
+//!
+//! * the gate is raised SYNCHRONOUSLY for every kind — for initial kinds by
+//!   [`install_gate`] before any controller runs, and for kinds registered
+//!   later by a [`ResourceRegistry`] registration hook that runs inside
+//!   [`ResourceRegistry::register`] (never asynchronously by the
+//!   supervisor);
+//! * a monitor lowers its gate only after a COMPLETE paged `LIST` whose
+//!   every item decoded with a non-empty `metadata.uid`; a single
+//!   undecodable (or UID-less) item aborts the relist without touching the
+//!   graph (no synthesized deletions of known blockers) and is retried with
+//!   backoff;
+//! * EVERY end of a `WATCH` — an in-band `ERROR` event (e.g. `410
+//!   Expired`), an undecodable or UID-less event, a wire-level stream error
+//!   (e.g. a malformed frame surfacing as `ClientError::codec`), or a clean
+//!   end of stream — as well as a failure to open the `WATCH` and any
+//!   failed relist (other than `404` / `405`) re-raise the gate BEFORE
+//!   relisting: objects created meanwhile are invisible until the
+//!   replacement LIST completes, so the graph may be missing a blocker;
+//! * a paged `LIST` must be ONE snapshot: page 1 of a paginated LIST must
+//!   carry a `resourceVersion` and every continuation page must report the
+//!   exact same one, otherwise the partial snapshot is discarded and the
+//!   monitor stays unsynced until a consistent LIST completes;
+//! * a relist answered `404 NotFound` (the CRD — or just this served
+//!   version — was deleted) withdraws THIS version's observations only:
+//!   objects still observed through another served version stay in the
+//!   graph, while objects nobody observes any more are deleted from it, so
+//!   vanished custom resources can not hold foreground owners forever;
+//! * every time a monitor (re)syncs, the virtual owners of its kind are
+//!   requeued so references to owners of a just-registered (possibly empty)
+//!   kind are verified immediately.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rk_api_meta::ObjectMeta;
+use rk_client_api::{
+    ClientError, ClientWatchEvent, CollectionRef, GroupVersionResource, ListOptions,
+    NamespaceScope, RawObject, RequestContext, RkClient, WatchOptions, WatchStream,
+};
+use rk_informer::ShutdownSignal;
+use tokio::task::JoinSet;
+
+use crate::gc::{GcState, is_stale_rv};
+use crate::registry::{RegisterHookGuard, ResourceInfo, ResourceRegistry};
+use crate::resource::decode_object_meta;
+
+const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Items requested per metadata `LIST` page (upstream reflector paging keeps
+/// every response far below the apiserver's response-size limits).
+pub(crate) const LIST_PAGE_SIZE: i64 = 500;
+/// Consecutive `410 Expired` continuations tolerated before backing off.
+const MAX_EXPIRED_RESTARTS: usize = 3;
+
+/// Sleeps for `d` unless `shutdown` fires first (returns `false` on shutdown).
+async fn sleep_or_shutdown(d: Duration, shutdown: &mut ShutdownSignal) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        () = tokio::time::sleep(d) => true,
+    }
+}
+
+/// Decodes an item's metadata and extracts any decodable numeric RV from the
+/// envelope or decoded metadata BEFORE rejecting missing/empty `metadata.uid`.
+fn decode_meta_and_rv(raw: &RawObject) -> (Option<ObjectMeta>, Option<u64>) {
+    let mut rv = raw.resource_version.parse::<u64>().ok();
+    let Ok(meta) = decode_object_meta(&raw.body) else {
+        return (None, rv);
+    };
+    if let Ok(n) = meta.resource_version.parse::<u64>() {
+        rv = Some(rv.map_or(n, |cur| cur.max(n)));
+    }
+    if meta.uid.is_empty() {
+        (None, rv)
+    } else {
+        (Some(meta), rv)
+    }
+}
+
+/// Decodes an item's metadata, treating a missing / empty `metadata.uid`
+/// as a decode (integrity) failure.
+#[cfg(test)]
+fn decode_meta_with_uid(raw: &RawObject) -> Option<ObjectMeta> {
+    decode_meta_and_rv(raw).0
+}
+
+/// `true` when `incoming` is stale relative to `existing` in the metadata
+/// monitor: either both are numeric with `incoming < existing`, or `existing`
+/// carries a valid numeric RV while `incoming` is empty or non-numeric.
+fn is_stale_monitor_item_rv(incoming: &str, existing: &str) -> bool {
+    match (incoming.parse::<u64>(), existing.parse::<u64>()) {
+        (Ok(i), Ok(e)) => i < e,
+        (Err(_), Ok(_)) => true,
+        _ => false,
+    }
+}
+
+/// Why a paged relist did not produce a complete snapshot.
+enum ListFailure {
+    /// The FIRST page failed (the only error whose `404` / `405` describes
+    /// the resource itself).
+    Client(ClientError),
+    /// A CONTINUATION page failed (never "unserved" / "unlistable").
+    Continuation,
+    /// At least one item's metadata did not decode, or had no UID.
+    Decode,
+    /// The pages do not belong to ONE snapshot: a paginated LIST whose
+    /// first page carried no `resourceVersion`, or a continuation page
+    /// reporting a different (or no) `resourceVersion` than the first.
+    Inconsistent,
+}
+
+/// Outcome of applying one watch event.
+enum EventOutcome {
+    Applied,
+    /// Watch-level error event: relist.
+    Relist,
+    /// Undecodable (or UID-less) event: an observation was lost; re-gate
+    /// and relist.
+    Corrupt,
+}
+
+struct Monitor<C> {
+    client: C,
+    request: RequestContext,
+    info: ResourceInfo,
+    api_version: String,
+    source_id: u64,
+    state: GcState,
+    cache: HashMap<String, ObjectMeta>,
+    max_seen_rv: Option<u64>,
+    synced: bool,
+}
+
+impl<C: RkClient> Monitor<C> {
+    fn record_rv(&mut self, rv: &str) {
+        if let Ok(n) = rv.parse::<u64>() {
+            self.record_rv_num(n);
+        }
+    }
+
+    /// Folds numeric RV `n` into the persistent [`Self::max_seen_rv`]
+    /// watermark (monotonic: never lowered).
+    fn record_rv_num(&mut self, n: u64) {
+        self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+    }
+
+    /// `true` when a `LIST` response's `list_rv` is strictly older than any
+    /// numeric RV already observed by this monitor (or empty/non-numeric after
+    /// a numeric RV watermark has been established). Applying a stale `LIST`
+    /// could roll back a replacement object `B@20` to its predecessor `A@10`
+    /// and prematurely reopen GC.
+    fn is_stale_list(&self, list_rv: &str) -> bool {
+        if list_rv.is_empty() {
+            return self.max_seen_rv.is_some()
+                || self
+                    .cache
+                    .values()
+                    .any(|m| m.resource_version.parse::<u64>().is_ok());
+        }
+        let Ok(rv) = list_rv.parse::<u64>() else {
+            return self.max_seen_rv.is_some();
+        };
+        if self.max_seen_rv.is_some_and(|max| rv < max) {
+            return true;
+        }
+        self.cache
+            .values()
+            .any(|m| m.resource_version.parse::<u64>().is_ok_and(|cur| cur > rv))
+    }
+    /// Lowers this monitor's gate (once per sync) after requeueing every
+    /// virtual owner of this kind, so dangling references to owners of a
+    /// newly served (even empty) kind are verified right away.
+    fn mark_synced(&mut self) {
+        if !self.synced {
+            let keys = self
+                .state
+                .with_graph(|g| g.virtual_owner_keys(&self.api_version, &self.info.kind));
+            self.state.enqueue_all(keys);
+            self.synced = true;
+            self.state.monitor_synced();
+        }
+    }
+
+    /// Re-raises this monitor's gate: the graph may be missing observations.
+    fn mark_unsynced(&mut self) {
+        if self.synced {
+            self.synced = false;
+            self.state.monitor_started();
+        }
+    }
+
+    fn apply_list(&mut self, list_rv: &str, items: Vec<ObjectMeta>) {
+        self.record_rv(list_rv);
+        let mut fresh: HashMap<String, ObjectMeta> = HashMap::with_capacity(items.len());
+        for m in items {
+            self.record_rv(&m.resource_version);
+            let replace = fresh.get(&m.uid).is_none_or(|prev| {
+                !is_stale_monitor_item_rv(&m.resource_version, &prev.resource_version)
+            });
+            if replace {
+                fresh.insert(m.uid.clone(), m);
+            }
+        }
+        // Index existing cached items by `(namespace, name)` so a fresh
+        // collection RV carrying a stale predecessor `A@10` at the same
+        // coordinate as cached `B@20` NEVER withdraws `B@20` or reinstalls
+        // `A@10` across UIDs.
+        let mut cached_by_coord: HashMap<(&str, &str), Vec<&ObjectMeta>> =
+            HashMap::with_capacity(self.cache.len());
+        for existing in self.cache.values() {
+            cached_by_coord
+                .entry((existing.namespace.as_str(), existing.name.as_str()))
+                .or_default()
+                .push(existing);
+        }
+
+        let mut effective_fresh: HashMap<String, ObjectMeta> = HashMap::with_capacity(fresh.len());
+        let mut accepted_coords: HashSet<(String, String)> = HashSet::with_capacity(fresh.len());
+        let mut rejected_incoming_coords: HashSet<(String, String)> = HashSet::new();
+        let mut preserved_uids: HashSet<String> = HashSet::new();
+
+        for (uid, meta) in fresh {
+            if let Some(existing) = self.cache.get(&uid) {
+                if is_stale_monitor_item_rv(&meta.resource_version, &existing.resource_version) {
+                    rejected_incoming_coords.insert((meta.namespace.clone(), meta.name.clone()));
+                    continue;
+                }
+            }
+            if let Some(existing_at_coord) =
+                cached_by_coord.get(&(meta.namespace.as_str(), meta.name.as_str()))
+            {
+                let stale_against_coord = existing_at_coord.iter().any(|existing| {
+                    existing.uid != uid
+                        && is_stale_monitor_item_rv(
+                            &meta.resource_version,
+                            &existing.resource_version,
+                        )
+                });
+                if stale_against_coord {
+                    rejected_incoming_coords.insert((meta.namespace.clone(), meta.name.clone()));
+                    continue;
+                }
+            }
+            accepted_coords.insert((meta.namespace.clone(), meta.name.clone()));
+            effective_fresh.insert(uid, meta);
+        }
+
+        // Preserve every existing cached entry at a coordinate where a stale
+        // incoming item (same UID or predecessor UID) was rejected and no newer
+        // replacement at that coordinate was accepted.
+        for (uid, existing) in &self.cache {
+            let coord = (existing.namespace.clone(), existing.name.clone());
+            if rejected_incoming_coords.contains(&coord) && !accepted_coords.contains(&coord) {
+                preserved_uids.insert(uid.clone());
+                effective_fresh
+                    .entry(uid.clone())
+                    .or_insert_with(|| existing.clone());
+            }
+        }
+
+        let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
+        let cache = &self.cache;
+        let (keys, graph_rejected_coords) = self.state.with_graph(|g| {
+            let mut keys = Vec::new();
+            let mut graph_rejected: HashSet<(String, String)> = HashSet::new();
+            // 1. Ingest accepted replacements BEFORE withdrawing absent cached
+            //    entries so there is never a 0-blocker window.
+            for (uid, meta) in &effective_fresh {
+                if preserved_uids.contains(uid) {
+                    continue;
+                }
+                let (accepted, k) = g.observe_checked_from_source(
+                    source_id,
+                    meta,
+                    cache.get(uid),
+                    api_version,
+                    kind,
+                );
+                keys.extend(k);
+                if !accepted {
+                    graph_rejected.insert((meta.namespace.clone(), meta.name.clone()));
+                }
+            }
+            // 2. Withdraw only cached items truly absent from the list and NOT
+            //    preserved by a rejected stale predecessor at their coordinate.
+            for (uid, old) in cache {
+                if !effective_fresh.contains_key(uid)
+                    && !graph_rejected.contains(&(old.namespace.clone(), old.name.clone()))
+                {
+                    // Only THIS monitor stops observing the UID.
+                    keys.extend(g.observe_deleted_by_source(source_id, api_version, old));
+                }
+            }
+            (keys, graph_rejected)
+        });
+        if !graph_rejected_coords.is_empty() {
+            effective_fresh.retain(|_, m| {
+                !graph_rejected_coords.contains(&(m.namespace.clone(), m.name.clone()))
+            });
+            for (uid, old) in &self.cache {
+                if graph_rejected_coords.contains(&(old.namespace.clone(), old.name.clone())) {
+                    effective_fresh.insert(uid.clone(), old.clone());
+                }
+            }
+        }
+        self.cache = effective_fresh;
+        self.state.enqueue_all(keys);
+    }
+
+    fn apply_event(&mut self, ev: ClientWatchEvent<RawObject>) -> EventOutcome {
+        let (raw, deleted) = match ev {
+            ClientWatchEvent::Added(raw) | ClientWatchEvent::Modified(raw) => (raw, false),
+            ClientWatchEvent::Deleted(raw) => (raw, true),
+            ClientWatchEvent::Bookmark {
+                resource_version, ..
+            } => {
+                self.record_rv(&resource_version);
+                return EventOutcome::Applied;
+            }
+            ClientWatchEvent::Error(_) => return EventOutcome::Relist,
+        };
+        // Record any decodable numeric RV BEFORE validating/rejecting an empty
+        // UID or malformed body so a UID-less watch event at RV 20 advances the
+        // watermark and prevents a stale LIST at RV 15 from reopening GC.
+        let (decoded, rv_num) = decode_meta_and_rv(&raw);
+        if let Some(n) = rv_num {
+            self.record_rv_num(n);
+        }
+        let Some(meta) = decoded else {
+            return EventOutcome::Corrupt;
+        };
+        let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
+        let keys = if deleted {
+            if self.cache.remove(&meta.uid).is_none() {
+                self.cache.retain(|_, m| {
+                    !(m.namespace == meta.namespace
+                        && m.name == meta.name
+                        && !is_stale_rv(&meta.resource_version, &m.resource_version))
+                });
+            }
+            self.state.with_graph(|g| {
+                g.observe_deleted_for_source(source_id, api_version, kind, &meta, None)
+            })
+        } else {
+            let stale = self.cache.values().any(|existing| {
+                (existing.uid == meta.uid
+                    || (existing.namespace == meta.namespace && existing.name == meta.name))
+                    && is_stale_monitor_item_rv(&meta.resource_version, &existing.resource_version)
+            });
+            if stale {
+                Vec::new()
+            } else {
+                self.cache.retain(|uid, existing| {
+                    !(uid != &meta.uid
+                        && existing.namespace == meta.namespace
+                        && existing.name == meta.name)
+                });
+                let old = self.cache.insert(meta.uid.clone(), meta.clone());
+                self.state.with_graph(|g| {
+                    g.observe_from_source(source_id, &meta, old.as_ref(), api_version, kind)
+                })
+            }
+        };
+        self.state.enqueue_all(keys);
+        EventOutcome::Applied
+    }
+
+    /// One complete paged `LIST`: every page is fetched (following
+    /// `continue`) and every item decoded before anything is returned. A
+    /// `410 Expired` continuation restarts from page 1. Returns `None` on
+    /// shutdown; otherwise the FIRST page's `resourceVersion` (the snapshot
+    /// every later page belongs to) and all items.
+    ///
+    /// Every RECEIVED page is evidence of server state, even one that is then
+    /// rejected: its collection `resourceVersion` and EVERY decodable item RV
+    /// (UID-less or not) are folded into [`Self::max_seen_rv`] as soon as the
+    /// page arrives — BEFORE any `Inconsistent` / `Decode` rejection and
+    /// independently of later pages — so neither a rejected page nor a
+    /// `410 Expired` restart on page 2+ can discard a newer watermark and let
+    /// a stale retry (e.g. an empty LIST at RV 15 after an item at RV 20 was
+    /// seen) withdraw a cached blocker and reopen GC.
+    async fn list_paged(
+        &mut self,
+        collection: &CollectionRef,
+        shutdown: &mut ShutdownSignal,
+    ) -> Option<Result<(String, Vec<ObjectMeta>), ListFailure>> {
+        let mut expired_restarts = 0usize;
+        'restart: loop {
+            let mut items = Vec::new();
+            let mut rv = String::new();
+            let mut cont = String::new();
+            loop {
+                let opts = ListOptions {
+                    limit: LIST_PAGE_SIZE,
+                    continue_: cont.clone(),
+                    ..ListOptions::default()
+                };
+                let page = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return None,
+                    r = self.client.list(&self.request, collection, &opts) => r,
+                };
+                let page = match page {
+                    Ok(p) => p,
+                    Err(e) if !cont.is_empty() && e.is_gone() => {
+                        expired_restarts += 1;
+                        if expired_restarts > MAX_EXPIRED_RESTARTS {
+                            return Some(Err(ListFailure::Continuation));
+                        }
+                        continue 'restart;
+                    }
+                    Err(_) if !cont.is_empty() => return Some(Err(ListFailure::Continuation)),
+                    Err(e) => return Some(Err(ListFailure::Client(e))),
+                };
+                // Record the page envelope AND every decodable item RV into the
+                // persistent watermark FIRST (never into a page-local
+                // accumulator a rejection or a `410` restart could drop).
+                self.record_rv(&page.metadata.resource_version);
+                let decoded: Vec<Option<ObjectMeta>> = page
+                    .items
+                    .iter()
+                    .map(|raw| {
+                        let (m, rv_num) = decode_meta_and_rv(raw);
+                        if let Some(n) = rv_num {
+                            self.record_rv_num(n);
+                        }
+                        m
+                    })
+                    .collect();
+                if cont.is_empty() {
+                    rv.clone_from(&page.metadata.resource_version);
+                    if rv.is_empty() && !page.metadata.continue_.is_empty() {
+                        // A paginated snapshot must name its revision.
+                        return Some(Err(ListFailure::Inconsistent));
+                    }
+                } else if page.metadata.resource_version != rv {
+                    // Mixed-revision pages: a continuation served from
+                    // another snapshot may miss objects (e.g. a blocker)
+                    // that the WATCH from page 1's revision will never
+                    // replay. Discard the partial snapshot; the caller
+                    // stays unsynced and restarts from page 1.
+                    return Some(Err(ListFailure::Inconsistent));
+                }
+                for m in decoded {
+                    let Some(m) = m else {
+                        return Some(Err(ListFailure::Decode));
+                    };
+                    items.push(m);
+                }
+                if page.metadata.continue_.is_empty() {
+                    return Some(Ok((rv, items)));
+                }
+                cont.clone_from(&page.metadata.continue_);
+            }
+        }
+    }
+
+    async fn run(mut self, mut shutdown: ShutdownSignal) {
+        let collection = CollectionRef::new(self.info.gvr.clone(), NamespaceScope::Cluster);
+        let mut backoff = INITIAL_BACKOFF;
+        while !shutdown.is_triggered() {
+            let Some(listed) = self.list_paged(&collection, &mut shutdown).await else {
+                break;
+            };
+            let rv = match listed {
+                Ok((rv, _items)) if self.is_stale_list(&rv) => {
+                    // Reject stale LIST completely: do NOT withdraw newer
+                    // objects, do NOT roll back the cache, and do NOT reopen
+                    // GC. Keep the monitor unsynced and retry until a fresh
+                    // LIST with `list_rv >= max_seen_rv` arrives.
+                    self.mark_unsynced();
+                    if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+                Ok((rv, items)) => {
+                    self.apply_list(&rv, items);
+                    self.mark_synced();
+                    rv
+                }
+                Err(failure) => {
+                    match failure {
+                        ListFailure::Client(e) if e.is_not_found() => {
+                            // This version is not served (e.g. the CRD was
+                            // deleted): withdraw ITS observations; objects
+                            // still served through another version stay.
+                            self.apply_list("", Vec::new());
+                            self.mark_synced();
+                        }
+                        ListFailure::Client(e) if e.is_method_not_allowed() => {
+                            // Not listable: the collector can never observe
+                            // this kind, so it must not wait for it.
+                            self.mark_synced();
+                        }
+                        // Codec / transport / server errors (or any failure on
+                        // a continuation page): the snapshot is unknown (events
+                        // may have been missed since the last watch), so fail
+                        // closed until a clean relist.
+                        ListFailure::Client(_)
+                        | ListFailure::Continuation
+                        | ListFailure::Decode
+                        | ListFailure::Inconsistent => self.mark_unsynced(),
+                    }
+                    if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+            };
+            backoff = INITIAL_BACKOFF;
+            let opts = WatchOptions {
+                resource_version: rv,
+                allow_watch_bookmarks: true,
+                ..WatchOptions::default()
+            };
+            let watched = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                w = self.client.watch(&self.request, &collection, &opts) => w,
+            };
+            let Ok(mut stream) = watched else {
+                // Nothing is observed between the LIST and a successful
+                // WATCH: re-gate until the next clean relist.
+                self.mark_unsynced();
+                if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                    break;
+                }
+                continue;
+            };
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return self.finish(),
+                    ev = stream.next_event() => ev,
+                };
+                match next {
+                    Some(Ok(ev)) => match self.apply_event(ev) {
+                        EventOutcome::Applied => {}
+                        EventOutcome::Relist | EventOutcome::Corrupt => break,
+                    },
+                    // Wire-level failure (malformed frame, transport reset)
+                    // or clean end of stream.
+                    Some(Err(_)) | None => break,
+                }
+            }
+            // The watch ended for ANY reason (in-band `ERROR` such as
+            // `410 Expired`, corrupt event, stream error, or clean EOF):
+            // nothing is observed until the replacement LIST completes, so
+            // re-gate (and bump the epoch) BEFORE starting it. Only a clean
+            // replacement LIST lowers the gate again.
+            self.mark_unsynced();
+        }
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        // Never leave the collector gated on a monitor that stopped (only
+        // happens on shutdown).
+        self.mark_synced();
+    }
+}
+
+/// GVRs whose initial-sync gate has been raised (shared by the registry
+/// hook, the initial snapshot, and nothing else).
+type Gated = Arc<Mutex<HashSet<GroupVersionResource>>>;
+
+/// Raises the collector's initial-sync gate for every registry kind not in
+/// `typed`, NOW and — through a synchronous [`ResourceRegistry`]
+/// registration hook — for every kind registered later, before
+/// [`ResourceRegistry::register`] returns.
+///
+/// Must be called before any controller runs and before [`supervise`];
+/// every gate raised here is lowered by exactly one monitor spawned by
+/// [`supervise`].
+///
+/// The returned guard owns the registry hook (and through it `state`); the
+/// manager drops it on shutdown so a registry shared by successive managers
+/// never retains (or keeps gating) a stopped manager's graph.
+pub(crate) fn install_gate(
+    registry: &ResourceRegistry,
+    state: &GcState,
+    typed: &[GroupVersionResource],
+) -> RegisterHookGuard {
+    let gated: Gated = Arc::new(Mutex::new(typed.iter().cloned().collect()));
+    let (hook_gated, hook_state) = (Arc::clone(&gated), state.clone());
+    // Hook FIRST, snapshot second: a kind registered in between is gated by
+    // the hook and found already gated by the snapshot (counted once).
+    let guard = registry.add_register_hook(Arc::new(move |info: &ResourceInfo| {
+        if hook_gated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(info.gvr.clone())
+        {
+            hook_state.monitor_started();
+        }
+    }));
+    let all = registry.all();
+    let mut g = gated.lock().unwrap_or_else(PoisonError::into_inner);
+    for info in all {
+        if g.insert(info.gvr.clone()) {
+            state.monitor_started();
+        }
+    }
+    guard
+}
+
+/// Spawns one metadata monitor for every registry kind not in `typed` and
+/// keeps attaching monitors for newly registered kinds until `shutdown`.
+///
+/// The gate of every monitored kind was already raised by [`install_gate`].
+pub(crate) async fn supervise<C>(
+    client: C,
+    request: RequestContext,
+    registry: ResourceRegistry,
+    state: GcState,
+    typed: Vec<GroupVersionResource>,
+    mut shutdown: ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let mut rx = registry.subscribe();
+    let mut attached: HashSet<GroupVersionResource> = typed.into_iter().collect();
+    let mut set = JoinSet::new();
+    loop {
+        rx.borrow_and_update();
+        for info in registry.all() {
+            if attached.insert(info.gvr.clone()) {
+                let m = Monitor {
+                    client: client.clone(),
+                    request: request.clone(),
+                    api_version: info.api_version(),
+                    source_id: state.next_source_id(),
+                    info,
+                    state: state.clone(),
+                    cache: HashMap::new(),
+                    max_seen_rv: None,
+                    synced: false,
+                };
+                // PERF-ALLOW(spawn-in-loop): one long-lived monitor per registered kind
+                set.spawn(m.run(shutdown.clone()));
+            }
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    shutdown.cancelled().await;
+                    break;
+                }
+            }
+        }
+    }
+    while set.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_meta::PartialObjectMetadata;
+    use rk_client_api::ContentFormat;
+
+    fn raw(uid: &str) -> RawObject {
+        let m = PartialObjectMetadata {
+            metadata: ObjectMeta {
+                name: "w".to_owned(),
+                uid: uid.to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..PartialObjectMetadata::default()
+        };
+        let Ok(body) = crate::resource::encode_message(&m, ContentFormat::Json) else {
+            panic!("encode failed");
+        };
+        RawObject::from_body(body)
+    }
+
+    /// R3 P1-4: an item without `metadata.uid` is an integrity failure.
+    #[test]
+    fn r3_p1_4_uid_less_metadata_is_a_decode_failure() {
+        assert!(decode_meta_with_uid(&raw("u1")).is_some());
+        assert!(decode_meta_with_uid(&raw("")).is_none());
+    }
+
+    /// R3 P2-4: the gate hook is owned by the returned guard; dropping it
+    /// unregisters the hook and releases the captured GC state, and later
+    /// registrations no longer touch it.
+    #[test]
+    fn r3_p2_4_gate_guard_releases_the_gc_state() {
+        let registry = ResourceRegistry::empty();
+        for _ in 0..3 {
+            let state = GcState::default();
+            let guard = install_gate(&registry, &state, &[]);
+            assert_eq!(registry.register_hook_count(), 1);
+            let graph = Arc::downgrade(&state.graph);
+            drop(guard);
+            assert_eq!(registry.register_hook_count(), 0);
+            let epoch = state.sync_epoch();
+            registry.register(ResourceInfo::new(
+                "example.com",
+                "v1",
+                "widgets",
+                "Widget",
+                true,
+            ));
+            assert_eq!(state.sync_epoch(), epoch, "a dropped hook still ran");
+            drop(state);
+            assert!(graph.upgrade().is_none(), "stopped GC graph retained");
+        }
+    }
+}

@@ -1,0 +1,33 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "node/v1",
+ "group": "node.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/node/v1",
+ "proto_package": "k8s.io.api.node.v1",
+ "messages": [
+  {"name":"Overhead","fields": [
+   {"go":"PodFixed","json":"podFixed","tag":1,"proto_name":"podFixed","type":{"shape":"map","kind":"quantity"},"go_type":"v1.ResourceList","omit_empty":true,"nullable":true,"optional":true}
+  ]},
+  {"name":"RuntimeClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Handler","json":"handler","tag":2,"proto_name":"handler","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Overhead","json":"overhead","tag":3,"proto_name":"overhead","type":{"shape":"ptr","kind":"msg","msg":"node/v1.Overhead"},"go_type":"*v1.Overhead","omit_empty":true,"optional":true},
+   {"go":"Scheduling","json":"scheduling","tag":4,"proto_name":"scheduling","type":{"shape":"ptr","kind":"msg","msg":"node/v1.Scheduling"},"go_type":"*v1.Scheduling","omit_empty":true,"optional":true}
+  ]},
+  {"name":"RuntimeClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"node/v1.RuntimeClass"},"go_type":"[]v1.RuntimeClass","nullable":true}
+  ]},
+  {"name":"Scheduling","fields": [
+   {"go":"NodeSelector","json":"nodeSelector","tag":1,"proto_name":"nodeSelector","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true,"map_type":"atomic"},
+   {"go":"Tolerations","json":"tolerations","tag":2,"proto_name":"tolerations","type":{"shape":"list","kind":"msg","msg":"core/v1.Toleration"},"go_type":"[]v1.Toleration","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"RuntimeClass","msg":"node/v1.RuntimeClass","list_kind":"RuntimeClassList","list_msg":"node/v1.RuntimeClassList","plural":"runtimeclasses","singular":"runtimeclass","namespaced":false,"short_names":[],"categories":[],"subresources":[]}
+ ],
+ "defaults": []
+}

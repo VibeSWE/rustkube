@@ -1,0 +1,4027 @@
+//! Consolidated integration test suite for `rk-kubelet-streaming` (single ELF binary).
+//!
+//! Covers all Phase-1 build-graph exit criteria end-to-end over real HTTPS TLS (`:10250`),
+//! real `rk-authn` mTLS + ServiceAccount JWT + `rk-authz` RBAC, real `SCM_RIGHTS` fd
+//! passing (`HelperServer` + `ScmBackend`), real Linux PTYs (`TIOCSWINSZ`), real TCP
+//! forwarding, and cgroup v2 `/metrics/resource` scraping.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::let_underscore_must_use
+)]
+
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream};
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Empty};
+use hyper::client::conn::http1 as client_http1;
+use hyper_util::rt::TokioIo;
+use rk_authn::{
+    AuthenticatorChain, BoundObjectKind, CaBootstrapConfig, ClusterCa, InMemoryBoundObjectStore,
+    IssueTokenParams, LeafCertSpec, ObjectRef, ServiceAccountTokenAuthenticator, SignedCertificate,
+    SigningKey, SigningKeyRing, SystemClock, X509Authenticator,
+};
+use rk_authz::{Authorizer, AuthorizerChain, Decision, PrivilegedGroups};
+use rk_client_api::Identity;
+use rk_kubelet_streaming::auth::{
+    AuthzAdapter, AuthzAttrs, ChainAuthenticator, KubeletAuthorizer, SUBRESOURCE_HEALTHZ,
+    SUBRESOURCE_LOG, SUBRESOURCE_METRICS, SUBRESOURCE_PROXY,
+};
+use rk_kubelet_streaming::backend::{
+    BoxFuture, ConfinedLogTarget, ContainerLogState, InMemoryLogResolver, ProcessIo,
+    StreamingBackend,
+};
+use rk_kubelet_streaming::portforward::{NetnsDialer, NetnsPathDialer};
+use rk_kubelet_streaming::scm::{HelperHandler, HelperServer, ScmBackend, Spawned, dial_in_netns};
+use rk_kubelet_streaming::stats::{CgroupV2StatsSource, ContainerCgroupEntry, PodCgroupEntry};
+use rk_kubelet_streaming::{
+    BackendError, ContainerRef, KubeletServer, PodRef, ProcessStdio, ServerHandle, ServerLimits,
+    StreamRequest, TlsMaterial,
+};
+use rk_stream::channel::{CLOSE_CHANNEL, status};
+use rk_stream::spdy::exec::ExecStreams;
+use rk_stream::spdy::portforward::{self as spdy_pf, PROTOCOL_V1 as SPDY_PF_V1};
+use rk_stream::spdy::session::{Session, SessionConfig};
+use rk_stream::ws::channel::{ExecCodec, PortForwardCodec, PortForwardMsg, serve_exec};
+use rk_stream::ws::frame::{CLOSE_NORMAL, Message, WsCodec, opcode};
+use rk_stream::ws::handshake::{PortForwardProtocol, generate_key};
+use rk_stream::ws::tunnel::WsTunnel;
+use rk_stream::{
+    Channel, ChannelMsg, ChannelSet, Role, StreamOptions, StreamProtocol, TerminalSize,
+};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+
+const NODE_NAME: &str = "worker-node-1";
+
+// -----------------------------------------------------------------------------
+// Shared test harness: real PKI, real authn/authz, real SCM_RIGHTS helper.
+// -----------------------------------------------------------------------------
+
+struct TestPki {
+    ca: ClusterCa,
+    server: SignedCertificate,
+    admin_client: SignedCertificate,
+    healthz_only_client: SignedCertificate,
+    log_only_client: SignedCertificate,
+    proxy_get_client: SignedCertificate,
+    proxy_create_client: SignedCertificate,
+    nobody_client: SignedCertificate,
+    sa_authn: Arc<ServiceAccountTokenAuthenticator>,
+    bound_store: Arc<InMemoryBoundObjectStore>,
+    metrics_reader_jwt: String,
+}
+
+impl TestPki {
+    fn new() -> Self {
+        let clock = SystemClock;
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).unwrap();
+        let server = ca
+            .sign_leaf(
+                &LeafCertSpec::server(
+                    "kubelet",
+                    vec!["localhost".into()],
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ),
+                &clock,
+            )
+            .unwrap();
+        let admin_client = ca
+            .sign_leaf(
+                &LeafCertSpec::client("kube-apiserver", vec!["system:masters".into()]),
+                &clock,
+            )
+            .unwrap();
+        let healthz_only_client = ca
+            .sign_leaf(&LeafCertSpec::client("healthz-only", vec![]), &clock)
+            .unwrap();
+        let log_only_client = ca
+            .sign_leaf(&LeafCertSpec::client("log-only", vec![]), &clock)
+            .unwrap();
+        let proxy_get_client = ca
+            .sign_leaf(&LeafCertSpec::client("proxy-get", vec![]), &clock)
+            .unwrap();
+        let proxy_create_client = ca
+            .sign_leaf(&LeafCertSpec::client("proxy-create", vec![]), &clock)
+            .unwrap();
+        let nobody_client = ca
+            .sign_leaf(&LeafCertSpec::client("nobody", vec![]), &clock)
+            .unwrap();
+
+        let signing_key = SigningKey::generate().unwrap();
+        let ring = Arc::new(SigningKeyRing::new(signing_key));
+        let sa_authn = Arc::new(
+            ServiceAccountTokenAuthenticator::new("https://kubernetes.default.svc", ring).unwrap(),
+        );
+        let bound_store = Arc::new(InMemoryBoundObjectStore::new());
+        bound_store.insert(
+            BoundObjectKind::ServiceAccount,
+            "monitoring",
+            "metrics-reader",
+            "sa-uid-1",
+        );
+        bound_store.insert_pod(
+            "monitoring",
+            "prom-scraper-0",
+            "pod-uid-prom",
+            "metrics-reader",
+            None,
+        );
+        let mut params = IssueTokenParams::new("monitoring", "metrics-reader", "sa-uid-1");
+        params.pod = Some(ObjectRef {
+            name: "prom-scraper-0".into(),
+            uid: "pod-uid-prom".into(),
+        });
+        let issued = sa_authn.issue_token(&params, &clock).unwrap();
+
+        Self {
+            ca,
+            server,
+            admin_client,
+            healthz_only_client,
+            log_only_client,
+            proxy_get_client,
+            proxy_create_client,
+            nobody_client,
+            sa_authn,
+            bound_store,
+            metrics_reader_jwt: issued.token,
+        }
+    }
+
+    fn tls_material(&self) -> TlsMaterial {
+        TlsMaterial {
+            cert_chain: vec![CertificateDer::from(self.server.cert_der.clone())],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.server.key_pkcs8_der.to_vec())),
+            client_ca: vec![CertificateDer::from(self.ca.cert_der().to_vec())],
+        }
+    }
+
+    fn authenticator(&self) -> Arc<ChainAuthenticator> {
+        let bundle = rk_authn::CaBundle::from_single_der(self.ca.cert_der()).unwrap();
+        let x509 = Arc::new(X509Authenticator::new(bundle));
+        // Deliberately enable anonymous fallback on the underlying chain to prove
+        // ChainAuthenticator + KubeletServer ALWAYS reject anonymous with 401!
+        let chain = AuthenticatorChain::new()
+            .with_allow_anonymous(true)
+            .with_x509(x509)
+            .with_service_account(Arc::clone(&self.sa_authn));
+        let lookup: Arc<dyn rk_authn::BoundObjectLookup> = self.bound_store.clone();
+        Arc::new(ChainAuthenticator::new(Arc::new(chain), lookup))
+    }
+
+    fn tls_connector(&self, client: Option<&SignedCertificate>) -> TlsConnector {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(self.ca.cert_der().to_vec()))
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut cfg = match client {
+            Some(c) => builder
+                .with_client_auth_cert(
+                    vec![CertificateDer::from(c.cert_der.clone())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(c.key_pkcs8_der.to_vec())),
+                )
+                .unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        TlsConnector::from(Arc::new(cfg))
+    }
+}
+
+/// Custom fine-grained RBAC-style authorizer plugged into `rk_authz::AuthorizerChain`
+/// alongside `PrivilegedGroups` (`system:masters`).
+struct TestPolicyAuthorizer;
+
+impl Authorizer for TestPolicyAuthorizer {
+    fn decide(&self, attrs: &rk_authz::Attributes<'_>) -> Decision {
+        let rk_authz::Target::Resource(res) = attrs.request.target else {
+            return Decision::NoOpinion;
+        };
+        if res.resource != "nodes" || res.name != NODE_NAME {
+            return Decision::NoOpinion;
+        }
+        match (attrs.request.user.name, attrs.request.verb, res.subresource) {
+            ("healthz-only", "get", SUBRESOURCE_HEALTHZ)
+            | ("log-only", "get", SUBRESOURCE_LOG)
+            | ("proxy-get", "get", SUBRESOURCE_PROXY)
+            | ("proxy-create", "create", SUBRESOURCE_PROXY)
+            | ("system:serviceaccount:monitoring:metrics-reader", "get", SUBRESOURCE_METRICS) => {
+                Decision::Allow
+            }
+            _ => Decision::NoOpinion,
+        }
+    }
+}
+
+fn test_authorizer() -> Arc<dyn KubeletAuthorizer> {
+    let chain = AuthorizerChain::new(vec![
+        Arc::new(PrivilegedGroups::new(vec!["system:masters".into()])),
+        Arc::new(TestPolicyAuthorizer),
+    ]);
+    Arc::new(AuthzAdapter::new(Arc::new(chain)))
+}
+
+/// Real `SCM_RIGHTS` runtime helper implementing PTY exec, pipe exec/attach, and TCP dial.
+struct RealScmHelper {
+    exec_calls: Arc<AtomicUsize>,
+    quiet_released: Arc<AtomicBool>,
+    quiet_stuck_release: Arc<AtomicBool>,
+}
+
+impl RealScmHelper {
+    fn new() -> Self {
+        Self {
+            exec_calls: Arc::new(AtomicUsize::new(0)),
+            quiet_released: Arc::new(AtomicBool::new(false)),
+            quiet_stuck_release: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn open_pty() -> std::io::Result<(OwnedFd, OwnedFd)> {
+        let flags = rustix::pty::OpenptFlags::RDWR
+            | rustix::pty::OpenptFlags::NOCTTY
+            | rustix::pty::OpenptFlags::CLOEXEC;
+        let master = rustix::pty::openpt(flags)?;
+        rustix::pty::grantpt(&master)?;
+        rustix::pty::unlockpt(&master)?;
+        let slave_name = rustix::pty::ptsname(&master, Vec::new())?;
+        let slave = rustix::fs::open(
+            slave_name.as_c_str(),
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        Ok((master, slave))
+    }
+}
+
+impl HelperHandler for RealScmHelper {
+    fn exec(&self, target: &ContainerRef, req: &StreamRequest) -> Result<Spawned, BackendError> {
+        self.exec_calls.fetch_add(1, Ordering::SeqCst);
+        if target.container == "missing" {
+            return Err(BackendError::not_found("container not found"));
+        }
+        if req.tty && req.command.first().map(String::as_str) == Some("pty-eof") {
+            let (master, slave) = Self::open_pty()?;
+            // Ensure canonical mode with ECHO off (so output is deterministic) and VEOF = Ctrl-D.
+            let mut termios = rustix::termios::tcgetattr(&slave)?;
+            termios.local_modes |= rustix::termios::LocalModes::ICANON;
+            termios.local_modes &= !rustix::termios::LocalModes::ECHO;
+            rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &termios)?;
+            let wait = Box::new(move || -> i32 {
+                let mut input = Vec::new();
+                let mut buf = [0u8; 256];
+                loop {
+                    match rustix::io::read(&slave, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => input.extend_from_slice(&buf[..n]),
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => break,
+                    }
+                }
+                let msg = format!("PTY_EOF_GOT:{}\n", String::from_utf8_lossy(&input));
+                let _ = rustix::io::write(&slave, msg.as_bytes());
+                drop(slave);
+                0
+            });
+            return Ok(Spawned {
+                stdio: ProcessStdio::Pty { master },
+                wait,
+            });
+        }
+        if req.tty && req.command.first().map(String::as_str) == Some("pty-resize-drain") {
+            let (master, slave) = Self::open_pty()?;
+            // Raw mode so Linux n_tty line discipline passes 100% of arbitrary stdin bytes
+            // verbatim without canonical 4 KiB line-buffer truncation or echo backpressure.
+            let mut termios = rustix::termios::tcgetattr(&slave)?;
+            termios.make_raw();
+            rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &termios)?;
+            let want_w: u16 = req
+                .command
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(140);
+            let want_h: u16 = req
+                .command
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(52);
+            let want_bytes: usize = req.command.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let wait = Box::new(move || -> i32 {
+                // Phase 1: wait for TIOCSWINSZ BEFORE reading a single byte of stdin!
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut observed = (0u16, 0u16);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(ws) = rustix::termios::tcgetwinsize(&slave) {
+                        observed = (ws.ws_col, ws.ws_row);
+                        if observed == (want_w, want_h) {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // Phase 2: now read all expected stdin bytes and hash them to prove zero loss!
+                let mut got = 0usize;
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut buf = [0u8; 8192];
+                while got < want_bytes {
+                    match rustix::io::read(&slave, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for &b in &buf[..n] {
+                                hash ^= u64::from(b);
+                                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                            }
+                            got += n;
+                        }
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => break,
+                    }
+                }
+                let msg = format!(
+                    "SIZE={}x{} STDIN={} HASH={:016x}\n",
+                    observed.0, observed.1, got, hash
+                );
+                let _ = rustix::io::write(&slave, msg.as_bytes());
+                drop(slave);
+                0
+            });
+            return Ok(Spawned {
+                stdio: ProcessStdio::Pty { master },
+                wait,
+            });
+        }
+        if req.tty && req.command.first().map(String::as_str) == Some("pty-stdin-exact") {
+            let (master, slave) = Self::open_pty()?;
+            let mut termios = rustix::termios::tcgetattr(&slave)?;
+            termios.make_raw();
+            rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &termios)?;
+            let want_bytes: usize = req.command.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let wait = Box::new(move || -> i32 {
+                let mut got = 0usize;
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut buf = [0u8; 8192];
+                while got < want_bytes {
+                    match rustix::io::read(&slave, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for &b in &buf[..n] {
+                                hash ^= u64::from(b);
+                                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                            }
+                            got += n;
+                        }
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => break,
+                    }
+                }
+                let msg = format!("STDIN={got} HASH={hash:016x}\n");
+                let _ = rustix::io::write(&slave, msg.as_bytes());
+                drop(slave);
+                0
+            });
+            return Ok(Spawned {
+                stdio: ProcessStdio::Pty { master },
+                wait,
+            });
+        }
+        if req.tty {
+            let (master, slave) = Self::open_pty()?;
+            // Parse expected target size & exit code from command:
+            // e.g. ["pty-resize", "132", "48", "42"]
+            let want_w: u16 = req
+                .command
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(132);
+            let want_h: u16 = req
+                .command
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(48);
+            let exit_code: i32 = req.command.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let wait = Box::new(move || -> i32 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut observed = (0u16, 0u16);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(ws) = rustix::termios::tcgetwinsize(&slave) {
+                        observed = (ws.ws_col, ws.ws_row);
+                        if observed == (want_w, want_h) {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let msg = format!("SIZE={}x{}\n", observed.0, observed.1);
+                let _ = rustix::io::write(&slave, msg.as_bytes());
+                // Drop slave so master sees EIO (EOF) after draining.
+                drop(slave);
+                exit_code
+            });
+            return Ok(Spawned {
+                stdio: ProcessStdio::Pty { master },
+                wait,
+            });
+        }
+
+        // Full-duplex deadlock regression mode: writes `stdout_bytes` (>256 KiB) to stdout
+        // BEFORE reading a single byte of stdin!
+        if req.command.first().map(String::as_str) == Some("full-duplex") {
+            let stdout_bytes: usize = req
+                .command
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300 * 1024);
+            let (in_r, in_w) = rustix::pipe::pipe()?;
+            let (out_r, out_w) = rustix::pipe::pipe()?;
+            let (err_r, err_w) = rustix::pipe::pipe()?;
+            let wait = Box::new(move || -> i32 {
+                // Phase 1: write >256 KiB to stdout BEFORE touching stdin!
+                {
+                    let mut out_f = std::fs::File::from(out_w);
+                    let payload = vec![b'S'; stdout_bytes];
+                    if out_f.write_all(&payload).is_err() {
+                        return 2;
+                    }
+                }
+                // Phase 2: now read all of stdin until EOF!
+                let mut stdin_data = Vec::new();
+                {
+                    let mut in_f = std::fs::File::from(in_r);
+                    let _ = in_f.read_to_end(&mut stdin_data);
+                }
+                // Phase 3: report exact stdin byte count on stderr!
+                {
+                    let mut err_f = std::fs::File::from(err_w);
+                    let _ = write!(err_f, "STDIN_LEN={}", stdin_data.len());
+                }
+                0
+            });
+            return Ok(Spawned {
+                stdio: ProcessStdio::Pipes {
+                    stdin: Some(in_w),
+                    stdout: Some(out_r),
+                    stderr: Some(err_r),
+                },
+                wait,
+            });
+        }
+
+        // Non-TTY pipes: read stdin until EOF (testing v5 CLOSE half-close), write
+        // uppercase to stdout and diagnostic to stderr, return configured exit code.
+        let (in_r, in_w) = rustix::pipe::pipe()?;
+        let (out_r, out_w) = rustix::pipe::pipe()?;
+        let (err_r, err_w) = rustix::pipe::pipe()?;
+        let want_stdin = req.stdin;
+        let want_stdout = req.stdout;
+        let want_stderr = req.stderr;
+        let exit_code: i32 = req.command.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+        let wait = Box::new(move || -> i32 {
+            let mut input = Vec::new();
+            if want_stdin {
+                let mut f = std::fs::File::from(in_r);
+                let _ = f.read_to_end(&mut input);
+            } else {
+                drop(in_r);
+            }
+            if want_stdout {
+                let upper = String::from_utf8_lossy(&input).to_uppercase();
+                let mut f = std::fs::File::from(out_w);
+                let _ = f.write_all(format!("OUT:{upper}").as_bytes());
+            } else {
+                drop(out_w);
+            }
+            if want_stderr {
+                let mut f = std::fs::File::from(err_w);
+                let _ = f.write_all(b"ERR:diag\n");
+            } else {
+                drop(err_w);
+            }
+            exit_code
+        });
+
+        Ok(Spawned {
+            stdio: ProcessStdio::Pipes {
+                stdin: want_stdin.then_some(in_w),
+                stdout: want_stdout.then_some(out_r),
+                stderr: want_stderr.then_some(err_r),
+            },
+            wait,
+        })
+    }
+
+    fn attach(&self, target: &ContainerRef, req: &StreamRequest) -> Result<Spawned, BackendError> {
+        if target.container == "quiet-stuck" {
+            // Quiet child that holds stdin pipe open WITHOUT EVER READING until the test
+            // sets `quiet_stuck_release`, so filling stdin genuinely saturates the pipe + channel.
+            let (in_r, in_w) = rustix::pipe::pipe()?;
+            let (out_r, out_w) = rustix::pipe::pipe()?;
+            let release = Arc::clone(&self.quiet_stuck_release);
+            let wait = Box::new(move || -> i32 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !release.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drop(in_r);
+                drop(out_w);
+                0
+            });
+            return Ok(Spawned {
+                stdio: ProcessStdio::Pipes {
+                    stdin: req.stdin.then_some(in_w),
+                    stdout: req.stdout.then_some(out_r),
+                    stderr: None,
+                },
+                wait,
+            });
+        }
+        if target.container == "quiet" {
+            // Quiet long-lived attach: produces no output, blocks reading stdin until the
+            // server drops the stdin write fd on client disconnect or server shutdown!
+            let (in_r, in_w) = rustix::pipe::pipe()?;
+            let (out_r, out_w) = rustix::pipe::pipe()?;
+            let released = Arc::clone(&self.quiet_released);
+            let wait = Box::new(move || -> i32 {
+                let mut f = std::fs::File::from(in_r);
+                let mut sink = Vec::new();
+                let _ = f.read_to_end(&mut sink);
+                drop(out_w);
+                released.store(true, Ordering::SeqCst);
+                0
+            });
+            return Ok(Spawned {
+                stdio: ProcessStdio::Pipes {
+                    stdin: req.stdin.then_some(in_w),
+                    stdout: req.stdout.then_some(out_r),
+                    stderr: None,
+                },
+                wait,
+            });
+        }
+        let (out_r, out_w) = rustix::pipe::pipe()?;
+        let wait = Box::new(move || -> i32 {
+            let mut f = std::fs::File::from(out_w);
+            let _ = f.write_all(b"attached-banner\n");
+            0
+        });
+        Ok(Spawned {
+            stdio: ProcessStdio::Pipes {
+                stdin: None,
+                stdout: req.stdout.then_some(out_r),
+                stderr: None,
+            },
+            wait,
+        })
+    }
+
+    fn dial(&self, _pod: &PodRef, port: u16) -> Result<OwnedFd, BackendError> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let stream = StdTcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        Ok(OwnedFd::from(stream))
+    }
+}
+
+struct TestRig {
+    _dir: tempfile::TempDir,
+    log_root: PathBuf,
+    log_resolver: Arc<InMemoryLogResolver>,
+    cgroup_root: PathBuf,
+    _helper: HelperServer,
+    exec_calls: Arc<AtomicUsize>,
+    quiet_released: Arc<AtomicBool>,
+    quiet_stuck_release: Arc<AtomicBool>,
+    pki: TestPki,
+    handle: ServerHandle,
+}
+
+impl TestRig {
+    async fn start(limits: ServerLimits) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("helper.sock");
+        let log_root = dir.path().join("pods");
+        let cgroup_root = dir.path().join("cgroup");
+        std::fs::create_dir_all(&log_root).unwrap();
+        std::fs::create_dir_all(&cgroup_root).unwrap();
+
+        let helper_impl = Arc::new(RealScmHelper::new());
+        let exec_calls = Arc::clone(&helper_impl.exec_calls);
+        let quiet_released = Arc::clone(&helper_impl.quiet_released);
+        let quiet_stuck_release = Arc::clone(&helper_impl.quiet_stuck_release);
+        let helper = HelperServer::bind(&sock_path, helper_impl).unwrap();
+        let log_resolver = Arc::new(InMemoryLogResolver::new());
+        let backend = Arc::new(ScmBackend::new(&sock_path, &log_root, log_resolver.clone()));
+        let pki = TestPki::new();
+
+        // Seed cgroup v2 fixture tree.
+        std::fs::write(
+            cgroup_root.join("cpu.stat"),
+            "usage_usec 12500000\nuser_usec 10000000\nsystem_usec 2500000\n",
+        )
+        .unwrap();
+        std::fs::write(cgroup_root.join("memory.current"), "200000000\n").unwrap();
+        std::fs::write(cgroup_root.join("memory.stat"), "inactive_file 50000000\n").unwrap();
+
+        let c1 = cgroup_root.join("kubepods/pod-web/nginx");
+        std::fs::create_dir_all(&c1).unwrap();
+        std::fs::write(c1.join("cpu.stat"), "usage_usec 1500000\n").unwrap();
+        std::fs::write(c1.join("memory.current"), "32000000\n").unwrap();
+        std::fs::write(c1.join("memory.stat"), "inactive_file 2000000\n").unwrap();
+
+        let c2 = cgroup_root.join("kubepods/pod-web/sidecar");
+        std::fs::create_dir_all(&c2).unwrap();
+        std::fs::write(c2.join("cpu.stat"), "usage_usec 500000\n").unwrap();
+        std::fs::write(c2.join("memory.current"), "10000000\n").unwrap();
+        std::fs::write(c2.join("memory.stat"), "inactive_file 1000000\n").unwrap();
+
+        let stats = CgroupV2StatsSource::new(&cgroup_root)
+            .with_pods(vec![PodCgroupEntry {
+                namespace: "default".into(),
+                name: "web-0".into(),
+                cgroup_rel_path: None,
+                containers: vec![
+                    ContainerCgroupEntry {
+                        name: "nginx".into(),
+                        cgroup_rel_path: PathBuf::from("kubepods/pod-web/nginx"),
+                        start_time_seconds: Some(1_710_000_000.0),
+                    },
+                    ContainerCgroupEntry {
+                        name: "sidecar".into(),
+                        cgroup_rel_path: PathBuf::from("kubepods/pod-web/sidecar"),
+                        start_time_seconds: Some(1_710_000_010.0),
+                    },
+                ],
+            }])
+            .into_arc();
+
+        let server = KubeletServer::new(
+            NODE_NAME,
+            pki.tls_material(),
+            pki.authenticator(),
+            test_authorizer(),
+            backend,
+        )
+        .unwrap()
+        .with_stats(stats)
+        .with_limits(limits);
+
+        let handle = server
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+
+        Self {
+            _dir: dir,
+            log_root,
+            log_resolver,
+            cgroup_root,
+            _helper: helper,
+            exec_calls,
+            quiet_released,
+            quiet_stuck_release,
+            pki,
+            handle,
+        }
+    }
+
+    async fn connect(
+        &self,
+        client: Option<&SignedCertificate>,
+    ) -> (
+        client_http1::SendRequest<Empty<Bytes>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let tcp = TcpStream::connect(self.handle.local_addr()).await.unwrap();
+        let connector = self.pki.tls_connector(client);
+        let tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+        let task = tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        (sender, task)
+    }
+
+    async fn request(
+        &self,
+        client: Option<&SignedCertificate>,
+        method: Method,
+        uri: &str,
+        bearer: Option<&str>,
+    ) -> (StatusCode, http::HeaderMap, Bytes) {
+        let (mut sender, _task) = self.connect(client).await;
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = bearer {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = builder.body(Empty::<Bytes>::new()).unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, body)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 1. Authn / Authz / Method / Path Validation / Limits over Real HTTPS TLS
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_authn_authz_routing_and_limits() {
+    let rig = TestRig::start(ServerLimits {
+        max_concurrent_streams: 1,
+        ..ServerLimits::default()
+    })
+    .await;
+
+    // Seed a log file for default/web/app and register runtime metadata in `log_resolver`.
+    let log_dir = rig.log_root.join("default_web_1111-aaaa").join("app");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        log_dir.join("0.log"),
+        "2026-01-01T00:00:01Z stdout F hello\n",
+    )
+    .unwrap();
+    rig.log_resolver.set(
+        "default",
+        "web",
+        "app",
+        ContainerLogState {
+            pod_uid: "1111-aaaa".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+        },
+    );
+
+    // P2-6: Unregistered pod on disk MUST return 404 (ScmBackend never guesses via mtime!).
+    let unreg_dir = rig.log_root.join("default_unreg_9999-aaaa").join("app");
+    std::fs::create_dir_all(&unreg_dir).unwrap();
+    std::fs::write(
+        unreg_dir.join("0.log"),
+        "2026-01-01T00:00:01Z stdout F should-not-guess\n",
+    )
+    .unwrap();
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/unreg/app",
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "ScmBackend must not fall back to mtime guessing for unregistered containers"
+    );
+
+    // P2-5: Caller with ONLY `get nodes/healthz` gets 200 on `/healthz` and 403 on `/containerLogs`!
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.healthz_only_client),
+            Method::GET,
+            "/healthz",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"ok");
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.healthz_only_client),
+            Method::GET,
+            "/containerLogs/default/web/app",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Unauthenticated client -> 401 Unauthorized on every endpoint.
+    let (status, headers, _) = rig.request(None, Method::GET, "/healthz", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.contains_key(http::header::WWW_AUTHENTICATE));
+
+    let (status, _, _) = rig
+        .request(
+            None,
+            Method::GET,
+            "/containerLogs/default/web/app",
+            Some("bad.token.here"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Authenticated `nobody` -> 403 Forbidden everywhere.
+    for path in [
+        "/healthz",
+        "/metrics/resource",
+        "/containerLogs/default/web/app",
+    ] {
+        let (status, _, _) = rig
+            .request(Some(&rig.pki.nobody_client), Method::GET, path, None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "path={path}");
+    }
+
+    // `log-only` (ONLY `get nodes/log`) -> MUST get 403 on `/containerLogs` (upstream uses `nodes/proxy`)!
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.log_only_client),
+            Method::GET,
+            "/containerLogs/default/web/app",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // `proxy-get` (`get nodes/proxy`) -> 200 on `/containerLogs`, allowed on `GET /exec`
+    // (reaches upgrade check -> 400), denied (`403`) on `POST /exec` and `/metrics/resource`!
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.proxy_get_client),
+            Method::GET,
+            "/containerLogs/default/web/app",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"hello\n");
+
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.proxy_get_client),
+            Method::GET,
+            "/metrics/resource",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.proxy_get_client),
+            Method::GET,
+            "/exec/default/web/app?command=sh&output=1",
+            None,
+        )
+        .await;
+    // Authz succeeded (`get nodes/proxy`), failed at missing Upgrade header -> 400 (NOT 403).
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.proxy_get_client),
+            Method::POST,
+            "/exec/default/web/app?command=sh&output=1",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // `proxy-create` (`create nodes/proxy`) -> allowed on `POST /exec` (-> 400 missing upgrade),
+    // denied (`403`) on `GET /exec` and `GET /containerLogs`!
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.proxy_create_client),
+            Method::POST,
+            "/exec/default/web/app?command=sh&output=1",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.proxy_create_client),
+            Method::GET,
+            "/exec/default/web/app?command=sh&output=1",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.proxy_create_client),
+            Method::GET,
+            "/containerLogs/default/web/app",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Non-upstream query params (`stdin`/`stdout`) rejected with 400.
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/exec/default/web/app?command=sh&stdout=1",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Strict RFC 6455 handshake: POST with Upgrade: websocket -> 405, invalid key -> 400,
+    // missing Host -> 400, HTTP/1.0 -> 400, and NONE of them invoke the backend!
+    let before_calls = rig.exec_calls.load(Ordering::SeqCst);
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/exec/default/web/app?command=sh&output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(resp.headers().get(http::header::ALLOW).unwrap(), "GET");
+    }
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/exec/default/web/app?command=sh&output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "bad-key")
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    // P2-10: Missing Host header rejected with 400 before invoking backend!
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/exec/default/web/app?command=sh&output=1")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    // P2-10: Authenticated raw HTTP/1.0 WebSocket upgrade rejected with 400 and ZERO backend calls!
+    {
+        let tcp = TcpStream::connect(rig.handle.local_addr()).await.unwrap();
+        let mut tls = rig
+            .pki
+            .tls_connector(Some(&rig.pki.admin_client))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let raw_req = format!(
+            "GET /exec/default/web/app?command=sh&output=1 HTTP/1.0\r\n\
+             Host: localhost\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {}\r\n\
+             Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n\
+             \r\n",
+            generate_key()
+        );
+        tls.write_all(raw_req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut resp_bytes = Vec::new();
+        let _ = tls.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_str.starts_with("HTTP/1.0 400 ") || resp_str.starts_with("HTTP/1.1 400 "),
+            "HTTP/1.0 WebSocket upgrade must return 400 Bad Request, got: {resp_str:?}"
+        );
+    }
+    assert_eq!(
+        rig.exec_calls.load(Ordering::SeqCst),
+        before_calls,
+        "invalid WebSocket handshakes (including HTTP/1.0 and missing Host) must fail before invoking backend"
+    );
+
+    // `metrics-reader` (bound ServiceAccount Bearer JWT) -> 200 on /metrics/resource, 403 on logs;
+    // then revoking the bound Pod immediately causes 401!
+    let (status, headers, body) = rig
+        .request(
+            None,
+            Method::GET,
+            "/metrics/resource",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/plain")
+    );
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("node_cpu_usage_seconds_total 12.5\n")
+    );
+
+    let (status, _, _) = rig
+        .request(
+            None,
+            Method::GET,
+            "/containerLogs/default/web/app",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    rig.pki
+        .bound_store
+        .remove_by_name(BoundObjectKind::Pod, "monitoring", "prom-scraper-0");
+    let (status, _, _) = rig
+        .request(
+            None,
+            Method::GET,
+            "/metrics/resource",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "deleting bound pod must immediately revoke bound ServiceAccount JWT"
+    );
+
+    // Admin (`system:masters`) -> 200 on /healthz, 405 on wrong method, 400 on path traversal.
+    let (status, _, body) = rig
+        .request(Some(&rig.pki.admin_client), Method::GET, "/healthz", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"ok");
+
+    let (status, headers, _) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::POST,
+            "/containerLogs/default/web/app",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers.get(http::header::ALLOW).unwrap(), "GET");
+
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/../etc/passwd",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Concurrent stream limit (`max_concurrent_streams: 1`): hold one follow stream open,
+    // verify second concurrent stream gets 503 Service Unavailable.
+    let (mut s1, _t1) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let resp1 = s1
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/containerLogs/default/web/app?follow=true")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    let (status2, _, _) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/web/app",
+            None,
+        )
+        .await;
+    assert_eq!(status2, StatusCode::SERVICE_UNAVAILABLE);
+
+    drop(resp1);
+    drop(s1);
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 2. /containerLogs: CRI P/F, query filters, previous, and follow across rotation
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
+    let rig = TestRig::start(ServerLimits {
+        log_poll_interval: Duration::from_millis(15),
+        ..ServerLimits::default()
+    })
+    .await;
+
+    let log_dir = rig.log_root.join("default_logger_abcd-0001").join("app");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    rig.log_resolver.set(
+        "default",
+        "logger",
+        "app",
+        ContainerLogState {
+            pod_uid: "abcd-0001".into(),
+            current_attempt: 1,
+            previous_attempt: Some(0),
+        },
+    );
+
+    // Previous instance log (0.log) + current instance log (1.log).
+    std::fs::write(
+        log_dir.join("0.log"),
+        "2026-01-01T00:00:00Z stdout F previous-crash\n",
+    )
+    .unwrap();
+    let current = log_dir.join("1.log");
+    std::fs::write(
+        &current,
+        concat!(
+            "2026-01-01T00:00:01.000000000Z stdout F old-line\n",
+            "2026-01-01T00:00:05.000000000Z stdout P part-1-\n",
+            "2026-01-01T00:00:05.100000000Z stderr F interleaved-err\n",
+            "2026-01-01T00:00:05.200000000Z stdout F part-2\n",
+            "plain-fallback-line\n",
+            "2026-01-01T00:00:10.000000000Z stdout F newest\n",
+        ),
+    )
+    .unwrap();
+
+    // CRI P/F reassembly + plain fallback + timestamps.
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/logger/app?timestamps=true&insecureSkipTLSVerifyBackend=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).unwrap();
+    assert_eq!(
+        text,
+        concat!(
+            "2026-01-01T00:00:01.000000000Z old-line\n",
+            "2026-01-01T00:00:05.100000000Z interleaved-err\n",
+            "2026-01-01T00:00:05.000000000Z part-1-part-2\n",
+            "plain-fallback-line\n",
+            "2026-01-01T00:00:10.000000000Z newest\n",
+        )
+    );
+
+    // tailLines=2
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/logger/app?tailLines=2",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"plain-fallback-line\nnewest\n");
+
+    // sinceTime filter
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/logger/app?sinceTime=2026-01-01T00:00:05.200000000Z",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Plain line has no timestamp so it passes; CRI lines >= 00:00:05.2 pass (newest).
+    assert_eq!(&body[..], b"plain-fallback-line\nnewest\n");
+
+    // sinceSeconds filter (future/recent line passes, 2026-01-01 lines excluded)
+    {
+        let sec_dir = rig.log_root.join("default_sincepod_cafe-3333").join("app");
+        std::fs::create_dir_all(&sec_dir).unwrap();
+        rig.log_resolver.set(
+            "default",
+            "sincepod",
+            "app",
+            ContainerLogState {
+                pod_uid: "cafe-3333".into(),
+                current_attempt: 0,
+                previous_attempt: None,
+            },
+        );
+        std::fs::write(
+            sec_dir.join("0.log"),
+            concat!(
+                "2020-01-01T00:00:00.000000000Z stdout F ancient\n",
+                "2099-01-01T00:00:00.000000000Z stdout F fresh\n",
+            ),
+        )
+        .unwrap();
+        let (status, _, body) = rig
+            .request(
+                Some(&rig.pki.admin_client),
+                Method::GET,
+                "/containerLogs/default/sincepod/app?sinceSeconds=60",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], b"fresh\n");
+    }
+
+    // limitBytes truncates cleanly
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/logger/app?limitBytes=12",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), 12);
+    assert_eq!(&body[..], b"old-line\nint");
+
+    // previous=true selects 0.log
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/logger/app?previous=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"previous-crash\n");
+
+    // EXIT CRITERION #1: Live `follow=true` surviving BOTH rename+create rotation AND truncation!
+    let rot_dir = rig.log_root.join("default_rotpod_beef-2222").join("app");
+    std::fs::create_dir_all(&rot_dir).unwrap();
+    rig.log_resolver.set(
+        "default",
+        "rotpod",
+        "app",
+        ContainerLogState {
+            pod_uid: "beef-2222".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+        },
+    );
+    let active_log = rot_dir.join("0.log");
+    let mut old_writer = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&active_log)
+        .unwrap();
+    writeln!(old_writer, "2026-01-01T00:00:01Z stdout F line-0").unwrap();
+    writeln!(old_writer, "2026-01-01T00:00:02Z stdout F line-1").unwrap();
+    old_writer.flush().unwrap();
+
+    let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/containerLogs/default/rotpod/app?follow=true")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    async fn read_until(collected: &mut String, body: &mut hyper::body::Incoming, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !collected.contains(needle) {
+                let frame = body.frame().await.expect("stream ended early").unwrap();
+                if let Ok(data) = frame.into_data() {
+                    collected.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for rotated log line");
+    }
+
+    let mut collected = String::new();
+
+    read_until(&mut collected, &mut body, "line-1\n").await;
+
+    // Rotate: write to old fd, rename active -> rotated, write one MORE line to old fd,
+    // then create brand-new 0.log (new inode!) and write lines to it.
+    writeln!(
+        old_writer,
+        "2026-01-01T00:00:03Z stdout F line-2-pre-rename"
+    )
+    .unwrap();
+    old_writer.flush().unwrap();
+    std::fs::rename(&active_log, rot_dir.join("0.log.20260101-000003")).unwrap();
+    writeln!(
+        old_writer,
+        "2026-01-01T00:00:04Z stdout F line-3-old-inode-tail"
+    )
+    .unwrap();
+    old_writer.flush().unwrap();
+    drop(old_writer);
+
+    let mut new_writer = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&active_log)
+        .unwrap();
+    writeln!(new_writer, "2026-01-01T00:00:05Z stdout F line-4-new-inode").unwrap();
+    writeln!(new_writer, "2026-01-01T00:00:06Z stdout F line-5-new-inode").unwrap();
+    new_writer.flush().unwrap();
+
+    read_until(&mut collected, &mut body, "line-5-new-inode\n").await;
+
+    // In-place truncation (copytruncate): truncate active_log to 0 and write a shorter line.
+    let trunc_writer = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&active_log)
+        .unwrap();
+    let mut trunc_writer = trunc_writer;
+    writeln!(trunc_writer, "2026-01-01T00:00:07Z stdout F line-6-trunc").unwrap();
+    trunc_writer.flush().unwrap();
+
+    read_until(&mut collected, &mut body, "line-6-trunc\n").await;
+
+    assert_eq!(
+        collected,
+        concat!(
+            "line-0\n",
+            "line-1\n",
+            "line-2-pre-rename\n",
+            "line-3-old-inode-tail\n",
+            "line-4-new-inode\n",
+            "line-5-new-inode\n",
+            "line-6-trunc\n",
+        ),
+        "exact zero-loss zero-duplicate log sequence across rotation and truncation"
+    );
+
+    drop(body);
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 3. /exec & /attach: WebSocket v5 + SPDY/3.1, real SCM_RIGHTS, PTY resize,
+//    NonZeroExitCode Status on channel 3, and v5 CLOSE half-close
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_and_attach_ws_v5_and_spdy_with_pty_resize_and_exit_code() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+
+    // 3a. WebSocket v5 + real PTY + channel 4 TIOCSWINSZ resize + NonZeroExitCode(42) on ch 3.
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/exec/default/web/app?command=pty-resize&command=132&command=48&command=42&input=1&output=1&tty=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io, v4.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp: Response<hyper::body::Incoming> = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v5.channel.k8s.io"
+        );
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        let io = TokioIo::new(upgraded);
+
+        let (wire_set, mut app_set) = ChannelSet::pair(32);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let pump = tokio::spawn(serve_exec(
+            io,
+            Role::Client,
+            codec,
+            wire_set,
+            None,
+            1024 * 1024,
+        ));
+
+        // Send terminal resize {"Width":132,"Height":48} on channel 4.
+        app_set
+            .tx
+            .send(ChannelMsg::Resize(TerminalSize {
+                width: 132,
+                height: 48,
+            }))
+            .await
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut status_payload = None;
+        while let Some(msg) = app_set.rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                ChannelMsg::Status(s) => status_payload = Some(s),
+                _ => {}
+            }
+        }
+        drop(app_set.tx);
+        pump.await.unwrap().unwrap();
+
+        let out_str = String::from_utf8_lossy(&stdout);
+        assert!(
+            out_str.contains("SIZE=132x48"),
+            "expected PTY TIOCSWINSZ resize output, got {out_str:?}"
+        );
+        let outcome = status::parse_for(StreamProtocol::V5, &status_payload.unwrap()).unwrap();
+        assert_eq!(outcome, status::Outcome::ExitCode(42));
+    }
+
+    // 3b. WebSocket v5 + Pipes + KEP-4006 [255, 0] CLOSE half-close delivering EOF to stdin.
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/exec/default/web/app?command=pipes&command=0&input=1&output=1&error=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        let io = TokioIo::new(upgraded);
+
+        let (wire_set, mut app_set) = ChannelSet::pair(32);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let pump = tokio::spawn(serve_exec(
+            io,
+            Role::Client,
+            codec,
+            wire_set,
+            None,
+            1024 * 1024,
+        ));
+
+        app_set
+            .tx
+            .send(ChannelMsg::Data(
+                Channel::Stdin,
+                Bytes::from_static(b"hello half-close"),
+            ))
+            .await
+            .unwrap();
+        // Half-close stdin via v5 [255, 0] CLOSE so the helper's read_to_end completes!
+        app_set
+            .tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut status_payload = None;
+        while let Some(msg) = app_set.rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                ChannelMsg::Data(Channel::Stderr, d) => stderr.extend_from_slice(&d),
+                ChannelMsg::Status(s) => status_payload = Some(s),
+                _ => {}
+            }
+        }
+        drop(app_set.tx);
+        pump.await.unwrap().unwrap();
+
+        assert_eq!(stdout, b"OUT:HELLO HALF-CLOSE");
+        assert_eq!(stderr, b"ERR:diag\n");
+        assert_eq!(
+            status::parse_for(StreamProtocol::V5, &status_payload.unwrap()).unwrap(),
+            status::Outcome::Success
+        );
+    }
+
+    // 3c. SPDY/3.1 fallback (`Upgrade: SPDY/3.1`, `v4.channel.k8s.io`) + PTY resize + NonZeroExitCode(7).
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/exec/default/web/app?command=pty-resize&command=90&command=30&command=7&input=1&output=1&tty=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "SPDY/3.1")
+            .header("X-Stream-Protocol-Version", "v4.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("x-stream-protocol-version").unwrap(),
+            "v4.channel.k8s.io"
+        );
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        let (session, conn) = Session::new(
+            TokioIo::new(upgraded),
+            Role::Client,
+            SessionConfig::default(),
+        );
+        let conn_task = tokio::spawn(conn);
+
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: false,
+            tty: true,
+        };
+        let streams = ExecStreams::open(&session, opts, StreamProtocol::V4)
+            .await
+            .unwrap();
+        let (wire_set, mut app_set) = ChannelSet::pair(32);
+        let client_pump = tokio::spawn(streams.run_client(wire_set));
+
+        app_set
+            .tx
+            .send(ChannelMsg::Resize(TerminalSize {
+                width: 90,
+                height: 30,
+            }))
+            .await
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut status_payload = None;
+        while let Some(msg) = app_set.rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                ChannelMsg::Status(s) => status_payload = Some(s),
+                _ => {}
+            }
+        }
+        drop(app_set.tx);
+        client_pump.await.unwrap().unwrap();
+        session.close();
+        let _ = conn_task.await;
+
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("SIZE=90x30"),
+            "SPDY PTY resize failed: {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+        assert_eq!(
+            status::parse_for(StreamProtocol::V4, &status_payload.unwrap()).unwrap(),
+            status::Outcome::ExitCode(7)
+        );
+    }
+
+    // 3d. `/attach` over WebSocket v5 (no command required).
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/attach/default/web/app?output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+        let (wire_set, mut app_set) = ChannelSet::pair(32);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let pump = tokio::spawn(serve_exec(
+            TokioIo::new(upgraded),
+            Role::Client,
+            codec,
+            wire_set,
+            None,
+            1024 * 1024,
+        ));
+        let mut stdout = Vec::new();
+        let mut status_payload = None;
+        while let Some(msg) = app_set.rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                ChannelMsg::Status(s) => status_payload = Some(s),
+                _ => {}
+            }
+        }
+        drop(app_set.tx);
+        pump.await.unwrap().unwrap();
+        assert_eq!(stdout, b"attached-banner\n");
+        assert_eq!(
+            status::parse_for(StreamProtocol::V5, &status_payload.unwrap()).unwrap(),
+            status::Outcome::Success
+        );
+    }
+
+    // 3e. Missing container returns 404 before upgrading.
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/exec/default/web/missing?command=sh&output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 4. /portForward: WebSocket v5/v4 + SPDY/3.1 + WS-SPDY tunnel via SCM_RIGHTS
+// -----------------------------------------------------------------------------
+
+async fn spawn_echo_server(prefix: &'static [u8]) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = sock.read_to_end(&mut buf).await;
+                let mut reply = prefix.to_vec();
+                reply.extend_from_slice(&buf);
+                let _ = sock.write_all(&reply).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (port, handle)
+}
+
+async fn find_unused_port() -> u16 {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_ws_v5_v4_and_spdy_with_multiport_and_refused() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    let (p1, t1) = spawn_echo_server(b"P1:").await;
+    let (p2, t2) = spawn_echo_server(b"P2:").await;
+    let closed_port = find_unused_port().await;
+
+    // 4a. WebSocket v5.channel.k8s.io concurrent multi-port + half-close [255, ch].
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={p1}&port={p2}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header(
+                "Sec-WebSocket-Protocol",
+                "v5.channel.k8s.io, v4.channel.k8s.io",
+            )
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v5.channel.k8s.io"
+        );
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let mut pf = PortForwardCodec::new(Role::Client, vec![p1, p2]).unwrap();
+        let mut wbuf = BytesMut::new();
+        pf.encode_data(0, b"alpha", &mut ws, &mut wbuf).unwrap();
+        pf.encode_data(1, b"beta", &mut ws, &mut wbuf).unwrap();
+        // Half-close both ports via v5 [255, 0] and [255, 2] so echo servers flush and close.
+        ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 0]], &mut wbuf);
+        ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 2]], &mut wbuf);
+        io.write_all(&wbuf).await.unwrap();
+        io.flush().await.unwrap();
+
+        let mut rbuf = BytesMut::new();
+        let mut got0 = Vec::new();
+        let mut got1 = Vec::new();
+        let mut eof0 = false;
+        let mut eof1 = false;
+        while !(eof0 && eof1) {
+            if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                match msg {
+                    Message::Binary(payload) => {
+                        if payload.as_ref() == [CLOSE_CHANNEL, 0] {
+                            eof0 = true;
+                        } else if payload.as_ref() == [CLOSE_CHANNEL, 2] {
+                            eof1 = true;
+                        } else if let Some(PortForwardMsg::Data { index, payload }) =
+                            pf.decode(payload).unwrap()
+                        {
+                            if index == 0 {
+                                got0.extend_from_slice(&payload);
+                            } else if index == 1 {
+                                got1.extend_from_slice(&payload);
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            } else if io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(got0, b"P1:alpha");
+        assert_eq!(got1, b"P2:beta");
+    }
+
+    // 4b. WebSocket v4.channel.k8s.io connection-refused error frame on odd channel.
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={closed_port}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v4.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v4.channel.k8s.io"
+        );
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let mut pf = PortForwardCodec::new(Role::Client, vec![closed_port]).unwrap();
+        let mut rbuf = BytesMut::new();
+        let mut err_text = String::new();
+        loop {
+            if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                match msg {
+                    Message::Binary(payload) => {
+                        if let Some(PortForwardMsg::Error { index: 0, payload }) =
+                            pf.decode(payload).unwrap()
+                        {
+                            err_text.push_str(&String::from_utf8_lossy(&payload));
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            } else if io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                break;
+            }
+        }
+        let mut close_buf = BytesMut::new();
+        ws.encode(
+            &Message::Close(Some((CLOSE_NORMAL, Bytes::new()))),
+            &mut close_buf,
+        );
+        let _ = io.write_all(&close_buf).await;
+        assert!(
+            err_text.contains(&closed_port.to_string()),
+            "expected connection-refused error for port {closed_port}, got {err_text:?}"
+        );
+    }
+
+    // 4b-ii. WebSocket v4.channel.k8s.io bidirectional data forwarding.
+    {
+        // Line-based echo server (replies immediately on receiving bytes, no EOF needed).
+        let v4_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let v4_port = v4_listener.local_addr().unwrap().port();
+        let v4_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = v4_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let mut reply = b"V4:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = sock.write_all(&reply).await;
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={v4_port}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v4.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v4.channel.k8s.io"
+        );
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let mut pf = PortForwardCodec::new(Role::Client, vec![v4_port]).unwrap();
+        let mut wbuf = BytesMut::new();
+        pf.encode_data(0, b"v4-ping", &mut ws, &mut wbuf).unwrap();
+        io.write_all(&wbuf).await.unwrap();
+        io.flush().await.unwrap();
+
+        let mut rbuf = BytesMut::new();
+        let mut got = Vec::new();
+        while got.len() < b"V4:v4-ping".len() {
+            if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                match msg {
+                    Message::Binary(payload) => {
+                        if let Some(PortForwardMsg::Data { index: 0, payload }) =
+                            pf.decode(payload).unwrap()
+                        {
+                            got.extend_from_slice(&payload);
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            } else if io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(got, b"V4:v4-ping");
+        let mut close_buf = BytesMut::new();
+        ws.encode(
+            &Message::Close(Some((CLOSE_NORMAL, Bytes::new()))),
+            &mut close_buf,
+        );
+        let _ = io.write_all(&close_buf).await;
+        v4_srv.abort();
+    }
+
+    // 4c. SPDY/3.1 (`Upgrade: SPDY/3.1`, `portforward.k8s.io`) multi-port + refused error stream.
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/portForward/default/web")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "SPDY/3.1")
+            .header("X-Stream-Protocol-Version", SPDY_PF_V1)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+        let (session, conn) = Session::new(
+            TokioIo::new(upgraded),
+            Role::Client,
+            SessionConfig::default(),
+        );
+        let conn_task = tokio::spawn(conn);
+
+        let mut s1 = spdy_pf::open(&session, p1, "req-1").await.unwrap();
+        let mut s2 = spdy_pf::open(&session, p2, "req-2").await.unwrap();
+        let mut s_refused = spdy_pf::open(&session, closed_port, "req-3").await.unwrap();
+
+        s1.data.send(b"spdy-one").await.unwrap();
+        s1.data.close().unwrap();
+        s2.data.send(b"spdy-two").await.unwrap();
+        s2.data.close().unwrap();
+
+        let mut got1 = Vec::new();
+        while let Some(c) = s1.data.recv().await.unwrap() {
+            got1.extend_from_slice(&c);
+        }
+        let mut got2 = Vec::new();
+        while let Some(c) = s2.data.recv().await.unwrap() {
+            got2.extend_from_slice(&c);
+        }
+        let mut err_refused = Vec::new();
+        while let Some(c) = s_refused.error.recv().await.unwrap() {
+            err_refused.extend_from_slice(&c);
+        }
+        assert_eq!(got1, b"P1:spdy-one");
+        assert_eq!(got2, b"P2:spdy-two");
+        let err_str = String::from_utf8_lossy(&err_refused);
+        assert!(
+            err_str.contains(&closed_port.to_string()),
+            "expected SPDY error stream message for refused port, got {err_str:?}"
+        );
+
+        session.close();
+        let _ = conn_task.await;
+    }
+
+    // 4d. WebSocket `SPDY/3.1+portforward.k8s.io` tunnel.
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/portForward/default/web")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header(
+                "Sec-WebSocket-Protocol",
+                PortForwardProtocol::SpdyTunnel.name(),
+            )
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            PortForwardProtocol::SpdyTunnel.name()
+        );
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        let tunnel = WsTunnel::new(TokioIo::new(upgraded), Role::Client, 1024 * 1024);
+        let (session, conn) = Session::new(tunnel, Role::Client, SessionConfig::default());
+        let conn_task = tokio::spawn(conn);
+
+        let mut s = spdy_pf::open(&session, p1, "tun-1").await.unwrap();
+        s.data.send(b"tunneled").await.unwrap();
+        s.data.close().unwrap();
+        let mut got = Vec::new();
+        while let Some(c) = s.data.recv().await.unwrap() {
+            got.extend_from_slice(&c);
+        }
+        assert_eq!(got, b"P1:tunneled");
+        session.close();
+        let _ = conn_task.await;
+    }
+
+    t1.abort();
+    t2.abort();
+    rig.handle.shutdown().await;
+}
+
+/// Defense in depth behind the API server: a SPDY (raw, or tunnelled over WebSocket)
+/// port-forward request carrying `?port=` forwards only those ports — a stream pair for
+/// any other port gets an error-stream message and is never dialed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spdy_port_forward_honours_the_requested_port_allowlist() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    let (ok, echo) = spawn_echo_server(b"OK:").await;
+    let denied_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let denied = denied_listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let accept = tokio::spawn(async move {
+        while let Ok((_s, _)) = denied_listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    for websocket in [false, true] {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let b = Request::builder()
+            .uri(format!("/portForward/default/web?port={ok}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade");
+        let req = if websocket {
+            b.method(Method::GET)
+                .header(UPGRADE, "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", &key)
+                .header(
+                    "Sec-WebSocket-Protocol",
+                    PortForwardProtocol::SpdyTunnel.name(),
+                )
+        } else {
+            b.method(Method::POST)
+                .header(UPGRADE, "SPDY/3.1")
+                .header("X-Stream-Protocol-Version", SPDY_PF_V1)
+        }
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let (session, conn) = if websocket {
+            let tunnel = WsTunnel::new(io, Role::Client, 1024 * 1024);
+            let (session, conn) = Session::new(tunnel, Role::Client, SessionConfig::default());
+            (session, tokio::spawn(conn))
+        } else {
+            let (session, conn) = Session::new(io, Role::Client, SessionConfig::default());
+            (session, tokio::spawn(conn))
+        };
+
+        let mut d = spdy_pf::open(&session, denied, "deny-1").await.unwrap();
+        let mut err = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(c)) = d.error.recv().await {
+                err.extend_from_slice(&c);
+            }
+        })
+        .await
+        .unwrap();
+        let err = String::from_utf8_lossy(&err);
+        assert!(
+            err.contains(&denied.to_string()) && err.contains("not in the requested ports"),
+            "websocket={websocket}: {err:?}"
+        );
+
+        let mut s = spdy_pf::open(&session, ok, "ok-1").await.unwrap();
+        s.data.send(b"hi").await.unwrap();
+        s.data.close().unwrap();
+        let mut got = Vec::new();
+        while let Some(c) = s.data.recv().await.unwrap() {
+            got.extend_from_slice(&c);
+        }
+        assert_eq!(got, b"OK:hi", "websocket={websocket}");
+        session.close();
+        let _ = conn.await;
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a port outside ?port= was dialed"
+    );
+    accept.abort();
+    echo.abort();
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 5. /metrics/resource: cgroup v2 fixture & Prometheus exposition format
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_resource_prometheus_cgroup_v2_and_scrape_error() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+
+    let (status, headers, body) = rig
+        .request(
+            None,
+            Method::GET,
+            "/metrics/resource",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(CONTENT_TYPE).unwrap(),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let text = std::str::from_utf8(&body).unwrap();
+    for expected in [
+        "# TYPE scrape_error gauge\nscrape_error 0\n",
+        "# TYPE node_cpu_usage_seconds_total counter\nnode_cpu_usage_seconds_total 12.5\n",
+        "# TYPE node_memory_working_set_bytes gauge\nnode_memory_working_set_bytes 150000000\n",
+        "pod_cpu_usage_seconds_total{namespace=\"default\",pod=\"web-0\"} 2\n",
+        "pod_memory_working_set_bytes{namespace=\"default\",pod=\"web-0\"} 39000000\n",
+        "container_cpu_usage_seconds_total{container=\"nginx\",namespace=\"default\",pod=\"web-0\"} 1.5\n",
+        "container_memory_working_set_bytes{container=\"nginx\",namespace=\"default\",pod=\"web-0\"} 30000000\n",
+        "container_start_time_seconds{container=\"nginx\",namespace=\"default\",pod=\"web-0\"} 1710000000\n",
+        "container_cpu_usage_seconds_total{container=\"sidecar\",namespace=\"default\",pod=\"web-0\"} 0.5\n",
+        "container_memory_working_set_bytes{container=\"sidecar\",namespace=\"default\",pod=\"web-0\"} 9000000\n",
+        "container_start_time_seconds{container=\"sidecar\",namespace=\"default\",pod=\"web-0\"} 1710000010\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+
+    // Remove node cpu.stat to verify `scrape_error 1` is reported cleanly without crashing.
+    std::fs::remove_file(rig.cgroup_root.join("cpu.stat")).unwrap();
+    let (status, _, body) = rig
+        .request(
+            None,
+            Method::GET,
+            "/metrics/resource",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("scrape_error 1\n"), "got:\n{text}");
+
+    rig.handle.shutdown().await;
+}
+
+// Keep unused-import lints clean on helper types we expose.
+#[test]
+fn authz_attrs_direct_check() {
+    struct StaticAllow;
+    impl KubeletAuthorizer for StaticAllow {
+        fn authorize(&self, id: &Identity, attrs: &AuthzAttrs<'_>) -> bool {
+            id.username == "ops" && attrs.subresource == SUBRESOURCE_METRICS
+        }
+    }
+    let a = StaticAllow;
+    assert!(a.authorize(
+        &Identity::new("ops"),
+        &AuthzAttrs {
+            verb: "get",
+            subresource: SUBRESOURCE_METRICS,
+            node_name: NODE_NAME,
+        }
+    ));
+}
+
+// -----------------------------------------------------------------------------
+// 6. P1-4: Full-duplex exec (>256 KiB stdout BEFORE >256 KiB stdin, zero deadlock)
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_full_duplex_large_stdout_before_stdin_no_deadlock() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    let payload_size = 300 * 1024usize;
+
+    let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let key = generate_key();
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/exec/default/web/app?command=full-duplex&command={payload_size}&input=1&output=1&error=1"
+        ))
+        .header(HOST, "localhost")
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", &key)
+        .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+    let (wire_set, app_set) = ChannelSet::pair(32);
+    let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+    let pump = tokio::spawn(serve_exec(
+        TokioIo::new(upgraded),
+        Role::Client,
+        codec,
+        wire_set,
+        None,
+        1024 * 1024,
+    ));
+
+    let ChannelSet {
+        tx: app_tx,
+        rx: mut app_rx,
+    } = app_set;
+
+    // Concurrently push >256 KiB stdin while reading >256 KiB stdout; the child writes
+    // ALL 300 KiB of stdout BEFORE reading a single byte of stdin!
+    let stdin_writer = tokio::spawn(async move {
+        let chunk = Bytes::from(vec![b'I'; 16 * 1024]);
+        let mut sent = 0usize;
+        while sent < payload_size {
+            let n = (payload_size - sent).min(chunk.len());
+            app_tx
+                .send(ChannelMsg::Data(Channel::Stdin, chunk.slice(..n)))
+                .await
+                .unwrap();
+            sent += n;
+        }
+        app_tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .unwrap();
+        // Keep `app_tx` alive until the caller finishes draining stdout/stderr/Status so
+        // the client WebSocket writer doesn't emit Close(1000) prematurely.
+        app_tx
+    });
+
+    let mut stdout_len = 0usize;
+    let mut stderr = Vec::new();
+    let mut status_payload = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(msg) = app_rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, d) => stdout_len += d.len(),
+                ChannelMsg::Data(Channel::Stderr, d) => stderr.extend_from_slice(&d),
+                ChannelMsg::Status(s) => status_payload = Some(s),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("full-duplex exec deadlocked!");
+
+    let app_tx = stdin_writer.await.unwrap();
+    drop(app_tx);
+    pump.await.unwrap().unwrap();
+
+    assert_eq!(stdout_len, payload_size);
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("STDIN_LEN={payload_size}")
+    );
+    assert_eq!(
+        status::parse_for(StreamProtocol::V5, &status_payload.unwrap()).unwrap(),
+        status::Outcome::Success
+    );
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 7. P2-3 + P2-6: PTY canonical-mode VEOF on v5 CLOSE & SPDY FIN + exact v1 echo
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_pty_canonical_eof_and_exact_v1_protocol_echo() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+
+    // 7a. WebSocket v5 + real canonical PTY + mid-line (no trailing '\n') input + CLOSE -> VEOF!
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/exec/default/web/app?command=pty-eof&input=1&output=1&tty=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+        let (wire_set, mut app_set) = ChannelSet::pair(32);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let pump = tokio::spawn(serve_exec(
+            TokioIo::new(upgraded),
+            Role::Client,
+            codec,
+            wire_set,
+            None,
+            1024 * 1024,
+        ));
+
+        app_set
+            .tx
+            .send(ChannelMsg::Data(
+                Channel::Stdin,
+                Bytes::from_static(b"mid-line-no-nl"),
+            ))
+            .await
+            .unwrap();
+        app_set
+            .tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut status_payload = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = app_set.rx.recv().await {
+                match msg {
+                    ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                    ChannelMsg::Status(s) => status_payload = Some(s),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("canonical PTY did not receive EOF on WebSocket v5 CLOSE!");
+        drop(app_set.tx);
+        pump.await.unwrap().unwrap();
+        let out_str = String::from_utf8_lossy(&stdout);
+        assert!(
+            out_str.contains("PTY_EOF_GOT:mid-line-no-nl"),
+            "unexpected PTY output: {out_str:?}"
+        );
+        assert_eq!(
+            status::parse_for(StreamProtocol::V5, &status_payload.unwrap()).unwrap(),
+            status::Outcome::Success
+        );
+    }
+
+    // 7b. SPDY/3.1 + real canonical PTY + newline-terminated input + stdin FIN -> VEOF!
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/exec/default/web/app?command=pty-eof&input=1&output=1&tty=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "SPDY/3.1")
+            .header("X-Stream-Protocol-Version", "v4.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+        let (session, conn) = Session::new(
+            TokioIo::new(upgraded),
+            Role::Client,
+            SessionConfig::default(),
+        );
+        let conn_task = tokio::spawn(conn);
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: false,
+            tty: true,
+        };
+        let streams = ExecStreams::open(&session, opts, StreamProtocol::V4)
+            .await
+            .unwrap();
+        let (wire_set, mut app_set) = ChannelSet::pair(32);
+        let client_pump = tokio::spawn(streams.run_client(wire_set));
+
+        app_set
+            .tx
+            .send(ChannelMsg::Data(
+                Channel::Stdin,
+                Bytes::from_static(b"spdy-pty-line\n"),
+            ))
+            .await
+            .unwrap();
+        app_set
+            .tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut status_payload = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = app_set.rx.recv().await {
+                match msg {
+                    ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                    ChannelMsg::Status(s) => status_payload = Some(s),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("canonical PTY did not receive EOF on SPDY stdin FIN!");
+        drop(app_set.tx);
+        client_pump.await.unwrap().unwrap();
+        session.close();
+        let _ = conn_task.await;
+        let out_str = String::from_utf8_lossy(&stdout);
+        assert!(
+            out_str.contains("PTY_EOF_GOT:spdy-pty-line"),
+            "unexpected SPDY PTY output: {out_str:?}"
+        );
+        assert_eq!(
+            status::parse_for(StreamProtocol::V4, &status_payload.unwrap()).unwrap(),
+            status::Outcome::Success
+        );
+    }
+
+    // 7c. Exact offered `v1.channel.k8s.io` token echoed verbatim (NOT rewritten to `channel.k8s.io`).
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/attach/default/web/app?output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v1.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v1.channel.k8s.io"
+        );
+    }
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 8. P1-5: Upgraded session connection permit, abrupt disconnect cleanup & shutdown
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgraded_session_disconnect_cleanup_and_graceful_shutdown() {
+    // 8a. Abrupt client disconnect on a quiet long-lived attach releases backend fd,
+    //     connection permit (max_connections=1), AND stream permit (max_concurrent_streams=1)!
+    {
+        let rig = TestRig::start(ServerLimits {
+            max_connections: 1,
+            max_concurrent_streams: 1,
+            drain_timeout: Duration::from_secs(3),
+            ..ServerLimits::default()
+        })
+        .await;
+
+        let (mut sender, conn_task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/attach/default/web/quiet?input=1&output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+        // While the upgraded tunnel is open, the single connection permit is STILL held!
+        let tcp2 = TcpStream::connect(rig.handle.local_addr()).await.unwrap();
+        let tls2 = rig
+            .pki
+            .tls_connector(Some(&rig.pki.admin_client))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+            .await;
+        assert!(
+            tls2.is_err(),
+            "second connection must be rejected while upgraded tunnel holds max_connections=1 permit"
+        );
+
+        // Abruptly drop the client upgraded socket (no Close frame).
+        drop(upgraded);
+        drop(sender);
+        let _ = conn_task.await;
+
+        // Backend quiet process must see EOF and release immediately!
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rig.quiet_released.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("quiet attach backend fd was not released after abrupt client disconnect");
+
+        // Both connection permit and stream permit must now be available again!
+        let (status, _, body) = rig
+            .request(Some(&rig.pki.admin_client), Method::GET, "/healthz", None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], b"ok");
+
+        rig.handle.shutdown().await;
+    }
+
+    // 8b. Abrupt disconnect on idle portForward releases backend TCP socket & permits,
+    //     and ServerHandle::shutdown().await tears down active upgraded tunnels cleanly!
+    {
+        let idle_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let idle_port = idle_listener.local_addr().unwrap().port();
+        let backend_closed = Arc::new(AtomicBool::new(false));
+        let bc = Arc::clone(&backend_closed);
+        let idle_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = idle_listener.accept().await {
+                let bc2 = Arc::clone(&bc);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = sock.read(&mut buf).await;
+                    bc2.store(true, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let rig = TestRig::start(ServerLimits {
+            max_connections: 2,
+            max_concurrent_streams: 2,
+            drain_timeout: Duration::from_secs(4),
+            ..ServerLimits::default()
+        })
+        .await;
+
+        // Open idle WebSocket portForward, then abruptly disconnect client -> backend closes!
+        let (mut sender, conn_task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={idle_port}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut upgraded = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        // Read initial port announcement frame so we know the backend socket is connected.
+        let mut tmp = [0u8; 16];
+        let _ = upgraded.read(&mut tmp).await.unwrap();
+        drop(upgraded);
+        drop(sender);
+        let _ = conn_task.await;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !backend_closed.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle portForward backend socket was not closed on abrupt client disconnect");
+
+        // Now keep a quiet upgraded attach active and invoke `shutdown().await`:
+        // shutdown must propagate cancellation, close backend fd, and complete well before drain_timeout!
+        rig.quiet_released.store(false, Ordering::SeqCst);
+        let (mut sender2, _conn_task2) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/attach/default/web/quiet?input=1&output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp2 = sender2.send_request(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let _active_tunnel = hyper::upgrade::on(resp2).await.unwrap();
+
+        let started = std::time::Instant::now();
+        rig.handle.shutdown().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown().await should propagate cancellation promptly, took {:?}",
+            started.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !rig.quiet_released.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shutdown().await did not tear down active upgraded tunnel");
+        idle_srv.abort();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 9. P2-4 + P2-5: WS v4 clean completion + per-port isolation + pod write error
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_ws_v4_clean_eof_and_per_port_isolation_and_write_error() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+
+    // 9a. P2-5: WebSocket v4 closes cleanly on backend EOF without client knowing byte count!
+    {
+        let srv_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let srv_port = srv_listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = srv_listener.accept().await {
+                let _ = sock.write_all(b"dynamic-len-banner-from-v4-backend").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={srv_port}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v4.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let mut pf = PortForwardCodec::new(Role::Client, vec![srv_port]).unwrap();
+        let mut rbuf = BytesMut::new();
+        let mut got = Vec::new();
+        let mut saw_close = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                    match msg {
+                        Message::Binary(payload) => {
+                            if let Some(PortForwardMsg::Data { index: 0, payload }) =
+                                pf.decode(payload).unwrap()
+                            {
+                                got.extend_from_slice(&payload);
+                            }
+                        }
+                        Message::Close(_) => {
+                            saw_close = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                } else if io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("WebSocket v4 portForward hung instead of closing cleanly on backend EOF");
+        assert!(saw_close, "expected WebSocket Close frame on v4 completion");
+        assert_eq!(got, b"dynamic-len-banner-from-v4-backend");
+        srv.abort();
+    }
+
+    // 9b. P2-4: Stalled port 0 does NOT head-of-line block healthy port 1; error frame emitted!
+    {
+        // Stalled backend on port 0: accepts socket and NEVER reads.
+        let stalled_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let stalled_port = stalled_listener.local_addr().unwrap().port();
+        let stalled_srv = tokio::spawn(async move {
+            let _held = stalled_listener.accept().await.ok();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let (healthy_port, healthy_srv) = spawn_echo_server(b"OK:").await;
+
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/portForward/default/web?port={stalled_port}&port={healthy_port}"
+            ))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let mut pf = PortForwardCodec::new(Role::Client, vec![stalled_port, healthy_port]).unwrap();
+
+        // Flood stalled port 0 past TCP send buffer + PORT_IN_MAX_BYTES, then send on healthy port 1!
+        let big = vec![b'X'; 64 * 1024];
+        let mut wbuf = BytesMut::new();
+        for _ in 0..80 {
+            pf.encode_data(0, &big, &mut ws, &mut wbuf).unwrap();
+        }
+        pf.encode_data(1, b"still-healthy", &mut ws, &mut wbuf)
+            .unwrap();
+        ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 2]], &mut wbuf);
+        io.write_all(&wbuf).await.unwrap();
+        io.flush().await.unwrap();
+
+        let mut rbuf = BytesMut::new();
+        let mut err0 = String::new();
+        let mut got1 = Vec::new();
+        let mut eof1 = false;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !(eof1 && !err0.is_empty()) {
+                if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                    match msg {
+                        Message::Binary(payload) => {
+                            if payload.as_ref() == [CLOSE_CHANNEL, 2] {
+                                eof1 = true;
+                            } else if let Some(m) = pf.decode(payload).unwrap() {
+                                match m {
+                                    PortForwardMsg::Error { index: 0, payload } => {
+                                        err0.push_str(&String::from_utf8_lossy(&payload));
+                                    }
+                                    PortForwardMsg::Data { index: 1, payload } => {
+                                        got1.extend_from_slice(&payload);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                } else if io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stalled port head-of-line blocked healthy port!");
+
+        assert_eq!(got1, b"OK:still-healthy");
+        assert!(
+            err0.contains(&stalled_port.to_string()),
+            "expected error frame for stalled port {stalled_port}, got {err0:?}"
+        );
+
+        stalled_srv.abort();
+        healthy_srv.abort();
+    }
+
+    // 9c. P2-4: Pod TCP write failure (RST) emits error frame on odd error channel.
+    {
+        let rst_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let rst_port = rst_listener.local_addr().unwrap().port();
+        let rst_srv = tokio::spawn(async move {
+            if let Ok((sock, _)) = rst_listener.accept().await {
+                // Close immediately with unread data / RST when client writes.
+                drop(sock);
+            }
+        });
+
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={rst_port}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let mut pf = PortForwardCodec::new(Role::Client, vec![rst_port]).unwrap();
+
+        // Give the backend a moment to drop the accepted socket, then send writes to trigger EPIPE/ECONNRESET.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut wbuf = BytesMut::new();
+        for _ in 0..8 {
+            pf.encode_data(0, &vec![b'Z'; 8192], &mut ws, &mut wbuf)
+                .unwrap();
+        }
+        let _ = io.write_all(&wbuf).await;
+        let _ = io.flush().await;
+
+        let mut rbuf = BytesMut::new();
+        let mut err_text = String::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while err_text.is_empty() {
+                if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                    match msg {
+                        Message::Binary(payload) => {
+                            if payload.first() != Some(&CLOSE_CHANNEL) {
+                                if let Some(PortForwardMsg::Error { index: 0, payload }) =
+                                    pf.decode(payload).unwrap()
+                                {
+                                    err_text.push_str(&String::from_utf8_lossy(&payload));
+                                }
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                } else if io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for pod write error frame");
+        assert!(
+            err_text.contains(&rst_port.to_string()),
+            "expected pod TCP write error frame mentioning port {rst_port}, got {err_text:?}"
+        );
+        rst_srv.abort();
+    }
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 10. P1-6 + P2-1 + P2-2 + P1-9 + P2-9: HTTPS E2E for confined logs, runtime
+//     log resolver, non-UTF-8 logs, and Linux cgroup v2 root /proc/meminfo stats
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_confined_logs_resolver_and_linux_root_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("helper.sock");
+    let log_root = dir.path().join("pods");
+    let cgroup_root = dir.path().join("cgroup");
+    std::fs::create_dir_all(&log_root).unwrap();
+    std::fs::create_dir_all(&cgroup_root).unwrap();
+
+    // Real Linux root cgroup layout: cpu.stat present, NO memory.current, synthetic /proc/meminfo!
+    std::fs::write(cgroup_root.join("cpu.stat"), "usage_usec 9000000\n").unwrap();
+    let meminfo = dir.path().join("meminfo");
+    std::fs::write(
+        &meminfo,
+        "MemTotal: 20480 kB\nMemFree: 4096 kB\nInactive(file): 2048 kB\n",
+    )
+    .unwrap();
+    let stats = CgroupV2StatsSource::new(&cgroup_root)
+        .with_proc_meminfo_path(&meminfo)
+        .into_arc();
+
+    // Seed an active pod dir and an older pod dir with NEWER mtime, plus a symlink escape & FIFO.
+    let active_dir = log_root.join("default_respod_aaaa-1111").join("app");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    std::fs::write(
+        active_dir.join("0.log"),
+        b"2026-01-01T00:00:01Z stdout F prev0\n",
+    )
+    .unwrap();
+    let mut bin_log = Vec::new();
+    bin_log.extend_from_slice(b"2026-01-01T00:00:02Z stdout F ");
+    bin_log.extend_from_slice(&[0xff, 0xfe, b'o', b'k', b'\n']);
+    std::fs::write(active_dir.join("2.log"), &bin_log).unwrap();
+
+    std::thread::sleep(Duration::from_millis(20));
+    let stale_dir = log_root.join("default_respod_bbbb-2222").join("app");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(
+        stale_dir.join("9.log"),
+        b"2026-01-01T00:00:09Z stdout F stale\n",
+    )
+    .unwrap();
+
+    let outside = dir.path().join("outside.secret");
+    std::fs::write(&outside, b"SECRET\n").unwrap();
+    let esc_dir = log_root.join("default_escpod_1111").join("app");
+    std::fs::create_dir_all(&esc_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, esc_dir.join("0.log")).unwrap();
+
+    let resolver = Arc::new(InMemoryLogResolver::new());
+    resolver.set(
+        "default",
+        "respod",
+        "app",
+        ContainerLogState {
+            pod_uid: "aaaa-1111".into(),
+            current_attempt: 2,
+            previous_attempt: Some(0),
+        },
+    );
+    resolver.set(
+        "default",
+        "escpod",
+        "app",
+        ContainerLogState {
+            pod_uid: "1111".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+        },
+    );
+
+    let helper = HelperServer::bind(&sock_path, Arc::new(RealScmHelper::new())).unwrap();
+    let backend = Arc::new(ScmBackend::new(&sock_path, &log_root, resolver.clone()));
+    let pki = TestPki::new();
+    let server = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap()
+    .with_stats(stats);
+    let handle = server
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+
+    let rig = TestRig {
+        _dir: dir,
+        log_root,
+        log_resolver: resolver,
+        cgroup_root,
+        _helper: helper,
+        exec_calls: Arc::new(AtomicUsize::new(0)),
+        quiet_released: Arc::new(AtomicBool::new(false)),
+        quiet_stuck_release: Arc::new(AtomicBool::new(false)),
+        pki,
+        handle,
+    };
+
+    // Runtime resolver picks active-uid/2.log (preserving raw non-UTF-8 bytes) over newer-mtime old-uid!
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/respod/app",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], &[0xff, 0xfe, b'o', b'k', b'\n']);
+
+    // previous=true resolves attempt 0 from runtime state.
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/respod/app?previous=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"prev0\n");
+
+    // Symlink escape rejected with 400 Bad Request!
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/containerLogs/default/escpod/app",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Linux root cgroup v2 without memory.current publishes both node CPU and /proc/meminfo working set with scrape_error 0!
+    let (status, _, body) = rig
+        .request(
+            Some(&rig.pki.admin_client),
+            Method::GET,
+            "/metrics/resource",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("scrape_error 0\n"), "got:\n{text}");
+    assert!(
+        text.contains("node_cpu_usage_seconds_total 9\n"),
+        "got:\n{text}"
+    );
+    // (20480 - 4096 - 2048) * 1024 = 14_680_064
+    assert!(
+        text.contains("node_memory_working_set_bytes 14680064\n"),
+        "got:\n{text}"
+    );
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 11. Real distinct Linux pod network namespace E2E (/portForward + dial_in_netns
+//     + NetnsPathDialer + ScmBackend + KubeletServer)
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_real_pod_netns_e2e() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    // Child mode "pod": runs inside a brand-new Linux network namespace (`unshare -n`),
+    // brings `lo` up, binds `127.0.0.1:0`, announces PORT and netns link, serves echo!
+    if std::env::var("RK_NETNS_CHILD_MODE").as_deref() == Ok("pod") {
+        let up = Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .expect("ip link set lo up");
+        assert!(up.success(), "ip link set lo up failed: {up}");
+        let ns = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind in pod netns");
+        let port = listener.local_addr().unwrap().port();
+        println!("POD_READY {port} {}", ns.display());
+        let _ = std::io::stdout().flush();
+        // Serve two connections (one for NetnsPathDialer direct check, one for KubeletServer ScmBackend E2E).
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut data = Vec::new();
+                let _ = stream.read_to_end(&mut data);
+                let mut reply = b"POD_NETNS:".to_vec();
+                reply.extend_from_slice(&data);
+                let _ = stream.write_all(&reply);
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+        return;
+    }
+
+    // Child mode "helper": runs inside `unshare -Ur` (owning user namespace with CAP_SYS_ADMIN
+    // while sharing the host network namespace), spawns the "pod" child inside `unshare -n`
+    // (a distinct network namespace owned by this user namespace), verifies `NetnsPathDialer`,
+    // and runs `HelperServer` backed by real `dial_in_netns("/proc/<pod_pid>/ns/net", ...)`!
+    if std::env::var("RK_NETNS_CHILD_MODE").as_deref() == Ok("helper") {
+        let sock_path = PathBuf::from(std::env::var("RK_NETNS_HELPER_SOCK").unwrap());
+        let exe = std::env::current_exe().unwrap();
+        let mut pod_child = Command::new("unshare")
+            .args(["-n", "--"])
+            .arg(&exe)
+            .args(["--exact", "port_forward_real_pod_netns_e2e", "--nocapture"])
+            .env("RK_NETNS_CHILD_MODE", "pod")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn pod netns child");
+
+        let pod_pid = pod_child.id();
+        let mut reader = std::io::BufReader::new(pod_child.stdout.take().unwrap());
+        let mut pod_port = 0u16;
+        let mut pod_ns = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if let Some(rest) = line.trim().strip_prefix("POD_READY ") {
+                let mut parts = rest.split_whitespace();
+                pod_port = parts.next().unwrap().parse().unwrap();
+                pod_ns = parts.next().unwrap().to_owned();
+                break;
+            }
+            line.clear();
+        }
+        assert_ne!(pod_port, 0, "pod child did not report listening port");
+
+        let host_ns = std::fs::read_link("/proc/self/ns/net")
+            .unwrap()
+            .display()
+            .to_string();
+        assert_ne!(
+            pod_ns, host_ns,
+            "pod netns inode must differ from host netns inode"
+        );
+
+        let netns_path = PathBuf::from(format!("/proc/{pod_pid}/ns/net"));
+
+        // 1. Direct `NetnsPathDialer` verification into the distinct pod netns!
+        let ns_for_dialer = netns_path.clone();
+        let path_dialer = NetnsPathDialer::new(
+            Arc::new(move |_pod| Ok(ns_for_dialer.clone())),
+            Duration::from_secs(2),
+        );
+        let pod_ref = PodRef {
+            namespace: "default".into(),
+            name: "netns-pod".into(),
+            uid: None,
+        };
+        let fd = path_dialer.dial(&pod_ref, pod_port).await.unwrap();
+        let std_sock = StdTcpStream::from(fd);
+        std_sock.set_nonblocking(true).unwrap();
+        let mut sock = TcpStream::from_std(std_sock).unwrap();
+        sock.write_all(b"via-path-dialer").await.unwrap();
+        sock.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        sock.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"POD_NETNS:via-path-dialer");
+
+        // 2. Start `HelperServer` using real `dial_in_netns(&netns_path, port, ...)` for KubeletServer!
+        struct NetnsHelper(PathBuf);
+        impl HelperHandler for NetnsHelper {
+            fn exec(&self, _t: &ContainerRef, _r: &StreamRequest) -> Result<Spawned, BackendError> {
+                Err(BackendError::not_found("unused"))
+            }
+            fn attach(
+                &self,
+                _t: &ContainerRef,
+                _r: &StreamRequest,
+            ) -> Result<Spawned, BackendError> {
+                Err(BackendError::not_found("unused"))
+            }
+            fn dial(&self, _pod: &PodRef, port: u16) -> Result<OwnedFd, BackendError> {
+                dial_in_netns(&self.0, port, Duration::from_secs(2))
+            }
+        }
+        let helper = HelperServer::bind(&sock_path, Arc::new(NetnsHelper(netns_path))).unwrap();
+        println!("HELPER_READY {pod_port} {pod_ns}");
+        let _ = std::io::stdout().flush();
+
+        // Wait until pod child finishes its 2nd connection (from KubeletServer).
+        let _ = pod_child.wait();
+        helper.shutdown();
+        return;
+    }
+
+    // Parent test driver: probe whether this kernel allows unprivileged `unshare -Ur`.
+    let probe = Command::new("unshare")
+        .args(["-Ur", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match probe {
+        Ok(st) if st.success() => {}
+        _ => {
+            eprintln!(
+                "skipping port_forward_real_pod_netns_e2e: kernel/AppArmor forbids unprivileged `unshare -Ur`"
+            );
+            return;
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("netns-helper.sock");
+    let log_root = dir.path().join("pods");
+    std::fs::create_dir_all(&log_root).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut helper_child = Command::new("unshare")
+        .args(["-Ur", "--"])
+        .arg(&exe)
+        .args(["--exact", "port_forward_real_pod_netns_e2e", "--nocapture"])
+        .env("RK_NETNS_CHILD_MODE", "helper")
+        .env("RK_NETNS_HELPER_SOCK", &sock_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn unshare -Ur helper");
+
+    let mut reader = std::io::BufReader::new(helper_child.stdout.take().unwrap());
+    let mut pod_port = 0u16;
+    let mut pod_ns = String::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if let Some(rest) = line.trim().strip_prefix("HELPER_READY ") {
+            let mut parts = rest.split_whitespace();
+            pod_port = parts.next().unwrap().parse().unwrap();
+            pod_ns = parts.next().unwrap().to_owned();
+            break;
+        }
+        line.clear();
+    }
+    assert_ne!(pod_port, 0, "helper child did not become ready");
+
+    let host_ns = std::fs::read_link("/proc/self/ns/net")
+        .unwrap()
+        .display()
+        .to_string();
+    assert_ne!(
+        pod_ns, host_ns,
+        "pod netns ({pod_ns}) must differ from host netns ({host_ns})"
+    );
+
+    // Prove the pod listener is genuinely unreachable from the host loopback!
+    let host_dial = StdTcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, pod_port)),
+        Duration::from_millis(200),
+    );
+    assert!(
+        host_dial.is_err(),
+        "pod netns port {pod_port} must NOT be reachable from host loopback!"
+    );
+
+    // Forward through real KubeletServer -> ScmBackend -> SCM_RIGHTS HelperServer -> dial_in_netns!
+    let backend = Arc::new(ScmBackend::new(
+        &sock_path,
+        &log_root,
+        Arc::new(InMemoryLogResolver::new()),
+    ));
+    let pki = TestPki::new();
+    let server = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap();
+    let handle = server
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+
+    let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(&pki.admin_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let _conn_task = tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/portForward/default/netns-pod?port={pod_port}"))
+        .header(HOST, "localhost")
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", generate_key())
+        .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+
+    let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+    let mut pf = PortForwardCodec::new(Role::Client, vec![pod_port]).unwrap();
+    let mut wbuf = BytesMut::new();
+    pf.encode_data(0, b"hello-isolated-pod-netns", &mut ws, &mut wbuf)
+        .unwrap();
+    ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 0]], &mut wbuf);
+    io.write_all(&wbuf).await.unwrap();
+    io.flush().await.unwrap();
+
+    let mut rbuf = BytesMut::new();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                match msg {
+                    Message::Binary(payload) => {
+                        if payload.as_ref() == [CLOSE_CHANNEL, 0] {
+                            break;
+                        }
+                        if let Some(PortForwardMsg::Data { index: 0, payload }) =
+                            pf.decode(payload).unwrap()
+                        {
+                            got.extend_from_slice(&payload);
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            } else if io.read_buf(&mut rbuf).await.unwrap() == 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for pod netns portForward reply");
+
+    assert_eq!(got, b"POD_NETNS:hello-isolated-pod-netns");
+
+    handle.shutdown().await;
+    let status = helper_child.wait().unwrap();
+    assert!(status.success(), "netns helper child failed: {status}");
+}
+
+// -----------------------------------------------------------------------------
+// 12. P1-3: Custom StreamingBackend must reject symlinked container directories
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_streaming_backend_rejects_symlinked_container_dir() {
+    struct CustomLogBackend {
+        log_root: PathBuf,
+    }
+    impl StreamingBackend for CustomLogBackend {
+        fn exec<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn attach<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn dial<'a>(
+            &'a self,
+            _pod: &'a PodRef,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn log_target(
+            &self,
+            target: &ContainerRef,
+            _previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            let pod_dir = format!("{}_{}_1111", target.pod.namespace, target.pod.name);
+            ConfinedLogTarget::cri(
+                self.log_root.clone(),
+                pod_dir,
+                target.container.clone(),
+                "0.log".into(),
+            )
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside_dir = dir.path().join("outside-secrets");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    // Regular leaf log file inside an outside directory!
+    std::fs::write(
+        outside_dir.join("0.log"),
+        b"2026-01-01T00:00:01Z stdout F SECRET_OUTSIDE\n",
+    )
+    .unwrap();
+
+    let log_root = dir.path().join("pods");
+    let pod_dir = log_root.join("default_sympod_1111");
+    std::fs::create_dir_all(&pod_dir).unwrap();
+    // Container directory is a SYMLINK pointing outside `log_root`!
+    std::os::unix::fs::symlink(&outside_dir, pod_dir.join("app")).unwrap();
+
+    let pki = TestPki::new();
+    let backend = Arc::new(CustomLogBackend { log_root });
+    let server = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap();
+    let handle = server
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+
+    let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(&pki.admin_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let _conn_task = tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/containerLogs/default/sympod/app")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "symlinked container dir with regular leaf file must be rejected even on custom StreamingBackend"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains("SECRET_OUTSIDE"));
+
+    handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 13. P1-4: Full stdin must NOT block WebSocket disconnect cleanup or PTY resize
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_full_stdin_does_not_block_disconnect_or_pty_resize() {
+    // 13a. Quiet pipe child holding stdin open without reading -> client fills stdin pipe +
+    //      channel completely -> client drops TCP -> server releases permits within < 1s!
+    {
+        let rig = TestRig::start(ServerLimits {
+            max_connections: 1,
+            max_concurrent_streams: 1,
+            drain_timeout: Duration::from_secs(3),
+            ..ServerLimits::default()
+        })
+        .await;
+
+        let log_dir = rig.log_root.join("default_web_1111-aaaa").join("app");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("0.log"), "2026-01-01T00:00:01Z stdout F ok\n").unwrap();
+        rig.log_resolver.set(
+            "default",
+            "web",
+            "app",
+            ContainerLogState {
+                pod_uid: "1111-aaaa".into(),
+                current_attempt: 0,
+                previous_attempt: None,
+            },
+        );
+
+        let (mut sender, conn_task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/attach/default/web/quiet-stuck?input=1&output=1")
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+
+        // Read the server's initial ready frame so TCP close sends a clean FIN rather than
+        // unread-buffer RST, exercising the hardest disconnect path!
+        let mut ready_buf = [0u8; 16];
+        let _ = io.read(&mut ready_buf).await.unwrap();
+
+        // Completely saturate OS stdin pipe (64 KiB) + ChannelSet (32 slots) + TCP buffers!
+        let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let chunk = Bytes::from(vec![b'Q'; 16 * 1024]);
+        let mut wbuf = BytesMut::new();
+        for _ in 0..96 {
+            codec
+                .encode(
+                    &ChannelMsg::Data(Channel::Stdin, chunk.clone()),
+                    &mut ws,
+                    &mut wbuf,
+                )
+                .unwrap();
+        }
+        // Write as much as the socket accepts before dropping the client TCP connection.
+        let _ = tokio::time::timeout(Duration::from_millis(250), io.write_all(&wbuf)).await;
+        drop(io);
+        drop(sender);
+        let _ = conn_task.await;
+
+        // Server MUST release BOTH connection permit (max_connections=1) and stream permit
+        // (max_concurrent_streams=1) within < 1s!
+        let started = std::time::Instant::now();
+        let mut ok = false;
+        while started.elapsed() < Duration::from_secs(1) {
+            if let Ok(tcp) = TcpStream::connect(rig.handle.local_addr()).await {
+                if let Ok(tls) = rig
+                    .pki
+                    .tls_connector(Some(&rig.pki.admin_client))
+                    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                    .await
+                {
+                    if let Ok((mut s, c)) = client_http1::handshake(TokioIo::new(tls)).await {
+                        let _t = tokio::spawn(async move {
+                            let _ = c.with_upgrades().await;
+                        });
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/containerLogs/default/web/app")
+                            .body(Empty::<Bytes>::new())
+                            .unwrap();
+                        if let Ok(resp) = s.send_request(req).await {
+                            if resp.status() == StatusCode::OK {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            ok,
+            "server failed to release connection & stream permits within 1s after client disconnect with full stdin (elapsed {:?})",
+            started.elapsed()
+        );
+
+        rig.quiet_stuck_release.store(true, Ordering::SeqCst);
+        rig.handle.shutdown().await;
+    }
+
+    // 13b. PTY child holding stdin open without reading -> client floods 1 MiB of stdin ->
+    //      client sends channel-4 resize -> TIOCSWINSZ applies IMMEDIATELY, AND THEN child
+    //      reads 100% of all 1,048,576 stdin bytes intact with ZERO silent drops!
+    {
+        let rig = TestRig::start(ServerLimits::default()).await;
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let total_stdin_bytes: usize = 128 * 8 * 1024;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/exec/default/web/app?command=pty-resize-drain&command=140&command=52&command={total_stdin_bytes}&input=1&output=1&tty=1"
+            ))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+        let (wire_set, mut app_set) = ChannelSet::pair(32);
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+        let pump = tokio::spawn(serve_exec(
+            TokioIo::new(upgraded),
+            Role::Client,
+            codec,
+            wire_set,
+            None,
+            1024 * 1024,
+        ));
+
+        // Flood PTY stdin completely (128 * 8 KiB = 1 MiB >> 4 KiB PTY kernel buffer) with
+        // a non-repeating pattern so any dropped or corrupted byte fails the checksum!
+        let mut expected_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for chunk_idx in 0..128usize {
+            let mut raw = Vec::with_capacity(8 * 1024);
+            for j in 0..(8 * 1024) {
+                let b = ((chunk_idx * 31 + j) % 251) as u8;
+                expected_hash ^= u64::from(b);
+                expected_hash = expected_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                raw.push(b);
+            }
+            app_set
+                .tx
+                .send(ChannelMsg::Data(Channel::Stdin, Bytes::from(raw)))
+                .await
+                .unwrap();
+        }
+        // Now send channel-4 resize event; it MUST preempt the full stdin queue and apply immediately!
+        app_set
+            .tx
+            .send(ChannelMsg::Resize(TerminalSize {
+                width: 140,
+                height: 52,
+            }))
+            .await
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut status_payload = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = app_set.rx.recv().await {
+                match msg {
+                    ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                    ChannelMsg::Status(s) => status_payload = Some(s),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("PTY TIOCSWINSZ resize or full 1 MiB stdin drain timed out!");
+        drop(app_set.tx);
+        pump.await.unwrap().unwrap();
+
+        let out_str = String::from_utf8_lossy(&stdout);
+        let want_marker =
+            format!("SIZE=140x52 STDIN={total_stdin_bytes} HASH={expected_hash:016x}");
+        assert!(
+            out_str.contains(&want_marker),
+            "expected {want_marker:?} (TIOCSWINSZ + 100% intact 1 MiB stdin), got {out_str:?}"
+        );
+        assert_eq!(
+            status::parse_for(StreamProtocol::V5, &status_payload.unwrap()).unwrap(),
+            status::Outcome::Success
+        );
+
+        rig.handle.shutdown().await;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 15. P1-1: Single 600 KiB WebSocket PTY stdin frame delivered 100% intact
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_pty_600kib_single_frame_zero_stdin_loss() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    let payload_len: usize = 600 * 1024;
+    let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/exec/default/web/app?command=pty-stdin-exact&command={payload_len}&input=1&output=1&tty=1"
+        ))
+        .header(HOST, "localhost")
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", generate_key())
+        .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+
+    let (wire_set, mut app_set) = ChannelSet::pair(32);
+    let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+    let pump = tokio::spawn(serve_exec(
+        TokioIo::new(upgraded),
+        Role::Client,
+        codec,
+        wire_set,
+        None,
+        1024 * 1024,
+    ));
+
+    // Build ONE single 600 KiB WebSocket binary stdin frame (fits 1 MiB limit, > old 512 KiB cap).
+    let mut expected_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut payload = Vec::with_capacity(payload_len);
+    for i in 0..payload_len {
+        let b = ((i * 17 + 3) % 251) as u8;
+        expected_hash ^= u64::from(b);
+        expected_hash = expected_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        payload.push(b);
+    }
+    app_set
+        .tx
+        .send(ChannelMsg::Data(Channel::Stdin, Bytes::from(payload)))
+        .await
+        .unwrap();
+
+    let mut stdout = Vec::new();
+    let mut status_payload = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(msg) = app_set.rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                ChannelMsg::Status(s) => status_payload = Some(s),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("600 KiB single-frame PTY stdin timed out");
+    drop(app_set.tx);
+    pump.await.unwrap().unwrap();
+
+    let out_str = String::from_utf8_lossy(&stdout);
+    let want = format!("STDIN={payload_len} HASH={expected_hash:016x}");
+    assert!(
+        out_str.contains(&want),
+        "600 KiB single-frame PTY stdin lost/corrupted bytes: expected {want:?}, got {out_str:?}"
+    );
+    assert_eq!(
+        status::parse_for(StreamProtocol::V5, &status_payload.unwrap()).unwrap(),
+        status::Outcome::Success
+    );
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 16. P2-8: Raw SPDY upgrades require HTTP/1.1 + single non-empty Host header
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spdy_upgrade_rejects_missing_host_and_http10_without_invoking_backend() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    assert_eq!(rig.exec_calls.load(Ordering::SeqCst), 0);
+
+    // Send raw TLS HTTP requests so hyper client never auto-synthesizes a Host header.
+    let cases = [
+        // 1. /exec raw SPDY missing Host
+        concat!(
+            "POST /exec/default/web/app?command=echo&output=1 HTTP/1.1\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: SPDY/3.1\r\n",
+            "X-Stream-Protocol-Version: v4.channel.k8s.io\r\n",
+            "\r\n"
+        ),
+        // 2. /exec raw SPDY over HTTP/1.0 (even with Host)
+        concat!(
+            "POST /exec/default/web/app?command=echo&output=1 HTTP/1.0\r\n",
+            "Host: localhost\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: SPDY/3.1\r\n",
+            "X-Stream-Protocol-Version: v4.channel.k8s.io\r\n",
+            "\r\n"
+        ),
+        // 3. /attach raw SPDY missing Host
+        concat!(
+            "POST /attach/default/web/app?output=1 HTTP/1.1\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: SPDY/3.1\r\n",
+            "X-Stream-Protocol-Version: v4.channel.k8s.io\r\n",
+            "\r\n"
+        ),
+        // 4. /portForward raw SPDY missing Host
+        concat!(
+            "POST /portForward/default/web HTTP/1.1\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: SPDY/3.1\r\n",
+            "X-Stream-Protocol-Version: portforward.k8s.io\r\n",
+            "\r\n"
+        ),
+        // 5. /portForward raw SPDY over HTTP/1.0
+        concat!(
+            "POST /portForward/default/web HTTP/1.0\r\n",
+            "Host: localhost\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: SPDY/3.1\r\n",
+            "X-Stream-Protocol-Version: portforward.k8s.io\r\n",
+            "\r\n"
+        ),
+    ];
+
+    for raw_req in cases {
+        let tcp = TcpStream::connect(rig.handle.local_addr()).await.unwrap();
+        let mut tls = rig
+            .pki
+            .tls_connector(Some(&rig.pki.admin_client))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(raw_req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut resp_buf = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut resp_buf))
+            .await
+            .expect("timed out reading 400 response")
+            .unwrap();
+        let head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            head.starts_with("HTTP/1.1 400 ") || head.starts_with("HTTP/1.0 400 "),
+            "expected 400 Bad Request for raw SPDY request {raw_req:?}, got {head:?}"
+        );
+    }
+
+    assert_eq!(
+        rig.exec_calls.load(Ordering::SeqCst),
+        0,
+        "invalid raw SPDY upgrades must NEVER invoke the backend"
+    );
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 14. P2-11: WebSocket v5 portForward caps at 127 ports while v4 allows 128
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_ws_v5_caps_at_127_while_v4_allows_128() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    let ports_127 = (1..=127)
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let ports_128 = (1..=128)
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // 127 ports on v5 -> 101 Switching Protocols!
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={ports_127}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v5.channel.k8s.io"
+        );
+    }
+
+    // 128 ports on v5 -> 400 Bad Request (prevents channel 2*127+1 = 255 == CLOSE_CHANNEL)!
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={ports_128}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 128 ports on v4 -> 101 Switching Protocols!
+    {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/portForward/default/web?port={ports_128}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Protocol", "v4.channel.k8s.io")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v4.channel.k8s.io"
+        );
+    }
+
+    rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 16. R5 P1-3: a WebSocket Close with stdin still queued for a child that never reads it
+//     completes the Close handshake and releases the session's permits promptly.
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_ws_close_with_unread_stdin_releases_permits_promptly() {
+    let rig = TestRig::start(ServerLimits {
+        max_connections: 1,
+        max_concurrent_streams: 1,
+        drain_timeout: Duration::from_secs(3),
+        ..ServerLimits::default()
+    })
+    .await;
+
+    let log_dir = rig.log_root.join("default_web_1111-aaaa").join("app");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(log_dir.join("0.log"), "2026-01-01T00:00:01Z stdout F ok\n").unwrap();
+    rig.log_resolver.set(
+        "default",
+        "web",
+        "app",
+        ContainerLogState {
+            pod_uid: "1111-aaaa".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+        },
+    );
+
+    let (mut sender, conn_task) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/attach/default/web/quiet-stuck?input=1&output=1")
+        .header(HOST, "localhost")
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", generate_key())
+        .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+
+    // 44 x 16 KiB of stdin for a child that never reads it: ~4 chunks fill the 64 KiB
+    // pipe (one more blocks the stdin pump in `write_all`), 32 fill the ChannelSet and the
+    // remaining ~7 queue as decoded events in the server's `PendingInbound` (below its
+    // 16-event cap, so socket reads never pause and the Close behind them is read). Then
+    // a normal Close.
+    let mut ws = WsCodec::new(Role::Client, 1024 * 1024);
+    let codec = ExecCodec::new(StreamProtocol::V5, Role::Client);
+    let chunk = Bytes::from(vec![b'C'; 16 * 1024]);
+    let mut wbuf = BytesMut::new();
+    for _ in 0..44 {
+        codec
+            .encode(
+                &ChannelMsg::Data(Channel::Stdin, chunk.clone()),
+                &mut ws,
+                &mut wbuf,
+            )
+            .unwrap();
+    }
+    ws.encode(
+        &Message::Close(Some((CLOSE_NORMAL, Bytes::new()))),
+        &mut wbuf,
+    );
+    tokio::time::timeout(Duration::from_secs(5), io.write_all(&wbuf))
+        .await
+        .expect("server stopped reading before the Close frame")
+        .unwrap();
+    io.flush().await.unwrap();
+
+    // The Close handshake completes: the server echoes Close(1000).
+    let mut rbuf = BytesMut::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            while let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                if matches!(msg, Message::Close(Some((CLOSE_NORMAL, _)))) {
+                    return;
+                }
+            }
+            assert!(
+                io.read_buf(&mut rbuf).await.unwrap() > 0,
+                "EOF before the Close echo"
+            );
+        }
+    })
+    .await
+    .expect("Close handshake did not complete");
+
+    // With the client still connected, the session must exit and release BOTH the
+    // connection permit (max_connections=1) and the stream permit (max_concurrent_streams=1)
+    // within 1s — without waiting for the child (released only after 10s) to read stdin.
+    let started = std::time::Instant::now();
+    let mut ok = false;
+    while started.elapsed() < Duration::from_secs(1) {
+        if let Ok(tcp) = TcpStream::connect(rig.handle.local_addr()).await {
+            if let Ok(tls) = rig
+                .pki
+                .tls_connector(Some(&rig.pki.admin_client))
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+            {
+                if let Ok((mut s, c)) = client_http1::handshake(TokioIo::new(tls)).await {
+                    let _t = tokio::spawn(async move {
+                        let _ = c.with_upgrades().await;
+                    });
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/containerLogs/default/web/app")
+                        .body(Empty::<Bytes>::new())
+                        .unwrap();
+                    if let Ok(resp) = s.send_request(req).await {
+                        if resp.status() == StatusCode::OK {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ok,
+        "kubelet session kept its permits after the Close handshake with unread stdin queued (elapsed {:?})",
+        started.elapsed()
+    );
+
+    drop(io);
+    drop(sender);
+    let _ = conn_task.await;
+    rig.quiet_stuck_release.store(true, Ordering::SeqCst);
+    rig.handle.shutdown().await;
+}

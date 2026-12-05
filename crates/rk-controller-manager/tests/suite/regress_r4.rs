@@ -1,0 +1,488 @@
+//! Regression tests for the Astra 6.2 R4 review findings: P1-1..P1-7
+//! merge blockers and P2-8 / P2-9 correctness. Each test names the finding
+//! it pins; the pure-logic halves (P1-1 `continue` accounting, P1-4
+//! integrity gate, P1-5 atomic dispatch, P1-7 per-version observations,
+//! P2-8 switch requeue, P2-9 hook ids) are also unit-tested next to the
+//! code.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use rk_api_core::{ConfigMap, Namespace};
+use rk_controller_manager::ControllerName;
+use rk_controller_manager::namespace::cond;
+
+use super::fake::FakeServer;
+use super::regress_r3::{
+    being_deleted, blocker, finish_foreground, gc, generic, has_foreground_finalizer, in_graph,
+    owner_ref, release_generic, release_job_blocker, sinks, widgets,
+};
+use super::{base_config, cm_with_owner, consistently, eventually, make_ns, start, stop};
+
+fn gc_config() -> rk_controller_manager::ControllerManagerConfig {
+    base_config(&[ControllerName::GarbageCollector])
+}
+
+/// `(observer count, addressed apiVersion)` of `uid`'s graph node.
+fn observed_through(state: &rk_controller_manager::GcState, uid: &str) -> Option<(usize, String)> {
+    state
+        .graph
+        .lock()
+        .unwrap()
+        .node(uid)
+        .filter(|n| n.observed)
+        .map(|n| (n.observations.len(), n.api_version))
+}
+
+// ---------------------------------------------------------------------------
+// P1-1 Namespace: empty collection-delete page with `metadata.continue`
+// ---------------------------------------------------------------------------
+
+/// R4 P1-1: an unlistable resource's collection `DELETE` answers an EMPTY
+/// page that still carries `metadata.continue` (the finalizer-held `Sink`
+/// sits on a later page). The namespace must stay `Terminating` until a
+/// collection `DELETE` returns no items AND no `continue`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p1_1_empty_collection_delete_page_with_continue_blocks_namespace() {
+    let server = FakeServer::new();
+    server.serve_generic("example.com", "sinks", true);
+    make_ns(&server, "paged").await;
+    let cfg = base_config(&[ControllerName::Namespace]);
+    cfg.registry.register(sinks());
+    let h = start(&server, cfg).await;
+    let mut sink = generic("example.com/v1", "Sink", "paged", "s1");
+    sink.0.metadata.finalizers = vec!["example.com/hold".to_owned()];
+    server
+        .create_generic("example.com", "v1", "sinks", sink)
+        .await;
+    server.forbid_list("example.com", "sinks", true);
+    server.page_collection_delete("example.com", "sinks", true);
+    server
+        .delete_obj::<Namespace>("", "paged", None)
+        .await
+        .unwrap();
+    eventually(&server, "paged", "sink collection-deleted", || {
+        being_deleted(&server, "example.com", "sinks", "paged", "s1")
+    })
+    .await;
+    consistently(
+        "namespace keeps `kubernetes` while a continue token is outstanding",
+        Duration::from_millis(800),
+        || {
+            server
+                .get::<Namespace>("", "paged")
+                .is_some_and(|ns| ns.spec.finalizers.iter().any(|f| f == "kubernetes"))
+        },
+    )
+    .await;
+    let ns = server.get::<Namespace>("", "paged").unwrap();
+    assert!(
+        ns.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == cond::CONTENT_REMAINING && c.status == "True"),
+        "{:?}",
+        ns.status.conditions
+    );
+    release_generic(&server, "example.com", "v1", "sinks", "paged", "s1");
+    eventually(&server, "paged", "namespace finalized once empty", || {
+        server.get::<Namespace>("", "paged").is_none()
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-2 Any watch exit re-gates the GC before the replacement LIST
+// ---------------------------------------------------------------------------
+
+/// Ends the jobs watch with `end`, then creates a blocker while the
+/// (delayed) replacement LIST is pending: the GC must already be gated.
+async fn watch_exit_regates(ns: &str, end: impl FnOnce(&FakeServer)) {
+    let server = FakeServer::new();
+    make_ns(&server, ns).await;
+    let h = start(&server, gc_config()).await;
+    let state = gc(&h);
+    let owner = server.create_obj(cm_with_owner(ns, "owner", &[])).await;
+    eventually(&server, ns, "monitors synced", || state.monitors_synced()).await;
+    let epoch = state.sync_epoch();
+    server.delay_list("batch", "jobs", Duration::from_millis(1_500));
+    end(&server);
+    eventually(&server, ns, "watch exit re-gates the GC", || {
+        !state.monitors_synced()
+    })
+    .await;
+    assert!(
+        state.sync_epoch() > epoch,
+        "re-gating did not bump the epoch"
+    );
+    server
+        .create_generic(
+            "batch",
+            "v1",
+            "jobs",
+            blocker("batch/v1", "Job", ns, "blocker", &owner),
+        )
+        .await;
+    finish_foreground(&server, ns, Duration::from_millis(800)).await;
+    release_job_blocker(&server, ns).await;
+    stop(h).await;
+}
+
+/// R4 P1-2: an in-band watch `ERROR` event (`410 Expired`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p1_2_watch_error_event_regates_gc_before_relist() {
+    watch_exit_regates("werr", |s| s.error_watches("batch", "jobs")).await;
+}
+
+/// R4 P1-2: a clean end of the watch stream (`None`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p1_2_clean_watch_eof_regates_gc_before_relist() {
+    watch_exit_regates("weof", |s| s.end_watches("batch", "jobs")).await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-3 Mixed-revision LIST pages
+// ---------------------------------------------------------------------------
+
+/// R4 P1-3: page 1 of the relist is served at the current revision while
+/// its continuation comes from an OLDER snapshot that misses the blocker.
+/// The monitor must stay unsynced (the watch from page 1's revision would
+/// never replay the blocker) until a consistent LIST completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p1_3_mixed_revision_pages_never_sync_the_monitor() {
+    let server = FakeServer::new();
+    make_ns(&server, "mixrv").await;
+    let h = start(&server, gc_config()).await;
+    let state = gc(&h);
+    let owner = server
+        .create_obj(cm_with_owner("mixrv", "owner", &[]))
+        .await;
+    let filler = server
+        .create_generic(
+            "batch",
+            "v1",
+            "jobs",
+            generic("batch/v1", "Job", "mixrv", "a-filler"),
+        )
+        .await;
+    eventually(&server, "mixrv", "filler in graph, synced", || {
+        state.monitors_synced() && in_graph(&state, &filler.uid)
+    })
+    .await;
+    let stale: u64 = filler.resource_version.parse().unwrap();
+    server.page_kind("batch", "jobs", 1, false);
+    server.stale_continue_pages("batch", "jobs", Some(stale));
+    server.delay_list("batch", "jobs", Duration::from_millis(1_000));
+    server.end_watches("batch", "jobs");
+    eventually(&server, "mixrv", "relist pending, gated", || {
+        !state.monitors_synced()
+    })
+    .await;
+    let b = server
+        .create_generic(
+            "batch",
+            "v1",
+            "jobs",
+            blocker("batch/v1", "Job", "mixrv", "blocker", &owner),
+        )
+        .await;
+    eventually(
+        &server,
+        "mixrv",
+        "mixed-revision continuation served",
+        || {
+            server
+                .list_log("batch", "jobs")
+                .iter()
+                .any(|(_, cont)| !cont.is_empty())
+        },
+    )
+    .await;
+    finish_foreground(&server, "mixrv", Duration::from_millis(1_500)).await;
+    assert!(!state.monitors_synced(), "mixed-revision LIST synced");
+    assert!(!in_graph(&state, &b.uid));
+    server.stale_continue_pages("batch", "jobs", None);
+    release_job_blocker(&server, "mixrv").await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-4 UID-less objects on the typed informer path
+// ---------------------------------------------------------------------------
+
+/// R4 P1-4: the typed ConfigMap informer's initial LIST delivers a blocker
+/// without `metadata.uid`; the GC stays gated (the owner keeps
+/// `foregroundDeletion`) until a UID-bearing observation replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p1_4_uid_less_typed_blocker_gates_gc() {
+    let server = FakeServer::new();
+    make_ns(&server, "tnouid").await;
+    let owner = server
+        .create_obj(cm_with_owner("tnouid", "owner", &[]))
+        .await;
+    let mut b = cm_with_owner(
+        "tnouid",
+        "blocker",
+        &[("owner", owner.metadata.uid.as_str(), true)],
+    );
+    b.metadata.finalizers = vec!["example.com/hold".to_owned()];
+    server.blank_uid("", "configmaps", "blocker", true);
+    server.create_obj(b).await;
+    let h = start(&server, gc_config()).await;
+    let state = gc(&h);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    consistently(
+        "UID-less typed blocker keeps the GC gated",
+        Duration::from_millis(500),
+        || !state.monitors_synced(),
+    )
+    .await;
+    assert!(state.stats.integrity_violations.load(Ordering::Relaxed) > 0);
+    finish_foreground(&server, "tnouid", Duration::from_millis(800)).await;
+    server.blank_uid("", "configmaps", "blocker", false);
+    let mut cur = server.get::<ConfigMap>("tnouid", "blocker").unwrap();
+    cur.metadata
+        .labels
+        .get_or_insert_with(Default::default)
+        .insert("touched".to_owned(), "1".to_owned());
+    server.update_obj(cur).await.unwrap();
+    eventually(
+        &server,
+        "tnouid",
+        "blocker seen and deleted by the GC",
+        || {
+            server
+                .get::<ConfigMap>("tnouid", "blocker")
+                .is_some_and(|c| c.metadata.deletion_timestamp.is_some())
+        },
+    )
+    .await;
+    assert!(has_foreground_finalizer(&server, "tnouid", "owner"));
+    let mut cur = server.get::<ConfigMap>("tnouid", "blocker").unwrap();
+    cur.metadata.finalizers.clear();
+    server.update_obj(cur).await.unwrap();
+    eventually(&server, "tnouid", "owner released", || {
+        server.get::<ConfigMap>("tnouid", "owner").is_none()
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-5 Registration between the gate check and the PATCH dispatch
+// ---------------------------------------------------------------------------
+
+/// R4 P1-5: the worker is parked right AFTER its first `stable_since`
+/// check (owner GET already done); a kind holding a blocker is registered;
+/// on resume the finalizer PATCH must be aborted at the dispatch boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p1_5_registration_after_gate_check_aborts_finalizer_patch() {
+    let server = FakeServer::new();
+    server.serve_generic("example.com", "widgets", true);
+    make_ns(&server, "race").await;
+    let cfg = gc_config();
+    let registry = cfg.registry.clone();
+    let h = start(&server, cfg).await;
+    let state = gc(&h);
+    let owner = server.create_obj(cm_with_owner("race", "owner", &[])).await;
+    server
+        .create_generic(
+            "example.com",
+            "v1",
+            "widgets",
+            blocker("example.com/v1", "Widget", "race", "w", &owner),
+        )
+        .await;
+    eventually(&server, "race", "monitors synced", || {
+        state.monitors_synced()
+    })
+    .await;
+    let parked = state.paused_dispatches();
+    let release = state.pause_next_finalize_dispatch();
+    server
+        .delete_obj::<ConfigMap>("race", "owner", Some("Foreground"))
+        .await
+        .unwrap();
+    eventually(&server, "race", "worker parked before the PATCH", || {
+        state.paused_dispatches() > parked
+    })
+    .await;
+    let aborted = state.stats.aborted_finalizations.load(Ordering::Relaxed);
+    server.delay_list("example.com", "widgets", Duration::from_millis(1_500));
+    registry.register(widgets("v1"));
+    release.notify_one();
+    consistently(
+        "owner keeps foregroundDeletion across the resumed dispatch",
+        Duration::from_millis(1_000),
+        || has_foreground_finalizer(&server, "race", "owner"),
+    )
+    .await;
+    assert!(
+        state.stats.aborted_finalizations.load(Ordering::Relaxed) > aborted,
+        "the parked finalizer PATCH was not aborted"
+    );
+    eventually(
+        &server,
+        "race",
+        "new monitor synced; blocker deleted",
+        || being_deleted(&server, "example.com", "widgets", "race", "w"),
+    )
+    .await;
+    assert!(has_foreground_finalizer(&server, "race", "owner"));
+    release_generic(&server, "example.com", "v1", "widgets", "race", "w");
+    eventually(&server, "race", "owner released", || {
+        server.get::<ConfigMap>("race", "owner").is_none()
+    })
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-6 Owner references naming a retired version
+// ---------------------------------------------------------------------------
+
+/// R4 P1-6: the dependent names its owner as `example.com/v1`; `v1` is
+/// retired while the same owner UID stays served through `v2`. Classifying
+/// the dependent must verify the owner through `v2` (only the genuinely
+/// dangling `ghost` reference is dropped) and never delete it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p1_6_retired_reference_version_is_verified_through_survivor() {
+    let server = FakeServer::new();
+    server.serve_generic("example.com", "widgets", true);
+    make_ns(&server, "retire").await;
+    let cfg = gc_config();
+    cfg.registry.register(widgets("v1"));
+    cfg.registry.register(widgets("v2"));
+    let h = start(&server, cfg).await;
+    let state = gc(&h);
+    let w = server
+        .create_generic(
+            "example.com",
+            "v1",
+            "widgets",
+            generic("example.com/v1", "Widget", "retire", "w"),
+        )
+        .await;
+    eventually(
+        &server,
+        "retire",
+        "owner observed through v1 and v2",
+        || state.monitors_synced() && observed_through(&state, &w.uid).is_some_and(|(n, _)| n == 2),
+    )
+    .await;
+    server.unserve_version("example.com", "v1", "widgets");
+    eventually(&server, "retire", "v1 withdrawn, v2 survives", || {
+        state.monitors_synced()
+            && observed_through(&state, &w.uid)
+                .is_some_and(|(n, v)| n == 1 && v == "example.com/v2")
+    })
+    .await;
+    let mut dep = cm_with_owner("retire", "dep", &[("ghost", "uid-ghost", false)]);
+    dep.metadata
+        .owner_references
+        .insert(0, owner_ref("example.com/v1", "Widget", "w", &w.uid, false));
+    server.create_obj(dep).await;
+    eventually(
+        &server,
+        "retire",
+        "ghost dropped, retired-version owner kept",
+        || {
+            server.get::<ConfigMap>("retire", "dep").is_some_and(|c| {
+                c.metadata.owner_references.len() == 1
+                    && c.metadata
+                        .owner_references
+                        .first()
+                        .is_some_and(|r| r.uid == w.uid)
+            })
+        },
+    )
+    .await;
+    consistently(
+        "dependent of an owner alive under v2 is never deleted",
+        Duration::from_millis(600),
+        || {
+            server
+                .get::<ConfigMap>("retire", "dep")
+                .is_some_and(|c| c.metadata.deletion_timestamp.is_none())
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// P2-8 Switching to a surviving version re-enqueues the node
+// ---------------------------------------------------------------------------
+
+/// R4 P2-8 (upgraded by R7 P2-6): the blocker's live GET hits retired `v1`
+/// (`404`) BEFORE the `v1` monitor withdraws. The delete worker falls back to
+/// surviving `v2` immediately to collect the blocker, and when `v1` withdraws
+/// the node switches cleanly to `v2` so the foreground owner does not
+/// terminate forever once the blocker's finalizer is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_p2_8_version_switch_requeues_blocker_through_survivor() {
+    let server = FakeServer::new();
+    server.serve_generic("example.com", "widgets", true);
+    make_ns(&server, "switch").await;
+    let cfg = gc_config();
+    let registry = cfg.registry.clone();
+    cfg.registry.register(widgets("v1"));
+    let h = start(&server, cfg).await;
+    let state = gc(&h);
+    let owner = server
+        .create_obj(cm_with_owner("switch", "owner", &[]))
+        .await;
+    let w = server
+        .create_generic(
+            "example.com",
+            "v1",
+            "widgets",
+            blocker("example.com/v1", "Widget", "switch", "w", &owner),
+        )
+        .await;
+    eventually(&server, "switch", "blocker in graph via v1", || {
+        state.monitors_synced() && in_graph(&state, &w.uid)
+    })
+    .await;
+    registry.register(widgets("v2"));
+    eventually(
+        &server,
+        "switch",
+        "observed via both, addressed via v1",
+        || {
+            state.monitors_synced()
+                && observed_through(&state, &w.uid)
+                    .is_some_and(|(n, v)| n == 2 && v == "example.com/v1")
+        },
+    )
+    .await;
+    let hits = server.unserved_hits.load(Ordering::SeqCst);
+    server.fail_version_reads("example.com", "v1", "widgets");
+    server
+        .delete_obj::<ConfigMap>("switch", "owner", Some("Foreground"))
+        .await
+        .unwrap();
+    eventually(&server, "switch", "blocker GET answered 404 via v1", || {
+        server.unserved_hits.load(Ordering::SeqCst) > hits
+    })
+    .await;
+    eventually(&server, "switch", "blocker collected through v2", || {
+        being_deleted(&server, "example.com", "widgets", "switch", "w")
+    })
+    .await;
+    assert!(has_foreground_finalizer(&server, "switch", "owner"));
+    // The v1 watchers notice now: relist `404` -> withdraw -> switch to v2.
+    server.unserve_version("example.com", "v1", "widgets");
+    eventually(&server, "switch", "node switched to v2", || {
+        observed_through(&state, &w.uid).is_some_and(|(n, v)| n == 1 && v == "example.com/v2")
+    })
+    .await;
+    assert!(has_foreground_finalizer(&server, "switch", "owner"));
+    release_generic(&server, "example.com", "v2", "widgets", "switch", "w");
+    eventually(&server, "switch", "owner released", || {
+        server.get::<ConfigMap>("switch", "owner").is_none()
+    })
+    .await;
+    stop(h).await;
+}

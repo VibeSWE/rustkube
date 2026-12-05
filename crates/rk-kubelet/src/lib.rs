@@ -1,0 +1,76 @@
+//! # `rk-kubelet` — Tier 2 kubelet core (build-graph node `rk-kubelet-core`)
+//!
+//! A conformant kubelet core written **strictly against
+//! [`rk_client_api::RkClient`]**, so the same binary joins K3s (`Remote`
+//! transport) and RustKube (`Loopback` transport):
+//!
+//! * **Node** ([`node`]): registration (create-or-adopt) with capacity /
+//!   allocatable, `nodeInfo`, addresses, `kubernetes.io/{hostname,os,arch}`
+//!   labels, optional taints and the `Ready` / `MemoryPressure` /
+//!   `DiskPressure` / `PIDPressure` / `NetworkUnavailable` conditions, updated
+//!   periodically and on every condition transition.
+//! * **Lease** ([`lease`]): `kube-node-lease/<node>` heartbeat with
+//!   `409` refetch-and-update and `404` → create, on an injectable [`clock`].
+//! * **Pod workers** ([`manager`], [`pod_worker`], [`context`]): a
+//!   `spec.nodeName=<node>` `SharedIndexInformer<Pod>` feeds a
+//!   **pod-UID-keyed** state machine (`Gated → Syncing → Terminating →
+//!   Terminated`); a delete + recreate of the same name never shares state.
+//! * **Containers** ([`lifecycle`], [`probes`], [`status`]): sequential init
+//!   containers, KEP-753 sidecars (started in order, kept alive, stopped in
+//!   reverse after the app containers), `imagePullPolicy`, `env` / `envFrom`,
+//!   `command` / `args`, `securityContext`, `restartPolicy` with
+//!   CrashLoopBackOff (10 s → 300 s, reset after 10 min), `postStart` /
+//!   `preStop` hooks, graceful `SIGTERM` → `SIGKILL`, startup / liveness /
+//!   readiness probes (exec, httpGet, tcpSocket; gRPC reports a structured
+//!   failure), exact `PodStatus` and `v1/Event`s ([`events`]).
+//! * **Volumes** ([`volumes`]): `emptyDir`, `hostPath`, `configMap`,
+//!   `secret`, `downwardAPI`, `projected` (SA token, configMap, secret,
+//!   downwardAPI), `subPath`, `readOnly`, `defaultMode`.
+//! * **Boundaries** ([`runtime`], [`volumes::VolumeManager`]): static
+//!   `PodRuntime` / `ImageService` / `VolumeManager` / `PodNetwork` traits
+//!   selected at compile time by [`KubeletEnv`]. Production adapters:
+//!   [`adapters::OciImageService`] (`rustkube-oci`), [`adapters::CniNetwork`]
+//!   (`rk-cni`), [`volumes::HostVolumeManager`] (`rk-projected` / `rk-mount`)
+//!   and `rustkube-kubelet-rt` (Tier 3, `rustkube-rt`). Deterministic fakes
+//!   live in [`fake`].
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
+pub mod adapters;
+pub mod api;
+pub mod clock;
+pub mod config;
+pub mod context;
+pub mod downward;
+pub mod error;
+pub mod events;
+pub mod fake;
+pub mod lease;
+pub mod lifecycle;
+pub mod manager;
+pub mod node;
+pub(crate) mod pod_worker;
+pub mod probes;
+pub mod runtime;
+pub mod status;
+pub mod volumes;
+
+pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
+pub use config::KubeletConfig;
+pub use context::{Deps, KubeletEnv, PodRegistry, WorkerStage};
+pub use error::{Error, ErrorKind, Result};
+pub use manager::{Kubelet, KubeletStats};
+
+const _: () = assert!(core::mem::size_of::<Error>() <= 24);
+const _: () = assert!(core::mem::size_of::<WorkerStage>() == 1);
+const _: () = assert!(core::mem::size_of::<runtime::ContainerRunState>() == 1);

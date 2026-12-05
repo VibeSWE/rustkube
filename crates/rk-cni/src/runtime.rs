@@ -11,7 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::{NetworkConfigList, discover_default_network, discover_network_configs};
+use crate::config::{
+    NetworkConfigList, discover_default_network, discover_default_network_strict,
+    discover_network_configs,
+};
 use crate::error::{CniError, CniErrorKind};
 use crate::exec::{DEFAULT_BIN_DIR, DEFAULT_TIMEOUT, ExecEnv, PluginExecutor};
 use crate::journal::{DEFAULT_STATE_DIR, JournalEntry, ResultJournal};
@@ -151,6 +154,13 @@ impl CniRuntime {
     /// Discover the default network configuration (first valid file in lexicographical filename order).
     pub fn discover_default_network(&self) -> Result<NetworkConfigList, CniError> {
         discover_default_network(&self.cfg.conf_dir)
+    }
+
+    /// Fail-closed default-network discovery
+    /// ([`crate::config::discover_default_network_strict`]): a corrupt first
+    /// config file is `Err`, never skipped in favour of a later one.
+    pub fn discover_default_network_strict(&self) -> Result<NetworkConfigList, CniError> {
+        discover_default_network_strict(&self.cfg.conf_dir)
     }
 
     /// Discover all valid network configurations in lexicographical filename order.
@@ -437,12 +447,22 @@ impl CniRuntime {
         validate_attachment_ids(attachment)?;
         let _guard = self.locker.lock_sandbox(&attachment.container_id);
 
+        // A corrupt **committed** record (undecodable, or contradicting its
+        // suffix) is an unreadable cached result, not a reason to refuse
+        // teardown: `DEL` proceeds idempotently with the caller's network
+        // config and no cached `prevResult`, and the corrupt record is
+        // removed only once `DEL` succeeded.
+        //
+        // A corrupt `.deleting` or `.pending` **intent** is NEVER discarded:
+        // it may carry the only record of the config list / IPAM `dataDir`
+        // that allocated the lease, so running a replacement chain and
+        // overwriting it would leak the original allocation. `DEL` fails
+        // (the intent is left untouched) until an operator repairs it.
+        // A non-regular record (symlink, FIFO, socket, device, directory) is
+        // corrupt ([`CniErrorKind::MalformedRecord`], detected without ever
+        // blocking on it); transient I/O errors always fail the `DEL`.
+        let mut corrupt_committed = false;
         let deleting = self.journal.load_deleting(
-            &config.name,
-            &attachment.container_id,
-            &attachment.ifname,
-        )?;
-        let committed = self.journal.load_committed(
             &config.name,
             &attachment.container_id,
             &attachment.ifname,
@@ -452,6 +472,17 @@ impl CniRuntime {
             &attachment.container_id,
             &attachment.ifname,
         )?;
+        let committed = match tolerate_corrupt(self.journal.load_committed(
+            &config.name,
+            &attachment.container_id,
+            &attachment.ifname,
+        ))? {
+            Some(entry) => entry,
+            None => {
+                corrupt_committed = true;
+                None
+            }
+        };
 
         // Prefer the journaled record (`deleting` -> `committed` -> `pending`) so
         // restart teardown replays exact recorded `config_list`, `prevResult`, `pod_args`,
@@ -482,6 +513,20 @@ impl CniRuntime {
             prev_result.cloned(),
         );
         self.journal.write_deleting(&deleting_entry)?;
+        // The attachment is now `PendingDel`: drop the committed marker so a
+        // crash mid-DEL never leaves a live-looking committed result behind
+        // (a restarted kubelet would otherwise adopt the half-torn-down
+        // network). The `.deleting` record carries the recorded config,
+        // `prevResult`, `pod_args` and netns, so `DEL` replay is unaffected.
+        // A corrupt committed record (never live-looking: strict scans report
+        // it as malformed) is kept until `DEL` succeeded.
+        if !corrupt_committed || deleting_entry.network_name != config.name {
+            self.journal.remove_committed(
+                &deleting_entry.network_name,
+                &attachment.container_id,
+                &attachment.ifname,
+            )?;
+        }
 
         if failpoint == FailPoint::AfterDeletingIntent {
             return Err(CniError::new(CniErrorKind::SimulatedCrash {
@@ -846,30 +891,36 @@ impl CniRuntime {
             return Ok(());
         };
 
-        // If an unresolved `.deleting` record exists for the same key, defer to it.
-        if self
-            .journal
-            .load_deleting(
-                &current.network_name,
-                &current.container_id,
-                &current.ifname,
-            )?
-            .is_some()
-        {
+        // If an unresolved `.deleting` record exists for the same key, defer
+        // to it. A corrupt sibling record of this key is never "absent":
+        // this entry is reported failed (left for an operator) instead of
+        // replaying a `DEL` that may race the corrupt record's owner — and
+        // instead of aborting recovery of every other sandbox.
+        let deleting = self.journal.load_deleting(
+            &current.network_name,
+            &current.container_id,
+            &current.ifname,
+        );
+        let committed = self.journal.load_committed(
+            &current.network_name,
+            &current.container_id,
+            &current.ifname,
+        );
+        let (deleting, committed) = match (deleting, committed) {
+            (Ok(d), Ok(c)) => (d, c),
+            (Err(e), _) | (_, Err(e)) if e.is_corrupt_record() => {
+                report.failed.push((va, e.to_string()));
+                return Ok(());
+            }
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
+        if deleting.is_some() {
             return Ok(());
         }
 
         // If the committed record already exists, the crash happened right after
         // atomic commit and before unlinking `.pending` — simply remove `.pending`.
-        if self
-            .journal
-            .load_committed(
-                &current.network_name,
-                &current.container_id,
-                &current.ifname,
-            )?
-            .is_some()
-        {
+        if committed.is_some() {
             self.journal.remove_pending(
                 &current.network_name,
                 &current.container_id,
@@ -1031,6 +1082,20 @@ impl CniRuntime {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+/// `Ok(Some(record))` for a readable journal record (present or absent),
+/// `Ok(None)` for a record that exists but is corrupt (undecodable JSON, or
+/// content contradicting its suffix — [`CniError::is_corrupt_record`]),
+/// `Err` for every other failure (I/O: never mistaken for "corrupt").
+fn tolerate_corrupt(
+    loaded: Result<Option<JournalEntry>, CniError>,
+) -> Result<Option<Option<JournalEntry>>, CniError> {
+    match loaded {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e) if e.is_corrupt_record() => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

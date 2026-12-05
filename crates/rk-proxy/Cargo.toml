@@ -1,0 +1,29 @@
+[package]
+name = "rk-proxy"
+description = "Tier-2 informer-driven Kubernetes service proxy controller watching v1/Service and discovery.k8s.io/v1/EndpointSlice via rk-informer and programming incremental nf_tables transactions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-api-core.workspace = true
+rk-api-discovery.workspace = true
+rk-api-meta.workspace = true
+rk-client-api.workspace = true
+rk-informer.workspace = true
+rk-metrics.workspace = true
+rk-proxy-model.workspace = true
+rk-proxy-nft.workspace = true
+rk-wire.workspace = true
+rustix.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+proptest.workspace = true
+rk-client-api = { workspace = true, features = ["testutil"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

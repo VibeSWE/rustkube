@@ -1,0 +1,531 @@
+//! Server-side apply and `metadata.managedFields` tracking glue between the
+//! REST layer / [`crate::ApiPipeline`] and [`rk_ssa::smd`]
+//! (`k8s.io/apiserver/pkg/endpoints/handlers` + `managedfields`):
+//!
+//! * every POST / PUT / PATCH (main resource, `status`, `scale`,
+//!   `finalize`) runs [`track`] with the request's field manager
+//!   (`fieldManager`, else the `User-Agent` prefix — `managerOrUserAgent`)
+//!   before admission, exactly where upstream runs `UpdateNoErrors`;
+//! * `PATCH` with `application/apply-patch+yaml` runs [`apply`] (bounded,
+//!   fail-closed YAML via [`rk_ssa::yaml`]) and the write keeps the managed
+//!   fields the apply computed ([`Tracking::Applied`]);
+//! * `fieldManager` / `force` option validation is the upstream
+//!   `ValidateCreateOptions` / `ValidateUpdateOptions` /
+//!   `ValidatePatchOptions` (`422 Invalid`, group `meta.k8s.io`).
+//!
+//! Field scopes (`ResetFieldsStrategy`): the main resource of a kind with a
+//! `status` subresource never owns `status`; the `status` subresource owns
+//! what the kind's status strategy lets it write ([`ApiKind::STATUS_RESET`]:
+//! only `status`, or — e.g. Services — everything but `spec`, so metadata
+//! labels / annotations too); `finalize` never owns `status`.
+//!
+//! `/scale` applies run in `autoscaling/v1.Scale` space ([`apply_scale`]):
+//! the parent's `spec.replicas` owners are mapped to `Scale` managers and
+//! back (`ScaleHandler`), so a `Scale` apply conflicts with (or, forced,
+//! takes over from) the parent's `spec.replicas` manager.
+
+use rk_api_autoscaling::Scale;
+use rk_api_meta::schema::Message;
+use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
+use rk_api_meta::{ManagedFieldsEntry, Time};
+use rk_ssa::smd::{
+    self, FIELD_MANAGER_MAX_LENGTH, FieldScope, Target, Tracked, UpdateInput, Value,
+};
+use rk_ssa::yaml::{self, YamlLimits};
+use rk_wire::{DecodeOptions, FieldValidation, WireFormat};
+
+use crate::error::{ApiError, ApiResult};
+use crate::kind::ApiKind;
+use crate::registry::{ResourceDef, SUB_STATUS};
+use crate::rest::encode_msg;
+
+/// How a write maintains `metadata.managedFields`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tracking<'a> {
+    /// Untracked internal write (controllers' direct pipeline calls): a
+    /// create stores no managed fields, an update keeps the live object's.
+    #[default]
+    Off,
+    /// A tracked non-apply write by this field manager.
+    Update(&'a str),
+    /// A server-side apply result: the object already carries the managed
+    /// fields [`apply`] computed.
+    Applied,
+}
+
+impl Tracking<'_> {
+    /// `true` unless [`Tracking::Off`].
+    #[must_use]
+    pub const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// `managerOrUserAgent`: the explicit `fieldManager`, else the `User-Agent`
+/// up to the first `/`, printable characters only, capped at 128 bytes.
+#[must_use]
+pub fn manager_or_user_agent(manager: &str, user_agent: &str) -> String {
+    if !manager.is_empty() {
+        return manager.to_owned();
+    }
+    let prefix = user_agent.split('/').next().unwrap_or("");
+    let mut out = String::new();
+    for c in prefix.chars().filter(|&c| rk_api_meta::is_print(c)) {
+        if out.len() + c.len_utf8() > FIELD_MANAGER_MAX_LENGTH {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `ValidateFieldManager` (`fieldManager` path).
+fn validate_field_manager(manager: &str, errs: &mut ErrorList) {
+    let path = FieldPath::new("fieldManager");
+    if manager.len() > FIELD_MANAGER_MAX_LENGTH {
+        let max = i64::try_from(FIELD_MANAGER_MAX_LENGTH).unwrap_or(i64::MAX);
+        errs.push(FieldError::too_long(&path, max));
+    }
+    for (i, c) in manager.char_indices() {
+        if !rk_api_meta::is_print(c) {
+            errs.push(FieldError::invalid(
+                &path,
+                manager,
+                format!("invalid character U+{:04X} (at position {i})", u32::from(c)),
+            ));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn options_invalid(kind: &str, errs: &ErrorList) -> ApiError {
+    ApiError::invalid("meta.k8s.io", kind, "", errs)
+}
+
+/// `ValidateCreateOptions` / `ValidateUpdateOptions` (`kind` =
+/// `CreateOptions` / `UpdateOptions`): the `fieldManager` checks.
+pub(crate) fn check_write_options(kind: &str, manager: &str) -> ApiResult<()> {
+    let mut errs = ErrorList::new();
+    validate_field_manager(manager, &mut errs);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(options_invalid(kind, &errs))
+    }
+}
+
+/// `ValidatePatchOptions`: `force` only on apply, `fieldManager` required
+/// on apply, then the `fieldManager` checks.
+pub(crate) fn check_patch_options(
+    is_apply: bool,
+    manager: &str,
+    force: Option<bool>,
+) -> ApiResult<()> {
+    let mut errs = ErrorList::new();
+    if !is_apply && force.is_some() {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("force"),
+            "may not be specified for non-apply patch",
+        ));
+    }
+    if is_apply && manager.is_empty() {
+        errs.push(FieldError::required(
+            &FieldPath::new("fieldManager"),
+            "is required for apply patch",
+        ));
+    }
+    validate_field_manager(manager, &mut errs);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(options_invalid("PatchOptions", &errs))
+    }
+}
+
+/// `ResetFieldsStrategy` of kind `K` for subresource `sub`.
+fn scope<K: ApiKind>(sub: &str) -> FieldScope {
+    const STATUS: &[&str] = &["status"];
+    match sub {
+        "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
+        _ => FieldScope::All,
+    }
+}
+
+/// The unstructured form of a message (its canonical JSON).
+pub(crate) fn to_value<M: Message>(m: &M) -> ApiResult<Value> {
+    let json = encode_msg(m, WireFormat::Json, false)?;
+    value_of(&json)
+}
+
+fn value_of(json: &[u8]) -> ApiResult<Value> {
+    let limits = rk_ssa::ParseLimits {
+        max_bytes: usize::MAX,
+        max_depth: 512,
+        max_nodes: usize::MAX,
+    };
+    Value::from_json(json, limits)
+        .map_err(|e| ApiError::internal(format!("failed to convert object to unstructured: {e}")))
+}
+
+/// The static apply / tracking context of kind `K`.
+fn target<'a, K: ApiKind>(
+    descriptor: rk_ssa::MessageDescriptor,
+    manager: &'a str,
+    sub: &'a str,
+    now: Time,
+    empty: Option<&'a Value>,
+) -> Target<'a> {
+    let def: &'static ResourceDef = K::DEF;
+    Target {
+        descriptor,
+        api_version: def.api_version(),
+        kind: def.kind,
+        manager,
+        subresource: sub,
+        scope: scope::<K>(sub),
+        now,
+        empty,
+    }
+}
+
+/// One side of a tracked write.
+struct Side<'a> {
+    value: Value,
+    managed: &'a [ManagedFieldsEntry],
+    uid: &'a str,
+}
+
+/// `FieldManager.UpdateNoErrors` of a non-apply write of `new` over `live`
+/// (`None` on create) by `manager` on subresource `sub`; failures leave
+/// `new` untouched like upstream.
+pub(crate) fn track<K: ApiKind>(
+    live: Option<&K>,
+    new: &mut K,
+    manager: &str,
+    sub: &str,
+    now: Time,
+) {
+    let Some(descriptor) = crate::patch::descriptor::<K>() else {
+        return;
+    };
+    let empty = K::default();
+    let live = live.unwrap_or(&empty);
+    let (Ok(lv), Ok(nv)) = (to_value(live), to_value(&*new)) else {
+        return;
+    };
+    let t = target::<K>(descriptor, manager, sub, now, None);
+    let l = Side {
+        value: lv,
+        managed: &live.meta().managed_fields,
+        uid: &live.meta().uid,
+    };
+    if let Some(m) = tracked(&t, &l, &nv, &new.meta().managed_fields) {
+        new.meta_mut().managed_fields = m;
+    }
+}
+
+fn tracked(
+    t: &Target<'_>,
+    live: &Side<'_>,
+    new: &Value,
+    new_managed: &[ManagedFieldsEntry],
+) -> Option<Vec<ManagedFieldsEntry>> {
+    let input = UpdateInput {
+        live: &live.value,
+        live_managed: live.managed,
+        live_uid: live.uid,
+        new,
+        new_managed,
+    };
+    match smd::track_update(t, &input) {
+        Tracked::Managed(m) => Some(m),
+        Tracked::Untouched => None,
+    }
+}
+
+/// A decoded apply request.
+pub(crate) struct ApplyRequest<'a> {
+    /// Raw `application/apply-patch+yaml` body.
+    pub body: &'a [u8],
+    /// `fieldManager` (validated non-empty).
+    pub manager: &'a str,
+    /// `force=true`.
+    pub force: bool,
+    /// `fieldValidation`.
+    pub validation: FieldValidation,
+    /// Subresource (`""` / `status`).
+    pub sub: &'a str,
+    /// Wall clock.
+    pub now: Time,
+}
+
+/// The configuration of an apply body (`yaml.Unmarshal` into
+/// `map[string]interface{}`) and the strict-decoding complaints (none are
+/// even recorded under `fieldValidation=Ignore`; at most
+/// `MAX_FIELD_DIAGNOSTICS` otherwise, like the JSON decoder).
+fn decode_config(body: &[u8], validation: FieldValidation) -> ApiResult<(Value, Vec<String>)> {
+    let limits = YamlLimits {
+        max_duplicates: if validation == FieldValidation::Ignore {
+            0
+        } else {
+            rk_wire::json::MAX_FIELD_DIAGNOSTICS
+        },
+        ..YamlLimits::default()
+    };
+    let doc = yaml::parse(body, &limits)
+        .map_err(|e| ApiError::bad_request(format!("error decoding YAML: {e}")))?;
+    let value = match doc.value {
+        Value::Null => Value::Map(std::collections::BTreeMap::new()),
+        v @ Value::Map(_) => v,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "error decoding YAML: error unmarshaling JSON: while decoding JSON: json: cannot unmarshal {} into Go value of type map[string]interface {{}}",
+                json_type(&other)
+            )));
+        }
+    };
+    let dups = doc
+        .duplicates
+        .iter()
+        .map(yaml::Duplicate::message)
+        .collect();
+    Ok((value, dups))
+}
+
+/// `encoding/json`'s name of a JSON value kind (`UnmarshalTypeError`).
+const fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Bool(_) => "bool",
+        Value::Int(_) | Value::Float(_) => "number",
+        Value::Str(_) => "string",
+        Value::List(_) => "array",
+        Value::Null | Value::Map(_) => "object",
+    }
+}
+
+/// The strict-decoding verdict on an apply body's duplicate keys (checked
+/// after a successful apply, like upstream): `400` under `Strict`,
+/// warnings under `Warn`.
+fn strict_check(validation: FieldValidation, dups: Vec<String>) -> ApiResult<Vec<String>> {
+    if dups.is_empty() || validation == FieldValidation::Ignore {
+        return Ok(Vec::new());
+    }
+    if validation == FieldValidation::Strict {
+        return Err(ApiError::bad_request(format!(
+            "error strict decoding YAML: error converting YAML to JSON: yaml: unmarshal errors:\n  {}",
+            dups.join("\n  ")
+        )));
+    }
+    Ok(dups)
+}
+
+/// Result of [`apply_values`].
+struct AppliedJson {
+    json: Vec<u8>,
+    managed: Vec<ManagedFieldsEntry>,
+    warnings: Vec<String>,
+    /// The configuration's non-empty `metadata.resourceVersion`.
+    pinned: Option<String>,
+}
+
+/// A non-empty string member `key` of the configuration's `metadata`.
+fn config_meta(config: &Value, key: &str) -> Option<String> {
+    config
+        .get("metadata")
+        .and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn apply_values(t: &Target<'_>, live: &Side<'_>, req: &ApplyRequest<'_>) -> ApiResult<AppliedJson> {
+    let (config, dups) = decode_config(req.body, req.validation)?;
+    let out = smd::apply(t, &live.value, live.managed, &config, req.force)
+        .map_err(|e| ApiError::from_status(e.into_status()))?;
+    let warnings = strict_check(req.validation, dups)?;
+    Ok(AppliedJson {
+        json: out.object.to_json(),
+        managed: out.managed_fields,
+        warnings,
+        pinned: config_meta(&config, "resourceVersion"),
+    })
+}
+
+/// A typed decode of an applied object (unknown fields were already
+/// rejected by the typed apply).
+fn decode_applied<M: Message + Default>(json: &[u8]) -> ApiResult<M> {
+    let opts = DecodeOptions {
+        validation: FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..DecodeOptions::default()
+    };
+    let mut ignored = Vec::new();
+    rk_wire::decode_json(json, &opts, &mut ignored).map_err(|e| ApiError::wire(&e))
+}
+
+/// An applied object ready to write.
+pub(crate) struct ApplyOutcome<T> {
+    /// The object to write (with its new managed fields).
+    pub obj: T,
+    /// Strict-decoding warnings.
+    pub warnings: Vec<String>,
+    /// The configuration's non-empty `metadata.resourceVersion`: must equal
+    /// the merge input's read revision (a mismatch is a final `409`), and
+    /// the write is always pinned to that read revision (`None` retries on a
+    /// lost race from scratch; `Some` makes a lost race a final `409`).
+    pub pinned: Option<String>,
+}
+
+/// Server-side apply of `req` onto `live` (`None`: the object does not
+/// exist yet), returning the object to write (with its new managed fields)
+/// and the strict-decoding warnings.
+pub(crate) fn apply<K: ApiKind>(
+    live: Option<&K>,
+    req: &ApplyRequest<'_>,
+) -> ApiResult<ApplyOutcome<K>> {
+    let descriptor = crate::patch::descriptor::<K>()
+        .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
+    let empty = K::default();
+    let empty_value = to_value(&empty)?;
+    let live = live.unwrap_or(&empty);
+    let t = target::<K>(
+        descriptor,
+        req.manager,
+        req.sub,
+        req.now,
+        Some(&empty_value),
+    );
+    let side = Side {
+        value: to_value(live)?,
+        managed: &live.meta().managed_fields,
+        uid: &live.meta().uid,
+    };
+    let out = apply_values(&t, &side, req)?;
+    let mut obj: K = decode_applied(&out.json)?;
+    obj.apply_defaults();
+    obj.meta_mut().managed_fields = out.managed;
+    Ok(ApplyOutcome {
+        obj,
+        warnings: out.warnings,
+        pinned: out.pinned,
+    })
+}
+
+/// `spec.replicas` of every scalable parent kind.
+const PARENT_REPLICAS: &[&str] = &["spec", "replicas"];
+
+/// A `Scale` apply mapped back onto the parent.
+pub(crate) struct ScaleApplied {
+    /// The applied `Scale` (its `spec.replicas` is the new parent value).
+    pub scale: Scale,
+    /// The parent's new managed fields.
+    pub parent_managed: Vec<ManagedFieldsEntry>,
+}
+
+/// Server-side apply of an `autoscaling/v1.Scale` configuration through
+/// the `/scale` subresource of `parent` (`ScaleHandler`): the parent's
+/// `spec.replicas` owners become `Scale` managers, the apply runs in
+/// `Scale` space (conflicts, `force` transfer) by `(manager, Apply,
+/// scale)`, and the resulting ownership is mapped back onto the parent.
+pub(crate) fn apply_scale<K: ApiKind>(
+    parent: &K,
+    scale: &Scale,
+    req: &ApplyRequest<'_>,
+) -> ApiResult<ApplyOutcome<ScaleApplied>> {
+    apply_scale_kernel(
+        K::DEF.api_version(),
+        &parent.meta().managed_fields,
+        scale,
+        req,
+    )
+}
+
+/// The non-generic body of [`apply_scale`].
+fn apply_scale_kernel(
+    parent_version: &str,
+    parent_managed: &[ManagedFieldsEntry],
+    scale: &Scale,
+    req: &ApplyRequest<'_>,
+) -> ApiResult<ApplyOutcome<ScaleApplied>> {
+    let descriptor = crate::patch::descriptor::<Scale>()
+        .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
+    let to_api = |e: smd::SsaError| ApiError::from_status(e.into_status());
+    let scale_managed = smd::scale_to_subresource(parent_managed, parent_version, PARENT_REPLICAS)
+        .map_err(to_api)?;
+    let empty = to_value(&Scale::default())?;
+    let t = Target {
+        descriptor,
+        api_version: smd::SCALE_API_VERSION,
+        kind: "Scale",
+        manager: req.manager,
+        subresource: "scale",
+        scope: FieldScope::All,
+        now: req.now,
+        empty: Some(&empty),
+    };
+    let side = Side {
+        value: to_value(scale)?,
+        managed: &scale_managed,
+        uid: &scale.metadata.uid,
+    };
+    let out = apply_values(&t, &side, req)?;
+    let applied: Scale = decode_applied(&out.json)?;
+    let parent_managed = smd::scale_from_subresource(
+        parent_managed,
+        &out.managed,
+        parent_version,
+        PARENT_REPLICAS,
+    )
+    .map_err(to_api)?;
+    Ok(ApplyOutcome {
+        obj: ScaleApplied {
+            scale: applied,
+            parent_managed,
+        },
+        warnings: out.warnings,
+        pinned: out.pinned,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_from_user_agent() {
+        assert_eq!(manager_or_user_agent("me", "kubectl/v1.37"), "me");
+        assert_eq!(
+            manager_or_user_agent("", "kubectl/v1.37 (linux)"),
+            "kubectl"
+        );
+        assert_eq!(manager_or_user_agent("", "a\u{7}b/c"), "ab");
+        assert_eq!(manager_or_user_agent("", &"x".repeat(300)).len(), 128);
+        assert_eq!(manager_or_user_agent("", ""), "");
+    }
+
+    #[test]
+    fn option_validation() {
+        let e = check_patch_options(true, "", None).unwrap_err();
+        assert_eq!(e.code(), 422);
+        assert_eq!(
+            e.message(),
+            "PatchOptions.meta.k8s.io \"\" is invalid: fieldManager: Required value: is required for apply patch"
+        );
+        let e = check_patch_options(false, "", Some(true)).unwrap_err();
+        assert_eq!(
+            e.message(),
+            "PatchOptions.meta.k8s.io \"\" is invalid: force: Forbidden: may not be specified for non-apply patch"
+        );
+        assert!(check_patch_options(true, "m", Some(false)).is_ok());
+        let e = check_write_options("CreateOptions", "a\u{1}").unwrap_err();
+        assert!(
+            e.message()
+                .contains("invalid character U+0001 (at position 1)"),
+            "{}",
+            e.message()
+        );
+        assert!(check_write_options("UpdateOptions", &"m".repeat(129)).is_err());
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "rk-proxy-model"
+description = "Tier-1 pure, zero-I/O, zero-async Kubernetes Service/EndpointSlice model and deterministic incremental diff engine for rk-proxy."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-api-core.workspace = true
+rk-api-discovery.workspace = true
+rk-api-meta.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

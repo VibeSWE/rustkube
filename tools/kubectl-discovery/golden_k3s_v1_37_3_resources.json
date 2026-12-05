@@ -1,0 +1,370 @@
+{
+  "kubernetesVersion": "v1.37.3",
+  "source": "Independent frozen K3s v1.37.3 / upstream Kubernetes v1.37.3 per-version /apis/{group}/{version} APIResourceList metadata for the 8 Phase-1 served groups beyond core v1 (api-resources-core / raw-api-v1-resources) and apps/v1 (raw-apis-apps-v1).",
+  "groupVersions": {
+    "autoscaling/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "autoscaling/v1",
+      "resources": [
+        {
+          "name": "horizontalpodautoscalers",
+          "singularName": "horizontalpodautoscaler",
+          "namespaced": true,
+          "kind": "HorizontalPodAutoscaler",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "hpa"
+          ],
+          "categories": [
+            "all"
+          ]
+        },
+        {
+          "name": "horizontalpodautoscalers/status",
+          "singularName": "",
+          "namespaced": true,
+          "kind": "HorizontalPodAutoscaler",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    "coordination.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "coordination.k8s.io/v1",
+      "resources": [
+        {
+          "name": "leases",
+          "singularName": "lease",
+          "namespaced": true,
+          "kind": "Lease",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        }
+      ]
+    },
+    "discovery.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "discovery.k8s.io/v1",
+      "resources": [
+        {
+          "name": "endpointslices",
+          "singularName": "endpointslice",
+          "namespaced": true,
+          "kind": "EndpointSlice",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        }
+      ]
+    },
+    "events.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "events.k8s.io/v1",
+      "resources": [
+        {
+          "name": "events",
+          "singularName": "event",
+          "namespaced": true,
+          "kind": "Event",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "ev"
+          ]
+        }
+      ]
+    },
+    "networking.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "networking.k8s.io/v1",
+      "resources": [
+        {
+          "name": "ingressclasses",
+          "singularName": "ingressclass",
+          "namespaced": false,
+          "kind": "IngressClass",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "ingresses",
+          "singularName": "ingress",
+          "namespaced": true,
+          "kind": "Ingress",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "ing"
+          ]
+        },
+        {
+          "name": "ingresses/status",
+          "singularName": "",
+          "namespaced": true,
+          "kind": "Ingress",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "ipaddresses",
+          "singularName": "ipaddress",
+          "namespaced": false,
+          "kind": "IPAddress",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "ip"
+          ]
+        },
+        {
+          "name": "networkpolicies",
+          "singularName": "networkpolicy",
+          "namespaced": true,
+          "kind": "NetworkPolicy",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "netpol"
+          ]
+        },
+        {
+          "name": "servicecidrs",
+          "singularName": "servicecidr",
+          "namespaced": false,
+          "kind": "ServiceCIDR",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "servicecidrs/status",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "ServiceCIDR",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    "policy/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "policy/v1",
+      "resources": [
+        {
+          "name": "poddisruptionbudgets",
+          "singularName": "poddisruptionbudget",
+          "namespaced": true,
+          "kind": "PodDisruptionBudget",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "pdb"
+          ]
+        },
+        {
+          "name": "poddisruptionbudgets/status",
+          "singularName": "",
+          "namespaced": true,
+          "kind": "PodDisruptionBudget",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    "rbac.authorization.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "rbac.authorization.k8s.io/v1",
+      "resources": [
+        {
+          "name": "clusterrolebindings",
+          "singularName": "clusterrolebinding",
+          "namespaced": false,
+          "kind": "ClusterRoleBinding",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "clusterroles",
+          "singularName": "clusterrole",
+          "namespaced": false,
+          "kind": "ClusterRole",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "rolebindings",
+          "singularName": "rolebinding",
+          "namespaced": true,
+          "kind": "RoleBinding",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "roles",
+          "singularName": "role",
+          "namespaced": true,
+          "kind": "Role",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        }
+      ]
+    },
+    "scheduling.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "scheduling.k8s.io/v1",
+      "resources": [
+        {
+          "name": "priorityclasses",
+          "singularName": "priorityclass",
+          "namespaced": false,
+          "kind": "PriorityClass",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "pc"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,699 @@
+//! Hot-reloaded X.509 client-certificate authenticator (`CN` -> username, `O` -> groups).
+//!
+//! Uses `rustls-webpki` backed by `ring` for full RFC 5280 cryptographic chain
+//! verification alongside strict DER inspection requiring a non-empty `Subject CN`,
+//! `BasicConstraints(CA=false)` on the leaf, and explicit `id-kp-clientAuth` EKU.
+
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use ring::digest::{SHA256, digest};
+use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity};
+use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
+use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
+
+/// Supported X.509 signature verification algorithms backed by `ring`.
+pub const SUPPORTED_X509_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
+    webpki::ring::ECDSA_P256_SHA256,
+    webpki::ring::ECDSA_P256_SHA384,
+    webpki::ring::ECDSA_P384_SHA256,
+    webpki::ring::ECDSA_P384_SHA384,
+    webpki::ring::ED25519,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+];
+
+use crate::clock::Clock;
+use crate::der;
+use crate::error::{AuthError, AuthResult};
+
+#[derive(Clone, Debug)]
+struct TrustedCa {
+    anchor: TrustAnchor<'static>,
+    not_before_unix: i64,
+    not_after_unix: i64,
+}
+
+/// Immutable snapshot of trusted Root CA certificates for client-cert verification.
+#[derive(Clone, Debug)]
+pub struct CaBundle {
+    cas: Vec<TrustedCa>,
+    cert_count: usize,
+}
+
+impl CaBundle {
+    /// Builds a [`CaBundle`] from one or more DER-encoded CA certificates.
+    ///
+    /// Enforces `BasicConstraints(CA=true)`, explicit `KeyUsage(keyCertSign)`, and a
+    /// non-inverted validity window `[notBefore, notAfter]` on every root CA certificate.
+    pub fn from_der_certs(ders: &[&[u8]]) -> AuthResult<Self> {
+        if ders.is_empty() {
+            return Err(AuthError::invalid_argument(
+                "CA bundle must contain at least one certificate",
+            ));
+        }
+        let mut cas = Vec::with_capacity(ders.len());
+        for &der_bytes in ders {
+            let parsed = der::parse_certificate(der_bytes)?;
+            if !parsed.is_ca() {
+                return Err(AuthError::invalid_certificate(
+                    "trust anchor certificate is missing BasicConstraints(CA=true)",
+                ));
+            }
+            if !parsed.has_key_usage_extension() || !parsed.has_key_cert_sign() {
+                return Err(AuthError::invalid_certificate(
+                    "trust anchor certificate is missing KeyUsage(keyCertSign)",
+                ));
+            }
+            if parsed.not_before_unix > parsed.not_after_unix {
+                return Err(AuthError::invalid_certificate(
+                    "trust anchor certificate has inverted validity window",
+                ));
+            }
+            let cert_der = CertificateDer::from(der_bytes);
+            let anchor = anchor_from_trusted_cert(&cert_der)
+                .map_err(|e| AuthError::invalid_certificate(format!("invalid trust anchor: {e}")))?
+                .to_owned();
+            cas.push(TrustedCa {
+                anchor,
+                not_before_unix: parsed.not_before_unix,
+                not_after_unix: parsed.not_after_unix,
+            });
+        }
+        Ok(Self {
+            cert_count: cas.len(),
+            cas,
+        })
+    }
+
+    /// Builds a [`CaBundle`] from a single DER-encoded CA certificate.
+    pub fn from_single_der(der_bytes: &[u8]) -> AuthResult<Self> {
+        Self::from_der_certs(&[der_bytes])
+    }
+
+    /// Builds a [`CaBundle`] from a PEM bundle containing one or more `CERTIFICATE` blocks.
+    pub fn from_pem(pem: &str) -> AuthResult<Self> {
+        let blocks = der::decode_pem_all(pem, "CERTIFICATE")?;
+        let refs: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
+        Self::from_der_certs(&refs)
+    }
+
+    /// Number of trusted CA anchors in this bundle.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.cert_count
+    }
+
+    /// Always `false` for valid bundles (kept for clippy `len_without_is_empty`).
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.cert_count == 0
+    }
+}
+
+/// X.509 client-certificate authenticator supporting zero-downtime CA bundle rotation.
+#[derive(Debug)]
+pub struct X509Authenticator {
+    ca_bundle: RwLock<Arc<CaBundle>>,
+}
+
+impl X509Authenticator {
+    /// Creates a new [`X509Authenticator`] trusting `ca_bundle`.
+    #[must_use]
+    pub fn new(ca_bundle: CaBundle) -> Self {
+        Self {
+            ca_bundle: RwLock::new(Arc::new(ca_bundle)),
+        }
+    }
+
+    /// Atomically swaps the trusted [`CaBundle`] snapshot for zero-downtime rotation.
+    pub fn reload_ca_bundle(&self, ca_bundle: CaBundle) {
+        let next = Arc::new(ca_bundle);
+        let mut guard = match self.ca_bundle.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = next;
+    }
+
+    /// Returns a cloned handle to the currently active [`CaBundle`] snapshot.
+    #[must_use]
+    pub fn current_bundle(&self) -> Arc<CaBundle> {
+        let guard = match self.ca_bundle.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Arc::clone(&guard)
+    }
+
+    /// Authenticates a DER-encoded client leaf certificate and optional intermediate chain.
+    ///
+    /// Enforces:
+    /// * Full cryptographic chain verification against the active CA bundle via `rustls-webpki`.
+    /// * Validity window `[notBefore, notAfter]` against `clock`.
+    /// * Leaf `BasicConstraints(CA=false)` and explicit `id-kp-clientAuth` EKU.
+    /// * Non-empty `Subject CN` (`username`) and clean `Subject O` (`groups`).
+    /// * Automatic inclusion of `system:authenticated` in `Identity.groups`.
+    pub fn authenticate_der(
+        &self,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+        clock: &dyn Clock,
+    ) -> AuthResult<Identity> {
+        // Snapshot the Arc outside any verification work (zero allocations under lock).
+        let bundle = self.current_bundle();
+
+        let now_secs = clock.now_unix_secs();
+        if now_secs < 0 {
+            return Err(AuthError::not_yet_valid(
+                "clock timestamp precedes Unix epoch",
+            ));
+        }
+        let now_time = UnixTime::since_unix_epoch(Duration::from_secs(now_secs.unsigned_abs()));
+
+        let leaf_cert = CertificateDer::from(leaf_der);
+        let end_entity = EndEntityCert::try_from(&leaf_cert)
+            .map_err(|e| AuthError::invalid_certificate(format!("malformed client cert: {e}")))?;
+
+        let inter_ders: Vec<CertificateDer<'_>> = intermediates
+            .iter()
+            .map(|&b| CertificateDer::from(b))
+            .collect();
+
+        verify_chain_with_ca_validity(&end_entity, &bundle, &inter_ders, now_secs, now_time)?;
+
+        let parsed = der::parse_certificate(leaf_der)?;
+        if parsed.is_ca() {
+            return Err(AuthError::invalid_certificate(
+                "CA certificates cannot authenticate as end-entity client identities",
+            ));
+        }
+        if !parsed.has_eku_extension() || !parsed.has_client_auth_eku() {
+            return Err(AuthError::invalid_certificate(
+                "client certificate is missing required id-kp-clientAuth extended key usage",
+            ));
+        }
+
+        let cn = parsed.subject_cn.unwrap_or_default();
+        if cn.is_empty() || cn.chars().any(char::is_control) {
+            return Err(AuthError::invalid_certificate(
+                "client certificate Subject CN must be non-empty and contain no control characters",
+            ));
+        }
+
+        let mut identity = Identity::new(cn);
+        if let Some(uid) = parsed.subject_uid {
+            if uid.is_empty() || uid.chars().any(char::is_control) {
+                return Err(AuthError::invalid_certificate(
+                    "client certificate Subject UID must be non-empty and contain no control characters",
+                ));
+            }
+            identity = identity.with_uid(uid);
+        }
+        for org in parsed.subject_orgs {
+            if org.is_empty() || org.chars().any(char::is_control) {
+                return Err(AuthError::invalid_certificate(
+                    "client certificate Subject O contains invalid control characters",
+                ));
+            }
+            identity = identity.with_group(org);
+        }
+        identity = identity.with_group(GROUP_SYSTEM_AUTHENTICATED);
+
+        let fingerprint = crate::ca::encode_hex(digest(&SHA256, leaf_der).as_ref());
+        identity = identity.with_extra(
+            crate::jwt::EXTRA_CREDENTIAL_ID,
+            vec![format!("X509SHA256={fingerprint}")],
+        );
+        Ok(identity)
+    }
+
+    /// Authenticates a PEM-encoded client certificate chain (leaf first, intermediates after).
+    pub fn authenticate_pem_chain(
+        &self,
+        pem_chain: &str,
+        clock: &dyn Clock,
+    ) -> AuthResult<Identity> {
+        let blocks = der::decode_pem_all(pem_chain, "CERTIFICATE")?;
+        let Some((leaf, rest)) = blocks.split_first() else {
+            return Err(AuthError::invalid_certificate(
+                "empty client certificate PEM chain",
+            ));
+        };
+        let intermediates: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
+        self.authenticate_der(leaf, &intermediates, clock)
+    }
+}
+
+fn verify_chain_with_ca_validity(
+    end_entity: &EndEntityCert<'_>,
+    bundle: &CaBundle,
+    inter_ders: &[CertificateDer<'_>],
+    now_secs: i64,
+    now_time: UnixTime,
+) -> AuthResult<()> {
+    let mut valid_anchors: Vec<TrustAnchor<'static>> = Vec::with_capacity(bundle.cas.len());
+    for ca in &bundle.cas {
+        if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
+            valid_anchors.push(ca.anchor.clone());
+        }
+    }
+
+    if !valid_anchors.is_empty() {
+        match end_entity.verify_for_usage(
+            SUPPORTED_X509_ALGS,
+            &valid_anchors,
+            inter_ders,
+            now_time,
+            KeyUsage::client_auth(),
+            None,
+            None,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(webpki::Error::UnknownIssuer) => {}
+            Err(err) => return Err(map_webpki_error(err)),
+        }
+    }
+
+    // Check if the leaf verifies against an out-of-window CA so we report ExpiredToken/NotYetValid.
+    for ca in &bundle.cas {
+        if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
+            continue;
+        }
+        let single = [ca.anchor.clone()];
+        match end_entity.verify_for_usage(
+            SUPPORTED_X509_ALGS,
+            &single,
+            inter_ders,
+            now_time,
+            KeyUsage::client_auth(),
+            None,
+            None,
+        ) {
+            Ok(_) => {
+                if now_secs > ca.not_after_unix {
+                    return Err(AuthError::expired_token(
+                        "issuing CA certificate has expired",
+                    ));
+                }
+                return Err(AuthError::not_yet_valid(
+                    "issuing CA certificate is not yet valid",
+                ));
+            }
+            Err(webpki::Error::UnknownIssuer) => {}
+            Err(err) => return Err(map_webpki_error(err)),
+        }
+    }
+
+    Err(AuthError::invalid_certificate(
+        "client certificate issuer is not trusted",
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn map_webpki_error(err: webpki::Error) -> AuthError {
+    match err {
+        webpki::Error::CertExpired { .. } => {
+            AuthError::expired_token(format!("client certificate expired: {err}"))
+        }
+        webpki::Error::CertNotValidYet { .. } => {
+            AuthError::not_yet_valid(format!("client certificate not yet valid: {err}"))
+        }
+        other => AuthError::invalid_certificate(format!(
+            "client certificate verification failed: {other}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+    use super::*;
+    use crate::ca::{CaBootstrapConfig, ClusterCa};
+    use crate::clock::FixedClock;
+    use crate::der::{
+        OID_BASIC_CONSTRAINTS, OID_EKU_CLIENT_AUTH, OID_EXT_KEY_USAGE, OID_KEY_USAGE,
+        TAG_CTX_EXPLICIT_0, TAG_CTX_EXPLICIT_3,
+    };
+    use crate::error::AuthErrorKind;
+
+    fn sign_raw_leaf(
+        ca: &ClusterCa,
+        cn: &str,
+        orgs: &[String],
+        include_client_eku: bool,
+        now: i64,
+    ) -> Vec<u8> {
+        let rng = SystemRandom::new();
+        let leaf_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
+                .unwrap();
+        let ca_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca.key_pkcs8_der(), &rng)
+                .unwrap();
+        let ca_parsed = der::parse_certificate(ca.cert_der()).unwrap();
+        let issuer_der = der::encode_name(
+            ca_parsed.subject_cn.as_deref().unwrap_or(""),
+            &ca_parsed.subject_orgs,
+        );
+        let subject_der = der::encode_name(cn, orgs);
+
+        let mut ext_seq = Vec::new();
+        ext_seq.extend_from_slice(&der::encode_extension(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &der::encode_sequence(&[]),
+        ));
+        ext_seq.extend_from_slice(&der::encode_extension(
+            OID_KEY_USAGE,
+            true,
+            &der::encode_bit_string(&[0x80], 7),
+        ));
+        if include_client_eku {
+            let eku = der::encode_sequence(&der::encode_oid(OID_EKU_CLIENT_AUTH));
+            ext_seq.extend_from_slice(&der::encode_extension(OID_EXT_KEY_USAGE, false, &eku));
+        }
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_0,
+            &der::encode_integer_unsigned(&[2]),
+        ));
+        tbs_body.extend_from_slice(&der::encode_integer_unsigned(&[0x01, 0x02, 0x03]));
+        tbs_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        tbs_body.extend_from_slice(&issuer_der);
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der::encode_x509_time(now - 60).unwrap());
+        validity.extend_from_slice(&der::encode_x509_time(now + 3600).unwrap());
+        tbs_body.extend_from_slice(&der::encode_sequence(&validity));
+        tbs_body.extend_from_slice(&subject_der);
+        tbs_body
+            .extend_from_slice(&der::encode_ec_p256_spki(leaf_kp.public_key().as_ref()).unwrap());
+        tbs_body.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_3,
+            &der::encode_sequence(&ext_seq),
+        ));
+        let tbs = der::encode_sequence(&tbs_body);
+        let sig = ca_kp.sign(&rng, &tbs).unwrap();
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        cert_body.extend_from_slice(&der::encode_bit_string(sig.as_ref(), 0));
+        der::encode_sequence(&cert_body)
+    }
+
+    #[test]
+    fn rejects_empty_cn_and_absent_eku() {
+        let now = 1_750_000_000;
+        let clock = FixedClock::new(now);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).unwrap();
+        let authn = X509Authenticator::new(CaBundle::from_single_der(ca.cert_der()).unwrap());
+
+        // Valid signature & clientAuth EKU, but empty Subject CN -> must be rejected!
+        let empty_cn = sign_raw_leaf(&ca, "", &["system:masters".to_owned()], true, now);
+        let err = authn.authenticate_der(&empty_cn, &[], &clock).unwrap_err();
+        assert_eq!(err.kind(), AuthErrorKind::InvalidCertificate);
+
+        // Valid signature & CN, but NO ExtendedKeyUsage extension at all -> must be rejected!
+        let no_eku = sign_raw_leaf(&ca, "alice", &["devs".to_owned()], false, now);
+        let err = authn.authenticate_der(&no_eku, &[], &clock).unwrap_err();
+        assert_eq!(err.kind(), AuthErrorKind::InvalidCertificate);
+    }
+
+    fn build_custom_ca(
+        include_key_usage: bool,
+        include_key_cert_sign: bool,
+        extra_ou: Option<&str>,
+        ski_bytes: &[u8],
+        now: i64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        use crate::der::{
+            OID_COMMON_NAME, OID_SUBJECT_KEY_IDENTIFIER, encode_oid, encode_sequence, encode_set,
+            encode_utf8_string,
+        };
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+
+        let mut name_body = Vec::new();
+        if let Some(ou) = extra_ou {
+            // OID 2.5.4.11 (organizationalUnitName)
+            let mut atv = encode_oid(&[0x55, 0x04, 0x0B]);
+            atv.extend_from_slice(&encode_utf8_string(ou));
+            name_body.extend_from_slice(&encode_set(&encode_sequence(&atv)));
+        }
+        let mut cn_atv = encode_oid(OID_COMMON_NAME);
+        cn_atv.extend_from_slice(&encode_utf8_string("custom-ca"));
+        name_body.extend_from_slice(&encode_set(&encode_sequence(&cn_atv)));
+        let subject_der = encode_sequence(&name_body);
+
+        let mut ext_seq = Vec::new();
+        ext_seq.extend_from_slice(&der::encode_extension(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &der::encode_sequence(&der::encode_boolean(true)),
+        ));
+        if include_key_usage {
+            let ku_bits = if include_key_cert_sign {
+                der::encode_bit_string(&[0x06], 1) // keyCertSign | cRLSign
+            } else {
+                der::encode_bit_string(&[0x80], 7) // digitalSignature only (omits keyCertSign!)
+            };
+            ext_seq.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, true, &ku_bits));
+        }
+        if !ski_bytes.is_empty() {
+            ext_seq.extend_from_slice(&der::encode_extension(
+                OID_SUBJECT_KEY_IDENTIFIER,
+                false,
+                &der::encode_octet_string(ski_bytes),
+            ));
+        }
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_0,
+            &der::encode_integer_unsigned(&[2]),
+        ));
+        tbs_body.extend_from_slice(&der::encode_integer_unsigned(&[0x09, 0x08, 0x07]));
+        tbs_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        tbs_body.extend_from_slice(&subject_der);
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der::encode_x509_time(now - 60).unwrap());
+        validity.extend_from_slice(&der::encode_x509_time(now + 3600).unwrap());
+        tbs_body.extend_from_slice(&der::encode_sequence(&validity));
+        tbs_body.extend_from_slice(&subject_der);
+        tbs_body.extend_from_slice(&der::encode_ec_p256_spki(kp.public_key().as_ref()).unwrap());
+        tbs_body.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_3,
+            &der::encode_sequence(&ext_seq),
+        ));
+        let tbs = der::encode_sequence(&tbs_body);
+        let sig = kp.sign(&rng, &tbs).unwrap();
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        cert_body.extend_from_slice(&der::encode_bit_string(sig.as_ref(), 0));
+        (der::encode_sequence(&cert_body), pkcs8.as_ref().to_vec())
+    }
+
+    #[test]
+    fn rejects_ca_missing_key_cert_sign_and_preserves_raw_subject_and_ski() {
+        let now = 1_750_000_000;
+        let clock = FixedClock::new(now);
+
+        // CA with KeyUsage(digitalSignature) omitting keyCertSign -> rejected.
+        let (bad_ku_ca, _) = build_custom_ca(true, false, None, &[0xAA; 20], now);
+        assert_eq!(
+            CaBundle::from_single_der(&bad_ku_ca).unwrap_err().kind(),
+            AuthErrorKind::InvalidCertificate
+        );
+
+        // CA omitting KeyUsage extension altogether -> rejected.
+        let (no_ku_ca, _) = build_custom_ca(false, false, None, &[0xBB; 20], now);
+        assert_eq!(
+            CaBundle::from_single_der(&no_ku_ca).unwrap_err().kind(),
+            AuthErrorKind::InvalidCertificate
+        );
+
+        // CA with extra OU RDN + non-20-byte (16-byte) SKI loaded via ClusterCa::from_pem:
+        // raw Subject DER and raw 16-byte SKI must be preserved verbatim when signing leaves!
+        let custom_ski = [0x42u8; 16];
+        let (good_ca_der, good_ca_key) =
+            build_custom_ca(true, true, Some("platform-eng"), &custom_ski, now);
+        let ca_cert_pem = der::encode_pem("CERTIFICATE", &good_ca_der);
+        let ca_key_pem = der::encode_secret_pem("PRIVATE KEY", &good_ca_key);
+        let loaded_ca = ClusterCa::from_pem(&ca_cert_pem, &ca_key_pem).unwrap();
+
+        let leaf = loaded_ca
+            .sign_leaf(
+                &crate::ca::LeafCertSpec::client("bob", vec!["devs".to_owned()])
+                    .with_uid("uid-bob-99"),
+                &clock,
+            )
+            .unwrap();
+
+        // Leaf MUST verify against the original custom CA (proving exact raw subject_der issuer match!).
+        let authn = X509Authenticator::new(CaBundle::from_single_der(&good_ca_der).unwrap());
+        let ident = authn.authenticate_der(&leaf.cert_der, &[], &clock).unwrap();
+        assert_eq!(ident.username, "bob");
+        assert_eq!(ident.uid, "uid-bob-99");
+        // Verify raw 16-byte AKI bytes appear inside the signed leaf DER.
+        assert!(
+            leaf.cert_der
+                .windows(custom_ski.len())
+                .any(|w| w == custom_ski)
+        );
+    }
+
+    fn sign_leaf_with_subject(ca: &ClusterCa, subject_der: &[u8], now: i64) -> Vec<u8> {
+        let rng = SystemRandom::new();
+        let leaf_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
+                .unwrap();
+        let ca_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca.key_pkcs8_der(), &rng)
+                .unwrap();
+        let ca_parsed = der::parse_certificate(ca.cert_der()).unwrap();
+
+        let mut ext_seq = Vec::new();
+        ext_seq.extend_from_slice(&der::encode_extension(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &der::encode_sequence(&[]),
+        ));
+        ext_seq.extend_from_slice(&der::encode_extension(
+            OID_KEY_USAGE,
+            true,
+            &der::encode_bit_string(&[0x80], 7),
+        ));
+        let eku = der::encode_sequence(&der::encode_oid(OID_EKU_CLIENT_AUTH));
+        ext_seq.extend_from_slice(&der::encode_extension(OID_EXT_KEY_USAGE, false, &eku));
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_0,
+            &der::encode_integer_unsigned(&[2]),
+        ));
+        tbs_body.extend_from_slice(&der::encode_integer_unsigned(&[0x04, 0x05, 0x06]));
+        tbs_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        tbs_body.extend_from_slice(&ca_parsed.subject_der);
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der::encode_x509_time(now - 60).unwrap());
+        validity.extend_from_slice(&der::encode_x509_time(now + 3600).unwrap());
+        tbs_body.extend_from_slice(&der::encode_sequence(&validity));
+        tbs_body.extend_from_slice(subject_der);
+        tbs_body
+            .extend_from_slice(&der::encode_ec_p256_spki(leaf_kp.public_key().as_ref()).unwrap());
+        tbs_body.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_3,
+            &der::encode_sequence(&ext_seq),
+        ));
+        let tbs = der::encode_sequence(&tbs_body);
+        let sig = ca_kp.sign(&rng, &tbs).unwrap();
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        cert_body.extend_from_slice(&der::encode_bit_string(sig.as_ref(), 0));
+        der::encode_sequence(&cert_body)
+    }
+
+    #[test]
+    fn k8s_user_uid_oid_enforced_and_rejects_duplicate_or_empty_uid() {
+        use crate::der::{
+            OID_COMMON_NAME, OID_USER_ID, encode_oid, encode_sequence, encode_set,
+            encode_utf8_string,
+        };
+
+        let now = 1_750_000_000;
+        let clock = FixedClock::new(now);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).unwrap();
+        let authn = X509Authenticator::new(CaBundle::from_single_der(ca.cert_der()).unwrap());
+
+        // 1. Leaf signed by ClusterCa encodes Kubernetes UID OID 1.3.6.1.4.1.57683.2.
+        let k8s_oid_der = encode_oid(&[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xC2, 0x53, 0x02]);
+        let ldap_oid_der =
+            encode_oid(&[0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x01]);
+        let signed = ca
+            .sign_leaf(
+                &crate::ca::LeafCertSpec::client("alice", vec!["devs".to_owned()])
+                    .with_uid("k8s-uid-42"),
+                &clock,
+            )
+            .unwrap();
+        assert!(
+            signed
+                .cert_der
+                .windows(k8s_oid_der.len())
+                .any(|w| w == k8s_oid_der.as_slice()),
+            "signed leaf must encode Kubernetes OID 1.3.6.1.4.1.57683.2"
+        );
+        assert!(
+            !signed
+                .cert_der
+                .windows(ldap_oid_der.len())
+                .any(|w| w == ldap_oid_der.as_slice()),
+            "signed leaf must NOT encode legacy LDAP OID 0.9.2342.19200300.100.1.1"
+        );
+        let ident = authn
+            .authenticate_der(&signed.cert_der, &[], &clock)
+            .unwrap();
+        assert_eq!(ident.uid, "k8s-uid-42");
+
+        // Helper to build an RDN with an arbitrary OID + UTF8String value.
+        let rdn = |oid: &[u8], val: &str| {
+            let mut atv = encode_oid(oid);
+            atv.extend_from_slice(&encode_utf8_string(val));
+            encode_set(&encode_sequence(&atv))
+        };
+
+        // 2. Certificate with LDAP UID OID (0.9.2342.19200300.100.1.1) does NOT set Identity.uid.
+        let mut ldap_subj = Vec::new();
+        ldap_subj.extend_from_slice(&rdn(OID_COMMON_NAME, "ldap-user"));
+        ldap_subj.extend_from_slice(&rdn(
+            &[0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x01],
+            "not-a-k8s-uid",
+        ));
+        let ldap_cert = sign_leaf_with_subject(&ca, &encode_sequence(&ldap_subj), now);
+        let ldap_ident = authn.authenticate_der(&ldap_cert, &[], &clock).unwrap();
+        assert_eq!(ldap_ident.username, "ldap-user");
+        assert!(ldap_ident.uid.is_empty());
+
+        // 3. Certificate with DUPLICATE 1.3.6.1.4.1.57683.2 UID attributes MUST be rejected.
+        let mut dup_subj = Vec::new();
+        dup_subj.extend_from_slice(&rdn(OID_COMMON_NAME, "dup-user"));
+        dup_subj.extend_from_slice(&rdn(OID_USER_ID, "uid-1"));
+        dup_subj.extend_from_slice(&rdn(OID_USER_ID, "uid-2"));
+        let dup_cert = sign_leaf_with_subject(&ca, &encode_sequence(&dup_subj), now);
+        assert_eq!(
+            authn
+                .authenticate_der(&dup_cert, &[], &clock)
+                .unwrap_err()
+                .kind(),
+            AuthErrorKind::InvalidCertificate
+        );
+
+        // 4. Certificate with an EMPTY 1.3.6.1.4.1.57683.2 UID attribute MUST be rejected.
+        let mut empty_subj = Vec::new();
+        empty_subj.extend_from_slice(&rdn(OID_COMMON_NAME, "empty-uid-user"));
+        empty_subj.extend_from_slice(&rdn(OID_USER_ID, ""));
+        let empty_cert = sign_leaf_with_subject(&ca, &encode_sequence(&empty_subj), now);
+        assert_eq!(
+            authn
+                .authenticate_der(&empty_cert, &[], &clock)
+                .unwrap_err()
+                .kind(),
+            AuthErrorKind::InvalidCertificate
+        );
+    }
+}

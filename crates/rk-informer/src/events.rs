@@ -1,0 +1,787 @@
+//! Bounded event fan-out hub, backpressure policies, and zero-copy event types.
+//!
+//! Strictly uses bounded [`tokio::sync::mpsc::channel`] queues (never unbounded
+//! channels) plus optional inline synchronous handlers (Track 06 §2.1) so slow
+//! consumers cannot OOM or stall the shared reflector hub.
+
+use core::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+
+use crate::clock::ShutdownSignal;
+use crate::error::InformerError;
+
+/// Opaque identifier for a registered event handler or subscription.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct HandlerId(u64);
+
+const _: () = assert!(core::mem::size_of::<HandlerId>() == 8);
+
+impl HandlerId {
+    /// Raw numeric identifier.
+    #[inline]
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Zero-copy event emitted by a [`crate::SharedIndexInformer`] to subscribers.
+///
+/// Every variant carries `Arc<T>` sharing the exact same allocation stored in
+/// the cache (`Arc::ptr_eq` holds across [`crate::Lister`] and all handlers).
+#[derive(Debug)]
+pub enum InformerEvent<T> {
+    /// Object was added to the cache (initial list, watch `ADDED`, or relist addition).
+    Added(Arc<T>),
+    /// Object was replaced in the cache (watch `MODIFIED` or relist RV change).
+    Modified {
+        /// Previous immutable snapshot.
+        old: Arc<T>,
+        /// New immutable snapshot.
+        new: Arc<T>,
+    },
+    /// Object was removed from the cache (watch `DELETED` or relist disappearance).
+    Deleted(Arc<T>),
+    /// Periodic local cache resync (re-delivered from snapshot without API calls).
+    Resync(Arc<T>),
+}
+
+const _: () = assert!(core::mem::size_of::<InformerEvent<()>>() <= 24);
+
+impl<T> Clone for InformerEvent<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Added(obj) => Self::Added(Arc::clone(obj)),
+            Self::Modified { old, new } => Self::Modified {
+                old: Arc::clone(old),
+                new: Arc::clone(new),
+            },
+            Self::Deleted(obj) => Self::Deleted(Arc::clone(obj)),
+            Self::Resync(obj) => Self::Resync(Arc::clone(obj)),
+        }
+    }
+}
+
+impl<T> InformerEvent<T> {
+    /// Primary object carried by this event (`new` for [`Self::Modified`]).
+    #[inline]
+    #[must_use]
+    pub fn object(&self) -> &Arc<T> {
+        match self {
+            Self::Added(obj)
+            | Self::Modified { new: obj, .. }
+            | Self::Deleted(obj)
+            | Self::Resync(obj) => obj,
+        }
+    }
+
+    /// Previous object snapshot for [`Self::Modified`], or `None` for other variants.
+    #[inline]
+    #[must_use]
+    pub fn old_object(&self) -> Option<&Arc<T>> {
+        match self {
+            Self::Modified { old, .. } => Some(old),
+            Self::Added(_) | Self::Deleted(_) | Self::Resync(_) => None,
+        }
+    }
+
+    /// `true` if this event is [`Self::Resync`].
+    #[inline]
+    #[must_use]
+    pub const fn is_resync(&self) -> bool {
+        matches!(self, Self::Resync(_))
+    }
+}
+
+/// Backpressure policy applied when a subscriber's bounded queue is full.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum OverflowPolicy {
+    /// Drop the event for this lagging subscriber, increment its dropped counter,
+    /// and set `needs_resync = true` so the shared reflector and other healthy
+    /// subscribers never stall.
+    #[default]
+    DropAndFlagResync,
+    /// Apply async backpressure by awaiting channel capacity (cancellable on
+    /// informer shutdown). Useful when lossless delivery is required.
+    Wait,
+}
+
+const _: () = assert!(core::mem::size_of::<OverflowPolicy>() == 1);
+
+/// Maximum bounded queue capacity permitted for a single [`EventSubscription`].
+///
+/// Well below Tokio's internal `Semaphore::MAX_PERMITS` so invalidly large
+/// capacities fail cleanly with [`InformerErrorKind::InvalidConfig`](crate::InformerErrorKind::InvalidConfig)
+/// instead of panicking or exhausting memory.
+pub const MAX_SUBSCRIPTION_CAPACITY: usize = 1 << 20;
+
+/// Configuration for a bounded [`EventSubscription`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionConfig {
+    /// Bounded queue capacity (`>= 1`).
+    pub capacity: usize,
+    /// Behavior when the bounded queue is full.
+    pub overflow_policy: OverflowPolicy,
+    /// When `true`, immediately seeds current cached objects as `Added(Arc<T>)`
+    /// upon subscription (best-effort `try_send`; flags `needs_resync` if the
+    /// snapshot exceeds `capacity`).
+    pub seed_initial_snapshot: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<SubscriptionConfig>() <= 16);
+
+impl Default for SubscriptionConfig {
+    fn default() -> Self {
+        Self {
+            capacity: 1024,
+            overflow_policy: OverflowPolicy::DropAndFlagResync,
+            seed_initial_snapshot: false,
+        }
+    }
+}
+
+impl SubscriptionConfig {
+    /// Creates a subscription configuration with bounded `capacity`.
+    #[must_use]
+    pub const fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            overflow_policy: OverflowPolicy::DropAndFlagResync,
+            seed_initial_snapshot: false,
+        }
+    }
+
+    /// Sets the [`OverflowPolicy`].
+    #[must_use]
+    pub const fn with_overflow_policy(mut self, policy: OverflowPolicy) -> Self {
+        self.overflow_policy = policy;
+        self
+    }
+
+    /// Enables or disables seeding existing snapshot items as `Added` on subscribe.
+    #[must_use]
+    pub const fn with_initial_snapshot(mut self, seed: bool) -> Self {
+        self.seed_initial_snapshot = seed;
+        self
+    }
+
+    /// Validates configuration invariants (`1 <= capacity <= MAX_SUBSCRIPTION_CAPACITY`).
+    pub fn validate(&self) -> Result<(), InformerError> {
+        if self.capacity == 0 {
+            return Err(InformerError::invalid_config(
+                "subscription channel capacity must be >= 1",
+            ));
+        }
+        if self.capacity > MAX_SUBSCRIPTION_CAPACITY {
+            return Err(InformerError::invalid_config(format!(
+                "subscription channel capacity {} exceeds maximum {MAX_SUBSCRIPTION_CAPACITY}",
+                self.capacity
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Shared lag/backpressure counters visible to both reflector and subscriber.
+#[derive(Debug, Default)]
+pub(crate) struct SubscriberLag {
+    dropped: AtomicU64,
+    needs_resync: AtomicBool,
+}
+
+impl SubscriberLag {
+    #[inline]
+    pub(crate) fn record_drop(&self) {
+        self.record_drops(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_drops(&self, count: u64) {
+        if count > 0 {
+            self.dropped.fetch_add(count, Ordering::Relaxed);
+            self.needs_resync.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn needs_resync(&self) -> bool {
+        self.needs_resync.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn clear_resync(&self) -> bool {
+        self.needs_resync.swap(false, Ordering::AcqRel)
+    }
+}
+
+struct ChannelEntry<T> {
+    id: HandlerId,
+    tx: mpsc::Sender<InformerEvent<T>>,
+    policy: OverflowPolicy,
+    lag: Arc<SubscriberLag>,
+}
+
+impl<T> Clone for ChannelEntry<T> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            tx: self.tx.clone(),
+            policy: self.policy,
+            lag: Arc::clone(&self.lag),
+        }
+    }
+}
+
+type SyncCallback<T> = Arc<dyn Fn(&InformerEvent<T>) + Send + Sync>;
+
+struct SyncEntry<T> {
+    id: HandlerId,
+    cb: SyncCallback<T>,
+}
+
+struct HubInner<T> {
+    next_id: u64,
+    channels: Vec<ChannelEntry<T>>,
+    sync_handlers: Vec<SyncEntry<T>>,
+}
+
+impl<T> Default for HubInner<T> {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            channels: Vec::new(),
+            sync_handlers: Vec::new(),
+        }
+    }
+}
+
+/// Point-in-time snapshot of subscribers captured atomically with a cache
+/// mutation so dispatch runs outside all locks without missing or duplicating
+/// events for concurrent seeded subscribers.
+pub(crate) struct DispatchTargets<T> {
+    sync_cbs: Vec<SyncCallback<T>>,
+    channels: Vec<ChannelEntry<T>>,
+}
+
+impl<T> DispatchTargets<T> {
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self {
+            sync_cbs: Vec::new(),
+            channels: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sync_cbs.is_empty() && self.channels.is_empty()
+    }
+}
+
+/// Pre-allocated bounded channel pair + lag state validated outside locks.
+pub(crate) struct PreparedChannel<T> {
+    pub(crate) tx: mpsc::Sender<InformerEvent<T>>,
+    pub(crate) rx: mpsc::Receiver<InformerEvent<T>>,
+    pub(crate) lag: Arc<SubscriberLag>,
+}
+
+/// Internal fan-out hub shared between reflector writer and subscribers.
+pub(crate) struct EventHub<T> {
+    inner: Mutex<HubInner<T>>,
+}
+
+impl<T> Default for EventHub<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> EventHub<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(HubInner::default()),
+        }
+    }
+
+    /// Validates `config` and allocates channel + lag state outside any hub or
+    /// store locks.
+    pub(crate) fn prepare_channel(
+        config: SubscriptionConfig,
+    ) -> Result<PreparedChannel<T>, InformerError> {
+        config.validate()?;
+        let (tx, rx) = mpsc::channel(config.capacity);
+        let lag = Arc::new(SubscriberLag::default());
+        Ok(PreparedChannel { tx, rx, lag })
+    }
+
+    /// Registers an already-prepared (and optionally seeded) channel into the
+    /// hub. Callers that require atomic snapshot-and-subscribe ordering call
+    /// this while holding the store's writer mutex (lock order: `store.writer`
+    /// -> `hub.inner`).
+    pub(crate) fn register_prepared(
+        self: &Arc<Self>,
+        policy: OverflowPolicy,
+        prepared: PreparedChannel<T>,
+    ) -> EventSubscription<T> {
+        let PreparedChannel { tx, rx, lag } = prepared;
+        let id = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let id = HandlerId(guard.next_id);
+            guard.next_id = guard.next_id.saturating_add(1);
+            guard.channels.push(ChannelEntry {
+                id,
+                tx,
+                policy,
+                lag: Arc::clone(&lag),
+            });
+            id
+        };
+
+        EventSubscription {
+            id,
+            rx,
+            lag,
+            hub: Arc::downgrade(self),
+        }
+    }
+
+    pub(crate) fn subscribe_unseeded(
+        self: &Arc<Self>,
+        config: SubscriptionConfig,
+    ) -> Result<EventSubscription<T>, InformerError> {
+        let prepared = Self::prepare_channel(config)?;
+        Ok(self.register_prepared(config.overflow_policy, prepared))
+    }
+
+    pub(crate) fn add_sync_handler(
+        self: &Arc<Self>,
+        callback: SyncCallback<T>,
+    ) -> SyncHandlerGuard<T> {
+        let id = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let id = HandlerId(guard.next_id);
+            guard.next_id = guard.next_id.saturating_add(1);
+            guard.sync_handlers.push(SyncEntry { id, cb: callback });
+            id
+        };
+        SyncHandlerGuard {
+            id,
+            hub: Arc::downgrade(self),
+        }
+    }
+
+    pub(crate) fn remove_channel(&self, id: HandlerId) {
+        let removed = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .channels
+                .iter()
+                .position(|entry| entry.id == id)
+                .map(|idx| guard.channels.remove(idx))
+        };
+        // Drop outside mutex so any destructor re-entering the hub cannot deadlock.
+        drop(removed);
+    }
+
+    pub(crate) fn remove_sync_handler(&self, id: HandlerId) {
+        let removed = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .sync_handlers
+                .iter()
+                .position(|entry| entry.id == id)
+                .map(|idx| guard.sync_handlers.remove(idx))
+        };
+        // Drop callback closure outside mutex so a destructor dropping another
+        // SyncHandlerGuard or EventSubscription can never self-deadlock.
+        drop(removed);
+    }
+
+    pub(crate) fn subscriber_count(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.channels.len() + guard.sync_handlers.len()
+    }
+
+    /// Captures the current set of inline callbacks and bounded channel
+    /// subscribers under `hub.inner`.
+    pub(crate) fn snapshot_targets(&self) -> DispatchTargets<T> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.sync_handlers.is_empty() && guard.channels.is_empty() {
+            return DispatchTargets {
+                sync_cbs: Vec::new(),
+                channels: Vec::new(),
+            };
+        }
+        let sync_cbs: Vec<SyncCallback<T>> = guard
+            .sync_handlers
+            .iter()
+            .map(|e| Arc::clone(&e.cb))
+            .collect();
+        let channels: Vec<ChannelEntry<T>> = guard.channels.clone();
+        DispatchTargets { sync_cbs, channels }
+    }
+
+    /// Dispatches one event to pre-captured `targets` without holding any lock
+    /// during user callbacks or `.await`.
+    ///
+    /// Cancellation- and unwind-safe: if this future is aborted/dropped,
+    /// interrupted by `shutdown`, or unwound by a panicking inline sync
+    /// callback before all surviving channel subscribers receive the already-
+    /// committed event, every undelivered subscriber is marked `needs_resync`
+    /// with its missed event count incremented so it never silently misses
+    /// committed state.
+    pub(crate) async fn dispatch_to(
+        &self,
+        targets: DispatchTargets<T>,
+        event: InformerEvent<T>,
+        shutdown: &mut ShutdownSignal,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let DispatchTargets { sync_cbs, channels } = targets;
+        let mut pending = PendingDeliveryGuard::new(channels, 1);
+        for cb in &sync_cbs {
+            cb(&event);
+        }
+
+        for ch_idx in 0..pending.channels.len() {
+            pending.channel_idx = ch_idx;
+            let Some(ch) = pending.channels.get(ch_idx) else {
+                break;
+            };
+            match deliver_to_channel(ch, event.clone(), shutdown).await {
+                DeliveryOutcome::Delivered => {
+                    pending.channel_idx = ch_idx.saturating_add(1);
+                }
+                DeliveryOutcome::Closed => {
+                    pending.closed_ids.push(ch.id);
+                    pending.channel_idx = ch_idx.saturating_add(1);
+                }
+                DeliveryOutcome::ShutdownCancelled => {
+                    if !pending.closed_ids.is_empty() {
+                        self.prune_closed_channels(&pending.closed_ids);
+                    }
+                    // Drop `pending` incomplete so this channel and all
+                    // remaining channels record the missed committed event.
+                    return;
+                }
+            }
+        }
+
+        pending.event_idx = 1;
+        let closed_ids = pending.finish();
+        if !closed_ids.is_empty() {
+            self.prune_closed_channels(&closed_ids);
+        }
+    }
+
+    /// Dispatches a batch of events in order to pre-captured `targets` without
+    /// holding any lock during user callbacks or `.await`.
+    ///
+    /// Cancellation-safe: if this future is aborted/dropped or interrupted by
+    /// `shutdown` mid-batch, every surviving open subscriber is flagged with
+    /// `needs_resync = true` and the exact count of committed events it missed.
+    pub(crate) async fn dispatch_batch_to(
+        &self,
+        targets: DispatchTargets<T>,
+        events: Vec<InformerEvent<T>>,
+        shutdown: &mut ShutdownSignal,
+    ) {
+        if events.is_empty() || targets.is_empty() {
+            return;
+        }
+
+        let DispatchTargets { sync_cbs, channels } = targets;
+        let total_events = events.len();
+        let mut pending = PendingDeliveryGuard::new(channels, total_events);
+
+        for (ev_idx, event) in events.into_iter().enumerate() {
+            pending.event_idx = ev_idx;
+            pending.channel_idx = 0;
+            if shutdown.is_triggered() {
+                if !pending.closed_ids.is_empty() {
+                    self.prune_closed_channels(&pending.closed_ids);
+                }
+                return;
+            }
+            for cb in &sync_cbs {
+                cb(&event);
+            }
+            for ch_idx in 0..pending.channels.len() {
+                pending.channel_idx = ch_idx;
+                let Some(ch) = pending.channels.get(ch_idx) else {
+                    break;
+                };
+                if pending.closed_ids.contains(&ch.id) {
+                    pending.channel_idx = ch_idx.saturating_add(1);
+                    continue;
+                }
+                match deliver_to_channel(ch, event.clone(), shutdown).await {
+                    DeliveryOutcome::Delivered => {
+                        pending.channel_idx = ch_idx.saturating_add(1);
+                    }
+                    DeliveryOutcome::Closed => {
+                        pending.closed_ids.push(ch.id);
+                        pending.channel_idx = ch_idx.saturating_add(1);
+                    }
+                    DeliveryOutcome::ShutdownCancelled => {
+                        if !pending.closed_ids.is_empty() {
+                            self.prune_closed_channels(&pending.closed_ids);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        pending.event_idx = total_events;
+        let closed_ids = pending.finish();
+        if !closed_ids.is_empty() {
+            self.prune_closed_channels(&closed_ids);
+        }
+    }
+
+    fn prune_closed_channels(&self, closed_ids: &[HandlerId]) {
+        let mut removed = Vec::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < guard.channels.len() {
+                let is_closed = guard
+                    .channels
+                    .get(idx)
+                    .is_some_and(|e| closed_ids.contains(&e.id));
+                if is_closed {
+                    removed.push(guard.channels.remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        drop(removed);
+    }
+}
+
+/// RAII cancellation-safety guard tracking undelivered channel targets for
+/// already-committed store events.
+///
+/// If dropped before [`Self::finish`] (due to task abort, future drop, or
+/// shutdown cancellation mid-delivery), every surviving open channel target
+/// that missed one or more committed events has its drop count incremented and
+/// `needs_resync` set to `true`.
+struct PendingDeliveryGuard<T> {
+    channels: Vec<ChannelEntry<T>>,
+    closed_ids: Vec<HandlerId>,
+    total_events: usize,
+    event_idx: usize,
+    channel_idx: usize,
+    completed: bool,
+}
+
+impl<T> PendingDeliveryGuard<T> {
+    fn new(channels: Vec<ChannelEntry<T>>, total_events: usize) -> Self {
+        Self {
+            channels,
+            closed_ids: Vec::new(),
+            total_events,
+            event_idx: 0,
+            channel_idx: 0,
+            completed: false,
+        }
+    }
+
+    fn finish(mut self) -> Vec<HandlerId> {
+        self.completed = true;
+        core::mem::take(&mut self.closed_ids)
+    }
+}
+
+impl<T> Drop for PendingDeliveryGuard<T> {
+    fn drop(&mut self) {
+        if self.completed || self.event_idx >= self.total_events {
+            return;
+        }
+        let remaining_after_current = self
+            .total_events
+            .saturating_sub(self.event_idx.saturating_add(1));
+        for (idx, ch) in self.channels.iter().enumerate() {
+            if self.closed_ids.contains(&ch.id) || ch.tx.is_closed() {
+                continue;
+            }
+            let missed = if idx >= self.channel_idx {
+                remaining_after_current.saturating_add(1)
+            } else {
+                remaining_after_current
+            };
+            if missed > 0 {
+                ch.lag
+                    .record_drops(u64::try_from(missed).unwrap_or(u64::MAX));
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DeliveryOutcome {
+    Delivered,
+    Closed,
+    ShutdownCancelled,
+}
+
+/// Delivers `event` to one bounded channel entry.
+async fn deliver_to_channel<T>(
+    ch: &ChannelEntry<T>,
+    event: InformerEvent<T>,
+    shutdown: &mut ShutdownSignal,
+) -> DeliveryOutcome {
+    match ch.policy {
+        OverflowPolicy::DropAndFlagResync => match ch.tx.try_send(event) {
+            Ok(()) => DeliveryOutcome::Delivered,
+            Err(TrySendError::Full(_)) => {
+                ch.lag.record_drop();
+                DeliveryOutcome::Delivered
+            }
+            Err(TrySendError::Closed(_)) => DeliveryOutcome::Closed,
+        },
+        OverflowPolicy::Wait => {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => DeliveryOutcome::ShutdownCancelled,
+                res = ch.tx.send(event) => {
+                    if res.is_ok() {
+                        DeliveryOutcome::Delivered
+                    } else {
+                        DeliveryOutcome::Closed
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bounded receiver handle returned by [`crate::SharedIndexInformer::add_event_handler`]
+/// and [`crate::SharedIndexInformer::subscribe`].
+///
+/// Automatically unregisters from the informer hub when dropped.
+pub struct EventSubscription<T> {
+    id: HandlerId,
+    rx: mpsc::Receiver<InformerEvent<T>>,
+    lag: Arc<SubscriberLag>,
+    hub: Weak<EventHub<T>>,
+}
+
+impl<T> fmt::Debug for EventSubscription<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventSubscription")
+            .field("id", &self.id)
+            .field("dropped_events", &self.dropped_events())
+            .field("needs_resync", &self.needs_resync())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> EventSubscription<T> {
+    /// Unique handler identifier.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> HandlerId {
+        self.id
+    }
+
+    /// Awaits the next [`InformerEvent`], returning `None` if closed.
+    pub async fn recv(&mut self) -> Option<InformerEvent<T>> {
+        self.rx.recv().await
+    }
+
+    /// Non-blocking receive from the bounded queue.
+    pub fn try_recv(&mut self) -> Result<InformerEvent<T>, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Total events dropped due to bounded-queue overflow under
+    /// [`OverflowPolicy::DropAndFlagResync`] or cancelled/aborted delivery under
+    /// [`OverflowPolicy::Wait`].
+    #[inline]
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.lag.dropped()
+    }
+
+    /// `true` if one or more events were dropped since the last
+    /// [`Self::clear_resync_flag`], signalling the consumer to reconcile from
+    /// [`crate::Lister`].
+    #[inline]
+    #[must_use]
+    pub fn needs_resync(&self) -> bool {
+        self.lag.needs_resync()
+    }
+
+    /// Clears the `needs_resync` flag and returns its previous value.
+    #[inline]
+    pub fn clear_resync_flag(&self) -> bool {
+        self.lag.clear_resync()
+    }
+
+    /// Explicitly unsubscribes and drops this subscription handle.
+    pub fn unsubscribe(self) {
+        drop(self);
+    }
+}
+
+impl<T> Drop for EventSubscription<T> {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.remove_channel(self.id);
+        }
+    }
+}
+
+/// RAII guard for an inline synchronous event handler registered via
+/// [`crate::SharedIndexInformer::add_sync_handler`].
+///
+/// Unregisters automatically on drop.
+pub struct SyncHandlerGuard<T> {
+    id: HandlerId,
+    hub: Weak<EventHub<T>>,
+}
+
+impl<T> fmt::Debug for SyncHandlerGuard<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncHandlerGuard")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl<T> SyncHandlerGuard<T> {
+    /// Unique handler identifier.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> HandlerId {
+        self.id
+    }
+
+    /// Explicitly unregisters this handler.
+    pub fn unregister(self) {
+        drop(self);
+    }
+}
+
+impl<T> Drop for SyncHandlerGuard<T> {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.remove_sync_handler(self.id);
+        }
+    }
+}

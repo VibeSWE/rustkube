@@ -60,9 +60,9 @@ pub mod store;
 pub mod unpack;
 
 pub use auth::{
-    AuthChallenge, AuthStore, BearerChallenge, DEFAULT_TOKEN_TTL_SECS, MAX_TOKEN_TTL,
-    MAX_TOKEN_TTL_SECS, RegistryCredentials, TokenCache, TokenResponse,
-    normalize_auth_registry_key, normalize_auth_scope_key, parse_www_authenticate,
+    AuthChallenge, AuthStore, BearerChallenge, CredentialSource, DEFAULT_TOKEN_TTL_SECS,
+    MAX_TOKEN_TTL, MAX_TOKEN_TTL_SECS, PullAuthOutcome, RegistryCredentials, TokenCache,
+    TokenResponse, normalize_auth_registry_key, normalize_auth_scope_key, parse_www_authenticate,
     parse_www_authenticate_all, select_www_authenticate_challenge,
 };
 pub use digest::{Digest, SHA256_BYTES, SHA256_HEX_LEN, SHA256_PREFIX, Sha256Hasher};
@@ -92,7 +92,8 @@ pub use registry::{
     DEFAULT_REQUEST_TIMEOUT, FetchedManifest, RegistryClient, RegistryConfig,
 };
 pub use store::{
-    ImageStore, LayerMeta, PulledImage, StoredManifestRecord, TempDirGuard, TempFileGuard,
+    BLOB_DIFF_LINK_VERSION, ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PulledImage,
+    StoredManifestRecord, TempDirGuard, TempFileGuard, VerifiedLayerDescriptor,
 };
 pub use unpack::{
     DEFAULT_MAX_DEFERRED_DIRS, DEFAULT_MAX_IMAGE_UNPACKED_BYTES, DEFAULT_MAX_UNPACKED_BYTES,

@@ -9,7 +9,7 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -18,7 +18,7 @@ use rk_api_core::generated::core_v1;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 281;
+pub const MSG_BASE: MsgId = 282;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 30;
@@ -44,7 +44,7 @@ pub struct ControllerRevision {
 
 impl ControllerRevision {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 281;
+    pub const MSG: MsgId = 282;
 }
 
 impl Value for ControllerRevision {
@@ -59,8 +59,9 @@ impl Value for ControllerRevision {
 }
 
 impl Message for ControllerRevision {
-    const MSG: MsgId = 281;
+    const MSG: MsgId = 282;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ControllerRevision"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -103,7 +104,7 @@ pub struct ControllerRevisionList {
 
 impl ControllerRevisionList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 282;
+    pub const MSG: MsgId = 283;
 }
 
 impl Value for ControllerRevisionList {
@@ -118,8 +119,9 @@ impl Value for ControllerRevisionList {
 }
 
 impl Message for ControllerRevisionList {
-    const MSG: MsgId = 282;
+    const MSG: MsgId = 283;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ControllerRevisionList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -162,7 +164,7 @@ pub struct DaemonSet {
 
 impl DaemonSet {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 283;
+    pub const MSG: MsgId = 284;
 }
 
 impl Value for DaemonSet {
@@ -177,8 +179,9 @@ impl Value for DaemonSet {
 }
 
 impl Message for DaemonSet {
-    const MSG: MsgId = 283;
+    const MSG: MsgId = 284;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "DaemonSet"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -225,7 +228,7 @@ pub struct DaemonSetCondition {
 
 impl DaemonSetCondition {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 284;
+    pub const MSG: MsgId = 285;
 }
 
 impl Value for DaemonSetCondition {
@@ -240,7 +243,7 @@ impl Value for DaemonSetCondition {
 }
 
 impl Message for DaemonSetCondition {
-    const MSG: MsgId = 284;
+    const MSG: MsgId = 285;
     const FIELD_COUNT: u8 = 5;
 
     #[inline]
@@ -286,7 +289,7 @@ pub struct DaemonSetList {
 
 impl DaemonSetList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 285;
+    pub const MSG: MsgId = 286;
 }
 
 impl Value for DaemonSetList {
@@ -301,8 +304,9 @@ impl Value for DaemonSetList {
 }
 
 impl Message for DaemonSetList {
-    const MSG: MsgId = 285;
+    const MSG: MsgId = 286;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "DaemonSetList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -347,7 +351,7 @@ pub struct DaemonSetSpec {
 
 impl DaemonSetSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 286;
+    pub const MSG: MsgId = 287;
 }
 
 impl Value for DaemonSetSpec {
@@ -362,7 +366,7 @@ impl Value for DaemonSetSpec {
 }
 
 impl Message for DaemonSetSpec {
-    const MSG: MsgId = 286;
+    const MSG: MsgId = 287;
     const FIELD_COUNT: u8 = 5;
 
     #[inline]
@@ -422,7 +426,7 @@ pub struct DaemonSetStatus {
 
 impl DaemonSetStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 287;
+    pub const MSG: MsgId = 288;
 }
 
 impl Value for DaemonSetStatus {
@@ -437,7 +441,7 @@ impl Value for DaemonSetStatus {
 }
 
 impl Message for DaemonSetStatus {
-    const MSG: MsgId = 287;
+    const MSG: MsgId = 288;
     const FIELD_COUNT: u8 = 10;
 
     #[inline]
@@ -491,7 +495,7 @@ pub struct DaemonSetUpdateStrategy {
 
 impl DaemonSetUpdateStrategy {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 288;
+    pub const MSG: MsgId = 289;
 }
 
 impl Value for DaemonSetUpdateStrategy {
@@ -506,7 +510,7 @@ impl Value for DaemonSetUpdateStrategy {
 }
 
 impl Message for DaemonSetUpdateStrategy {
-    const MSG: MsgId = 288;
+    const MSG: MsgId = 289;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -548,7 +552,7 @@ pub struct Deployment {
 
 impl Deployment {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 289;
+    pub const MSG: MsgId = 290;
 }
 
 impl Value for Deployment {
@@ -563,8 +567,9 @@ impl Value for Deployment {
 }
 
 impl Message for Deployment {
-    const MSG: MsgId = 289;
+    const MSG: MsgId = 290;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Deployment"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -613,7 +618,7 @@ pub struct DeploymentCondition {
 
 impl DeploymentCondition {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 290;
+    pub const MSG: MsgId = 291;
 }
 
 impl Value for DeploymentCondition {
@@ -628,7 +633,7 @@ impl Value for DeploymentCondition {
 }
 
 impl Message for DeploymentCondition {
-    const MSG: MsgId = 290;
+    const MSG: MsgId = 291;
     const FIELD_COUNT: u8 = 6;
 
     #[inline]
@@ -676,7 +681,7 @@ pub struct DeploymentList {
 
 impl DeploymentList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 291;
+    pub const MSG: MsgId = 292;
 }
 
 impl Value for DeploymentList {
@@ -691,8 +696,9 @@ impl Value for DeploymentList {
 }
 
 impl Message for DeploymentList {
-    const MSG: MsgId = 291;
+    const MSG: MsgId = 292;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "DeploymentList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -743,7 +749,7 @@ pub struct DeploymentSpec {
 
 impl DeploymentSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 292;
+    pub const MSG: MsgId = 293;
 }
 
 impl Value for DeploymentSpec {
@@ -758,7 +764,7 @@ impl Value for DeploymentSpec {
 }
 
 impl Message for DeploymentSpec {
-    const MSG: MsgId = 292;
+    const MSG: MsgId = 293;
     const FIELD_COUNT: u8 = 8;
 
     #[inline]
@@ -822,7 +828,7 @@ pub struct DeploymentStatus {
 
 impl DeploymentStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 293;
+    pub const MSG: MsgId = 294;
 }
 
 impl Value for DeploymentStatus {
@@ -837,7 +843,7 @@ impl Value for DeploymentStatus {
 }
 
 impl Message for DeploymentStatus {
-    const MSG: MsgId = 293;
+    const MSG: MsgId = 294;
     const FIELD_COUNT: u8 = 9;
 
     #[inline]
@@ -889,7 +895,7 @@ pub struct DeploymentStrategy {
 
 impl DeploymentStrategy {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 294;
+    pub const MSG: MsgId = 295;
 }
 
 impl Value for DeploymentStrategy {
@@ -904,7 +910,7 @@ impl Value for DeploymentStrategy {
 }
 
 impl Message for DeploymentStrategy {
-    const MSG: MsgId = 294;
+    const MSG: MsgId = 295;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -946,7 +952,7 @@ pub struct ReplicaSet {
 
 impl ReplicaSet {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 295;
+    pub const MSG: MsgId = 296;
 }
 
 impl Value for ReplicaSet {
@@ -961,8 +967,9 @@ impl Value for ReplicaSet {
 }
 
 impl Message for ReplicaSet {
-    const MSG: MsgId = 295;
+    const MSG: MsgId = 296;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ReplicaSet"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1009,7 +1016,7 @@ pub struct ReplicaSetCondition {
 
 impl ReplicaSetCondition {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 296;
+    pub const MSG: MsgId = 297;
 }
 
 impl Value for ReplicaSetCondition {
@@ -1024,7 +1031,7 @@ impl Value for ReplicaSetCondition {
 }
 
 impl Message for ReplicaSetCondition {
-    const MSG: MsgId = 296;
+    const MSG: MsgId = 297;
     const FIELD_COUNT: u8 = 5;
 
     #[inline]
@@ -1070,7 +1077,7 @@ pub struct ReplicaSetList {
 
 impl ReplicaSetList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 297;
+    pub const MSG: MsgId = 298;
 }
 
 impl Value for ReplicaSetList {
@@ -1085,8 +1092,9 @@ impl Value for ReplicaSetList {
 }
 
 impl Message for ReplicaSetList {
-    const MSG: MsgId = 297;
+    const MSG: MsgId = 298;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ReplicaSetList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1129,7 +1137,7 @@ pub struct ReplicaSetSpec {
 
 impl ReplicaSetSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 298;
+    pub const MSG: MsgId = 299;
 }
 
 impl Value for ReplicaSetSpec {
@@ -1144,7 +1152,7 @@ impl Value for ReplicaSetSpec {
 }
 
 impl Message for ReplicaSetSpec {
-    const MSG: MsgId = 298;
+    const MSG: MsgId = 299;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -1196,7 +1204,7 @@ pub struct ReplicaSetStatus {
 
 impl ReplicaSetStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 299;
+    pub const MSG: MsgId = 300;
 }
 
 impl Value for ReplicaSetStatus {
@@ -1211,7 +1219,7 @@ impl Value for ReplicaSetStatus {
 }
 
 impl Message for ReplicaSetStatus {
-    const MSG: MsgId = 299;
+    const MSG: MsgId = 300;
     const FIELD_COUNT: u8 = 7;
 
     #[inline]
@@ -1259,7 +1267,7 @@ pub struct RollingUpdateDaemonSet {
 
 impl RollingUpdateDaemonSet {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 300;
+    pub const MSG: MsgId = 301;
 }
 
 impl Value for RollingUpdateDaemonSet {
@@ -1274,7 +1282,7 @@ impl Value for RollingUpdateDaemonSet {
 }
 
 impl Message for RollingUpdateDaemonSet {
-    const MSG: MsgId = 300;
+    const MSG: MsgId = 301;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1312,7 +1320,7 @@ pub struct RollingUpdateDeployment {
 
 impl RollingUpdateDeployment {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 301;
+    pub const MSG: MsgId = 302;
 }
 
 impl Value for RollingUpdateDeployment {
@@ -1327,7 +1335,7 @@ impl Value for RollingUpdateDeployment {
 }
 
 impl Message for RollingUpdateDeployment {
-    const MSG: MsgId = 301;
+    const MSG: MsgId = 302;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1365,7 +1373,7 @@ pub struct RollingUpdateStatefulSetStrategy {
 
 impl RollingUpdateStatefulSetStrategy {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 302;
+    pub const MSG: MsgId = 303;
 }
 
 impl Value for RollingUpdateStatefulSetStrategy {
@@ -1380,7 +1388,7 @@ impl Value for RollingUpdateStatefulSetStrategy {
 }
 
 impl Message for RollingUpdateStatefulSetStrategy {
-    const MSG: MsgId = 302;
+    const MSG: MsgId = 303;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1422,7 +1430,7 @@ pub struct StatefulSet {
 
 impl StatefulSet {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 303;
+    pub const MSG: MsgId = 304;
 }
 
 impl Value for StatefulSet {
@@ -1437,8 +1445,9 @@ impl Value for StatefulSet {
 }
 
 impl Message for StatefulSet {
-    const MSG: MsgId = 303;
+    const MSG: MsgId = 304;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "StatefulSet"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1485,7 +1494,7 @@ pub struct StatefulSetCondition {
 
 impl StatefulSetCondition {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 304;
+    pub const MSG: MsgId = 305;
 }
 
 impl Value for StatefulSetCondition {
@@ -1500,7 +1509,7 @@ impl Value for StatefulSetCondition {
 }
 
 impl Message for StatefulSetCondition {
-    const MSG: MsgId = 304;
+    const MSG: MsgId = 305;
     const FIELD_COUNT: u8 = 5;
 
     #[inline]
@@ -1546,7 +1555,7 @@ pub struct StatefulSetList {
 
 impl StatefulSetList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 305;
+    pub const MSG: MsgId = 306;
 }
 
 impl Value for StatefulSetList {
@@ -1561,8 +1570,9 @@ impl Value for StatefulSetList {
 }
 
 impl Message for StatefulSetList {
-    const MSG: MsgId = 305;
+    const MSG: MsgId = 306;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "StatefulSetList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1599,7 +1609,7 @@ pub struct StatefulSetOrdinals {
 
 impl StatefulSetOrdinals {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 306;
+    pub const MSG: MsgId = 307;
 }
 
 impl Value for StatefulSetOrdinals {
@@ -1614,7 +1624,7 @@ impl Value for StatefulSetOrdinals {
 }
 
 impl Message for StatefulSetOrdinals {
-    const MSG: MsgId = 306;
+    const MSG: MsgId = 307;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -1650,7 +1660,7 @@ pub struct StatefulSetPersistentVolumeClaimRetentionPolicy {
 
 impl StatefulSetPersistentVolumeClaimRetentionPolicy {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 307;
+    pub const MSG: MsgId = 308;
 }
 
 impl Value for StatefulSetPersistentVolumeClaimRetentionPolicy {
@@ -1665,7 +1675,7 @@ impl Value for StatefulSetPersistentVolumeClaimRetentionPolicy {
 }
 
 impl Message for StatefulSetPersistentVolumeClaimRetentionPolicy {
-    const MSG: MsgId = 307;
+    const MSG: MsgId = 308;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1721,7 +1731,7 @@ pub struct StatefulSetSpec {
 
 impl StatefulSetSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 308;
+    pub const MSG: MsgId = 309;
 }
 
 impl Value for StatefulSetSpec {
@@ -1736,7 +1746,7 @@ impl Value for StatefulSetSpec {
 }
 
 impl Message for StatefulSetSpec {
-    const MSG: MsgId = 308;
+    const MSG: MsgId = 309;
     const FIELD_COUNT: u8 = 11;
 
     #[inline]
@@ -1808,7 +1818,7 @@ pub struct StatefulSetStatus {
 
 impl StatefulSetStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 309;
+    pub const MSG: MsgId = 310;
 }
 
 impl Value for StatefulSetStatus {
@@ -1823,7 +1833,7 @@ impl Value for StatefulSetStatus {
 }
 
 impl Message for StatefulSetStatus {
-    const MSG: MsgId = 309;
+    const MSG: MsgId = 310;
     const FIELD_COUNT: u8 = 10;
 
     #[inline]
@@ -1877,7 +1887,7 @@ pub struct StatefulSetUpdateStrategy {
 
 impl StatefulSetUpdateStrategy {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 310;
+    pub const MSG: MsgId = 311;
 }
 
 impl Value for StatefulSetUpdateStrategy {
@@ -1892,7 +1902,7 @@ impl Value for StatefulSetUpdateStrategy {
 }
 
 impl Message for StatefulSetUpdateStrategy {
-    const MSG: MsgId = 310;
+    const MSG: MsgId = 311;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1944,55 +1954,55 @@ pub static NAMES: [u8; 1578] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 30] = [
-    MessageDesc::new(0, 18, 0, 4, 0, 3, 0, 3, 1), // 281 ControllerRevision
-    MessageDesc::new(34, 22, 4, 3, 3, 2, 4, 2, 1), // 282 ControllerRevisionList
-    MessageDesc::new(61, 9, 7, 4, 5, 3, 7, 3, 1), // 283 DaemonSet
-    MessageDesc::new(80, 18, 11, 5, 8, 5, 11, 5, 0), // 284 DaemonSetCondition
-    MessageDesc::new(133, 13, 16, 3, 13, 2, 17, 2, 1), // 285 DaemonSetList
-    MessageDesc::new(146, 13, 19, 5, 15, 5, 20, 6, 0), // 286 DaemonSetSpec
-    MessageDesc::new(224, 15, 24, 10, 20, 10, 27, 10, 0), // 287 DaemonSetStatus
-    MessageDesc::new(408, 23, 34, 2, 30, 2, 38, 2, 0), // 288 DaemonSetUpdateStrategy
-    MessageDesc::new(444, 10, 36, 4, 32, 3, 41, 3, 1), // 289 Deployment
-    MessageDesc::new(454, 19, 40, 6, 35, 6, 45, 7, 0), // 290 DeploymentCondition
-    MessageDesc::new(487, 14, 46, 3, 41, 2, 53, 2, 1), // 291 DeploymentList
-    MessageDesc::new(501, 14, 49, 8, 43, 8, 56, 9, 0), // 292 DeploymentSpec
-    MessageDesc::new(560, 16, 57, 9, 51, 9, 66, 9, 0), // 293 DeploymentStatus
-    MessageDesc::new(659, 18, 66, 2, 60, 2, 76, 2, 0), // 294 DeploymentStrategy
-    MessageDesc::new(677, 10, 68, 4, 62, 3, 79, 3, 1), // 295 ReplicaSet
-    MessageDesc::new(687, 19, 72, 5, 65, 5, 83, 5, 0), // 296 ReplicaSetCondition
-    MessageDesc::new(706, 14, 77, 3, 70, 2, 89, 2, 1), // 297 ReplicaSetList
-    MessageDesc::new(720, 14, 80, 4, 72, 4, 92, 4, 0), // 298 ReplicaSetSpec
-    MessageDesc::new(734, 16, 84, 7, 76, 7, 97, 7, 0), // 299 ReplicaSetStatus
-    MessageDesc::new(770, 22, 91, 2, 83, 2, 105, 2, 0), // 300 RollingUpdateDaemonSet
-    MessageDesc::new(814, 23, 93, 2, 85, 2, 108, 2, 0), // 301 RollingUpdateDeployment
-    MessageDesc::new(837, 32, 95, 2, 87, 2, 111, 2, 0), // 302 RollingUpdateStatefulSetStrategy
-    MessageDesc::new(850, 11, 97, 4, 89, 3, 114, 3, 1), // 303 StatefulSet
-    MessageDesc::new(878, 20, 101, 5, 92, 5, 118, 5, 0), // 304 StatefulSetCondition
-    MessageDesc::new(898, 15, 106, 3, 97, 2, 124, 2, 1), // 305 StatefulSetList
-    MessageDesc::new(913, 19, 109, 1, 99, 1, 127, 1, 0), // 306 StatefulSetOrdinals
-    MessageDesc::new(937, 47, 110, 2, 100, 2, 129, 2, 0), // 307 StatefulSetPersistentVolumeClaimRetentionPolicy
-    MessageDesc::new(1005, 15, 112, 11, 102, 11, 132, 11, 0), // 308 StatefulSetSpec
-    MessageDesc::new(1114, 17, 123, 10, 113, 10, 144, 11, 0), // 309 StatefulSetStatus
-    MessageDesc::new(1175, 25, 133, 2, 123, 2, 156, 2, 0), // 310 StatefulSetUpdateStrategy
+    MessageDesc::new(0, 18, 0, 4, 0, 3, 0, 3, 1), // 282 ControllerRevision
+    MessageDesc::new(34, 22, 4, 3, 3, 2, 4, 2, 1), // 283 ControllerRevisionList
+    MessageDesc::new(61, 9, 7, 4, 5, 3, 7, 3, 1), // 284 DaemonSet
+    MessageDesc::new(80, 18, 11, 5, 8, 5, 11, 5, 0), // 285 DaemonSetCondition
+    MessageDesc::new(133, 13, 16, 3, 13, 2, 17, 2, 1), // 286 DaemonSetList
+    MessageDesc::new(146, 13, 19, 5, 15, 5, 20, 6, 0), // 287 DaemonSetSpec
+    MessageDesc::new(224, 15, 24, 10, 20, 10, 27, 10, 0), // 288 DaemonSetStatus
+    MessageDesc::new(408, 23, 34, 2, 30, 2, 38, 2, 0), // 289 DaemonSetUpdateStrategy
+    MessageDesc::new(444, 10, 36, 4, 32, 3, 41, 3, 1), // 290 Deployment
+    MessageDesc::new(454, 19, 40, 6, 35, 6, 45, 7, 0), // 291 DeploymentCondition
+    MessageDesc::new(487, 14, 46, 3, 41, 2, 53, 2, 1), // 292 DeploymentList
+    MessageDesc::new(501, 14, 49, 8, 43, 8, 56, 9, 0), // 293 DeploymentSpec
+    MessageDesc::new(560, 16, 57, 9, 51, 9, 66, 9, 0), // 294 DeploymentStatus
+    MessageDesc::new(659, 18, 66, 2, 60, 2, 76, 2, 0), // 295 DeploymentStrategy
+    MessageDesc::new(677, 10, 68, 4, 62, 3, 79, 3, 1), // 296 ReplicaSet
+    MessageDesc::new(687, 19, 72, 5, 65, 5, 83, 5, 0), // 297 ReplicaSetCondition
+    MessageDesc::new(706, 14, 77, 3, 70, 2, 89, 2, 1), // 298 ReplicaSetList
+    MessageDesc::new(720, 14, 80, 4, 72, 4, 92, 4, 0), // 299 ReplicaSetSpec
+    MessageDesc::new(734, 16, 84, 7, 76, 7, 97, 7, 0), // 300 ReplicaSetStatus
+    MessageDesc::new(770, 22, 91, 2, 83, 2, 105, 2, 0), // 301 RollingUpdateDaemonSet
+    MessageDesc::new(814, 23, 93, 2, 85, 2, 108, 2, 0), // 302 RollingUpdateDeployment
+    MessageDesc::new(837, 32, 95, 2, 87, 2, 111, 2, 0), // 303 RollingUpdateStatefulSetStrategy
+    MessageDesc::new(850, 11, 97, 4, 89, 3, 114, 3, 1), // 304 StatefulSet
+    MessageDesc::new(878, 20, 101, 5, 92, 5, 118, 5, 0), // 305 StatefulSetCondition
+    MessageDesc::new(898, 15, 106, 3, 97, 2, 124, 2, 1), // 306 StatefulSetList
+    MessageDesc::new(913, 19, 109, 1, 99, 1, 127, 1, 0), // 307 StatefulSetOrdinals
+    MessageDesc::new(937, 47, 110, 2, 100, 2, 129, 2, 0), // 308 StatefulSetPersistentVolumeClaimRetentionPolicy
+    MessageDesc::new(1005, 15, 112, 11, 102, 11, 132, 11, 0), // 309 StatefulSetSpec
+    MessageDesc::new(1114, 17, 123, 10, 113, 10, 144, 11, 0), // 310 StatefulSetStatus
+    MessageDesc::new(1175, 25, 133, 2, 123, 2, 156, 2, 0), // 311 StatefulSetUpdateStrategy
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
 #[rustfmt::skip]
 pub static FIELDS: [FieldDesc; 135] = [
     // ControllerRevision
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
     FieldDesc::new(2, 22, 4, Kind::RawExtension, Shape::Value, NO_MSG, 0), // data
     FieldDesc::new(3, 26, 8, Kind::I64, Shape::Value, NO_MSG, 32), // revision
     // ControllerRevisionList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 281, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 282, 8), // items
     // DaemonSet
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 286, 1), // spec
-    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 287, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 287, 1), // spec
+    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 288, 33), // status
     // DaemonSetCondition
     FieldDesc::new(1, 98, 4, Kind::Str, Shape::Value, NO_MSG, 32), // type
     FieldDesc::new(2, 74, 6, Kind::Str, Shape::Value, NO_MSG, 32), // status
@@ -2000,13 +2010,13 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(4, 120, 6, Kind::Str, Shape::Value, NO_MSG, 33), // reason
     FieldDesc::new(5, 126, 7, Kind::Str, Shape::Value, NO_MSG, 33), // message
     // DaemonSetList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 283, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 284, 8), // items
     // DaemonSetSpec
-    FieldDesc::new(1, 159, 8, Kind::Msg, Shape::Opt, 12, 0), // selector
-    FieldDesc::new(2, 167, 8, Kind::Msg, Shape::Value, 204, 0), // template
-    FieldDesc::new(3, 175, 14, Kind::Msg, Shape::Value, 288, 33), // updateStrategy
+    FieldDesc::new(1, 159, 8, Kind::Msg, Shape::Opt, 13, 0), // selector
+    FieldDesc::new(2, 167, 8, Kind::Msg, Shape::Value, 205, 0), // template
+    FieldDesc::new(3, 175, 14, Kind::Msg, Shape::Value, 289, 33), // updateStrategy
     FieldDesc::new(4, 189, 15, Kind::I32, Shape::Value, NO_MSG, 33), // minReadySeconds
     FieldDesc::new(6, 204, 20, Kind::I32, Shape::Opt, NO_MSG, 33), // revisionHistoryLimit
     // DaemonSetStatus
@@ -2019,15 +2029,15 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(7, 352, 15, Kind::I32, Shape::Value, NO_MSG, 33), // numberAvailable
     FieldDesc::new(8, 367, 17, Kind::I32, Shape::Value, NO_MSG, 33), // numberUnavailable
     FieldDesc::new(9, 384, 14, Kind::I32, Shape::Opt, NO_MSG, 33), // collisionCount
-    FieldDesc::new(10, 398, 10, Kind::Msg, Shape::List, 284, 33), // conditions
+    FieldDesc::new(10, 398, 10, Kind::Msg, Shape::List, 285, 33), // conditions
     // DaemonSetUpdateStrategy
     FieldDesc::new(1, 98, 4, Kind::Str, Shape::Value, NO_MSG, 33), // type
-    FieldDesc::new(2, 431, 13, Kind::Msg, Shape::Opt, 300, 33), // rollingUpdate
+    FieldDesc::new(2, 431, 13, Kind::Msg, Shape::Opt, 301, 33), // rollingUpdate
     // Deployment
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 292, 1), // spec
-    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 293, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 293, 1), // spec
+    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 294, 33), // status
     // DeploymentCondition
     FieldDesc::new(1, 98, 4, Kind::Str, Shape::Value, NO_MSG, 32), // type
     FieldDesc::new(2, 74, 6, Kind::Str, Shape::Value, NO_MSG, 32), // status
@@ -2036,14 +2046,14 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(4, 120, 6, Kind::Str, Shape::Value, NO_MSG, 33), // reason
     FieldDesc::new(5, 126, 7, Kind::Str, Shape::Value, NO_MSG, 33), // message
     // DeploymentList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 289, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 290, 8), // items
     // DeploymentSpec
     FieldDesc::new(1, 515, 8, Kind::I32, Shape::Opt, NO_MSG, 33), // replicas
-    FieldDesc::new(2, 159, 8, Kind::Msg, Shape::Opt, 12, 0), // selector
-    FieldDesc::new(3, 167, 8, Kind::Msg, Shape::Value, 204, 0), // template
-    FieldDesc::new(4, 523, 8, Kind::Msg, Shape::Value, 294, 33), // strategy
+    FieldDesc::new(2, 159, 8, Kind::Msg, Shape::Opt, 13, 0), // selector
+    FieldDesc::new(3, 167, 8, Kind::Msg, Shape::Value, 205, 0), // template
+    FieldDesc::new(4, 523, 8, Kind::Msg, Shape::Value, 295, 33), // strategy
     FieldDesc::new(5, 189, 15, Kind::I32, Shape::Value, NO_MSG, 33), // minReadySeconds
     FieldDesc::new(6, 204, 20, Kind::I32, Shape::Opt, NO_MSG, 33), // revisionHistoryLimit
     FieldDesc::new(7, 531, 6, Kind::Bool, Shape::Value, NO_MSG, 33), // paused
@@ -2056,16 +2066,16 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(4, 604, 17, Kind::I32, Shape::Value, NO_MSG, 33), // availableReplicas
     FieldDesc::new(5, 621, 19, Kind::I32, Shape::Value, NO_MSG, 33), // unavailableReplicas
     FieldDesc::new(9, 640, 19, Kind::I32, Shape::Opt, NO_MSG, 33), // terminatingReplicas
-    FieldDesc::new(6, 398, 10, Kind::Msg, Shape::List, 290, 1), // conditions
+    FieldDesc::new(6, 398, 10, Kind::Msg, Shape::List, 291, 1), // conditions
     FieldDesc::new(8, 384, 14, Kind::I32, Shape::Opt, NO_MSG, 33), // collisionCount
     // DeploymentStrategy
     FieldDesc::new(1, 98, 4, Kind::Str, Shape::Value, NO_MSG, 33), // type
-    FieldDesc::new(2, 431, 13, Kind::Msg, Shape::Opt, 301, 33), // rollingUpdate
+    FieldDesc::new(2, 431, 13, Kind::Msg, Shape::Opt, 302, 33), // rollingUpdate
     // ReplicaSet
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 298, 1), // spec
-    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 299, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 299, 1), // spec
+    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 300, 33), // status
     // ReplicaSetCondition
     FieldDesc::new(1, 98, 4, Kind::Str, Shape::Value, NO_MSG, 32), // type
     FieldDesc::new(2, 74, 6, Kind::Str, Shape::Value, NO_MSG, 32), // status
@@ -2073,14 +2083,14 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(4, 120, 6, Kind::Str, Shape::Value, NO_MSG, 33), // reason
     FieldDesc::new(5, 126, 7, Kind::Str, Shape::Value, NO_MSG, 33), // message
     // ReplicaSetList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 295, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 296, 8), // items
     // ReplicaSetSpec
     FieldDesc::new(1, 515, 8, Kind::I32, Shape::Opt, NO_MSG, 33), // replicas
     FieldDesc::new(4, 189, 15, Kind::I32, Shape::Value, NO_MSG, 33), // minReadySeconds
-    FieldDesc::new(2, 159, 8, Kind::Msg, Shape::Opt, 12, 0), // selector
-    FieldDesc::new(3, 167, 8, Kind::Msg, Shape::Value, 204, 33), // template
+    FieldDesc::new(2, 159, 8, Kind::Msg, Shape::Opt, 13, 0), // selector
+    FieldDesc::new(3, 167, 8, Kind::Msg, Shape::Value, 205, 33), // template
     // ReplicaSetStatus
     FieldDesc::new(1, 515, 8, Kind::I32, Shape::Value, NO_MSG, 0), // replicas
     FieldDesc::new(2, 750, 20, Kind::I32, Shape::Value, NO_MSG, 33), // fullyLabeledReplicas
@@ -2088,7 +2098,7 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(5, 604, 17, Kind::I32, Shape::Value, NO_MSG, 33), // availableReplicas
     FieldDesc::new(7, 640, 19, Kind::I32, Shape::Opt, NO_MSG, 33), // terminatingReplicas
     FieldDesc::new(3, 312, 18, Kind::I64, Shape::Value, NO_MSG, 33), // observedGeneration
-    FieldDesc::new(6, 398, 10, Kind::Msg, Shape::List, 296, 33), // conditions
+    FieldDesc::new(6, 398, 10, Kind::Msg, Shape::List, 297, 33), // conditions
     // RollingUpdateDaemonSet
     FieldDesc::new(1, 792, 14, Kind::IntOrString, Shape::Opt, NO_MSG, 33), // maxUnavailable
     FieldDesc::new(2, 806, 8, Kind::IntOrString, Shape::Opt, NO_MSG, 33), // maxSurge
@@ -2099,10 +2109,10 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(1, 869, 9, Kind::I32, Shape::Opt, NO_MSG, 33), // partition
     FieldDesc::new(2, 792, 14, Kind::IntOrString, Shape::Opt, NO_MSG, 33), // maxUnavailable
     // StatefulSet
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 308, 1), // spec
-    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 309, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 70, 4, Kind::Msg, Shape::Value, 309, 1), // spec
+    FieldDesc::new(3, 74, 6, Kind::Msg, Shape::Value, 310, 33), // status
     // StatefulSetCondition
     FieldDesc::new(1, 98, 4, Kind::Str, Shape::Value, NO_MSG, 32), // type
     FieldDesc::new(2, 74, 6, Kind::Str, Shape::Value, NO_MSG, 32), // status
@@ -2110,9 +2120,9 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(4, 120, 6, Kind::Str, Shape::Value, NO_MSG, 33), // reason
     FieldDesc::new(5, 126, 7, Kind::Str, Shape::Value, NO_MSG, 33), // message
     // StatefulSetList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 303, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 18, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 56, 5, Kind::Msg, Shape::List, 304, 8), // items
     // StatefulSetOrdinals
     FieldDesc::new(1, 932, 5, Kind::I32, Shape::Value, NO_MSG, 32), // start
     // StatefulSetPersistentVolumeClaimRetentionPolicy
@@ -2120,16 +2130,16 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(2, 995, 10, Kind::Str, Shape::Value, NO_MSG, 33), // whenScaled
     // StatefulSetSpec
     FieldDesc::new(1, 515, 8, Kind::I32, Shape::Opt, NO_MSG, 33), // replicas
-    FieldDesc::new(2, 159, 8, Kind::Msg, Shape::Opt, 12, 0), // selector
-    FieldDesc::new(3, 167, 8, Kind::Msg, Shape::Value, 204, 0), // template
-    FieldDesc::new(4, 1020, 20, Kind::Msg, Shape::List, 165, 33), // volumeClaimTemplates
+    FieldDesc::new(2, 159, 8, Kind::Msg, Shape::Opt, 13, 0), // selector
+    FieldDesc::new(3, 167, 8, Kind::Msg, Shape::Value, 205, 0), // template
+    FieldDesc::new(4, 1020, 20, Kind::Msg, Shape::List, 166, 33), // volumeClaimTemplates
     FieldDesc::new(5, 1040, 11, Kind::Str, Shape::Value, NO_MSG, 32), // serviceName
     FieldDesc::new(6, 1051, 19, Kind::Str, Shape::Value, NO_MSG, 33), // podManagementPolicy
-    FieldDesc::new(7, 175, 14, Kind::Msg, Shape::Value, 310, 33), // updateStrategy
+    FieldDesc::new(7, 175, 14, Kind::Msg, Shape::Value, 311, 33), // updateStrategy
     FieldDesc::new(8, 204, 20, Kind::I32, Shape::Opt, NO_MSG, 33), // revisionHistoryLimit
     FieldDesc::new(9, 189, 15, Kind::I32, Shape::Value, NO_MSG, 33), // minReadySeconds
-    FieldDesc::new(10, 1070, 36, Kind::Msg, Shape::Opt, 307, 33), // persistentVolumeClaimRetentionPolicy
-    FieldDesc::new(11, 1106, 8, Kind::Msg, Shape::Opt, 306, 33), // ordinals
+    FieldDesc::new(10, 1070, 36, Kind::Msg, Shape::Opt, 308, 33), // persistentVolumeClaimRetentionPolicy
+    FieldDesc::new(11, 1106, 8, Kind::Msg, Shape::Opt, 307, 33), // ordinals
     // StatefulSetStatus
     FieldDesc::new(1, 312, 18, Kind::I64, Shape::Value, NO_MSG, 33), // observedGeneration
     FieldDesc::new(2, 515, 8, Kind::I32, Shape::Value, NO_MSG, 0), // replicas
@@ -2139,11 +2149,11 @@ pub static FIELDS: [FieldDesc; 135] = [
     FieldDesc::new(6, 1146, 15, Kind::Str, Shape::Value, NO_MSG, 1), // currentRevision
     FieldDesc::new(7, 1161, 14, Kind::Str, Shape::Value, NO_MSG, 1), // updateRevision
     FieldDesc::new(9, 384, 14, Kind::I32, Shape::Opt, NO_MSG, 33), // collisionCount
-    FieldDesc::new(10, 398, 10, Kind::Msg, Shape::List, 304, 33), // conditions
+    FieldDesc::new(10, 398, 10, Kind::Msg, Shape::List, 305, 33), // conditions
     FieldDesc::new(11, 604, 17, Kind::I32, Shape::Value, NO_MSG, 32), // availableReplicas
     // StatefulSetUpdateStrategy
     FieldDesc::new(1, 98, 4, Kind::Str, Shape::Value, NO_MSG, 33), // type
-    FieldDesc::new(2, 431, 13, Kind::Msg, Shape::Opt, 302, 33), // rollingUpdate
+    FieldDesc::new(2, 431, 13, Kind::Msg, Shape::Opt, 303, 33), // rollingUpdate
 ];
 
 /// Per-message field indexes sorted by protobuf tag (= protobuf emission order).
@@ -2305,17 +2315,17 @@ pub static NAME_LISTS: [NameRef; 19] = [
 #[rustfmt::skip]
 pub static SMP: [SmpMeta; 6] = [
     // DaemonSetStatus.conditions merge-key="type" keys=[type]
-    SmpMeta::new(287, 9, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 0, 1),
+    SmpMeta::new(288, 9, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 0, 1),
     // DeploymentSpec.strategy merge-key="" keys=[]
-    SmpMeta::new(292, 3, 2, ListType::Unset, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(293, 3, 2, ListType::Unset, MapType::Unset, NameRef::NONE, 0, 0),
     // DeploymentStatus.conditions merge-key="type" keys=[type]
-    SmpMeta::new(293, 7, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 1, 1),
+    SmpMeta::new(294, 7, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 1, 1),
     // ReplicaSetStatus.conditions merge-key="type" keys=[type]
-    SmpMeta::new(299, 6, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 2, 1),
+    SmpMeta::new(300, 6, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 2, 1),
     // StatefulSetSpec.volumeClaimTemplates merge-key="" keys=[]
-    SmpMeta::new(308, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(309, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // StatefulSetStatus.conditions merge-key="type" keys=[type]
-    SmpMeta::new(309, 8, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 3, 1),
+    SmpMeta::new(310, 8, 1, ListType::Map, MapType::Unset, NameRef::new(98, 4), 3, 1),
 ];
 
 /// Defaulting rules (`+default` markers and ported `SetDefaults_*`), sorted by
@@ -2324,7 +2334,7 @@ pub static SMP: [SmpMeta; 6] = [
 pub static DEFAULTS: [DefaultEntry; 23] = [
     // DaemonSetSpec.revisionHistoryLimit = 10 (SetDefaults_DaemonSet)
     DefaultEntry {
-        msg: 286,
+        msg: 287,
         root: NO_MSG,
         value: NameRef::new(1200, 2),
         func: NameRef::new(1202, 21),
@@ -2337,7 +2347,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // DaemonSetUpdateStrategy.type = "RollingUpdate" (SetDefaults_DaemonSet)
     DefaultEntry {
-        msg: 288,
+        msg: 289,
         root: NO_MSG,
         value: NameRef::new(1256, 15),
         func: NameRef::new(1202, 21),
@@ -2350,7 +2360,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // DaemonSetUpdateStrategy.rollingUpdate = {} [daemonSet.allocateRollingUpdate] (SetDefaults_DaemonSet)
     DefaultEntry {
-        msg: 288,
+        msg: 289,
         root: NO_MSG,
         value: NameRef::new(1223, 2),
         func: NameRef::new(1202, 21),
@@ -2363,7 +2373,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // DeploymentSpec.replicas = 1 (SetDefaults_Deployment)
     DefaultEntry {
-        msg: 292,
+        msg: 293,
         root: NO_MSG,
         value: NameRef::new(1200, 1),
         func: NameRef::new(1274, 22),
@@ -2376,7 +2386,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // DeploymentSpec.revisionHistoryLimit = 10 (SetDefaults_Deployment)
     DefaultEntry {
-        msg: 292,
+        msg: 293,
         root: NO_MSG,
         value: NameRef::new(1200, 2),
         func: NameRef::new(1274, 22),
@@ -2389,7 +2399,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // DeploymentSpec.progressDeadlineSeconds = 600 (SetDefaults_Deployment)
     DefaultEntry {
-        msg: 292,
+        msg: 293,
         root: NO_MSG,
         value: NameRef::new(1271, 3),
         func: NameRef::new(1274, 22),
@@ -2402,7 +2412,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // DeploymentStrategy.type = "RollingUpdate" (SetDefaults_Deployment)
     DefaultEntry {
-        msg: 294,
+        msg: 295,
         root: NO_MSG,
         value: NameRef::new(1256, 15),
         func: NameRef::new(1274, 22),
@@ -2415,7 +2425,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // DeploymentStrategy.rollingUpdate = {} [deployment.allocateRollingUpdate] (SetDefaults_Deployment)
     DefaultEntry {
-        msg: 294,
+        msg: 295,
         root: NO_MSG,
         value: NameRef::new(1223, 2),
         func: NameRef::new(1274, 22),
@@ -2428,7 +2438,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // ReplicaSetSpec.replicas = 1 (SetDefaults_ReplicaSet)
     DefaultEntry {
-        msg: 298,
+        msg: 299,
         root: NO_MSG,
         value: NameRef::new(1200, 1),
         func: NameRef::new(1328, 22),
@@ -2441,7 +2451,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // RollingUpdateDaemonSet.maxUnavailable = 1 (SetDefaults_DaemonSet)
     DefaultEntry {
-        msg: 300,
+        msg: 301,
         root: NO_MSG,
         value: NameRef::new(1200, 1),
         func: NameRef::new(1202, 21),
@@ -2454,7 +2464,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // RollingUpdateDaemonSet.maxSurge = 0 (SetDefaults_DaemonSet)
     DefaultEntry {
-        msg: 300,
+        msg: 301,
         root: NO_MSG,
         value: NameRef::new(1201, 1),
         func: NameRef::new(1202, 21),
@@ -2467,7 +2477,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // RollingUpdateDeployment.maxUnavailable = "25%" (SetDefaults_Deployment)
     DefaultEntry {
-        msg: 301,
+        msg: 302,
         root: NO_MSG,
         value: NameRef::new(1350, 5),
         func: NameRef::new(1274, 22),
@@ -2480,7 +2490,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // RollingUpdateDeployment.maxSurge = "25%" (SetDefaults_Deployment)
     DefaultEntry {
-        msg: 301,
+        msg: 302,
         root: NO_MSG,
         value: NameRef::new(1350, 5),
         func: NameRef::new(1274, 22),
@@ -2493,7 +2503,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // RollingUpdateStatefulSetStrategy.partition = 0 (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 302,
+        msg: 303,
         root: NO_MSG,
         value: NameRef::new(1201, 1),
         func: NameRef::new(1355, 23),
@@ -2506,7 +2516,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // RollingUpdateStatefulSetStrategy.maxUnavailable = 1 [statefulSet.maxUnavailable] if MaxUnavailableStatefulSet (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 302,
+        msg: 303,
         root: NO_MSG,
         value: NameRef::new(1200, 1),
         func: NameRef::new(1355, 23),
@@ -2519,7 +2529,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetPersistentVolumeClaimRetentionPolicy.whenDeleted = "Retain" (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 307,
+        msg: 308,
         root: NO_MSG,
         value: NameRef::new(1429, 8),
         func: NameRef::new(1355, 23),
@@ -2532,7 +2542,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetPersistentVolumeClaimRetentionPolicy.whenScaled = "Retain" (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 307,
+        msg: 308,
         root: NO_MSG,
         value: NameRef::new(1429, 8),
         func: NameRef::new(1355, 23),
@@ -2545,7 +2555,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetSpec.replicas = 1 (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 308,
+        msg: 309,
         root: NO_MSG,
         value: NameRef::new(1200, 1),
         func: NameRef::new(1355, 23),
@@ -2558,7 +2568,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetSpec.podManagementPolicy = "OrderedReady" (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 308,
+        msg: 309,
         root: NO_MSG,
         value: NameRef::new(1437, 14),
         func: NameRef::new(1355, 23),
@@ -2571,7 +2581,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetSpec.revisionHistoryLimit = 10 (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 308,
+        msg: 309,
         root: NO_MSG,
         value: NameRef::new(1200, 2),
         func: NameRef::new(1355, 23),
@@ -2584,7 +2594,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetSpec.persistentVolumeClaimRetentionPolicy = {} (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 308,
+        msg: 309,
         root: NO_MSG,
         value: NameRef::new(1223, 2),
         func: NameRef::new(1355, 23),
@@ -2597,7 +2607,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetUpdateStrategy.type = "RollingUpdate" (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 310,
+        msg: 311,
         root: NO_MSG,
         value: NameRef::new(1256, 15),
         func: NameRef::new(1355, 23),
@@ -2610,7 +2620,7 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
     },
     // StatefulSetUpdateStrategy.rollingUpdate = {} [statefulSet.allocateRollingUpdateWhenTypeDefaulted] (SetDefaults_StatefulSet)
     DefaultEntry {
-        msg: 310,
+        msg: 311,
         root: NO_MSG,
         value: NameRef::new(1223, 2),
         func: NameRef::new(1355, 23),
@@ -2628,8 +2638,8 @@ pub static DEFAULTS: [DefaultEntry; 23] = [
 pub static KINDS: [KindEntry; 5] = [
     // ControllerRevision
     KindEntry {
-        msg: 281,
-        list_msg: 282,
+        msg: 282,
+        list_msg: 283,
         group: NameRef::new(1501, 4),
         version: NameRef::new(1505, 2),
         kind: NameRef::new(0, 18),
@@ -2646,8 +2656,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // DaemonSet
     KindEntry {
-        msg: 283,
-        list_msg: 285,
+        msg: 284,
+        list_msg: 286,
         group: NameRef::new(1501, 4),
         version: NameRef::new(1505, 2),
         kind: NameRef::new(61, 9),
@@ -2664,8 +2674,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // Deployment
     KindEntry {
-        msg: 289,
-        list_msg: 291,
+        msg: 290,
+        list_msg: 292,
         group: NameRef::new(1501, 4),
         version: NameRef::new(1505, 2),
         kind: NameRef::new(444, 10),
@@ -2682,8 +2692,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // ReplicaSet
     KindEntry {
-        msg: 295,
-        list_msg: 297,
+        msg: 296,
+        list_msg: 298,
         group: NameRef::new(1501, 4),
         version: NameRef::new(1505, 2),
         kind: NameRef::new(677, 10),
@@ -2700,8 +2710,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // StatefulSet
     KindEntry {
-        msg: 303,
-        list_msg: 305,
+        msg: 304,
+        list_msg: 306,
         group: NameRef::new(1501, 4),
         version: NameRef::new(1505, 2),
         kind: NameRef::new(850, 11),

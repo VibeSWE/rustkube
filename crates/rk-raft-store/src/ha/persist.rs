@@ -1,0 +1,1195 @@
+//! [`WalWriter`]: the HA log over `rk-wal`, and its recovery.
+//!
+//! `rk-wal` is append-only with monotonic record indexes, while a Raft follower must be
+//! able to replace an uncommitted suffix. The HA log therefore decouples the two index
+//! spaces (exactly like etcd's WAL): every [`PersistJob`] is **one** group commit of
+//!
+//! ```text
+//!  [Checkpoint "HM" (index, term)]   snapshot reset marker (log restarts after it)
+//!  [Entry raw]*                      HaEntry bytes; on replay an entry at index i
+//!                                    drops every entry >= i first (overwrite)
+//!  HardState "HS" (term, vote, commit)   always last, so the latest one wins
+//! ```
+//!
+//! Replay rebuilds the log window above the restored snapshot `S`: an entry at or below
+//! `S` (or a reset marker at or below `S`) means everything held so far was superseded,
+//! so the window restarts at `S`; a gap or a marker above `S` is a hard error (the
+//! snapshot it needs is gone). Jobs complete strictly in order on one writer.
+//!
+//! **Installed snapshots** are published *before* their reset marker is written, so a
+//! crash in between leaves the pre-install suffix `S+1..` (possibly of another history)
+//! in the WAL. A snapshot installed from a leader is therefore flagged
+//! ([`crate::ha::snapshot::HaSnapMeta::requires_reset`]) and replay above it ignores every
+//! entry until the marker `(S, T)` of exactly that snapshot; when the marker is missing,
+//! [`Recovered::pending_reset`] makes the replica write it before anything else.
+//!
+//! **Hard-state sidecar:** `(term, vote)` is also published atomically into the snapshot
+//! store at [`HARD_STATE_INDEX`] — *before* the WAL job carrying it is written — whenever
+//! it changes ([`WalWriter::persist_hard_state`]; [`WalWriter::write`] refuses a job whose
+//! `(term, vote)` the sidecar does not hold yet). A `TruncateToPrefix` chain-break
+//! recovery or WAL compaction can drop the WAL record holding the newest hard state; the
+//! sidecar never regresses, so a recovered replica never forgets a vote it granted.
+//!
+//! **Durable log watermark:** the sidecar also holds the job's
+//! [`PersistJob::watermark`] — the log end `(term, index)` the replica made durable —
+//! published *after* the job is durable and *before* the job is reported
+//! ([`WalWriter::persist`], [`WalWriter::sync_watermark`]), so before any `AppendResp` or
+//! leader commit counts it. When `TruncateToPrefix` later drops an acknowledged suffix,
+//! recovery still knows it ([`Recovered::watermark`]): the replica then neither votes for
+//! a candidate behind it nor campaigns until the suffix is re-replicated.
+//!
+//! **Recovered tip:** a crash between a job's WAL commit and its watermark publish
+//! leaves the sidecar below the log replay recovers. Before
+//! [`crate::ha::Replica::open`] returns, [`WalWriter::adopt_recovered_tip`] raises the
+//! watermark to `max(sidecar, recovered log end)` and publishes it durably, so no RPC is
+//! ever answered (a duplicate `Append` acknowledged) on the strength of a log end the
+//! sidecar does not hold.
+//!
+//! **Replay floor of a local snapshot:** a local snapshot at `S` records
+//! [`ReplayBase::min_replay_lsn`], the WAL record index where the log run holding its
+//! own entry `S` starts: every earlier record above `S` belongs to a history that was
+//! overwritten at or below `S` (otherwise `S` itself would not be the current entry), so
+//! replay skips entries and markers below it. A `TruncateToPrefix` that drops a leader
+//! overwrite can therefore never re-attach the pre-overwrite suffix to the snapshot.
+//!
+//! **Durable HA origin:** the sidecar (`"HL"`) also holds the replica's cluster lineage
+//! ([`HardState::lineage_id`], [`crate::ha::lineage`]). It changes only from `0` to its
+//! final value and, like `(term, vote)`, is published *before* the first WAL job carrying
+//! it ([`WalWriter::needs_hard_state`]). Every HA replica with an assigned lineage
+//! therefore has `Sidecar::lineage_id != 0` on disk before its first HA log entry frame:
+//! a crash that tears its first group commit after an entry frame (before the trailing
+//! `"HS"` record) is never mistaken for an un-upgraded pre-HA WAL, while a pre-HA
+//! store never has a sidecar at all.
+//!
+//! **One sidecar format:** `"HL"` is the only sidecar this (first-ever) HA release
+//! writes or reads. No released binary ever wrote another one — the shipped single-node
+//! `rk-raft-store-single` stores never have a sidecar — so any other magic (including
+//! the unreleased pre-lineage `"HV"` / `"HW"` drafts) is [`ErrorKind::CheckpointCorrupt`]
+//! at [`load_hard_state`], before the WAL is opened: a sidecar never decodes into
+//! lineage `0` by accident.
+
+use std::collections::VecDeque;
+use std::ops::ControlFlow;
+
+use bytes::Bytes;
+use rk_wal::{
+    BatchBuf, BlockStore, ChainBreakPolicy, EngineOptions, Geometry, RecordRef, RecoveryReport,
+    WalEngine, WalErrorKind, WalRecordKind,
+};
+
+use crate::checkpoint::CheckpointStore;
+use crate::codec::CodecError;
+use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
+use crate::ha::log::{HaEntry, RaftLog};
+use crate::ha::node::{HardState, LogMark, PersistJob};
+use crate::ha::wire::{Rd, check_crc, put_u64, seal_crc};
+
+const HS_MAGIC: [u8; 2] = *b"HS";
+const MARK_MAGIC: [u8; 2] = *b"HM";
+/// The only sidecar format: `(term, vote, mark_term, mark_index, lineage)` (module docs).
+const SIDE_MAGIC: [u8; 2] = *b"HL";
+
+/// Reserved snapshot-store index of the hard-state sidecar (never a snapshot index:
+/// snapshot listing and pruning skip it).
+pub const HARD_STATE_INDEX: u64 = u64::MAX;
+
+/// One WAL span mapping a WAL record index to the highest Raft log index covered up to
+/// that point. Used to compute the WAL compaction floor permitted by a snapshot at a
+/// given applied Raft index without collapsing the entire recovered WAL into one coarse
+/// span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalSpan {
+    /// Last durable WAL record index covered by this span.
+    pub wal_last: u64,
+    /// Highest Raft log index written in (or referenced by) this span.
+    pub max_raft: u64,
+}
+
+/// WAL floor permitted by a snapshot at `index`: the last `wal_last` of the longest
+/// prefix of `spans` whose `max_raft <= index`.
+#[must_use]
+pub fn wal_spans_floor(spans: &VecDeque<WalSpan>, index: u64) -> u64 {
+    let mut floor = 0;
+    for s in spans {
+        if s.max_raft > index {
+            break;
+        }
+        floor = s.wal_last;
+    }
+    floor
+}
+
+/// Result of one written job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersistDone {
+    /// Job sequence number.
+    pub seq: u64,
+    /// `(index, term)` of the last entry / marker written.
+    pub last: Option<(u64, u64)>,
+    /// First WAL record index of the job (its reset marker, else its first entry).
+    pub wal_first: u64,
+    /// Last WAL record index of the job.
+    pub wal_last: u64,
+    /// Largest Raft index the job wrote (`0` for a hard-state-only job).
+    pub max_raft: u64,
+    /// Index of the job's snapshot reset marker (the WAL log restarts after it).
+    pub reset: Option<u64>,
+    /// Index of the job's first entry.
+    pub first: Option<u64>,
+}
+
+/// Where the log runs of the durable WAL start: `(first_index, wal_lsn)` pairs, strictly
+/// increasing in both, each the record (entry, reset marker or replay reset) that
+/// started an uninterrupted run of appends. A local snapshot at `S` may skip every WAL
+/// record before the start of the run holding `S` ([`ReplayBase::min_replay_lsn`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogRuns {
+    runs: std::collections::VecDeque<(u64, u64)>,
+    /// Last Raft index the durable WAL log holds.
+    last: u64,
+}
+
+impl LogRuns {
+    /// An empty run list over a log ending at `last`.
+    #[must_use]
+    pub fn new(last: u64) -> Self {
+        LogRuns {
+            runs: std::collections::VecDeque::new(),
+            last,
+        }
+    }
+
+    /// The log restarts at `index` (a reset marker or a replayed entry at or below the
+    /// snapshot) written at record `lsn`.
+    pub fn reset(&mut self, index: u64, lsn: u64) {
+        self.runs.clear();
+        self.runs.push_back((index, lsn));
+        self.last = index;
+    }
+
+    /// An entry `index` written at record `lsn` (overwrite semantics).
+    pub fn entry(&mut self, index: u64, lsn: u64) {
+        if index <= self.last {
+            while self.runs.back().is_some_and(|&(f, _)| f >= index) {
+                self.runs.pop_back();
+            }
+            self.runs.push_back((index, lsn));
+        } else if self.runs.is_empty() {
+            self.runs.push_back((index, lsn));
+        }
+        self.last = index;
+    }
+
+    /// Follows one completed job.
+    pub fn job(&mut self, done: &PersistDone) {
+        let mut lsn = done.wal_first;
+        if let Some(r) = done.reset {
+            self.reset(r, lsn);
+            lsn += 1;
+        }
+        if let Some(f) = done.first {
+            self.entry(f, lsn);
+            self.last = done.max_raft.max(f);
+        }
+    }
+
+    /// Replay floor of a snapshot at `index`: the start of the run holding `index`
+    /// (`0`: unknown, replay everything above the WAL floor).
+    #[must_use]
+    pub fn min_replay_lsn(&self, index: u64) -> u64 {
+        self.runs
+            .iter()
+            .rev()
+            .find(|&&(f, _)| f <= index)
+            .map_or(0, |&(_, lsn)| lsn)
+    }
+
+    /// Forgets runs no snapshot at or above `index` can need.
+    pub fn prune(&mut self, index: u64) {
+        while self.runs.get(1).is_some_and(|&(f, _)| f <= index) {
+            self.runs.pop_front();
+        }
+    }
+}
+
+/// Why a job was not written.
+#[derive(Debug)]
+pub enum PersistFailure {
+    /// The ring is full: nothing written; retry after the floor advanced.
+    RingFull,
+    /// Anything else: the replica must stop (bytes may be on media).
+    Fatal(Error),
+}
+
+/// What [`WalWriter::open`] recovered.
+#[derive(Debug)]
+pub struct Recovered {
+    /// Latest durable hard state (the WAL's, raised to the sidecar's `(term, vote)`).
+    pub hard_state: HardState,
+    /// Log window above the snapshot.
+    pub log: RaftLog,
+    /// Last durable WAL record index.
+    pub wal_last: u64,
+    /// The restored snapshot needs a reset marker the WAL does not hold yet.
+    pub pending_reset: Option<(u64, u64)>,
+    /// Durable log watermark from the sidecar (survives a `TruncateToPrefix` that dropped
+    /// acknowledged entries), raised to the recovered log end by
+    /// [`WalWriter::adopt_recovered_tip`].
+    pub watermark: LogMark,
+    /// Log runs of the replayed WAL ([`LogRuns`]).
+    pub runs: LogRuns,
+    /// Per-record / coalesced WAL spans collected during replay so snapshots at an
+    /// earlier committed prefix release WAL segments `<= applied` immediately.
+    pub wal_spans: VecDeque<WalSpan>,
+    /// `true` when replay encountered at least one HA `HardState` record in the WAL.
+    pub saw_hard_state: bool,
+    /// `true` when replay encountered at least one HA-only record (a snapshot reset
+    /// marker or an `"RC"` membership entry) in the WAL.
+    pub saw_ha_only: bool,
+    /// Raw WAL recovery report (`segments`, `corrupt_headers`, `orphan_segments`,
+    /// `tail_stop`, etc.) so callers can distinguish a fresh empty WAL from a damaged
+    /// ring whose surviving prefix is empty.
+    pub recovery: RecoveryReport,
+}
+
+/// Contents of the hard-state sidecar ([`load_hard_state`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sidecar {
+    /// Durable term.
+    pub term: u64,
+    /// Vote granted in [`Self::term`] (`0`: none).
+    pub vote: u64,
+    /// Durable log watermark (see the module docs).
+    pub watermark: LogMark,
+    /// Durable cluster lineage ([`crate::ha::lineage`]; `0`: none — a joining learner
+    /// that has not adopted its leader's yet). Proof of HA origin (module docs).
+    pub lineage_id: u64,
+    /// `true` when a sidecar file was present on disk (as opposed to `NotFound`).
+    pub present: bool,
+}
+
+/// How [`WalWriter::open`] replays above the restored snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayBase {
+    /// The restored snapshot `(index, term)` (`(0, 0)`: genesis).
+    pub at: (u64, u64),
+    /// The snapshot was installed from a leader: entries only count after its marker.
+    pub requires_reset: bool,
+    /// The hard-state sidecar ([`load_hard_state`]; all zero: none).
+    pub sidecar: Sidecar,
+    /// Entries and reset markers in WAL records below this index belong to a history
+    /// the snapshot superseded and are skipped (`0`: none; see the module docs).
+    pub min_replay_lsn: u64,
+}
+
+/// The single HA WAL writer (owned by one thread / one simulated disk).
+#[derive(Debug)]
+pub struct WalWriter<S: BlockStore> {
+    wal: WalEngine<S>,
+    batch: BatchBuf,
+    scratch: Vec<u8>,
+    /// What the sidecar durably holds.
+    sidecar: Sidecar,
+    /// Watermark of the last job written (published by [`Self::sync_watermark`]).
+    written_mark: LogMark,
+}
+
+fn encode_side(side: Sidecar) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(&SIDE_MAGIC);
+    put_u64(&mut out, side.term);
+    put_u64(&mut out, side.vote);
+    put_u64(&mut out, side.watermark.term);
+    put_u64(&mut out, side.watermark.index);
+    put_u64(&mut out, side.lineage_id);
+    seal_crc(&mut out, 0);
+    out
+}
+
+fn decode_side(buf: &[u8]) -> core::result::Result<Sidecar, CodecError> {
+    let mut r = Rd::new(check_crc(buf)?);
+    // `"HL"` only: no released binary wrote any other sidecar (module docs).
+    if r.take(2)? != SIDE_MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let term = r.u64()?;
+    let vote = r.u64()?;
+    let mark_term = r.u64()?;
+    let mark_index = r.u64()?;
+    let lineage_id = r.u64()?;
+    r.finish()?;
+    Ok(Sidecar {
+        term,
+        vote,
+        watermark: LogMark::at(mark_index, mark_term),
+        lineage_id,
+        present: true,
+    })
+}
+
+/// How many leading jobs of a writer queue a later queued snapshot reset marker
+/// supersedes: a job cut before [`crate::ha::node::RaftNode::rebase_on_snapshot`] never
+/// counts on replay, so the writer drops it instead of letting it sit (e.g. blocked on a
+/// full ring) ahead of the marker. Its deferred replies already wait for the marker job.
+pub fn superseded_jobs<'a>(queue: impl IntoIterator<Item = &'a PersistJob>) -> usize {
+    queue
+        .into_iter()
+        .enumerate()
+        .filter(|(_, j)| j.reset.is_some())
+        .last()
+        .map_or(0, |(at, _)| at)
+}
+
+/// Reads the hard-state sidecar (all zero when none was ever written). Any read or
+/// decode failure is fatal: a replica that cannot prove which vote it granted (or which
+/// log it acknowledged) must not start.
+pub fn load_hard_state(ckpts: &mut dyn CheckpointStore) -> Result<Sidecar> {
+    match ckpts.read(HARD_STATE_INDEX, 64) {
+        Ok(buf) => decode_side(&buf)
+            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode hard-state sidecar", e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Sidecar::default()),
+        Err(e) => Err(io_err("read hard-state sidecar", e)),
+    }
+}
+
+/// Raises the WAL's hard state to the sidecar's `(term, vote)` (never lowers anything)
+/// and takes the sidecar's lineage (WAL `"HS"` records never carry one).
+fn merge_sidecar(hs: HardState, side: Sidecar) -> Result<HardState> {
+    let hs = HardState {
+        lineage_id: if side.lineage_id != 0 {
+            side.lineage_id
+        } else {
+            hs.lineage_id
+        },
+        ..hs
+    };
+    let (term, vote) = (side.term, side.vote);
+    if term > hs.term {
+        return Ok(HardState { term, vote, ..hs });
+    }
+    if term < hs.term || vote == 0 || vote == hs.vote {
+        return Ok(hs);
+    }
+    if hs.vote == 0 {
+        return Ok(HardState { vote, ..hs });
+    }
+    Err(err(
+        ErrorKind::Replay,
+        "hard-state sidecar and WAL disagree on the vote of one term",
+    ))
+}
+
+fn encode_hs(hs: HardState, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(&HS_MAGIC);
+    put_u64(out, hs.term);
+    put_u64(out, hs.vote);
+    put_u64(out, hs.commit);
+    seal_crc(out, 0);
+}
+
+fn decode_hs(buf: &[u8]) -> core::result::Result<HardState, CodecError> {
+    let mut r = Rd::new(check_crc(buf)?);
+    if r.take(2)? != HS_MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let hs = HardState {
+        term: r.u64()?,
+        vote: r.u64()?,
+        commit: r.u64()?,
+        lineage_id: 0,
+    };
+    r.finish()?;
+    Ok(hs)
+}
+
+fn encode_mark(index: u64, term: u64, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(&MARK_MAGIC);
+    put_u64(out, index);
+    put_u64(out, term);
+    seal_crc(out, 0);
+}
+
+fn decode_mark(buf: &[u8]) -> core::result::Result<(u64, u64), CodecError> {
+    let mut r = Rd::new(check_crc(buf)?);
+    if r.take(2)? != MARK_MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let v = (r.u64()?, r.u64()?);
+    r.finish()?;
+    Ok(v)
+}
+
+struct ReplayState {
+    log: RaftLog,
+    hs: HardState,
+    base: (u64, u64),
+    /// Entries are ignored until the reset marker of `base` (installed snapshot).
+    await_marker: bool,
+    /// Entries / markers in records below it are skipped ([`ReplayBase::min_replay_lsn`]).
+    min_replay_lsn: u64,
+    runs: LogRuns,
+    wal_spans: VecDeque<WalSpan>,
+    failure: Option<Error>,
+    last_wal: u64,
+    saw_hard_state: bool,
+    saw_ha_only: bool,
+}
+
+impl ReplayState {
+    /// Appends or coalesces a span whose `max_raft` does not overwrite earlier entries.
+    fn record_span(&mut self, wal_lsn: u64, max_raft: u64) {
+        if let Some(last) = self.wal_spans.back_mut() {
+            if max_raft <= last.max_raft {
+                last.wal_last = wal_lsn;
+                return;
+            }
+        }
+        self.wal_spans.push_back(WalSpan {
+            wal_last: wal_lsn,
+            max_raft,
+        });
+    }
+
+    /// Records a span for an entry (or reset) at `index` with WAL overwrite semantics:
+    /// every earlier span with `max_raft >= index` was superseded by this record, so a
+    /// snapshot covering `index` can release everything up to `wal_lsn`.
+    fn overwrite_span(&mut self, wal_lsn: u64, index: u64) {
+        while self.wal_spans.back().is_some_and(|s| s.max_raft >= index) {
+            self.wal_spans.pop_back();
+        }
+        self.wal_spans.push_back(WalSpan {
+            wal_last: wal_lsn,
+            max_raft: index,
+        });
+    }
+
+    fn record(&mut self, rec: RecordRef<'_>) -> Result<()> {
+        self.last_wal = rec.index;
+        let corrupt = |e| codec_err(ErrorKind::EntryCorrupt, "decode HA WAL record", e);
+        let superseded = rec.index < self.min_replay_lsn;
+        match rec.kind {
+            WalRecordKind::HardState => {
+                self.hs = decode_hs(rec.data).map_err(corrupt)?;
+                self.saw_hard_state = true;
+                self.record_span(rec.index, self.hs.commit);
+            }
+            WalRecordKind::Checkpoint => {
+                let mark = decode_mark(rec.data).map_err(corrupt)?;
+                self.saw_ha_only = true;
+                if superseded {
+                    self.record_span(rec.index, self.base.0);
+                    return Ok(());
+                }
+                if self.await_marker {
+                    // Everything before the marker of the installed snapshot is the
+                    // superseded pre-install log (another history above `base`).
+                    if mark == self.base {
+                        self.await_marker = false;
+                        self.runs.reset(self.base.0, rec.index);
+                    }
+                    self.overwrite_span(rec.index, self.base.0);
+                    return Ok(());
+                }
+                if mark.0 > self.base.0 {
+                    return Err(err(
+                        ErrorKind::Replay,
+                        "snapshot reset marker above the restored snapshot",
+                    ));
+                }
+                self.log.reset(self.base.0, self.base.1);
+                self.runs.reset(self.base.0, rec.index);
+                self.overwrite_span(rec.index, self.base.0);
+            }
+            WalRecordKind::Entry => {
+                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt)?;
+                if e.raw.get(..2) == Some(b"RC".as_slice()) {
+                    self.saw_ha_only = true;
+                }
+                if self.await_marker || superseded {
+                    self.record_span(rec.index, self.base.0);
+                    return Ok(());
+                }
+                if e.index <= self.base.0 {
+                    self.log.reset(self.base.0, self.base.1);
+                    self.runs.reset(self.base.0, rec.index);
+                    self.overwrite_span(rec.index, self.base.0);
+                } else if e.index <= self.log.last_index() + 1 {
+                    let e_index = e.index;
+                    self.runs.entry(e_index, rec.index);
+                    self.log.truncate_from(e_index);
+                    self.log.push(e);
+                    self.overwrite_span(rec.index, e_index);
+                } else {
+                    return Err(err(ErrorKind::Replay, "gap in the HA log"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read-only `BlockStore` adapter used to inspect a WAL before committing to a mutating
+/// open (`prepare_for_writes` and `write_durable` are no-ops, leaving media untouched).
+struct ReadOnlyProbe<'a, S>(&'a mut S);
+
+impl<S: BlockStore> BlockStore for ReadOnlyProbe<'_, S> {
+    fn geometry(&self) -> Geometry {
+        self.0.geometry()
+    }
+
+    fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+        self.0.read_at(slot, offset, buf)
+    }
+
+    fn write_durable(&mut self, _slot: u32, _offset: u64, _data: &[u8]) -> rk_wal::Result<()> {
+        Ok(())
+    }
+
+    fn prepare_for_writes(&mut self) -> rk_wal::Result<()> {
+        Ok(())
+    }
+}
+
+impl<S: BlockStore> WalWriter<S> {
+    /// Validates `geo` and returns `(max_record_len, ring_bytes)` without touching media,
+    /// so [`crate::ha::Replica::open`] can reject out-of-range WAL limits before any
+    /// destructive recovery or scrubbing.
+    pub fn limits_for_geometry(geo: Geometry) -> Result<(u64, u64)> {
+        let g = geo.validate().map_err(|e| wal_err("open HA WAL", e))?;
+        let max_record = rk_wal::frame::max_single_record_len(g.segment_len);
+        let ring = u64::from(g.slots)
+            .saturating_mul(g.segment_len.saturating_sub(rk_wal::frame::BLOCK_U64));
+        Ok((max_record, ring))
+    }
+
+    /// Inspects `store` read-only (never invoking `prepare_for_writes` or writing/scrubbing
+    /// any block) and replays the HA log above `base`. Used to reject invalid upgrades
+    /// before mutating any WAL segment on disk.
+    pub fn probe_read_only(
+        store: &mut S,
+        floor: u64,
+        chain_break: ChainBreakPolicy,
+        base: ReplayBase,
+    ) -> Result<Recovered> {
+        let (_, rec) = WalWriter::open(ReadOnlyProbe(store), floor, chain_break, base)?;
+        Ok(rec)
+    }
+
+    /// Opens `rk-wal` at `floor` (the restored snapshot's WAL floor) and replays the HA
+    /// log above the snapshot `base.at = (index, term)`.
+    pub fn open(
+        store: S,
+        floor: u64,
+        chain_break: ChainBreakPolicy,
+        base: ReplayBase,
+    ) -> Result<(Self, Recovered)> {
+        let ReplayBase {
+            at: base,
+            requires_reset,
+            sidecar,
+            min_replay_lsn,
+        } = base;
+        let opts = EngineOptions {
+            chain_break,
+            compacted_index: floor,
+        };
+        let mut wal = WalEngine::open(store, opts).map_err(|e| wal_err("open HA WAL", e))?;
+        let mut st = ReplayState {
+            log: RaftLog::new(base.0, base.1),
+            hs: HardState::default(),
+            base,
+            await_marker: requires_reset,
+            min_replay_lsn,
+            runs: LogRuns::new(base.0),
+            wal_spans: VecDeque::new(),
+            failure: None,
+            last_wal: wal.durable_index(),
+            saw_hard_state: false,
+            saw_ha_only: false,
+        };
+        let from = wal.first_index().max(floor + 1);
+        if from <= wal.durable_index() {
+            wal.replay(from, u64::MAX, |rec| match st.record(rec) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    st.failure = Some(e);
+                    ControlFlow::Break(())
+                }
+            })
+            .map_err(|e| wal_err("replay HA WAL", e))?;
+        }
+        if let Some(e) = st.failure {
+            return Err(e);
+        }
+        let rec = Recovered {
+            hard_state: merge_sidecar(st.hs, sidecar)?,
+            log: st.log,
+            wal_last: wal.durable_index(),
+            pending_reset: st.await_marker.then_some(base),
+            watermark: sidecar.watermark,
+            runs: st.runs,
+            wal_spans: st.wal_spans,
+            saw_hard_state: st.saw_hard_state,
+            saw_ha_only: st.saw_ha_only,
+            recovery: *wal.recovery(),
+        };
+        let w = WalWriter {
+            wal,
+            batch: BatchBuf::new(),
+            scratch: Vec::new(),
+            sidecar,
+            written_mark: sidecar.watermark,
+        };
+        Ok((w, rec))
+    }
+
+    /// Raises the durable watermark to the recovered log end (`rec.log`) and publishes it
+    /// before the replica answers anything
+    /// (see the module docs). A failure is fatal: the replica must not start.
+    pub fn adopt_recovered_tip(
+        &mut self,
+        rec: &mut Recovered,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> Result<()> {
+        let tip = LogMark::at(rec.log.last_index(), rec.log.last_term());
+        let mark = self.sidecar.watermark.max(tip);
+        rec.watermark = mark;
+        if mark == self.sidecar.watermark {
+            return Ok(());
+        }
+        let side = Sidecar {
+            watermark: mark,
+            present: true,
+            ..self.sidecar
+        };
+        self.written_mark = mark;
+        match self.publish_side(side, ckpts) {
+            Ok(()) => Ok(()),
+            Err(PersistFailure::Fatal(e)) => Err(e),
+            Err(PersistFailure::RingFull) => Err(err(ErrorKind::Replay, "sidecar ring full")),
+        }
+    }
+
+    /// Largest record `rk-wal` accepts.
+    #[must_use]
+    pub fn max_record_len(&self) -> u64 {
+        self.wal.max_record_len()
+    }
+
+    /// The engine (inspection / tests).
+    #[must_use]
+    pub fn wal(&self) -> &WalEngine<S> {
+        &self.wal
+    }
+
+    /// Payload bytes of the WAL ring (`slots * (segment_len - header)`).
+    #[must_use]
+    pub fn ring_bytes(&self) -> u64 {
+        let g = self.wal.geometry();
+        u64::from(g.slots).saturating_mul(g.segment_len.saturating_sub(4096))
+    }
+
+    /// `true` when `job` changes `(term, vote)` or assigns a lineage the sidecar does not
+    /// hold yet: [`Self::persist_hard_state`] must run (against the replica's snapshot
+    /// store) before [`Self::write`]. A job without a lineage never clears one.
+    #[must_use]
+    pub fn needs_hard_state(&self, job: &PersistJob) -> bool {
+        let hs = job.hard_state;
+        (hs.term, hs.vote) != (self.sidecar.term, self.sidecar.vote)
+            || (hs.lineage_id != 0 && hs.lineage_id != self.sidecar.lineage_id)
+    }
+
+    /// The sidecar as this writer last published it.
+    #[must_use]
+    pub fn sidecar(&self) -> Sidecar {
+        self.sidecar
+    }
+
+    fn publish_side(
+        &mut self,
+        side: Sidecar,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<(), PersistFailure> {
+        ckpts
+            .publish(HARD_STATE_INDEX, &encode_side(side))
+            .map_err(|e| PersistFailure::Fatal(io_err("publish hard-state sidecar", e)))?;
+        self.sidecar = side;
+        Ok(())
+    }
+
+    /// Durably publishes `job`'s `(term, vote)` into the sidecar of `ckpts` (a no-op when
+    /// it already holds them). A failure is fatal: the vote may not leave.
+    pub fn persist_hard_state(
+        &mut self,
+        job: &PersistJob,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<(), PersistFailure> {
+        if !self.needs_hard_state(job) {
+            return Ok(());
+        }
+        // Only a watermark of jobs already durable is ever published.
+        let lineage_id = match job.hard_state.lineage_id {
+            0 => self.sidecar.lineage_id,
+            l => l,
+        };
+        let side = Sidecar {
+            term: job.hard_state.term,
+            vote: job.hard_state.vote,
+            watermark: self.written_mark,
+            lineage_id,
+            present: true,
+        };
+        self.publish_side(side, ckpts)
+    }
+
+    /// Publishes the watermark of the last written job into the sidecar (a no-op when it
+    /// already holds it). Must run after [`Self::write`] and before the job is reported
+    /// to the replica; one call may cover several consecutive jobs. A failure is fatal.
+    pub fn sync_watermark(
+        &mut self,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<(), PersistFailure> {
+        if self.written_mark == self.sidecar.watermark {
+            return Ok(());
+        }
+        let side = Sidecar {
+            watermark: self.written_mark,
+            present: true,
+            ..self.sidecar
+        };
+        self.publish_side(side, ckpts)
+    }
+
+    /// The whole durable protocol of one job: hard-state sidecar (if `(term, vote)`
+    /// changed) → WAL group commit → watermark sidecar. Report the result to the replica
+    /// only after this returns.
+    pub fn persist(
+        &mut self,
+        job: &PersistJob,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<PersistDone, PersistFailure> {
+        self.persist_hard_state(job, ckpts)?;
+        let done = self.write(job)?;
+        self.sync_watermark(ckpts)?;
+        Ok(done)
+    }
+
+    /// Writes one job in one group commit. Refuses (fatally) a job whose `(term, vote)`
+    /// the sidecar does not hold yet ([`Self::persist_hard_state`] first). Its watermark
+    /// is published by the next [`Self::sync_watermark`].
+    pub fn write(&mut self, job: &PersistJob) -> core::result::Result<PersistDone, PersistFailure> {
+        if self.needs_hard_state(job) {
+            return Err(PersistFailure::Fatal(err(
+                ErrorKind::InvalidConfig,
+                "hard-state sidecar not persisted before its WAL job",
+            )));
+        }
+        self.batch.clear();
+        let too_large =
+            || PersistFailure::Fatal(err(ErrorKind::EntryCorrupt, "HA record over the WAL limit"));
+        if let Some((i, t)) = job.reset {
+            encode_mark(i, t, &mut self.scratch);
+            if !self.batch.push(WalRecordKind::Checkpoint, &self.scratch) {
+                return Err(too_large());
+            }
+        }
+        for e in &job.entries {
+            if !self.batch.push(WalRecordKind::Entry, &e.raw) {
+                return Err(too_large());
+            }
+        }
+        encode_hs(job.hard_state, &mut self.scratch);
+        if !self.batch.push(WalRecordKind::HardState, &self.scratch) {
+            return Err(too_large());
+        }
+        match self.wal.commit(&self.batch) {
+            Ok(info) => {
+                self.written_mark = job.watermark;
+                Ok(PersistDone {
+                    seq: job.seq,
+                    last: job.last(),
+                    wal_first: info.first_index,
+                    wal_last: info.last_index,
+                    reset: job.reset.map(|r| r.0),
+                    first: job.entries.first().map(|e| e.index),
+                    max_raft: job
+                        .entries
+                        .iter()
+                        .map(|e| e.index)
+                        .chain(job.reset.map(|r| r.0))
+                        .max()
+                        .unwrap_or(0),
+                })
+            }
+            Err(e) if e.kind() == WalErrorKind::RingFull && !self.wal.is_poisoned() => {
+                Err(PersistFailure::RingFull)
+            }
+            Err(e) => Err(PersistFailure::Fatal(wal_err("write HA job", e))),
+        }
+    }
+
+    /// Lets `rk-wal` recycle records up to `floor` (clamped to the durable index).
+    pub fn advance_floor(&mut self, floor: u64) -> Result<()> {
+        let floor = floor.min(self.wal.durable_index());
+        if floor <= self.wal.compacted_index() {
+            return Ok(());
+        }
+        self.wal
+            .advance_compacted_index(floor)
+            .map_err(|e| wal_err("advance HA WAL floor", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use rk_wal::{Geometry, MemStore};
+
+    use super::*;
+    use crate::checkpoint::MemCheckpointStore;
+    use crate::codec::EntryKind;
+
+    fn noop(term: u64, index: u64) -> HaEntry {
+        HaEntry::store(term, index, EntryKind::Noop).unwrap()
+    }
+
+    fn job(seq: u64, reset: Option<(u64, u64)>, entries: Vec<HaEntry>, term: u64) -> PersistJob {
+        PersistJob {
+            seq,
+            reset,
+            entries,
+            hard_state: HardState {
+                term,
+                vote: 1,
+                commit: 0,
+                lineage_id: 0,
+            },
+            watermark: LogMark::default(),
+        }
+    }
+
+    #[test]
+    fn replay_applies_overwrite_semantics_and_reset_markers() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        {
+            let (mut w, rec) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            assert_eq!(rec.log.last_index(), 0);
+            write(
+                &mut w,
+                &mut side,
+                &job(1, None, (1..=5).map(|i| noop(1, i)).collect(), 1),
+            );
+            // A new leader overwrote 4..: entries 4, 5 of term 1 are superseded.
+            write(&mut w, &mut side, &job(2, None, vec![noop(2, 4)], 2));
+        }
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+        assert_eq!(rec.log.last_index(), 4);
+        assert_eq!(rec.log.term(4), Some(2));
+        assert_eq!(rec.hard_state.term, 2);
+        {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            // Snapshot at 10 installed: the old window is stale.
+            write(
+                &mut w,
+                &mut side,
+                &job(1, Some((10, 3)), vec![noop(3, 11)], 3),
+            );
+        }
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(10, 3)).unwrap();
+        assert_eq!((rec.log.first_index(), rec.log.last_index()), (11, 11));
+        // Without the snapshot the marker is unrecoverable.
+        assert!(WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).is_err());
+    }
+
+    fn at(index: u64, term: u64) -> ReplayBase {
+        ReplayBase {
+            at: (index, term),
+            ..ReplayBase::default()
+        }
+    }
+
+    fn write(w: &mut WalWriter<&mut MemStore>, side: &mut MemCheckpointStore, j: &PersistJob) {
+        assert!(matches!(w.write(j), Err(PersistFailure::Fatal(_))) == w.needs_hard_state(j));
+        w.persist(j, side).unwrap();
+    }
+
+    /// A well-formed, CRC-sealed sidecar with `magic` and `fields` (test fixture for the
+    /// unreleased pre-lineage drafts).
+    fn sealed_sidecar(magic: [u8; 2], fields: &[u64]) -> Vec<u8> {
+        let mut out = magic.to_vec();
+        for v in fields {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let crc = rk_wal::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// R16: only `"HL"` decodes. The unreleased pre-lineage `"HV"` / `"HW"` drafts — and
+    /// an `"HL"` frame of the wrong length — are `CheckpointCorrupt`, never lineage `0`.
+    #[test]
+    fn only_hl_sidecars_decode() {
+        let mut side = MemCheckpointStore::default();
+        for bad in [
+            sealed_sidecar(*b"HV", &[4, 2]),
+            sealed_sidecar(*b"HW", &[4, 2, 1, 3]),
+            sealed_sidecar(*b"HL", &[4, 2, 1, 3]),
+            sealed_sidecar(*b"HL", &[4, 2, 1, 3, 9, 9]),
+        ] {
+            side.publish(HARD_STATE_INDEX, &bad).unwrap();
+            let e = load_hard_state(&mut side).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt);
+        }
+        side.publish(HARD_STATE_INDEX, &sealed_sidecar(*b"HL", &[4, 2, 1, 3, 9]))
+            .unwrap();
+        let sc = load_hard_state(&mut side).unwrap();
+        assert_eq!(
+            (sc.term, sc.vote, sc.watermark, sc.lineage_id, sc.present),
+            (4, 2, LogMark::at(3, 1), 9, true)
+        );
+    }
+
+    #[test]
+    fn sidecar_watermark_follows_durable_jobs() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        // A lineage-free `"HL"` sidecar (joining learner) holding only `(term, vote)`.
+        side.publish(HARD_STATE_INDEX, &sealed_sidecar(*b"HL", &[4, 2, 0, 0, 0]))
+            .unwrap();
+        let sc = load_hard_state(&mut side).unwrap();
+        assert_eq!((sc.term, sc.vote, sc.watermark), (4, 2, LogMark::default()));
+
+        let base = ReplayBase {
+            sidecar: sc,
+            ..ReplayBase::default()
+        };
+        let (mut w, _) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
+        let mut j = job(1, None, (1..=3).map(|i| noop(4, i)).collect(), 4);
+        j.hard_state.vote = 2;
+        j.watermark = LogMark::at(3, 4);
+        // The watermark is never published ahead of the WAL write.
+        w.persist_hard_state(&j, &mut side).unwrap();
+        assert_eq!(
+            load_hard_state(&mut side).unwrap().watermark,
+            LogMark::default()
+        );
+        w.persist(&j, &mut side).unwrap();
+        let sc = load_hard_state(&mut side).unwrap();
+        assert_eq!((sc.term, sc.vote, sc.watermark), (4, 2, LogMark::at(3, 4)));
+        drop(w);
+        let base = ReplayBase {
+            sidecar: sc,
+            ..ReplayBase::default()
+        };
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
+        assert_eq!(rec.watermark, LogMark::at(3, 4));
+    }
+
+    #[test]
+    fn installed_snapshot_replays_only_entries_after_its_own_marker() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            // A divergent (term 1) suffix 1..=12 before a snapshot (10, 3) was installed...
+            write(
+                &mut w,
+                &mut side,
+                &job(1, None, (1..=12).map(|i| noop(1, i)).collect(), 1),
+            );
+        }
+        // ...and the replica crashed after publishing it, before its marker was written.
+        let installed = ReplayBase {
+            at: (10, 3),
+            requires_reset: true,
+            sidecar: load_hard_state(&mut side).unwrap(),
+            min_replay_lsn: 0,
+        };
+        let (mut w, rec) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, installed).unwrap();
+        assert_eq!(
+            (rec.log.last_index(), rec.log.len()),
+            (10, 0),
+            "pre-install 11, 12 ignored"
+        );
+        assert_eq!(rec.pending_reset, Some((10, 3)));
+        // The marker is written first on the next job; entries after it replay.
+        write(
+            &mut w,
+            &mut side,
+            &job(1, Some((10, 3)), vec![noop(3, 11)], 3),
+        );
+        drop(w);
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, installed).unwrap();
+        assert_eq!((rec.log.last_index(), rec.log.term(11)), (11, Some(3)));
+        assert_eq!(rec.pending_reset, None);
+        let sc = load_hard_state(&mut side).unwrap();
+        assert_eq!((rec.hard_state.term, sc.term, sc.vote), (3, 3, 1));
+    }
+
+    /// P1-3 (R3): records below a local snapshot's replay floor never replay above it,
+    /// even when a `TruncateToPrefix` dropped the overwrite that superseded them.
+    #[test]
+    fn min_replay_lsn_skips_a_superseded_run_whose_overwrite_was_lost() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        let mut runs = LogRuns::new(0);
+        let d1 = {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            w.persist(
+                &job(1, None, (1..=12).map(|i| noop(1, i)).collect(), 1),
+                &mut side,
+            )
+            .unwrap()
+        };
+        runs.job(&d1);
+        assert_eq!((d1.wal_first, d1.first, d1.reset), (1, Some(1), None));
+        assert_eq!(runs.min_replay_lsn(10), 1);
+        // The device as it is before the overwrite: what a `TruncateToPrefix` that drops
+        // the overwrite job recovers.
+        let mut lost = mem.clone();
+        // Term 2 overwrites 6..: a new run starts at the overwrite record.
+        let d2 = {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            w.persist(
+                &job(2, None, (6..=11).map(|i| noop(2, i)).collect(), 2),
+                &mut side,
+            )
+            .unwrap()
+        };
+        runs.job(&d2);
+        assert_eq!(d2.wal_first, d1.wal_last + 1);
+        assert_eq!(runs.min_replay_lsn(5), 1, "5 is still in the term-1 run");
+        assert_eq!(runs.min_replay_lsn(10), d2.wal_first);
+        // A local snapshot (10, 2) records the start of the run holding 10.
+        let snap = ReplayBase {
+            at: (10, 2),
+            min_replay_lsn: runs.min_replay_lsn(10),
+            ..ReplayBase::default()
+        };
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, snap).unwrap();
+        assert_eq!((rec.log.last_index(), rec.log.term(11)), (11, Some(2)));
+        let (_, rec) = WalWriter::open(&mut lost, 0, ChainBreakPolicy::Refuse, snap).unwrap();
+        assert_eq!(
+            (rec.log.last_index(), rec.log.last_term()),
+            (10, 2),
+            "the term-1 suffix 11..=12 was re-attached to the term-2 snapshot"
+        );
+        // Without the replay floor it would be.
+        let (_, rec) = WalWriter::open(&mut lost, 0, ChainBreakPolicy::Refuse, at(10, 2)).unwrap();
+        assert_eq!((rec.log.last_index(), rec.log.term(12)), (12, Some(1)));
+    }
+
+    /// P1-2 (R3): a WAL commit whose watermark publish was lost is raised to the
+    /// recovered log end, durably, by `adopt_recovered_tip`.
+    #[test]
+    fn recovered_tip_is_published_before_open_returns() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            let mut j = job(1, None, (1..=10).map(|i| noop(1, i)).collect(), 1);
+            j.watermark = LogMark::at(10, 1);
+            w.persist(&j, &mut side).unwrap();
+            let mut j = job(2, None, vec![noop(1, 11)], 1);
+            j.watermark = LogMark::at(11, 1);
+            // WAL commit only: the crash hits before the watermark publish.
+            w.write(&j).unwrap();
+        }
+        let sc = load_hard_state(&mut side).unwrap();
+        assert_eq!(sc.watermark, LogMark::at(10, 1));
+        let base = ReplayBase {
+            sidecar: sc,
+            ..ReplayBase::default()
+        };
+        let (mut w, mut rec) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
+        w.adopt_recovered_tip(&mut rec, &mut side).unwrap();
+        assert_eq!(rec.watermark, LogMark::at(11, 1));
+        assert_eq!(
+            load_hard_state(&mut side).unwrap().watermark,
+            LogMark::at(11, 1)
+        );
+        assert_eq!(w.sidecar().watermark, LogMark::at(11, 1));
+    }
+
+    /// R14 P1-2: a lineage-carrying job publishes the lineage in the sidecar before its
+    /// WAL frames, and a later lineage-free job never clears it.
+    #[test]
+    fn lineage_reaches_the_sidecar_before_the_wal_and_never_regresses() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        let (mut w, _) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+        let mut j = job(1, None, vec![noop(1, 1)], 1);
+        j.hard_state.lineage_id = 0xAB;
+        assert!(w.needs_hard_state(&j));
+        assert!(matches!(w.write(&j), Err(PersistFailure::Fatal(_))));
+        w.persist_hard_state(&j, &mut side).unwrap();
+        assert_eq!(load_hard_state(&mut side).unwrap().lineage_id, 0xAB);
+        w.write(&j).unwrap();
+        let j2 = job(2, None, vec![noop(1, 2)], 1);
+        assert!(
+            !w.needs_hard_state(&j2),
+            "a lineage-free job rewrites the sidecar"
+        );
+        w.persist(&j2, &mut side).unwrap();
+        assert_eq!(load_hard_state(&mut side).unwrap().lineage_id, 0xAB);
+        drop(w);
+        let base = ReplayBase {
+            sidecar: load_hard_state(&mut side).unwrap(),
+            ..ReplayBase::default()
+        };
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
+        assert_eq!(rec.hard_state.lineage_id, 0xAB);
+    }
+
+    /// P1-7 (R3): jobs queued ahead of a snapshot reset marker are dropped, never written.
+    #[test]
+    fn a_queued_reset_marker_supersedes_the_jobs_ahead_of_it() {
+        let q = [
+            job(1, None, vec![noop(1, 1)], 1),
+            job(2, None, vec![noop(1, 2)], 1),
+            job(3, Some((50, 1)), vec![], 1),
+            job(4, None, vec![noop(1, 51)], 1),
+        ];
+        assert_eq!(superseded_jobs(q.iter()), 2);
+        assert_eq!(superseded_jobs(q[..2].iter()), 0);
+        assert_eq!(superseded_jobs(q[2..].iter()), 0);
+        let two = [q[2].clone(), q[3].clone(), job(5, Some((60, 1)), vec![], 1)];
+        assert_eq!(superseded_jobs(two.iter()), 2, "the newest marker wins");
+    }
+}

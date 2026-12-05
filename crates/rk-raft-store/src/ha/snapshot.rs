@@ -1,0 +1,1106 @@
+//! HA snapshots: the zstd-compressed, checksummed envelope around a single-voter
+//! checkpoint, used both as the crash-recovery checkpoint and as the
+//! `InstallSnapshot` payload.
+//!
+//! ```text
+//!  "RKHS" | v1 u16 | flags u16 | cluster u64 | index u64 | term u64 | wal_floor u64
+//!  | [min_replay_lsn u64]                                         (flag bit 1 only)
+//!  | [lineage_id u64]                                             (flag bit 2 only)
+//!  | raw_len u64 | z_len u64 | membership | payload_crc32c u32 | header_crc32c u32
+//!  | zstd(encode_checkpoint(..))                                   (z_len bytes)
+//! ```
+//!
+//! Integrity is layered: per-chunk frame CRC32C on the wire, CRC32C of the whole blob
+//! after reassembly, header + payload CRC32C here, and the inner checkpoint's own
+//! CRC32C plus full structural verification ([`decode_checkpoint`]). Decompression is
+//! bounded by the declared `raw_len`, itself bounded by the caller's limit (no
+//! decompression bomb).
+//!
+//! `wal_floor` is the `rk-wal` record index this snapshot allows the WAL to recycle up
+//! to (every record at or below it only holds entries the snapshot covers). Recovery
+//! reopens the WAL with the floor of the **newest verified** snapshot only: an obsolete
+//! snapshot whose removal failed never pulls the floor below what the WAL recycled.
+//! Flag bit 0 ([`HaSnapMeta::requires_reset`]) marks a snapshot installed from a leader
+//! whose WAL suffix only counts after its reset marker (see [`crate::ha::persist`]).
+//! Flag bit 1 ([`HaSnapMeta::min_replay_lsn`], local snapshots only) carries the WAL
+//! record index below which replay skips entries: the start of the log run holding the
+//! snapshot's own last entry, so a pre-overwrite suffix whose overwrite a
+//! `TruncateToPrefix` dropped is never re-attached. Envelopes without it (every snapshot
+//! of earlier releases) decode with `0`.
+//! Flag bit 2 ([`HaSnapMeta::lineage_id`], local files *and* the wire) carries the
+//! producing replica's nonzero cluster lineage ([`crate::ha::lineage`]): recovery restores
+//! it, and a receiver whose own nonzero lineage differs refuses the snapshot. It is
+//! **mandatory** on every authoritative HA snapshot and every wire snapshot: no released
+//! binary ever wrote an HA snapshot without one (the shipped single-node store only
+//! writes raw `RKCK` checkpoints), so a lineage-free authoritative file is never
+//! published ([`publish_blob`]) and fails the open closed ([`load_snapshots`],
+//! [`ErrorKind::CheckpointCorrupt`], every file left in place), and a lineage-free wire
+//! snapshot is never streamed ([`wire_blob`]) nor installed
+//! ([`crate::ha::Replica`]) — an established voter never boots or installs at lineage `0`.
+//! Flag bit 3 ([`HaSnapMeta::authoritative_membership`], local snapshots only) proves
+//! that the snapshot carries authoritative HA membership: set on every HA snapshot
+//! published locally and on every snapshot installed from a peer. A snapshot without this
+//! bit is only accepted when upgrading an empty-membership single-node checkpoint with
+//! `initial_voters == [self.id]` (see [`crate::ha::Replica`]); any uncertified snapshot
+//! carrying non-empty membership fails closed on open. Only an authoritative snapshot
+//! with at least one voter has a wire form ([`wire_blob`]), which strips local-only bits;
+//! a peer snapshot carrying any local-only membership bit is refused
+//! ([`carries_local_membership_flags`]).
+//!
+//! **Fail closed:** a snapshot over the raw / file size limits is never published (the
+//! WAL floor never advances on it); at recovery only a genuine decode failure (magic,
+//! CRC, structure) removes a file — an I/O error, an oversize file or a foreign cluster
+//! stops the open instead, leaving every file in place. Once a publish succeeded, a
+//! failure to list or prune older snapshots never turns it into a failed snapshot.
+//! [`SnapshotTask::run`] only runs against the snapshot store its replica is bound to,
+//! and only that replica accepts the resulting (opaque) [`SnapshotRun`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use rk_mvcc_cacher::Snapshot;
+use rk_store_api::Revision;
+
+use crate::checkpoint::{
+    CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, decode_checkpoint,
+    encode_checkpoint,
+};
+use crate::codec::CodecError;
+use crate::error::{ErrorKind, Result, codec_err, err, io_err};
+use crate::ha::conf::Membership;
+use crate::ha::persist::HARD_STATE_INDEX;
+use crate::ha::wire::{Rd, put_u32, put_u64};
+
+/// Envelope magic.
+pub const SNAPSHOT_MAGIC: [u8; 4] = *b"RKHS";
+/// Envelope version.
+pub const SNAPSHOT_VERSION: u16 = 1;
+/// Flag bit: [`HaSnapMeta::requires_reset`].
+const FLAG_REQUIRES_RESET: u16 = 1;
+/// Flag bit: a [`HaSnapMeta::min_replay_lsn`] field follows `wal_floor`.
+const FLAG_MIN_REPLAY: u16 = 2;
+/// Flag bit: a nonzero [`HaSnapMeta::lineage_id`] field follows (local and wire).
+const FLAG_LINEAGE: u16 = 4;
+/// Flag bit: [`HaSnapMeta::authoritative_membership`] (local only, never on the wire).
+const FLAG_AUTHORITATIVE_MEMBERSHIP: u16 = 8;
+/// Every flag bit this release understands.
+const KNOWN_FLAGS: u16 =
+    FLAG_REQUIRES_RESET | FLAG_MIN_REPLAY | FLAG_LINEAGE | FLAG_AUTHORITATIVE_MEMBERSHIP;
+
+/// Snapshot header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HaSnapMeta {
+    /// Cluster the snapshot belongs to.
+    pub cluster_id: u64,
+    /// Last log index covered.
+    pub index: u64,
+    /// Term of [`Self::index`].
+    pub term: u64,
+    /// WAL record index the snapshot lets the producing replica recycle up to.
+    pub wal_floor: u64,
+    /// Membership at [`Self::index`].
+    pub membership: Membership,
+    /// Installed from a leader with a log reset: the local WAL suffix above
+    /// [`Self::index`] only counts after the reset marker `(index, term)`.
+    pub requires_reset: bool,
+    /// Replay of the producing replica's WAL skips entries and reset markers in records
+    /// below this index (`0`: none; see [`crate::ha::persist::ReplayBase::min_replay_lsn`]).
+    pub min_replay_lsn: u64,
+    /// [`Self::membership`] is authoritative HA membership (local files only, never on
+    /// the wire): always `true` on every HA snapshot published locally or installed from
+    /// a peer. A snapshot with `false` is only accepted when upgrading an empty-membership
+    /// single-node checkpoint with `initial_voters == [self.id]`; any other uncertified
+    /// checkpoint fails closed on open.
+    pub authoritative_membership: bool,
+    /// Cluster lineage of the producing replica ([`crate::ha::lineage`]; `0`: none, e.g.
+    /// a raw single-node checkpoint). Kept on the wire: a receiver with a different
+    /// nonzero lineage refuses the snapshot.
+    pub lineage_id: u64,
+}
+
+/// An encoded snapshot ready to publish / stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotBlob {
+    /// Last log index covered.
+    pub index: u64,
+    /// Term of [`Self::index`].
+    pub term: u64,
+    /// CRC32C of [`Self::bytes`] (checked by receivers after reassembly).
+    pub crc: u32,
+    /// The whole envelope.
+    pub bytes: Bytes,
+}
+
+/// Size limits a snapshot must respect to be published (and later recovered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotLimits {
+    /// Largest decompressed checkpoint ([`crate::ha::HaConfig::max_snapshot_raw_bytes`]).
+    pub max_raw: u64,
+    /// Largest envelope file ([`crate::ha::HaConfig::max_snapshot_file_bytes`]).
+    pub max_file: u64,
+}
+
+impl SnapshotLimits {
+    /// No limit.
+    pub const UNBOUNDED: SnapshotLimits = SnapshotLimits {
+        max_raw: u64::MAX,
+        max_file: u64::MAX,
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn oversize(what: &'static str) -> crate::error::Error {
+    err(ErrorKind::InvalidConfig, what)
+}
+
+/// Encodes the pinned `snapshot` (keyspace at `meta.index`) into an envelope.
+pub fn encode_snapshot(
+    meta: &HaSnapMeta,
+    current_rev: Revision,
+    compacted_rev: Revision,
+    snapshot: &Snapshot,
+    level: i32,
+) -> Result<SnapshotBlob> {
+    encode_bounded(
+        meta,
+        current_rev,
+        compacted_rev,
+        snapshot,
+        level,
+        SnapshotLimits::UNBOUNDED,
+    )
+}
+
+/// [`encode_snapshot`] refusing (before compressing / publishing anything) a snapshot
+/// recovery would reject: raw size over `limits.max_raw`, envelope over `limits.max_file`.
+pub fn encode_bounded(
+    meta: &HaSnapMeta,
+    current_rev: Revision,
+    compacted_rev: Revision,
+    snapshot: &Snapshot,
+    level: i32,
+    limits: SnapshotLimits,
+) -> Result<SnapshotBlob> {
+    let ck = CheckpointMeta {
+        term: meta.term,
+        applied_index: meta.index,
+        current_rev,
+        compacted_rev,
+    };
+    let mut raw = Vec::with_capacity(64 + snapshot.len() * 64);
+    let mut entries = snapshot.iter_prefix(b"").map(|e| &**e);
+    encode_checkpoint(&ck, &mut entries, &mut raw)
+        .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "encode snapshot", e))?;
+    let raw_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    if raw_len > limits.max_raw {
+        return Err(oversize("snapshot exceeds max_snapshot_raw_bytes"));
+    }
+    let z = zstd::bulk::compress(&raw, level).map_err(|e| io_err("zstd compress snapshot", e))?;
+    let out = envelope(meta, raw_len, &z);
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > limits.max_file {
+        return Err(oversize("snapshot exceeds max_snapshot_file_bytes"));
+    }
+    let crc = rk_wal::crc32c(&out);
+    Ok(SnapshotBlob {
+        index: meta.index,
+        term: meta.term,
+        crc,
+        bytes: Bytes::from(out),
+    })
+}
+
+fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(z.len() + 128);
+    out.extend_from_slice(&SNAPSHOT_MAGIC);
+    out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    let mut flags = 0;
+    if meta.requires_reset {
+        flags |= FLAG_REQUIRES_RESET;
+    }
+    if meta.min_replay_lsn > 0 {
+        flags |= FLAG_MIN_REPLAY;
+    }
+    if meta.lineage_id != 0 {
+        flags |= FLAG_LINEAGE;
+    }
+    if meta.authoritative_membership {
+        flags |= FLAG_AUTHORITATIVE_MEMBERSHIP;
+    }
+    out.extend_from_slice(&flags.to_le_bytes());
+    put_u64(&mut out, meta.cluster_id);
+    put_u64(&mut out, meta.index);
+    put_u64(&mut out, meta.term);
+    put_u64(&mut out, meta.wal_floor);
+    if meta.min_replay_lsn > 0 {
+        put_u64(&mut out, meta.min_replay_lsn);
+    }
+    if meta.lineage_id != 0 {
+        put_u64(&mut out, meta.lineage_id);
+    }
+    put_u64(&mut out, raw_len);
+    put_u64(&mut out, u64::try_from(z.len()).unwrap_or(u64::MAX));
+    meta.membership.encode(&mut out);
+    put_u32(&mut out, rk_wal::crc32c(z));
+    let header_crc = rk_wal::crc32c(&out);
+    put_u32(&mut out, header_crc);
+    out.extend_from_slice(z);
+    out
+}
+
+/// Re-seals a verified envelope with replica-local `wal_floor`,
+/// [`HaSnapMeta::requires_reset`], [`HaSnapMeta::authoritative_membership`] and the
+/// receiver's [`HaSnapMeta::lineage_id`] (an installed snapshot carries the *sender's*
+/// wire header; the payload is reused, not recompressed). The sender's
+/// [`HaSnapMeta::min_replay_lsn`] names records of *its* WAL: it is cleared.
+pub fn rewrite_wal_floor(
+    buf: &[u8],
+    wal_floor: u64,
+    requires_reset: bool,
+    authoritative_membership: bool,
+    lineage_id: u64,
+) -> core::result::Result<Bytes, CodecError> {
+    let (mut meta, raw_len, payload) = decode_snapshot_meta(buf)?;
+    meta.wal_floor = wal_floor;
+    meta.requires_reset = requires_reset;
+    meta.min_replay_lsn = 0;
+    meta.authoritative_membership = authoritative_membership;
+    meta.lineage_id = lineage_id;
+    Ok(Bytes::from(envelope(&meta, raw_len, payload)))
+}
+
+/// `true` when `flags` mark an authoritative HA snapshot that lacks its mandatory
+/// cluster lineage (module docs).
+const fn authoritative_without_lineage(flags: u16) -> bool {
+    flags & FLAG_AUTHORITATIVE_MEMBERSHIP != 0 && flags & FLAG_LINEAGE == 0
+}
+
+/// Raw flag word of an envelope (header not verified).
+fn raw_flags(buf: &[u8]) -> core::result::Result<u16, CodecError> {
+    match buf.get(6..8) {
+        Some(&[lo, hi]) => Ok(u16::from_le_bytes([lo, hi])),
+        _ => Err(CodecError::Truncated),
+    }
+}
+
+/// `true` when `buf` carries a local-only membership bit (or is too short to tell): a
+/// snapshot received from a peer that does is refused — the wire form never carries one,
+/// and only the receiver itself decides that what it installs is authoritative.
+#[must_use]
+pub fn carries_local_membership_flags(buf: &[u8]) -> bool {
+    !raw_flags(buf).is_ok_and(|f| f & FLAG_AUTHORITATIVE_MEMBERSHIP == 0)
+}
+
+/// The wire form of `blob`, the only form ever streamed to a peer: the replica-local
+/// [`HaSnapMeta::min_replay_lsn`] (flag bit 1) and
+/// [`HaSnapMeta::authoritative_membership`] (flag bit 3) are stripped. Only an
+/// authoritative snapshot with at least one voter has a wire form.
+pub fn wire_blob(blob: &Arc<SnapshotBlob>) -> core::result::Result<Arc<SnapshotBlob>, CodecError> {
+    let flags = raw_flags(&blob.bytes)?;
+    if flags & FLAG_AUTHORITATIVE_MEMBERSHIP == 0 {
+        return Err(CodecError::Invalid(
+            "a snapshot without authoritative membership is never streamed",
+        ));
+    }
+    let (mut meta, raw_len, payload) = decode_snapshot_meta(&blob.bytes)?;
+    if meta.membership.voters().is_empty() {
+        return Err(CodecError::Invalid(
+            "a snapshot without voters is never streamed",
+        ));
+    }
+    if meta.lineage_id == 0 {
+        return Err(CodecError::Invalid(
+            "a snapshot without a cluster lineage is never streamed",
+        ));
+    }
+    meta.min_replay_lsn = 0;
+    meta.authoritative_membership = false;
+    let bytes = Bytes::from(envelope(&meta, raw_len, payload));
+    Ok(Arc::new(SnapshotBlob {
+        index: blob.index,
+        term: blob.term,
+        crc: rk_wal::crc32c(&bytes),
+        bytes,
+    }))
+}
+
+/// Re-seals a verified envelope with a lower [`HaSnapMeta::min_replay_lsn`] (recovery,
+/// after a `TruncateToPrefix` cut the WAL below it: `rk-wal` reuses the dropped record
+/// indexes, and the records written there must replay).
+pub fn rewrite_min_replay_lsn(
+    buf: &[u8],
+    min_replay_lsn: u64,
+) -> core::result::Result<Bytes, CodecError> {
+    let (mut meta, raw_len, payload) = decode_snapshot_meta(buf)?;
+    meta.min_replay_lsn = min_replay_lsn;
+    Ok(Bytes::from(envelope(&meta, raw_len, payload)))
+}
+
+/// Re-seals a verified local snapshot envelope with updated replica-local `wal_floor`,
+/// `requires_reset`, and `min_replay_lsn` while preserving its payload, `membership`,
+/// `lineage_id` and `authoritative_membership` bit (no recompression): a snapshot
+/// recovered above today's publication cap can still raise its WAL floor.
+pub fn rewrite_local_meta(
+    buf: &[u8],
+    wal_floor: u64,
+    requires_reset: bool,
+    min_replay_lsn: u64,
+) -> core::result::Result<Bytes, CodecError> {
+    let (mut meta, raw_len, payload) = decode_snapshot_meta(buf)?;
+    meta.wal_floor = wal_floor;
+    meta.requires_reset = requires_reset;
+    meta.min_replay_lsn = min_replay_lsn;
+    Ok(Bytes::from(envelope(&meta, raw_len, payload)))
+}
+
+/// Decodes the header only (CRC-verified), returning the payload slice.
+pub fn decode_snapshot_meta(
+    buf: &[u8],
+) -> core::result::Result<(HaSnapMeta, u64, &[u8]), CodecError> {
+    let mut r = Rd::new(buf);
+    if r.take(4)? != SNAPSHOT_MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let v = r.u16()?;
+    if v != SNAPSHOT_VERSION {
+        return Err(CodecError::BadVersion(v));
+    }
+    let flags = r.u16()?;
+    if flags & !KNOWN_FLAGS != 0 {
+        return Err(CodecError::Invalid("snapshot flags"));
+    }
+    let cluster_id = r.u64()?;
+    let index = r.u64()?;
+    let term = r.u64()?;
+    let wal_floor = r.u64()?;
+    let min_replay_lsn = if flags & FLAG_MIN_REPLAY != 0 {
+        let v = r.u64()?;
+        if v == 0 {
+            return Err(CodecError::Invalid("snapshot min_replay_lsn"));
+        }
+        v
+    } else {
+        0
+    };
+    let lineage_id = if flags & FLAG_LINEAGE != 0 {
+        let v = r.u64()?;
+        if v == 0 {
+            return Err(CodecError::Invalid("snapshot lineage_id"));
+        }
+        v
+    } else {
+        0
+    };
+    let raw_len = r.u64()?;
+    let z_len = r.u64()?;
+    let membership = Membership::decode(&mut r)?;
+    let payload_crc = r.u32()?;
+    let header_len = buf.len() - r.remaining();
+    let header_crc = r.u32()?;
+    if rk_wal::crc32c(buf.get(..header_len).unwrap_or_default()) != header_crc {
+        return Err(CodecError::BadCrc);
+    }
+    let z_len = usize::try_from(z_len).map_err(|_big| CodecError::TooLarge)?;
+    let payload = r.take(z_len)?;
+    r.finish()?;
+    if rk_wal::crc32c(payload) != payload_crc {
+        return Err(CodecError::BadCrc);
+    }
+    let meta = HaSnapMeta {
+        cluster_id,
+        index,
+        term,
+        wal_floor,
+        membership,
+        requires_reset: flags & FLAG_REQUIRES_RESET != 0,
+        min_replay_lsn,
+        authoritative_membership: flags & FLAG_AUTHORITATIVE_MEMBERSHIP != 0,
+        lineage_id,
+    };
+    Ok((meta, raw_len, payload))
+}
+
+/// Fully decodes and verifies a snapshot, decompressing at most `max_raw` bytes.
+pub fn decode_snapshot(
+    buf: &[u8],
+    max_raw: u64,
+) -> core::result::Result<(HaSnapMeta, Checkpoint), CodecError> {
+    let (meta, raw_len, payload) = decode_snapshot_meta(buf)?;
+    if raw_len > max_raw {
+        return Err(CodecError::TooLarge);
+    }
+    let cap = usize::try_from(raw_len).map_err(|_big| CodecError::TooLarge)?;
+    let raw = zstd::bulk::decompress(payload, cap).map_err(|_zstd| CodecError::Invalid("zstd"))?;
+    if raw.len() != cap {
+        return Err(CodecError::Invalid("snapshot raw length"));
+    }
+    let ck = decode_checkpoint(&raw)?;
+    if ck.meta.applied_index != meta.index || ck.meta.term != meta.term {
+        return Err(CodecError::Invalid(
+            "snapshot header differs from its checkpoint",
+        ));
+    }
+    Ok((meta, ck))
+}
+
+/// Result of [`SnapshotTask::run`]: opaque, so only a real run can produce one, and only
+/// the replica that issued the task accepts it
+/// ([`crate::ha::Replica::on_snapshot_done`]). It cannot be forged:
+///
+/// ```compile_fail,E0423
+/// use rk_raft_store::ha::snapshot::SnapshotRun;
+/// fn forge(r: SnapshotRun) -> SnapshotRun {
+///     SnapshotRun(r.0)
+/// }
+/// ```
+#[derive(Clone, Debug)]
+pub struct SnapshotRun(pub(crate) RunOutcome);
+
+#[derive(Clone, Debug)]
+pub(crate) enum RunOutcome {
+    /// Durable: the blob, its WAL floor and the replica instance that issued it. A
+    /// background snapshot is never [`HaSnapMeta::requires_reset`]: it covers durable,
+    /// committed entries only and skips superseded WAL records through
+    /// [`HaSnapMeta::min_replay_lsn`] instead, so publishing it never discards an
+    /// acknowledged suffix.
+    Published {
+        blob: Arc<SnapshotBlob>,
+        floor: u64,
+        owner: u64,
+    },
+    /// A newer snapshot was published meanwhile; nothing written.
+    Superseded,
+    /// A transfer-only re-encode ([`SnapshotTask::transfer_only`]): nothing written, the
+    /// blob is only a send source for peers.
+    Encoded { blob: Arc<SnapshotBlob>, owner: u64 },
+}
+
+impl SnapshotRun {
+    /// Index of the published snapshot (`None`: superseded, nothing written).
+    #[must_use]
+    pub fn published_index(&self) -> Option<u64> {
+        match &self.0 {
+            RunOutcome::Published { blob, .. } => Some(blob.index),
+            RunOutcome::Superseded | RunOutcome::Encoded { .. } => None,
+        }
+    }
+}
+
+/// Snapshot work pinned by the replica, run on any thread.
+#[derive(Debug)]
+pub struct SnapshotTask {
+    pub(crate) meta: HaSnapMeta,
+    pub(crate) current_rev: Revision,
+    pub(crate) compacted_rev: Revision,
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) level: i32,
+    pub(crate) keep: Vec<u64>,
+    pub(crate) gate: Arc<AtomicU64>,
+    pub(crate) limits: SnapshotLimits,
+    /// Replica instance the task belongs to (its snapshot store is bound to it).
+    pub(crate) owner: u64,
+    /// Re-encode the snapshot the replica already holds on disk at [`Self::index`] (one
+    /// over the publication cap, e.g. recovered after the cap was lowered) as a send
+    /// source only: nothing is published, the WAL floor and the recovery snapshot stay.
+    pub(crate) transfer_only: bool,
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_store() -> crate::error::Error {
+    err(
+        ErrorKind::ForeignCheckpoint,
+        "snapshot task run against a store its replica is not bound to",
+    )
+}
+
+impl SnapshotTask {
+    /// Index the snapshot covers.
+    #[must_use]
+    pub fn index(&self) -> u64 {
+        self.meta.index
+    }
+
+    /// Encodes, publishes atomically + durably, then prunes snapshots outside the
+    /// retained set. Never publishes below a newer snapshot already published, never
+    /// publishes one over the size limits, and refuses a store its replica is not bound
+    /// to ([`crate::error::ErrorKind::ForeignCheckpoint`]).
+    pub fn run(self, store: &mut dyn CheckpointStore) -> Result<SnapshotRun> {
+        if store.bound_owner() != self.owner {
+            return Err(foreign_store());
+        }
+        match self.build()? {
+            Some(built) => built.publish(store),
+            None => Ok(SnapshotRun(RunOutcome::Superseded)),
+        }
+    }
+
+    /// The CPU-heavy half (encode + zstd), touching no store; `None` when superseded.
+    pub fn build(self) -> Result<Option<BuiltSnapshot>> {
+        if self.meta.index < self.gate.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let blob = encode_bounded(
+            &self.meta,
+            self.current_rev,
+            self.compacted_rev,
+            &self.snapshot,
+            self.level,
+            self.limits,
+        )?;
+        Ok(Some(BuiltSnapshot {
+            blob,
+            floor: self.meta.wal_floor,
+            keep: self.keep,
+            gate: self.gate,
+            owner: self.owner,
+            transfer_only: self.transfer_only,
+        }))
+    }
+}
+
+/// An encoded snapshot waiting for [`BuiltSnapshot::publish`].
+#[derive(Debug)]
+pub struct BuiltSnapshot {
+    blob: SnapshotBlob,
+    floor: u64,
+    keep: Vec<u64>,
+    gate: Arc<AtomicU64>,
+    owner: u64,
+    transfer_only: bool,
+}
+
+impl BuiltSnapshot {
+    /// The I/O half: atomic durable publish + pruning (see [`SnapshotTask::run`]).
+    pub fn publish(self, store: &mut dyn CheckpointStore) -> Result<SnapshotRun> {
+        if store.bound_owner() != self.owner {
+            return Err(foreign_store());
+        }
+        if self.transfer_only {
+            return Ok(SnapshotRun(RunOutcome::Encoded {
+                blob: Arc::new(self.blob),
+                owner: self.owner,
+            }));
+        }
+        let published = publish_blob(store, &self.gate, &self.blob, &self.keep)?;
+        Ok(SnapshotRun(match published {
+            Some(()) => RunOutcome::Published {
+                blob: Arc::new(self.blob),
+                floor: self.floor,
+                owner: self.owner,
+            },
+            None => RunOutcome::Superseded,
+        }))
+    }
+}
+
+/// Publishes `blob` (unless superseded) and removes every snapshot strictly older
+/// than it that is not in `keep`. `Ok(None)` when superseded. Once the publish itself
+/// succeeded the result is `Ok(Some(()))`: listing / pruning is best effort (a snapshot
+/// that refuses removal stays; recovery's WAL floor never relies on it being gone).
+pub(crate) fn publish_blob(
+    store: &mut dyn CheckpointStore,
+    gate: &AtomicU64,
+    blob: &SnapshotBlob,
+    keep: &[u64],
+) -> Result<Option<()>> {
+    if blob.index < gate.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // Recovery would refuse it (module docs): never publish it.
+    if raw_flags(&blob.bytes).is_ok_and(authoritative_without_lineage) {
+        return Err(lineage_free_authoritative());
+    }
+    store
+        .publish(blob.index, &blob.bytes)
+        .map_err(|e| io_err("publish snapshot", e))?;
+    gate.fetch_max(blob.index, Ordering::AcqRel);
+    if let Ok(all) = store.list() {
+        for old in all {
+            if old < blob.index && !keep.contains(&old) {
+                drop(store.remove(old));
+            }
+        }
+    }
+    Ok(Some(()))
+}
+
+/// What [`load_snapshots`] found.
+#[derive(Debug, Default)]
+pub struct LoadedSnapshots {
+    /// Newest verified snapshot: header, verified checkpoint and the raw blob.
+    pub latest: Option<(HaSnapMeta, Checkpoint, Arc<SnapshotBlob>)>,
+    /// The newest verified snapshot's index → its WAL floor (the only floor recovery
+    /// trusts: older, possibly obsolete snapshots never lower it).
+    pub retained: BTreeMap<u64, u64>,
+    /// Newer snapshots that failed decoding (genuinely corrupt; removed when possible).
+    pub skipped: Vec<u64>,
+}
+
+#[cold]
+#[inline(never)]
+fn fail_closed(what: &'static str) -> crate::error::Error {
+    err(ErrorKind::CheckpointIo, what)
+}
+
+#[cold]
+#[inline(never)]
+fn lineage_free_authoritative() -> crate::error::Error {
+    err(
+        ErrorKind::CheckpointCorrupt,
+        "authoritative HA snapshot without a cluster lineage",
+    )
+}
+
+/// Loads the newest snapshot that verifies completely. Only a genuine decode failure
+/// (magic / version / CRC / structure) skips — and removes — a file; an I/O error
+/// (`EIO`, `EMFILE`, …), a file over `max_file` / `max_raw`, a foreign cluster ID, a
+/// misnamed file or an authoritative HA snapshot without a cluster lineage
+/// ([`ErrorKind::CheckpointCorrupt`]) stop the load with an error and leave every file in
+/// place.
+pub fn load_snapshots(
+    store: &mut dyn CheckpointStore,
+    cluster_id: u64,
+    max_file: u64,
+    max_raw: u64,
+) -> Result<LoadedSnapshots> {
+    store.sync().map_err(|e| io_err("sync snapshot store", e))?;
+    let mut all = store.list().map_err(|e| io_err("list snapshots", e))?;
+    all.retain(|&i| i != HARD_STATE_INDEX);
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all.dedup();
+    let mut out = LoadedSnapshots::default();
+    for index in all {
+        let bytes = match store.read(index, max_file) {
+            Ok(b) => b,
+            // Listed, then gone (a concurrent prune): nothing to verify or remove.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_err("read snapshot", e)),
+        };
+        let (meta, ck) = if bytes.starts_with(&CHECKPOINT_MAGIC) {
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_raw {
+                return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+            }
+            let Ok(ck) = decode_checkpoint(&bytes) else {
+                out.skipped.push(index);
+                continue;
+            };
+            let meta = HaSnapMeta {
+                cluster_id,
+                index: ck.meta.applied_index,
+                term: ck.meta.term,
+                wal_floor: ck.meta.applied_index,
+                membership: Membership::default(),
+                requires_reset: false,
+                min_replay_lsn: 0,
+                authoritative_membership: false,
+                lineage_id: 0,
+            };
+            (meta, ck)
+        } else {
+            match decode_snapshot(&bytes, max_raw) {
+                Ok(v) => v,
+                Err(CodecError::TooLarge) => {
+                    return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+                }
+                Err(_corrupt) => {
+                    out.skipped.push(index);
+                    continue;
+                }
+            }
+        };
+        if meta.cluster_id != cluster_id {
+            return Err(err(ErrorKind::InvalidConfig, "snapshot of another cluster"));
+        }
+        if meta.authoritative_membership && meta.lineage_id == 0 {
+            return Err(lineage_free_authoritative());
+        }
+        if meta.index != index {
+            return Err(fail_closed("snapshot stored under another index"));
+        }
+        out.retained.insert(index, meta.wal_floor);
+        let blob = SnapshotBlob {
+            index,
+            term: meta.term,
+            crc: rk_wal::crc32c(&bytes),
+            bytes: Bytes::from(bytes),
+        };
+        out.latest = Some((meta, ck, Arc::new(blob)));
+        break;
+    }
+    for &bad in &out.skipped {
+        drop(store.remove(bad));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use rk_mvcc_cacher::MvccCacher;
+    use rk_store_api::TxnRequest;
+
+    use super::*;
+    use crate::checkpoint::MemCheckpointStore;
+
+    fn sample(n: usize) -> MvccCacher {
+        let m = MvccCacher::new();
+        for i in 0..n {
+            m.txn_sync(TxnRequest::put(format!("/k/{i:05}"), vec![b'x'; 300]))
+                .unwrap();
+        }
+        m
+    }
+
+    fn meta(index: u64) -> HaSnapMeta {
+        HaSnapMeta {
+            cluster_id: 7,
+            index,
+            term: 2,
+            wal_floor: index / 2,
+            membership: Membership::with_voters(&[1, 2, 3]),
+            requires_reset: false,
+            min_replay_lsn: 0,
+            authoritative_membership: true,
+            lineage_id: 0,
+        }
+    }
+
+    /// [`meta`] carrying its mandatory cluster lineage (publishable / streamable).
+    fn lmeta(index: u64) -> HaSnapMeta {
+        HaSnapMeta {
+            lineage_id: 0x5EED,
+            ..meta(index)
+        }
+    }
+
+    #[test]
+    fn envelope_roundtrips_compresses_and_rejects_corruption() {
+        let m = sample(200);
+        let snap = m.snapshot();
+        let blob = encode_snapshot(&meta(10), snap.revision(), Revision(0), &snap, 1).unwrap();
+        assert!(
+            blob.bytes.len() < 200 * 300 / 4,
+            "zstd compresses repetitive values"
+        );
+        let (h, ck) = decode_snapshot(&blob.bytes, 1 << 30).unwrap();
+        assert_eq!(h, meta(10));
+        assert_eq!(ck.entries.len(), 200);
+        assert_eq!(ck.meta.current_rev, snap.revision());
+        assert_eq!(
+            decode_snapshot(&blob.bytes, 64).unwrap_err(),
+            CodecError::TooLarge,
+            "bounded decompression"
+        );
+        for i in (0..blob.bytes.len()).step_by(7) {
+            let mut bad = blob.bytes.to_vec();
+            bad[i] ^= 0x10;
+            assert!(decode_snapshot(&bad, 1 << 30).is_err(), "flip at {i}");
+        }
+    }
+
+    #[test]
+    fn publish_prunes_and_gate_orders() {
+        let m = sample(3);
+        let snap = m.snapshot();
+        let mut store = MemCheckpointStore::default();
+        let gate = Arc::new(AtomicU64::new(0));
+        for idx in [5, 9, 12] {
+            let blob =
+                encode_snapshot(&lmeta(idx), snap.revision(), Revision(0), &snap, 1).unwrap();
+            let keep = if idx == 12 { vec![9] } else { vec![] };
+            assert!(
+                publish_blob(&mut store, &gate, &blob, &keep)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let mut l = store.list().unwrap();
+        l.sort_unstable();
+        assert_eq!(l, vec![9, 12]);
+        let stale = encode_snapshot(&meta(8), snap.revision(), Revision(0), &snap, 1).unwrap();
+        assert!(
+            publish_blob(&mut store, &gate, &stale, &[])
+                .unwrap()
+                .is_none()
+        );
+        let loaded = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap();
+        assert_eq!(loaded.latest.as_ref().unwrap().0.index, 12);
+        assert_eq!(
+            loaded.retained.into_iter().collect::<Vec<_>>(),
+            vec![(12, 6)],
+            "only the newest verified snapshot's floor is trusted"
+        );
+        // Another cluster's snapshots stop the load and stay on disk.
+        let foreign = load_snapshots(&mut store, 8, 1 << 30, 1 << 30);
+        assert_eq!(foreign.unwrap_err().kind(), ErrorKind::InvalidConfig);
+        // Over the raw limit: fail closed, nothing removed.
+        assert!(load_snapshots(&mut store, 7, 1 << 30, 16).is_err());
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    /// R16: an authoritative HA snapshot without its mandatory cluster lineage is never
+    /// published, and one found on disk fails the load closed (`CheckpointCorrupt`)
+    /// without removing it or falling back to an older snapshot; a raw `RKCK` single-node
+    /// checkpoint (no lineage, never authoritative) still loads.
+    #[test]
+    fn lineage_free_authoritative_snapshots_fail_closed() {
+        let m = sample(3);
+        let snap = m.snapshot();
+        let mut store = MemCheckpointStore::default();
+        let gate = Arc::new(AtomicU64::new(0));
+        let good = encode_snapshot(&lmeta(5), snap.revision(), Revision(0), &snap, 1).unwrap();
+        publish_blob(&mut store, &gate, &good, &[])
+            .unwrap()
+            .unwrap();
+        let bad = encode_snapshot(&meta(9), snap.revision(), Revision(0), &snap, 1).unwrap();
+        let e = publish_blob(&mut store, &gate, &bad, &[5]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt);
+        assert_eq!(store.list().unwrap(), vec![5], "nothing published");
+        // Planted anyway (e.g. by an unreleased draft): the open stops, nothing removed.
+        store.publish(9, &bad.bytes).unwrap();
+        let e = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt);
+        let mut l = store.list().unwrap();
+        l.sort_unstable();
+        assert_eq!(l, vec![5, 9]);
+        // A raw single-node checkpoint above it is the shipped upgrade source.
+        let ck = CheckpointMeta {
+            term: 2,
+            applied_index: 11,
+            current_rev: snap.revision(),
+            compacted_rev: Revision(0),
+        };
+        let mut raw = Vec::new();
+        let mut entries = snap.iter_prefix(b"").map(|e| &**e);
+        encode_checkpoint(&ck, &mut entries, &mut raw).unwrap();
+        store.publish(11, &raw).unwrap();
+        let loaded = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap();
+        let (lm, _, _) = loaded.latest.unwrap();
+        assert_eq!((lm.index, lm.lineage_id), (11, 0));
+        assert!(!lm.authoritative_membership);
+    }
+
+    /// The envelope decoder of releases before the replay floor: flag bit 0 only, no
+    /// `min_replay_lsn` field.
+    fn pre_r4_decodes(buf: &[u8]) -> bool {
+        pre_r4_decode(buf).is_ok()
+    }
+
+    fn pre_r4_decode(buf: &[u8]) -> core::result::Result<(), CodecError> {
+        let mut r = Rd::new(buf);
+        if r.take(4)? != SNAPSHOT_MAGIC || r.u16()? != SNAPSHOT_VERSION {
+            return Err(CodecError::BadMagic);
+        }
+        if r.u16()? & !FLAG_REQUIRES_RESET != 0 {
+            return Err(CodecError::Invalid("snapshot flags"));
+        }
+        for _ in 0..4 {
+            r.u64()?; // cluster, index, term, wal_floor
+        }
+        r.u64()?; // raw_len
+        let z_len = usize::try_from(r.u64()?).map_err(|_big| CodecError::TooLarge)?;
+        Membership::decode(&mut r)?;
+        let payload_crc = r.u32()?;
+        let header_len = buf.len() - r.remaining();
+        let header_crc = r.u32()?;
+        if rk_wal::crc32c(&buf[..header_len]) != header_crc {
+            return Err(CodecError::BadCrc);
+        }
+        if rk_wal::crc32c(r.take(z_len)?) != payload_crc {
+            return Err(CodecError::BadCrc);
+        }
+        r.finish()
+    }
+
+    #[test]
+    fn bounded_encode_refuses_oversize_and_flags_roundtrip() {
+        let m = sample(50);
+        let snap = m.snapshot();
+        let mut installed = meta(10);
+        installed.requires_reset = true;
+        let tight = SnapshotLimits {
+            max_raw: 1024,
+            max_file: u64::MAX,
+        };
+        let e = encode_bounded(&installed, snap.revision(), Revision(0), &snap, 1, tight);
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::InvalidConfig);
+        let tiny_file = SnapshotLimits {
+            max_raw: u64::MAX,
+            max_file: 64,
+        };
+        let e = encode_bounded(
+            &installed,
+            snap.revision(),
+            Revision(0),
+            &snap,
+            1,
+            tiny_file,
+        );
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::InvalidConfig);
+        installed.min_replay_lsn = 77;
+        let blob = encode_snapshot(&installed, snap.revision(), Revision(0), &snap, 1).unwrap();
+        let (m1, _, _) = decode_snapshot_meta(&blob.bytes).unwrap();
+        assert!(m1.requires_reset);
+        assert_eq!(m1.min_replay_lsn, 77, "min_replay_lsn roundtrips");
+        let local = rewrite_wal_floor(&blob.bytes, 3, false, true, 0).unwrap();
+        let (m2, _, _) = decode_snapshot_meta(&local).unwrap();
+        assert_eq!(
+            (m2.wal_floor, m2.requires_reset, m2.min_replay_lsn),
+            (3, false, 0),
+            "an installed copy never carries the sender's WAL record indexes"
+        );
+        assert!(
+            m2.authoritative_membership,
+            "installed copy not authoritative"
+        );
+        // A lineage-free authoritative snapshot has no wire form (R16).
+        let lineage_free =
+            Arc::new(encode_snapshot(&installed, snap.revision(), Revision(0), &snap, 1).unwrap());
+        assert_eq!(lineage_free.bytes[6..8], [11, 0]);
+        assert!(wire_blob(&lineage_free).is_err());
+        // The wire form never carries flag bit 1 (nor 3); the lineage (bit 2) stays.
+        installed.lineage_id = 0x5EED;
+        let local = encode_snapshot(&installed, snap.revision(), Revision(0), &snap, 1).unwrap();
+        let local = Arc::new(local);
+        assert_eq!(
+            local.bytes[6..8],
+            [15, 0],
+            "local file keeps its replay floor, lineage and authoritative bit"
+        );
+        let wire = wire_blob(&local).unwrap();
+        assert_eq!(
+            wire.bytes[6..8],
+            [5, 0],
+            "a local-only bit sent on the wire"
+        );
+        assert_eq!(wire.crc, rk_wal::crc32c(&wire.bytes));
+        assert_eq!((wire.index, wire.term), (local.index, local.term));
+        let (mw, _, _) = decode_snapshot_meta(&wire.bytes).unwrap();
+        assert_eq!((mw.min_replay_lsn, mw.requires_reset), (0, true));
+        assert!(!mw.authoritative_membership);
+        assert!(!carries_local_membership_flags(&wire.bytes));
+        assert!(carries_local_membership_flags(&local.bytes));
+        assert!(!pre_r4_decodes(&local.bytes));
+        // Envelopes of earlier releases (no flag bit 1) still decode with `0`.
+        let mut legacy = meta(10);
+        legacy.authoritative_membership = false;
+        let old = encode_snapshot(&legacy, snap.revision(), Revision(0), &snap, 1).unwrap();
+        assert_eq!(old.bytes[6..8], [0, 0]);
+        assert_eq!(
+            decode_snapshot_meta(&old.bytes).unwrap().0.min_replay_lsn,
+            0
+        );
+    }
+
+    /// Flag bit 2 (lineage) round-trips locally, survives every reseal and stays on the
+    /// wire; a zero lineage behind the flag is refused.
+    #[test]
+    fn lineage_round_trips_and_stays_on_the_wire() {
+        let m = sample(5);
+        let snap = m.snapshot();
+        let mut local = meta(10);
+        local.lineage_id = 0xFEED;
+        local.min_replay_lsn = 3;
+        let blob =
+            Arc::new(encode_snapshot(&local, snap.revision(), Revision(0), &snap, 1).unwrap());
+        assert_eq!(blob.bytes[6..8], [2 | 4 | 8, 0]);
+        assert_eq!(decode_snapshot(&blob.bytes, 1 << 30).unwrap().0, local);
+        let wire = wire_blob(&blob).unwrap();
+        let (mw, _, _) = decode_snapshot_meta(&wire.bytes).unwrap();
+        assert_eq!((mw.lineage_id, mw.min_replay_lsn), (0xFEED, 0));
+        let resealed = rewrite_local_meta(&blob.bytes, 7, false, 4).unwrap();
+        assert_eq!(
+            decode_snapshot_meta(&resealed).unwrap().0.lineage_id,
+            0xFEED
+        );
+        let installed = rewrite_wal_floor(&wire.bytes, 2, true, true, 0xBEEF).unwrap();
+        assert_eq!(
+            decode_snapshot_meta(&installed).unwrap().0.lineage_id,
+            0xBEEF
+        );
+        // Flag set with a zero field: non-canonical, refused.
+        let (meta0, raw_len, payload) = decode_snapshot_meta(&wire.bytes).unwrap();
+        let mut zero = meta0;
+        zero.lineage_id = 0;
+        let mut buf = envelope(&zero, raw_len, payload);
+        let flags = u16::from_le_bytes([buf[6], buf[7]]) | FLAG_LINEAGE;
+        buf[6..8].copy_from_slice(&flags.to_le_bytes());
+        // Header up to (and including) the payload CRC, without the header CRC.
+        let mut hdr = buf[..buf.len() - payload.len() - 4].to_vec();
+        // Insert an explicit zero lineage right before raw_len (after wal_floor).
+        let at = 4 + 2 + 2 + 8 * 4;
+        hdr.splice(at..at, 0u64.to_le_bytes());
+        let crc = rk_wal::crc32c(&hdr);
+        hdr.extend_from_slice(&crc.to_le_bytes());
+        hdr.extend_from_slice(payload);
+        assert_eq!(
+            decode_snapshot_meta(&hdr).unwrap_err(),
+            CodecError::Invalid("snapshot lineage_id")
+        );
+    }
+
+    /// Flag bit 3 (authoritative membership) is local-only: it round-trips through the
+    /// file and a replay-floor reseal; wire blobs strip it, non-authoritative or
+    /// empty-voter blobs have no wire form, and unknown flag bits are rejected.
+    #[test]
+    fn authoritative_membership_is_affirmative_and_local_only() {
+        let m = sample(5);
+        let snap = m.snapshot();
+        let mut local = meta(10);
+        local.min_replay_lsn = 9;
+        let blob =
+            Arc::new(encode_snapshot(&local, snap.revision(), Revision(0), &snap, 1).unwrap());
+        assert_eq!(blob.bytes[6..8], [10, 0]);
+        let (m1, _, _) = decode_snapshot_meta(&blob.bytes).unwrap();
+        assert!(m1.authoritative_membership);
+        let resealed = rewrite_min_replay_lsn(&blob.bytes, 4).unwrap();
+        let (m2, _, _) = decode_snapshot_meta(&resealed).unwrap();
+        assert!(m2.authoritative_membership && m2.min_replay_lsn == 4);
+        assert!(!pre_r4_decodes(&blob.bytes));
+
+        // Snapshot without bit 3: non-authoritative, never streamed.
+        local.authoritative_membership = false;
+        let uncert =
+            Arc::new(encode_snapshot(&local, snap.revision(), Revision(0), &snap, 1).unwrap());
+        assert_eq!(uncert.bytes[6..8], [2, 0]);
+        assert!(
+            !decode_snapshot_meta(&uncert.bytes)
+                .unwrap()
+                .0
+                .authoritative_membership
+        );
+        assert!(
+            wire_blob(&uncert).is_err(),
+            "uncertified snapshot has a wire form"
+        );
+        assert!(!carries_local_membership_flags(&uncert.bytes));
+
+        // Authoritative snapshot with empty voters: never streamed either.
+        let mut empty_voters = meta(10);
+        empty_voters.membership = Membership::default();
+        let empty_blob = Arc::new(
+            encode_snapshot(&empty_voters, snap.revision(), Revision(0), &snap, 1).unwrap(),
+        );
+        assert!(wire_blob(&empty_blob).is_err());
+
+        // Unknown flag bits (e.g. bit 4 = 16) are rejected cleanly.
+        for bad_flags in [16u16, 24u16, 32u16] {
+            let (mut meta, raw_len, payload) = decode_snapshot_meta(&uncert.bytes).unwrap();
+            meta.min_replay_lsn = 0;
+            let mut buf = envelope(&meta, raw_len, payload);
+            buf[6..8].copy_from_slice(&bad_flags.to_le_bytes());
+            let header_len = buf.len() - payload.len() - 4;
+            let crc = rk_wal::crc32c(&buf[..header_len]);
+            buf[header_len..header_len + 4].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(
+                decode_snapshot_meta(&buf).unwrap_err(),
+                CodecError::Invalid("snapshot flags"),
+                "flags {bad_flags:#x}"
+            );
+        }
+    }
+}

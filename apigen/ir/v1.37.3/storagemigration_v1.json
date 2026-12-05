@@ -1,0 +1,32 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "storagemigration/v1",
+ "group": "storagemigration.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/storagemigration/v1",
+ "proto_package": "k8s.io.api.storagemigration.v1",
+ "messages": [
+  {"name":"StorageVersionMigration","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storagemigration/v1.StorageVersionMigrationSpec"},"go_type":"v1.StorageVersionMigrationSpec","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"storagemigration/v1.StorageVersionMigrationStatus"},"go_type":"v1.StorageVersionMigrationStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StorageVersionMigrationList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storagemigration/v1.StorageVersionMigration"},"go_type":"[]v1.StorageVersionMigration","nullable":true}
+  ]},
+  {"name":"StorageVersionMigrationSpec","fields": [
+   {"go":"Resource","json":"resource","tag":1,"proto_name":"resource","type":{"shape":"value","kind":"msg","msg":"meta/v1.GroupResource"},"go_type":"v1.GroupResource"}
+  ]},
+  {"name":"StorageVersionMigrationStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]},
+   {"go":"ResourceVersion","json":"resourceVersion","tag":2,"proto_name":"resourceVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"StorageVersionMigration","msg":"storagemigration/v1.StorageVersionMigration","list_kind":"StorageVersionMigrationList","list_msg":"storagemigration/v1.StorageVersionMigrationList","plural":"storageversionmigrations","singular":"storageversionmigration","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]}
+ ],
+ "defaults": []
+}

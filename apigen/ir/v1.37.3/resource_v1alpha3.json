@@ -1,0 +1,101 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "resource/v1alpha3",
+ "group": "resource.k8s.io",
+ "version": "v1alpha3",
+ "go_package": "k8s.io/api/resource/v1alpha3",
+ "proto_package": "k8s.io.api.resource.v1alpha3",
+ "messages": [
+  {"name":"DeviceTaint","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Value","json":"value","tag":2,"proto_name":"value","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Effect","json":"effect","tag":3,"proto_name":"effect","type":{"shape":"value","kind":"str"},"go_type":"v1alpha3.DeviceTaintEffect"},
+   {"go":"TimeAdded","json":"timeAdded","tag":4,"proto_name":"timeAdded","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceTaintRule","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"resource/v1alpha3.DeviceTaintRuleSpec"},"go_type":"v1alpha3.DeviceTaintRuleSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"resource/v1alpha3.DeviceTaintRuleStatus"},"go_type":"v1alpha3.DeviceTaintRuleStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceTaintRuleList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"resource/v1alpha3.DeviceTaintRule"},"go_type":"[]v1alpha3.DeviceTaintRule","nullable":true}
+  ]},
+  {"name":"DeviceTaintRuleSpec","fields": [
+   {"go":"DeviceSelector","json":"deviceSelector","tag":1,"proto_name":"deviceSelector","type":{"shape":"ptr","kind":"msg","msg":"resource/v1alpha3.DeviceTaintSelector"},"go_type":"*v1alpha3.DeviceTaintSelector","omit_empty":true,"optional":true},
+   {"go":"Taint","json":"taint","tag":2,"proto_name":"taint","type":{"shape":"value","kind":"msg","msg":"resource/v1alpha3.DeviceTaint"},"go_type":"v1alpha3.DeviceTaint","omit_empty":true}
+  ]},
+  {"name":"DeviceTaintRuleStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"DeviceTaintSelector","fields": [
+   {"go":"Driver","json":"driver","tag":2,"proto_name":"driver","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Pool","json":"pool","tag":3,"proto_name":"pool","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Device","json":"device","tag":4,"proto_name":"device","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PartitionTypeStatus","fields": [
+   {"go":"Attribute","json":"attribute","tag":4,"proto_name":"attribute","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Total","json":"total","tag":2,"proto_name":"total","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true},
+   {"go":"Allocatable","json":"allocatable","tag":3,"proto_name":"allocatable","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true}
+  ]},
+  {"name":"PoolStatus","fields": [
+   {"go":"Driver","json":"driver","tag":1,"proto_name":"driver","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"PoolName","json":"poolName","tag":2,"proto_name":"poolName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Generation","json":"generation","tag":9,"proto_name":"generation","type":{"shape":"value","kind":"i64"},"go_type":"int64"},
+   {"go":"ResourceSliceCount","json":"resourceSliceCount","tag":8,"proto_name":"resourceSliceCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"TotalDevices","json":"totalDevices","tag":4,"proto_name":"totalDevices","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"AllocatedDevices","json":"allocatedDevices","tag":5,"proto_name":"allocatedDevices","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"AvailableDevices","json":"availableDevices","tag":6,"proto_name":"availableDevices","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"UnavailableDevices","json":"unavailableDevices","tag":7,"proto_name":"unavailableDevices","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"NodeName","json":"nodeName","tag":3,"proto_name":"nodeName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"ValidationError","json":"validationError","tag":10,"proto_name":"validationError","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"PartitionSummary","json":"partitionSummary","tag":11,"proto_name":"partitionSummary","type":{"shape":"list","kind":"msg","msg":"resource/v1alpha3.PartitionTypeStatus"},"go_type":"[]v1alpha3.PartitionTypeStatus","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ShareableSummary","json":"shareableSummary","tag":13,"proto_name":"shareableSummary","type":{"shape":"ptr","kind":"msg","msg":"resource/v1alpha3.ShareableSummaryStatus"},"go_type":"*v1alpha3.ShareableSummaryStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ResourcePoolStatusRequest","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"resource/v1alpha3.ResourcePoolStatusRequestSpec"},"go_type":"v1alpha3.ResourcePoolStatusRequestSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"ptr","kind":"msg","msg":"resource/v1alpha3.ResourcePoolStatusRequestStatus"},"go_type":"*v1alpha3.ResourcePoolStatusRequestStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ResourcePoolStatusRequestList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"resource/v1alpha3.ResourcePoolStatusRequest"},"go_type":"[]v1alpha3.ResourcePoolStatusRequest","nullable":true}
+  ]},
+  {"name":"ResourcePoolStatusRequestSpec","fields": [
+   {"go":"Driver","json":"driver","tag":1,"proto_name":"driver","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"PoolName","json":"poolName","tag":2,"proto_name":"poolName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Limit","json":"limit","tag":3,"proto_name":"limit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"DefaultPartitionTypeAttribute","json":"defaultPartitionTypeAttribute","tag":4,"proto_name":"defaultPartitionTypeAttribute","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ResourcePoolStatusRequestStatus","fields": [
+   {"go":"PoolCount","json":"poolCount","tag":6,"proto_name":"poolCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true},
+   {"go":"Pools","json":"pools","tag":2,"proto_name":"pools","type":{"shape":"list","kind":"msg","msg":"resource/v1alpha3.PoolStatus"},"go_type":"[]v1alpha3.PoolStatus","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Conditions","json":"conditions","tag":3,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"ShareableCapacityStatus","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Total","json":"total","tag":2,"proto_name":"total","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true},
+   {"go":"Consumed","json":"consumed","tag":3,"proto_name":"consumed","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true},
+   {"go":"Available","json":"available","tag":4,"proto_name":"available","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true}
+  ]},
+  {"name":"ShareableSummaryStatus","fields": [
+   {"go":"FullyAvailableDevices","json":"fullyAvailableDevices","tag":1,"proto_name":"fullyAvailableDevices","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true},
+   {"go":"PartiallyAvailableDevices","json":"partiallyAvailableDevices","tag":2,"proto_name":"partiallyAvailableDevices","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true},
+   {"go":"Capacity","json":"capacity","tag":3,"proto_name":"capacity","type":{"shape":"list","kind":"msg","msg":"resource/v1alpha3.ShareableCapacityStatus"},"go_type":"[]v1alpha3.ShareableCapacityStatus","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"DeviceTaintRule","msg":"resource/v1alpha3.DeviceTaintRule","list_kind":"DeviceTaintRuleList","list_msg":"resource/v1alpha3.DeviceTaintRuleList","plural":"devicetaintrules","singular":"devicetaintrule","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]},
+  {"kind":"ResourcePoolStatusRequest","msg":"resource/v1alpha3.ResourcePoolStatusRequest","list_kind":"ResourcePoolStatusRequestList","list_msg":"resource/v1alpha3.ResourcePoolStatusRequestList","plural":"resourcepoolstatusrequests","singular":"resourcepoolstatusrequest","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]}
+ ],
+ "defaults": [
+  {"msg":"resource/v1alpha3.DeviceTaint","field":"timeAdded","op":"computed","source":"set_defaults","func":"SetDefaults_DeviceTaint","rule":"resource.deviceTaintTimeAdded"},
+  {"msg":"resource/v1alpha3.ResourcePoolStatusRequestSpec","field":"limit","op":"set_if_nil","value":"100","source":"marker","func":"+default"},
+  {"msg":"resource/v1alpha3.ResourcePoolStatusRequestSpec","field":"limit","op":"set_if_nil","value":"100","source":"set_defaults","func":"SetDefaults_ResourcePoolStatusRequestSpec"}
+ ]
+}

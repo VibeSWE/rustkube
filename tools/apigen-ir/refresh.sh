@@ -50,12 +50,14 @@ mod_version() {
 }
 api_v=$(mod_version k8s.io/api)
 machinery_v=$(mod_version k8s.io/apimachinery)
-if [[ -z "$api_v" || -z "$machinery_v" ]]; then
-    echo "ERROR: go.mod does not pin both k8s.io/api and k8s.io/apimachinery" >&2
+apiext_v=$(mod_version k8s.io/apiextensions-apiserver)
+agg_v=$(mod_version k8s.io/kube-aggregator)
+if [[ -z "$api_v" || -z "$machinery_v" || -z "$apiext_v" || -z "$agg_v" ]]; then
+    echo "ERROR: go.mod must pin k8s.io/api, k8s.io/apimachinery, k8s.io/apiextensions-apiserver, and k8s.io/kube-aggregator" >&2
     exit 2
 fi
-if [[ "$api_v" != "$machinery_v" ]]; then
-    echo "ERROR: go.mod pins k8s.io/api $api_v but k8s.io/apimachinery $machinery_v" >&2
+if [[ "$api_v" != "$machinery_v" || "$api_v" != "$apiext_v" || "$api_v" != "$agg_v" ]]; then
+    echo "ERROR: go.mod module versions disagree (api=$api_v apimachinery=$machinery_v apiextensions=$apiext_v aggregator=$agg_v)" >&2
     exit 2
 fi
 if [[ "$tag" != v1.* || "v0.${tag#v1.}" != "$api_v" ]]; then
@@ -109,16 +111,41 @@ assert_ir_dir_confined
 
 files=(
     api__v1_openapi.json
+    apis__admissionregistration.k8s.io__v1_openapi.json
+    apis__admissionregistration.k8s.io__v1alpha1_openapi.json
+    apis__admissionregistration.k8s.io__v1beta1_openapi.json
+    apis__apiextensions.k8s.io__v1_openapi.json
+    apis__apiregistration.k8s.io__v1_openapi.json
     apis__apps__v1_openapi.json
     apis__authentication.k8s.io__v1_openapi.json
     apis__authorization.k8s.io__v1_openapi.json
     apis__autoscaling__v1_openapi.json
+    apis__autoscaling__v2_openapi.json
+    apis__batch__v1_openapi.json
+    apis__certificates.k8s.io__v1_openapi.json
+    apis__certificates.k8s.io__v1beta1_openapi.json
     apis__coordination.k8s.io__v1_openapi.json
+    apis__coordination.k8s.io__v1alpha2_openapi.json
+    apis__coordination.k8s.io__v1beta1_openapi.json
     apis__discovery.k8s.io__v1_openapi.json
     apis__events.k8s.io__v1_openapi.json
+    apis__flowcontrol.apiserver.k8s.io__v1_openapi.json
+    apis__internal.apiserver.k8s.io__v1alpha1_openapi.json
+    apis__lifecycle.k8s.io__v1alpha1_openapi.json
     apis__networking.k8s.io__v1_openapi.json
+    apis__node.k8s.io__v1_openapi.json
     apis__policy__v1_openapi.json
     apis__rbac.authorization.k8s.io__v1_openapi.json
+    apis__resource.k8s.io__v1_openapi.json
+    apis__resource.k8s.io__v1alpha3_openapi.json
+    apis__resource.k8s.io__v1beta1_openapi.json
+    apis__resource.k8s.io__v1beta2_openapi.json
+    apis__scheduling.k8s.io__v1_openapi.json
+    apis__scheduling.k8s.io__v1alpha3_openapi.json
+    apis__scheduling.k8s.io__v1beta1_openapi.json
+    apis__storage.k8s.io__v1_openapi.json
+    apis__storagemigration.k8s.io__v1_openapi.json
+    apis__storagemigration.k8s.io__v1beta1_openapi.json
 )
 
 work=$(mktemp -d)

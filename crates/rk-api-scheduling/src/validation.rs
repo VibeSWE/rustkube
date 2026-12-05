@@ -1,0 +1,155 @@
+//! `scheduling.k8s.io/v1` validation: port of
+//! `k8s.io/kubernetes/pkg/apis/scheduling/validation` (Kubernetes v1.37.3)
+//! for `PriorityClass`.
+
+use crate::defaults::{PREEMPT_LOWER_PRIORITY, PREEMPT_NEVER};
+use crate::scheduling_v1::PriorityClass;
+
+pub use rk_api_meta::validation::*;
+
+/// `scheduling.SystemPriorityClassPrefix`.
+pub const SYSTEM_PRIORITY_CLASS_PREFIX: &str = "system-";
+/// `scheduling.HighestUserDefinablePriority`.
+pub const HIGHEST_USER_DEFINABLE_PRIORITY: i32 = 1_000_000_000;
+/// `scheduling.SystemCriticalPriority`.
+pub const SYSTEM_CRITICAL_PRIORITY: i32 = 2 * HIGHEST_USER_DEFINABLE_PRIORITY;
+/// `scheduling.SystemClusterCritical`.
+pub const SYSTEM_CLUSTER_CRITICAL: &str = "system-cluster-critical";
+/// `scheduling.SystemNodeCritical`.
+pub const SYSTEM_NODE_CRITICAL: &str = "system-node-critical";
+
+/// `scheduling.SystemPriorityClasses()`: `(name, value)`; both have
+/// `globalDefault: false`.
+pub const SYSTEM_PRIORITY_CLASSES: [(&str, i32); 2] = [
+    (SYSTEM_NODE_CRITICAL, SYSTEM_CRITICAL_PRIORITY + 1000),
+    (SYSTEM_CLUSTER_CRITICAL, SYSTEM_CRITICAL_PRIORITY),
+];
+
+/// `scheduling.IsKnownSystemPriorityClass`: `Err(reason)` when `name` is not
+/// one of [`SYSTEM_PRIORITY_CLASSES`] with its exact value and
+/// `globalDefault: false`.
+pub fn is_known_system_priority_class(
+    name: &str,
+    value: i32,
+    global_default: bool,
+) -> Result<(), String> {
+    let Some((_, want)) = SYSTEM_PRIORITY_CLASSES.iter().find(|(n, _)| *n == name) else {
+        return Err(format!("{name} is not a known system priority class"));
+    };
+    if *want != value {
+        return Err(format!("value of {name} PriorityClass must be {want}"));
+    }
+    if global_default {
+        return Err(format!(
+            "globalDefault of {name} PriorityClass must be false"
+        ));
+    }
+    Ok(())
+}
+
+/// `ValidatePreemptionPolicy`.
+#[must_use]
+pub fn validate_preemption_policy(policy: Option<&str>, path: &FieldPath) -> ErrorList {
+    match policy {
+        None => FieldError::required(path, "").into(),
+        Some(PREEMPT_LOWER_PRIORITY | PREEMPT_NEVER) => ErrorList::new(),
+        Some(p) => {
+            FieldError::not_supported(path, p, &[PREEMPT_LOWER_PRIORITY, PREEMPT_NEVER]).into()
+        }
+    }
+}
+
+/// `ValidatePriorityClass`.
+#[must_use]
+pub fn validate_priority_class(pc: &PriorityClass) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &pc.metadata,
+        false,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    if pc.metadata.name.starts_with(SYSTEM_PRIORITY_CLASS_PREFIX) {
+        if let Err(why) =
+            is_known_system_priority_class(&pc.metadata.name, pc.value, pc.global_default)
+        {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("metadata").child("name"),
+                format!(
+                    "priority class names with '{SYSTEM_PRIORITY_CLASS_PREFIX}' prefix are reserved for system use only. error: {why}"
+                ),
+            ));
+        }
+    } else if pc.value > HIGHEST_USER_DEFINABLE_PRIORITY {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("value"),
+            format!(
+                "maximum allowed value of a user defined priority is {HIGHEST_USER_DEFINABLE_PRIORITY}"
+            ),
+        ));
+    }
+    if pc.preemption_policy.is_some() {
+        errs.append(validate_preemption_policy(
+            pc.preemption_policy.as_deref(),
+            &FieldPath::new("preemptionPolicy"),
+        ));
+    }
+    errs
+}
+
+/// `ValidatePriorityClassUpdate`: `value` and `preemptionPolicy` are
+/// immutable.
+#[must_use]
+pub fn validate_priority_class_update(pc: &PriorityClass, old: &PriorityClass) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&pc.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if pc.value != old.value {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("value"),
+            "may not be changed in an update.",
+        ));
+    }
+    errs.append(validate_immutable_field(
+        &pc.preemption_policy,
+        &old.preemption_policy,
+        &FieldPath::new("preemptionPolicy"),
+        || BadValue::opt_str(pc.preemption_policy.as_deref()),
+    ));
+    errs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pc(name: &str, value: i32) -> PriorityClass {
+        let mut p = PriorityClass::default();
+        p.metadata.name = name.to_owned();
+        p.value = value;
+        p
+    }
+
+    #[test]
+    fn user_and_system_classes() {
+        assert!(validate_priority_class(&pc("high", 1000)).is_empty());
+        assert_eq!(validate_priority_class(&pc("huge", 1_000_000_001)).len(), 1);
+        assert!(
+            validate_priority_class(&pc(SYSTEM_CLUSTER_CRITICAL, SYSTEM_CRITICAL_PRIORITY))
+                .is_empty()
+        );
+        assert_eq!(validate_priority_class(&pc("system-x", 5)).len(), 1);
+        let mut bad = pc("p", 1);
+        bad.preemption_policy = Some("Sometimes".to_owned());
+        assert_eq!(validate_priority_class(&bad).len(), 1);
+    }
+
+    #[test]
+    fn value_and_policy_are_immutable() {
+        let mut old = pc("p", 1);
+        old.metadata.resource_version = "1".to_owned();
+        let mut new = old.clone();
+        new.value = 2;
+        new.preemption_policy = Some(PREEMPT_NEVER.to_owned());
+        let errs = validate_priority_class_update(&new, &old);
+        assert_eq!(errs.len(), 2, "{errs:?}");
+    }
+}

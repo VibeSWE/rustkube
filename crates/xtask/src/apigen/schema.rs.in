@@ -63,6 +63,8 @@ pub enum Kind {
     FieldsV1,
     /// `runtime.RawExtension`: embedded raw object.
     RawExtension,
+    /// `apiextensions/v1.JSON`: arbitrary raw JSON value (`null` when empty).
+    Json,
     /// `interface{}`: preserve-unknown JSON value (Table cells).
     Any,
     /// Generated message ([`FieldDesc::msg`] names it).
@@ -177,7 +179,8 @@ impl FieldDesc {
             12 => Kind::IntOrString,
             13 => Kind::FieldsV1,
             14 => Kind::RawExtension,
-            15 => Kind::Any,
+            15 => Kind::Json,
+            16 => Kind::Any,
             _ => Kind::Msg,
         }
     }
@@ -211,6 +214,18 @@ pub const MSG_JSON_ONLY: u8 = 2;
 pub const MSG_STRUCT_ATOMIC: u8 = 4;
 /// `+structType=granular`.
 pub const MSG_STRUCT_GRANULAR: u8 = 8;
+/// Polymorphic JSON union: `apiextensions/v1.JSONSchemaPropsOrBool`
+/// (`bool` or `JSONSchemaProps`; field 0 = `allows: bool`, field 1 = `schema: Option<Box<JSONSchemaProps>>`).
+pub const MSG_JSON_SCHEMA_OR_BOOL: u8 = 16;
+/// Polymorphic JSON union: `apiextensions/v1.JSONSchemaPropsOrArray`
+/// (`JSONSchemaProps` or `[]JSONSchemaProps`; field 0 = `schema`, field 1 = `json_schemas`).
+pub const MSG_JSON_SCHEMA_OR_ARRAY: u8 = 32;
+/// Polymorphic JSON union: `apiextensions/v1.JSONSchemaPropsOrStringArray`
+/// (`JSONSchemaProps` or `[]string`; field 0 = `schema`, field 1 = `property`).
+pub const MSG_JSON_SCHEMA_OR_STRING_ARRAY: u8 = 64;
+/// Mask of all polymorphic JSON union flags on [`MessageDesc::flags`].
+pub const MSG_JSON_UNION_MASK: u8 =
+    MSG_JSON_SCHEMA_OR_BOOL | MSG_JSON_SCHEMA_OR_ARRAY | MSG_JSON_SCHEMA_OR_STRING_ARRAY;
 
 /// One message (14 bytes): its name and its ranges in the group tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +447,49 @@ pub struct DefaultEntry {
 
 const _: () = assert!(core::mem::size_of::<DefaultEntry>() == 24);
 
+/// A served kind's API group / version / kind: the GVK a `k8s\0` protobuf
+/// envelope or an empty `TypeMeta` defaults to and is verified against
+/// (`runtime.Scheme.ObjectKinds`).
+///
+/// Generated [`Message`] impls of a group's served kinds and their `<Kind>List`
+/// messages carry it as [`Message::GVK`], so codecs resolve the GVK of *any*
+/// generated type statically, without scanning per-group `KINDS` tables (an
+/// `events.k8s.io/v1` `Event` is never confused with the core `v1` `Event`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Gvk {
+    /// API group (`""` for the legacy core group).
+    pub group: &'static str,
+    /// API version.
+    pub version: &'static str,
+    /// Kind.
+    pub kind: &'static str,
+}
+
+impl Gvk {
+    /// A GVK from its parts.
+    #[inline]
+    pub const fn new(group: &'static str, version: &'static str, kind: &'static str) -> Self {
+        Self {
+            group,
+            version,
+            kind,
+        }
+    }
+
+    /// True when `api_version` (`group/version`, or `version` alone for the
+    /// core group) names this GVK's group-version.
+    #[inline]
+    pub fn matches_api_version(&self, api_version: &str) -> bool {
+        if self.group.is_empty() {
+            return api_version == self.version;
+        }
+        api_version
+            .strip_prefix(self.group)
+            .and_then(|r| r.strip_prefix('/'))
+            == Some(self.version)
+    }
+}
+
 /// [`KindEntry::flags`]: the resource is namespace-scoped.
 pub const KIND_NAMESPACED: u8 = 1;
 
@@ -590,6 +648,9 @@ pub trait Message: Value + Default {
     const MSG: MsgId;
     /// Number of fields (`FIELDS` rows) of this message.
     const FIELD_COUNT: u8;
+    /// The served GVK of this message when it is a served kind (or its
+    /// `<Kind>List`) of its group; `None` for nested and unserved types.
+    const GVK: Option<Gvk> = None;
 
     /// This message's descriptor tables.
     fn schema() -> Option<Schema>;
@@ -634,6 +695,10 @@ pub trait WellKnown: Value + Default {
 /// messages, and `Option` / `Vec` / `BTreeMap<String, _>` / `Box` of those.
 /// `accept` dispatches statically into a [`ValueVisitor`].
 pub trait Value: 'static {
+    /// Heap bytes allocated by `Self::default()` (nonzero only for `Box<T>`,
+    /// so decoders can charge `max_decoded_bytes` before boxing a nested
+    /// message).
+    const DEFAULT_HEAP_BYTES: usize = 0;
     /// Hands `self` to `v` with its concrete type.
     fn accept<V: ValueVisitor>(&self, v: &mut V);
     /// Hands `&mut self` to `v` with its concrete type.
@@ -781,6 +846,7 @@ impl<T: Value + Default> Value for BTreeMap<String, T> {
 
 /// `Box` is storage only (recursive messages): transparent.
 impl<T: Value> Value for Box<T> {
+    const DEFAULT_HEAP_BYTES: usize = core::mem::size_of::<T>();
     #[inline]
     fn accept<V: ValueVisitor>(&self, v: &mut V) {
         (**self).accept(v);

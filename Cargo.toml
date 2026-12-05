@@ -9,20 +9,58 @@
 #     crates/rk-client-api  RkClient RPITIT trait, Identity, Subresource, WatchStream, ClientError, TransportClient
 #     crates/rk-dyndoc      arena-backed dynamic JSON document (DynDoc) with iterative parser & canonical encoder
 #     crates/rk-schema      compiled OpenAPI v3 structural schema IR (fused decode+prune, defaulting, validation+ratcheting)
+#     crates/rk-cel         schema-typed, KEP-2876 cost-budgeted Kubernetes CEL compiler & evaluator over DynDoc
 #     crates/rk-api-<group> generated Phase-1 API groups (core, apps, authentication, authorization,
 #                           autoscaling, coordination, discovery, events, networking, policy, rbac)
 #                           + upstream defaulting & validation ports
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
+#     crates/rk-authz-eval  hot zero-dep RBAC evaluator kernel: interned RbacSnapshot, VerbMask index,
+#                           zero-alloc authorize, escalate/bind prevention (Track 04 §2.3)
+#     crates/rk-authz       RBAC compiler, ClusterRole aggregation, bootstrap policy, SnapshotStore,
+#                           AuthorizerChain + SubjectAccessReview family (Track 04 §2.3)
+#   Tier 1 (storage value transformer, zero async runtime, single `ring` crypto stack):
+#     crates/rk-crypto-kms  fail-closed Secrets encryption at rest: AEAD + KMS v2 envelope,
+#                           prefix-routed TransformerChain, EncryptedKvStore<S>, online rotation
+#   Tier 1 (wire hot kernel, zero async runtime, zero serde_json/prost):
+#     crates/rk-wire        K8s URL/query parser, RFC 7231 negotiation, JSON + k8s\0 protobuf codecs,
+#                           watch framing, Table / PartialObjectMetadata projection
 #   Tier 1 (storage hot kernel, zero async runtime, rustix-only I/O):
 #     crates/rk-wal         NOCOW recycled segment ring, CRC32C epoch frames, group commit, seal-on-open recovery
+#   Tier 1 (durable store, zero async runtime, dedicated writer/checkpoint OS threads):
+#     crates/rk-raft-store  single-voter (term, index) CRC log over rk-wal -> rk-mvcc-cacher, CRC32C checkpoints
+#   Tier 1 (store tooling, zero async runtime, std-only I/O):
+#     crates/rk-raft-store-snapshot portable RKSNAP archive (CRC32C frames + SHA-256 trailer),
+#                           cold / checkpoint-only / live save, staged 1- or N-voter restore
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
+#   Tier 1 (node, CSI plugin manager + volume reconciler, tokio + bare hyper HTTP/2 UDS):
+#     crates/rk-csi-node    inotify plugins_registry watcher, kubelet registration handshake,
+#                           CSI v1 Identity/Node gRPC over UDS (hand-rolled proto3, no tonic/prost)
+#     crates/rk-volume-manager per-volume actor DSW/ASW reconciler: stage/publish ordering,
+#                           vol_data.json journal + mountinfo crash reconstruction
+#   Tier 1 (patch engines, zero async runtime / zero I/O):
+#     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
 #   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
 #     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
+#   Tier 1 (storage binding library, zero async runtime / zero I/O):
+#     crates/rk-volume-binding shared VolumeBinding library (Track 09): PV matching, WFFC topology,
+#                           assume cache, CSI limits, VolumeAttachment naming
+#   Tier 2 (scheduler, hot kernel + async framework):
+#     crates/rk-scheduler-core hot opt-level=3 kernel: interned incremental ClusterSnapshot,
+#                           assume/forget, full-scan oracle, static-dispatch Filter/Score plugins,
+#                           zero-alloc schedule_pod via reusable ScheduleScratch (Track 05)
+#     crates/rk-scheduler   event-driven activeQ/backoffQ/unschedulableQ, informer-fed snapshot,
+#                           optimistic async pods/binding over RkClient (Track 05)
+#     crates/rk-kubelet-streaming authenticated kubelet :10250 HTTPS server: /containerLogs
+#                           (CRI P/F, rotation-safe follow), /exec + /attach (WS v1-v5, SPDY/3.1),
+#                           /portForward (pod netns via SCM_RIGHTS), /metrics/resource (cgroup v2)
 #   Tier 3 (binaries & tooling):
+#     crates/rustkube       multicall CLI: `rustkube ctl snapshot save|restore|verify|status`
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
+#     crates/rustkube-server-single `server --single-node`: apiserver + RaftStore + scheduler +
+#                           kubelet over the authenticated Loopback transport (authz/admission/audit)
 #   Test tooling (dev-only, never linked into shipped binaries):
 #     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
 #   Phase-0 spikes (throwaway evidence crates, never linked into shipped binaries):
@@ -41,6 +79,7 @@ members = [
     "crates/rk-client-api",
     "crates/rk-dyndoc",
     "crates/rk-schema",
+    "crates/rk-cel",
     "crates/rk-api-core",
     "crates/rk-api-apps",
     "crates/rk-api-authentication",
@@ -52,23 +91,66 @@ members = [
     "crates/rk-api-networking",
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
+    "crates/rk-api-scheduling",
+    "crates/rk-api-batch",
+    "crates/rk-api-storage",
+    "crates/rk-api-node",
+    "crates/rk-api-certificates",
+    "crates/rk-api-admissionregistration",
+    "crates/rk-api-flowcontrol",
+    "crates/rk-api-internal",
+    "crates/rk-api-lifecycle",
+    "crates/rk-api-resource",
+    "crates/rk-api-storagemigration",
+    "crates/rk-api-apiextensions",
+    "crates/rk-api-apiregistration",
+    "crates/rk-admission",
+    "crates/rk-authz-eval",
+    "crates/rk-authz",
+    "crates/rk-apf",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wire",
     "crates/rk-wal",
+    "crates/rk-raft-store",
+    "crates/rk-raft-store-snapshot",
+    "crates/rk-ssa",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
+    "crates/rk-authn",
+    "crates/rk-informer",
+    "crates/rk-workqueue",
+    "crates/rk-controller-runtime",
+    "crates/rk-client-remote",
+    "crates/rk-scheduler-core",
+    "crates/rk-volume-binding",
+    "crates/rk-scheduler",
+    "crates/rk-apiserver",
+    "crates/rk-crypto-kms",
+    "crates/rk-controller-manager",
     "crates/xtask",
     "crates/rk-cni",
+    "crates/rk-proxy-model",
+    "crates/rk-proxy-nft",
+    "crates/rk-proxy",
+    "crates/rk-dns-wire",
     "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
     "crates/rustkube-anchor",
     "crates/rustkube-rt",
+    "crates/rustkube",
     "crates/rk-etcd-shim",
     "crates/rk-raft-spike",
     "crates/rk-wal-spike",
     "crates/rustkube-oci",
+    "crates/rk-kubelet",
+    "crates/rustkube-kubelet-rt",
+    "crates/rk-kubelet-streaming",
+    "crates/rustkube-server-single",
+    "crates/rk-csi-node",
+    "crates/rk-volume-manager",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -84,6 +166,7 @@ default-members = [
     "crates/rk-client-api",
     "crates/rk-dyndoc",
     "crates/rk-schema",
+    "crates/rk-cel",
     "crates/rk-api-core",
     "crates/rk-api-apps",
     "crates/rk-api-authentication",
@@ -95,18 +178,61 @@ default-members = [
     "crates/rk-api-networking",
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
+    "crates/rk-api-scheduling",
+    "crates/rk-api-batch",
+    "crates/rk-api-storage",
+    "crates/rk-api-node",
+    "crates/rk-api-certificates",
+    "crates/rk-api-admissionregistration",
+    "crates/rk-api-flowcontrol",
+    "crates/rk-api-internal",
+    "crates/rk-api-lifecycle",
+    "crates/rk-api-resource",
+    "crates/rk-api-storagemigration",
+    "crates/rk-api-apiextensions",
+    "crates/rk-api-apiregistration",
+    "crates/rk-admission",
+    "crates/rk-authz-eval",
+    "crates/rk-authz",
+    "crates/rk-apf",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wire",
     "crates/rk-wal",
+    "crates/rk-raft-store",
+    "crates/rk-raft-store-snapshot",
+    "crates/rk-ssa",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
+    "crates/rk-authn",
+    "crates/rk-informer",
+    "crates/rk-workqueue",
+    "crates/rk-controller-runtime",
+    "crates/rk-client-remote",
+    "crates/rk-scheduler-core",
+    "crates/rk-volume-binding",
+    "crates/rk-scheduler",
+    "crates/rk-apiserver",
+    "crates/rk-crypto-kms",
+    "crates/rk-controller-manager",
     "crates/xtask",
     "crates/rk-cni",
+    "crates/rk-proxy-model",
+    "crates/rk-proxy-nft",
+    "crates/rk-proxy",
+    "crates/rk-dns-wire",
     "crates/rk-proxy-spike",
     "crates/rustkube-anchor",
     "crates/rustkube-oci",
     "crates/rustkube-rt",
+    "crates/rk-kubelet",
+    "crates/rustkube-kubelet-rt",
+    "crates/rk-kubelet-streaming",
+    "crates/rustkube",
+    "crates/rustkube-server-single",
+    "crates/rk-csi-node",
+    "crates/rk-volume-manager",
 ]
 
 [workspace.package]
@@ -125,14 +251,69 @@ rk-api-meta = { path = "crates/rk-api-meta" }
 rk-client-api = { path = "crates/rk-client-api" }
 rk-dyndoc = { path = "crates/rk-dyndoc" }
 rk-schema = { path = "crates/rk-schema" }
+rk-cel = { path = "crates/rk-cel" }
 rk-api-core = { path = "crates/rk-api-core" }
+rk-api-apps = { path = "crates/rk-api-apps" }
+rk-api-authentication = { path = "crates/rk-api-authentication" }
+rk-api-authorization = { path = "crates/rk-api-authorization" }
+rk-api-autoscaling = { path = "crates/rk-api-autoscaling" }
+rk-api-coordination = { path = "crates/rk-api-coordination" }
+rk-api-discovery = { path = "crates/rk-api-discovery" }
+rk-api-events = { path = "crates/rk-api-events" }
+rk-api-networking = { path = "crates/rk-api-networking" }
+rk-api-policy = { path = "crates/rk-api-policy" }
+rk-api-rbac = { path = "crates/rk-api-rbac" }
+rk-api-scheduling = { path = "crates/rk-api-scheduling" }
+rk-api-batch = { path = "crates/rk-api-batch" }
+rk-api-storage = { path = "crates/rk-api-storage" }
+rk-api-node = { path = "crates/rk-api-node" }
+rk-api-certificates = { path = "crates/rk-api-certificates" }
+rk-api-admissionregistration = { path = "crates/rk-api-admissionregistration" }
+rk-api-flowcontrol = { path = "crates/rk-api-flowcontrol" }
+rk-api-internal = { path = "crates/rk-api-internal" }
+rk-api-lifecycle = { path = "crates/rk-api-lifecycle" }
+rk-api-resource = { path = "crates/rk-api-resource" }
+rk-api-storagemigration = { path = "crates/rk-api-storagemigration" }
+rk-api-apiextensions = { path = "crates/rk-api-apiextensions" }
+rk-api-apiregistration = { path = "crates/rk-api-apiregistration" }
+rk-admission = { path = "crates/rk-admission" }
+rk-authn = { path = "crates/rk-authn" }
+rk-authz-eval = { path = "crates/rk-authz-eval" }
+rk-authz = { path = "crates/rk-authz" }
+rk-apf = { path = "crates/rk-apf" }
+rk-client-remote = { path = "crates/rk-client-remote" }
+rk-apiserver = { path = "crates/rk-apiserver" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
+rk-wal = { path = "crates/rk-wal" }
+rk-raft-store = { path = "crates/rk-raft-store" }
+rk-raft-store-snapshot = { path = "crates/rk-raft-store-snapshot" }
+rk-wire = { path = "crates/rk-wire" }
+rk-ssa = { path = "crates/rk-ssa" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
 rk-projected = { path = "crates/rk-projected" }
 rk-stream = { path = "crates/rk-stream" }
+rk-informer = { path = "crates/rk-informer" }
+rk-workqueue = { path = "crates/rk-workqueue" }
+rk-controller-runtime = { path = "crates/rk-controller-runtime" }
+rk-scheduler-core = { path = "crates/rk-scheduler-core" }
+rk-volume-binding = { path = "crates/rk-volume-binding" }
+rk-scheduler = { path = "crates/rk-scheduler" }
+rk-crypto-kms = { path = "crates/rk-crypto-kms" }
+rk-proxy-model = { path = "crates/rk-proxy-model" }
+rk-proxy-nft = { path = "crates/rk-proxy-nft" }
+rk-proxy = { path = "crates/rk-proxy" }
+rk-dns-wire = { path = "crates/rk-dns-wire" }
+rk-controller-manager = { path = "crates/rk-controller-manager" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
+rustkube-oci = { path = "crates/rustkube-oci" }
+rustkube-rt = { path = "crates/rustkube-rt" }
+rk-kubelet = { path = "crates/rk-kubelet" }
+rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
+rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
+rk-csi-node = { path = "crates/rk-csi-node" }
+rk-volume-manager = { path = "crates/rk-volume-manager" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)
@@ -256,6 +437,24 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-wal]
+opt-level = 3
+
+[profile.release.package.rk-wire]
+opt-level = 3
+
+[profile.release.package.rk-authz-eval]
+opt-level = 3
+
+[profile.release.package.rk-scheduler-core]
+opt-level = 3
+
+[profile.release.package.rk-cel]
+opt-level = 3
+
+[profile.release.package.rk-dyndoc]
+opt-level = 3
+
+[profile.release.package.rk-dns-wire]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).

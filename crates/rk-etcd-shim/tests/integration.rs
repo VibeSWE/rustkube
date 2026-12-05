@@ -1028,7 +1028,7 @@ async fn maintenance_cluster_and_http_health_version_endpoints() {
         ("/livez", "text/plain", "ok\n"),
         ("/readyz", "text/plain", "ok\n"),
     ] {
-        let mut sock = TcpStream::connect(handle.addr()).await.unwrap();
+        let mut sock = TcpStream::connect(handle.addr().unwrap()).await.unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         sock.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
@@ -2523,4 +2523,1399 @@ async fn watch_when_ring_evicts_head_advertises_next_rev_and_retry_succeeds() {
 
     drop(wtx);
     handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// etcd-native revision numbering, rk-raft-store backend, Unix-domain sockets.
+// ---------------------------------------------------------------------------
+
+async fn collect_watch_events(
+    stream: &mut tonic::Streaming<rk_etcd_shim::proto::etcdserverpb::WatchResponse>,
+    n: usize,
+) -> Vec<rk_etcd_shim::proto::mvccpb::Event> {
+    let mut events = Vec::new();
+    while events.len() < n {
+        let msg = timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("watch event timeout")
+            .expect("collect_watch_events")
+            .expect("collect_watch_events");
+        assert!(!msg.canceled, "watch canceled: {msg:?}");
+        events.extend(msg.events);
+    }
+    events
+}
+
+async fn open_watch(
+    client: &mut EtcdClient,
+    key: &[u8],
+    range_end: &[u8],
+    start_revision: i64,
+) -> (
+    mpsc::Sender<WatchRequest>,
+    tonic::Streaming<rk_etcd_shim::proto::etcdserverpb::WatchResponse>,
+) {
+    let (wtx, wrx) = mpsc::channel(8);
+    let mut stream = client.watch(mpsc_stream(wrx)).await.expect("open_watch");
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: key.to_vec(),
+            range_end: range_end.to_vec(),
+            start_revision,
+            prev_kv: true,
+            ..Default::default()
+        })),
+    })
+    .await
+    .expect("open_watch");
+    let created = timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("open_watch")
+        .expect("open_watch")
+        .expect("open_watch");
+    assert!(created.created && !created.canceled, "{created:?}");
+    (wtx, stream)
+}
+
+async fn next_watch_response(
+    stream: &mut tonic::Streaming<rk_etcd_shim::proto::etcdserverpb::WatchResponse>,
+) -> rk_etcd_shim::proto::etcdserverpb::WatchResponse {
+    timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("watch response timeout")
+        .expect("watch response")
+        .expect("watch stream ended")
+}
+
+/// Opens a watch at `start_revision` and expects etcd's compacted answer: `created`,
+/// then `canceled` with `compact_revision`; returns that `compact_revision`.
+async fn watch_compacted_revision(client: &mut EtcdClient, start_revision: i64) -> i64 {
+    let (wtx, wrx) = mpsc::channel(4);
+    let mut stream = client
+        .watch(mpsc_stream(wrx))
+        .await
+        .expect("watch_compacted_revision");
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/registry/".to_vec(),
+            range_end: b"/registry0".to_vec(),
+            start_revision,
+            ..Default::default()
+        })),
+    })
+    .await
+    .expect("watch_compacted_revision");
+    let created = next_watch_response(&mut stream).await;
+    assert!(created.created, "{created:?}");
+    let canceled = if created.canceled {
+        created
+    } else {
+        next_watch_response(&mut stream).await
+    };
+    assert!(canceled.canceled, "{canceled:?}");
+    assert!(canceled.events.is_empty(), "{canceled:?}");
+    canceled.compact_revision
+}
+
+async fn put_rev(client: &mut EtcdClient, key: &str, value: &str) -> i64 {
+    client
+        .put(PutRequest {
+            key: key.as_bytes().to_vec(),
+            value: value.as_bytes().to_vec(),
+            ..Default::default()
+        })
+        .await
+        .expect("put_rev")
+        .header
+        .expect("put_rev")
+        .revision
+}
+
+/// Regression (`test-k8s-storage-correctness`): the upstream Kubernetes storage
+/// correctness suite picks "past" resourceVersions uniformly from `[1, current)`
+/// of a fresh etcd and expects each to be a readable, never-compacted revision.
+/// With raw `10^12`-based RustKube revisions every such read failed with `410`
+/// (Porcupine: `Illegal` on all 10 `TestCorrectness` subtests).
+#[tokio::test]
+async fn fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision() {
+    let (mut client, handle) = start_default_server().await;
+
+    // An empty store is etcd revision 1; the first write commits at 2.
+    let empty = client
+        .range(RangeRequest {
+            key: b"/registry/".to_vec(),
+            range_end: b"/registry0".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(empty.header.unwrap().revision, 1);
+    assert_eq!(put_rev(&mut client, "/registry/pods/a", "a1").await, 2);
+    assert_eq!(put_rev(&mut client, "/registry/pods/b", "b1").await, 3);
+    let del = client
+        .delete_range(DeleteRangeRequest {
+            key: b"/registry/pods/a".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(del.header.unwrap().revision, 4);
+
+    // Every revision in [1, head] is readable and shows exactly its own state.
+    for (rev, want) in [
+        (1_i64, vec![]),
+        (2, vec!["/registry/pods/a"]),
+        (3, vec!["/registry/pods/a", "/registry/pods/b"]),
+        (4, vec!["/registry/pods/b"]),
+    ] {
+        let resp = client
+            .range(RangeRequest {
+                key: b"/registry/".to_vec(),
+                range_end: b"/registry0".to_vec(),
+                revision: rev,
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("range at revision {rev}: {e}"));
+        let keys: Vec<String> = resp
+            .kvs
+            .iter()
+            .map(|kv| {
+                String::from_utf8(kv.key.clone()).expect(
+                    "fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision step 5",
+                )
+            })
+            .collect();
+        assert_eq!(keys, want, "range at revision {rev}");
+        // Historical reads report the current revision in the header.
+        assert_eq!(
+            resp.header
+                .expect(
+                    "fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision step 6"
+                )
+                .revision,
+            4
+        );
+    }
+    let b = client
+        .range(RangeRequest {
+            key: b"/registry/pods/b".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let kv = &b.kvs[0];
+    assert_eq!((kv.create_revision, kv.mod_revision, kv.version), (3, 3, 1));
+
+    // A watch from revision 1 replays the whole history (etcd: start_revision=1).
+    let (_wtx, mut stream) = open_watch(&mut client, b"/registry/", b"/registry0", 1).await;
+    let events = collect_watch_events(&mut stream, 3).await;
+    let revs: Vec<(i32, i64)> = events
+        .iter()
+        .map(|e| (e.r#type, e.kv.as_ref().unwrap().mod_revision))
+        .collect();
+    assert_eq!(
+        revs,
+        vec![
+            (EventType::Put as i32, 2),
+            (EventType::Put as i32, 3),
+            (EventType::Delete as i32, 4)
+        ]
+    );
+    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, b"a1");
+
+    // Compaction keeps etcd semantics in the shifted numbering.
+    client
+        .compact(CompactionRequest {
+            revision: 3,
+            physical: false,
+        })
+        .await
+        .unwrap();
+    let err = client
+        .range(RangeRequest {
+            key: b"/registry/".to_vec(),
+            range_end: b"/registry0".to_vec(),
+            revision: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.message(), MSG_COMPACTED);
+    let at3 = client
+        .range(RangeRequest {
+            key: b"/registry/".to_vec(),
+            range_end: b"/registry0".to_vec(),
+            revision: 3,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(at3.kvs.len(), 2);
+    handle.shutdown().await;
+}
+
+/// Serializes the Unix-socket tests against the tests that fork `bash`/`git`.
+///
+/// Under plain `cargo test` every test shares one process, so a child forked by a
+/// parallel `runner_*` test holds duplicates of a UDS test's listening socket and
+/// `<path>.lock` `flock` descriptors until its `execve` closes them: a stale socket
+/// then looks live and a released lock still held (spurious `AddrInUse`). nextest
+/// runs each test in its own process and never interleaves them.
+#[cfg(unix)]
+static FORK_VS_UDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unique_temp_dir")
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("rk-etcd-shim-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("unique_temp_dir");
+    dir
+}
+
+fn open_raft(root: &std::path::Path) -> Arc<rk_raft_store::RaftStore> {
+    use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
+    let wal = LinuxStoreConfig {
+        geometry: Geometry {
+            segment_len: 256 * 1024,
+            slots: 4,
+        },
+        sync: SyncChoice::Fixed(SyncMode::BufferedFdatasync),
+        allow_volatile: true,
+        ..LinuxStoreConfig::new(root.join("rk-wal"))
+    };
+    let (store, _report) = rk_raft_store::RaftStore::open_linux(
+        wal,
+        root.join("rk-checkpoints"),
+        rk_raft_store::RaftConfig::default(),
+    )
+    .expect("open_raft");
+    Arc::new(store)
+}
+
+async fn serve_raft(store: &Arc<rk_raft_store::RaftStore>) -> (EtcdClient, ServerHandle) {
+    let (_backend, handle) = EtcdShim::new(Arc::clone(store), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .expect("serve_raft");
+    let client = EtcdClient::connect(handle.endpoint_url())
+        .await
+        .expect("serve_raft");
+    (client, handle)
+}
+
+async fn shutdown_raft(handle: ServerHandle, store: Arc<rk_raft_store::RaftStore>) {
+    handle.shutdown().await;
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .expect("shutdown_raft");
+}
+
+/// `rk-etcd-shim --backend raft`: prevKV, CAS txns, multi-key batch txns, leases,
+/// watches and compaction through `rk-raft-store-single`, then a clean shutdown and
+/// a reopen of the same data dir with every acknowledged write (and its exact
+/// create/mod revisions and version) intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_backend_round_trips_and_survives_restart() {
+    compaction_at_first_write_survives_wal_only_restart().await;
+
+    let root = unique_temp_dir("raft");
+    let store = open_raft(&root);
+    let (mut client, handle) = serve_raft(&store).await;
+    let (_wtx, mut stream) = open_watch(&mut client, b"/registry/", b"/registry0", 0).await;
+
+    let r_a1 = put_rev(&mut client, "/registry/pods/a", "a1").await;
+    assert_eq!(r_a1, 2);
+    let p = client
+        .put(PutRequest {
+            key: b"/registry/pods/a".to_vec(),
+            value: b"a2".to_vec(),
+            prev_kv: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let r_a2 = p.header.unwrap().revision;
+    assert_eq!(p.prev_kv.unwrap().value, b"a1");
+
+    // Kubernetes-style CAS: stale mod_revision fails, current one commits.
+    let cas = |rev: i64, val: &str| TxnRequest {
+        compare: vec![Compare {
+            result: CompareResult::Equal as i32,
+            target: CompareTarget::Mod as i32,
+            key: b"/registry/pods/a".to_vec(),
+            range_end: Vec::new(),
+            target_union: Some(TargetUnion::ModRevision(rev)),
+        }],
+        success: vec![RequestOp {
+            request: Some(OpReq::RequestPut(PutRequest {
+                key: b"/registry/pods/a".to_vec(),
+                value: val.as_bytes().to_vec(),
+                ..Default::default()
+            })),
+        }],
+        failure: Vec::new(),
+    };
+    let stale = client.txn(cas(r_a1, "stale")).await.unwrap();
+    assert!(!stale.succeeded);
+    let fresh = client.txn(cas(r_a2, "a3")).await.unwrap();
+    assert!(fresh.succeeded);
+    let r_a3 = fresh.header.unwrap().revision;
+
+    // Multi-key txn commits at ONE revision (batch through the WAL).
+    let batch = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success: ["/registry/pods/b", "/registry/pods/c"]
+                .iter()
+                .map(|k| RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: k.as_bytes().to_vec(),
+                        value: b"batch".to_vec(),
+                        ..Default::default()
+                    })),
+                })
+                .collect(),
+            failure: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let r_batch = batch.header.unwrap().revision;
+    assert_eq!(r_batch, r_a3 + 1);
+
+    // Lease-attached key is deleted through the store on revoke.
+    let lease = client
+        .lease_grant(LeaseGrantRequest { ttl: 60, id: 0 })
+        .await
+        .unwrap();
+    client
+        .put(PutRequest {
+            key: b"/registry/events/e".to_vec(),
+            value: b"ev".to_vec(),
+            lease: lease.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    client
+        .lease_revoke(LeaseRevokeRequest { id: lease.id })
+        .await
+        .unwrap();
+    let gone = client
+        .range(RangeRequest {
+            key: b"/registry/events/e".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(gone.kvs.is_empty());
+
+    // Watch saw every committed revision, with prev_kv on updates and the delete.
+    let events = collect_watch_events(&mut stream, 7).await;
+    assert_eq!(events.len(), 7);
+    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, b"a1");
+    assert_eq!(events[6].r#type, EventType::Delete as i32);
+    assert_eq!(events[6].prev_kv.as_ref().unwrap().value, b"ev");
+
+    client
+        .compact(CompactionRequest {
+            revision: r_a3,
+            physical: true,
+        })
+        .await
+        .unwrap();
+    let all = |rev: i64| RangeRequest {
+        key: b"/registry/".to_vec(),
+        range_end: b"/registry0".to_vec(),
+        revision: rev,
+        ..Default::default()
+    };
+    let before = client.range(all(0)).await.unwrap();
+    let head = before.header.as_ref().unwrap().revision;
+    drop(stream);
+    shutdown_raft(handle, store).await;
+
+    // Reopen the same data dir: identical state, revisions and compaction floor.
+    let store = open_raft(&root);
+    let (mut client, handle) = serve_raft(&store).await;
+    let after = client.range(all(0)).await.unwrap();
+    assert_eq!(after.header.as_ref().unwrap().revision, head);
+    assert_eq!(after.kvs, before.kvs);
+    let a = &after.kvs[0];
+    assert_eq!(
+        (a.key.as_slice(), a.value.as_slice()),
+        (&b"/registry/pods/a"[..], &b"a3"[..])
+    );
+    assert_eq!(
+        (a.create_revision, a.mod_revision, a.version),
+        (r_a1, r_a3, 3)
+    );
+    let err = client.range(all(r_a1)).await.unwrap_err();
+    assert_eq!(err.message(), MSG_COMPACTED);
+    // Writes continue densely after the recovered head.
+    assert_eq!(
+        put_rev(&mut client, "/registry/pods/d", "d1").await,
+        head + 1
+    );
+    shutdown_raft(handle, store).await;
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// Regression: on a fresh store `Compact(2)` right after the first write compacts the
+/// raft store at the empty-store revision, which is also a fresh store's live floor.
+/// It used to be tracked only in the shim's memory, so after a WAL-only reopen reads
+/// and watches at etcd revision `1` wrongly succeeded again.
+async fn compaction_at_first_write_survives_wal_only_restart() {
+    let root = unique_temp_dir("raft-compact2");
+    let store = open_raft(&root);
+    let (mut client, handle) = serve_raft(&store).await;
+    // Empty store: revision 1 is readable.
+    let empty = client.range(registry_at(1)).await.expect("range at 1");
+    assert!(empty.kvs.is_empty());
+    assert_eq!(put_rev(&mut client, "/registry/pods/a", "a1").await, 2);
+    client
+        .compact(CompactionRequest {
+            revision: 2,
+            physical: true,
+        })
+        .await
+        .expect("Compact(2)");
+    assert_compacted_below_two(&mut client).await;
+    shutdown_raft(handle, store).await;
+    // Recovery must come from the WAL alone.
+    let checkpoints: Vec<_> = std::fs::read_dir(root.join("rk-checkpoints"))
+        .expect("read checkpoint dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "chk"))
+        .collect();
+    assert!(checkpoints.is_empty(), "WAL-only reopen: {checkpoints:?}");
+
+    let store = open_raft(&root);
+    assert_eq!(store.compacted_rev().get(), rk_store_api::INITIAL_REVISION);
+    let (mut client, handle) = serve_raft(&store).await;
+    // Range and Watch at etcd revision 1 STILL report `Compacted` (floor 2).
+    assert_compacted_below_two(&mut client).await;
+    // Revision 2 itself (the floor) stays readable and watchable, and a repeat
+    // `Compact(2)` is refused as already compacted.
+    let kvs = client.range(registry_at(2)).await.expect("range at 2").kvs;
+    assert_eq!(
+        kvs.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
+        [2]
+    );
+    let (_wtx, mut stream) = open_watch(&mut client, b"/registry/", b"/registry0", 2).await;
+    let events = collect_watch_events(&mut stream, 1).await;
+    let first = events.first().and_then(|e| e.kv.as_ref());
+    assert_eq!(first.map(|kv| kv.mod_revision), Some(2));
+    let again = client
+        .compact(CompactionRequest {
+            revision: 2,
+            physical: true,
+        })
+        .await
+        .expect_err("repeat Compact(2)");
+    assert_eq!(again.message(), MSG_COMPACTED);
+    drop(stream);
+    shutdown_raft(handle, store).await;
+    drop(std::fs::remove_dir_all(&root));
+}
+
+fn registry_at(revision: i64) -> RangeRequest {
+    RangeRequest {
+        key: b"/registry/".to_vec(),
+        range_end: b"/registry0".to_vec(),
+        revision,
+        ..Default::default()
+    }
+}
+
+/// Range and Watch at etcd revision `1` fail with `Compacted` (floor `2`).
+async fn assert_compacted_below_two(client: &mut EtcdClient) {
+    let err = client
+        .range(registry_at(1))
+        .await
+        .expect_err("range at compacted revision 1");
+    assert_eq!(err.message(), MSG_COMPACTED);
+    assert_eq!(watch_compacted_revision(client, 1).await, 2);
+}
+
+/// The upstream Kubernetes integration framework launches etcd with
+/// `--listen-client-urls unix://<data-dir>/etcd.sock`.
+#[cfg(unix)]
+#[tokio::test]
+async fn serves_on_unix_domain_socket_and_removes_it_on_shutdown() {
+    let _serial = FORK_VS_UDS.lock().await;
+    use tokio::net::UnixStream;
+    let dir = unique_temp_dir("uds");
+    let path = dir.join("etcd.sock");
+    // A stale socket file from a previous run is replaced.
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let (backend, handle) = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap();
+    assert_eq!(handle.addr(), None);
+    assert_eq!(handle.endpoint_url(), format!("unix://{}", path.display()));
+    assert_eq!(
+        backend.config().advertise_client_urls,
+        vec![format!("unix://{}", path.display())]
+    );
+    let mut sock = UnixStream::connect(&path).await.unwrap();
+    sock.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+    assert!(text.contains(r#""health":"true""#), "{text}");
+    handle.shutdown().await;
+    assert!(!path.exists());
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[cfg(unix)]
+async fn unix_health(path: &std::path::Path) -> String {
+    use tokio::net::UnixStream;
+    let mut sock = UnixStream::connect(path).await.expect("connect");
+    sock.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.expect("read");
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(unix)]
+fn dev_ino(path: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).expect("lstat");
+    (m.dev(), m.ino())
+}
+
+/// A second server pointed at a Unix socket a live server is accepting on fails
+/// with `AddrInUse` and never unlinks or disturbs it; a non-socket is never replaced.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_bind_refuses_live_socket_and_non_socket_paths() {
+    let _serial = FORK_VS_UDS.lock().await;
+    let dir = unique_temp_dir("uds-live");
+    let path = dir.join("etcd.sock");
+    let (_backend, first) = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap();
+    let identity = dev_ino(&path);
+    let err = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+    // The first listener's socket file is untouched and still serving.
+    assert_eq!(dev_ino(&path), identity);
+    assert!(unix_health(&path).await.starts_with("HTTP/1.1 200 OK"));
+    first.shutdown().await;
+    assert!(!path.exists());
+
+    // Regular files, directories and symlinks are never unlinked.
+    let file = dir.join("regular");
+    std::fs::write(&file, b"keep me").unwrap();
+    let sub = dir.join("subdir");
+    std::fs::create_dir(&sub).unwrap();
+    let link = dir.join("link.sock");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    for p in [&file, &sub, &link] {
+        let err = EtcdShim::in_memory(ShimConfig::default())
+            .serve_on_unix(p)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    assert!(sub.is_dir());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Shutdown removes the socket file only while it is still the socket this server
+/// bound (same `(dev, ino)`): a replacement socket or regular file is left alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_cleanup_never_removes_a_replacement() {
+    let _serial = FORK_VS_UDS.lock().await;
+    let dir = unique_temp_dir("uds-replace");
+    let path = dir.join("etcd.sock");
+
+    // Replaced by a new socket (another server's).
+    let (_b1, handle) = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let identity = dev_ino(&path);
+    handle.shutdown().await;
+    assert_eq!(dev_ino(&path), identity, "replacement socket must survive");
+    drop(replacement);
+    std::fs::remove_file(&path).unwrap();
+
+    // Replaced by a regular file, released through a retained guard.
+    let (_b2, handle) = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap();
+    let guard = handle.shutdown_retaining_listener().await;
+    // The guard keeps the (no longer accepting) socket file in place.
+    assert!(std::fs::symlink_metadata(&path).is_ok());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"not a socket").unwrap();
+    drop(guard);
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
+    std::fs::remove_file(&path).unwrap();
+
+    // Unreplaced: the retained guard holds the exclusive `.lock` `flock` (and socket
+    // file) until dropped, so a second server CANNOT reclaim the path during shutdown;
+    // once the guard drops, the socket is removed and the next server binds cleanly.
+    let (_b3, handle) = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap();
+    let first_identity = dev_ino(&path);
+    let guard = handle.shutdown_retaining_listener().await;
+    assert_eq!(dev_ino(&path), first_identity);
+    // Clients are refused immediately (`shutdown(SHUT_RD)`).
+    let connect_err = tokio::net::UnixStream::connect(&path).await.unwrap_err();
+    assert_eq!(connect_err.kind(), std::io::ErrorKind::ConnectionRefused);
+    // Competing shim sees `AddrInUse` while the first shim is still shutting down.
+    let reclaim_err = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reclaim_err.kind(),
+        std::io::ErrorKind::AddrInUse,
+        "{reclaim_err}"
+    );
+    assert_eq!(
+        dev_ino(&path),
+        first_identity,
+        "socket must remain untouched while guard is held"
+    );
+    // Dropping the guard unlinks the socket under the lock and releases the lock.
+    drop(guard);
+    assert!(!path.exists());
+    let (_b4, next) = EtcdShim::in_memory(ShimConfig::default())
+        .serve_on_unix(&path)
+        .await
+        .unwrap();
+    assert!(unix_health(&path).await.starts_with("HTTP/1.1 200 OK"));
+    next.shutdown().await;
+    assert!(!path.exists());
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Concurrent `serve_on_unix` starters serialize on `<path>.lock`: exactly one binds,
+/// all others fail with `AddrInUse`, and the winner's live socket is never unlinked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unix_socket_concurrent_binds_never_unlink_winner() {
+    let _serial = FORK_VS_UDS.lock().await;
+    let dir = unique_temp_dir("uds-race");
+    let path = dir.join("etcd.sock");
+
+    for round in 0..5u32 {
+        // Alternate between empty path and a pre-existing stale socket.
+        if round % 2 == 1 {
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        }
+        let n = 8usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(n));
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..n {
+            let p = path.clone();
+            let b = Arc::clone(&barrier);
+            set.spawn(async move {
+                b.wait().await;
+                EtcdShim::in_memory(ShimConfig::default())
+                    .serve_on_unix(&p)
+                    .await
+            });
+        }
+        let mut winners = Vec::new();
+        let mut addr_in_use = 0usize;
+        while let Some(joined) = set.join_next().await {
+            match joined.expect("task join") {
+                Ok((_backend, handle)) => winners.push(handle),
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+                    addr_in_use += 1;
+                }
+            }
+        }
+        assert_eq!(winners.len(), 1, "round {round}: exactly one winner");
+        assert_eq!(addr_in_use, n - 1, "round {round}: all losers AddrInUse");
+        assert!(
+            unix_health(&path).await.starts_with("HTTP/1.1 200 OK"),
+            "round {round}: winner socket must remain live"
+        );
+        winners.pop().unwrap().shutdown().await;
+        assert!(!path.exists());
+    }
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression: reopening a legacy v1 empty-store checkpoint (`version = 1`,
+/// `head_rev == INITIAL_REVISION`, `compacted_rev == INITIAL_REVISION`) normalizes
+/// `compacted_rev()` to `NEVER_COMPACTED` so `Range(1)` succeeds instead of spuriously
+/// returning `Compacted`; meanwhile a current v2 fresh store that explicitly commits
+/// `Compact(INITIAL_REVISION)`, checkpoints, and reopens preserves
+/// `compacted_rev() == INITIAL_REVISION` verbatim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_empty_store_checkpoint_reopens_with_range_at_rev_1() {
+    use rk_raft_store::{
+        CHECKPOINT_VERSION_V1, CHECKPOINT_VERSION_V2, CheckpointMeta, CheckpointStore,
+        DirCheckpointOptions, DirCheckpointStore, NEVER_COMPACTED, encode_checkpoint,
+    };
+    use rk_store_api::KvStore as _;
+
+    let root = unique_temp_dir("raft-legacy-empty-ckpt");
+    let store = open_raft(&root);
+    assert_eq!(store.compacted_rev(), NEVER_COMPACTED);
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .expect("shutdown initial empty store");
+
+    // Inject a legacy v1 empty-store checkpoint at index 1 (the term-1 noop) with
+    // `version = 1`, `current_rev == INITIAL_REVISION`, `compacted_rev == INITIAL_REVISION`.
+    let initial = rk_store_api::Revision(rk_store_api::INITIAL_REVISION);
+    let legacy_meta = CheckpointMeta {
+        term: 1,
+        applied_index: 1,
+        current_rev: initial,
+        compacted_rev: initial,
+    };
+    let mut raw = Vec::new();
+    encode_checkpoint(&legacy_meta, &mut std::iter::empty(), &mut raw).expect("encode");
+    assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), CHECKPOINT_VERSION_V2);
+    raw[4..6].copy_from_slice(&CHECKPOINT_VERSION_V1.to_le_bytes());
+    let body_len = raw.len() - 4;
+    let crc = rk_wal::crc32c(&raw[..body_len]);
+    raw[body_len..].copy_from_slice(&crc.to_le_bytes());
+    let mut ckpts = DirCheckpointStore::open_with(
+        root.join("rk-checkpoints"),
+        DirCheckpointOptions {
+            allow_volatile: true,
+        },
+    )
+    .expect("open checkpoints");
+    ckpts.publish(1, &raw).expect("publish legacy checkpoint");
+    drop(ckpts);
+
+    let reopened = open_raft(&root);
+    assert_eq!(reopened.compacted_rev(), NEVER_COMPACTED);
+    let (mut client, handle) = serve_raft(&reopened).await;
+    let resp = client
+        .range(registry_at(1))
+        .await
+        .expect("Range(1) must succeed on legacy v1 empty-store checkpoint");
+    assert!(resp.kvs.is_empty());
+    assert_eq!(resp.header.unwrap().revision, 1);
+    shutdown_raft(handle, reopened).await;
+    drop(std::fs::remove_dir_all(&root));
+
+    // Current v2 fresh store: explicit `Compact(INITIAL_REVISION)` -> checkpoint -> reopen
+    // MUST preserve `compacted_rev() == INITIAL_REVISION` verbatim!
+    let v2_root = unique_temp_dir("raft-v2-explicit-initial-compact");
+    let store = open_raft(&v2_root);
+    assert_eq!(store.compacted_rev(), NEVER_COMPACTED);
+    let compacted = store
+        .compact(initial)
+        .await
+        .expect("explicit Compact(INITIAL_REVISION)");
+    let ckpt_idx = store.checkpoint().await.expect("v2 checkpoint");
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .expect("shutdown v2 store");
+    assert_eq!(compacted, initial);
+    assert!(
+        ckpt_idx >= 2,
+        "checkpoint must cover explicit Compact entry"
+    );
+
+    let reopened_v2 = open_raft(&v2_root);
+    assert_eq!(
+        reopened_v2.compacted_rev(),
+        initial,
+        "v2 checkpoint must preserve explicit Compact(INITIAL_REVISION) on fresh store"
+    );
+    tokio::task::spawn_blocking(move || reopened_v2.shutdown())
+        .await
+        .expect("shutdown reopened v2 store");
+    drop(std::fs::remove_dir_all(&v2_root));
+}
+
+#[cfg(unix)]
+fn correctness_runner_script() -> std::path::PathBuf {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/test-k8s-storage-correctness.sh");
+    assert!(
+        script.is_file(),
+        "runner script missing: {}",
+        script.display()
+    );
+    script
+}
+
+/// Regression: `scripts/test-k8s-storage-correctness.sh` classifies timeouts and
+/// crashes BEFORE exit-0 `detected` and requires DeepCopy/cacher/storage path
+/// evidence for `-deepcopy` panics.
+#[cfg(unix)]
+#[test]
+fn runner_classifies_timeouts_and_deepcopy_crashes() {
+    let _serial = FORK_VS_UDS.blocking_lock();
+    use std::process::Command;
+
+    let script = correctness_runner_script();
+    let dir = unique_temp_dir("runner-classify");
+    let run_classify = |id: &str, rc: i32, log_name: &str, body: &str| -> String {
+        let log_path = dir.join(log_name);
+        std::fs::write(&log_path, body).expect("write log");
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                r#"source "$1"; classify_reproduce_outcome "$2" "$3" "$4""#,
+                "--",
+            ])
+            .arg(&script)
+            .arg(id)
+            .arg(rc.to_string())
+            .arg(&log_path)
+            .output()
+            .expect("bash classify");
+        assert!(
+            out.status.success(),
+            "classify helper failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // Exit 0 with `--- FAIL: TestCorrectness` AND `panic: test timed out` -> `timeout`.
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            0,
+            "exit0-timeout.log",
+            "--- FAIL: TestCorrectness/Subtest (1.00s)\n--- FAIL: TestCorrectness (1.00s)\npanic: test timed out after 10m0s\n",
+        ),
+        "timeout"
+    );
+
+    // Generic unrelated nil-pointer panic on `35415-deepcopy` (even when normal startup
+    // logs before the panic mention `cacher.go`, an interleaved log line appears before
+    // `goroutine`, AND a DIFFERENT blocked goroutine contains `cacher` / `DeepCopy`) ->
+    // MUST classify as `unknown-crash` for both rc=1 and rc=0.
+    let unrelated_nil_with_bg_cacher = "\
+I0403 cacher.go:420 Watching /pods\n\
+--- FAIL: TestCorrectness (0.50s)\n\
+panic: runtime error: invalid memory address or nil pointer dereference\n\
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1234]\n\
+I0403 cacher.go:421 Interleaved log before goroutine header\n\
+\n\
+goroutine 19 [running]:\n\
+example.com/unrelated/helper.Run()\n\
+\t/src/unrelated/helper.go:42 +0x10\n\
+\n\
+goroutine 77 [select]:\n\
+k8s.io/apiserver/pkg/storage/cacher.(*watchCache).Add(0xc0001)\n\
+\t/k8s/staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:345 +0x20\n\
+k8s.io/api/core/v1.(*Pod).DeepCopyInto(0xc0002)\n\
+\t/k8s/staging/src/k8s.io/api/core/v1/zz_generated.deepcopy.go:100 +0x30\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t1.234s\n";
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            1,
+            "unrelated-nil-bg-rc1.log",
+            unrelated_nil_with_bg_cacher
+        ),
+        "unknown-crash"
+    );
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            0,
+            "unrelated-nil-bg-rc0.log",
+            unrelated_nil_with_bg_cacher
+        ),
+        "unknown-crash"
+    );
+
+    // Same unrelated nil-pointer panic when the second goroutine immediately follows
+    // WITHOUT a blank line separator -> MUST still stop at the second `goroutine` header
+    // and classify as `unknown-crash`.
+    let unrelated_nil_adjacent_bg = "\
+panic: runtime error: invalid memory address or nil pointer dereference\n\
+goroutine 19 [running]:\n\
+example.com/unrelated/helper.Run()\n\
+\t/src/unrelated/helper.go:42 +0x10\n\
+goroutine 77 [chan receive]:\n\
+k8s.io/apiserver/pkg/storage/cacher.(*Cacher).Get(0xc0001)\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t1.234s\n";
+    assert_eq!(
+        run_classify(
+            "89828-deepcopy",
+            1,
+            "unrelated-nil-adjacent.log",
+            unrelated_nil_adjacent_bg
+        ),
+        "unknown-crash"
+    );
+
+    // Unrelated `fatal error: concurrent map writes` in an unrelated package with a
+    // DIFFERENT background cacher goroutine -> MUST classify as `unknown-crash`!
+    let unrelated_map_crash_with_bg_cacher = "\
+fatal error: concurrent map writes\n\
+\n\
+goroutine 88 [running]:\n\
+runtime.throw({0x1, 0x2})\n\
+\t/usr/local/go/src/runtime/panic.go:1023 +0x5c\n\
+example.com/unrelated/metrics.(*Registry).Record(0xc0001)\n\
+\t/src/unrelated/metrics/registry.go:55 +0x40\n\
+\n\
+goroutine 99 [select]:\n\
+k8s.io/apiserver/pkg/storage/cacher.(*watchCache).Run(0xc0002)\n\
+\t/k8s/staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:120 +0x18\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t2.345s\n";
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            1,
+            "unrelated-map-bg-rc1.log",
+            unrelated_map_crash_with_bg_cacher
+        ),
+        "unknown-crash"
+    );
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            0,
+            "unrelated-map-bg-rc0.log",
+            unrelated_map_crash_with_bg_cacher
+        ),
+        "unknown-crash"
+    );
+
+    // Unrelated crashing goroutine whose ONLY `cacher` match is in Go's `created by`
+    // footer (both nil-pointer panic AND concurrent-map fatal error) -> `unknown-crash`.
+    let unrelated_nil_created_by_cacher = "\
+panic: runtime error: invalid memory address or nil pointer dereference\n\
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1234]\n\
+\n\
+goroutine 19 [running]:\n\
+example.com/unrelated/helper.Run()\n\
+\t/src/unrelated/helper.go:42 +0x10\n\
+created by k8s.io/apiserver/pkg/storage/cacher.(*Cacher).startDispatching in goroutine 55\n\
+\t/k8s/staging/src/k8s.io/apiserver/pkg/storage/cacher/cacher.go:900 +0x100\n\
+\n\
+goroutine 1 [chan receive]:\n\
+testing.(*T).Run(0xc0003)\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t1.234s\n";
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            1,
+            "unrelated-nil-created-by.log",
+            unrelated_nil_created_by_cacher
+        ),
+        "unknown-crash"
+    );
+    let unrelated_map_created_by_cacher = "\
+fatal error: concurrent map writes\n\
+\n\
+goroutine 88 [running]:\n\
+runtime.throw({0x1, 0x2})\n\
+\t/usr/local/go/src/runtime/panic.go:1023 +0x5c\n\
+example.com/unrelated/metrics.(*Registry).Record(0xc0001)\n\
+\t/src/unrelated/metrics/registry.go:55 +0x40\n\
+created by k8s.io/apiserver/pkg/storage/cacher.(*Cacher).startDispatching in goroutine 55\n\
+\t/k8s/staging/src/k8s.io/apiserver/pkg/storage/cacher/cacher.go:900 +0x100\n\
+\n\
+goroutine 1 [chan receive]:\n\
+testing.(*T).Run(0xc0003)\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t2.345s\n";
+    assert_eq!(
+        run_classify(
+            "89828-deepcopy",
+            1,
+            "unrelated-map-created-by.log",
+            unrelated_map_created_by_cacher
+        ),
+        "unknown-crash"
+    );
+
+    // Unrelated crashing goroutine with interleaved log lines mentioning `cacher` /
+    // `DeepCopy` inside the crashing goroutine block (both nil-pointer panic AND
+    // concurrent-map fatal error) -> `unknown-crash`.
+    let unrelated_nil_interleaved_log = "\
+panic: runtime error: invalid memory address or nil pointer dereference\n\
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1234]\n\
+\n\
+goroutine 19 [running]:\n\
+example.com/unrelated/helper.Run()\n\
+\t/src/unrelated/helper.go:42 +0x10\n\
+I0401 12:00:00.000 12345 cacher.go:123 DeepCopy watchCache k8s.io/apiserver/pkg/storage\n\
+2026/04/01 12:00:00 cacher.go:456 DeepCopy() failed\n\
+time=2026-04-01T12:00:00Z level=error msg=\"cacher DeepCopy\"\n\
+example.com/unrelated/helper.Main()\n\
+\t/src/unrelated/helper.go:10 +0x08\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t1.234s\n";
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            1,
+            "unrelated-nil-interleaved-log.log",
+            unrelated_nil_interleaved_log
+        ),
+        "unknown-crash"
+    );
+    let unrelated_map_interleaved_log = "\
+fatal error: concurrent map writes\n\
+\n\
+goroutine 88 [running]:\n\
+runtime.throw({0x1, 0x2})\n\
+\t/usr/local/go/src/runtime/panic.go:1023 +0x5c\n\
+I0401 12:00:00.000 12345 cacher.go:123 DeepCopy watchCache k8s.io/apiserver/pkg/storage\n\
+2026/04/01 12:00:00 cacher DeepCopy\n\
+example.com/unrelated/metrics.(*Registry).Record(0xc0001)\n\
+\t/src/unrelated/metrics/registry.go:55 +0x40\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t2.345s\n";
+    assert_eq!(
+        run_classify(
+            "89828-deepcopy",
+            1,
+            "unrelated-map-interleaved-log.log",
+            unrelated_map_interleaved_log
+        ),
+        "unknown-crash"
+    );
+
+    // Unrelated crashing goroutine with a standalone `DeepCopy()` log line (matching the
+    // Go function-call shape but NOT immediately followed by an indented `.go:<line>` frame)
+    // after its last complete frame (both concurrent-map fatal error AND nil-pointer panic,
+    // including before non-source `FAIL`, another frame, blank/`goroutine`, and EOF) ->
+    // MUST classify as `unknown-crash`.
+    let unrelated_map_standalone_deepcopy = "\
+fatal error: concurrent map writes\n\
+\n\
+goroutine 88 [running]:\n\
+runtime.throw({0x1, 0x2})\n\
+\t/usr/local/go/src/runtime/panic.go:1023 +0x5c\n\
+example.com/unrelated/metrics.(*Registry).Record(0xc0001)\n\
+\t/src/unrelated/metrics/registry.go:55 +0x40\n\
+DeepCopy()\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t2.345s\n";
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            1,
+            "unrelated-map-standalone-deepcopy.log",
+            unrelated_map_standalone_deepcopy
+        ),
+        "unknown-crash"
+    );
+    let unrelated_nil_standalone_deepcopy = "\
+panic: runtime error: invalid memory address or nil pointer dereference\n\
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1234]\n\
+\n\
+goroutine 19 [running]:\n\
+example.com/unrelated/helper.Run()\n\
+\t/src/unrelated/helper.go:42 +0x10\n\
+DeepCopy()\n\
+\n\
+goroutine 1 [chan receive]:\n\
+testing.(*T).Run(0xc0003)\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t1.234s\n";
+    assert_eq!(
+        run_classify(
+            "89828-deepcopy",
+            1,
+            "unrelated-nil-standalone-deepcopy.log",
+            unrelated_nil_standalone_deepcopy
+        ),
+        "unknown-crash"
+    );
+    let unrelated_map_standalone_deepcopy_eof = "\
+--- FAIL: TestCorrectness (0.50s)\n\
+fatal error: concurrent map writes\n\
+\n\
+goroutine 88 [running]:\n\
+example.com/unrelated/metrics.(*Registry).Record(0xc0001)\n\
+\t/src/unrelated/metrics/registry.go:55 +0x40\n\
+DeepCopy()\n";
+    assert_eq!(
+        run_classify(
+            "35415-deepcopy",
+            1,
+            "unrelated-map-standalone-deepcopy-eof.log",
+            unrelated_map_standalone_deepcopy_eof
+        ),
+        "unknown-crash"
+    );
+    let unrelated_nil_standalone_deepcopy_before_frame = "\
+panic: runtime error: invalid memory address or nil pointer dereference\n\
+\n\
+goroutine 19 [running]:\n\
+example.com/unrelated/helper.Run()\n\
+\t/src/unrelated/helper.go:42 +0x10\n\
+DeepCopy()\n\
+example.com/unrelated/helper.Main()\n\
+\t/src/unrelated/helper.go:10 +0x08\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t1.234s\n";
+    assert_eq!(
+        run_classify(
+            "89828-deepcopy",
+            1,
+            "unrelated-nil-standalone-deepcopy-before-frame.log",
+            unrelated_nil_standalone_deepcopy_before_frame
+        ),
+        "unknown-crash"
+    );
+
+    // Real concurrent-map crash WITH DeepCopy / cacher frame inside the crashing goroutine
+    // itself on `35415-deepcopy` -> `detected-crash`; non-deepcopy -> `unknown-crash`.
+    let map_crash = "\
+fatal error: concurrent map writes\n\
+\n\
+goroutine 88 [running]:\n\
+runtime.throw({0x1, 0x2})\n\
+\t/usr/local/go/src/runtime/panic.go:1023 +0x5c\n\
+k8s.io/api/core/v1.(*Pod).DeepCopyInto(0xc0001, 0xc0002)\n\
+\t/k8s/staging/src/k8s.io/api/core/v1/zz_generated.deepcopy.go:420 +0x80\n\
+\n\
+goroutine 1 [chan receive]:\n\
+testing.(*T).Run(0xc0003)\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t2.345s\n";
+    assert_eq!(
+        run_classify("35415-deepcopy", 1, "map-crash.log", map_crash),
+        "detected-crash"
+    );
+    assert_eq!(
+        run_classify("116172", 1, "map-crash-other.log", map_crash),
+        "unknown-crash"
+    );
+
+    // Real DeepCopy / watchCache nil-deref crash in the crashing goroutine on
+    // `89828-deepcopy` -> `detected-crash`.
+    let deepcopy_crash = "\
+panic: runtime error: invalid memory address or nil pointer dereference\n\
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x5678]\n\
+\n\
+goroutine 42 [running]:\n\
+k8s.io/apiserver/pkg/storage/cacher.(*watchCache).Add(0xc0001)\n\
+\t/k8s/staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:345 +0x20\n\
+\n\
+goroutine 1 [chan receive]:\n\
+testing.(*T).Run(0xc0003)\n\
+FAIL\tk8s.io/kubernetes/test/integration/apiserver/storage\t3.456s\n";
+    assert_eq!(
+        run_classify("89828-deepcopy", 1, "deepcopy-crash.log", deepcopy_crash),
+        "detected-crash"
+    );
+
+    // Clean exit-0 test failure without panic/timeout -> `detected`.
+    assert_eq!(
+        run_classify(
+            "123674",
+            0,
+            "clean-detected.log",
+            "--- FAIL: TestCorrectness/Linearizability (1.20s)\n--- FAIL: TestCorrectness (1.20s)\n",
+        ),
+        "detected"
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression: `require_clean_k8s_tree` rejects untracked files (`_test.go`, `*.patch`).
+#[cfg(unix)]
+#[test]
+fn runner_rejects_untracked_files_in_k8s_dir() {
+    let _serial = FORK_VS_UDS.blocking_lock();
+    use std::process::Command;
+
+    let script = correctness_runner_script();
+    let dir = unique_temp_dir("runner-untracked");
+    let repo = dir.join("fake-k8s");
+    std::fs::create_dir_all(repo.join("reproductions")).expect("mkdir");
+    std::fs::write(repo.join("README"), "init\n").expect("write");
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "README"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git {args:?} failed");
+    }
+    let check_clean = || {
+        Command::new("bash")
+            .args([
+                "-c",
+                r#"source "$1"; require_clean_k8s_tree "$2" "test""#,
+                "--",
+            ])
+            .arg(&script)
+            .arg(&repo)
+            .output()
+            .expect("bash require_clean_k8s_tree")
+    };
+    assert!(check_clean().status.success(), "clean repo must pass");
+
+    let stray_go = repo.join("stray_test.go");
+    std::fs::write(&stray_go, "package storage\n").expect("write stray_test.go");
+    let out = check_clean();
+    assert!(!out.status.success(), "untracked _test.go must be rejected");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("stray_test.go"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_file(&stray_go).expect("rm stray_test.go");
+
+    let stray_patch = repo.join("reproductions/stray.patch");
+    std::fs::write(&stray_patch, "diff --git a/x b/x\n").expect("write stray.patch");
+    let out = check_clean();
+    assert!(!out.status.success(), "untracked .patch must be rejected");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("stray.patch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_file(&stray_patch).expect("rm stray.patch");
+    assert!(check_clean().status.success(), "cleaned repo passes again");
+
+    // Corrupt `.git/index`: `git status` exits 128 with empty stdout and
+    // `require_clean_k8s_tree` MUST propagate the exact exit code (never silently return 0 or flatten to 1).
+    std::fs::write(repo.join(".git/index"), b"CORRUPT_GIT_INDEX").expect("corrupt .git/index");
+    let corrupt_out = check_clean();
+    assert_eq!(
+        corrupt_out.status.code(),
+        Some(128),
+        "corrupt .git/index must preserve exact git status exit code 128, stderr: {}",
+        String::from_utf8_lossy(&corrupt_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&corrupt_out.stderr).contains("git status failed"),
+        "expected git status error message on stderr, got: {}",
+        String::from_utf8_lossy(&corrupt_out.stderr)
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression: `need_value` rejects option-like flag values while preserving `--backends ''`.
+#[cfg(unix)]
+#[test]
+fn runner_rejects_option_like_flag_values() {
+    let _serial = FORK_VS_UDS.blocking_lock();
+    use std::process::Command;
+
+    let script = correctness_runner_script();
+    for bad_args in [
+        &["--reproduce", "--skip-build"][..],
+        &["--k8s-dir", "--skip-build"][..],
+        &["--log-dir", "-h"][..],
+        &["--backends", "-x"][..],
+        &["--reproduce-backend", "--skip-build"][..],
+    ] {
+        let out = Command::new("bash")
+            .arg(&script)
+            .args(bad_args)
+            .output()
+            .expect("bash cli bad_args");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {bad_args:?} should exit 2, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("requires a value"),
+            "args {bad_args:?} stderr: {stderr}"
+        );
+    }
+    // Explicitly empty `--backends ''` must still be accepted by `need_value` and reach
+    // the coverage validation check (`nothing to run`).
+    let empty_out = Command::new("bash")
+        .arg(&script)
+        .args(["--backends", "", "--reproduce", "none"])
+        .output()
+        .expect("bash empty backends");
+    assert_eq!(empty_out.status.code(), Some(2));
+    let empty_stderr = String::from_utf8_lossy(&empty_out.stderr);
+    assert!(
+        empty_stderr.contains("nothing to run"),
+        "expected coverage validation error for `--backends '' --reproduce none`, got: {empty_stderr}"
+    );
+}
+
+/// Graceful shutdown ends open watch and lease keep-alive streams and drains the
+/// connection well within the bounded drain deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_ends_open_streams_and_drains_within_deadline() {
+    let (mut client, handle) = start_default_server().await;
+    let (_wtx, mut wstream) = open_watch(&mut client, b"/a", b"/b", 0).await;
+    let lease = client
+        .lease_grant(LeaseGrantRequest { ttl: 60, id: 0 })
+        .await
+        .unwrap();
+    let (ktx, krx) = mpsc::channel(4);
+    let mut kstream = client.lease_keep_alive(mpsc_stream(krx)).await.unwrap();
+    ktx.send(LeaseKeepAliveRequest { id: lease.id })
+        .await
+        .unwrap();
+    let ka = timeout(Duration::from_secs(5), kstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ka.id, lease.id);
+
+    let started = std::time::Instant::now();
+    timeout(
+        rk_etcd_shim::SHUTDOWN_DRAIN_DEADLINE + Duration::from_secs(5),
+        handle.shutdown(),
+    )
+    .await
+    .expect("shutdown is bounded");
+    // Streams were ended by the server, not left for the deadline to abort.
+    assert!(
+        started.elapsed() < rk_etcd_shim::SHUTDOWN_DRAIN_DEADLINE,
+        "drain took {:?}",
+        started.elapsed()
+    );
+    let w = timeout(Duration::from_secs(5), wstream.message())
+        .await
+        .unwrap();
+    assert!(!matches!(w, Ok(Some(_))), "watch stream must end: {w:?}");
+    let k = timeout(Duration::from_secs(5), kstream.message())
+        .await
+        .unwrap();
+    assert!(
+        !matches!(k, Ok(Some(_))),
+        "keep-alive stream must end: {k:?}"
+    );
+    drop(ktx);
 }

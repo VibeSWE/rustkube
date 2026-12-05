@@ -9,7 +9,7 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value,
     ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -17,7 +17,7 @@ use rk_api_meta::wellknown as wk;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 336;
+pub const MSG_BASE: MsgId = 337;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 8;
@@ -41,7 +41,7 @@ pub struct CrossVersionObjectReference {
 
 impl CrossVersionObjectReference {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 336;
+    pub const MSG: MsgId = 337;
 }
 
 impl Value for CrossVersionObjectReference {
@@ -56,7 +56,7 @@ impl Value for CrossVersionObjectReference {
 }
 
 impl Message for CrossVersionObjectReference {
-    const MSG: MsgId = 336;
+    const MSG: MsgId = 337;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -100,7 +100,7 @@ pub struct HorizontalPodAutoscaler {
 
 impl HorizontalPodAutoscaler {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 337;
+    pub const MSG: MsgId = 338;
 }
 
 impl Value for HorizontalPodAutoscaler {
@@ -115,8 +115,9 @@ impl Value for HorizontalPodAutoscaler {
 }
 
 impl Message for HorizontalPodAutoscaler {
-    const MSG: MsgId = 337;
+    const MSG: MsgId = 338;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "HorizontalPodAutoscaler"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -159,7 +160,7 @@ pub struct HorizontalPodAutoscalerList {
 
 impl HorizontalPodAutoscalerList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 338;
+    pub const MSG: MsgId = 339;
 }
 
 impl Value for HorizontalPodAutoscalerList {
@@ -174,8 +175,9 @@ impl Value for HorizontalPodAutoscalerList {
 }
 
 impl Message for HorizontalPodAutoscalerList {
-    const MSG: MsgId = 338;
+    const MSG: MsgId = 339;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "HorizontalPodAutoscalerList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -218,7 +220,7 @@ pub struct HorizontalPodAutoscalerSpec {
 
 impl HorizontalPodAutoscalerSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 339;
+    pub const MSG: MsgId = 340;
 }
 
 impl Value for HorizontalPodAutoscalerSpec {
@@ -233,7 +235,7 @@ impl Value for HorizontalPodAutoscalerSpec {
 }
 
 impl Message for HorizontalPodAutoscalerSpec {
-    const MSG: MsgId = 339;
+    const MSG: MsgId = 340;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -281,7 +283,7 @@ pub struct HorizontalPodAutoscalerStatus {
 
 impl HorizontalPodAutoscalerStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 340;
+    pub const MSG: MsgId = 341;
 }
 
 impl Value for HorizontalPodAutoscalerStatus {
@@ -296,7 +298,7 @@ impl Value for HorizontalPodAutoscalerStatus {
 }
 
 impl Message for HorizontalPodAutoscalerStatus {
-    const MSG: MsgId = 340;
+    const MSG: MsgId = 341;
     const FIELD_COUNT: u8 = 5;
 
     #[inline]
@@ -344,7 +346,7 @@ pub struct Scale {
 
 impl Scale {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 341;
+    pub const MSG: MsgId = 342;
 }
 
 impl Value for Scale {
@@ -359,7 +361,7 @@ impl Value for Scale {
 }
 
 impl Message for Scale {
-    const MSG: MsgId = 341;
+    const MSG: MsgId = 342;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -399,7 +401,7 @@ pub struct ScaleSpec {
 
 impl ScaleSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 342;
+    pub const MSG: MsgId = 343;
 }
 
 impl Value for ScaleSpec {
@@ -414,7 +416,7 @@ impl Value for ScaleSpec {
 }
 
 impl Message for ScaleSpec {
-    const MSG: MsgId = 342;
+    const MSG: MsgId = 343;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -450,7 +452,7 @@ pub struct ScaleStatus {
 
 impl ScaleStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 343;
+    pub const MSG: MsgId = 344;
 }
 
 impl Value for ScaleStatus {
@@ -465,7 +467,7 @@ impl Value for ScaleStatus {
 }
 
 impl Message for ScaleStatus {
-    const MSG: MsgId = 343;
+    const MSG: MsgId = 344;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -505,14 +507,14 @@ pub static NAMES: [u8; 456] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 8] = [
-    MessageDesc::new(0, 27, 0, 3, 0, 3, 0, 3, 4), // 336 CrossVersionObjectReference
-    MessageDesc::new(45, 23, 3, 4, 3, 3, 4, 3, 1), // 337 HorizontalPodAutoscaler
-    MessageDesc::new(86, 27, 7, 3, 6, 2, 8, 2, 1), // 338 HorizontalPodAutoscalerList
-    MessageDesc::new(118, 27, 10, 4, 8, 4, 11, 4, 0), // 339 HorizontalPodAutoscalerSpec
-    MessageDesc::new(211, 29, 14, 5, 12, 5, 16, 5, 0), // 340 HorizontalPodAutoscalerStatus
-    MessageDesc::new(262, 5, 19, 4, 17, 3, 22, 3, 1), // 341 Scale
-    MessageDesc::new(332, 9, 23, 1, 20, 1, 26, 1, 0), // 342 ScaleSpec
-    MessageDesc::new(349, 11, 24, 2, 21, 2, 28, 2, 0), // 343 ScaleStatus
+    MessageDesc::new(0, 27, 0, 3, 0, 3, 0, 3, 4), // 337 CrossVersionObjectReference
+    MessageDesc::new(45, 23, 3, 4, 3, 3, 4, 3, 1), // 338 HorizontalPodAutoscaler
+    MessageDesc::new(86, 27, 7, 3, 6, 2, 8, 2, 1), // 339 HorizontalPodAutoscalerList
+    MessageDesc::new(118, 27, 10, 4, 8, 4, 11, 4, 0), // 340 HorizontalPodAutoscalerSpec
+    MessageDesc::new(211, 29, 14, 5, 12, 5, 16, 5, 0), // 341 HorizontalPodAutoscalerStatus
+    MessageDesc::new(262, 5, 19, 4, 17, 3, 22, 3, 1), // 342 Scale
+    MessageDesc::new(332, 9, 23, 1, 20, 1, 26, 1, 0), // 343 ScaleSpec
+    MessageDesc::new(349, 11, 24, 2, 21, 2, 28, 2, 0), // 344 ScaleStatus
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
@@ -523,16 +525,16 @@ pub static FIELDS: [FieldDesc; 26] = [
     FieldDesc::new(2, 31, 4, Kind::Str, Shape::Value, NO_MSG, 0), // name
     FieldDesc::new(3, 35, 10, Kind::Str, Shape::Value, NO_MSG, 33), // apiVersion
     // HorizontalPodAutoscaler
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 339, 1), // spec
-    FieldDesc::new(3, 80, 6, Kind::Msg, Shape::Value, 340, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 340, 1), // spec
+    FieldDesc::new(3, 80, 6, Kind::Msg, Shape::Value, 341, 33), // status
     // HorizontalPodAutoscalerList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 113, 5, Kind::Msg, Shape::List, 337, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 113, 5, Kind::Msg, Shape::List, 338, 8), // items
     // HorizontalPodAutoscalerSpec
-    FieldDesc::new(1, 145, 14, Kind::Msg, Shape::Value, 336, 0), // scaleTargetRef
+    FieldDesc::new(1, 145, 14, Kind::Msg, Shape::Value, 337, 0), // scaleTargetRef
     FieldDesc::new(2, 159, 11, Kind::I32, Shape::Opt, NO_MSG, 33), // minReplicas
     FieldDesc::new(3, 170, 11, Kind::I32, Shape::Value, NO_MSG, 0), // maxReplicas
     FieldDesc::new(4, 181, 30, Kind::I32, Shape::Opt, NO_MSG, 33), // targetCPUUtilizationPercentage
@@ -543,10 +545,10 @@ pub static FIELDS: [FieldDesc; 26] = [
     FieldDesc::new(4, 286, 15, Kind::I32, Shape::Value, NO_MSG, 0), // desiredReplicas
     FieldDesc::new(5, 301, 31, Kind::I32, Shape::Opt, NO_MSG, 33), // currentCPUUtilizationPercentage
     // Scale
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 342, 33), // spec
-    FieldDesc::new(3, 80, 6, Kind::Msg, Shape::Value, 343, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 343, 33), // spec
+    FieldDesc::new(3, 80, 6, Kind::Msg, Shape::Value, 344, 33), // status
     // ScaleSpec
     FieldDesc::new(1, 341, 8, Kind::I32, Shape::Value, NO_MSG, 33), // replicas
     // ScaleStatus
@@ -616,7 +618,7 @@ pub static SMP: [SmpMeta; 0] = [
 pub static DEFAULTS: [DefaultEntry; 2] = [
     // HorizontalPodAutoscalerSpec.minReplicas = 1 (SetDefaults_HorizontalPodAutoscaler)
     DefaultEntry {
-        msg: 339,
+        msg: 340,
         root: NO_MSG,
         value: NameRef::new(368, 1),
         func: NameRef::new(369, 35),
@@ -629,7 +631,7 @@ pub static DEFAULTS: [DefaultEntry; 2] = [
     },
     // ScaleSpec.replicas = 0 (+default)
     DefaultEntry {
-        msg: 342,
+        msg: 343,
         root: NO_MSG,
         value: NameRef::new(404, 1),
         func: NameRef::new(405, 8),
@@ -647,8 +649,8 @@ pub static DEFAULTS: [DefaultEntry; 2] = [
 pub static KINDS: [KindEntry; 1] = [
     // HorizontalPodAutoscaler
     KindEntry {
-        msg: 337,
-        list_msg: 338,
+        msg: 338,
+        list_msg: 339,
         group: NameRef::new(413, 11),
         version: NameRef::new(424, 2),
         kind: NameRef::new(45, 23),

@@ -1,0 +1,134 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "flowcontrol/v1",
+ "group": "flowcontrol.apiserver.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/flowcontrol/v1",
+ "proto_package": "k8s.io.api.flowcontrol.v1",
+ "messages": [
+  {"name":"ExemptPriorityLevelConfiguration","fields": [
+   {"go":"NominalConcurrencyShares","json":"nominalConcurrencyShares","tag":1,"proto_name":"nominalConcurrencyShares","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"LendablePercent","json":"lendablePercent","tag":2,"proto_name":"lendablePercent","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"FlowDistinguisherMethod","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.FlowDistinguisherMethodType"}
+  ]},
+  {"name":"FlowSchema","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"flowcontrol/v1.FlowSchemaSpec"},"go_type":"v1.FlowSchemaSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"flowcontrol/v1.FlowSchemaStatus"},"go_type":"v1.FlowSchemaStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"FlowSchemaCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.FlowSchemaConditionType","omit_empty":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":3,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":5,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"FlowSchemaList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.FlowSchema"},"go_type":"[]v1.FlowSchema","nullable":true}
+  ]},
+  {"name":"FlowSchemaSpec","fields": [
+   {"go":"PriorityLevelConfiguration","json":"priorityLevelConfiguration","tag":1,"proto_name":"priorityLevelConfiguration","type":{"shape":"value","kind":"msg","msg":"flowcontrol/v1.PriorityLevelConfigurationReference"},"go_type":"v1.PriorityLevelConfigurationReference"},
+   {"go":"MatchingPrecedence","json":"matchingPrecedence","tag":2,"proto_name":"matchingPrecedence","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"DistinguisherMethod","json":"distinguisherMethod","tag":3,"proto_name":"distinguisherMethod","type":{"shape":"ptr","kind":"msg","msg":"flowcontrol/v1.FlowDistinguisherMethod"},"go_type":"*v1.FlowDistinguisherMethod","omit_empty":true,"optional":true},
+   {"go":"Rules","json":"rules","tag":4,"proto_name":"rules","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.PolicyRulesWithSubjects"},"go_type":"[]v1.PolicyRulesWithSubjects","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"FlowSchemaStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.FlowSchemaCondition"},"go_type":"[]v1.FlowSchemaCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"GroupSubject","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"LimitResponse","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.LimitResponseType"},
+   {"go":"Queuing","json":"queuing","tag":2,"proto_name":"queuing","type":{"shape":"ptr","kind":"msg","msg":"flowcontrol/v1.QueuingConfiguration"},"go_type":"*v1.QueuingConfiguration","omit_empty":true,"optional":true}
+  ]},
+  {"name":"LimitedPriorityLevelConfiguration","fields": [
+   {"go":"NominalConcurrencyShares","json":"nominalConcurrencyShares","tag":1,"proto_name":"nominalConcurrencyShares","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","optional":true},
+   {"go":"LimitResponse","json":"limitResponse","tag":2,"proto_name":"limitResponse","type":{"shape":"value","kind":"msg","msg":"flowcontrol/v1.LimitResponse"},"go_type":"v1.LimitResponse","omit_empty":true},
+   {"go":"LendablePercent","json":"lendablePercent","tag":3,"proto_name":"lendablePercent","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"BorrowingLimitPercent","json":"borrowingLimitPercent","tag":4,"proto_name":"borrowingLimitPercent","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NonResourcePolicyRule","fields": [
+   {"go":"Verbs","json":"verbs","tag":1,"proto_name":"verbs","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"set"},
+   {"go":"NonResourceURLs","json":"nonResourceURLs","tag":6,"proto_name":"nonResourceURLs","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"set"}
+  ]},
+  {"name":"PolicyRulesWithSubjects","fields": [
+   {"go":"Subjects","json":"subjects","tag":1,"proto_name":"subjects","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.Subject"},"go_type":"[]v1.Subject","nullable":true,"list_type":"atomic"},
+   {"go":"ResourceRules","json":"resourceRules","tag":2,"proto_name":"resourceRules","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.ResourcePolicyRule"},"go_type":"[]v1.ResourcePolicyRule","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"NonResourceRules","json":"nonResourceRules","tag":3,"proto_name":"nonResourceRules","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.NonResourcePolicyRule"},"go_type":"[]v1.NonResourcePolicyRule","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"PriorityLevelConfiguration","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"flowcontrol/v1.PriorityLevelConfigurationSpec"},"go_type":"v1.PriorityLevelConfigurationSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"flowcontrol/v1.PriorityLevelConfigurationStatus"},"go_type":"v1.PriorityLevelConfigurationStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PriorityLevelConfigurationCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.PriorityLevelConfigurationConditionType","omit_empty":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":3,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":5,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PriorityLevelConfigurationList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.PriorityLevelConfiguration"},"go_type":"[]v1.PriorityLevelConfiguration","nullable":true}
+  ]},
+  {"name":"PriorityLevelConfigurationReference","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"PriorityLevelConfigurationSpec","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.PriorityLevelEnablement"},
+   {"go":"Limited","json":"limited","tag":2,"proto_name":"limited","type":{"shape":"ptr","kind":"msg","msg":"flowcontrol/v1.LimitedPriorityLevelConfiguration"},"go_type":"*v1.LimitedPriorityLevelConfiguration","omit_empty":true,"optional":true},
+   {"go":"Exempt","json":"exempt","tag":3,"proto_name":"exempt","type":{"shape":"ptr","kind":"msg","msg":"flowcontrol/v1.ExemptPriorityLevelConfiguration"},"go_type":"*v1.ExemptPriorityLevelConfiguration","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PriorityLevelConfigurationStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"flowcontrol/v1.PriorityLevelConfigurationCondition"},"go_type":"[]v1.PriorityLevelConfigurationCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"QueuingConfiguration","fields": [
+   {"go":"Queues","json":"queues","tag":1,"proto_name":"queues","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"HandSize","json":"handSize","tag":2,"proto_name":"handSize","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"QueueLengthLimit","json":"queueLengthLimit","tag":3,"proto_name":"queueLengthLimit","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true}
+  ]},
+  {"name":"ResourcePolicyRule","fields": [
+   {"go":"Verbs","json":"verbs","tag":1,"proto_name":"verbs","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"set"},
+   {"go":"APIGroups","json":"apiGroups","tag":2,"proto_name":"apiGroups","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"set"},
+   {"go":"Resources","json":"resources","tag":3,"proto_name":"resources","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"set"},
+   {"go":"ClusterScope","json":"clusterScope","tag":4,"proto_name":"clusterScope","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"Namespaces","json":"namespaces","tag":5,"proto_name":"namespaces","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"optional":true,"list_type":"set"}
+  ]},
+  {"name":"ServiceAccountSubject","fields": [
+   {"go":"Namespace","json":"namespace","tag":1,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Name","json":"name","tag":2,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"Subject","fields": [
+   {"go":"Kind","json":"kind","tag":1,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"v1.SubjectKind"},
+   {"go":"User","json":"user","tag":2,"proto_name":"user","type":{"shape":"ptr","kind":"msg","msg":"flowcontrol/v1.UserSubject"},"go_type":"*v1.UserSubject","omit_empty":true,"optional":true},
+   {"go":"Group","json":"group","tag":3,"proto_name":"group","type":{"shape":"ptr","kind":"msg","msg":"flowcontrol/v1.GroupSubject"},"go_type":"*v1.GroupSubject","omit_empty":true,"optional":true},
+   {"go":"ServiceAccount","json":"serviceAccount","tag":4,"proto_name":"serviceAccount","type":{"shape":"ptr","kind":"msg","msg":"flowcontrol/v1.ServiceAccountSubject"},"go_type":"*v1.ServiceAccountSubject","omit_empty":true,"optional":true}
+  ]},
+  {"name":"UserSubject","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"FlowSchema","msg":"flowcontrol/v1.FlowSchema","list_kind":"FlowSchemaList","list_msg":"flowcontrol/v1.FlowSchemaList","plural":"flowschemas","singular":"flowschema","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]},
+  {"kind":"PriorityLevelConfiguration","msg":"flowcontrol/v1.PriorityLevelConfiguration","list_kind":"PriorityLevelConfigurationList","list_msg":"flowcontrol/v1.PriorityLevelConfigurationList","plural":"prioritylevelconfigurations","singular":"prioritylevelconfiguration","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]}
+ ],
+ "defaults": [
+  {"msg":"flowcontrol/v1.ExemptPriorityLevelConfiguration","field":"lendablePercent","op":"set_if_nil","value":"0","source":"set_defaults","func":"SetDefaults_ExemptPriorityLevelConfiguration"},
+  {"msg":"flowcontrol/v1.ExemptPriorityLevelConfiguration","field":"nominalConcurrencyShares","op":"set_if_nil","value":"0","source":"set_defaults","func":"SetDefaults_ExemptPriorityLevelConfiguration"},
+  {"msg":"flowcontrol/v1.FlowSchemaSpec","field":"matchingPrecedence","op":"set_if_empty","value":"1000","source":"set_defaults","func":"SetDefaults_FlowSchemaSpec"},
+  {"msg":"flowcontrol/v1.LimitedPriorityLevelConfiguration","field":"lendablePercent","op":"set_if_nil","value":"0","source":"set_defaults","func":"SetDefaults_LimitedPriorityLevelConfiguration"},
+  {"msg":"flowcontrol/v1.LimitedPriorityLevelConfiguration","field":"nominalConcurrencyShares","op":"set_if_nil","value":"30","source":"set_defaults","func":"SetDefaults_LimitedPriorityLevelConfiguration"},
+  {"msg":"flowcontrol/v1.QueuingConfiguration","field":"handSize","op":"set_if_empty","value":"8","source":"set_defaults","func":"SetDefaults_QueuingConfiguration"},
+  {"msg":"flowcontrol/v1.QueuingConfiguration","field":"queueLengthLimit","op":"set_if_empty","value":"50","source":"set_defaults","func":"SetDefaults_QueuingConfiguration"},
+  {"msg":"flowcontrol/v1.QueuingConfiguration","field":"queues","op":"set_if_empty","value":"64","source":"set_defaults","func":"SetDefaults_QueuingConfiguration"}
+ ]
+}

@@ -1,0 +1,710 @@
+//! [`TlsTransport`]: the production [`RaftTransport`] — TCP + `rustls` mutual TLS on
+//! plain OS threads (no async runtime).
+//!
+//! * **Strict TLS 1.3**, `ring` provider, one pinned cluster CA for both directions.
+//! * **Node identity:** every replica's certificate carries the SAN DNS name
+//!   [`peer_dns_name`]`(id, suffix)`. The dialer verifies the server for the replica it
+//!   dials; the acceptor binds a connection to the first message's `from` only if the
+//!   client certificate is valid for that replica's name, and drops the connection on
+//!   any later `from` mismatch — a peer can never speak for another replica.
+//! * **Strict framing:** `u32 len | Message` with `len <= MAX_MESSAGE_BYTES`; every
+//!   frame is CRC-verified by [`Message::decode`]; a foreign cluster ID or a wrong
+//!   destination closes the connection.
+//! * **Bounded everything:** per-peer send queues (oldest dropped when full — Raft
+//!   retransmits), connection cap, handshake / I/O timeouts, exponential reconnect
+//!   backoff, explicit thread stacks; [`TlsTransport::shutdown`] stops and joins every
+//!   thread — the acceptor first, then every sender and every accepted worker (workers
+//!   are spawned and registered under the same lock shutdown takes, so none is missed).
+//! * **Strict ALPN:** both dialer and acceptor advertise only [`ALPN_RAFT`]
+//!   (`"rk-raft/1"`) and reject any peer that fails to negotiate it (missing or
+//!   mismatched ALPN).
+//! * **Re-addressing:** [`TlsTransport::set_peer`] with a new address drops the open
+//!   connection to the old one at once and reconnects to the new one.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+};
+
+use crate::error::{ErrorKind, Result, err};
+use crate::ha::conf::NodeId;
+use crate::ha::driver::RaftTransport;
+use crate::ha::msg::{MAX_MESSAGE_BYTES, Message};
+
+/// Canonical TLS 1.3 ALPN protocol for `rk-raft-store-ha`.
+pub const ALPN_RAFT: &[u8] = b"rk-raft/1";
+
+/// SAN DNS name of replica `id` (`node-<id>.<suffix>`).
+#[must_use]
+pub fn peer_dns_name(id: NodeId, suffix: &str) -> String {
+    format!("node-{id}.{suffix}")
+}
+
+/// DER material of one replica.
+#[derive(Clone)]
+pub struct TlsIdentity {
+    /// The pinned cluster CA certificate.
+    pub ca_der: Vec<u8>,
+    /// This replica's chain (leaf first), valid for [`peer_dns_name`] with both
+    /// `serverAuth` and `clientAuth`.
+    pub cert_chain_der: Vec<Vec<u8>>,
+    /// PKCS#8 private key of the leaf.
+    pub key_pkcs8_der: Vec<u8>,
+}
+
+impl core::fmt::Debug for TlsIdentity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TlsIdentity")
+            .field("chain_len", &self.cert_chain_der.len())
+            .field("key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Transport configuration.
+#[derive(Clone, Debug)]
+pub struct TlsTransportConfig {
+    /// Cluster identity (frames of another cluster close the connection).
+    pub cluster_id: u64,
+    /// This replica.
+    pub id: NodeId,
+    /// Peer addresses.
+    pub peers: BTreeMap<NodeId, SocketAddr>,
+    /// Certificates and key.
+    pub identity: TlsIdentity,
+    /// SAN suffix of [`peer_dns_name`].
+    pub dns_suffix: String,
+    /// TCP connect + TLS handshake bound.
+    pub connect_timeout: Duration,
+    /// Per-write timeout (a stuck peer never blocks the sender for longer).
+    pub io_timeout: Duration,
+    /// First reconnect delay.
+    pub backoff_min: Duration,
+    /// Largest reconnect delay.
+    pub backoff_max: Duration,
+    /// Frames queued per peer before the oldest is dropped.
+    pub queue_capacity: usize,
+    /// Accepted connections served at once.
+    pub max_connections: usize,
+    /// Stack size of every transport thread.
+    pub thread_stack_bytes: usize,
+}
+
+impl TlsTransportConfig {
+    /// Defaults for replica `id`.
+    #[must_use]
+    pub fn new(cluster_id: u64, id: NodeId, identity: TlsIdentity) -> Self {
+        TlsTransportConfig {
+            cluster_id,
+            id,
+            peers: BTreeMap::new(),
+            identity,
+            dns_suffix: "raft.rustkube.local".to_owned(),
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(5),
+            backoff_min: Duration::from_millis(50),
+            backoff_max: Duration::from_secs(2),
+            queue_capacity: 4096,
+            max_connections: 64,
+            thread_stack_bytes: 256 * 1024,
+        }
+    }
+}
+
+/// Transport counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportStats {
+    /// Frames written.
+    pub frames_sent: u64,
+    /// Frames received and delivered.
+    pub frames_received: u64,
+    /// Frames dropped (queue full / peer unreachable / unknown peer).
+    pub frames_dropped: u64,
+    /// Successful outbound connections (handshakes).
+    pub connects: u64,
+    /// Inbound connections refused (identity, ALPN, framing, cluster, TLS).
+    pub rejected: u64,
+    /// Accepted connections currently served (`0` after [`TlsTransport::shutdown`]).
+    pub open_connections: u64,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    sent: AtomicU64,
+    received: AtomicU64,
+    dropped: AtomicU64,
+    connects: AtomicU64,
+    rejected: AtomicU64,
+}
+
+#[derive(Debug)]
+struct PeerQueue {
+    /// Address and its generation (bumped on every change).
+    addr: Mutex<(SocketAddr, u64)>,
+    frames: Mutex<VecDeque<Vec<u8>>>,
+    ready: Condvar,
+    removed: AtomicBool,
+    /// Generation of `addr` (read lock-free by the sender between batches).
+    addr_gen: AtomicU64,
+}
+
+/// Callback receiving every verified inbound message.
+pub type Inbound = Arc<dyn Fn(Message) + Send + Sync>;
+
+struct Inner {
+    cfg: TlsTransportConfig,
+    client: Arc<ClientConfig>,
+    server: Arc<ServerConfig>,
+    peers: Mutex<BTreeMap<NodeId, Arc<PeerQueue>>>,
+    /// Every sender / worker thread. Spawning and registering happen under this lock
+    /// after re-checking `stop`, which shutdown sets under the same lock.
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    acceptor: Mutex<Option<JoinHandle<()>>>,
+    stop: AtomicBool,
+    conns: AtomicUsize,
+    counters: Counters,
+    inbound: Inbound,
+}
+
+impl core::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TlsTransport")
+            .field("id", &self.cfg.id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The mTLS transport (see the module docs). Dropping it shuts it down.
+#[derive(Debug)]
+pub struct TlsTransport {
+    inner: Arc<Inner>,
+    local: SocketAddr,
+}
+
+fn tls_err(_e: rustls::Error) -> crate::error::Error {
+    err(ErrorKind::Transport, "invalid TLS identity / configuration")
+}
+
+fn build_configs(id: &TlsIdentity) -> Result<(Arc<ClientConfig>, Arc<ServerConfig>)> {
+    // `ring` is the workspace's non-FIPS provider (aws-lc-rs is FIPS-gated by
+    // `xtask dep-lint`); its deprecation only notes the missing post-quantum KEMs.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(id.ca_der.clone()))
+        .map_err(tls_err)?;
+    let roots = Arc::new(roots);
+    let chain: Vec<CertificateDer<'static>> = id
+        .cert_chain_der
+        .iter()
+        .map(|c| CertificateDer::from(c.clone()))
+        .collect();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_pkcs8_der.clone()));
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), Arc::clone(&provider))
+            .build()
+            .map_err(|_bad| err(ErrorKind::Transport, "client certificate verifier"))?;
+    let mut server = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_err)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain.clone(), key.clone_key())
+        .map_err(tls_err)?;
+    let mut client = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_err)?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(tls_err)?;
+    client.alpn_protocols = vec![ALPN_RAFT.to_vec()];
+    server.alpn_protocols = vec![ALPN_RAFT.to_vec()];
+    Ok((Arc::new(client), Arc::new(server)))
+}
+
+fn spawn(name: &str, stack: usize, f: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(stack)
+        .spawn(f)
+        .ok()
+}
+
+impl TlsTransport {
+    /// Starts the acceptor on `listener` and one sender per configured peer. Every
+    /// verified inbound message is handed to `inbound`.
+    pub fn start(cfg: TlsTransportConfig, listener: TcpListener, inbound: Inbound) -> Result<Self> {
+        let (client, server) = build_configs(&cfg.identity)?;
+        let local = listener
+            .local_addr()
+            .map_err(|_io| err(ErrorKind::Transport, "listener address"))?;
+        // Blocking accept: shutdown wakes it with a loopback self-connect.
+        listener
+            .set_nonblocking(false)
+            .map_err(|_io| err(ErrorKind::Transport, "listener blocking mode"))?;
+        let peers = cfg.peers.clone();
+        let inner = Arc::new(Inner {
+            cfg,
+            client,
+            server,
+            peers: Mutex::new(BTreeMap::new()),
+            threads: Mutex::new(Vec::new()),
+            acceptor: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            conns: AtomicUsize::new(0),
+            counters: Counters::default(),
+            inbound,
+        });
+        let t = TlsTransport { inner, local };
+        let acceptor = Arc::clone(&t.inner);
+        let h = spawn(
+            "rk-raft-accept",
+            t.inner.cfg.thread_stack_bytes,
+            move || {
+                accept_loop(&acceptor, &listener);
+            },
+        )
+        .ok_or_else(|| err(ErrorKind::Transport, "spawn acceptor"))?;
+        *lock(&t.inner.acceptor) = Some(h);
+        for (id, addr) in peers {
+            t.set_peer(id, addr);
+        }
+        Ok(t)
+    }
+
+    /// Address the acceptor listens on.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// Adds (or re-addresses) peer `id`. A changed address closes the connection to the
+    /// old one immediately; the next frame dials the new one (no backoff carried over).
+    pub fn set_peer(&self, id: NodeId, addr: SocketAddr) {
+        if id == self.inner.cfg.id {
+            return;
+        }
+        let mut peers = lock(&self.inner.peers);
+        if let Some(q) = peers.get(&id) {
+            let mut a = lock(&q.addr);
+            if a.0 != addr {
+                *a = (addr, a.1 + 1);
+                q.addr_gen.store(a.1, Ordering::Release);
+                drop(a);
+                q.ready.notify_all();
+            }
+            return;
+        }
+        let q = Arc::new(PeerQueue {
+            addr: Mutex::new((addr, 0)),
+            frames: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            removed: AtomicBool::new(false),
+            addr_gen: AtomicU64::new(0),
+        });
+        let inner = Arc::clone(&self.inner);
+        let worker_q = Arc::clone(&q);
+        let name = format!("rk-raft-peer-{id}");
+        let mut threads = lock(&self.inner.threads);
+        if self.inner.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(h) = spawn(&name, self.inner.cfg.thread_stack_bytes, move || {
+            sender_loop(&inner, id, &worker_q);
+        }) {
+            threads.push(h);
+            peers.insert(id, q);
+        }
+    }
+
+    /// Stops sending to peer `id`.
+    pub fn remove_peer(&self, id: NodeId) {
+        if let Some(q) = lock(&self.inner.peers).remove(&id) {
+            q.removed.store(true, Ordering::Release);
+            q.ready.notify_all();
+        }
+    }
+
+    /// Counters.
+    #[must_use]
+    pub fn stats(&self) -> TransportStats {
+        let c = &self.inner.counters;
+        TransportStats {
+            frames_sent: c.sent.load(Ordering::Relaxed),
+            frames_received: c.received.load(Ordering::Relaxed),
+            frames_dropped: c.dropped.load(Ordering::Relaxed),
+            connects: c.connects.load(Ordering::Relaxed),
+            rejected: c.rejected.load(Ordering::Relaxed),
+            open_connections: self.inner.conns.load(Ordering::Acquire) as u64,
+        }
+    }
+
+    /// Stops every thread and joins it (idempotent): the acceptor first (no worker can
+    /// be spawned after it), then every sender and accepted worker.
+    pub fn shutdown(&self) {
+        // Under the threads lock: a concurrent spawner either registered its thread
+        // already (joined below) or sees `stop` and spawns nothing.
+        let first = {
+            let _spawners = lock(&self.inner.threads);
+            !self.inner.stop.swap(true, Ordering::AcqRel)
+        };
+        if first {
+            // Wake the blocking acceptor.
+            let mut wake = self.local;
+            if wake.ip().is_unspecified() {
+                wake.set_ip(match wake {
+                    SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                    SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+                });
+            }
+            drop(TcpStream::connect_timeout(
+                &wake,
+                self.inner.cfg.connect_timeout,
+            ));
+        }
+        for q in lock(&self.inner.peers).values() {
+            q.ready.notify_all();
+        }
+        let me = std::thread::current().id();
+        let join = |h: JoinHandle<()>| {
+            if h.thread().id() != me {
+                drop(h.join());
+            }
+        };
+        if let Some(h) = lock(&self.inner.acceptor).take() {
+            join(h);
+        }
+        loop {
+            let handles = core::mem::take(&mut *lock(&self.inner.threads));
+            if handles.is_empty() {
+                break;
+            }
+            handles.into_iter().for_each(join);
+        }
+    }
+}
+
+impl Drop for TlsTransport {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl RaftTransport for TlsTransport {
+    fn set_peer(&self, id: NodeId, addr: SocketAddr) {
+        TlsTransport::set_peer(self, id, addr);
+    }
+
+    fn remove_peer(&self, id: NodeId) {
+        TlsTransport::remove_peer(self, id);
+    }
+
+    fn send(&self, msg: Message) {
+        let c = &self.inner.counters;
+        let Some(q) = lock(&self.inner.peers).get(&msg.to).cloned() else {
+            c.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Ok(body) = msg.encode() else {
+            c.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let mut frames = lock(&q.frames);
+        if frames.len() >= self.inner.cfg.queue_capacity.max(1) {
+            frames.pop_front();
+            c.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        frames.push_back(body);
+        drop(frames);
+        q.ready.notify_one();
+    }
+}
+
+type ClientStream = StreamOwned<ClientConnection, TcpStream>;
+
+fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<ClientStream> {
+    let cfg = &inner.cfg;
+    let tcp = TcpStream::connect_timeout(&addr, cfg.connect_timeout)?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(cfg.connect_timeout))?;
+    tcp.set_write_timeout(Some(cfg.io_timeout))?;
+    let name = ServerName::try_from(peer_dns_name(to, &cfg.dns_suffix))
+        .map_err(|_bad| io::Error::new(io::ErrorKind::InvalidInput, "peer name"))?;
+    let conn = ClientConnection::new(Arc::clone(&inner.client), name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut s = StreamOwned::new(conn, tcp);
+    while s.conn.is_handshaking() {
+        s.conn.complete_io(&mut s.sock)?;
+    }
+    if s.conn.alpn_protocol() != Some(ALPN_RAFT) {
+        close(s);
+        return Err(invalid("peer did not negotiate canonical Raft ALPN"));
+    }
+    Ok(s)
+}
+
+fn close(mut s: ClientStream) {
+    s.conn.send_close_notify();
+    drop(s.flush());
+    drop(s.sock.shutdown(Shutdown::Both));
+}
+
+fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
+    let cfg = &inner.cfg;
+    let mut conn: Option<ClientStream> = None;
+    let mut conn_gen = q.addr_gen.load(Ordering::Acquire);
+    let mut backoff = cfg.backoff_min;
+    let mut retry_at = Instant::now();
+    let mut out = Vec::new();
+    loop {
+        let batch: Vec<Vec<u8>> = {
+            let mut frames = lock(&q.frames);
+            while frames.is_empty()
+                && !inner.stop.load(Ordering::Acquire)
+                && !q.removed.load(Ordering::Acquire)
+                && q.addr_gen.load(Ordering::Acquire) == conn_gen
+            {
+                frames = q
+                    .ready
+                    .wait_timeout(frames, Duration::from_millis(500))
+                    .map_or_else(|p| p.into_inner().0, |(g, _)| g);
+            }
+            frames.drain(..).collect()
+        };
+        if inner.stop.load(Ordering::Acquire) || q.removed.load(Ordering::Acquire) {
+            break;
+        }
+        let generation = q.addr_gen.load(Ordering::Acquire);
+        if generation != conn_gen {
+            // Re-addressed: never keep talking to (or backing off from) the old address.
+            conn_gen = generation;
+            if let Some(c) = conn.take() {
+                close(c);
+            }
+            backoff = cfg.backoff_min;
+            retry_at = Instant::now();
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        if conn.is_none() {
+            if Instant::now() < retry_at {
+                inner
+                    .counters
+                    .dropped
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                continue;
+            }
+            let (addr, generation) = *lock(&q.addr);
+            conn_gen = generation;
+            match connect(inner, to, addr) {
+                Ok(s) => {
+                    inner.counters.connects.fetch_add(1, Ordering::Relaxed);
+                    backoff = cfg.backoff_min;
+                    conn = Some(s);
+                }
+                Err(_unreachable) => {
+                    retry_at = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(cfg.backoff_max);
+                    inner
+                        .counters
+                        .dropped
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
+        out.clear();
+        for f in &batch {
+            out.extend_from_slice(&u32::try_from(f.len()).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(f);
+        }
+        let ok = conn
+            .as_mut()
+            .is_some_and(|s| s.write_all(&out).and_then(|()| s.flush()).is_ok());
+        if ok {
+            inner
+                .counters
+                .sent
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        } else {
+            inner
+                .counters
+                .dropped
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            conn = None;
+            retry_at = Instant::now() + cfg.backoff_min;
+        }
+        if out.capacity() > 1 << 20 {
+            out = Vec::new();
+        }
+    }
+    if let Some(c) = conn {
+        close(c);
+    }
+}
+
+fn accept_loop(inner: &Arc<Inner>, listener: &TcpListener) {
+    while !inner.stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok(_) if inner.stop.load(Ordering::Acquire) => break,
+            Ok((sock, _)) => {
+                if inner.conns.load(Ordering::Acquire) >= inner.cfg.max_connections {
+                    inner.counters.rejected.fetch_add(1, Ordering::Relaxed);
+                    drop(sock.shutdown(Shutdown::Both));
+                    continue;
+                }
+                // Spawn + register under the lock shutdown sets `stop` under.
+                let mut threads = lock(&inner.threads);
+                if inner.stop.load(Ordering::Acquire) {
+                    drop(sock.shutdown(Shutdown::Both));
+                    break;
+                }
+                threads.retain(|t| !t.is_finished());
+                inner.conns.fetch_add(1, Ordering::AcqRel);
+                let worker = Arc::clone(inner);
+                let spawned = spawn("rk-raft-conn", inner.cfg.thread_stack_bytes, move || {
+                    if serve(&worker, sock).is_err() {
+                        worker.counters.rejected.fetch_add(1, Ordering::Relaxed);
+                    }
+                    worker.conns.fetch_sub(1, Ordering::AcqRel);
+                });
+                match spawned {
+                    Some(h) => threads.push(h),
+                    None => {
+                        inner.conns.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            // EMFILE / ECONNABORTED and friends: back off instead of spinning.
+            Err(_transient) => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+fn invalid(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+/// Serves one inbound connection until EOF, an error, a violation or shutdown.
+fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
+    sock.set_nonblocking(false)?;
+    sock.set_nodelay(true)?;
+    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+    sock.set_write_timeout(Some(inner.cfg.io_timeout))?;
+    let conn = ServerConnection::new(Arc::clone(&inner.server))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut s = StreamOwned::new(conn, sock);
+    let deadline = Instant::now() + inner.cfg.connect_timeout;
+    while s.conn.is_handshaking() {
+        if inner.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match s.conn.complete_io(&mut s.sock) {
+            Ok(_) => {}
+            Err(e) if timed_out(&e) && Instant::now() < deadline => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if s.conn.alpn_protocol() != Some(ALPN_RAFT) {
+        s.conn.send_close_notify();
+        drop(s.flush());
+        return Err(invalid("peer did not negotiate canonical Raft ALPN"));
+    }
+    let peer_cert = s
+        .conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .cloned()
+        .ok_or_else(|| invalid("no client certificate"))?;
+    let mut authed: Option<NodeId> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while !inner.stop.load(Ordering::Acquire) {
+        match s.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+            Err(e) if timed_out(&e) => continue,
+            Err(e) => return Err(e),
+        }
+        let consumed = deliver_frames(inner, &buf, &peer_cert, &mut authed)?;
+        buf.drain(..consumed);
+        if buf.capacity() > 2 * MAX_MESSAGE_BYTES {
+            buf.shrink_to(MAX_MESSAGE_BYTES);
+        }
+    }
+    s.conn.send_close_notify();
+    drop(s.flush());
+    Ok(())
+}
+
+/// Parses and delivers every complete frame of `buf`; returns the bytes consumed.
+fn deliver_frames(
+    inner: &Inner,
+    buf: &[u8],
+    peer_cert: &CertificateDer<'_>,
+    authed: &mut Option<NodeId>,
+) -> io::Result<usize> {
+    let mut at = 0usize;
+    loop {
+        let Some(len_bytes) = buf.get(at..at + 4) else {
+            return Ok(at);
+        };
+        let mut raw = [0u8; 4];
+        raw.copy_from_slice(len_bytes);
+        let len = usize::try_from(u32::from_le_bytes(raw)).unwrap_or(usize::MAX);
+        if len > MAX_MESSAGE_BYTES {
+            return Err(invalid("frame over the message cap"));
+        }
+        let Some(frame) = buf.get(at + 4..at + 4 + len) else {
+            return Ok(at);
+        };
+        let m = Message::decode(frame).map_err(|_bad| invalid("corrupt frame"))?;
+        if m.cluster_id != inner.cfg.cluster_id {
+            return Err(invalid("foreign cluster id"));
+        }
+        if m.to != inner.cfg.id {
+            return Err(invalid("frame for another replica"));
+        }
+        match *authed {
+            Some(from) if from == m.from => {}
+            Some(_) => return Err(invalid("peer changed identity")),
+            None => {
+                verify_identity(peer_cert, m.from, &inner.cfg.dns_suffix)?;
+                *authed = Some(m.from);
+            }
+        }
+        inner.counters.received.fetch_add(1, Ordering::Relaxed);
+        (inner.inbound)(m);
+        at += 4 + len;
+    }
+}
+
+/// The client certificate (already chain-verified by rustls) must name replica `from`.
+fn verify_identity(cert: &CertificateDer<'_>, from: NodeId, suffix: &str) -> io::Result<()> {
+    let name =
+        ServerName::try_from(peer_dns_name(from, suffix)).map_err(|_bad| invalid("peer name"))?;
+    let ee = webpki::EndEntityCert::try_from(cert).map_err(|_bad| invalid("client certificate"))?;
+    ee.verify_is_valid_for_subject_name(&name)
+        .map_err(|_bad| invalid("client certificate does not name the sending replica"))
+}

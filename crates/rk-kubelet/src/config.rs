@@ -1,0 +1,212 @@
+//! Kubelet configuration (the subset of `KubeletConfiguration` Phase 1 honours).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Upstream defaults.
+pub mod defaults {
+    use std::time::Duration;
+
+    /// `nodeStatusUpdateFrequency`.
+    pub const NODE_STATUS_UPDATE_FREQUENCY: Duration = Duration::from_secs(10);
+    /// `nodeStatusReportFrequency` (unchanged status is still re-posted this often).
+    pub const NODE_STATUS_REPORT_FREQUENCY: Duration = Duration::from_secs(300);
+    /// `nodeLeaseDurationSeconds`.
+    pub const NODE_LEASE_DURATION_SECONDS: i32 = 40;
+    /// Lease renew interval = 25% of the lease duration (`10s`).
+    pub const NODE_LEASE_RENEW_DIVISOR: u32 = 4;
+    /// Kubernetes namespace holding node leases.
+    pub const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
+    /// Initial CrashLoopBackOff / ImagePullBackOff delay.
+    pub const BACKOFF_INITIAL: Duration = Duration::from_secs(10);
+    /// Max CrashLoopBackOff / ImagePullBackOff delay.
+    pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
+    /// A container that ran this long resets its back-off (`2 * BACKOFF_MAX`).
+    pub const BACKOFF_RESET: Duration = Duration::from_secs(600);
+    /// Default `terminationGracePeriodSeconds`.
+    pub const TERMINATION_GRACE_SECONDS: i64 = 30;
+    /// Minimum grace given to each sidecar after the app containers exit.
+    pub const MIN_SIDECAR_GRACE: Duration = Duration::from_secs(2);
+    /// Pod worker safety resync when nothing else wakes it.
+    pub const POD_RESYNC: Duration = Duration::from_secs(10);
+    /// Period of mutable-volume rematerialisation (ConfigMap / Secret /
+    /// downwardAPI / projected; upstream `syncFrequency`).
+    pub const VOLUME_REFRESH: Duration = Duration::from_secs(60);
+    /// First retry delay of a failed pod cleanup (doubles up to [`CLEANUP_RETRY_MAX`]).
+    pub const CLEANUP_RETRY_INITIAL: Duration = Duration::from_secs(1);
+    /// Max retry delay of a failed pod cleanup.
+    pub const CLEANUP_RETRY_MAX: Duration = Duration::from_secs(30);
+    /// Max retry delay of the Lease heartbeat after failures.
+    pub const LEASE_RETRY_MAX: Duration = Duration::from_secs(7);
+    /// Kubelet HTTPS port.
+    pub const KUBELET_PORT: i32 = 10250;
+    /// Max pods.
+    pub const MAX_PODS: u32 = 110;
+}
+
+/// A node taint applied at registration.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TaintSpec {
+    /// Key.
+    pub key: String,
+    /// Value.
+    pub value: String,
+    /// `NoSchedule` / `PreferNoSchedule` / `NoExecute`.
+    pub effect: String,
+}
+
+/// Node capacity reported in `status.capacity` (and `allocatable` minus reservations).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeResources {
+    /// CPU in millicores.
+    pub cpu_millis: i64,
+    /// Memory in bytes.
+    pub memory_bytes: i64,
+    /// Ephemeral storage in bytes.
+    pub ephemeral_storage_bytes: i64,
+    /// Max pods.
+    pub pods: u32,
+    /// Reserved CPU millicores (system + kube reserved).
+    pub reserved_cpu_millis: i64,
+    /// Reserved memory bytes.
+    pub reserved_memory_bytes: i64,
+}
+
+impl Default for NodeResources {
+    fn default() -> Self {
+        Self {
+            cpu_millis: 2000,
+            memory_bytes: 4 << 30,
+            ephemeral_storage_bytes: 20 << 30,
+            pods: defaults::MAX_PODS,
+            reserved_cpu_millis: 0,
+            reserved_memory_bytes: 0,
+        }
+    }
+}
+
+/// `status.nodeInfo` facts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NodeInfoSpec {
+    /// `/etc/machine-id`.
+    pub machine_id: String,
+    /// SMBIOS system UUID.
+    pub system_uuid: String,
+    /// `/proc/sys/kernel/random/boot_id`.
+    pub boot_id: String,
+    /// `uname -r`.
+    pub kernel_version: String,
+    /// `PRETTY_NAME` from `/etc/os-release`.
+    pub os_image: String,
+    /// `rustkube-rt://<version>`.
+    pub container_runtime_version: String,
+    /// Kubelet version (`v1.33.0-rustkube`).
+    pub kubelet_version: String,
+    /// `amd64` / `arm64`.
+    pub architecture: String,
+}
+
+/// Kubelet configuration.
+#[derive(Clone, Debug)]
+pub struct KubeletConfig {
+    /// Node name (`spec.nodeName` filter, `kubernetes.io/hostname`).
+    pub node_name: String,
+    /// Hostname label value (defaults to `node_name`).
+    pub hostname: String,
+    /// `InternalIP` addresses (first = `status.hostIP`).
+    pub internal_ips: Vec<String>,
+    /// Extra node labels.
+    pub labels: BTreeMap<String, String>,
+    /// Startup taints (e.g. the tainted-worker K3s interop milestone).
+    pub taints: Vec<TaintSpec>,
+    /// Capacity.
+    pub resources: NodeResources,
+    /// `status.nodeInfo`.
+    pub node_info: NodeInfoSpec,
+    /// Kubelet HTTPS port (`daemonEndpoints`).
+    pub kubelet_port: i32,
+    /// Root dir (`/var/lib/rustkube/kubelet`): pod volume dirs live under `pods/<uid>`.
+    pub root_dir: PathBuf,
+    /// CRI log root (`/var/log/pods`).
+    pub log_root: PathBuf,
+    /// `nodeStatusUpdateFrequency`.
+    pub node_status_update_frequency: Duration,
+    /// `nodeStatusReportFrequency`.
+    pub node_status_report_frequency: Duration,
+    /// `nodeLeaseDurationSeconds`.
+    pub node_lease_duration_seconds: i32,
+    /// Lease renew interval.
+    pub lease_renew_interval: Duration,
+    /// Initial back-off.
+    pub backoff_initial: Duration,
+    /// Max back-off.
+    pub backoff_max: Duration,
+    /// Run-time after which back-off resets.
+    pub backoff_reset: Duration,
+    /// Pod worker safety resync.
+    pub pod_resync: Duration,
+    /// Delete pods from the API once terminated if `deletionTimestamp` is set.
+    pub delete_terminated_pods: bool,
+    /// Mutable-volume rematerialisation period ([`defaults::VOLUME_REFRESH`]).
+    pub volume_refresh_interval: Duration,
+}
+
+impl KubeletConfig {
+    /// Defaults for `node_name`.
+    #[must_use]
+    pub fn new(node_name: impl Into<String>) -> Self {
+        let node_name = node_name.into();
+        let lease_secs = u64::try_from(defaults::NODE_LEASE_DURATION_SECONDS).unwrap_or(40);
+        Self {
+            hostname: node_name.clone(),
+            node_name,
+            internal_ips: Vec::new(),
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
+            resources: NodeResources::default(),
+            node_info: NodeInfoSpec {
+                kubelet_version: "v1.33.0-rustkube".to_owned(),
+                container_runtime_version: "rustkube-rt://0.0.1".to_owned(),
+                architecture: host_arch().to_owned(),
+                ..NodeInfoSpec::default()
+            },
+            kubelet_port: defaults::KUBELET_PORT,
+            root_dir: PathBuf::from("/var/lib/rustkube/kubelet"),
+            log_root: PathBuf::from("/var/log/pods"),
+            node_status_update_frequency: defaults::NODE_STATUS_UPDATE_FREQUENCY,
+            node_status_report_frequency: defaults::NODE_STATUS_REPORT_FREQUENCY,
+            node_lease_duration_seconds: defaults::NODE_LEASE_DURATION_SECONDS,
+            lease_renew_interval: Duration::from_secs(lease_secs)
+                / defaults::NODE_LEASE_RENEW_DIVISOR,
+            backoff_initial: defaults::BACKOFF_INITIAL,
+            backoff_max: defaults::BACKOFF_MAX,
+            backoff_reset: defaults::BACKOFF_RESET,
+            pod_resync: defaults::POD_RESYNC,
+            delete_terminated_pods: true,
+            volume_refresh_interval: defaults::VOLUME_REFRESH,
+        }
+    }
+
+    /// `status.hostIP` (first internal IP, or empty).
+    #[must_use]
+    pub fn host_ip(&self) -> &str {
+        self.internal_ips.first().map_or("", String::as_str)
+    }
+}
+
+/// `kubernetes.io/arch` value of this build.
+#[must_use]
+pub const fn host_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "amd64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else if cfg!(target_arch = "riscv64") {
+        "riscv64"
+    } else {
+        "unknown"
+    }
+}

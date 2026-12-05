@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -19,7 +19,7 @@ use rk_api_core::generated::core_v1;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 347;
+pub const MSG_BASE: MsgId = 381;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 8;
@@ -53,7 +53,7 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 347;
+    pub const MSG: MsgId = 381;
 }
 
 impl Value for Endpoint {
@@ -68,7 +68,7 @@ impl Value for Endpoint {
 }
 
 impl Message for Endpoint {
-    const MSG: MsgId = 347;
+    const MSG: MsgId = 381;
     const FIELD_COUNT: u8 = 8;
 
     #[inline]
@@ -120,7 +120,7 @@ pub struct EndpointConditions {
 
 impl EndpointConditions {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 348;
+    pub const MSG: MsgId = 382;
 }
 
 impl Value for EndpointConditions {
@@ -135,7 +135,7 @@ impl Value for EndpointConditions {
 }
 
 impl Message for EndpointConditions {
-    const MSG: MsgId = 348;
+    const MSG: MsgId = 382;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -175,7 +175,7 @@ pub struct EndpointHints {
 
 impl EndpointHints {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 349;
+    pub const MSG: MsgId = 383;
 }
 
 impl Value for EndpointHints {
@@ -190,7 +190,7 @@ impl Value for EndpointHints {
 }
 
 impl Message for EndpointHints {
-    const MSG: MsgId = 349;
+    const MSG: MsgId = 383;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -232,7 +232,7 @@ pub struct EndpointPort {
 
 impl EndpointPort {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 350;
+    pub const MSG: MsgId = 384;
 }
 
 impl Value for EndpointPort {
@@ -247,7 +247,7 @@ impl Value for EndpointPort {
 }
 
 impl Message for EndpointPort {
-    const MSG: MsgId = 350;
+    const MSG: MsgId = 384;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -295,7 +295,7 @@ pub struct EndpointSlice {
 
 impl EndpointSlice {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 351;
+    pub const MSG: MsgId = 385;
 }
 
 impl Value for EndpointSlice {
@@ -310,8 +310,9 @@ impl Value for EndpointSlice {
 }
 
 impl Message for EndpointSlice {
-    const MSG: MsgId = 351;
+    const MSG: MsgId = 385;
     const FIELD_COUNT: u8 = 5;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EndpointSlice"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -356,7 +357,7 @@ pub struct EndpointSliceList {
 
 impl EndpointSliceList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 352;
+    pub const MSG: MsgId = 386;
 }
 
 impl Value for EndpointSliceList {
@@ -371,8 +372,9 @@ impl Value for EndpointSliceList {
 }
 
 impl Message for EndpointSliceList {
-    const MSG: MsgId = 352;
+    const MSG: MsgId = 386;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EndpointSliceList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -409,7 +411,7 @@ pub struct ForNode {
 
 impl ForNode {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 353;
+    pub const MSG: MsgId = 387;
 }
 
 impl Value for ForNode {
@@ -424,7 +426,7 @@ impl Value for ForNode {
 }
 
 impl Message for ForNode {
-    const MSG: MsgId = 353;
+    const MSG: MsgId = 387;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -458,7 +460,7 @@ pub struct ForZone {
 
 impl ForZone {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 354;
+    pub const MSG: MsgId = 388;
 }
 
 impl Value for ForZone {
@@ -473,7 +475,7 @@ impl Value for ForZone {
 }
 
 impl Message for ForZone {
-    const MSG: MsgId = 354;
+    const MSG: MsgId = 388;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -510,14 +512,14 @@ pub static NAMES: [u8; 329] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 8] = [
-    MessageDesc::new(0, 8, 0, 8, 0, 8, 0, 8, 0), // 347 Endpoint
-    MessageDesc::new(79, 18, 8, 3, 8, 3, 9, 3, 0), // 348 EndpointConditions
-    MessageDesc::new(120, 13, 11, 2, 11, 2, 13, 2, 0), // 349 EndpointHints
-    MessageDesc::new(149, 12, 13, 4, 13, 4, 16, 4, 4), // 350 EndpointPort
-    MessageDesc::new(184, 13, 17, 5, 17, 4, 21, 4, 1), // 351 EndpointSlice
-    MessageDesc::new(230, 17, 22, 3, 21, 2, 26, 2, 1), // 352 EndpointSliceList
-    MessageDesc::new(252, 7, 25, 1, 23, 1, 29, 1, 0), // 353 ForNode
-    MessageDesc::new(259, 7, 26, 1, 24, 1, 31, 1, 0), // 354 ForZone
+    MessageDesc::new(0, 8, 0, 8, 0, 8, 0, 8, 0), // 381 Endpoint
+    MessageDesc::new(79, 18, 8, 3, 8, 3, 9, 3, 0), // 382 EndpointConditions
+    MessageDesc::new(120, 13, 11, 2, 11, 2, 13, 2, 0), // 383 EndpointHints
+    MessageDesc::new(149, 12, 13, 4, 13, 4, 16, 4, 4), // 384 EndpointPort
+    MessageDesc::new(184, 13, 17, 5, 17, 4, 21, 4, 1), // 385 EndpointSlice
+    MessageDesc::new(230, 17, 22, 3, 21, 2, 26, 2, 1), // 386 EndpointSliceList
+    MessageDesc::new(252, 7, 25, 1, 23, 1, 29, 1, 0), // 387 ForNode
+    MessageDesc::new(259, 7, 26, 1, 24, 1, 31, 1, 0), // 388 ForZone
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
@@ -525,35 +527,35 @@ pub static MESSAGES: [MessageDesc; 8] = [
 pub static FIELDS: [FieldDesc; 27] = [
     // Endpoint
     FieldDesc::new(1, 8, 9, Kind::Str, Shape::List, NO_MSG, 8), // addresses
-    FieldDesc::new(2, 17, 10, Kind::Msg, Shape::Value, 348, 1), // conditions
+    FieldDesc::new(2, 17, 10, Kind::Msg, Shape::Value, 382, 1), // conditions
     FieldDesc::new(3, 27, 8, Kind::Str, Shape::Opt, NO_MSG, 33), // hostname
-    FieldDesc::new(4, 35, 9, Kind::Msg, Shape::Opt, 163, 33), // targetRef
+    FieldDesc::new(4, 35, 9, Kind::Msg, Shape::Opt, 164, 33), // targetRef
     FieldDesc::new(5, 44, 18, Kind::Str, Shape::Map, NO_MSG, 41), // deprecatedTopology
     FieldDesc::new(6, 62, 8, Kind::Str, Shape::Opt, NO_MSG, 33), // nodeName
     FieldDesc::new(7, 70, 4, Kind::Str, Shape::Opt, NO_MSG, 33), // zone
-    FieldDesc::new(8, 74, 5, Kind::Msg, Shape::Opt, 349, 33), // hints
+    FieldDesc::new(8, 74, 5, Kind::Msg, Shape::Opt, 383, 33), // hints
     // EndpointConditions
     FieldDesc::new(1, 97, 5, Kind::Bool, Shape::Opt, NO_MSG, 33), // ready
     FieldDesc::new(2, 102, 7, Kind::Bool, Shape::Opt, NO_MSG, 33), // serving
     FieldDesc::new(3, 109, 11, Kind::Bool, Shape::Opt, NO_MSG, 33), // terminating
     // EndpointHints
-    FieldDesc::new(1, 133, 8, Kind::Msg, Shape::List, 354, 1), // forZones
-    FieldDesc::new(2, 141, 8, Kind::Msg, Shape::List, 353, 1), // forNodes
+    FieldDesc::new(1, 133, 8, Kind::Msg, Shape::List, 388, 1), // forZones
+    FieldDesc::new(2, 141, 8, Kind::Msg, Shape::List, 387, 1), // forNodes
     // EndpointPort
     FieldDesc::new(1, 31, 4, Kind::Str, Shape::Opt, NO_MSG, 1), // name
     FieldDesc::new(2, 161, 8, Kind::Str, Shape::Opt, NO_MSG, 1), // protocol
     FieldDesc::new(3, 169, 4, Kind::I32, Shape::Opt, NO_MSG, 1), // port
     FieldDesc::new(4, 173, 11, Kind::Str, Shape::Opt, NO_MSG, 33), // appProtocol
     // EndpointSlice
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 197, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 197, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
     FieldDesc::new(4, 205, 11, Kind::Str, Shape::Value, NO_MSG, 0), // addressType
-    FieldDesc::new(2, 216, 9, Kind::Msg, Shape::List, 347, 40), // endpoints
-    FieldDesc::new(3, 225, 5, Kind::Msg, Shape::List, 350, 40), // ports
+    FieldDesc::new(2, 216, 9, Kind::Msg, Shape::List, 381, 40), // endpoints
+    FieldDesc::new(3, 225, 5, Kind::Msg, Shape::List, 384, 40), // ports
     // EndpointSliceList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 197, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 247, 5, Kind::Msg, Shape::List, 351, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 197, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 247, 5, Kind::Msg, Shape::List, 385, 8), // items
     // ForNode
     FieldDesc::new(1, 31, 4, Kind::Str, Shape::Value, NO_MSG, 0), // name
     // ForZone
@@ -612,15 +614,15 @@ pub static NAME_LISTS: [NameRef; 0] = [
 #[rustfmt::skip]
 pub static SMP: [SmpMeta; 5] = [
     // Endpoint.addresses merge-key="" keys=[]
-    SmpMeta::new(347, 0, 0, ListType::Set, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(381, 0, 0, ListType::Set, MapType::Unset, NameRef::NONE, 0, 0),
     // EndpointHints.forZones merge-key="" keys=[]
-    SmpMeta::new(349, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(383, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // EndpointHints.forNodes merge-key="" keys=[]
-    SmpMeta::new(349, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(383, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // EndpointSlice.endpoints merge-key="" keys=[]
-    SmpMeta::new(351, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(385, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // EndpointSlice.ports merge-key="" keys=[]
-    SmpMeta::new(351, 4, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(385, 4, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
 ];
 
 /// Defaulting rules (`+default` markers and ported `SetDefaults_*`), sorted by
@@ -629,7 +631,7 @@ pub static SMP: [SmpMeta; 5] = [
 pub static DEFAULTS: [DefaultEntry; 2] = [
     // EndpointPort.name = "" (SetDefaults_EndpointPort)
     DefaultEntry {
-        msg: 350,
+        msg: 384,
         root: NO_MSG,
         value: NameRef::new(266, 2),
         func: NameRef::new(268, 24),
@@ -642,7 +644,7 @@ pub static DEFAULTS: [DefaultEntry; 2] = [
     },
     // EndpointPort.protocol = "TCP" (SetDefaults_EndpointPort)
     DefaultEntry {
-        msg: 350,
+        msg: 384,
         root: NO_MSG,
         value: NameRef::new(292, 5),
         func: NameRef::new(268, 24),
@@ -660,8 +662,8 @@ pub static DEFAULTS: [DefaultEntry; 2] = [
 pub static KINDS: [KindEntry; 1] = [
     // EndpointSlice
     KindEntry {
-        msg: 351,
-        list_msg: 352,
+        msg: 385,
+        list_msg: 386,
         group: NameRef::new(297, 16),
         version: NameRef::new(313, 2),
         kind: NameRef::new(184, 13),

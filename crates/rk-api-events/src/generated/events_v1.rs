@@ -9,16 +9,16 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Kind, KindEntry, Message, MessageDesc,
-    MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor, ValueVisitorMut,
-    defaults_of, defaults_rooted, smp_lookup,
+    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind, KindEntry, Message,
+    MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor,
+    ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
 use rk_api_meta::wellknown as wk;
 use rk_api_core::generated::core_v1;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 355;
+pub const MSG_BASE: MsgId = 389;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 3;
@@ -68,7 +68,7 @@ pub struct Event {
 
 impl Event {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 355;
+    pub const MSG: MsgId = 389;
 }
 
 impl Value for Event {
@@ -83,8 +83,9 @@ impl Value for Event {
 }
 
 impl Message for Event {
-    const MSG: MsgId = 355;
+    const MSG: MsgId = 389;
     const FIELD_COUNT: u8 = 16;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Event"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -151,7 +152,7 @@ pub struct EventList {
 
 impl EventList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 356;
+    pub const MSG: MsgId = 390;
 }
 
 impl Value for EventList {
@@ -166,8 +167,9 @@ impl Value for EventList {
 }
 
 impl Message for EventList {
-    const MSG: MsgId = 356;
+    const MSG: MsgId = 390;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EventList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -206,7 +208,7 @@ pub struct EventSeries {
 
 impl EventSeries {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 357;
+    pub const MSG: MsgId = 391;
 }
 
 impl Value for EventSeries {
@@ -221,7 +223,7 @@ impl Value for EventSeries {
 }
 
 impl Message for EventSeries {
-    const MSG: MsgId = 357;
+    const MSG: MsgId = 391;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -259,35 +261,35 @@ pub static NAMES: [u8; 239] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 3] = [
-    MessageDesc::new(0, 5, 0, 16, 0, 15, 0, 15, 1), // 355 Event
-    MessageDesc::new(178, 9, 16, 3, 15, 2, 16, 2, 1), // 356 EventList
-    MessageDesc::new(192, 11, 19, 2, 17, 2, 19, 2, 0), // 357 EventSeries
+    MessageDesc::new(0, 5, 0, 16, 0, 15, 0, 15, 1), // 389 Event
+    MessageDesc::new(178, 9, 16, 3, 15, 2, 16, 2, 1), // 390 EventList
+    MessageDesc::new(192, 11, 19, 2, 17, 2, 19, 2, 0), // 391 EventSeries
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
 #[rustfmt::skip]
 pub static FIELDS: [FieldDesc; 21] = [
     // Event
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 18, 32), // metadata
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 19, 32), // metadata
     FieldDesc::new(2, 13, 9, Kind::MicroTime, Shape::Value, NO_MSG, 0), // eventTime
-    FieldDesc::new(3, 22, 6, Kind::Msg, Shape::Opt, 357, 33), // series
+    FieldDesc::new(3, 22, 6, Kind::Msg, Shape::Opt, 391, 33), // series
     FieldDesc::new(4, 28, 19, Kind::Str, Shape::Value, NO_MSG, 1), // reportingController
     FieldDesc::new(5, 47, 17, Kind::Str, Shape::Value, NO_MSG, 1), // reportingInstance
     FieldDesc::new(6, 64, 6, Kind::Str, Shape::Value, NO_MSG, 1), // action
     FieldDesc::new(7, 70, 6, Kind::Str, Shape::Value, NO_MSG, 1), // reason
-    FieldDesc::new(8, 76, 9, Kind::Msg, Shape::Value, 163, 33), // regarding
-    FieldDesc::new(9, 85, 7, Kind::Msg, Shape::Opt, 163, 33), // related
+    FieldDesc::new(8, 76, 9, Kind::Msg, Shape::Value, 164, 33), // regarding
+    FieldDesc::new(9, 85, 7, Kind::Msg, Shape::Opt, 164, 33), // related
     FieldDesc::new(10, 92, 4, Kind::Str, Shape::Value, NO_MSG, 33), // note
     FieldDesc::new(11, 96, 4, Kind::Str, Shape::Value, NO_MSG, 1), // type
-    FieldDesc::new(12, 100, 16, Kind::Msg, Shape::Value, 97, 33), // deprecatedSource
+    FieldDesc::new(12, 100, 16, Kind::Msg, Shape::Value, 98, 33), // deprecatedSource
     FieldDesc::new(13, 116, 24, Kind::Time, Shape::Value, NO_MSG, 33), // deprecatedFirstTimestamp
     FieldDesc::new(14, 140, 23, Kind::Time, Shape::Value, NO_MSG, 33), // deprecatedLastTimestamp
     FieldDesc::new(15, 163, 15, Kind::I32, Shape::Value, NO_MSG, 33), // deprecatedCount
     // EventList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 187, 5, Kind::Msg, Shape::List, 355, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 187, 5, Kind::Msg, Shape::List, 389, 8), // items
     // EventSeries
     FieldDesc::new(1, 203, 5, Kind::I32, Shape::Value, NO_MSG, 0), // count
     FieldDesc::new(2, 208, 16, Kind::MicroTime, Shape::Value, NO_MSG, 0), // lastObservedTime
@@ -338,8 +340,8 @@ pub static DEFAULTS: [DefaultEntry; 0] = [
 pub static KINDS: [KindEntry; 1] = [
     // Event
     KindEntry {
-        msg: 355,
-        list_msg: 356,
+        msg: 389,
+        list_msg: 390,
         group: NameRef::new(224, 13),
         version: NameRef::new(237, 2),
         kind: NameRef::new(0, 5),

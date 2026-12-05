@@ -3,7 +3,7 @@
   title: Back up K3s etcd, join token and server TLS dir off-cluster
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: Scheduled `k3s etcd-snapshot` plus a copy of /var/lib/rancher/k3s/server/{tls,token} stored off the three mini PCs.
@@ -18,12 +18,17 @@
   - neon
   - astra
   notes: Hard gate for anything that touches live K3s hardware or config (spikes with I/O stress, foreign node join, controller swap).
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 17:34 CST: on-demand k3s etcd-snapshot taken before rustkube work (22.6 MB, sha256 recorded off-repo)'
+  - 'GPG AES-256 archive (snapshot + TLS + token) stored off-cluster in encrypted off-site storage (checksum verify: 0 diffs) + local copy'
+  - 'All 3 servers configured with etcd-snapshot-schedule-cron "17 */6 * * *" retention 28; first scheduled run fired 18:17 on all 3; rolling restarts Ready <10s, etcd readyz ok, 0 pod restarts'
 - id: ops-k3s-restore-drill
   kind: ops
   title: Prove the K3s backup restores
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on:
   - ops-k3s-etcd-backup
   soft_after: []
@@ -39,6 +44,11 @@
   - fable
   - astra
   notes: Not in the roadmap. An untested backup is not a rollback point; this gates every write-capable interop step.
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 18:31 CST: downloaded archive from off-site storage, verified sha256, decrypted inside egress-blocked Lima VM (nftables drop verified blocking internet/tailnet/DNS), restored via --cluster-reset --cluster-reset-restore-path (~3 min end-to-end; gotcha: pass --token not --token-file)'
+  - 'Object counts restored vs live: CRDs 28/28, Services 43/43, Namespaces 28/28, Deployments 49/49, StatefulSets 17/17, DaemonSets 4/4, ConfigMaps 63/63, Secrets 89/89, PVCs 26/26, PVs 26/26, Ingresses 10/10, CRs 38/39 (delta: post-backup K3s ETCDSnapshotFile)'
+  - 'Secrets-free runbook kept off-repo alongside the backup (documents local-path/SeaweedFS & external state exclusion); drill VM destroyed afterwards'
 - id: tool-baseline-harness
   kind: tooling
   title: Re-runnable K3s/RustKube measurement harness
@@ -92,7 +102,7 @@
   title: Export real-object corpus and API usage census from K3s
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on:
   - ops-k3s-etcd-backup
   soft_after: []
@@ -109,12 +119,17 @@
   - astra
   notes: Read-only. Drives codec tests and tells us which API surface the real workloads actually use, so build order follows usage not the doc
     outline.
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 18:44 CST (read-only): exported 32 group-versions, 99 listable GVRs, 1,565 objects (48 MB) — JSON 99/99 GVRs, Protobuf 67/67 built-in GVRs (32 CRD GVRs 406 expected), discovery (legacy + v2), OpenAPI v2 + v3, raw /metrics from 3 apiservers, gvr-index.json, SHA256SUMS'
+  - 'census.md ranks 258 apiserver_request_total series (31,734 reqs across 3 servers; post-17:57 restart window, will refresh with 24h baseline; no UA/CT labels without audit logging)'
+  - 'SECRETS RULE: raw corpus stays local/rk-test-node only (never committed or copied to gboat); sandbox/CI uses the redacted corpus copy via RK_K3S_CORPUS env var'
 - id: ops-test-node-provision
   kind: ops
   title: Provision dedicated test node (4th host or KVM guest)
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: A Linux >= 6.15 btrfs+LUKS Tailscale machine that is not a K3s server and can be wiped at will.
@@ -128,6 +143,10 @@
   - fable
   notes: All three mini PCs are K3s etcd voters; never demote one to get a test node. A KVM guest on a mini PC is acceptable for everything except
     the NVMe spike.
+  owner: user + ops-supervisor
+  evidence:
+  - '2026-12-04 18:45 CST: Lima/QEMU guest rk-test-node on a homelab host (Fedora 44, kernel 6.19.10, cgroup2fs, btrfs root, 4 vCPU / 8 GiB / 60 GiB, host LUKS root, no host mounts, not a K3s node)'
+  - 'Reachable over the private tailnet; scripted re-image (~3-4 min); shell via limactl shell rk-test-node'
 - id: workspace-ci-guardrails
   kind: tooling
   title: 4-tier workspace skeleton, dep-lint, CI tiers, empty ledger
@@ -551,7 +570,7 @@
   title: URL parser, content negotiation, JSON + protobuf codecs, watch framing, Table
   phase: 1
   track: '02'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-meta
   - rk-api-core
@@ -568,7 +587,7 @@
   - neon
   - astra
   owner: opus-5.5 (wave-4)
-  notes: Build decode AND encode from day one; the Remote client exercises it against K3s months before our own server does.
+  notes: "Landed in c4aa2c8 (hot opt-level=3 Tier-1 kernel, forbid(unsafe_code), deny(indexing_slicing), 8 B WireError, 4/4 CountingAlloc zero-alloc tests, shared JSON+Protobuf element/memory Budget, v1+v1beta1 PartialObjectMetadataList, KubeMessage::GVK generated across all 11 rk-api-* crates, O(n) watch framing, v1.37.3 Table printers, Astra 6.2 R4 APPROVED, 91 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: test-k3s-corpus-roundtrip
   kind: test-gate
   title: Every real K3s built-in object round-trips through generated types
@@ -595,7 +614,9 @@
   title: RkClient::Remote (HTTP/2 mTLS, kubeconfig, protobuf)
   phase: 1
   track: '10'
-  status: todo
+  status: done
+  evidence: "t3/wave4-batch 2e969d1 (Astra 6.2 R7 APPROVED; zero-alloc stack JSON key scan, exact-fit list budget w/ Vec slack reclamation, async mTLS rotation, KEP-3157 initial-events-end bookmark recovery, 79/79 crate tests, 1514/1514 workspace tests in 40s)"
+  owner: neon-4 (wave-5)
   depends_on:
   - rk-client-api
   - rk-wire
@@ -618,7 +639,7 @@
   title: SharedInformer hub with indexes
   phase: 1
   track: '06'
-  status: todo
+  status: done
   depends_on:
   - rk-client-api
   - rk-meta-soa
@@ -635,12 +656,15 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-4)
+  notes: "Landed in 3b02473 (SharedInformerFactory w/ canonical caller+impersonation isolation, atomic RunState + epoch_retired signaling, KEP-3157 WatchList + continuation-page RV validation, atomic seed-and-subscribe, PendingDeliveryGuard abort tracking, re-entrancy-safe custom indexes + rk-meta-soa label queries, Astra 6.2 R5 verified, 35/35 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-scheduler-core
   kind: crate
   title: Scheduler framework, queues and core plugins
   phase: 1
   track: '05'
-  status: todo
+  status: done
+  owner: opus-5.5 + neon-4 (wave-5)
   depends_on:
   - rk-informer
   - rk-client-api
@@ -659,6 +683,7 @@
   - fable
   - neon
   - astra
+  notes: "Landed in 4a10b75 (rk-scheduler-core opt-level=3 zero-alloc kernel + rk-scheduler with Fit, NodeName, NodeAffinity, TaintToleration, InterPodAffinity, PodTopologySpread, preemption, async bind via pods/binding, sealed-floor RvTracker tombstones, Astra 6.2 R6 approved, 119/119 crate tests, MSRV 1.85.0, 1,705/1,705 ci-tier1.sh green)."
 - id: dogfood-scheduler-on-k3s
   kind: test-gate
   title: rk-scheduler as secondary scheduler on live K3s
@@ -783,7 +808,8 @@
   title: Kubelet core (register, lease, pod workers, probes, status)
   phase: 1
   track: '07'
-  status: todo
+  status: done
+  owner: opus-5.5-fast (wave-5)
   depends_on:
   - rk-informer
   - rk-client-api
@@ -862,7 +888,7 @@
   title: Kubelet HTTPS API (logs, exec, attach, port-forward, stats)
   phase: 1
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   - rk-stream
@@ -884,7 +910,8 @@
   title: Service proxy, nftables mode (rk-proxy-model + rk-proxy-nft + rk-proxy)
   phase: 1
   track: 08
-  status: todo
+  status: done
+  owner: neon-4 (wave-5)
   depends_on:
   - rk-informer
   - rk-api-core
@@ -933,7 +960,9 @@
   title: Workqueue, expectations, fenced Lease leader election
   phase: 1
   track: '06'
-  status: todo
+  status: done
+  evidence: "t3/wave4-batch 96540ad (Astra 6.2 R6 APPROVED; rk-workqueue + rk-controller-runtime: fenced Lease w/ UID + transitions + acquire_time + FencedWriteSink, ControllerExpectations, multi-runtime queue reuse, 68/68 crate tests, 1531/1531 workspace tests in 26.9s)"
+  owner: neon-4 (wave-5)
   depends_on:
   - rk-informer
   - rk-client-api
@@ -954,7 +983,7 @@
   title: Core controllers (Deployment, ReplicaSet, EndpointSlice, Namespace, ServiceAccount, GC)
   phase: 1
   track: '06'
-  status: todo
+  status: done
   depends_on:
   - rk-controller-runtime
   - rk-api-core
@@ -1074,7 +1103,7 @@
   title: Durable single-voter store (WAL + checkpoints + recovery)
   phase: 1
   track: '01'
-  status: in-progress
+  status: done
   depends_on:
   - rk-wal
   - rk-mvcc-cacher
@@ -1091,7 +1120,8 @@
   - fable
   - neon
   - astra
-  owner: opus-5.5 (wave-3)
+  owner: opus-5.5 (wave-4)
+  notes: "Landed in 131e1d3 (single-voter rk-raft-store over rk-wal + rk-mvcc-cacher, term/index WAL frames, durable checkpoints w/ CRC & verified retention, BindGuard unwind-safe handle binding, pre-reply read/watch fencing, MAX_KEY_VERSION=u64::MAX-1 ceiling, Astra 6.2 R5 verified, 42 unit + 2 DST + 9 linux_e2e + 57 mvcc-cacher tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-etcd-shim
   kind: crate
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)
@@ -1126,7 +1156,9 @@
   title: Upstream k8s storage correctness suite (Porcupine) against RustKube storage
   phase: 1
   track: test
-  status: todo
+  status: done
+  evidence: "t3/wave4-batch 846bf50 (Astra 6.2 R6 APPROVED; 10/10 upstream Porcupine TestCorrectness on rk-mvcc-cacher & rk-raft-store-single, 21/21 applicable reproduce.sh bugs detected, flock Unix socket guard, v2 checkpoints, 1467/1467 workspace tests)"
+  owner: opus-5.5 (wave-5)
   depends_on:
   - rk-etcd-shim
   - rk-raft-store-single
@@ -1152,7 +1184,7 @@
   title: Local CA bootstrap, x509 and bound ServiceAccount tokens
   phase: 1
   track: '04'
-  status: todo
+  status: done
   depends_on:
   - rk-api-core
   soft_after: []
@@ -1167,12 +1199,14 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-4)
+  notes: "Landed in 9b2fa48 (ClusterCa w/ Unix flock + read-only fast path + zeroized key reads, ECDSA P-256 X.509 w/ Kubernetes UID OID 1.3.6.1.4.1.57683.2 & keyCertSign/validity enforcement, SA JWT TokenRequest/TokenReview w/ live Pod SA/UID/grace verification & crit rejection, BootstrapToken & OIDC discovery/JWKS, indentation-aware kubeconfig, Astra 6.2 R4 verified, 39/39 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-authz-rbac
   kind: crate
   title: Pre-indexed RBAC authorizer
   phase: 1
   track: '04'
-  status: todo
+  status: done
   depends_on:
   - rk-api-core
   soft_after:
@@ -1188,13 +1222,14 @@
   - fable
   - neon
   - astra
-  notes: The census RBAC objects make a free differential test against K3s SubjectAccessReview.
+  owner: opus-5.5 (wave-4)
+  notes: "Landed in a0ab435 (hot opt-level=3 Tier-1 rk-authz-eval kernel w/ 0 cold deps, deny(indexing_slicing), 0 allocs on authorize & confirm_no_escalation; rk-authz snapshot compiler, deterministic cyclic ClusterRole aggregation, 59-object v1.37.3 bootstrap policy, AuthorizerChain + SAR/SSAR/LSAR/SSRR, Astra 6.2 R3 APPROVED, 84/84 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-admission-builtin
   kind: crate
   title: Built-in admission (NamespaceLifecycle, ServiceAccount, defaults, Priority)
   phase: 1
   track: '04'
-  status: todo
+  status: done
   depends_on:
   - rk-api-core
   soft_after: []
@@ -1207,12 +1242,15 @@
   dogfood: none
   proposed_by:
   - fable
+  owner: neon-4 (wave-4)
+  notes: "Landed in 5a3620d (all 7 Phase-1 admission plugins: NamespaceLifecycle, LimitRanger, ServiceAccount, NodeRestriction, TaintNodesByCondition, Priority, DefaultTolerationSeconds w/ canonical wire subresource dispatch, v1.37.3 NodeRestriction audience/podcertificaterequests/Connect checks, 256-bit Quantity ratio math, Astra 6.2 R3 verified, 33/33 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-apiserver-core
   kind: crate
   title: API server request pipeline and built-in resource registry
   phase: 1
   track: '02'
-  status: todo
+  status: done
+  owner: opus-5.5-fast (wave-5)
   depends_on:
   - rk-wire
   - rk-mvcc-cacher
@@ -1235,13 +1273,13 @@
   - fable
   - neon
   - astra
-  notes: Develop against rk-mvcc-cacher in memory; replays fixtures produced by tool-golden-recorder (dst doc §7.4).
+  notes: "Landed in d04242e (rk-apiserver + rk-api-scheduling + atomic conditional BatchOp.expect across rk-store-api/rk-mvcc-cacher/rk-raft-store/rk-dst/rk-etcd-shim; single atomic batch_txn Service ClusterIP/IPv6/NodePort/healthCheckNodePort allocation + race-free legacy orphan recovery + eviction UID pinning & PDB checks + percent-decoded watch + UTF-8 impersonation + hyper HTTP/2 TLS ingress + Loopback client; Astra 6.2 R8 approved, 184/184 crate tests, MSRV 1.85.0, 1,834/1,834 ci-tier1.sh green)."
 - id: rk-apiserver-discovery-openapi
   kind: crate
   title: Discovery (legacy + aggregated v2) and OpenAPI v2/v3 serving
   phase: 1
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   soft_after: []
@@ -1261,7 +1299,7 @@
   title: JSON Patch, JSON Merge Patch, Strategic Merge Patch
   phase: 1
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-api-core
   soft_after:
@@ -1277,13 +1315,14 @@
   - fable
   - neon
   - astra
-  notes: Split from SSA because kubectl edit/label/scale/rollout and Helm 3 need only this half.
+  owner: opus-5.5 (wave-4)
+  notes: "Landed in a205e50 (RFC 6902 JSON Patch w/ pre-clone escaped copy metering + depth guard, RFC 7386 Merge Patch, upstream Strategic Merge Patch over all 46 generated meta/core/apps descriptors, O(N+M) wide-map indexing, FieldValidation Ignore/Warn/Strict w/ bounded PathNodeId trie dedup + document-order 100-cap via on_duplicate_key_span, single-pass DynDoc::set_root, Astra 6.2 R5 APPROVED, 78/78 tests, MSRV 1.85.0, ci-tier1.sh 1463/1463 green)."
 - id: rk-ssa-apply
   kind: crate
   title: Server-side apply and managedFields
   phase: 1
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-ssa-patch
   - rk-apiserver-core
@@ -1305,7 +1344,7 @@
   title: Upgrade-aware proxy subresources (log, exec, attach, portforward, proxy)
   phase: 1
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-stream
@@ -1327,7 +1366,7 @@
   title: '`rustkube server --single-node` multicall binary'
   phase: 1
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-authn
@@ -1356,7 +1395,7 @@
   title: First pod running on RustKube alone
   phase: 1
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rustkube-server-single
   - rk-cni
@@ -1382,7 +1421,7 @@
   title: kubectl api-resources, api-versions, explain, version
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-discovery-openapi
   - rk-authn
@@ -1404,7 +1443,7 @@
   title: kubectl create, get, list, delete, replace
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-discovery
   - rk-apiserver-core
@@ -1427,7 +1466,7 @@
   title: kubectl get -w and wait
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   soft_after: []
@@ -1447,7 +1486,7 @@
   title: Server-side Table printing and JSON/protobuf content negotiation
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   soft_after: []
@@ -1467,7 +1506,7 @@
   title: kubectl patch (json/merge/strategic), edit, label, annotate, set
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   - rk-ssa-patch
@@ -1488,7 +1527,7 @@
   title: kubectl apply (client-side 3-way), diff, kustomize/-k, prune
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-patch-edit
   - rk-apiserver-discovery-openapi
@@ -1509,7 +1548,7 @@
   title: kubectl apply --server-side and diff --server-side
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   - rk-ssa-apply
@@ -1531,7 +1570,7 @@
   title: kubectl logs (-f, --previous, --since, --tail, -c)
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - first-pod-single-node
   - rk-apiserver-node-proxy
@@ -1594,7 +1633,7 @@
   title: kubectl auth can-i, auth whoami, create token, --as
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   - rk-authn
@@ -1639,7 +1678,7 @@
   title: client-go informers, SharedInformer resync, leader election, typed protobuf clients
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-authn
@@ -1789,7 +1828,7 @@
   title: Remaining API groups (batch, autoscaling, policy, networking, storage, apiextensions, admissionregistration, resource, ...)
   phase: 2
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - rk-api-core
   soft_after:
@@ -1829,7 +1868,7 @@
   title: Schema-typed, cost-budgeted CEL engine
   phase: 2
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - rk-schema
   soft_after: []
@@ -1844,6 +1883,7 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-4)
 - id: test-k3s-crd-corpus-offline
   kind: test-gate
   title: All 28 CRDs and their CRs validate offline
@@ -1942,7 +1982,7 @@
   title: API Priority and Fairness
   phase: 2
   track: '04'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-api-groups-rest
@@ -1963,7 +2003,7 @@
   title: Secrets encryption at rest (AEAD, KMS v2 envelope)
   phase: 2
   track: '04'
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-single
   soft_after: []
@@ -2013,7 +2053,7 @@
   title: 3-voter Raft store with ReadIndex and snapshots
   phase: 2
   track: '01'
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-single
   - spike-raft-lib
@@ -2059,7 +2099,7 @@
   title: RustKube snapshot save/restore
   phase: 2
   track: '01'
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-single
   soft_after:
@@ -2192,7 +2232,7 @@
   title: PV/PVC binder, attach-detach, rk-volume-binding scheduler plugin
   phase: 2
   track: 09
-  status: todo
+  status: done
   depends_on:
   - rk-controller-runtime
   - rk-scheduler-core
@@ -2214,7 +2254,7 @@
   title: Kubelet volume manager and CSI node plugin manager
   phase: 2
   track: 09
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   - rk-mount
@@ -2746,7 +2786,7 @@
   title: rk-dns-wire node-local cluster DNS (ADR-023)
   phase: 3
   track: 08
-  status: todo
+  status: done
   depends_on:
   - rk-proxy
   - rk-informer

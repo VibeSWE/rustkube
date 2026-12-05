@@ -66,21 +66,27 @@ pub(crate) fn bytes_len(n: usize) -> usize {
     1 + varint_len(n as u64) + n
 }
 
-/// Reads a varint at `*i` (gogo semantics: ten bytes at most).
+/// Reads a varint at `*i` (ten bytes at most).
+///
+/// The 10th byte may only carry bit 63 (`0x00` or `0x01`): a larger value
+/// would set bits beyond 64 (and a continuation bit makes it 11+ bytes), so
+/// it is rejected as an overflow instead of silently dropping the high bits
+/// (the same rule as `rk-wire`'s `read_varint_checked`).
 #[inline]
 pub(crate) fn read_varint(b: &[u8], i: &mut usize) -> Result<u64, Error> {
     let mut v = 0u64;
-    let mut shift = 0u32;
-    while shift < 70 {
+    for shift in (0..64).step_by(7) {
         let Some(&c) = b.get(*i) else {
             return Err(proto_err("unexpected EOF"));
         };
         *i += 1;
-        v |= u64::from(c & 0x7f) << shift.min(63);
+        if shift == 63 && c > 1 {
+            return Err(proto_err("integer overflow"));
+        }
+        v |= u64::from(c & 0x7f) << shift;
         if c < 0x80 {
             return Ok(v);
         }
-        shift += 7;
     }
     Err(proto_err("integer overflow"))
 }
@@ -208,6 +214,20 @@ mod tests {
         assert!(read_varint(&[0xff; 11], &mut i).is_err());
         let mut i = 0;
         assert!(read_varint(&[0x80], &mut i).is_err());
+        // A terminal 10th byte may only carry bit 63.
+        let mut ten = [0xff_u8; 10];
+        for (last, ok) in [(0x00, true), (0x01, true), (0x02, false), (0x7f, false)] {
+            ten[9] = last;
+            let mut i = 0;
+            let r = read_varint(&ten, &mut i);
+            assert_eq!(r.is_ok(), ok, "10th byte {last:#04x}");
+            if ok {
+                assert_eq!(i, 10);
+            }
+        }
+        ten[9] = 0x01;
+        let mut i = 0;
+        assert_eq!(read_varint(&ten, &mut i).unwrap(), u64::MAX);
     }
 
     #[test]

@@ -9,15 +9,15 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Kind, KindEntry, Message, MessageDesc,
-    MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor, ValueVisitorMut,
-    defaults_of, defaults_rooted, smp_lookup,
+    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind, KindEntry, Message,
+    MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor,
+    ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
 use rk_api_meta::wellknown as wk;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 344;
+pub const MSG_BASE: MsgId = 369;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 3;
@@ -41,7 +41,7 @@ pub struct Lease {
 
 impl Lease {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 344;
+    pub const MSG: MsgId = 369;
 }
 
 impl Value for Lease {
@@ -56,8 +56,9 @@ impl Value for Lease {
 }
 
 impl Message for Lease {
-    const MSG: MsgId = 344;
+    const MSG: MsgId = 369;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Lease"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -98,7 +99,7 @@ pub struct LeaseList {
 
 impl LeaseList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 345;
+    pub const MSG: MsgId = 370;
 }
 
 impl Value for LeaseList {
@@ -113,8 +114,9 @@ impl Value for LeaseList {
 }
 
 impl Message for LeaseList {
-    const MSG: MsgId = 345;
+    const MSG: MsgId = 370;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "LeaseList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -163,7 +165,7 @@ pub struct LeaseSpec {
 
 impl LeaseSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 346;
+    pub const MSG: MsgId = 371;
 }
 
 impl Value for LeaseSpec {
@@ -178,7 +180,7 @@ impl Value for LeaseSpec {
 }
 
 impl Message for LeaseSpec {
-    const MSG: MsgId = 346;
+    const MSG: MsgId = 371;
     const FIELD_COUNT: u8 = 7;
 
     #[inline]
@@ -225,22 +227,22 @@ pub static NAMES: [u8; 160] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 3] = [
-    MessageDesc::new(0, 5, 0, 3, 0, 2, 0, 2, 1), // 344 Lease
-    MessageDesc::new(17, 9, 3, 3, 2, 2, 3, 2, 1), // 345 LeaseList
-    MessageDesc::new(31, 9, 6, 7, 4, 7, 6, 7, 0), // 346 LeaseSpec
+    MessageDesc::new(0, 5, 0, 3, 0, 2, 0, 2, 1), // 369 Lease
+    MessageDesc::new(17, 9, 3, 3, 2, 2, 3, 2, 1), // 370 LeaseList
+    MessageDesc::new(31, 9, 6, 7, 4, 7, 6, 7, 0), // 371 LeaseSpec
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
 #[rustfmt::skip]
 pub static FIELDS: [FieldDesc; 13] = [
     // Lease
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 13, 4, Kind::Msg, Shape::Value, 346, 33), // spec
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 13, 4, Kind::Msg, Shape::Value, 371, 33), // spec
     // LeaseList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 26, 5, Kind::Msg, Shape::List, 344, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 5, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 26, 5, Kind::Msg, Shape::List, 369, 8), // items
     // LeaseSpec
     FieldDesc::new(1, 40, 14, Kind::Str, Shape::Opt, NO_MSG, 33), // holderIdentity
     FieldDesc::new(2, 54, 20, Kind::I32, Shape::Opt, NO_MSG, 33), // leaseDurationSeconds
@@ -295,8 +297,8 @@ pub static DEFAULTS: [DefaultEntry; 0] = [
 pub static KINDS: [KindEntry; 1] = [
     // Lease
     KindEntry {
-        msg: 344,
-        list_msg: 345,
+        msg: 369,
+        list_msg: 370,
         group: NameRef::new(133, 19),
         version: NameRef::new(152, 2),
         kind: NameRef::new(0, 5),

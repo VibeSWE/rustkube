@@ -1685,6 +1685,7 @@
   {"msg":"core/v1.VolumeResourceRequirements","field":"limits","op":"computed","source":"set_defaults","func":"SetDefaults_ResourceList","rule":"resourceList.roundUpMilli"},
   {"msg":"core/v1.VolumeResourceRequirements","field":"requests","op":"computed","source":"set_defaults","func":"SetDefaults_ResourceList","rule":"resourceList.roundUpMilli"},
   {"msg":"meta/v1.ObjectMeta","field":"labels","root":"core/v1.Namespace","op":"computed","source":"set_defaults","func":"SetDefaults_Namespace","rule":"namespace.metadataNameLabel"},
-  {"msg":"meta/v1.ObjectMeta","field":"labels","root":"core/v1.ReplicationController","op":"computed","source":"set_defaults","func":"SetDefaults_ReplicationController","rule":"replicationController.labelsFromTemplateLabels"}
+  {"msg":"meta/v1.ObjectMeta","field":"labels","root":"core/v1.ReplicationController","op":"computed","source":"set_defaults","func":"SetDefaults_ReplicationController","rule":"replicationController.labelsFromTemplateLabels"},
+  {"msg":"node/v1.Overhead","field":"podFixed","op":"computed","source":"set_defaults","func":"SetDefaults_ResourceList","rule":"resourceList.roundUpMilli"}
  ]
 }

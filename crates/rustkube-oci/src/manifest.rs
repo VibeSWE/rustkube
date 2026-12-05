@@ -232,7 +232,8 @@ pub enum ManifestDocument {
 }
 
 /// Supported layer compression encodings.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LayerCompression {
     /// Uncompressed `.tar`.
     None,

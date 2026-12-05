@@ -281,4 +281,24 @@ mod tests {
         MicroTime::ZERO.write_proto(&mut z);
         assert!(z.is_empty());
     }
+
+    /// `seconds` varint whose terminal 10th byte overflows 64 bits (`> 1`)
+    /// is rejected rather than silently truncated.
+    #[test]
+    fn rejects_overflowing_tenth_varint_byte() {
+        // field 1 (seconds), varint: nine 0xff continuation bytes + a 10th byte.
+        let body = |last: u8| {
+            let mut b = vec![0x08];
+            b.extend_from_slice(&[0xff; 9]);
+            b.push(last);
+            b
+        };
+        let mut t = MicroTime::default();
+        assert!(t.read_proto(&body(0x02)).is_err());
+        assert!(t.read_proto(&body(0x7f)).is_err());
+        // Bit 63 alone is fine: -1 seconds.
+        let mut t = MicroTime::default();
+        t.read_proto(&body(0x01)).unwrap();
+        assert_eq!(t.unix_seconds(), -1);
+    }
 }

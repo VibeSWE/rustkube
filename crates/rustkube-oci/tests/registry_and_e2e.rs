@@ -35,11 +35,13 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use rustkube_oci::{
-    AuthStore, Digest, ErrorKind, ImagePuller, ImageReference, ImageStore, LayerMeta,
-    MEDIA_TYPE_OCI_CONFIG_V1, MEDIA_TYPE_OCI_INDEX_V1, MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
+    AuthStore, CredentialSource, Digest, ErrorKind, ImagePuller, ImageReference, ImageStore,
+    LayerCompression, LayerMeta, MANIFEST_RECORD_VERSION, MEDIA_TYPE_OCI_CONFIG_V1,
+    MEDIA_TYPE_OCI_INDEX_V1, MEDIA_TYPE_OCI_LAYER_TAR_GZIP, MEDIA_TYPE_OCI_LAYER_TAR_ZSTD,
     MEDIA_TYPE_OCI_MANIFEST_V1, MountFlags, OVERLAY_OPAQUE_XATTR, OverlayMountOptions, Platform,
-    RegistryClient, RegistryConfig, Singleflight, UnpackOptions, UnpackPrivilegeMode,
-    mount_image_rootfs, mount_image_rootfs_with_options, platform_record_key, read_xattr,
+    PullAuthOutcome, RegistryClient, RegistryConfig, RegistryCredentials, Singleflight,
+    UnpackOptions, UnpackPrivilegeMode, VerifiedLayerDescriptor, mount_image_rootfs,
+    mount_image_rootfs_with_options, platform_record_key, read_xattr,
 };
 
 // ============================================================================
@@ -2255,4 +2257,1351 @@ async fn missing_or_corrupt_layer_meta_fails_closed_and_enforces_unpacked_byte_l
     );
 
     drop(std::fs::remove_dir_all(&tmp_root));
+}
+
+// ============================================================================
+// R10 P2-4: a warm layer never bypasses the caller's per-layer unpack cap
+// ============================================================================
+
+#[tokio::test]
+async fn warm_layer_is_held_to_the_callers_per_layer_unpacked_cap() {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("data.bin", 0o644, 0, 0, &[b'w'; 8 * 1024], &[]);
+    let layer = tb.finish_gz();
+    let (cfg_bytes, cfg_digest, man_bytes, _) =
+        make_oci_config_and_manifest("amd64", std::slice::from_ref(&layer));
+
+    let mut manifests = HashMap::new();
+    manifests.insert(
+        "warm/cap:v1".to_owned(),
+        (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man_bytes),
+    );
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_digest.as_canonical_string(), cfg_bytes);
+    blobs.insert(layer.1.as_canonical_string(), layer.0);
+
+    let state = Arc::new(MockRegistryState {
+        manifests,
+        blobs,
+        require_bearer_token: None,
+        expected_basic_user_pass: None,
+        auth_realm: None,
+        cdn_base_url: None,
+        delay: Duration::ZERO,
+        fail_next_manifest: AtomicBool::new(false),
+        manifest_requests: AtomicUsize::new(0),
+        blob_requests: AtomicUsize::new(0),
+        token_requests: AtomicUsize::new(0),
+        cdn_requests: AtomicUsize::new(0),
+        cdn_saw_auth_header: AtomicBool::new(false),
+    });
+    let addr = start_mock_registry(state).await;
+
+    let tmp_root = make_temp_dir("warm-layer-cap");
+    let store = ImageStore::open(&tmp_root).unwrap();
+    let client_cfg = RegistryConfig::default().with_insecure_registry(addr.to_string());
+    let image = format!("{addr}/warm/cap:v1");
+
+    // 1. A default puller warms the 8 KiB unpacked layer.
+    ImagePuller::new(
+        RegistryClient::new(client_cfg.clone()).unwrap(),
+        store.clone(),
+    )
+    .pull_for_platform(&image, &Platform::linux_amd64())
+    .await
+    .unwrap();
+    let warmed = store.read_layer_meta(layer.2).unwrap().uncompressed_bytes;
+    assert!(warmed >= 8 * 1024, "{warmed}");
+
+    // 2. A puller with a 1 KiB per-layer cap (16 KiB image budget) must
+    //    reject the warm layer exactly like a cold unpack would.
+    let tight = ImagePuller::new(
+        RegistryClient::new(client_cfg.clone()).unwrap(),
+        store.clone(),
+    )
+    .with_unpack_options(UnpackOptions {
+        max_unpacked_bytes: 1024,
+        max_total_unpacked_bytes: 16 * 1024,
+        ..UnpackOptions::default()
+    });
+    let err = tight
+        .pull_for_platform(&image, &Platform::linux_amd64())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ErrorKind::SizeLimitExceeded { limit: 1024, .. }),
+        "warm layer bypassed max_unpacked_bytes: {err}"
+    );
+
+    // 3. A sufficient per-layer cap still reuses the warm layer.
+    let roomy = ImagePuller::new(RegistryClient::new(client_cfg).unwrap(), store.clone())
+        .with_unpack_options(UnpackOptions {
+            max_unpacked_bytes: 16 * 1024,
+            max_total_unpacked_bytes: 16 * 1024,
+            ..UnpackOptions::default()
+        });
+    let ok = roomy
+        .pull_for_platform(&image, &Platform::linux_amd64())
+        .await
+        .unwrap();
+    assert_eq!(ok.layer_dirs[0], store.layer_rootfs_dir(layer.2));
+
+    drop(std::fs::remove_dir_all(&tmp_root));
+}
+
+// ============================================================================
+// P1.8b: the pull reports the credential that ACTUALLY authenticated it
+// ============================================================================
+
+/// Basic-auth mock registry serving one image; `accepted` = the exact
+/// `Authorization` values it accepts (empty = anonymous pulls allowed).
+async fn start_basic_auth_registry(
+    repo_tag: &str,
+    accepted: Vec<String>,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("hello.txt", 0o644, 0, 0, b"auth-outcome\n", &[]);
+    let layer = tb.finish_gz();
+    let (cfg_bytes, cfg_digest, man_bytes, _) =
+        make_oci_config_and_manifest("amd64", std::slice::from_ref(&layer));
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_digest.as_canonical_string(), cfg_bytes);
+    blobs.insert(layer.1.as_canonical_string(), layer.0);
+    let manifest_key = repo_tag.to_owned();
+    let authed = Arc::new(AtomicUsize::new(0));
+    let authed_srv = Arc::clone(&authed);
+    let blobs = Arc::new(blobs);
+    let man_bytes = Arc::new(man_bytes);
+    let accepted = Arc::new(accepted);
+    let addr = start_http_server(move |req: Request<Incoming>| {
+        let blobs = Arc::clone(&blobs);
+        let man_bytes = Arc::clone(&man_bytes);
+        let accepted = Arc::clone(&accepted);
+        let authed = Arc::clone(&authed_srv);
+        let manifest_key = manifest_key.clone();
+        async move {
+            let auth_hdr = req
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            if !accepted.is_empty() {
+                match auth_hdr {
+                    Some(h) if accepted.contains(&h) => {
+                        authed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {
+                        return Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .header(WWW_AUTHENTICATE, r#"Basic realm="mock""#)
+                            .body(Full::new(Bytes::from_static(b"unauthorized")))
+                            .unwrap();
+                    }
+                }
+            }
+            let path = req.uri().path().to_owned();
+            if let Some(rest) = path.strip_prefix("/v2/") {
+                if let Some((repo, reference)) = rest.split_once("/manifests/") {
+                    if format!("{repo}:{reference}") == manifest_key {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                            .body(Full::new(Bytes::from(man_bytes.as_ref().clone())))
+                            .unwrap();
+                    }
+                } else if let Some((_, digest)) = rest.split_once("/blobs/") {
+                    if let Some(body) = blobs.get(digest) {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body.clone())))
+                            .unwrap();
+                    }
+                }
+            }
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::from_static(b"not found")))
+                .unwrap()
+        }
+    })
+    .await;
+    (addr, authed)
+}
+
+fn basic_header(user: &str, pass: &str) -> String {
+    format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}")))
+}
+
+fn pod_secret(scope: &str, user: &str, pass: &str) -> AuthStore {
+    let b64 = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+    AuthStore::from_image_pull_secret_json(
+        format!(r#"{{"auths":{{"{scope}":{{"auth":"{b64}"}}}}}}"#).as_bytes(),
+    )
+    .unwrap()
+}
+
+async fn pull_outcome(addr: SocketAddr, cfg: RegistryConfig, label: &str) -> PullAuthOutcome {
+    let tmp_root = make_temp_dir(label);
+    let puller = ImagePuller::new(
+        RegistryClient::new(cfg.with_insecure_registry(addr.to_string())).unwrap(),
+        ImageStore::open(&tmp_root).unwrap(),
+    );
+    let (pulled, outcome) = puller
+        .pull_for_platform_with_auth_outcome(
+            &format!("{addr}/org/app:v1"),
+            &Platform::linux_amd64(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pulled.layer_dirs.len(), 1);
+    drop(std::fs::remove_dir_all(&tmp_root));
+    outcome
+}
+
+#[tokio::test]
+async fn more_specific_node_credential_wins_over_broader_pod_secret() {
+    let (addr, authed) = start_basic_auth_registry(
+        "org/app:v1",
+        vec![
+            basic_header("node", "node-pw"),
+            basic_header("pod", "pod-pw"),
+        ],
+    )
+    .await;
+    let node_creds = RegistryCredentials::basic("node", "node-pw");
+    let mut node = AuthStore::new();
+    node.insert(&format!("{addr}/org/app"), node_creds.clone());
+    let cfg = RegistryConfig::default()
+        .with_auth_store(node)
+        .with_pod_auth(pod_secret(&addr.to_string(), "pod", "pod-pw"));
+    let (_, src) = cfg
+        .select_credentials(&addr.to_string(), "org/app")
+        .unwrap();
+    assert_eq!(src, CredentialSource::Node);
+    let outcome = pull_outcome(addr, cfg, "auth-node-wins").await;
+    assert_eq!(
+        outcome,
+        PullAuthOutcome::NodeAuth(node_creds.cache_fingerprint()),
+        "only the node credential authenticated: the broader pod Secret is never credited"
+    );
+    assert!(authed.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn node_only_private_pull_is_node_auth_never_anonymous() {
+    let (addr, _) =
+        start_basic_auth_registry("org/app:v1", vec![basic_header("node", "node-pw")]).await;
+    let node_creds = RegistryCredentials::basic("node", "node-pw");
+    let mut node = AuthStore::new();
+    node.insert(&addr.to_string(), node_creds.clone());
+    let outcome = pull_outcome(
+        addr,
+        RegistryConfig::default().with_auth_store(node),
+        "auth-node-only",
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        PullAuthOutcome::NodeAuth(node_creds.cache_fingerprint())
+    );
+    assert!(
+        !outcome.is_anonymous(),
+        "a private node-auth pull is never Public"
+    );
+}
+
+#[tokio::test]
+async fn anonymous_pull_never_credits_an_unused_pod_secret() {
+    let (addr, authed) = start_basic_auth_registry("org/app:v1", Vec::new()).await;
+    let cfg = RegistryConfig::default().with_pod_auth(pod_secret(&addr.to_string(), "pod", "pw"));
+    let outcome = pull_outcome(addr, cfg, "auth-anonymous").await;
+    assert_eq!(outcome, PullAuthOutcome::Anonymous);
+    assert_eq!(
+        authed.load(Ordering::SeqCst),
+        0,
+        "no credential was ever sent"
+    );
+}
+
+#[tokio::test]
+async fn more_specific_pod_secret_is_credited_as_pod_secret() {
+    let (addr, _) = start_basic_auth_registry(
+        "org/app:v1",
+        vec![
+            basic_header("node", "node-pw"),
+            basic_header("pod", "pod-pw"),
+        ],
+    )
+    .await;
+    let mut node = AuthStore::new();
+    node.insert(
+        &addr.to_string(),
+        RegistryCredentials::basic("node", "node-pw"),
+    );
+    // Exact-scope tie: the pod Secret wins (same as `auth.merge(pod_auth)`).
+    let mut tie = AuthStore::new();
+    tie.insert(
+        &addr.to_string(),
+        RegistryCredentials::basic("pod", "pod-pw"),
+    );
+    let tie_cfg = RegistryConfig::default()
+        .with_auth_store(node.clone())
+        .with_pod_auth(tie);
+    assert_eq!(
+        tie_cfg
+            .select_credentials(&addr.to_string(), "org/app")
+            .map(|(_, s)| s),
+        Some(CredentialSource::PodSecret)
+    );
+    let cfg = RegistryConfig::default()
+        .with_auth_store(node)
+        .with_pod_auth(pod_secret(&format!("{addr}/org"), "pod", "pod-pw"));
+    let outcome = pull_outcome(addr, cfg, "auth-pod-wins").await;
+    assert_eq!(
+        outcome,
+        PullAuthOutcome::PodSecret(RegistryCredentials::basic("pod", "pod-pw").cache_fingerprint())
+    );
+}
+
+// ============================================================================
+// R4 P1-1: provenance covers EVERY request of the pull (manifests, config
+// and layer blobs) — and a warm blob cache is never evidence of anonymous
+// access
+// ============================================================================
+
+/// Mock registry serving one single-layer image whose **manifests are
+/// anonymous** while its **blobs** require one of `blob_auth` (`Basic`).
+/// Returns `(addr, anonymous blob attempts, authenticated blob requests)`.
+async fn start_blob_auth_registry(
+    repo_tag: &str,
+    blob_auth: Vec<String>,
+) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    start_split_auth_registry(repo_tag, Vec::new(), blob_auth).await
+}
+
+/// Like [`start_blob_auth_registry`], but the **manifests** also require one
+/// of `manifest_auth` (empty = anonymous manifests): models a registry that
+/// grants a credential the manifest yet denies it some blobs.
+async fn start_split_auth_registry(
+    repo_tag: &str,
+    manifest_auth: Vec<String>,
+    blob_auth: Vec<String>,
+) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("hello.txt", 0o644, 0, 0, b"blob-auth\n", &[]);
+    let layer = tb.finish_gz();
+    let (cfg_bytes, cfg_digest, man_bytes, _) =
+        make_oci_config_and_manifest("amd64", std::slice::from_ref(&layer));
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_digest.as_canonical_string(), cfg_bytes);
+    blobs.insert(layer.1.as_canonical_string(), layer.0);
+    let blobs = Arc::new(blobs);
+    let man_bytes = Arc::new(man_bytes);
+    let blob_auth = Arc::new(blob_auth);
+    let manifest_auth = Arc::new(manifest_auth);
+    let anon = Arc::new(AtomicUsize::new(0));
+    let authed = Arc::new(AtomicUsize::new(0));
+    let (anon_srv, authed_srv) = (Arc::clone(&anon), Arc::clone(&authed));
+    let manifest_key = repo_tag.to_owned();
+    let addr = start_http_server(move |req: Request<Incoming>| {
+        let blobs = Arc::clone(&blobs);
+        let man_bytes = Arc::clone(&man_bytes);
+        let blob_auth = Arc::clone(&blob_auth);
+        let manifest_auth = Arc::clone(&manifest_auth);
+        let (anon, authed) = (Arc::clone(&anon_srv), Arc::clone(&authed_srv));
+        let manifest_key = manifest_key.clone();
+        async move {
+            let auth_hdr = req
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let path = req.uri().path().to_owned();
+            if let Some(rest) = path.strip_prefix("/v2/") {
+                if let Some((repo, reference)) = rest.split_once("/manifests/") {
+                    let manifest_ok = manifest_auth.is_empty()
+                        || auth_hdr.as_ref().is_some_and(|h| manifest_auth.contains(h));
+                    if !manifest_ok {
+                        return Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .header(WWW_AUTHENTICATE, r#"Basic realm="manifests""#)
+                            .body(Full::new(Bytes::from_static(b"unauthorized")))
+                            .unwrap();
+                    }
+                    if format!("{repo}:{reference}") == manifest_key {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                            .body(Full::new(Bytes::from(man_bytes.as_ref().clone())))
+                            .unwrap();
+                    }
+                } else if let Some((_, digest)) = rest.split_once("/blobs/") {
+                    match auth_hdr {
+                        Some(h) if blob_auth.contains(&h) => {
+                            authed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ if blob_auth.is_empty() => {
+                            anon.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {
+                            anon.fetch_add(1, Ordering::SeqCst);
+                            return Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(WWW_AUTHENTICATE, r#"Basic realm="blobs""#)
+                                .body(Full::new(Bytes::from_static(b"unauthorized")))
+                                .unwrap();
+                        }
+                    }
+                    if let Some(body) = blobs.get(digest) {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body.clone())))
+                            .unwrap();
+                    }
+                }
+            }
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::from_static(b"not found")))
+                .unwrap()
+        }
+    })
+    .await;
+    (addr, anon, authed)
+}
+
+async fn pull_from_store(
+    addr: SocketAddr,
+    cfg: RegistryConfig,
+    store_root: &Path,
+) -> rustkube_oci::Result<PullAuthOutcome> {
+    let puller = ImagePuller::new(
+        RegistryClient::new(cfg.with_insecure_registry(addr.to_string())).unwrap(),
+        ImageStore::open(store_root).unwrap(),
+    );
+    puller
+        .pull_for_platform_with_auth_outcome(
+            &format!("{addr}/org/app:v1"),
+            &Platform::linux_amd64(),
+        )
+        .await
+        .map(|(_, outcome)| outcome)
+}
+
+#[tokio::test]
+async fn blob_only_credential_is_aggregated_into_the_pull_outcome() {
+    let (addr, _, authed) =
+        start_blob_auth_registry("org/app:v1", vec![basic_header("pod", "pod-pw")]).await;
+    let root = make_temp_dir("blob-auth-pod");
+    let cfg =
+        RegistryConfig::default().with_pod_auth(pod_secret(&addr.to_string(), "pod", "pod-pw"));
+    let outcome = pull_from_store(addr, cfg, &root).await.unwrap();
+    assert_eq!(
+        outcome,
+        PullAuthOutcome::PodSecret(RegistryCredentials::basic("pod", "pod-pw").cache_fingerprint()),
+        "anonymous manifests but Secret-protected blobs: never Anonymous / Public"
+    );
+    assert_eq!(
+        authed.load(Ordering::SeqCst),
+        2,
+        "config + layer authenticated"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn pod_secret_outranks_node_credential_and_anonymous() {
+    let pod = PullAuthOutcome::PodSecret(RegistryCredentials::basic("p", "x").cache_fingerprint());
+    let node = PullAuthOutcome::NodeAuth(RegistryCredentials::basic("n", "x").cache_fingerprint());
+    let anon = PullAuthOutcome::Anonymous;
+    assert_eq!(anon.strongest(node), node);
+    assert_eq!(node.strongest(anon), node);
+    assert_eq!(node.strongest(pod), pod);
+    assert_eq!(
+        pod.strongest(node),
+        pod,
+        "a later node request never downgrades"
+    );
+    assert_eq!(pod.strongest(anon), pod);
+}
+
+#[tokio::test]
+async fn warm_blob_cache_never_turns_a_protected_image_anonymous() {
+    let (addr, anon, authed) =
+        start_blob_auth_registry("org/app:v1", vec![basic_header("node", "node-pw")]).await;
+    let root = make_temp_dir("blob-auth-warm");
+    let node_creds = RegistryCredentials::basic("node", "node-pw");
+    let mut node = AuthStore::new();
+    node.insert(&addr.to_string(), node_creds.clone());
+    // 1. A credentialed pull warms the shared content store.
+    let first = pull_from_store(
+        addr,
+        RegistryConfig::default().with_auth_store(node.clone()),
+        &root,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first,
+        PullAuthOutcome::NodeAuth(node_creds.cache_fingerprint())
+    );
+    let fetched = authed.load(Ordering::SeqCst);
+    // 2. An anonymous client over the same store: the manifest is anonymous
+    //    and every blob is cached — the cached blobs are re-verified and the
+    //    registry refuses them: never reported Anonymous.
+    let anon_before = anon.load(Ordering::SeqCst);
+    let second = pull_from_store(addr, RegistryConfig::default(), &root).await;
+    assert!(
+        second.is_err(),
+        "a warm cache is no evidence of anonymous access: {second:?}"
+    );
+    assert!(
+        anon.load(Ordering::SeqCst) > anon_before,
+        "verified on the wire"
+    );
+    // 3. A credentialed client over the warm store: attributed to the
+    //    credential the registry accepted for the cached blobs.
+    let third = pull_from_store(addr, RegistryConfig::default().with_auth_store(node), &root)
+        .await
+        .unwrap();
+    assert_eq!(
+        third,
+        PullAuthOutcome::NodeAuth(node_creds.cache_fingerprint())
+    );
+    assert!(authed.load(Ordering::SeqCst) > fetched);
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[tokio::test]
+async fn warm_cache_of_a_public_image_is_verified_and_stays_anonymous() {
+    let (addr, anon, _) = start_blob_auth_registry("org/app:v1", Vec::new()).await;
+    let root = make_temp_dir("blob-auth-public");
+    let first = pull_from_store(addr, RegistryConfig::default(), &root)
+        .await
+        .unwrap();
+    assert_eq!(first, PullAuthOutcome::Anonymous);
+    let downloads = anon.load(Ordering::SeqCst);
+    assert_eq!(downloads, 2);
+    let second = pull_from_store(addr, RegistryConfig::default(), &root)
+        .await
+        .unwrap();
+    assert_eq!(second, PullAuthOutcome::Anonymous);
+    assert!(
+        anon.load(Ordering::SeqCst) > downloads,
+        "cached blobs re-verified anonymously before reporting Anonymous"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+// ============================================================================
+// R5 P1-2: cached blobs are verified for the REQUESTING client even when the
+// manifest was fetched with a credential
+// ============================================================================
+
+#[tokio::test]
+async fn layer_warmed_by_pod_secret_is_reverified_for_a_credentialed_node_pull() {
+    // The node credential may read the manifest but NOT the blobs; only the
+    // pod Secret may read the blobs.
+    let node_hdr = basic_header("node", "node-pw");
+    let pod_hdr = basic_header("pod", "pod-pw");
+    let (addr, anon, authed) = start_split_auth_registry(
+        "org/app:v1",
+        vec![node_hdr.clone(), pod_hdr.clone()],
+        vec![pod_hdr],
+    )
+    .await;
+    let root = make_temp_dir("blob-auth-split");
+    let node_creds = RegistryCredentials::basic("node", "node-pw");
+    let mut node = AuthStore::new();
+    node.insert(&addr.to_string(), node_creds.clone());
+
+    // Cold store, node credential only: the blob download is denied.
+    let cold = pull_from_store(
+        addr,
+        RegistryConfig::default().with_auth_store(node.clone()),
+        &root,
+    )
+    .await;
+    assert!(
+        cold.is_err(),
+        "node credential cannot read the layer: {cold:?}"
+    );
+
+    // 1. A pod Secret (exact-scope tie: the Secret wins) warms every blob.
+    let warm = pull_from_store(
+        addr,
+        RegistryConfig::default()
+            .with_auth_store(node.clone())
+            .with_pod_auth(pod_secret(&addr.to_string(), "pod", "pod-pw")),
+        &root,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        warm,
+        PullAuthOutcome::PodSecret(RegistryCredentials::basic("pod", "pod-pw").cache_fingerprint())
+    );
+
+    // 2. Node credential over the WARM store: the manifest is authenticated
+    //    with the node credential, yet every cached blob is still checked
+    //    on the wire with the node credential — and refused.
+    let refused_before = anon.load(Ordering::SeqCst);
+    let authed_before = authed.load(Ordering::SeqCst);
+    let second =
+        pull_from_store(addr, RegistryConfig::default().with_auth_store(node), &root).await;
+    assert!(
+        second.is_err(),
+        "a warm layer never grants node-credential provenance: {second:?}"
+    );
+    assert!(
+        anon.load(Ordering::SeqCst) > refused_before,
+        "the cached blob was re-checked on the wire for the node credential"
+    );
+    assert_eq!(
+        authed.load(Ordering::SeqCst),
+        authed_before,
+        "the node credential was never accepted for a blob"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+// ============================================================================
+// R7 P1-1: layer cache reuse requires a VERIFIED `blob_digest -> diff_id`
+// association; an inconsistent image fails identically on warm and cold nodes
+// ============================================================================
+
+fn mock_state(
+    manifests: HashMap<String, (String, Vec<u8>)>,
+    blobs: HashMap<String, Vec<u8>>,
+) -> Arc<MockRegistryState> {
+    Arc::new(MockRegistryState {
+        manifests,
+        blobs,
+        require_bearer_token: None,
+        expected_basic_user_pass: None,
+        auth_realm: None,
+        cdn_base_url: None,
+        delay: Duration::ZERO,
+        fail_next_manifest: AtomicBool::new(false),
+        manifest_requests: AtomicUsize::new(0),
+        blob_requests: AtomicUsize::new(0),
+        token_requests: AtomicUsize::new(0),
+        cdn_requests: AtomicUsize::new(0),
+        cdn_saw_auth_header: AtomicBool::new(false),
+    })
+}
+
+#[tokio::test]
+async fn warm_diff_id_is_never_reused_for_an_unverified_blob_pairing() {
+    // Image A: blob B1 decompresses to diff_id X (consistent).
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("a.txt", 0o644, 0, 0, b"layer-from-B1", &[]);
+    let (gz1, b1, x) = tb.finish_gz();
+    // Image B: blob B2 decompresses to Y, but its config claims diff_id X.
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("evil.txt", 0o644, 0, 0, b"layer-from-B2", &[]);
+    let (gz2, b2, y) = tb.finish_gz();
+    assert_ne!(x, y);
+
+    let (cfg_a, cfg_a_d, man_a, _) = make_oci_config_and_manifest("amd64", &[(gz1.clone(), b1, x)]);
+    let (cfg_b, cfg_b_d, man_b, _) = make_oci_config_and_manifest("amd64", &[(gz2.clone(), b2, x)]);
+
+    let mut manifests = HashMap::new();
+    manifests.insert(
+        "link/a:v1".to_owned(),
+        (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man_a),
+    );
+    manifests.insert(
+        "link/b:v1".to_owned(),
+        (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man_b),
+    );
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_a_d.as_canonical_string(), cfg_a);
+    blobs.insert(cfg_b_d.as_canonical_string(), cfg_b);
+    blobs.insert(b1.as_canonical_string(), gz1.clone());
+    blobs.insert(b2.as_canonical_string(), gz2.clone());
+    let addr = start_mock_registry(mock_state(manifests, blobs)).await;
+
+    // Cold node: image B fails with a diff_id mismatch.
+    let cold_root = make_temp_dir("link-cold");
+    let cold = ImagePuller::new(
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap(),
+        ImageStore::open(&cold_root).unwrap(),
+    );
+    let cold_err = cold
+        .pull_for_platform(&format!("{addr}/link/b:v1"), &Platform::linux_amd64())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cold_err.kind(), ErrorKind::DigestMismatch { .. }),
+        "cold node: {cold_err}"
+    );
+
+    // Warm node: image A warms X from B1 and records the verified link.
+    let warm_root = make_temp_dir("link-warm");
+    let store = ImageStore::open(&warm_root).unwrap();
+    let warm = ImagePuller::new(
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap(),
+        store.clone(),
+    );
+    warm.pull_for_platform(&format!("{addr}/link/a:v1"), &Platform::linux_amd64())
+        .await
+        .unwrap();
+    assert!(store.has_layer(x));
+    assert_eq!(store.read_blob_diff_link(b1), Some(x));
+    assert!(
+        store
+            .cached_layer_for_blob(&gz_desc(b1, x, &gz1), false)
+            .is_some()
+    );
+    assert!(
+        store
+            .cached_layer_for_blob(&gz_desc(b2, x, &gz2), false)
+            .is_none(),
+        "no verified B2 -> X association"
+    );
+
+    // Image B on the warm node: must NOT reuse X — B2 is downloaded,
+    // decompressed and rejected exactly like on the cold node.
+    let warm_err = warm
+        .pull_for_platform(&format!("{addr}/link/b:v1"), &Platform::linux_amd64())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(warm_err.kind(), ErrorKind::DigestMismatch { .. }),
+        "warm node must fail like the cold node: {warm_err}"
+    );
+    assert_eq!(
+        store.read_blob_diff_link(b2),
+        None,
+        "a failed verification never records an association"
+    );
+    assert_eq!(store.read_blob_diff_link(b1), Some(x), "A's link intact");
+
+    // A link mapping B2 to a DIFFERENT diff_id is also a cache miss for X.
+    store.write_blob_diff_link(&gz_desc(b2, y, &gz2)).unwrap();
+    assert!(
+        store
+            .cached_layer_for_blob(&gz_desc(b2, x, &gz2), false)
+            .is_none()
+    );
+    let again = warm
+        .pull_for_platform(&format!("{addr}/link/b:v1"), &Platform::linux_amd64())
+        .await
+        .unwrap_err();
+    assert!(matches!(again.kind(), ErrorKind::DigestMismatch { .. }));
+
+    // Image A still pulls from the warm cache.
+    warm.pull_for_platform(&format!("{addr}/link/a:v1"), &Platform::linux_amd64())
+        .await
+        .unwrap();
+
+    drop(std::fs::remove_dir_all(&cold_root));
+    drop(std::fs::remove_dir_all(&warm_root));
+}
+
+fn gz_desc(blob_digest: Digest, diff_id: Digest, gz: &[u8]) -> VerifiedLayerDescriptor {
+    VerifiedLayerDescriptor {
+        blob_digest,
+        diff_id,
+        compression: LayerCompression::Gzip,
+        compressed_size: gz.len() as u64,
+    }
+}
+
+/// Manifest over an existing config with explicit per-layer
+/// `(media_type, digest, size)` descriptors.
+fn manifest_with_layers(
+    config_bytes: &[u8],
+    config_digest: Digest,
+    layers: &[(&str, Digest, u64)],
+) -> Vec<u8> {
+    let descs: Vec<String> = layers
+        .iter()
+        .map(|(mt, d, sz)| format!(r#"{{"mediaType":"{mt}","digest":"{d}","size":{sz}}}"#))
+        .collect();
+    format!(
+        r#"{{"schemaVersion":2,"mediaType":"{MEDIA_TYPE_OCI_MANIFEST_V1}","config":{{"mediaType":"{MEDIA_TYPE_OCI_CONFIG_V1}","digest":"{config_digest}","size":{}}},"layers":[{}]}}"#,
+        config_bytes.len(),
+        descs.join(",")
+    )
+    .into_bytes()
+}
+
+fn puller_for(addr: SocketAddr, store: ImageStore) -> ImagePuller {
+    ImagePuller::new(
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap(),
+        store,
+    )
+}
+
+/// R8 [P1-1]: a stored image record without verified layer descriptors
+/// (legacy, pre-R8) — or one whose descriptor no longer matches its
+/// `blob_diff_links` entry or unpacked `diff_id` dir — is a cache miss on
+/// `load_image()` and forces a fresh, verifying pull.
+#[tokio::test]
+async fn r8_legacy_image_record_without_verified_layers_is_a_cache_miss() {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("a.txt", 0o644, 0, 0, b"legacy-layer", &[]);
+    let (gz, b, x) = tb.finish_gz();
+    let (cfg, cfg_d, man, _) = make_oci_config_and_manifest("amd64", &[(gz.clone(), b, x)]);
+    let mut manifests = HashMap::new();
+    manifests.insert(
+        "legacy/a:v1".to_owned(),
+        (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man),
+    );
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_d.as_canonical_string(), cfg);
+    blobs.insert(b.as_canonical_string(), gz.clone());
+    let addr = start_mock_registry(mock_state(manifests, blobs)).await;
+
+    let root = make_temp_dir("r8-legacy");
+    let store = ImageStore::open(&root).unwrap();
+    let puller = puller_for(addr, store.clone());
+    let image = format!("{addr}/legacy/a:v1");
+    let platform = Platform::linux_amd64();
+    let reference = ImageReference::parse(&image).unwrap();
+    puller.pull_for_platform(&image, &platform).await.unwrap();
+
+    // A fresh pull persists the verified descriptor on the record + link.
+    let rec_path = store.manifest_record_path(&platform_record_key(&reference, &platform));
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+    assert_eq!(rec["record_version"], MANIFEST_RECORD_VERSION);
+    assert_eq!(rec["verified_layers"].as_array().unwrap().len(), 1);
+    assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+    assert!(store.load_image(&reference, &platform).unwrap().is_some());
+
+    // (a) Legacy record shape (no version, no verified layers) ⇒ miss.
+    let mut legacy = rec.clone();
+    legacy.as_object_mut().unwrap().remove("record_version");
+    legacy.as_object_mut().unwrap().remove("verified_layers");
+    std::fs::write(&rec_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(
+        store.load_image(&reference, &platform).unwrap().is_none(),
+        "legacy record without verified layer descriptors must not load"
+    );
+    // A current-version record whose descriptor list is missing ⇒ miss.
+    let mut emptied = rec.clone();
+    emptied["verified_layers"] = serde_json::json!([]);
+    std::fs::write(&rec_path, serde_json::to_vec(&emptied).unwrap()).unwrap();
+    assert!(store.load_image(&reference, &platform).unwrap().is_none());
+
+    // Fresh pull heals the record.
+    puller.pull_for_platform(&image, &platform).await.unwrap();
+    assert!(store.load_image(&reference, &platform).unwrap().is_some());
+
+    // (b) Legacy plain-text link (pre-R8 format) ⇒ unverified ⇒ miss.
+    let link = store.blob_diff_link_path(b);
+    std::fs::write(&link, x.as_canonical_string()).unwrap();
+    assert_eq!(store.read_verified_layer(b), None);
+    assert!(store.load_image(&reference, &platform).unwrap().is_none());
+
+    // (c) Link disagreeing with the persisted descriptor (compression) ⇒ miss.
+    let mut wrong = gz_desc(b, x, &gz);
+    wrong.compression = LayerCompression::Zstd;
+    store.write_blob_diff_link(&wrong).unwrap();
+    assert!(store.load_image(&reference, &platform).unwrap().is_none());
+    // ... (compressed size) ⇒ miss.
+    let mut wrong = gz_desc(b, x, &gz);
+    wrong.compressed_size += 1;
+    store.write_blob_diff_link(&wrong).unwrap();
+    assert!(store.load_image(&reference, &platform).unwrap().is_none());
+
+    // (d) Missing link entirely ⇒ miss; fresh pull re-verifies & heals.
+    std::fs::remove_file(&link).unwrap();
+    assert!(store.load_image(&reference, &platform).unwrap().is_none());
+    puller.pull_for_platform(&image, &platform).await.unwrap();
+    assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+    assert!(store.load_image(&reference, &platform).unwrap().is_some());
+
+    // (e) Unpacked diff_id dir gone ⇒ miss.
+    std::fs::remove_dir_all(store.layer_dir(x)).unwrap();
+    assert!(store.load_image(&reference, &platform).unwrap().is_none());
+
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// R8 [P2-5]: a second manifest referencing an already-verified gzip blob
+/// with the wrong compression (zstd media type) or the wrong compressed size
+/// is rejected on a warm node exactly as on a cold node, and never rewrites
+/// the verified link; concurrent pulls of the consistent and inconsistent
+/// manifests never share an in-flight verification.
+#[tokio::test]
+async fn r8_warm_pull_checks_compression_and_compressed_size() {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("a.txt", 0o644, 0, 0, b"warm-gzip-layer", &[]);
+    let (gz, b, x) = tb.finish_gz();
+    let (cfg, cfg_d, man_ok, _) = make_oci_config_and_manifest("amd64", &[(gz.clone(), b, x)]);
+    let size = gz.len() as u64;
+    let man_zstd = manifest_with_layers(&cfg, cfg_d, &[(MEDIA_TYPE_OCI_LAYER_TAR_ZSTD, b, size)]);
+    let man_big =
+        manifest_with_layers(&cfg, cfg_d, &[(MEDIA_TYPE_OCI_LAYER_TAR_GZIP, b, size + 1)]);
+    let man_small =
+        manifest_with_layers(&cfg, cfg_d, &[(MEDIA_TYPE_OCI_LAYER_TAR_GZIP, b, size - 1)]);
+
+    let mut manifests = HashMap::new();
+    for (name, m) in [
+        ("cmp/ok:v1", man_ok),
+        ("cmp/zstd:v1", man_zstd),
+        ("cmp/big:v1", man_big),
+        ("cmp/small:v1", man_small),
+    ] {
+        manifests.insert(name.to_owned(), (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), m));
+    }
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_d.as_canonical_string(), cfg);
+    blobs.insert(b.as_canonical_string(), gz.clone());
+    let addr = start_mock_registry(mock_state(manifests, blobs)).await;
+    let platform = Platform::linux_amd64();
+
+    let warm_root = make_temp_dir("r8-cmp-warm");
+    let store = ImageStore::open(&warm_root).unwrap();
+    let warm = puller_for(addr, store.clone());
+    warm.pull_for_platform(&format!("{addr}/cmp/ok:v1"), &platform)
+        .await
+        .unwrap();
+    assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+
+    for bad in ["cmp/zstd:v1", "cmp/big:v1", "cmp/small:v1"] {
+        let cold_root = make_temp_dir("r8-cmp-cold");
+        let cold = puller_for(addr, ImageStore::open(&cold_root).unwrap());
+        let cold_err = cold
+            .pull_for_platform(&format!("{addr}/{bad}"), &platform)
+            .await
+            .expect_err("cold node must reject the inconsistent manifest");
+        let warm_err = warm
+            .pull_for_platform(&format!("{addr}/{bad}"), &platform)
+            .await
+            .expect_err("warm node must reject it exactly like the cold node");
+        assert_eq!(
+            std::mem::discriminant(cold_err.kind()),
+            std::mem::discriminant(warm_err.kind()),
+            "{bad}: cold={cold_err} warm={warm_err}"
+        );
+        assert_eq!(
+            store.read_verified_layer(b),
+            Some(gz_desc(b, x, &gz)),
+            "{bad}: a failed verification never rewrites the verified link"
+        );
+        let bad_ref = ImageReference::parse(&format!("{addr}/{bad}")).unwrap();
+        assert!(store.load_image(&bad_ref, &platform).unwrap().is_none());
+        drop(std::fs::remove_dir_all(&cold_root));
+    }
+
+    // In-flight dedup is keyed by the whole descriptor: racing the good and
+    // zstd manifests on a cold node never lets the zstd pull inherit the
+    // gzip verification (nor vice versa).
+    for _ in 0..4 {
+        let root = make_temp_dir("r8-cmp-race");
+        let p = puller_for(addr, ImageStore::open(&root).unwrap());
+        let ok_ref = format!("{addr}/cmp/ok:v1");
+        let zstd_ref = format!("{addr}/cmp/zstd:v1");
+        let (ok, bad) = tokio::join!(
+            p.pull_for_platform(&ok_ref, &platform),
+            p.pull_for_platform(&zstd_ref, &platform),
+        );
+        ok.expect("consistent manifest pulls");
+        bad.expect_err("zstd-labelled gzip blob is rejected even when racing");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    // The warm node still serves the consistent image.
+    warm.pull_for_platform(&format!("{addr}/cmp/ok:v1"), &platform)
+        .await
+        .unwrap();
+    drop(std::fs::remove_dir_all(&warm_root));
+}
+
+/// Two manifests sharing a gzip layer (same digest + diff_id) whose layer
+/// descriptors declare `size` and `size + delta`.
+async fn shared_layer_size_fixture(
+    label: &str,
+    delta: i64,
+) -> (SocketAddr, Digest, Digest, Vec<u8>, String, String) {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("a.txt", 0o644, 0, 0, label.as_bytes(), &[]);
+    let (gz, b, x) = tb.finish_gz();
+    let (cfg, cfg_d, man_ok, _) = make_oci_config_and_manifest("amd64", &[(gz.clone(), b, x)]);
+    let wrong = (gz.len() as u64).checked_add_signed(delta).unwrap();
+    let man_wrong = manifest_with_layers(&cfg, cfg_d, &[(MEDIA_TYPE_OCI_LAYER_TAR_GZIP, b, wrong)]);
+    let mut manifests = HashMap::new();
+    manifests.insert(
+        "sz/ok:v1".to_owned(),
+        (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man_ok),
+    );
+    manifests.insert(
+        "sz/wrong:v1".to_owned(),
+        (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man_wrong),
+    );
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_d.as_canonical_string(), cfg);
+    blobs.insert(b.as_canonical_string(), gz.clone());
+    let mut state = mock_state(manifests, blobs);
+    // Widen the window in which both pulls are in flight together.
+    Arc::get_mut(&mut state).unwrap().delay = Duration::from_millis(20);
+    let addr = start_mock_registry(state).await;
+    (
+        addr,
+        b,
+        x,
+        gz,
+        format!("{addr}/sz/ok:v1"),
+        format!("{addr}/sz/wrong:v1"),
+    )
+}
+
+/// R9 [P1-1]: concurrent pulls through ONE `ImagePuller` sharing a layer
+/// digest + diff_id but declaring different compressed `size`s: whichever
+/// leads, the inconsistent descriptor is rejected and is NEVER persisted as
+/// the verified `blob_diff_links` record; the consistent one always pulls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_concurrent_pulls_never_persist_a_wrong_compressed_size() {
+    for delta in [1_i64, -1] {
+        let (addr, b, x, gz, ok_ref, wrong_ref) =
+            shared_layer_size_fixture(&format!("r9-size-race{delta}"), delta).await;
+        let platform = Platform::linux_amd64();
+        for round in 0..6 {
+            let root = make_temp_dir("r9-size-race");
+            let store = ImageStore::open(&root).unwrap();
+            let p = puller_for(addr, store.clone());
+            let (ok, bad) = if round % 2 == 0 {
+                tokio::join!(
+                    p.pull_for_platform(&ok_ref, &platform),
+                    p.pull_for_platform(&wrong_ref, &platform),
+                )
+            } else {
+                let (bad, ok) = tokio::join!(
+                    p.pull_for_platform(&wrong_ref, &platform),
+                    p.pull_for_platform(&ok_ref, &platform),
+                );
+                (ok, bad)
+            };
+            ok.unwrap_or_else(|e| panic!("delta {delta} round {round}: consistent pull: {e}"));
+            let err = bad.expect_err("a descriptor with the wrong size is rejected");
+            assert!(
+                matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }),
+                "delta {delta} round {round}: {err}"
+            );
+            assert_eq!(
+                store.read_verified_layer(b),
+                Some(gz_desc(b, x, &gz)),
+                "delta {delta} round {round}: only the true size is ever recorded"
+            );
+            let bad_ref = ImageReference::parse(&wrong_ref).unwrap();
+            assert!(store.load_image(&bad_ref, &platform).unwrap().is_none());
+
+            // Sequential (warm blob, no verified layer for the wrong size).
+            let again = p.pull_for_platform(&wrong_ref, &platform).await;
+            assert!(again.is_err(), "warm: wrong size still rejected");
+            assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+            drop(std::fs::remove_dir_all(&root));
+        }
+    }
+}
+
+/// R9 [P2-4]: `max_layer_bytes` is enforced on the warm verified-layer fast
+/// path exactly like on a cold pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r9_warm_layer_pull_enforces_max_layer_bytes() {
+    let (addr, b, x, gz, ok_ref, _) = shared_layer_size_fixture("r9-max-layer", 1).await;
+    let platform = Platform::linux_amd64();
+    let root = make_temp_dir("r9-max-warm");
+    let store = ImageStore::open(&root).unwrap();
+    puller_for(addr, store.clone())
+        .pull_for_platform(&ok_ref, &platform)
+        .await
+        .unwrap();
+    assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+
+    let limited = |s: ImageStore, max: u64| {
+        let mut cfg = RegistryConfig::default().with_insecure_registry(addr.to_string());
+        cfg.max_layer_bytes = max;
+        ImagePuller::new(RegistryClient::new(cfg).unwrap(), s)
+    };
+    let too_small = gz.len() as u64 - 1;
+
+    let cold_root = make_temp_dir("r9-max-cold");
+    let cold_err = limited(ImageStore::open(&cold_root).unwrap(), too_small)
+        .pull_for_platform(&ok_ref, &platform)
+        .await
+        .expect_err("cold pull over max_layer_bytes fails");
+    let warm_err = limited(store.clone(), too_small)
+        .pull_for_platform(&ok_ref, &platform)
+        .await
+        .expect_err("warm pull over max_layer_bytes fails like the cold pull");
+    for err in [&cold_err, &warm_err] {
+        assert!(
+            matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }),
+            "{err}"
+        );
+    }
+    // A limit that fits still serves the warm layer.
+    limited(store, gz.len() as u64)
+        .pull_for_platform(&ok_ref, &platform)
+        .await
+        .unwrap();
+    drop(std::fs::remove_dir_all(&root));
+    drop(std::fs::remove_dir_all(&cold_root));
+}
+
+/// R9 [P2-3]: a cached blob reused WITHOUT a matching verified descriptor
+/// (legacy migration) is re-hashed: same length and same decompressed bytes
+/// (gzip header `MTIME` rewritten) is not enough — the tampered blob is
+/// re-downloaded and only bytes hashing to the blob digest get a v2 link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r9_cached_blob_without_verified_descriptor_is_rehashed() {
+    let (addr, b, x, gz, ok_ref, _) = shared_layer_size_fixture("r9-rehash", 1).await;
+    let platform = Platform::linux_amd64();
+    let root = make_temp_dir("r9-rehash");
+    let store = ImageStore::open(&root).unwrap();
+    let p = puller_for(addr, store.clone());
+    p.pull_for_platform(&ok_ref, &platform).await.unwrap();
+
+    // Legacy migration state: plain-text (pre-v2) link + a tampered blob of
+    // identical length whose gzip MTIME differs (decompresses identically).
+    let link = store.blob_diff_link_path(b);
+    std::fs::write(&link, x.as_canonical_string()).unwrap();
+    assert_eq!(store.read_verified_layer(b), None);
+    let mut tampered = gz.clone();
+    tampered[4] ^= 0x5a;
+    assert_eq!(tampered.len(), gz.len());
+    assert_ne!(Digest::sha256(&tampered), b);
+    let blob_path = store.blob_path(b);
+    let mut perms = std::fs::metadata(&blob_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&blob_path, perms).unwrap();
+    std::fs::write(&blob_path, &tampered).unwrap();
+
+    p.pull_for_platform(&ok_ref, &platform).await.unwrap();
+    assert_eq!(
+        Digest::sha256(&std::fs::read(&blob_path).unwrap()),
+        b,
+        "the tampered cached blob was re-downloaded"
+    );
+    assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+    drop(std::fs::remove_dir_all(&root));
+}
+
+// ============================================================================
+// R10: verified-link versioning, corrupt cached blobs, per-budget unpack flights
+// ============================================================================
+
+/// Makes a read-only content-store blob writable (test tampering only).
+fn make_writable(path: &Path) {
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// R9 [P1-2]: a `blob_diff_links` record written before R9's strict size +
+/// digest verification (R8 format: no `version`) is NEVER a verified
+/// association — even one recording `size - 1` bytes for a `size`-byte
+/// blob: a warm pull of the `size - 1` descriptor re-verifies the blob and
+/// is rejected exactly like on a cold node. A current-format link whose
+/// size disagrees with the blob still present in the store is a miss too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r10_pre_r9_verified_link_is_never_trusted() {
+    assert_eq!(rustkube_oci::BLOB_DIFF_LINK_VERSION, 3);
+    assert_eq!(MANIFEST_RECORD_VERSION, 3);
+    let (addr, b, x, gz, ok_ref, short_ref) = shared_layer_size_fixture("r10-r8-link", -1).await;
+    let platform = Platform::linux_amd64();
+    let size = gz.len() as u64;
+    let root = make_temp_dir("r10-r8-link");
+    let store = ImageStore::open(&root).unwrap();
+    let p = puller_for(addr, store.clone());
+    p.pull_for_platform(&ok_ref, &platform).await.unwrap();
+    let link = store.blob_diff_link_path(b);
+    let current: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&link).unwrap()).unwrap();
+    assert_eq!(current["version"], 3, "{current}");
+
+    // R8-era link: same JSON body minus `version`, recording `size - 1`.
+    let mut r8 = current.clone();
+    r8.as_object_mut().unwrap().remove("version");
+    r8["compressed_size"] = serde_json::json!(size - 1);
+    std::fs::write(&link, serde_json::to_vec(&r8).unwrap()).unwrap();
+    assert_eq!(
+        store.read_verified_layer(b),
+        None,
+        "pre-v3 link is unverified"
+    );
+    let short = VerifiedLayerDescriptor {
+        compressed_size: size - 1,
+        ..gz_desc(b, x, &gz)
+    };
+    assert!(store.cached_layer_for_blob(&short, false).is_none());
+    let err = p
+        .pull_for_platform(&short_ref, &platform)
+        .await
+        .expect_err("the size-1 descriptor is re-verified and rejected");
+    assert!(
+        matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }),
+        "{err}"
+    );
+    let short_image = ImageReference::parse(&short_ref).unwrap();
+    assert!(store.load_image(&short_image, &platform).unwrap().is_none());
+
+    // Even the R8 link with the TRUE size is re-verified (never trusted).
+    let mut r8_true = current.clone();
+    r8_true.as_object_mut().unwrap().remove("version");
+    std::fs::write(&link, serde_json::to_vec(&r8_true).unwrap()).unwrap();
+    assert_eq!(store.read_verified_layer(b), None);
+    let ok_image = ImageReference::parse(&ok_ref).unwrap();
+    assert!(store.load_image(&ok_image, &platform).unwrap().is_none());
+    p.pull_for_platform(&ok_ref, &platform).await.unwrap();
+    assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+    assert!(store.load_image(&ok_image, &platform).unwrap().is_some());
+
+    // A current-format link recording `size - 1` while the `size`-byte blob
+    // is present in the store: the warm hit checks the blob's true length.
+    store.write_blob_diff_link(&short).unwrap();
+    assert_eq!(store.read_verified_layer(b), Some(short));
+    assert!(
+        store.cached_layer_for_blob(&short, false).is_none(),
+        "blob length disagrees with the link"
+    );
+    let err = p
+        .pull_for_platform(&short_ref, &platform)
+        .await
+        .expect_err("still rejected on the warm node");
+    assert!(
+        matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }),
+        "{err}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// R9 [P2-5]: a cached blob one byte short (or one byte long) of its
+/// descriptor, with no matching verified link and a healthy registry, is a
+/// corrupt local cache entry — re-downloaded — never a terminal
+/// `SizeLimitExceeded` on every retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r10_truncated_cached_blob_is_redownloaded() {
+    let (addr, b, x, gz, ok_ref, _) = shared_layer_size_fixture("r10-truncated", 1).await;
+    let platform = Platform::linux_amd64();
+    for (label, tamper) in [
+        ("truncated", gz.get(..gz.len() - 1).unwrap().to_vec()),
+        ("oversized", [gz.as_slice(), &b"\0"[..]].concat()),
+    ] {
+        let root = make_temp_dir("r10-truncated");
+        let store = ImageStore::open(&root).unwrap();
+        let p = puller_for(addr, store.clone());
+        p.pull_for_platform(&ok_ref, &platform).await.unwrap();
+        std::fs::remove_file(store.blob_diff_link_path(b)).unwrap();
+        let blob_path = store.blob_path(b);
+        make_writable(&blob_path);
+        std::fs::write(&blob_path, &tamper).unwrap();
+        assert_eq!(
+            store
+                .verify_cached_blob(b, Some(gz.len() as u64), u64::MAX)
+                .unwrap(),
+            None,
+            "{label}: a corrupt local copy is a miss"
+        );
+
+        p.pull_for_platform(&ok_ref, &platform)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: pull recovers by re-downloading: {e}"));
+        assert_eq!(
+            std::fs::read(&blob_path).unwrap(),
+            gz,
+            "{label}: the corrupt cached blob was replaced"
+        );
+        assert_eq!(store.read_verified_layer(b), Some(gz_desc(b, x, &gz)));
+        drop(std::fs::remove_dir_all(&root));
+    }
+}
+
+/// R9 [P2-6]: two concurrent pulls through ONE `ImagePuller` share a layer
+/// (~8 KiB unpacked). Pull 1 reaches it with only ~half of it left in its
+/// image budget, Pull 2 with its whole budget: Pull 1 fails, and Pull 2
+/// ALWAYS succeeds — it never shares (nor inherits the failure of) a flight
+/// capped by Pull 1's budget, whoever leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r10_layer_flight_never_shares_another_pulls_budget() {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("pad.bin", 0o644, 0, 0, &[b'p'; 8 * 1024], &[]);
+    let pad = tb.finish_gz();
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("shared.bin", 0o644, 0, 0, &[b's'; 7 * 1024], &[]);
+    let shared = tb.finish_gz();
+
+    let mut manifests = HashMap::new();
+    let mut blobs = HashMap::new();
+    for (name, layers) in [
+        ("bud/pad:v1", vec![pad.clone()]),
+        ("bud/shared:v1", vec![shared.clone()]),
+        ("bud/one:v1", vec![pad.clone(), shared.clone()]),
+    ] {
+        let (cfg, cfg_d, man, _) = make_oci_config_and_manifest("amd64", &layers);
+        manifests.insert(
+            name.to_owned(),
+            (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man),
+        );
+        blobs.insert(cfg_d.as_canonical_string(), cfg);
+    }
+    blobs.insert(pad.1.as_canonical_string(), pad.0.clone());
+    blobs.insert(shared.1.as_canonical_string(), shared.0.clone());
+    let mut state = mock_state(manifests, blobs);
+    Arc::get_mut(&mut state).unwrap().delay = Duration::from_millis(20);
+    let addr = start_mock_registry(state).await;
+    let platform = Platform::linux_amd64();
+    let (pad_ref, shared_ref, one_ref) = (
+        format!("{addr}/bud/pad:v1"),
+        format!("{addr}/bud/shared:v1"),
+        format!("{addr}/bud/one:v1"),
+    );
+
+    // Measure the true unpacked sizes.
+    let probe_root = make_temp_dir("r10-budget-probe");
+    let probe = ImageStore::open(&probe_root).unwrap();
+    let pp = puller_for(addr, probe.clone());
+    pp.pull_for_platform(&pad_ref, &platform).await.unwrap();
+    pp.pull_for_platform(&shared_ref, &platform).await.unwrap();
+    let pad_bytes = probe.read_layer_meta(pad.2).unwrap().uncompressed_bytes;
+    let shared_bytes = probe.read_layer_meta(shared.2).unwrap().uncompressed_bytes;
+    assert!(shared_bytes >= 7 * 1024 && pad_bytes >= shared_bytes / 2);
+    drop(std::fs::remove_dir_all(&probe_root));
+
+    // Pull 1 reaches the shared layer with `shared_bytes / 2` left; Pull 2
+    // with `pad_bytes + shared_bytes / 2 >= shared_bytes`.
+    let budget = pad_bytes + shared_bytes / 2;
+    let opts = UnpackOptions {
+        max_total_unpacked_bytes: budget,
+        ..UnpackOptions::default()
+    };
+    for round in 0..8 {
+        let root = make_temp_dir("r10-budget");
+        let store = ImageStore::open(&root).unwrap();
+        let p = puller_for(addr, store.clone()).with_unpack_options(opts.clone());
+        // Warm Pull 1's first layer so both pulls hit the shared layer's
+        // download (and unpack) together.
+        p.pull_for_platform(&pad_ref, &platform).await.unwrap();
+        let (one, two) = if round % 2 == 0 {
+            tokio::join!(
+                p.pull_for_platform(&one_ref, &platform),
+                p.pull_for_platform(&shared_ref, &platform),
+            )
+        } else {
+            let (two, one) = tokio::join!(
+                p.pull_for_platform(&shared_ref, &platform),
+                p.pull_for_platform(&one_ref, &platform),
+            );
+            (one, two)
+        };
+        two.unwrap_or_else(|e| panic!("round {round}: Pull 2 (full budget) must succeed: {e}"));
+        let err = one.expect_err("Pull 1 exceeds its remaining image budget");
+        assert!(
+            matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }),
+            "round {round}: {err}"
+        );
+        assert!(store.has_layer(shared.2), "round {round}");
+        drop(std::fs::remove_dir_all(&root));
+    }
 }

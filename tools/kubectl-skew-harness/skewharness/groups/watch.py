@@ -42,27 +42,62 @@ def _rv_increasing(r: Res, ctx):
 
 
 def _is_end(e) -> bool:
-    return e.get("type") == "BOOKMARK" and (e["object"].get("metadata", {}).get("annotations") or {}).get(INITIAL_EVENTS_END) == "true"
+    if not isinstance(e, dict) or e.get("type") != "BOOKMARK":
+        return False
+    obj = e.get("object")
+    if not isinstance(obj, dict):
+        return False
+    meta = obj.get("metadata")
+    if not isinstance(meta, dict):
+        return False
+    ann = meta.get("annotations")
+    return isinstance(ann, dict) and ann.get(INITIAL_EVENTS_END) == "true"
+
+
+def _event_name(e) -> str | None:
+    if not isinstance(e, dict):
+        return None
+    obj = e.get("object")
+    if not isinstance(obj, dict):
+        return None
+    meta = obj.get("metadata")
+    if not isinstance(meta, dict):
+        return None
+    name = meta.get("name")
+    return name if isinstance(name, str) else None
 
 
 def _initial_events_end(r: Res, ctx):
-    evs = r.data or []
-    added = [e for e in evs if e.get("type") == "ADDED"]
-    bm = [e for e in evs if _is_end(e)]
-    ok = len(added) == 2 and len(bm) == 1 and evs.index(bm[0]) == 2
+    evs = r.data if isinstance(r.data, list) else []
+    end_indices = [i for i, e in enumerate(evs) if _is_end(e)]
+    if len(end_indices) != 1 or end_indices[0] != 2:
+        ok = False
+    else:
+        before = evs[:2]
+        after = evs[3:]
+        before_names = [_event_name(e) for e in before if isinstance(e, dict) and e.get("type") == "ADDED"]
+        ok = (
+            len(before_names) == 2
+            and set(before_names) == {"w3a", "w3b"}
+            and all(isinstance(e, dict) and e.get("type") == "BOOKMARK" and not _is_end(e) for e in after)
+        )
     return ok, "2 initial ADDED events then a BOOKMARK annotated k8s.io/initial-events-end=true"
 
 
 def _bookmark_covers_initial(r: Res, ctx):
     """The end bookmark carries the snapshot RV: it may be newer than the last
     initial event (an unrelated write in between), never older."""
-    evs = r.data or []
+    evs = r.data if isinstance(r.data, list) else []
     try:
-        added = [int(e["object"]["metadata"]["resourceVersion"]) for e in evs if e.get("type") == "ADDED"]
-        bm = [int(e["object"]["metadata"]["resourceVersion"]) for e in evs if _is_end(e)]
+        end_indices = [i for i, e in enumerate(evs) if _is_end(e)]
+        if len(end_indices) != 1:
+            return False, "initial-events-end bookmark RV >= every initial ADDED RV"
+        end_idx = end_indices[0]
+        added = [int(e["object"]["metadata"]["resourceVersion"]) for e in evs[:end_idx] if isinstance(e, dict) and e.get("type") == "ADDED"]
+        bm = int(evs[end_idx]["object"]["metadata"]["resourceVersion"])
     except (KeyError, ValueError, TypeError):
         return False, "initial-events-end bookmark RV >= every initial ADDED RV (unparseable RVs)"
-    return bool(bm) and all(b >= max(added, default=0) for b in bm), "initial-events-end bookmark RV >= every initial ADDED RV"
+    return bool(added) and bm >= max(added), "initial-events-end bookmark RV >= every initial ADDED RV"
 
 
 WATCH_EVENT_TYPES = frozenset({"ADDED", "MODIFIED", "DELETED", "BOOKMARK", "ERROR"})

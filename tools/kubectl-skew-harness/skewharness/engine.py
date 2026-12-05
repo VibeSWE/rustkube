@@ -28,6 +28,7 @@ from typing import Any
 
 from .normalize import Normalizer, parse_json_stream
 from .util import (
+    defer_signals,
     kill_process_group,
     register_child,
     run_in_group,
@@ -243,10 +244,11 @@ def _exec_bg(step: Step, ctx: Ctx) -> Res:
         err_f = ctx.work / f"bg-{step.id}.err"
         stdin = _stdin_text(step, ctx)
         with open(out_f, "w") as so, open(err_f, "w") as se:
-            p = subprocess.Popen(_command(step, ctx), stdout=so, stderr=se,
-                                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                 text=True, env=ctx.env(step.env), cwd=ctx.work, start_new_session=True)
-            register_child(p, pgid=p.pid)  # new session: pgid == pid, recorded before the leader can exit
+            with defer_signals():
+                p = subprocess.Popen(_command(step, ctx), stdout=so, stderr=se,
+                                     stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                     text=True, env=ctx.env(step.env), cwd=ctx.work, start_new_session=True)
+                register_child(p, pgid=p.pid)  # new session: pgid == pid, recorded before the leader can exit
         if stdin is not None:
             assert p.stdin is not None
             p.stdin.write(stdin)

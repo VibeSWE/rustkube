@@ -1,0 +1,666 @@
+//! Compiled `Send + Sync` CEL programs ([`CompiledProgram`]), deduplication cache
+//! ([`ProgramCache`]), and Kubernetes `x-kubernetes-validations` rule sets
+//! ([`CompiledRuleSet`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rk_dyndoc::ValueRef;
+
+use crate::ast::{ExprArena, ExprId};
+use crate::cost::{
+    CostEstimate, CostTracker, DEFAULT_PER_CRD_COST_BUDGET, DEFAULT_PER_RULE_COST_BUDGET,
+    DEFAULT_RUNTIME_COST_BUDGET, estimate_static_cost,
+};
+use crate::error::{CelError, CelErrorKind, err_cold, err_cost_budget};
+use crate::eval::{EvalContext, EvalOutcome, EvalScratch, evaluate_with_cost};
+use crate::parser::parse_expr;
+use crate::regex_nfa::NfaRegex;
+use crate::schema::{CelType, FnvHasher};
+use crate::typecheck::{CompileEnv, typecheck};
+use crate::value::EvalValue;
+
+/// Default maximum CEL expression byte length (`16 KiB`).
+pub const DEFAULT_MAX_EXPR_BYTES: usize = 16 * 1024;
+/// Default maximum CEL AST nesting depth (`64`).
+pub const DEFAULT_MAX_AST_DEPTH: usize = 64;
+/// Default maximum CEL AST arena node count (`4096`).
+pub const DEFAULT_MAX_AST_NODES: usize = 4096;
+
+/// Limits and budgets controlling CEL compilation and execution.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CompileConfig {
+    /// Maximum CEL source length in bytes.
+    pub max_expr_bytes: usize,
+    /// Maximum AST nesting depth.
+    pub max_ast_depth: usize,
+    /// Maximum total AST arena nodes.
+    pub max_ast_nodes: usize,
+    /// KEP-2876 per-rule static worst-case cost budget.
+    pub static_cost_budget: u64,
+    /// Default runtime step cost budget per evaluation.
+    pub runtime_cost_budget: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<CompileConfig>() <= 48);
+
+impl Default for CompileConfig {
+    fn default() -> Self {
+        Self {
+            max_expr_bytes: DEFAULT_MAX_EXPR_BYTES,
+            max_ast_depth: DEFAULT_MAX_AST_DEPTH,
+            max_ast_nodes: DEFAULT_MAX_AST_NODES,
+            static_cost_budget: DEFAULT_PER_RULE_COST_BUDGET,
+            runtime_cost_budget: DEFAULT_RUNTIME_COST_BUDGET,
+        }
+    }
+}
+
+/// Deduplication key `(rule_hash, env_fingerprint)` for shared `Arc<CompiledProgram>` instances.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ProgramKey {
+    /// Deterministic 64-bit FNV-1a hash of the CEL source text.
+    pub rule_hash: u64,
+    /// Deterministic 64-bit FNV-1a fingerprint of the [`CompileEnv`].
+    pub env_fingerprint: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ProgramKey>() == 16);
+
+impl ProgramKey {
+    /// Computes the deduplication key for `(source, env)`.
+    #[must_use]
+    pub fn compute(source: &str, env: &CompileEnv) -> Self {
+        let mut h = FnvHasher::new();
+        h.str(source);
+        Self {
+            rule_hash: h.finish(),
+            env_fingerprint: env.fingerprint(),
+        }
+    }
+}
+
+/// Bitflag constants for [`CompiledProgram::flags`].
+const PROG_USES_OLD_SELF: u8 = 1 << 0;
+const PROG_OPTIONAL_OLD_SELF: u8 = 1 << 1;
+
+/// Immutable, `Send + Sync` compiled CEL program ready for direct zero-JSON evaluation
+/// over [`rk_dyndoc::ValueRef`].
+#[derive(Clone, Debug)]
+pub struct CompiledProgram {
+    source: String,
+    arena: Box<ExprArena>,
+    node_types: Vec<CelType>,
+    compiled_regexes: Vec<(ExprId, NfaRegex)>,
+    result_type: CelType,
+    estimated_cost: CostEstimate,
+    config: CompileConfig,
+    key: ProgramKey,
+    flags: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<CompiledProgram>() <= 256);
+
+// Compile-time thread-safety guard (`Arc<CompiledProgram>` is shared across workers).
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CompiledProgram>();
+};
+
+impl CompiledProgram {
+    /// Compiles and statically validates a CEL expression with [`CompileConfig::default`].
+    pub fn compile(source: &str, env: &CompileEnv) -> Result<Self, CelError> {
+        Self::compile_with_config(source, env, &CompileConfig::default())
+    }
+
+    /// Compiles and statically validates a CEL expression with explicit [`CompileConfig`].
+    pub fn compile_with_config(
+        source: &str,
+        env: &CompileEnv,
+        config: &CompileConfig,
+    ) -> Result<Self, CelError> {
+        let arena = parse_expr(
+            source,
+            config.max_expr_bytes,
+            config.max_ast_depth,
+            config.max_ast_nodes,
+        )?;
+        let tc = typecheck(&arena, env, config.max_ast_depth)?;
+        let estimated_cost = estimate_static_cost(
+            &arena,
+            env,
+            &tc.node_types,
+            &tc.compiled_regexes,
+            config.static_cost_budget,
+            config.max_ast_depth,
+        )?;
+        let mut flags = 0u8;
+        if tc.uses_old_self {
+            flags |= PROG_USES_OLD_SELF;
+        }
+        if env.is_optional_old_self() {
+            flags |= PROG_OPTIONAL_OLD_SELF;
+        }
+        Ok(Self {
+            source: source.to_owned(),
+            arena: Box::new(arena),
+            node_types: tc.node_types,
+            compiled_regexes: tc.compiled_regexes,
+            result_type: tc.root_type,
+            estimated_cost,
+            config: *config,
+            key: ProgramKey::compute(source, env),
+            flags,
+        })
+    }
+
+    /// Original CEL source string.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Statically inferred result [`CelType`].
+    #[must_use]
+    pub fn result_type(&self) -> &CelType {
+        &self.result_type
+    }
+
+    /// Returns `true` if this expression references `oldSelf` (a Kubernetes transition rule).
+    #[must_use]
+    pub const fn uses_old_self(&self) -> bool {
+        (self.flags & PROG_USES_OLD_SELF) != 0
+    }
+
+    /// Returns `true` if `oldSelf` was compiled with `optionalOldSelf: true`.
+    #[must_use]
+    pub const fn is_optional_old_self(&self) -> bool {
+        (self.flags & PROG_OPTIONAL_OLD_SELF) != 0
+    }
+
+    /// Returns `true` if this rule should be skipped on `CREATE` (when `oldSelf` is absent),
+    /// matching Kubernetes `x-kubernetes-validations` transition rule semantics.
+    #[must_use]
+    pub const fn should_skip_without_old_self(&self) -> bool {
+        self.uses_old_self() && !self.is_optional_old_self()
+    }
+
+    /// KEP-2876 static `[min, max]` cost estimate.
+    #[must_use]
+    pub const fn estimated_cost(&self) -> CostEstimate {
+        self.estimated_cost
+    }
+
+    /// Default per-evaluation runtime cost budget configured at compile time.
+    #[must_use]
+    pub const fn runtime_cost_budget(&self) -> u64 {
+        self.config.runtime_cost_budget
+    }
+
+    /// Exact [`CompileConfig`] limits under which this program was compiled.
+    #[must_use]
+    pub const fn compile_config(&self) -> CompileConfig {
+        self.config
+    }
+
+    /// Deduplication key `(rule_hash, env_fingerprint)`.
+    #[must_use]
+    pub const fn program_key(&self) -> ProgramKey {
+        self.key
+    }
+
+    /// Evaluates this program against `self_val` and optional `old_self`.
+    pub fn eval(
+        &self,
+        self_val: ValueRef<'_>,
+        old_self: Option<ValueRef<'_>>,
+    ) -> Result<EvalValue, CelError> {
+        let mut scratch = EvalScratch::new();
+        let ctx = EvalContext::new(self_val, old_self);
+        let mut cost = CostTracker::new(self.config.runtime_cost_budget);
+        let val = evaluate_with_cost(
+            &self.arena,
+            &self.node_types,
+            &self.compiled_regexes,
+            self.is_optional_old_self(),
+            &ctx,
+            &mut cost,
+            &mut scratch,
+        )?;
+        Ok(val.into_owned_with_scratch(&scratch.bytes_buf))
+    }
+
+    /// Evaluates this program expecting a `bool` result (standard CRD validation rule path).
+    pub fn eval_bool(
+        &self,
+        self_val: ValueRef<'_>,
+        old_self: Option<ValueRef<'_>>,
+    ) -> Result<bool, CelError> {
+        let mut scratch = EvalScratch::new();
+        self.eval_bool_with_scratch(self_val, old_self, &mut scratch)
+    }
+
+    /// Zero-allocation steady-state boolean evaluation reusing caller-owned [`EvalScratch`].
+    pub fn eval_bool_with_scratch(
+        &self,
+        self_val: ValueRef<'_>,
+        old_self: Option<ValueRef<'_>>,
+        scratch: &mut EvalScratch,
+    ) -> Result<bool, CelError> {
+        let mut cost = CostTracker::new(self.config.runtime_cost_budget);
+        self.eval_bool_with_tracker(self_val, old_self, &mut cost, scratch)
+    }
+
+    /// Zero-allocation boolean evaluation threading `&mut CostTracker` so consumed cost is
+    /// preserved on BOTH `Ok` and `Err`.
+    fn eval_bool_with_tracker(
+        &self,
+        self_val: ValueRef<'_>,
+        old_self: Option<ValueRef<'_>>,
+        cost: &mut CostTracker,
+        scratch: &mut EvalScratch,
+    ) -> Result<bool, CelError> {
+        let ctx = EvalContext::new(self_val, old_self);
+        let val = evaluate_with_cost(
+            &self.arena,
+            &self.node_types,
+            &self.compiled_regexes,
+            self.is_optional_old_self(),
+            &ctx,
+            cost,
+            scratch,
+        )?;
+        val.as_bool().ok_or_else(|| {
+            err_cold(
+                CelErrorKind::TypeError,
+                "CEL validation rule did not return bool",
+            )
+        })
+    }
+
+    /// Evaluates with an explicit `&mut CostTracker` so consumed cost is preserved on `Err`.
+    fn eval_with_tracker(
+        &self,
+        ctx: &EvalContext<'_>,
+        cost: &mut CostTracker,
+        scratch: &mut EvalScratch,
+    ) -> Result<EvalValue, CelError> {
+        let val = evaluate_with_cost(
+            &self.arena,
+            &self.node_types,
+            &self.compiled_regexes,
+            self.is_optional_old_self(),
+            ctx,
+            cost,
+            scratch,
+        )?;
+        Ok(val.into_owned_with_scratch(&scratch.bytes_buf))
+    }
+
+    /// Evaluates with full [`EvalContext`] and reusable [`EvalScratch`], returning [`EvalOutcome`].
+    pub fn eval_with_context(
+        &self,
+        ctx: &EvalContext<'_>,
+        scratch: &mut EvalScratch,
+    ) -> Result<EvalOutcome, CelError> {
+        let budget = if ctx.runtime_cost_budget > 0 {
+            ctx.runtime_cost_budget
+        } else {
+            self.config.runtime_cost_budget
+        };
+        let mut cost = CostTracker::new(budget);
+        let val = evaluate_with_cost(
+            &self.arena,
+            &self.node_types,
+            &self.compiled_regexes,
+            self.is_optional_old_self(),
+            ctx,
+            &mut cost,
+            scratch,
+        )?;
+        Ok(EvalOutcome {
+            value: val.into_owned_with_scratch(&scratch.bytes_buf),
+            cost_used: cost.used(),
+        })
+    }
+}
+
+/// Deduplication cache of immutable `Arc<CompiledProgram>` instances keyed by
+/// `(ProgramKey, CompileConfig)` so stricter limits never hit an entry compiled under lax limits.
+#[derive(Clone, Debug, Default)]
+pub struct ProgramCache {
+    entries: BTreeMap<(ProgramKey, CompileConfig), Arc<CompiledProgram>>,
+}
+
+const _: () = assert!(core::mem::size_of::<ProgramCache>() <= 32);
+
+impl ProgramCache {
+    /// Creates an empty program cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a cached `Arc<CompiledProgram>` matching `(source, env, config)` or compiles and caches it on miss.
+    pub fn get_or_compile(
+        &mut self,
+        source: &str,
+        env: &CompileEnv,
+        config: &CompileConfig,
+    ) -> Result<Arc<CompiledProgram>, CelError> {
+        let key = (ProgramKey::compute(source, env), *config);
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.source() == source && existing.config == *config {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let prog = Arc::new(CompiledProgram::compile_with_config(source, env, config)?);
+        self.entries.insert(key, Arc::clone(&prog));
+        Ok(prog)
+    }
+
+    /// Number of unique compiled programs cached.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the cache is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Specification of a single Kubernetes `x-kubernetes-validations` rule.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ValidationRuleSpec {
+    /// Required boolean CEL rule expression.
+    pub rule: String,
+    /// Optional static failure message.
+    pub message: Option<String>,
+    /// Optional dynamic CEL expression returning a string failure message.
+    pub message_expression: Option<String>,
+    /// Optional Kubernetes `StatusCause` reason.
+    pub reason: Option<String>,
+    /// Optional custom field path reported on failure.
+    pub field_path: Option<String>,
+    /// Kubernetes `optionalOldSelf` flag.
+    pub optional_old_self: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<ValidationRuleSpec>() <= 136);
+
+/// Single compiled `x-kubernetes-validations` entry inside a [`CompiledRuleSet`].
+#[derive(Clone, Debug)]
+pub struct CompiledValidationRule {
+    /// Compiled boolean validation program.
+    pub program: Arc<CompiledProgram>,
+    /// Optional compiled `messageExpression` program.
+    pub message_program: Option<Arc<CompiledProgram>>,
+    /// Static message fallback.
+    pub message: Option<String>,
+    /// Machine-readable reason.
+    pub reason: Option<String>,
+    /// Custom field path.
+    pub field_path: Option<String>,
+}
+
+const _: () = assert!(core::mem::size_of::<CompiledValidationRule>() <= 96);
+
+/// Failure produced when a rule in a [`CompiledRuleSet`] evaluates to `false` or errors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuleFailure {
+    /// 0-based index of the failing rule in the rule set.
+    pub rule_index: usize,
+    /// Human-readable error message (from `messageExpression`, `message`, or default).
+    pub message: String,
+    /// Optional Kubernetes reason string.
+    pub reason: Option<String>,
+    /// Optional custom field path.
+    pub field_path: Option<String>,
+}
+
+const _: () = assert!(core::mem::size_of::<RuleFailure>() <= 88);
+
+/// Compiled set of `x-kubernetes-validations` rules for a schema node with aggregate
+/// KEP-2876 per-CRD static cost and shared per-resource runtime cost enforcement.
+#[derive(Clone, Debug)]
+pub struct CompiledRuleSet {
+    rules: Vec<CompiledValidationRule>,
+    total_estimated_cost: u64,
+    runtime_cost_budget: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<CompiledRuleSet>() <= 48);
+
+impl CompiledRuleSet {
+    /// Compiles all rules against `self_type`, enforcing both per-rule and per-CRD
+    /// (`DEFAULT_PER_CRD_COST_BUDGET`) static cost budgets and `optionalOldSelf` validity.
+    pub fn compile(
+        specs: &[ValidationRuleSpec],
+        self_type: &CelType,
+        config: &CompileConfig,
+        per_crd_budget: u64,
+        cache: &mut ProgramCache,
+    ) -> Result<Self, CelError> {
+        let mut compiled = Vec::with_capacity(specs.len());
+        let mut total_cost = 0u64;
+
+        for spec in specs {
+            let env =
+                CompileEnv::new(self_type.clone()).with_optional_old_self(spec.optional_old_self);
+            let prog = cache.get_or_compile(&spec.rule, &env, config)?;
+            if !matches!(prog.result_type(), CelType::Bool | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "x-kubernetes-validations rule must evaluate to bool",
+                ));
+            }
+            if spec.optional_old_self && !prog.uses_old_self() {
+                return Err(err_cold(
+                    CelErrorKind::InvalidArgument,
+                    "optionalOldSelf may not be set if oldSelf is not used in rule",
+                ));
+            }
+            total_cost = total_cost.saturating_add(prog.estimated_cost().max);
+
+            let msg_prog = if let Some(ref expr) = spec.message_expression {
+                let mp = cache.get_or_compile(expr, &env, config)?;
+                if !matches!(mp.result_type(), CelType::String { .. } | CelType::Dyn) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "messageExpression must evaluate to string",
+                    ));
+                }
+                total_cost = total_cost.saturating_add(mp.estimated_cost().max);
+                Some(mp)
+            } else {
+                None
+            };
+
+            if total_cost > per_crd_budget {
+                return Err(err_cost_budget(total_cost, per_crd_budget));
+            }
+
+            compiled.push(CompiledValidationRule {
+                program: prog,
+                message_program: msg_prog,
+                message: spec.message.clone(),
+                reason: spec.reason.clone(),
+                field_path: spec.field_path.clone(),
+            });
+        }
+
+        Ok(Self {
+            rules: compiled,
+            total_estimated_cost: total_cost,
+            runtime_cost_budget: config.runtime_cost_budget,
+        })
+    }
+
+    /// Compiles with default per-rule and per-CRD (`10_000_000`) budgets.
+    pub fn compile_default(
+        specs: &[ValidationRuleSpec],
+        self_type: &CelType,
+    ) -> Result<Self, CelError> {
+        let mut cache = ProgramCache::new();
+        Self::compile(
+            specs,
+            self_type,
+            &CompileConfig::default(),
+            DEFAULT_PER_CRD_COST_BUDGET,
+            &mut cache,
+        )
+    }
+
+    /// Overrides the shared per-resource runtime cost budget enforced across all rules.
+    #[must_use]
+    pub const fn with_runtime_cost_budget(mut self, budget: u64) -> Self {
+        self.runtime_cost_budget = budget;
+        self
+    }
+
+    /// Shared per-resource runtime cost budget across all rules in this set.
+    #[must_use]
+    pub const fn runtime_cost_budget(&self) -> u64 {
+        self.runtime_cost_budget
+    }
+
+    /// Compiled validation rules.
+    #[must_use]
+    pub fn rules(&self) -> &[CompiledValidationRule] {
+        &self.rules
+    }
+
+    /// Aggregate worst-case static cost across all rules in this set.
+    #[must_use]
+    pub const fn total_estimated_cost(&self) -> u64 {
+        self.total_estimated_cost
+    }
+
+    /// Evaluates all applicable rules against `self_val` and optional `old_self` under this
+    /// rule set's shared per-resource runtime cost budget, automatically skipping non-optional
+    /// transition rules on `CREATE` (`old_self.is_none()`).
+    pub fn validate(
+        &self,
+        self_val: ValueRef<'_>,
+        old_self: Option<ValueRef<'_>>,
+        scratch: &mut EvalScratch,
+    ) -> Vec<RuleFailure> {
+        self.validate_with_budget(self_val, old_self, self.runtime_cost_budget, scratch)
+            .0
+    }
+
+    /// Evaluates all applicable rules under an explicit shared `budget`, returning
+    /// `(failures, remaining_budget)`. If the shared budget is exhausted, subsequent rules are
+    /// skipped (matching upstream Kubernetes `apiextensions` CEL validation).
+    pub fn validate_with_budget(
+        &self,
+        self_val: ValueRef<'_>,
+        old_self: Option<ValueRef<'_>>,
+        budget: u64,
+        scratch: &mut EvalScratch,
+    ) -> (Vec<RuleFailure>, u64) {
+        let mut failures = Vec::new();
+        let mut remaining = budget;
+
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if old_self.is_none() && rule.program.should_skip_without_old_self() {
+                continue;
+            }
+            if remaining == 0 {
+                let err = err_cost_budget(budget, budget);
+                failures.push(failure_from_err(idx, rule, &err));
+                break;
+            }
+            let eff_budget = rule.program.runtime_cost_budget().min(remaining);
+            let mut tracker = CostTracker::new(eff_budget);
+            let res =
+                rule.program
+                    .eval_bool_with_tracker(self_val, old_self, &mut tracker, scratch);
+            remaining = remaining.saturating_sub(tracker.used());
+            match res {
+                Ok(true) => {}
+                Ok(false) => {
+                    match resolve_failure_message(rule, self_val, old_self, remaining, scratch) {
+                        Ok((msg, msg_used)) => {
+                            remaining = remaining.saturating_sub(msg_used);
+                            failures.push(RuleFailure {
+                                rule_index: idx,
+                                message: msg,
+                                reason: rule.reason.clone(),
+                                field_path: rule.field_path.clone(),
+                            });
+                        }
+                        Err((err, msg_used)) => {
+                            remaining = remaining.saturating_sub(msg_used);
+                            failures.push(failure_from_err(idx, rule, &err));
+                            if err.kind() == CelErrorKind::CostBudgetExceeded {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let exhausted = err.kind() == CelErrorKind::CostBudgetExceeded;
+                    failures.push(failure_from_err(idx, rule, &err));
+                    if exhausted {
+                        break;
+                    }
+                }
+            }
+        }
+        (failures, remaining)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn failure_from_err(
+    rule_index: usize,
+    rule: &CompiledValidationRule,
+    err: &CelError,
+) -> RuleFailure {
+    RuleFailure {
+        rule_index,
+        message: err.message().to_owned(),
+        reason: rule.reason.clone(),
+        field_path: rule.field_path.clone(),
+    }
+}
+
+fn resolve_failure_message(
+    rule: &CompiledValidationRule,
+    self_val: ValueRef<'_>,
+    old_self: Option<ValueRef<'_>>,
+    remaining_budget: u64,
+    scratch: &mut EvalScratch,
+) -> Result<(String, u64), (CelError, u64)> {
+    let mut msg_used = 0u64;
+    if let Some(ref mp) = rule.message_program {
+        let eff = mp.runtime_cost_budget().min(remaining_budget);
+        let ctx = EvalContext::new(self_val, old_self);
+        let mut tracker = CostTracker::new(eff);
+        match mp.eval_with_tracker(&ctx, &mut tracker, scratch) {
+            Ok(val) => {
+                msg_used = tracker.used();
+                if let Some(s) = val.as_str() {
+                    if !s.is_empty() {
+                        return Ok((s.to_owned(), msg_used));
+                    }
+                }
+            }
+            Err(err) => {
+                msg_used = tracker.used();
+                if err.kind() == CelErrorKind::CostBudgetExceeded {
+                    return Err((err, msg_used));
+                }
+            }
+        }
+    }
+    if let Some(ref static_msg) = rule.message {
+        return Ok((static_msg.clone(), msg_used));
+    }
+    Ok((format!("failed rule: {}", rule.program.source()), msg_used))
+}

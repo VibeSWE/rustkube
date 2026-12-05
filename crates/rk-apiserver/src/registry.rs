@@ -1,0 +1,592 @@
+//! Built-in Phase-1 resource registry (35 resources over 10 API groups).
+//!
+//! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
+//! everything the request pipeline needs that is not typed behaviour: scope,
+//! the upstream etcd storage prefix (`pkg/registry/**/storage`), served
+//! subresources, generation tracking, delete response shape, TTL and the
+//! supported field-selector labels.
+//!
+//! Typed behaviour (defaulting, strategy, validation, field extraction) lives
+//! on [`crate::kind::ApiKind`]; [`with_kind!`](crate::with_kind) maps a
+//! [`ResourceId`] to its concrete Rust type with one static `match` (no
+//! per-request `dyn` dispatch).
+
+/// `/status` subresource.
+pub const SUB_STATUS: u8 = 1;
+/// `/scale` subresource (`autoscaling/v1.Scale`).
+pub const SUB_SCALE: u8 = 1 << 1;
+/// `pods/binding`.
+pub const SUB_BINDING: u8 = 1 << 2;
+/// `pods/eviction`.
+pub const SUB_EVICTION: u8 = 1 << 3;
+/// `namespaces/finalize`.
+pub const SUB_FINALIZE: u8 = 1 << 4;
+
+/// Stable identifier of every registered resource (static dispatch key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum ResourceId {
+    Pods,
+    Services,
+    Endpoints,
+    ConfigMaps,
+    Secrets,
+    ServiceAccounts,
+    Namespaces,
+    Nodes,
+    PersistentVolumes,
+    PersistentVolumeClaims,
+    Events,
+    LimitRanges,
+    ResourceQuotas,
+    ReplicationControllers,
+    PodTemplates,
+    Deployments,
+    ReplicaSets,
+    DaemonSets,
+    StatefulSets,
+    ControllerRevisions,
+    Leases,
+    EndpointSlices,
+    EventsV1,
+    Roles,
+    RoleBindings,
+    ClusterRoles,
+    ClusterRoleBindings,
+    Ingresses,
+    NetworkPolicies,
+    IngressClasses,
+    IpAddresses,
+    ServiceCidrs,
+    PodDisruptionBudgets,
+    HorizontalPodAutoscalers,
+    PriorityClasses,
+}
+
+const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
+
+/// Static description of one served resource.
+#[derive(Debug)]
+pub struct ResourceDef {
+    /// Dispatch key.
+    pub id: ResourceId,
+    /// API group (`""` = legacy core).
+    pub group: &'static str,
+    /// API version.
+    pub version: &'static str,
+    /// Plural resource name.
+    pub resource: &'static str,
+    /// Singular resource name (discovery).
+    pub singular: &'static str,
+    /// Kind.
+    pub kind: &'static str,
+    /// List kind.
+    pub list_kind: &'static str,
+    /// Namespace-scoped.
+    pub namespaced: bool,
+    /// Storage key prefix including the trailing `/` (`/registry/pods/`).
+    pub prefix: &'static str,
+    /// Served subresources (`SUB_*` bits).
+    pub sub: u8,
+    /// `metadata.generation` is maintained by the strategy (1 on create,
+    /// `+1` on every spec change).
+    pub tracks_generation: bool,
+    /// DELETE answers with the deleted object instead of a `Status`.
+    pub return_deleted: bool,
+    /// PUT on a missing object creates it (`AllowCreateOnUpdate`).
+    pub create_on_update: bool,
+    /// PUT without `metadata.resourceVersion` overwrites the latest stored
+    /// state (`AllowUnconditionalUpdate`). `false` rejects it with `422`
+    /// `metadata.resourceVersion: must be specified for an update`
+    /// (`coordination/v1` `Lease`, `policy/v1` `PodDisruptionBudget`).
+    pub unconditional_update: bool,
+    /// Storage TTL in seconds (`0` = none; core `events` use 1h).
+    pub ttl_secs: u32,
+    /// Discovery short names.
+    pub short_names: &'static [&'static str],
+    /// Kind-specific field-selector labels (beyond `metadata.name` /
+    /// `metadata.namespace`).
+    pub field_labels: &'static [&'static str],
+}
+
+impl ResourceDef {
+    /// `apiVersion` string (`v1` or `group/version`).
+    #[must_use]
+    pub fn api_version(&self) -> &'static str {
+        // Every served group/version pair is enumerated so the string is `'static`.
+        match (self.group, self.version) {
+            ("", _) => "v1",
+            ("apps", _) => "apps/v1",
+            ("coordination.k8s.io", _) => "coordination.k8s.io/v1",
+            ("discovery.k8s.io", _) => "discovery.k8s.io/v1",
+            ("events.k8s.io", _) => "events.k8s.io/v1",
+            ("rbac.authorization.k8s.io", _) => "rbac.authorization.k8s.io/v1",
+            ("networking.k8s.io", _) => "networking.k8s.io/v1",
+            ("policy", _) => "policy/v1",
+            ("autoscaling", _) => "autoscaling/v1",
+            ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
+            _ => "",
+        }
+    }
+
+    /// Whether `sub` (`SUB_*`) is served.
+    #[must_use]
+    pub const fn has(&self, sub: u8) -> bool {
+        self.sub & sub != 0
+    }
+
+    /// Storage key of one object.
+    #[must_use]
+    pub fn key(&self, namespace: &str, name: &str) -> String {
+        let mut k = String::with_capacity(self.prefix.len() + namespace.len() + name.len() + 1);
+        k.push_str(self.prefix);
+        if self.namespaced {
+            k.push_str(namespace);
+            k.push('/');
+        }
+        k.push_str(name);
+        k
+    }
+
+    /// Storage prefix of a collection (`namespace = ""` lists every namespace).
+    #[must_use]
+    pub fn collection_prefix(&self, namespace: &str) -> String {
+        let mut k = String::with_capacity(self.prefix.len() + namespace.len() + 1);
+        k.push_str(self.prefix);
+        if self.namespaced && !namespace.is_empty() {
+            k.push_str(namespace);
+            k.push('/');
+        }
+        k
+    }
+
+    /// Whether `label` is a supported field-selector label.
+    #[must_use]
+    pub fn supports_field(&self, label: &str) -> bool {
+        matches!(label, "metadata.name" | "metadata.namespace")
+            || self.field_labels.contains(&label)
+    }
+}
+
+macro_rules! def {
+    (
+        $name:ident, $id:ident, $group:literal, $version:literal, $resource:literal,
+        $singular:literal, $kind:literal, $list:literal, ns = $ns:literal, prefix = $prefix:literal,
+        sub = $sub:expr, gen = $gen:literal, ret = $ret:literal, cou = $cou:literal,
+        uu = $uu:literal, ttl = $ttl:literal,
+        short = [$($short:literal),*], fields = [$($field:literal),*]
+    ) => {
+        #[doc = concat!("`", $group, "/", $version, "` `", $resource, "`.")]
+        pub static $name: ResourceDef = ResourceDef {
+            id: ResourceId::$id,
+            group: $group,
+            version: $version,
+            resource: $resource,
+            singular: $singular,
+            kind: $kind,
+            list_kind: $list,
+            namespaced: $ns,
+            prefix: $prefix,
+            sub: $sub,
+            tracks_generation: $gen,
+            return_deleted: $ret,
+            create_on_update: $cou,
+            unconditional_update: $uu,
+            ttl_secs: $ttl,
+            short_names: &[$($short),*],
+            field_labels: &[$($field),*],
+        };
+    };
+}
+
+// ---- core/v1 ---------------------------------------------------------------
+def!(PODS, Pods, "", "v1", "pods", "pod", "Pod", "PodList", ns = true, prefix = "/registry/pods/",
+    sub = SUB_STATUS | SUB_BINDING | SUB_EVICTION, gen = true, ret = true, cou = false, uu = true, ttl = 0,
+    short = ["po"], fields = ["spec.nodeName", "spec.restartPolicy", "spec.schedulerName",
+    "spec.serviceAccountName", "spec.hostNetwork", "status.phase", "status.podIP",
+    "status.nominatedNodeName"]);
+def!(SERVICES, Services, "", "v1", "services", "service", "Service", "ServiceList", ns = true,
+    prefix = "/registry/services/specs/", sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true,
+    ttl = 0, short = ["svc"], fields = ["spec.clusterIP", "spec.type"]);
+def!(ENDPOINTS, Endpoints, "", "v1", "endpoints", "endpoints", "Endpoints", "EndpointsList",
+    ns = true, prefix = "/registry/services/endpoints/", sub = 0, gen = false, ret = false,
+    cou = true, uu = true, ttl = 0, short = ["ep"], fields = []);
+def!(CONFIGMAPS, ConfigMaps, "", "v1", "configmaps", "configmap", "ConfigMap", "ConfigMapList",
+    ns = true, prefix = "/registry/configmaps/", sub = 0, gen = false, ret = false, cou = false, uu = true,
+    ttl = 0, short = ["cm"], fields = []);
+def!(SECRETS, Secrets, "", "v1", "secrets", "secret", "Secret", "SecretList", ns = true,
+    prefix = "/registry/secrets/", sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0,
+    short = [], fields = ["type"]);
+def!(SERVICEACCOUNTS, ServiceAccounts, "", "v1", "serviceaccounts", "serviceaccount",
+    "ServiceAccount", "ServiceAccountList", ns = true, prefix = "/registry/serviceaccounts/",
+    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["sa"], fields = []);
+def!(NAMESPACES, Namespaces, "", "v1", "namespaces", "namespace", "Namespace", "NamespaceList",
+    ns = false, prefix = "/registry/namespaces/", sub = SUB_STATUS | SUB_FINALIZE, gen = false,
+    ret = true, cou = false, uu = true, ttl = 0, short = ["ns"], fields = ["status.phase"]);
+def!(NODES, Nodes, "", "v1", "nodes", "node", "Node", "NodeList", ns = false,
+    prefix = "/registry/minions/", sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0,
+    short = ["no"], fields = ["spec.unschedulable"]);
+def!(PERSISTENTVOLUMES, PersistentVolumes, "", "v1", "persistentvolumes", "persistentvolume",
+    "PersistentVolume", "PersistentVolumeList", ns = false, prefix = "/registry/persistentvolumes/",
+    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["pv"], fields = []);
+def!(PERSISTENTVOLUMECLAIMS, PersistentVolumeClaims, "", "v1", "persistentvolumeclaims",
+    "persistentvolumeclaim", "PersistentVolumeClaim", "PersistentVolumeClaimList", ns = true,
+    prefix = "/registry/persistentvolumeclaims/", sub = SUB_STATUS, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = ["pvc"], fields = []);
+def!(EVENTS, Events, "", "v1", "events", "event", "Event", "EventList", ns = true,
+    prefix = "/registry/events/", sub = 0, gen = false, ret = false, cou = true, uu = true, ttl = 3600,
+    short = ["ev"], fields = ["involvedObject.kind", "involvedObject.namespace",
+    "involvedObject.name", "involvedObject.uid", "involvedObject.apiVersion",
+    "involvedObject.resourceVersion", "involvedObject.fieldPath", "reason",
+    "reportingComponent", "source", "type"]);
+def!(LIMITRANGES, LimitRanges, "", "v1", "limitranges", "limitrange", "LimitRange",
+    "LimitRangeList", ns = true, prefix = "/registry/limitranges/", sub = 0, gen = false,
+    ret = false, cou = false, uu = true, ttl = 0, short = ["limits"], fields = []);
+def!(RESOURCEQUOTAS, ResourceQuotas, "", "v1", "resourcequotas", "resourcequota",
+    "ResourceQuota", "ResourceQuotaList", ns = true, prefix = "/registry/resourcequotas/",
+    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["quota"],
+    fields = []);
+def!(REPLICATIONCONTROLLERS, ReplicationControllers, "", "v1", "replicationcontrollers",
+    "replicationcontroller", "ReplicationController", "ReplicationControllerList", ns = true,
+    prefix = "/registry/controllers/", sub = SUB_STATUS | SUB_SCALE, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = ["rc"], fields = ["status.replicas"]);
+def!(PODTEMPLATES, PodTemplates, "", "v1", "podtemplates", "podtemplate", "PodTemplate",
+    "PodTemplateList", ns = true, prefix = "/registry/podtemplates/", sub = 0, gen = false,
+    ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+
+// ---- apps/v1 ---------------------------------------------------------------
+def!(DEPLOYMENTS, Deployments, "apps", "v1", "deployments", "deployment", "Deployment",
+    "DeploymentList", ns = true, prefix = "/registry/deployments/", sub = SUB_STATUS | SUB_SCALE,
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["deploy"], fields = []);
+def!(REPLICASETS, ReplicaSets, "apps", "v1", "replicasets", "replicaset", "ReplicaSet",
+    "ReplicaSetList", ns = true, prefix = "/registry/replicasets/", sub = SUB_STATUS | SUB_SCALE,
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["rs"], fields = ["status.replicas"]);
+def!(DAEMONSETS, DaemonSets, "apps", "v1", "daemonsets", "daemonset", "DaemonSet",
+    "DaemonSetList", ns = true, prefix = "/registry/daemonsets/", sub = SUB_STATUS, gen = true,
+    ret = false, cou = false, uu = true, ttl = 0, short = ["ds"], fields = []);
+def!(STATEFULSETS, StatefulSets, "apps", "v1", "statefulsets", "statefulset", "StatefulSet",
+    "StatefulSetList", ns = true, prefix = "/registry/statefulsets/",
+    sub = SUB_STATUS | SUB_SCALE, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["sts"],
+    fields = []);
+def!(CONTROLLERREVISIONS, ControllerRevisions, "apps", "v1", "controllerrevisions",
+    "controllerrevision", "ControllerRevision", "ControllerRevisionList", ns = true,
+    prefix = "/registry/controllerrevisions/", sub = 0, gen = false, ret = false, cou = false, uu = true,
+    ttl = 0, short = [], fields = []);
+
+// ---- coordination.k8s.io / discovery.k8s.io / events.k8s.io -----------------
+def!(LEASES, Leases, "coordination.k8s.io", "v1", "leases", "lease", "Lease", "LeaseList",
+    ns = true, prefix = "/registry/leases/", sub = 0, gen = false, ret = false, cou = true, uu = false,
+    ttl = 0, short = [], fields = []);
+def!(ENDPOINTSLICES, EndpointSlices, "discovery.k8s.io", "v1", "endpointslices",
+    "endpointslice", "EndpointSlice", "EndpointSliceList", ns = true,
+    prefix = "/registry/endpointslices/", sub = 0, gen = true, ret = false, cou = false, uu = true, ttl = 0,
+    short = [], fields = []);
+def!(EVENTS_V1, EventsV1, "events.k8s.io", "v1", "events", "event", "Event", "EventList",
+    ns = true, prefix = "/registry/events.k8s.io/events/", sub = 0, gen = false, ret = false,
+    cou = true, uu = true, ttl = 3600, short = ["ev"], fields = []);
+
+// ---- rbac.authorization.k8s.io/v1 ------------------------------------------
+def!(ROLES, Roles, "rbac.authorization.k8s.io", "v1", "roles", "role", "Role", "RoleList",
+    ns = true, prefix = "/registry/roles/", sub = 0, gen = false, ret = false, cou = false, uu = true,
+    ttl = 0, short = [], fields = []);
+def!(ROLEBINDINGS, RoleBindings, "rbac.authorization.k8s.io", "v1", "rolebindings",
+    "rolebinding", "RoleBinding", "RoleBindingList", ns = true, prefix = "/registry/rolebindings/",
+    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(CLUSTERROLES, ClusterRoles, "rbac.authorization.k8s.io", "v1", "clusterroles",
+    "clusterrole", "ClusterRole", "ClusterRoleList", ns = false, prefix = "/registry/clusterroles/",
+    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(CLUSTERROLEBINDINGS, ClusterRoleBindings, "rbac.authorization.k8s.io", "v1",
+    "clusterrolebindings", "clusterrolebinding", "ClusterRoleBinding", "ClusterRoleBindingList",
+    ns = false, prefix = "/registry/clusterrolebindings/", sub = 0, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+
+// ---- networking.k8s.io/v1 ----------------------------------------------------
+def!(INGRESSES, Ingresses, "networking.k8s.io", "v1", "ingresses", "ingress", "Ingress",
+    "IngressList", ns = true, prefix = "/registry/ingress/", sub = SUB_STATUS, gen = true,
+    ret = false, cou = false, uu = true, ttl = 0, short = ["ing"], fields = []);
+def!(NETWORKPOLICIES, NetworkPolicies, "networking.k8s.io", "v1", "networkpolicies",
+    "networkpolicy", "NetworkPolicy", "NetworkPolicyList", ns = true,
+    prefix = "/registry/networkpolicies/", sub = 0, gen = true, ret = false, cou = false, uu = true, ttl = 0,
+    short = ["netpol"], fields = []);
+def!(INGRESSCLASSES, IngressClasses, "networking.k8s.io", "v1", "ingressclasses",
+    "ingressclass", "IngressClass", "IngressClassList", ns = false,
+    prefix = "/registry/ingressclasses/", sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0,
+    short = [], fields = []);
+def!(IPADDRESSES, IpAddresses, "networking.k8s.io", "v1", "ipaddresses", "ipaddress",
+    "IPAddress", "IPAddressList", ns = false, prefix = "/registry/ipaddresses/", sub = 0,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["ip"], fields = []);
+def!(SERVICECIDRS, ServiceCidrs, "networking.k8s.io", "v1", "servicecidrs", "servicecidr",
+    "ServiceCIDR", "ServiceCIDRList", ns = false, prefix = "/registry/servicecidrs/",
+    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+
+// ---- policy/v1 + autoscaling/v1 ---------------------------------------------
+def!(PODDISRUPTIONBUDGETS, PodDisruptionBudgets, "policy", "v1", "poddisruptionbudgets",
+    "poddisruptionbudget", "PodDisruptionBudget", "PodDisruptionBudgetList", ns = true,
+    prefix = "/registry/poddisruptionbudgets/", sub = SUB_STATUS, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = ["pdb"], fields = []);
+def!(HORIZONTALPODAUTOSCALERS, HorizontalPodAutoscalers, "autoscaling", "v1",
+    "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
+    "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
+    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+
+// ---- scheduling.k8s.io/v1 ----------------------------------------------------
+def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclasses",
+    "priorityclass", "PriorityClass", "PriorityClassList", ns = false,
+    prefix = "/registry/priorityclasses/", sub = 0, gen = false, ret = false, cou = false,
+    uu = true, ttl = 0, short = ["pc"], fields = []);
+
+/// Every registered resource in discovery order.
+pub static ALL: [&ResourceDef; 35] = [
+    &PODS,
+    &SERVICES,
+    &ENDPOINTS,
+    &CONFIGMAPS,
+    &SECRETS,
+    &SERVICEACCOUNTS,
+    &NAMESPACES,
+    &NODES,
+    &PERSISTENTVOLUMES,
+    &PERSISTENTVOLUMECLAIMS,
+    &EVENTS,
+    &LIMITRANGES,
+    &RESOURCEQUOTAS,
+    &REPLICATIONCONTROLLERS,
+    &PODTEMPLATES,
+    &DEPLOYMENTS,
+    &REPLICASETS,
+    &DAEMONSETS,
+    &STATEFULSETS,
+    &CONTROLLERREVISIONS,
+    &LEASES,
+    &ENDPOINTSLICES,
+    &EVENTS_V1,
+    &ROLES,
+    &ROLEBINDINGS,
+    &CLUSTERROLES,
+    &CLUSTERROLEBINDINGS,
+    &INGRESSES,
+    &NETWORKPOLICIES,
+    &INGRESSCLASSES,
+    &IPADDRESSES,
+    &SERVICECIDRS,
+    &PODDISRUPTIONBUDGETS,
+    &HORIZONTALPODAUTOSCALERS,
+    &PRIORITYCLASSES,
+];
+
+/// Served API groups (preferred version first), in discovery order.
+pub static GROUPS: [(&str, &str); 10] = [
+    ("apps", "v1"),
+    ("events.k8s.io", "v1"),
+    ("autoscaling", "v1"),
+    ("policy", "v1"),
+    ("rbac.authorization.k8s.io", "v1"),
+    ("networking.k8s.io", "v1"),
+    ("coordination.k8s.io", "v1"),
+    ("discovery.k8s.io", "v1"),
+    ("scheduling.k8s.io", "v1"),
+    ("", "v1"),
+];
+
+/// Looks up `group/version/resource`.
+#[must_use]
+pub fn lookup(group: &str, version: &str, resource: &str) -> Option<&'static ResourceDef> {
+    ALL.iter()
+        .copied()
+        .find(|d| d.resource == resource && d.group == group && d.version == version)
+}
+
+/// Every resource served under `group/version`.
+pub fn in_group_version<'a>(
+    group: &'a str,
+    version: &'a str,
+) -> impl Iterator<Item = &'static ResourceDef> + 'a {
+    ALL.iter()
+        .copied()
+        .filter(move |d| d.group == group && d.version == version)
+}
+
+/// Statically dispatches on a [`ResourceId`], binding the concrete
+/// [`ApiKind`](crate::kind::ApiKind) type to `$K` inside `$body`.
+///
+/// ```ignore
+/// with_kind!(def.id, |K| pipeline.get::<K>(ns, name).await)
+/// ```
+#[macro_export]
+macro_rules! with_kind {
+    ($id:expr, |$K:ident| $body:expr) => {{
+        use $crate::registry::ResourceId as __Rid;
+        match $id {
+            __Rid::Pods => {
+                type $K = $crate::kind::types::Pod;
+                $body
+            }
+            __Rid::Services => {
+                type $K = $crate::kind::types::Service;
+                $body
+            }
+            __Rid::Endpoints => {
+                type $K = $crate::kind::types::Endpoints;
+                $body
+            }
+            __Rid::ConfigMaps => {
+                type $K = $crate::kind::types::ConfigMap;
+                $body
+            }
+            __Rid::Secrets => {
+                type $K = $crate::kind::types::Secret;
+                $body
+            }
+            __Rid::ServiceAccounts => {
+                type $K = $crate::kind::types::ServiceAccount;
+                $body
+            }
+            __Rid::Namespaces => {
+                type $K = $crate::kind::types::Namespace;
+                $body
+            }
+            __Rid::Nodes => {
+                type $K = $crate::kind::types::Node;
+                $body
+            }
+            __Rid::PersistentVolumes => {
+                type $K = $crate::kind::types::PersistentVolume;
+                $body
+            }
+            __Rid::PersistentVolumeClaims => {
+                type $K = $crate::kind::types::PersistentVolumeClaim;
+                $body
+            }
+            __Rid::Events => {
+                type $K = $crate::kind::types::Event;
+                $body
+            }
+            __Rid::LimitRanges => {
+                type $K = $crate::kind::types::LimitRange;
+                $body
+            }
+            __Rid::ResourceQuotas => {
+                type $K = $crate::kind::types::ResourceQuota;
+                $body
+            }
+            __Rid::ReplicationControllers => {
+                type $K = $crate::kind::types::ReplicationController;
+                $body
+            }
+            __Rid::PodTemplates => {
+                type $K = $crate::kind::types::PodTemplate;
+                $body
+            }
+            __Rid::Deployments => {
+                type $K = $crate::kind::types::Deployment;
+                $body
+            }
+            __Rid::ReplicaSets => {
+                type $K = $crate::kind::types::ReplicaSet;
+                $body
+            }
+            __Rid::DaemonSets => {
+                type $K = $crate::kind::types::DaemonSet;
+                $body
+            }
+            __Rid::StatefulSets => {
+                type $K = $crate::kind::types::StatefulSet;
+                $body
+            }
+            __Rid::ControllerRevisions => {
+                type $K = $crate::kind::types::ControllerRevision;
+                $body
+            }
+            __Rid::Leases => {
+                type $K = $crate::kind::types::Lease;
+                $body
+            }
+            __Rid::EndpointSlices => {
+                type $K = $crate::kind::types::EndpointSlice;
+                $body
+            }
+            __Rid::EventsV1 => {
+                type $K = $crate::kind::types::EventV1;
+                $body
+            }
+            __Rid::Roles => {
+                type $K = $crate::kind::types::Role;
+                $body
+            }
+            __Rid::RoleBindings => {
+                type $K = $crate::kind::types::RoleBinding;
+                $body
+            }
+            __Rid::ClusterRoles => {
+                type $K = $crate::kind::types::ClusterRole;
+                $body
+            }
+            __Rid::ClusterRoleBindings => {
+                type $K = $crate::kind::types::ClusterRoleBinding;
+                $body
+            }
+            __Rid::Ingresses => {
+                type $K = $crate::kind::types::Ingress;
+                $body
+            }
+            __Rid::NetworkPolicies => {
+                type $K = $crate::kind::types::NetworkPolicy;
+                $body
+            }
+            __Rid::IngressClasses => {
+                type $K = $crate::kind::types::IngressClass;
+                $body
+            }
+            __Rid::IpAddresses => {
+                type $K = $crate::kind::types::IPAddress;
+                $body
+            }
+            __Rid::ServiceCidrs => {
+                type $K = $crate::kind::types::ServiceCIDR;
+                $body
+            }
+            __Rid::PodDisruptionBudgets => {
+                type $K = $crate::kind::types::PodDisruptionBudget;
+                $body
+            }
+            __Rid::HorizontalPodAutoscalers => {
+                type $K = $crate::kind::types::HorizontalPodAutoscaler;
+                $body
+            }
+            __Rid::PriorityClasses => {
+                type $K = $crate::kind::types::PriorityClass;
+                $body
+            }
+        }
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_is_consistent() {
+        let mut seen = std::collections::BTreeSet::new();
+        for d in ALL {
+            assert!(
+                seen.insert((d.group, d.version, d.resource)),
+                "dup {}",
+                d.resource
+            );
+            assert!(d.prefix.starts_with("/registry/") && d.prefix.ends_with('/'));
+            assert!(!d.api_version().is_empty(), "{}", d.resource);
+            assert_eq!(
+                lookup(d.group, d.version, d.resource).map(|x| x.id),
+                Some(d.id)
+            );
+            assert!(GROUPS.iter().any(|(g, v)| *g == d.group && *v == d.version));
+        }
+        assert_eq!(PODS.key("ns", "p"), "/registry/pods/ns/p");
+        assert_eq!(NODES.key("", "n1"), "/registry/minions/n1");
+        assert_eq!(PODS.collection_prefix(""), "/registry/pods/");
+        assert_eq!(PODS.collection_prefix("a"), "/registry/pods/a/");
+        assert!(PODS.supports_field("spec.nodeName") && !PODS.supports_field("spec.bogus"));
+        assert!(lookup("", "v1", "bogus").is_none());
+    }
+}

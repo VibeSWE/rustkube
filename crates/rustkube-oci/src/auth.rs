@@ -140,6 +140,82 @@ impl RegistryCredentials {
     }
 }
 
+/// Which credential store supplied the credential a registry request
+/// authenticated with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CredentialSource {
+    /// Node-wide credentials ([`crate::RegistryConfig::auth`]).
+    Node,
+    /// Pod `imagePullSecrets` ([`crate::RegistryConfig::pod_auth`]).
+    PodSecret,
+}
+
+/// The authentication that **actually** satisfied a registry pull, as
+/// observed on the wire by [`crate::RegistryClient`] (never recomputed from
+/// the configured Secrets): which single credential — if any — the registry
+/// required across **every** request of the pull (manifests, config blob and
+/// every layer blob; blobs served from the local cache are re-verified
+/// against the registry before a pull is reported anonymous).
+///
+/// Ordering for aggregation: pod Secret > node credential > anonymous
+/// ([`PullAuthOutcome::strongest`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PullAuthOutcome {
+    /// The registry served the content without any credential being sent
+    /// (no challenge, or an anonymous Bearer token).
+    Anonymous,
+    /// A node-wide credential (fingerprint
+    /// [`RegistryCredentials::cache_fingerprint`]) authenticated the pull.
+    NodeAuth(Digest),
+    /// A pod `imagePullSecrets` credential (fingerprint) authenticated the pull.
+    PodSecret(Digest),
+}
+
+impl PullAuthOutcome {
+    /// Builds the outcome for a credential selected from `source`
+    /// (`None` = anonymous).
+    #[must_use]
+    pub fn from_selected(selected: Option<(&RegistryCredentials, CredentialSource)>) -> Self {
+        match selected {
+            None => Self::Anonymous,
+            Some((c, CredentialSource::Node)) => Self::NodeAuth(c.cache_fingerprint()),
+            Some((c, CredentialSource::PodSecret)) => Self::PodSecret(c.cache_fingerprint()),
+        }
+    }
+
+    /// `true` when no credential was sent.
+    #[must_use]
+    pub const fn is_anonymous(&self) -> bool {
+        matches!(self, Self::Anonymous)
+    }
+
+    /// Strength of the credential the registry required:
+    /// [`Self::PodSecret`] (`2`) > [`Self::NodeAuth`] (`1`) >
+    /// [`Self::Anonymous`] (`0`).
+    #[must_use]
+    pub const fn rank(&self) -> u8 {
+        match self {
+            Self::Anonymous => 0,
+            Self::NodeAuth(_) => 1,
+            Self::PodSecret(_) => 2,
+        }
+    }
+
+    /// Aggregates two request outcomes of one pull (manifests, config and
+    /// every layer blob): the image is only as public as its most
+    /// restricted request, so the stronger credential wins
+    /// ([`Self::rank`]: pod Secret > node credential > anonymous); on a
+    /// tie the later outcome wins.
+    #[must_use]
+    pub const fn strongest(self, later: Self) -> Self {
+        if later.rank() >= self.rank() {
+            later
+        } else {
+            self
+        }
+    }
+}
+
 /// Collection of per-registry and path-scoped credentials loaded from Kubernetes
 /// `imagePullSecrets` (`.dockerconfigjson`, `~/.docker/config.json`, or legacy `.dockercfg`).
 #[derive(Clone, Debug, Default)]
@@ -254,6 +330,19 @@ impl AuthStore {
         registry: &str,
         repository: &str,
     ) -> Option<&RegistryCredentials> {
+        self.get_for_repository_scoped(registry, repository)
+            .map(|(_, creds)| creds)
+    }
+
+    /// Like [`Self::get_for_repository`], but also returns the byte length
+    /// of the matched normalized scope key, so lookups across two stores
+    /// (node vs. pod credentials) can pick the **most specific** scope.
+    #[must_use]
+    pub fn get_for_repository_scoped(
+        &self,
+        registry: &str,
+        repository: &str,
+    ) -> Option<(usize, &RegistryCredentials)> {
         let norm_reg = normalize_auth_registry_key(registry)?;
         let repo_clean = repository.trim().trim_matches('/');
 
@@ -265,7 +354,7 @@ impl AuthStore {
 
             loop {
                 if let Some(creds) = self.entries.get(&candidate) {
-                    return Some(creds);
+                    return Some((candidate.len(), creds));
                 }
                 let Some(last_slash) = candidate.rfind('/') else {
                     break;
@@ -277,7 +366,9 @@ impl AuthStore {
             }
         }
 
-        self.entries.get(&norm_reg)
+        self.entries
+            .get(&norm_reg)
+            .map(|creds| (norm_reg.len(), creds))
     }
 
     /// Number of stored registry credential entries.

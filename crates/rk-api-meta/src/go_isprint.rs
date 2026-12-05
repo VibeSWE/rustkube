@@ -134,7 +134,7 @@ const IS_NOT_PRINT32: &[u16] = &[
 
 /// Go `strconv.IsPrint(r)`.
 #[must_use]
-pub(crate) fn is_print(r: char) -> bool {
+pub fn is_print(r: char) -> bool {
     let r = r as u32;
     if r <= 0xff {
         return (0x20..=0x7e).contains(&r) || ((0xa1..=0xff).contains(&r) && r != 0xad);

@@ -1,0 +1,349 @@
+//! Two-phase compiled-in admission chain ([`AdmissionChain`], [`AdmissionConfig`],
+//! [`BuiltinPlugin`], [`AdmissionOutcome`]).
+//!
+//! Execution order and phase placement match upstream Kubernetes v1.37.3
+//! `pkg/kubeapiserver/options/plugins.go`:
+//! * **Phase 1 — Mutating (`admit_mutate`):**
+//!   1. `BuiltinDefaulting` (`rk-api-core` / `rk-api-apps` / `rk-api-authentication` defaults)
+//!   2. `NamespaceLifecycle` (existence / terminating / immortal namespace check)
+//!   3. `LimitRanger` (apply container defaults and `kubernetes.io/limit-ranger` annotation)
+//!   4. `ServiceAccount` (default SA, copy `imagePullSecrets`, mount projected token, validate)
+//!   5. `NodeRestriction` (restrict `system:node:<name>` callers right after `ServiceAccount`)
+//!   6. `TaintNodesByCondition` (add `not-ready:NoSchedule` taint to new Nodes)
+//!   7. `Priority` (resolve `priorityClassName` / default class on Create; preserve on Update)
+//!   8. `DefaultTolerationSeconds` (inject 300s `not-ready` / `unreachable` tolerations)
+//!   9. `StorageObjectInUseProtection` (opt-in: `kubernetes.io/pvc-protection` /
+//!      `kubernetes.io/pv-protection` finalizers on PVC / PV Create)
+//! * **Phase 2 — Validating (`admit_validate`):**
+//!   1. `LimitRanger` (enforce `Container`, `Pod`, and `PersistentVolumeClaim` bounds)
+//!   2. `ServiceAccount` (validate mirror pods, SA existence, mountable secrets, ephemeral containers)
+//!   3. `Priority` (enforce unique `globalDefault` on `PriorityClass` Create/Update)
+
+use core::fmt;
+
+use crate::defaults;
+use crate::error::AdmissionError;
+use crate::lookup::ClusterStateLookup;
+use crate::object::{AdmissionAttributes, AdmissionObject};
+use crate::plugins::{
+    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
+    service_account, storage_object_in_use_protection, taint_nodes_by_condition,
+};
+
+/// Identifiers for every built-in admission plugin and hook.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum BuiltinPlugin {
+    /// Built-in object defaulting (`rk-api-core` / `rk-api-apps` / `rk-api-authentication`).
+    BuiltinDefaulting = 0,
+    /// `NamespaceLifecycle` (missing/terminating namespace + immortal namespace delete guard).
+    NamespaceLifecycle = 1,
+    /// `LimitRanger` (namespace `LimitRange` defaults and min/max/ratio enforcement).
+    LimitRanger = 2,
+    /// `ServiceAccount` (default SA, `imagePullSecrets`, projected token volume mount).
+    ServiceAccount = 3,
+    /// `TaintNodesByCondition` (`node.kubernetes.io/not-ready:NoSchedule` on new Nodes).
+    TaintNodesByCondition = 4,
+    /// `Priority` (`priorityClassName` / default class resolution and `PriorityClass` validation).
+    Priority = 5,
+    /// `DefaultTolerationSeconds` (`not-ready` / `unreachable` `NoExecute` tolerations).
+    DefaultTolerationSeconds = 6,
+    /// `NodeRestriction` (`system:node:<name>` node/label/taint/pod/token/lease/PVC isolation).
+    NodeRestriction = 7,
+    /// `StorageObjectInUseProtection` (PVC / PV protection finalizers on Create).
+    /// Opt-in: not part of [`AdmissionConfig::all`].
+    StorageObjectInUseProtection = 8,
+}
+
+const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
+
+impl BuiltinPlugin {
+    /// Canonical upstream Kubernetes plugin name.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuiltinDefaulting => defaults::PLUGIN_NAME,
+            Self::NamespaceLifecycle => namespace_lifecycle::PLUGIN_NAME,
+            Self::LimitRanger => limit_ranger::PLUGIN_NAME,
+            Self::ServiceAccount => service_account::PLUGIN_NAME,
+            Self::TaintNodesByCondition => taint_nodes_by_condition::PLUGIN_NAME,
+            Self::Priority => priority::PLUGIN_NAME,
+            Self::DefaultTolerationSeconds => default_toleration_seconds::PLUGIN_NAME,
+            Self::NodeRestriction => node_restriction::PLUGIN_NAME,
+            Self::StorageObjectInUseProtection => storage_object_in_use_protection::PLUGIN_NAME,
+        }
+    }
+
+    #[inline]
+    const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+}
+
+impl fmt::Display for BuiltinPlugin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Configuration for [`AdmissionChain`] (zero heap allocations, `Copy`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AdmissionConfig {
+    /// Bitmask of enabled [`BuiltinPlugin`]s (the 8 Phase-1 plugins by
+    /// default; opt-in plugins start disabled).
+    enabled_mask: u16,
+    /// Global `ServiceAccount.LimitSecretReferences` override (default `false`;
+    /// individual SAs may still opt in via `kubernetes.io/enforce-mountable-secrets: "true"`).
+    pub limit_secret_references: bool,
+    /// Default `tolerationSeconds` for `node.kubernetes.io/not-ready:NoExecute` (`300`).
+    pub default_not_ready_toleration_seconds: i64,
+    /// Default `tolerationSeconds` for `node.kubernetes.io/unreachable:NoExecute` (`300`).
+    pub default_unreachable_toleration_seconds: i64,
+    /// Default `expirationSeconds` for projected `ServiceAccount` tokens (`3607`).
+    pub token_expiration_seconds: i64,
+}
+
+const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
+
+/// The 8 Phase-1 plugins [`AdmissionConfig::all`] enables.
+const PHASE1_MASK: u16 = 0x00FF;
+
+impl Default for AdmissionConfig {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl AdmissionConfig {
+    /// Configuration with all Phase-1 built-in plugins enabled and upstream
+    /// defaults (opt-in plugins such as
+    /// [`BuiltinPlugin::StorageObjectInUseProtection`] stay disabled).
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            enabled_mask: PHASE1_MASK,
+            limit_secret_references: false,
+            default_not_ready_toleration_seconds:
+                default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
+            default_unreachable_toleration_seconds:
+                default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
+            token_expiration_seconds: service_account::DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        }
+    }
+
+    /// Configuration with no plugins enabled (start here to opt in selectively).
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            enabled_mask: 0,
+            limit_secret_references: false,
+            default_not_ready_toleration_seconds:
+                default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
+            default_unreachable_toleration_seconds:
+                default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
+            token_expiration_seconds: service_account::DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        }
+    }
+
+    /// Configuration enabling only a single [`BuiltinPlugin`].
+    #[must_use]
+    pub const fn only(plugin: BuiltinPlugin) -> Self {
+        Self::none().with_plugin(plugin, true)
+    }
+
+    /// Enables or disables `plugin`.
+    #[must_use]
+    pub const fn with_plugin(mut self, plugin: BuiltinPlugin, enabled: bool) -> Self {
+        if enabled {
+            self.enabled_mask |= plugin.bit();
+        } else {
+            self.enabled_mask &= !plugin.bit();
+        }
+        self
+    }
+
+    /// Returns `true` if `plugin` is enabled in this configuration.
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(self, plugin: BuiltinPlugin) -> bool {
+        (self.enabled_mask & plugin.bit()) != 0
+    }
+
+    /// Enables or disables global `ServiceAccount` mountable-secrets enforcement.
+    #[must_use]
+    pub const fn with_limit_secret_references(mut self, limit: bool) -> Self {
+        self.limit_secret_references = limit;
+        self
+    }
+
+    /// Overrides the default `not-ready` and `unreachable` toleration durations.
+    #[must_use]
+    pub const fn with_default_toleration_seconds(
+        mut self,
+        not_ready_seconds: i64,
+        unreachable_seconds: i64,
+    ) -> Self {
+        self.default_not_ready_toleration_seconds = not_ready_seconds;
+        self.default_unreachable_toleration_seconds = unreachable_seconds;
+        self
+    }
+
+    /// Overrides the projected ServiceAccount token `expirationSeconds`.
+    #[must_use]
+    pub const fn with_token_expiration_seconds(mut self, seconds: i64) -> Self {
+        self.token_expiration_seconds = seconds;
+        self
+    }
+}
+
+/// Result metadata returned by a successful admission phase or full chain run.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AdmissionOutcome {
+    /// Non-fatal Kubernetes `Warning` headers accumulated during admission.
+    pub warnings: Vec<String>,
+}
+
+/// Compiled-in, zero-async, static-dispatch Kubernetes admission chain.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct AdmissionChain {
+    config: AdmissionConfig,
+}
+
+const _: () = assert!(core::mem::size_of::<AdmissionChain>() <= 32);
+
+impl AdmissionChain {
+    /// Creates an [`AdmissionChain`] with all Phase-1 built-in plugins enabled.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            config: AdmissionConfig::all(),
+        }
+    }
+
+    /// Creates an [`AdmissionChain`] with an explicit [`AdmissionConfig`].
+    #[must_use]
+    pub const fn with_config(config: AdmissionConfig) -> Self {
+        Self { config }
+    }
+
+    /// Returns the active [`AdmissionConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> AdmissionConfig {
+        self.config
+    }
+
+    /// Executes **Phase 1 (Mutating)** in exact upstream Kubernetes v1.37.3 order.
+    ///
+    /// Idempotent across all built-in plugins: running `admit_mutate` twice on
+    /// the same object yields an equal object.
+    pub fn admit_mutate(
+        &self,
+        attrs: &AdmissionAttributes,
+        obj: &mut AdmissionObject,
+        old_obj: Option<&AdmissionObject>,
+        state: &dyn ClusterStateLookup,
+    ) -> Result<AdmissionOutcome, AdmissionError> {
+        let attrs = attrs.with_canonical_subresource();
+        let attrs = attrs.as_ref();
+        let outcome = AdmissionOutcome::default();
+
+        if self.config.is_enabled(BuiltinPlugin::BuiltinDefaulting) {
+            defaults::apply_object_defaults(attrs, obj);
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::NamespaceLifecycle) {
+            namespace_lifecycle::check(attrs, obj, state)?;
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::LimitRanger) {
+            limit_ranger::mutate(attrs, obj, old_obj, state);
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::ServiceAccount) {
+            service_account::mutate(
+                attrs,
+                obj,
+                state,
+                self.config.token_expiration_seconds,
+                self.config.limit_secret_references,
+            )?;
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::NodeRestriction) {
+            node_restriction::admit(attrs, obj, old_obj, state)?;
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::TaintNodesByCondition) {
+            taint_nodes_by_condition::mutate(attrs, obj);
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::Priority) {
+            priority::mutate(attrs, obj, old_obj, state)?;
+        }
+
+        if self
+            .config
+            .is_enabled(BuiltinPlugin::DefaultTolerationSeconds)
+        {
+            default_toleration_seconds::mutate(
+                attrs,
+                obj,
+                self.config.default_not_ready_toleration_seconds,
+                self.config.default_unreachable_toleration_seconds,
+            );
+        }
+
+        if self
+            .config
+            .is_enabled(BuiltinPlugin::StorageObjectInUseProtection)
+        {
+            storage_object_in_use_protection::mutate(attrs, obj);
+        }
+
+        Ok(outcome)
+    }
+
+    /// Executes **Phase 2 (Validating)** in exact upstream Kubernetes v1.37.3 order.
+    pub fn admit_validate(
+        &self,
+        attrs: &AdmissionAttributes,
+        obj: &AdmissionObject,
+        old_obj: Option<&AdmissionObject>,
+        state: &dyn ClusterStateLookup,
+    ) -> Result<AdmissionOutcome, AdmissionError> {
+        let attrs = attrs.with_canonical_subresource();
+        let attrs = attrs.as_ref();
+        let outcome = AdmissionOutcome::default();
+
+        if self.config.is_enabled(BuiltinPlugin::LimitRanger) {
+            limit_ranger::validate(attrs, obj, old_obj, state)?;
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::ServiceAccount) {
+            service_account::validate(attrs, obj, state, self.config.limit_secret_references)?;
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::Priority) {
+            priority::validate(attrs, obj, state)?;
+        }
+
+        Ok(outcome)
+    }
+
+    /// Executes the full two-phase admission chain: **Phase 1 (Mutating)**
+    /// followed by **Phase 2 (Validating)**.
+    pub fn admit(
+        &self,
+        attrs: &AdmissionAttributes,
+        obj: &mut AdmissionObject,
+        old_obj: Option<&AdmissionObject>,
+        state: &dyn ClusterStateLookup,
+    ) -> Result<AdmissionOutcome, AdmissionError> {
+        let mut out = self.admit_mutate(attrs, obj, old_obj, state)?;
+        let val = self.admit_validate(attrs, obj, old_obj, state)?;
+        out.warnings.extend(val.warnings);
+        Ok(out)
+    }
+}

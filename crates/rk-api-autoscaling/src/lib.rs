@@ -37,12 +37,28 @@ pub use generated::autoscaling_v1::{
     HorizontalPodAutoscalerSpec, HorizontalPodAutoscalerStatus, Scale, ScaleSpec, ScaleStatus,
 };
 pub use generated::autoscaling_v1::{GROUP, VERSION};
+pub use generated::autoscaling_v2;
 
-/// `apiVersion` of every kind in this crate (`autoscaling/v1`).
+/// `apiVersion` of `autoscaling/v1` kinds.
 pub const API_VERSION: &str = "autoscaling/v1";
+
+/// `apiVersion` of `autoscaling/v2` kinds.
+pub const API_VERSION_V2: &str = "autoscaling/v2";
 
 rk_api_meta::impl_kinds! {
     api_version: API_VERSION;
     table: autoscaling_v1;
     HorizontalPodAutoscaler => "horizontalpodautoscalers", namespaced, list HorizontalPodAutoscalerList;
+}
+
+mod kinds_v2 {
+    #[cfg(test)]
+    use crate::autoscaling_v2;
+    use crate::autoscaling_v2::{HorizontalPodAutoscaler, HorizontalPodAutoscalerList};
+
+    rk_api_meta::impl_kinds! {
+        api_version: crate::API_VERSION_V2;
+        table: autoscaling_v2;
+        HorizontalPodAutoscaler => "horizontalpodautoscalers", namespaced, list HorizontalPodAutoscalerList;
+    }
 }

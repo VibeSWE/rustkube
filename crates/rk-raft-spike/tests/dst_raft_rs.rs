@@ -9,7 +9,12 @@
 //!   and full power-loss crash + CRC32C recovery.
 
 #![cfg(feature = "raft-rs-engine")]
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::let_underscore_must_use,
+    clippy::map_err_ignore
+)]
 
 use std::collections::{BTreeMap, VecDeque};
 

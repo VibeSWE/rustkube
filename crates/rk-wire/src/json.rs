@@ -1,0 +1,2310 @@
+//! Descriptor-driven JSON codec for every generated [`Message`]
+//! (`encoding/json` + `sigs.k8s.io/json` semantics, zero `serde_json`).
+//!
+//! **Encoding** ([`encode_json`]) walks the typed struct through the
+//! generated `visit_field` accessors and the `FIELDS` table: declaration
+//! order, Go `omitempty` (drops `false` / `0` / `""` / nil pointers / empty
+//! slices and maps, never structs) and `omitzero`, flattened inline structs,
+//! sorted map keys, standard padded base64 for `[]byte`, Go float formatting,
+//! HTML-safe string escaping and the well-known codecs of `rk-api-meta`. It
+//! appends straight into the caller's buffer: encoding into a warmed
+//! [`crate::ScratchBuf`] performs zero heap allocations. [`encode_json_pretty`]
+//! applies Go's `json.Indent(dst, src, "", "  ")` (what `MarshalIndent` does).
+//!
+//! **Decoding** ([`decode_json`]) is a single pass over the input driven by
+//! the target type: case-sensitive keys, `null` leaves values untouched (and
+//! resets pointers, slices and maps), integers must be integer literals in
+//! range, unknown values are skipped by an iterative scanner, nesting is
+//! bounded by [`DecodeOptions::max_depth`], input size by
+//! [`DecodeOptions::max_len`], and materialised array items, map entries and
+//! nested objects by the same [`DecodeOptions::max_elements`] /
+//! [`DecodeOptions::max_decoded_bytes`] budgets as the protobuf reader (so
+//! `{"items":[{},{},...]}` cannot amplify a small body into gigabytes of
+//! `T::default()`). Unknown and duplicate fields are reported per
+//! [`FieldValidation`] exactly like the apiserver: `unknown field
+//! "spec.bogus"` / `duplicate field "metadata.name"` warnings, or one
+//! `strict decoding error: ...` failure under `Strict`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::mem;
+
+use rk_api_meta::schema::{
+    FieldDesc, FieldVisitor, FieldVisitorMut, INLINE, Kind, MSG_JSON_SCHEMA_OR_ARRAY,
+    MSG_JSON_SCHEMA_OR_BOOL, MSG_JSON_SCHEMA_OR_STRING_ARRAY, MSG_JSON_UNION_MASK, Message, MsgId,
+    OMIT_EMPTY, OMIT_ZERO, Schema, Shape, Value, ValueVisitor, ValueVisitorMut, WellKnown,
+};
+use rk_api_meta::{
+    WellKnownMut, WellKnownRef, decode_json_string, write_json_float, write_json_string,
+};
+
+use crate::error::{WireError, WireErrorKind, err, err_at, err_limit};
+use crate::scratch::ScratchBuf;
+use crate::url::FieldValidation;
+
+/// Default nesting limit for decoding (objects + arrays, raw payloads included).
+pub const DEFAULT_MAX_DEPTH: u16 = 256;
+/// Hard ceiling for [`DecodeOptions::max_depth`].
+pub const MAX_DEPTH_LIMIT: u16 = 1024;
+/// Default body limit: the apiserver's 3 MiB `MaxRequestBodyBytes`.
+pub const DEFAULT_MAX_BODY: usize = 3 * 1024 * 1024;
+/// Maximum retained unknown / duplicate field diagnostics per decode
+/// (`sigs.k8s.io/json` `kubernetes_patch.go:89` `saveStrictError`).
+pub const MAX_FIELD_DIAGNOSTICS: usize = 100;
+/// Default decoded-element budget, JSON and protobuf
+/// ([`DecodeOptions::max_elements`]).
+pub const DEFAULT_MAX_ELEMENTS: u32 = 1 << 20;
+/// Default decoded-memory budget (JSON and protobuf)
+/// ([`DecodeOptions::max_decoded_bytes`]): 256 MiB.
+pub const DEFAULT_MAX_DECODED_BYTES: u32 = 256 * 1024 * 1024;
+
+/// Decoder limits and field-validation directive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Unknown / duplicate field handling.
+    pub validation: FieldValidation,
+    /// Maximum nesting depth (clamped to [`MAX_DEPTH_LIMIT`]).
+    pub max_depth: u16,
+    /// Maximum input length in bytes.
+    pub max_len: usize,
+    /// Amplification budget (JSON and protobuf): the maximum number of
+    /// repeated elements (JSON array items, numeric `[]byte` items included;
+    /// protobuf packed, unpacked and wrapped elements) plus map entries plus
+    /// nested objects / messages (JSON and protobuf alike) one decode may
+    /// materialise. An empty repeated message costs two input
+    /// bytes (`{}` / a zero-length field) but a whole `T::default()` in
+    /// memory, so `max_len` alone does not bound memory.
+    pub max_elements: u32,
+    /// Amplification budget (JSON and protobuf): the maximum in-memory bytes
+    /// the decoded repeated elements, map entries, boxed nested messages
+    /// (`Option<Box<T>>`), and raw well-known payloads (`wk::Json`,
+    /// `RawExtension`, `FieldsV1`, `Any`) may claim (`size_of::<T>()` per
+    /// element / box; `size_of::<T>() + size_of::<String>()` plus the entry's
+    /// key / wire length per map entry; payload byte length for raw values).
+    /// Inline nested objects live in their parent and claim no extra bytes.
+    pub max_decoded_bytes: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<DecodeOptions>() <= 24);
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            validation: FieldValidation::Warn,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_len: DEFAULT_MAX_BODY,
+            max_elements: DEFAULT_MAX_ELEMENTS,
+            max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
+        }
+    }
+}
+
+impl DecodeOptions {
+    /// Default limits with the given directive.
+    #[must_use]
+    pub fn with_validation(validation: FieldValidation) -> Self {
+        Self {
+            validation,
+            ..Self::default()
+        }
+    }
+}
+
+/// The decoded-element / decoded-byte amplification budget of one decode
+/// ([`DecodeOptions::max_elements`], [`DecodeOptions::max_decoded_bytes`]),
+/// shared by the JSON and protobuf readers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    elems_left: u32,
+    bytes_left: usize,
+    max_elements: u32,
+    max_decoded_bytes: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Budget>() <= 24);
+
+#[cold]
+#[inline(never)]
+fn budget_err(codec: &str, what: &str, limit: u32) -> WireError {
+    err(
+        WireErrorKind::TooLarge,
+        format!("{codec} decoded-{what} budget exceeded (limit {limit})"),
+    )
+}
+
+impl Budget {
+    pub(crate) fn new(opts: &DecodeOptions) -> Self {
+        Self {
+            elems_left: opts.max_elements,
+            bytes_left: usize::try_from(opts.max_decoded_bytes).unwrap_or(usize::MAX),
+            max_elements: opts.max_elements,
+            max_decoded_bytes: opts.max_decoded_bytes,
+        }
+    }
+
+    /// Charges one decoded element claiming `bytes` in-memory bytes; the
+    /// `TooLarge` (413) error names `codec` once either budget is exhausted.
+    #[inline]
+    pub(crate) fn charge(&mut self, bytes: usize, codec: &str) -> Result<(), WireError> {
+        if self.elems_left == 0 {
+            return Err(budget_err(codec, "element", self.max_elements));
+        }
+        let Some(left) = self.bytes_left.checked_sub(bytes) else {
+            return Err(budget_err(codec, "memory", self.max_decoded_bytes));
+        };
+        self.elems_left -= 1;
+        self.bytes_left = left;
+        Ok(())
+    }
+
+    /// Remaining decoded-memory byte budget.
+    #[inline]
+    pub(crate) fn bytes_left(&self) -> usize {
+        self.bytes_left
+    }
+
+    /// Cold `TooLarge` (413) error for an exhausted decoded-memory budget.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn memory_exceeded(&self, codec: &str) -> WireError {
+        budget_err(codec, "memory", self.max_decoded_bytes)
+    }
+
+    /// Charges `bytes` in-memory bytes without consuming an element slot
+    /// (used before heap-allocating an `Option<Box<T>>` or copying raw
+    /// well-known payload bytes).
+    #[inline]
+    pub(crate) fn charge_bytes(&mut self, bytes: usize, codec: &str) -> Result<(), WireError> {
+        let Some(left) = self.bytes_left.checked_sub(bytes) else {
+            return Err(budget_err(codec, "memory", self.max_decoded_bytes));
+        };
+        self.bytes_left = left;
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn no_schema(id: MsgId) -> WireError {
+    err(
+        WireErrorKind::Encode,
+        format!("no descriptor table for message {id}"),
+    )
+}
+
+#[inline]
+fn is_inline(d: FieldDesc) -> bool {
+    d.has(INLINE) && d.name_len == 0
+}
+
+// ===========================================================================
+// Number / base64 primitives.
+// ===========================================================================
+
+/// Appends the decimal digits of `v`.
+pub(crate) fn write_u64(out: &mut Vec<u8>, mut v: u64) {
+    let mut buf = [0_u8; 20];
+    let mut at = buf.len();
+    loop {
+        at -= 1;
+        let digit = u8::try_from(v % 10).unwrap_or(0);
+        if let Some(slot) = buf.get_mut(at) {
+            *slot = b'0' + digit;
+        }
+        v /= 10;
+        if v == 0 || at == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(buf.get(at..).unwrap_or_default());
+}
+
+/// Appends the decimal digits of `v`.
+pub(crate) fn write_i64(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+    }
+    write_u64(out, v.unsigned_abs());
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64(idx: u32) -> u8 {
+    B64.get(usize::try_from(idx & 63).unwrap_or(64))
+        .copied()
+        .unwrap_or(b'=')
+}
+
+/// Standard padded base64 (`base64.StdEncoding.EncodeToString`) appended to `out`.
+pub(crate) fn base64_encode(src: &[u8], out: &mut Vec<u8>) {
+    let chunks = src.chunks_exact(3);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let n = c.iter().fold(0_u32, |acc, &b| (acc << 8) | u32::from(b));
+        out.extend_from_slice(&[b64(n >> 18), b64(n >> 12), b64(n >> 6), b64(n)]);
+    }
+    match *rem {
+        [a] => {
+            let n = u32::from(a) << 16;
+            out.extend_from_slice(&[b64(n >> 18), b64(n >> 12), b'=', b'=']);
+        }
+        [a, b] => {
+            let n = (u32::from(a) << 16) | (u32::from(b) << 8);
+            out.extend_from_slice(&[b64(n >> 18), b64(n >> 12), b64(n >> 6), b'=']);
+        }
+        _ => {}
+    }
+}
+
+fn b64_val(c: u8) -> Option<u32> {
+    let v = match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return None,
+    };
+    Some(u32::from(v))
+}
+
+/// `base64.StdEncoding.Decode` (padding required, `\r` / `\n` ignored)
+/// appended to `out`; `None` on malformed input.
+pub(crate) fn base64_decode(src: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let mut quad = [0_u8; 4];
+    let mut n = 0;
+    let mut done = false;
+    for &c in src.iter().filter(|&&c| c != b'\r' && c != b'\n') {
+        if done {
+            return None;
+        }
+        *quad.get_mut(n)? = c;
+        n += 1;
+        if n == 4 {
+            done = decode_quad(quad, out)?;
+            n = 0;
+        }
+    }
+    (n == 0).then_some(())
+}
+
+/// Decodes one 4-char group; `Some(true)` when it was the padded final group.
+fn decode_quad(q: [u8; 4], out: &mut Vec<u8>) -> Option<bool> {
+    let [a, b, c, d] = q;
+    let (a, b) = (b64_val(a)?, b64_val(b)?);
+    let (n, keep, last) = match (c, d) {
+        (b'=', b'=') => (a << 18 | b << 12, 2, true),
+        (c, b'=') => (a << 18 | b << 12 | b64_val(c)? << 6, 3, true),
+        (c, d) => (a << 18 | b << 12 | b64_val(c)? << 6 | b64_val(d)?, 4, false),
+    };
+    out.extend_from_slice(n.to_be_bytes().get(1..keep)?);
+    Some(last)
+}
+
+// ===========================================================================
+// Encoding.
+// ===========================================================================
+
+/// JSON writer state (also the [`ValueVisitor`] that writes one value).
+pub(crate) struct JsonWriter<'o> {
+    pub(crate) out: &'o mut Vec<u8>,
+    err: Option<WireError>,
+}
+
+impl<'o> JsonWriter<'o> {
+    pub(crate) fn new(out: &'o mut Vec<u8>) -> Self {
+        Self { out, err: None }
+    }
+
+    fn fail(&mut self, e: WireError) {
+        if self.err.is_none() {
+            self.err = Some(e);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), WireError> {
+        self.err.map_or(Ok(()), Err)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn encode_err(e: &rk_api_meta::Error) -> WireError {
+    err(WireErrorKind::Encode, format!("json: {e}"))
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_well_known(kind: Kind) -> WireError {
+    err(
+        WireErrorKind::Encode,
+        format!("unsupported well-known type {kind:?}"),
+    )
+}
+
+/// `json.Marshal(m)` (no trailing newline) appended to `out`.
+pub fn encode_json<M: Message>(m: &M, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let mut w = JsonWriter::new(out);
+    write_message(&mut w, m);
+    w.finish()
+}
+
+/// `json.MarshalIndent(m, "", "  ")` appended to `out`, using `tmp` for the
+/// compact form.
+pub fn encode_json_pretty<M: Message>(
+    m: &M,
+    out: &mut Vec<u8>,
+    tmp: &mut ScratchBuf,
+) -> Result<(), WireError> {
+    tmp.reset();
+    encode_json(m, tmp.as_mut_vec())?;
+    indent_json(tmp.as_slice(), out);
+    Ok(())
+}
+
+pub(crate) fn write_message<M: Message>(w: &mut JsonWriter<'_>, m: &M) {
+    let Some(schema) = M::schema() else {
+        w.fail(no_schema(M::MSG));
+        return;
+    };
+    let union = schema.flags & MSG_JSON_UNION_MASK;
+    if union != 0 {
+        write_json_union(w, m, union);
+        return;
+    }
+    w.out.push(b'{');
+    let mut first = true;
+    let mut fw = FieldWriter {
+        w,
+        schema,
+        first: &mut first,
+    };
+    m.visit_fields(&mut fw);
+    w.out.push(b'}');
+}
+
+struct DirectWriter<'w, 'o>(&'w mut JsonWriter<'o>);
+
+impl FieldVisitor for DirectWriter<'_, '_> {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self.0);
+    }
+}
+
+struct UnionFieldPresent(bool);
+
+impl FieldVisitor for UnionFieldPresent {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self);
+    }
+}
+
+impl ValueVisitor for UnionFieldPresent {
+    fn bool(&mut self, v: bool) {
+        self.0 = v;
+    }
+    fn i32(&mut self, _: i32) {}
+    fn i64(&mut self, _: i64) {}
+    fn u32(&mut self, _: u32) {}
+    fn u64(&mut self, _: u64) {}
+    fn f64(&mut self, _: f64) {}
+    fn str(&mut self, _: &str) {}
+    fn bytes(&mut self, _: &[u8]) {}
+    fn well_known<W: WellKnown>(&mut self, _: &W) {}
+    fn message<M: Message>(&mut self, _: &M) {}
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        self.0 = v.is_some();
+    }
+    fn list<T: Value + Default>(&mut self, v: &[T]) {
+        self.0 = !v.is_empty();
+    }
+    fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
+        self.0 = !v.is_empty();
+    }
+}
+
+fn write_json_union<M: Message>(w: &mut JsonWriter<'_>, m: &M, union: u8) {
+    let mut second_present = UnionFieldPresent(false);
+    m.visit_field(1, &mut second_present);
+    let mut dw = DirectWriter(w);
+    match union {
+        MSG_JSON_SCHEMA_OR_BOOL | MSG_JSON_SCHEMA_OR_ARRAY | MSG_JSON_SCHEMA_OR_STRING_ARRAY => {
+            if second_present.0 {
+                m.visit_field(1, &mut dw);
+            } else {
+                m.visit_field(0, &mut dw);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write_fields<M: Message>(w: &mut JsonWriter<'_>, m: &M, first: &mut bool) {
+    let Some(schema) = M::schema() else {
+        w.fail(no_schema(M::MSG));
+        return;
+    };
+    let mut fw = FieldWriter { w, schema, first };
+    m.visit_fields(&mut fw);
+}
+
+/// Writes `,"name":` (comma unless first).
+pub(crate) fn write_key(out: &mut Vec<u8>, name: &str, first: &mut bool) {
+    if !mem::replace(first, false) {
+        out.push(b',');
+    }
+    out.push(b'"');
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"\":");
+}
+
+struct FieldWriter<'w, 'o> {
+    w: &'w mut JsonWriter<'o>,
+    schema: Schema,
+    first: &'w mut bool,
+}
+
+impl FieldVisitor for FieldWriter<'_, '_> {
+    fn field<T: Value>(&mut self, idx: u8, value: &T) {
+        let i = usize::from(idx);
+        let Some(desc) = self.schema.fields.get(i).copied() else {
+            return;
+        };
+        if is_inline(desc) {
+            value.accept(&mut InlineWriter {
+                w: self.w,
+                first: self.first,
+            });
+            return;
+        }
+        if omitted(desc, value) {
+            return;
+        }
+        write_key(
+            self.w.out,
+            self.schema.json_name(i).unwrap_or(""),
+            self.first,
+        );
+        value.accept(self.w);
+    }
+}
+
+/// Flattens an inline struct's fields into the enclosing object.
+struct InlineWriter<'w, 'o> {
+    w: &'w mut JsonWriter<'o>,
+    first: &'w mut bool,
+}
+
+impl ValueVisitor for InlineWriter<'_, '_> {
+    fn bool(&mut self, _: bool) {}
+    fn i32(&mut self, _: i32) {}
+    fn i64(&mut self, _: i64) {}
+    fn u32(&mut self, _: u32) {}
+    fn u64(&mut self, _: u64) {}
+    fn f64(&mut self, _: f64) {}
+    fn str(&mut self, _: &str) {}
+    fn bytes(&mut self, _: &[u8]) {}
+    fn well_known<W: WellKnown>(&mut self, _: &W) {}
+    fn message<M: Message>(&mut self, v: &M) {
+        write_fields(self.w, v, self.first);
+    }
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        if let Some(v) = v {
+            v.accept(self);
+        }
+    }
+    fn list<T: Value + Default>(&mut self, _: &[T]) {}
+    fn map<T: Value + Default>(&mut self, _: &BTreeMap<String, T>) {}
+}
+
+/// Go `omitempty` / `omitzero` for one field.
+fn omitted<T: Value>(desc: FieldDesc, value: &T) -> bool {
+    if !desc.has(OMIT_EMPTY) && !desc.has(OMIT_ZERO) {
+        return false;
+    }
+    let mut mode = 0;
+    if desc.shape() == Shape::Opt {
+        mode |= E_OPT;
+    }
+    if desc.has(OMIT_ZERO) {
+        mode |= E_ZERO;
+    }
+    let mut e = Emptiness { mode, empty: false };
+    value.accept(&mut e);
+    e.empty
+}
+
+/// `isEmptyValue` (and `IsZero` for `omitzero` structs).
+struct Emptiness {
+    /// [`E_OPT`] | [`E_ZERO`].
+    mode: u8,
+    empty: bool,
+}
+
+/// The field is a Go pointer (a set pointer is never empty).
+const E_OPT: u8 = 1;
+/// `omitzero`: structs and well-known values are tested with `IsZero`.
+const E_ZERO: u8 = 2;
+
+impl ValueVisitor for Emptiness {
+    fn bool(&mut self, v: bool) {
+        self.empty = !v;
+    }
+    fn i32(&mut self, v: i32) {
+        self.empty = v == 0;
+    }
+    fn i64(&mut self, v: i64) {
+        self.empty = v == 0;
+    }
+    fn u32(&mut self, v: u32) {
+        self.empty = v == 0;
+    }
+    fn u64(&mut self, v: u64) {
+        self.empty = v == 0;
+    }
+    fn f64(&mut self, v: f64) {
+        self.empty = v.to_bits() << 1 == 0;
+    }
+    fn str(&mut self, v: &str) {
+        self.empty = v.is_empty();
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.empty = v.is_empty();
+    }
+    fn well_known<W: WellKnown>(&mut self, v: &W) {
+        self.empty =
+            self.mode & E_ZERO != 0 && WellKnownRef::of(v).is_some_and(|r| r.codec().is_zero());
+    }
+    fn message<M: Message>(&mut self, v: &M) {
+        self.empty = self.mode & E_ZERO != 0 && is_zero(v);
+    }
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        match v {
+            None => self.empty = true,
+            Some(_) if self.mode & E_OPT != 0 => self.empty = false,
+            Some(v) => v.accept(self),
+        }
+    }
+    fn list<T: Value + Default>(&mut self, v: &[T]) {
+        self.empty = v.is_empty();
+    }
+    fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
+        self.empty = v.is_empty();
+    }
+}
+
+/// Go `reflect.Value.IsZero` over a message.
+fn is_zero<M: Message>(m: &M) -> bool {
+    let mut z = ZeroCheck { zero: true };
+    m.visit_fields(&mut z);
+    z.zero
+}
+
+struct ZeroCheck {
+    zero: bool,
+}
+
+impl FieldVisitor for ZeroCheck {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        if self.zero {
+            value.accept(self);
+        }
+    }
+}
+
+impl ValueVisitor for ZeroCheck {
+    fn bool(&mut self, v: bool) {
+        self.zero &= !v;
+    }
+    fn i32(&mut self, v: i32) {
+        self.zero &= v == 0;
+    }
+    fn i64(&mut self, v: i64) {
+        self.zero &= v == 0;
+    }
+    fn u32(&mut self, v: u32) {
+        self.zero &= v == 0;
+    }
+    fn u64(&mut self, v: u64) {
+        self.zero &= v == 0;
+    }
+    fn f64(&mut self, v: f64) {
+        self.zero &= v.to_bits() == 0;
+    }
+    fn str(&mut self, v: &str) {
+        self.zero &= v.is_empty();
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.zero &= v.is_empty();
+    }
+    fn well_known<W: WellKnown>(&mut self, v: &W) {
+        self.zero &= WellKnownRef::of(v).is_some_and(|r| r.codec().is_zero());
+    }
+    fn message<M: Message>(&mut self, v: &M) {
+        v.visit_fields(self);
+    }
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        self.zero &= v.is_none();
+    }
+    fn list<T: Value + Default>(&mut self, v: &[T]) {
+        self.zero &= v.is_empty();
+    }
+    fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
+        self.zero &= v.is_empty();
+    }
+}
+
+impl ValueVisitor for JsonWriter<'_> {
+    fn bool(&mut self, v: bool) {
+        self.out
+            .extend_from_slice(if v { b"true" } else { b"false" });
+    }
+    fn i32(&mut self, v: i32) {
+        write_i64(self.out, i64::from(v));
+    }
+    fn i64(&mut self, v: i64) {
+        write_i64(self.out, v);
+    }
+    fn u32(&mut self, v: u32) {
+        write_u64(self.out, u64::from(v));
+    }
+    fn u64(&mut self, v: u64) {
+        write_u64(self.out, v);
+    }
+    fn f64(&mut self, v: f64) {
+        if v.is_finite() {
+            write_json_float(v, self.out);
+        } else {
+            self.fail(err(
+                WireErrorKind::Encode,
+                "json: unsupported value: NaN or Inf",
+            ));
+        }
+    }
+    fn str(&mut self, v: &str) {
+        write_json_string(v, self.out);
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.out.push(b'"');
+        base64_encode(v, self.out);
+        self.out.push(b'"');
+    }
+    fn well_known<W: WellKnown>(&mut self, v: &W) {
+        match WellKnownRef::of(v) {
+            Some(r) => {
+                if let Err(e) = r.codec().write_json(self.out) {
+                    self.fail(encode_err(&e));
+                }
+            }
+            None => self.fail(foreign_well_known(W::KIND)),
+        }
+    }
+    fn message<M: Message>(&mut self, v: &M) {
+        write_message(self, v);
+    }
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        match v {
+            Some(v) => v.accept(self),
+            None => self.out.extend_from_slice(b"null"),
+        }
+    }
+    fn list<T: Value + Default>(&mut self, v: &[T]) {
+        self.out.push(b'[');
+        for (i, item) in v.iter().enumerate() {
+            if i > 0 {
+                self.out.push(b',');
+            }
+            item.accept(self);
+        }
+        self.out.push(b']');
+    }
+    fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
+        self.out.push(b'{');
+        for (i, (k, item)) in v.iter().enumerate() {
+            if i > 0 {
+                self.out.push(b',');
+            }
+            write_json_string(k, self.out);
+            self.out.push(b':');
+            item.accept(self);
+        }
+        self.out.push(b'}');
+    }
+}
+
+/// `json.Indent(dst, src, "", "  ")` for valid JSON `src`: empty objects and
+/// arrays stay `{}` / `[]`, `": "` after keys, two-space indentation, and
+/// insignificant whitespace outside strings dropped.
+pub fn indent_json(src: &[u8], out: &mut Vec<u8>) {
+    let mut depth = 0_usize;
+    let mut need_indent = false;
+    let mut in_str = false;
+    let mut esc = false;
+    for &c in src {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        if need_indent && c != b'}' && c != b']' {
+            need_indent = false;
+            depth += 1;
+            newline(out, depth);
+        }
+        indent_punct(c, out, &mut depth, &mut need_indent);
+        in_str = c == b'"';
+    }
+}
+
+fn indent_punct(c: u8, out: &mut Vec<u8>, depth: &mut usize, need_indent: &mut bool) {
+    match c {
+        b'{' | b'[' => {
+            *need_indent = true;
+            out.push(c);
+        }
+        b',' => {
+            out.push(c);
+            newline(out, *depth);
+        }
+        b':' => out.extend_from_slice(b": "),
+        b'}' | b']' => {
+            if mem::replace(need_indent, false) {
+                // Empty object / array: no inner newline.
+            } else {
+                *depth = depth.saturating_sub(1);
+                newline(out, *depth);
+            }
+            out.push(c);
+        }
+        _ => out.push(c),
+    }
+}
+
+fn newline(out: &mut Vec<u8>, depth: usize) {
+    out.push(b'\n');
+    out.resize(out.len() + depth * 2, b' ');
+}
+
+// ===========================================================================
+// Scanning (shared with the watch framer).
+// ===========================================================================
+
+#[inline]
+fn is_ws(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+#[inline]
+pub(crate) fn skip_ws(s: &[u8], mut i: usize) -> usize {
+    while s.get(i).copied().is_some_and(is_ws) {
+        i += 1;
+    }
+    i
+}
+
+fn is_hex(c: Option<&u8>) -> bool {
+    c.is_some_and(u8::is_ascii_hexdigit)
+}
+
+/// End of the JSON string token at `s[start] == '"'`.
+pub(crate) fn scan_string(s: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    loop {
+        match *s.get(i)? {
+            b'"' => return Some(i + 1),
+            b'\\' => match *s.get(i + 1)? {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 2,
+                b'u' if (2..6).all(|k| is_hex(s.get(i + k))) => i += 6,
+                _ => return None,
+            },
+            0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+}
+
+fn scan_digits(s: &[u8], mut i: usize) -> usize {
+    while s.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    i
+}
+
+/// End of the RFC 8259 number token at `s[i]`.
+pub(crate) fn scan_number(s: &[u8], mut i: usize) -> Option<usize> {
+    if s.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match *s.get(i)? {
+        b'0' => i += 1,
+        b'1'..=b'9' => i = scan_digits(s, i),
+        _ => return None,
+    }
+    if s.get(i) == Some(&b'.') {
+        let j = scan_digits(s, i + 1);
+        if j == i + 1 {
+            return None;
+        }
+        i = j;
+    }
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(s.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let j = scan_digits(s, i);
+        if j == i {
+            return None;
+        }
+        i = j;
+    }
+    Some(i)
+}
+
+fn scan_literal(s: &[u8], i: usize) -> Option<usize> {
+    let lit: &[u8] = match s.get(i)? {
+        b't' => b"true",
+        b'f' => b"false",
+        b'n' => b"null",
+        _ => return None,
+    };
+    (s.get(i..i + lit.len())? == lit).then_some(i + lit.len())
+}
+
+/// Why a scan failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanErr {
+    Syntax(&'static str),
+    Depth,
+}
+
+/// Open-container stack: one bit per level (1 = object).
+struct BitStack {
+    bits: [u64; 16],
+    depth: usize,
+}
+
+impl BitStack {
+    fn push(&mut self, obj: bool, limit: usize) -> Result<(), ScanErr> {
+        if self.depth >= limit || self.depth >= 1024 {
+            return Err(ScanErr::Depth);
+        }
+        let (w, b) = (self.depth / 64, self.depth % 64);
+        if let Some(word) = self.bits.get_mut(w) {
+            if obj {
+                *word |= 1 << b;
+            } else {
+                *word &= !(1 << b);
+            }
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn top_is_object(&self) -> bool {
+        let d = self.depth.saturating_sub(1);
+        self.bits
+            .get(d / 64)
+            .is_some_and(|w| w & (1 << (d % 64)) != 0)
+    }
+}
+
+/// `string ws ':' ws` at `s[i]`; returns the index of the member value.
+fn key_colon(s: &[u8], i: usize) -> Result<usize, ScanErr> {
+    if s.get(i) != Some(&b'"') {
+        return Err(ScanErr::Syntax("expected object key"));
+    }
+    let i = skip_ws(
+        s,
+        scan_string(s, i).ok_or(ScanErr::Syntax("invalid string"))?,
+    );
+    if s.get(i) != Some(&b':') {
+        return Err(ScanErr::Syntax("expected ':' after object key"));
+    }
+    Ok(skip_ws(s, i + 1))
+}
+
+/// Consumes one value or opens a container; `Ok(true)` when positioned at the
+/// first member value of a newly opened non-empty container.
+fn start_value(s: &[u8], i: &mut usize, st: &mut BitStack, limit: usize) -> Result<bool, ScanErr> {
+    *i = skip_ws(s, *i);
+    let c = *s
+        .get(*i)
+        .ok_or(ScanErr::Syntax("unexpected end of JSON input"))?;
+    let (close, obj) = match c {
+        b'{' => (b'}', true),
+        b'[' => (b']', false),
+        b'"' => {
+            *i = scan_string(s, *i).ok_or(ScanErr::Syntax("invalid string literal"))?;
+            return Ok(false);
+        }
+        b't' | b'f' | b'n' => {
+            *i = scan_literal(s, *i).ok_or(ScanErr::Syntax("invalid literal"))?;
+            return Ok(false);
+        }
+        _ => {
+            *i = scan_number(s, *i).ok_or(ScanErr::Syntax(
+                "invalid character looking for beginning of value",
+            ))?;
+            return Ok(false);
+        }
+    };
+    st.push(obj, limit)?;
+    *i = skip_ws(s, *i + 1);
+    if s.get(*i) == Some(&close) {
+        *i += 1;
+        st.depth -= 1;
+        return Ok(false);
+    }
+    if obj {
+        *i = key_colon(s, *i)?;
+    }
+    Ok(true)
+}
+
+/// Closes finished containers; `Ok(true)` when the outermost value is done,
+/// `Ok(false)` when positioned at the next member value.
+fn finish_values(s: &[u8], i: &mut usize, st: &mut BitStack) -> Result<bool, ScanErr> {
+    while st.depth > 0 {
+        *i = skip_ws(s, *i);
+        let obj = st.top_is_object();
+        match (s.get(*i).copied(), obj) {
+            (Some(b','), true) => {
+                *i = key_colon(s, skip_ws(s, *i + 1))?;
+                return Ok(false);
+            }
+            (Some(b','), false) => {
+                *i += 1;
+                return Ok(false);
+            }
+            (Some(b'}'), true) | (Some(b']'), false) => {
+                *i += 1;
+                st.depth -= 1;
+            }
+            _ => return Err(ScanErr::Syntax("invalid character after value")),
+        }
+    }
+    Ok(true)
+}
+
+/// Skips one JSON value starting at `start` (leading whitespace allowed)
+/// with an explicit bounded stack; returns its end.
+pub(crate) fn skip_value(s: &[u8], start: usize, limit: usize) -> Result<usize, (ScanErr, usize)> {
+    let mut st = BitStack {
+        bits: [0; 16],
+        depth: 0,
+    };
+    let mut i = start;
+    loop {
+        match start_value(s, &mut i, &mut st, limit) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => return Err((e, i)),
+        }
+        match finish_values(s, &mut i, &mut st) {
+            Ok(true) => return Ok(i),
+            Ok(false) => {}
+            Err(e) => return Err((e, i)),
+        }
+    }
+}
+
+/// End offset of the single JSON value at the start of `s` (leading
+/// whitespace allowed); `None` when it is malformed, truncated, or nested
+/// deeper than [`MAX_DEPTH_LIMIT`]. Never allocates.
+#[must_use]
+pub fn value_end(s: &[u8]) -> Option<usize> {
+    skip_value(s, 0, usize::from(MAX_DEPTH_LIMIT)).ok()
+}
+
+/// Maps a scan failure to a [`WireError`].
+#[cold]
+#[inline(never)]
+pub(crate) fn scan_error(e: ScanErr, at: usize, limit: usize) -> WireError {
+    match e {
+        ScanErr::Syntax(what) => err_at(WireErrorKind::Json, what, at),
+        ScanErr::Depth => err_limit(
+            WireErrorKind::TooDeep,
+            "JSON nesting too deep",
+            limit,
+            limit + 1,
+        ),
+    }
+}
+
+// ===========================================================================
+// Decoding.
+// ===========================================================================
+
+/// One step of the current field path (diagnostics only).
+#[derive(Clone, Copy)]
+enum Seg {
+    Name(&'static str),
+    Key(usize, usize),
+    Index(usize),
+}
+
+/// Decoder state; also the [`ValueVisitorMut`] that decodes one value.
+pub(crate) struct Reader<'a> {
+    s: &'a [u8],
+    i: usize,
+    depth: u16,
+    max_depth: u16,
+    validation: FieldValidation,
+    /// Element / memory amplification budget ([`Budget`]).
+    budget: Budget,
+    err: Option<WireError>,
+    path: Vec<Seg>,
+    issues: Vec<String>,
+    key: String,
+}
+
+/// Duplicate-field tracking for one object (256 direct + 64 inline fields).
+#[derive(Default)]
+struct Seen {
+    direct: [u64; 4],
+    inline: u64,
+}
+
+fn mark(word: &mut u64, bit: usize) -> bool {
+    let m = 1_u64 << (bit % 64);
+    let dup = *word & m != 0;
+    *word |= m;
+    dup
+}
+
+impl Seen {
+    fn direct(&mut self, idx: usize) -> bool {
+        self.direct.get_mut(idx / 64).is_some_and(|w| mark(w, idx))
+    }
+
+    fn inline(&mut self, idx: usize) -> bool {
+        idx < 64 && mark(&mut self.inline, idx)
+    }
+}
+
+/// `json.Unmarshal(raw, &m)` into a default `M`; non-fatal field diagnostics
+/// (`Warn`) are appended to `warnings`.
+pub fn decode_json<M: Message>(
+    raw: &[u8],
+    opts: &DecodeOptions,
+    warnings: &mut Vec<String>,
+) -> Result<M, WireError> {
+    let mut m = M::default();
+    decode_json_into(raw, opts, &mut m, warnings)?;
+    Ok(m)
+}
+
+/// `json.Unmarshal(raw, m)` merging into an existing value.
+pub fn decode_json_into<M: Message>(
+    raw: &[u8],
+    opts: &DecodeOptions,
+    m: &mut M,
+    warnings: &mut Vec<String>,
+) -> Result<(), WireError> {
+    let mut r = Reader::new(raw, opts)?;
+    let union = M::schema().map_or(0, |s| s.flags & MSG_JSON_UNION_MASK);
+    if union != 0 {
+        let tmp = read_json_union_value(&mut r, union);
+        r.finish(warnings)?;
+        if let Some(tmp) = tmp {
+            *m = tmp;
+        }
+        return Ok(());
+    }
+    read_message(&mut r, m);
+    r.finish(warnings)
+}
+
+#[cold]
+#[inline(never)]
+fn strict_error(issues: &[String]) -> WireError {
+    err(
+        WireErrorKind::StrictDecoding,
+        format!("strict decoding error: {}", issues.join(", ")),
+    )
+}
+
+fn json_type_name(c: Option<u8>) -> &'static str {
+    match c {
+        Some(b'{') => "object",
+        Some(b'[') => "array",
+        Some(b'"') => "string",
+        Some(b't' | b'f') => "bool",
+        Some(b'n') => "null",
+        _ => "number",
+    }
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(s: &'a [u8], opts: &DecodeOptions) -> Result<Self, WireError> {
+        if s.len() > opts.max_len {
+            return Err(err_limit(
+                WireErrorKind::TooLarge,
+                "JSON body too large",
+                opts.max_len,
+                s.len(),
+            ));
+        }
+        let max_depth = opts.max_depth.min(MAX_DEPTH_LIMIT);
+        // Pre-validate JSON syntax, nesting depth, and trailing tokens in one
+        // zero-alloc O(N) pass (matching Go `encoding/json.Unmarshal`'s
+        // `checkValid`) so malformed delimiters anywhere in the document never
+        // mutate populated maps, optional nested messages, or sibling fields.
+        let end = skip_value(s, 0, usize::from(max_depth))
+            .map_err(|(e, at)| scan_error(e, at, usize::from(max_depth)))?;
+        let trail = skip_ws(s, end);
+        if trail != s.len() {
+            return Err(err_at(
+                WireErrorKind::Json,
+                "invalid character after top-level value",
+                trail,
+            ));
+        }
+        Ok(Self {
+            s,
+            i: 0,
+            depth: 0,
+            max_depth,
+            validation: opts.validation,
+            budget: Budget::new(opts),
+            err: None,
+            path: Vec::new(),
+            issues: Vec::new(),
+            key: String::new(),
+        })
+    }
+
+    pub(crate) fn finish(mut self, warnings: &mut Vec<String>) -> Result<(), WireError> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        let end = skip_ws(self.s, self.i);
+        if end != self.s.len() {
+            return Err(err_at(
+                WireErrorKind::Json,
+                "invalid character after top-level value",
+                end,
+            ));
+        }
+        match self.validation {
+            FieldValidation::Strict if !self.issues.is_empty() => Err(strict_error(&self.issues)),
+            FieldValidation::Warn => {
+                warnings.append(&mut self.issues);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn ok(&self) -> bool {
+        self.err.is_none()
+    }
+
+    fn fail(&mut self, e: WireError) {
+        if self.err.is_none() {
+            self.err = Some(e);
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.i = skip_ws(self.s, self.i);
+        self.s.get(self.i).copied()
+    }
+
+    /// Validates (without consuming) that the next non-whitespace byte is a
+    /// legal delimiter for the enclosing context (`,` / `}` inside an object,
+    /// `,` / `]` inside an array, or EOF at top-level), failing with the
+    /// matching syntax error otherwise.
+    fn expect_enclosing_delimiter(&mut self) -> bool {
+        let next = self.peek();
+        match self.path.last() {
+            None => {
+                if next.is_some() {
+                    self.syntax("invalid character after top-level value");
+                    return false;
+                }
+                true
+            }
+            Some(Seg::Name(_) | Seg::Key(_, _)) => {
+                if !matches!(next, Some(b',' | b'}')) {
+                    self.syntax("expected ',' or '}' after object member");
+                    return false;
+                }
+                true
+            }
+            Some(Seg::Index(_)) => {
+                if !matches!(next, Some(b',' | b']')) {
+                    self.syntax("expected ',' or ']' after array element");
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// Consumes a `null` literal if one is next.
+    fn take_null(&mut self) -> bool {
+        if self.peek() == Some(b'n') && self.s.get(self.i..self.i + 4) == Some(b"null") {
+            self.i += 4;
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn path_string(&self, extra: Option<(usize, usize)>) -> String {
+        let mut out = String::new();
+        let mut k = String::new();
+        let segs = self
+            .path
+            .iter()
+            .copied()
+            .chain(extra.map(|(a, b)| Seg::Key(a, b)));
+        for seg in segs {
+            match seg {
+                Seg::Name(n) => push_name(&mut out, n),
+                Seg::Key(a, b) => {
+                    k.clear();
+                    if decode_json_string(self.s, a, &mut k).is_err() || b <= a {
+                        k.clear();
+                    }
+                    push_name(&mut out, &k);
+                }
+                Seg::Index(n) => {
+                    if write!(out, "[{n}]").is_err() {
+                        out.push_str("[?]");
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn type_error(&mut self, expected: &str) {
+        let found = json_type_name(self.s.get(self.i).copied());
+        let path = self.path_string(None);
+        let e = err(
+            WireErrorKind::Json,
+            format!(
+                "json: cannot unmarshal {found} into Go struct field {path} of type {expected}"
+            ),
+        );
+        self.fail(e);
+        // Skip the offending value so later diagnostics stay positioned.
+        if let Ok(end) = skip_value(self.s, self.i, usize::from(self.max_depth)) {
+            self.i = end;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn syntax(&mut self, what: &str) {
+        let e = err_at(WireErrorKind::Json, what, self.i);
+        self.fail(e);
+    }
+
+    /// Records an unknown / duplicate field diagnostic like
+    /// `sigs.k8s.io/json` `saveStrictError`: at most
+    /// [`MAX_FIELD_DIAGNOSTICS`] are retained and identical messages are
+    /// kept once.
+    #[cold]
+    #[inline(never)]
+    fn issue(&mut self, what: &str, key: (usize, usize)) {
+        if self.validation == FieldValidation::Ignore || self.issues.len() >= MAX_FIELD_DIAGNOSTICS
+        {
+            return;
+        }
+        let p = self.path_string(Some(key));
+        let msg = format!("{what} field {p:?}");
+        if !self.issues.contains(&msg) {
+            self.issues.push(msg);
+        }
+    }
+
+    /// Consumes `open` (`{` / `[`) and enters one nesting level.
+    fn open(&mut self, open: u8, expected: &str) -> bool {
+        if self.peek() != Some(open) {
+            self.type_error(expected);
+            return false;
+        }
+        if self.depth >= self.max_depth {
+            let e = err_limit(
+                WireErrorKind::TooDeep,
+                "JSON nesting too deep",
+                usize::from(self.max_depth),
+                usize::from(self.depth) + 1,
+            );
+            self.fail(e);
+            return false;
+        }
+        self.depth += 1;
+        self.i += 1;
+        true
+    }
+
+    /// Next object member: returns the key token span and positions at the
+    /// value; `None` after the closing `}` (or on error).
+    fn next_member(&mut self, first: &mut bool) -> Option<(usize, usize)> {
+        if !self.ok() {
+            return None;
+        }
+        let c = self.peek();
+        if c == Some(b'}') {
+            self.i += 1;
+            self.depth -= 1;
+            return None;
+        }
+        if !mem::replace(first, false) {
+            if c != Some(b',') {
+                self.syntax("expected ',' or '}' after object member");
+                return None;
+            }
+            self.i += 1;
+            self.peek();
+        }
+        let start = self.i;
+        let Ok(value_at) = key_colon(self.s, start) else {
+            self.syntax("expected object key");
+            return None;
+        };
+        let end = scan_string(self.s, start).unwrap_or(start);
+        self.i = value_at;
+        Some((start, end))
+    }
+
+    /// Advances to the next array element; `false` after the closing `]`.
+    fn next_elem(&mut self, first: &mut bool) -> bool {
+        if !self.ok() {
+            return false;
+        }
+        let c = self.peek();
+        if c == Some(b']') {
+            self.i += 1;
+            self.depth -= 1;
+            return false;
+        }
+        if !mem::replace(first, false) {
+            if c != Some(b',') {
+                self.syntax("expected ',' or ']' after array element");
+                return false;
+            }
+            self.i += 1;
+        }
+        true
+    }
+
+    /// The key text of token `[a, b)` (unescaped into the scratch key if needed).
+    fn key_bytes(&mut self, (a, b): (usize, usize)) -> &[u8] {
+        let raw = self.s.get(a + 1..b.saturating_sub(1)).unwrap_or_default();
+        if !raw.contains(&b'\\') {
+            return raw;
+        }
+        self.key.clear();
+        if decode_json_string(self.s, a, &mut self.key).is_err() {
+            self.key.clear();
+        }
+        self.key.as_bytes()
+    }
+
+    /// Owned key text of token `[a, b)` (map keys).
+    fn key_string(&mut self, tok: (usize, usize)) -> String {
+        let mut k = String::new();
+        if decode_json_string(self.s, tok.0, &mut k).is_err() {
+            self.syntax("invalid object key");
+        }
+        k
+    }
+
+    /// Skips the value at the cursor (unknown fields).
+    fn skip(&mut self) {
+        let limit = usize::from(self.max_depth.saturating_sub(self.depth));
+        match skip_value(self.s, self.i, limit) {
+            Ok(end) => self.i = end,
+            Err((e, at)) => self.fail(scan_error(e, at, usize::from(self.max_depth))),
+        }
+    }
+
+    /// The raw span of the value at the cursor (well-known codecs).
+    fn value_span(&mut self) -> Option<(usize, usize)> {
+        let start = skip_ws(self.s, self.i);
+        self.i = start;
+        self.skip();
+        self.ok().then_some((start, self.i))
+    }
+
+    fn unknown_field(&mut self, tok: (usize, usize)) {
+        self.issue("unknown", tok);
+        self.skip();
+    }
+
+    /// Reads a JSON number token for an integer field (`None` for `null`).
+    fn int_token(&mut self, expected: &str) -> Option<&'a str> {
+        if self.take_null() {
+            return None;
+        }
+        let start = self.i;
+        let token = scan_number(self.s, start)
+            .and_then(|end| self.s.get(start..end))
+            .filter(|t| !t.iter().any(|c| matches!(c, b'.' | b'e' | b'E')));
+        let Some(token) = token else {
+            self.type_error(expected);
+            return None;
+        };
+        self.i = start + token.len();
+        std::str::from_utf8(token).ok()
+    }
+
+    fn read_int(&mut self, min: i64, max: i64, expected: &str) -> Option<i64> {
+        let start = self.i;
+        let t = self.int_token(expected)?;
+        match t.parse::<i64>() {
+            Ok(v) if (min..=max).contains(&v) => Some(v),
+            _ => {
+                self.i = start;
+                self.type_error(expected);
+                None
+            }
+        }
+    }
+
+    fn read_uint(&mut self, max: u64, expected: &str) -> Option<u64> {
+        let start = self.i;
+        let t = self.int_token(expected)?;
+        match t.parse::<u64>() {
+            Ok(v) if v <= max => Some(v),
+            _ => {
+                self.i = start;
+                self.type_error(expected);
+                None
+            }
+        }
+    }
+
+    fn read_f64(&mut self) -> Option<f64> {
+        if self.take_null() {
+            return None;
+        }
+        let start = self.i;
+        let parsed = scan_number(self.s, start).and_then(|end| {
+            let t = std::str::from_utf8(self.s.get(start..end)?).ok()?;
+            let v = t.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some((end, v))
+        });
+        if let Some((end, v)) = parsed {
+            self.i = end;
+            return Some(v);
+        }
+        self.type_error("float64");
+        None
+    }
+
+    /// Decodes a JSON string at the cursor into `out` (cleared first).
+    fn read_str_into(&mut self, out: &mut String) -> bool {
+        if self.peek() != Some(b'"') {
+            self.type_error("string");
+            return false;
+        }
+        out.clear();
+        match decode_json_string(self.s, self.i, out) {
+            Ok(end) => {
+                self.i = end;
+                true
+            }
+            Err(_) => {
+                self.syntax("invalid string literal");
+                false
+            }
+        }
+    }
+}
+
+fn push_name(out: &mut String, n: &str) {
+    if !out.is_empty() {
+        out.push('.');
+    }
+    out.push_str(n);
+}
+
+/// The direct (non-inline) field whose JSON name is `key`.
+fn find_field(schema: &Schema, key: &[u8]) -> Option<usize> {
+    (0..schema.fields.len()).find(|&i| {
+        schema
+            .fields
+            .get(i)
+            .is_some_and(|f| !is_inline(*f) && usize::from(f.name_len) == key.len())
+            && schema.json_name(i).is_some_and(|n| n.as_bytes() == key)
+    })
+}
+
+/// Indexes of the inline fields of `schema` (at most 4 are probed).
+fn inline_fields(schema: &Schema) -> impl Iterator<Item = usize> + '_ {
+    schema
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_inline(**f))
+        .map(|(i, _)| i)
+        .take(4)
+}
+
+pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
+    let Some(schema) = M::schema() else {
+        r.fail(no_schema(M::MSG));
+        return;
+    };
+    let union = schema.flags & MSG_JSON_UNION_MASK;
+    if union != 0 {
+        if let Some(tmp) = read_json_union_value(r, union) {
+            if r.expect_enclosing_delimiter() {
+                *m = tmp;
+            }
+        }
+        return;
+    }
+    if r.take_null() {
+        return;
+    }
+    // A nested object (not the top-level value) is one decoded element; it
+    // lives inline in its parent (array items and map values are charged
+    // their `size_of` by the container), so it claims no extra bytes.
+    if r.depth > 0 && r.peek() == Some(b'{') && !r.charge(0) {
+        return;
+    }
+    if !r.open(b'{', schema.name) {
+        return;
+    }
+    let mut seen = Seen::default();
+    let mut first = true;
+    while let Some(tok) = r.next_member(&mut first) {
+        read_member(r, m, &schema, tok, &mut seen);
+        if !r.ok() {
+            return;
+        }
+    }
+}
+
+fn read_member<M: Message>(
+    r: &mut Reader<'_>,
+    m: &mut M,
+    schema: &Schema,
+    tok: (usize, usize),
+    seen: &mut Seen,
+) {
+    let hit = find_field(schema, r.key_bytes(tok));
+    if let Some(idx) = hit {
+        if seen.direct(idx) {
+            r.issue("duplicate", tok);
+        }
+        decode_field(r, m, idx, schema.json_name(idx).unwrap_or(""));
+        return;
+    }
+    for idx in inline_fields(schema) {
+        let mut probe = InlineProbe {
+            r: &mut *r,
+            tok,
+            seen: &mut *seen,
+            found: false,
+        };
+        m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), &mut probe);
+        if probe.found {
+            return;
+        }
+    }
+    r.unknown_field(tok);
+}
+
+fn decode_field<M: Message>(r: &mut Reader<'_>, m: &mut M, idx: usize, name: &'static str) {
+    r.path.push(Seg::Name(name));
+    m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), r);
+    if r.ok() {
+        let _ = r.expect_enclosing_delimiter();
+    }
+    r.path.pop();
+}
+
+/// Routes a key into an inline struct's fields.
+struct InlineProbe<'p, 'a> {
+    r: &'p mut Reader<'a>,
+    tok: (usize, usize),
+    seen: &'p mut Seen,
+    found: bool,
+}
+
+impl FieldVisitorMut for InlineProbe<'_, '_> {
+    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
+        value.accept_mut(self);
+    }
+}
+
+impl ValueVisitorMut for InlineProbe<'_, '_> {
+    fn bool(&mut self, _: &mut bool) {}
+    fn i32(&mut self, _: &mut i32) {}
+    fn i64(&mut self, _: &mut i64) {}
+    fn u32(&mut self, _: &mut u32) {}
+    fn u64(&mut self, _: &mut u64) {}
+    fn f64(&mut self, _: &mut f64) {}
+    fn string(&mut self, _: &mut String) {}
+    fn bytes(&mut self, _: &mut Vec<u8>) {}
+    fn well_known<W: WellKnown>(&mut self, _: &mut W) {}
+    fn message<M: Message>(&mut self, v: &mut M) {
+        let Some(schema) = M::schema() else {
+            return;
+        };
+        let Some(idx) = find_field(&schema, self.r.key_bytes(self.tok)) else {
+            return;
+        };
+        self.found = true;
+        if self.seen.inline(idx) {
+            self.r.issue("duplicate", self.tok);
+        }
+        decode_field(self.r, v, idx, schema.json_name(idx).unwrap_or(""));
+    }
+    fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
+        if let Some(inner) = v.as_mut() {
+            inner.accept_mut(self);
+        } else {
+            if T::DEFAULT_HEAP_BYTES > 0 && !self.r.charge_bytes(T::DEFAULT_HEAP_BYTES) {
+                return;
+            }
+            let mut tmp = T::default();
+            tmp.accept_mut(self);
+            if self.found && self.r.ok() {
+                *v = Some(tmp);
+            }
+        }
+    }
+    fn list<T: Value + Default>(&mut self, _: &mut Vec<T>) {}
+    fn map<T: Value + Default>(&mut self, _: &mut BTreeMap<String, T>) {}
+}
+
+impl FieldVisitorMut for Reader<'_> {
+    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
+        value.accept_mut(self);
+    }
+}
+
+struct SetBoolTrue;
+
+impl FieldVisitorMut for SetBoolTrue {
+    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
+        value.accept_mut(self);
+    }
+}
+
+impl ValueVisitorMut for SetBoolTrue {
+    fn bool(&mut self, v: &mut bool) {
+        *v = true;
+    }
+    fn i32(&mut self, _: &mut i32) {}
+    fn i64(&mut self, _: &mut i64) {}
+    fn u32(&mut self, _: &mut u32) {}
+    fn u64(&mut self, _: &mut u64) {}
+    fn f64(&mut self, _: &mut f64) {}
+    fn string(&mut self, _: &mut String) {}
+    fn bytes(&mut self, _: &mut Vec<u8>) {}
+    fn well_known<W: WellKnown>(&mut self, _: &mut W) {}
+    fn message<M: Message>(&mut self, _: &mut M) {}
+    fn option<T: Value + Default>(&mut self, _: &mut Option<T>) {}
+    fn list<T: Value + Default>(&mut self, _: &mut Vec<T>) {}
+    fn map<T: Value + Default>(&mut self, _: &mut BTreeMap<String, T>) {}
+}
+
+fn read_json_union_value<M: Message>(r: &mut Reader<'_>, union: u8) -> Option<M> {
+    // Match upstream `apiextensions/v1/marshal.go`:
+    // 1. Decode into a fresh temporary and return it ONLY on success so callers
+    //    (including top-level `decode_json_into`, which defers `*m = tmp` until
+    //    `r.finish()` succeeds) preserve `*m` on any error or trailing token.
+    // 2. Inner schema/array branches use ordinary case-sensitive `json.Unmarshal`
+    //    (accepting unknown/duplicate keys silently without triggering enclosing
+    //    `Strict`/`Warn` field diagnostics), while still sharing the enclosing
+    //    depth and decoded-element/memory `Budget`.
+    let mut tmp = M::default();
+    let saved_validation = r.validation;
+    r.validation = FieldValidation::Ignore;
+    match union {
+        MSG_JSON_SCHEMA_OR_BOOL => match r.peek() {
+            Some(b'{') => {
+                tmp.visit_field_mut(0, &mut SetBoolTrue);
+                tmp.visit_field_mut(1, r);
+            }
+            Some(b't' | b'f') => {
+                tmp.visit_field_mut(0, r);
+            }
+            _ => r.fail(err_at(
+                WireErrorKind::Json,
+                "boolean or JSON schema expected",
+                r.i,
+            )),
+        },
+        MSG_JSON_SCHEMA_OR_ARRAY | MSG_JSON_SCHEMA_OR_STRING_ARRAY => match r.peek() {
+            Some(b'{') => {
+                tmp.visit_field_mut(0, r);
+            }
+            Some(b'[') => {
+                tmp.visit_field_mut(1, r);
+            }
+            _ => {
+                let _ = r.value_span();
+            }
+        },
+        _ => {}
+    }
+    r.validation = saved_validation;
+    r.ok().then_some(tmp)
+}
+
+impl ValueVisitorMut for Reader<'_> {
+    fn bool(&mut self, v: &mut bool) {
+        let val = match self.peek() {
+            Some(b't') if self.s.get(self.i..self.i + 4) == Some(b"true") => {
+                self.i += 4;
+                true
+            }
+            Some(b'f') if self.s.get(self.i..self.i + 5) == Some(b"false") => {
+                self.i += 5;
+                false
+            }
+            _ if self.take_null() => {
+                let _ = self.expect_enclosing_delimiter();
+                return;
+            }
+            _ => {
+                self.type_error("bool");
+                return;
+            }
+        };
+        if self.expect_enclosing_delimiter() {
+            *v = val;
+        }
+    }
+    fn i32(&mut self, v: &mut i32) {
+        if let Some(x) = self.read_int(i64::from(i32::MIN), i64::from(i32::MAX), "int32") {
+            if self.expect_enclosing_delimiter() {
+                *v = i32::try_from(x).unwrap_or_default();
+            }
+        }
+    }
+    fn i64(&mut self, v: &mut i64) {
+        if let Some(x) = self.read_int(i64::MIN, i64::MAX, "int64") {
+            if self.expect_enclosing_delimiter() {
+                *v = x;
+            }
+        }
+    }
+    fn u32(&mut self, v: &mut u32) {
+        if let Some(x) = self.read_uint(u64::from(u32::MAX), "uint32") {
+            if self.expect_enclosing_delimiter() {
+                *v = u32::try_from(x).unwrap_or_default();
+            }
+        }
+    }
+    fn u64(&mut self, v: &mut u64) {
+        if let Some(x) = self.read_uint(u64::MAX, "uint64") {
+            if self.expect_enclosing_delimiter() {
+                *v = x;
+            }
+        }
+    }
+    fn f64(&mut self, v: &mut f64) {
+        if let Some(x) = self.read_f64() {
+            if self.expect_enclosing_delimiter() {
+                *v = x;
+            }
+        }
+    }
+    fn string(&mut self, v: &mut String) {
+        if self.take_null() {
+            let _ = self.expect_enclosing_delimiter();
+            return;
+        }
+        if self.peek() != Some(b'"') {
+            self.type_error("string");
+            return;
+        }
+        let start = self.i;
+        let Some(end) = scan_string(self.s, start) else {
+            self.syntax("invalid string literal");
+            return;
+        };
+        self.i = end;
+        if !self.expect_enclosing_delimiter() {
+            return;
+        }
+        v.clear();
+        if decode_json_string(self.s, start, v).is_err() {
+            self.syntax("invalid string literal");
+        }
+    }
+    fn bytes(&mut self, v: &mut Vec<u8>) {
+        if self.take_null() {
+            if self.expect_enclosing_delimiter() {
+                v.clear();
+            }
+            return;
+        }
+        if self.peek() == Some(b'[') {
+            // `encoding/json` also decodes a `[]byte` from an array of
+            // `uint8` numbers (`[104, 105]`), not only from base64 text.
+            self.byte_array(v);
+            return;
+        }
+        let mut text = mem::take(&mut self.key);
+        if self.read_str_into(&mut text) && self.expect_enclosing_delimiter() {
+            let mut tmp = Vec::new();
+            if base64_decode(text.as_bytes(), &mut tmp).is_none() {
+                self.type_error("[]byte (base64)");
+            } else {
+                *v = tmp;
+            }
+        }
+        self.key = text;
+    }
+    fn well_known<W: WellKnown>(&mut self, v: &mut W) {
+        let Some((a, b)) = self.value_span() else {
+            return;
+        };
+        if !self.expect_enclosing_delimiter() {
+            return;
+        }
+        let raw = self.s.get(a..b).unwrap_or_default();
+        match WellKnownMut::of(v) {
+            Some(WellKnownMut::Any(any)) => {
+                let mut tmp = rk_api_meta::Any::default();
+                match tmp.read_json_bounded(raw, self.budget.bytes_left()) {
+                    Ok(canon_len) => {
+                        if canon_len > 0 && !self.charge_bytes(canon_len) {
+                            return;
+                        }
+                        *any = tmp;
+                    }
+                    Err(e) if e.kind() == rk_api_meta::ErrorKind::BudgetExceeded => {
+                        self.fail(self.budget.memory_exceeded("JSON"));
+                    }
+                    Err(e) => {
+                        self.well_known_error(&e, a);
+                    }
+                }
+            }
+            Some(w) => {
+                if matches!(W::KIND, Kind::Json | Kind::RawExtension | Kind::FieldsV1)
+                    && raw != b"null"
+                    && !self.charge_bytes(raw.len())
+                {
+                    return;
+                }
+                if let Err(e) = w.codec().read_json(raw) {
+                    self.well_known_error(&e, a);
+                }
+            }
+            None => self.fail(foreign_well_known(W::KIND)),
+        }
+    }
+    fn message<M: Message>(&mut self, v: &mut M) {
+        read_message(self, v);
+    }
+    fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
+        if self.take_null() {
+            if self.expect_enclosing_delimiter() {
+                *v = None;
+            }
+        } else if let Some(inner) = v.as_mut() {
+            inner.accept_mut(self);
+        } else {
+            if T::DEFAULT_HEAP_BYTES > 0 && !self.charge_bytes(T::DEFAULT_HEAP_BYTES) {
+                return;
+            }
+            let mut tmp = T::default();
+            tmp.accept_mut(self);
+            if self.ok() && self.expect_enclosing_delimiter() {
+                *v = Some(tmp);
+            }
+        }
+    }
+    fn list<T: Value + Default>(&mut self, v: &mut Vec<T>) {
+        if self.take_null() {
+            if self.expect_enclosing_delimiter() {
+                v.clear();
+            }
+            return;
+        }
+        if !self.open(b'[', "array") {
+            return;
+        }
+        let mut tmp = Vec::new();
+        let mut first = true;
+        while self.next_elem(&mut first) {
+            if !self.charge(core::mem::size_of::<T>()) {
+                return;
+            }
+            let mut item = T::default();
+            self.path.push(Seg::Index(tmp.len()));
+            item.accept_mut(self);
+            self.path.pop();
+            if !self.ok() {
+                return;
+            }
+            tmp.push(item);
+        }
+        if self.ok() && self.expect_enclosing_delimiter() {
+            *v = tmp;
+        }
+    }
+    fn map<T: Value + Default>(&mut self, v: &mut BTreeMap<String, T>) {
+        if self.take_null() {
+            if self.expect_enclosing_delimiter() {
+                v.clear();
+            }
+            return;
+        }
+        if !self.open(b'{', "map") {
+            return;
+        }
+        // Decode into a temporary map so syntax, type, budget, or enclosing
+        // delimiter errors leave `v` untouched. Duplicates are tracked within
+        // this JSON object only (`tmp.contains_key`), so existing keys in `v`
+        // (`decode_json_into` merging) are never flagged as duplicates.
+        let mut tmp = BTreeMap::new();
+        let mut first = true;
+        while let Some(tok) = self.next_member(&mut first) {
+            let entry = core::mem::size_of::<T>() + core::mem::size_of::<String>();
+            if !self.charge(entry.saturating_add(tok.1.saturating_sub(tok.0))) {
+                return;
+            }
+            let key = self.key_string(tok);
+            if tmp.contains_key(&key) {
+                self.issue("duplicate", tok);
+            }
+            let mut item = T::default();
+            self.path.push(Seg::Key(tok.0, tok.1));
+            item.accept_mut(self);
+            self.path.pop();
+            if !self.ok() {
+                return;
+            }
+            tmp.insert(key, item);
+        }
+        if self.ok() && self.expect_enclosing_delimiter() {
+            if v.is_empty() {
+                *v = tmp;
+            } else {
+                v.extend(tmp);
+            }
+        }
+    }
+}
+
+impl Reader<'_> {
+    /// Charges one decoded element against the amplification budget;
+    /// `false` (and the error recorded) once it is exhausted.
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> bool {
+        match self.budget.charge(bytes, "JSON") {
+            Ok(()) => true,
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
+    /// Charges `bytes` against the decoded-memory budget without consuming an
+    /// element slot (for `Option<Box<T>>` and raw well-known copies).
+    #[inline]
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        match self.budget.charge_bytes(bytes, "JSON") {
+            Ok(()) => true,
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
+    /// `[]byte` from a JSON array of `0..=255` integers (`null` elements
+    /// leave `0`, like `encoding/json`). Each element is charged one
+    /// decoded element and one byte, like any other JSON array item.
+    fn byte_array(&mut self, v: &mut Vec<u8>) {
+        if !self.open(b'[', "[]byte") {
+            return;
+        }
+        let mut tmp = Vec::new();
+        let mut first = true;
+        while self.next_elem(&mut first) {
+            if !self.charge(core::mem::size_of::<u8>()) {
+                return;
+            }
+            self.path.push(Seg::Index(tmp.len()));
+            let b = self
+                .read_uint(u64::from(u8::MAX), "uint8")
+                .and_then(|x| u8::try_from(x).ok())
+                .unwrap_or(0);
+            self.path.pop();
+            if !self.ok() {
+                return;
+            }
+            tmp.push(b);
+        }
+        if self.ok() && self.expect_enclosing_delimiter() {
+            *v = tmp;
+        }
+    }
+}
+
+impl Reader<'_> {
+    #[cold]
+    #[inline(never)]
+    fn well_known_error(&mut self, e: &rk_api_meta::Error, at: usize) {
+        let path = self.path_string(None);
+        let e = err(
+            WireErrorKind::Json,
+            format!("json: invalid value for field {path} at offset {at}: {e}"),
+        );
+        self.fail(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_meta::{ObjectMeta, Status, Time, TypeMeta};
+
+    fn meta() -> ObjectMeta {
+        ObjectMeta {
+            name: "n<&>".into(),
+            namespace: "ns".into(),
+            generation: -3,
+            creation_timestamp: Time::from_unix_seconds(0),
+            labels: Some(
+                [
+                    ("b".to_owned(), "2".to_owned()),
+                    ("a".to_owned(), "1".to_owned()),
+                ]
+                .into(),
+            ),
+            finalizers: vec!["f".into()],
+            ..ObjectMeta::default()
+        }
+    }
+
+    #[test]
+    fn encodes_like_go() {
+        let mut out = Vec::new();
+        encode_json(&meta(), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"name":"n\u003c\u0026\u003e","namespace":"ns","generation":-3,"creationTimestamp":"1970-01-01T00:00:00Z","labels":{"a":"1","b":"2"},"finalizers":["f"]}"#
+        );
+        let mut out = Vec::new();
+        // v1.37 tags `creationTimestamp` `omitempty,omitzero`.
+        encode_json(&ObjectMeta::default(), &mut out).unwrap();
+        assert_eq!(out, b"{}");
+        let s = Status {
+            type_meta: TypeMeta::new("v1", "Status"),
+            code: 404,
+            ..Status::default()
+        };
+        let mut out = Vec::new();
+        encode_json(&s, &mut out).unwrap();
+        assert_eq!(
+            out,
+            br#"{"kind":"Status","apiVersion":"v1","metadata":{},"code":404}"#
+        );
+    }
+
+    #[test]
+    fn pretty_matches_marshal_indent() {
+        let mut out = Vec::new();
+        indent_json(br#"{"a":[],"b":{},"c":[1,{"d":"x, y"}]}"#, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": [\n    1,\n    {\n      \"d\": \"x, y\"\n    }\n  ]\n}"
+        );
+    }
+
+    #[test]
+    fn decodes_with_diagnostics() {
+        let raw = br#"{"name":"a","bogus":{"x":[1,2]},"labels":{"k":"v","k":"w"},"name":"b","generation":7}"#;
+        let mut w = Vec::new();
+        let m: ObjectMeta = decode_json(raw, &DecodeOptions::default(), &mut w).unwrap();
+        assert_eq!((m.name.as_str(), m.generation), ("b", 7));
+        assert_eq!(m.labels.unwrap()["k"], "w");
+        assert_eq!(
+            w,
+            vec![
+                r#"unknown field "bogus""#.to_owned(),
+                r#"duplicate field "labels.k""#.to_owned(),
+                r#"duplicate field "name""#.to_owned(),
+            ]
+        );
+        let e = decode_json::<ObjectMeta>(
+            raw,
+            &DecodeOptions::with_validation(FieldValidation::Strict),
+            &mut w,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.detail(),
+            r#"strict decoding error: unknown field "bogus", duplicate field "labels.k", duplicate field "name""#
+        );
+        let mut w = Vec::new();
+        decode_json::<ObjectMeta>(
+            raw,
+            &DecodeOptions::with_validation(FieldValidation::Ignore),
+            &mut w,
+        )
+        .unwrap();
+        assert!(w.is_empty());
+        assert!(
+            decode_json::<ObjectMeta>(br#"{"generation":1.5}"#, &DecodeOptions::default(), &mut w)
+                .is_err()
+        );
+        assert!(
+            decode_json::<ObjectMeta>(br#"{"name":"a"} x"#, &DecodeOptions::default(), &mut w)
+                .is_err()
+        );
+        assert!(decode_json::<ObjectMeta>(b"[[[[", &DecodeOptions::default(), &mut w).is_err());
+    }
+
+    /// `sigs.k8s.io/json` `kubernetes_patch.go:89`: identical diagnostics are
+    /// kept once and at most 100 are retained.
+    #[test]
+    fn diagnostics_are_deduplicated_and_capped_at_100() {
+        let mut raw = String::from("{");
+        for _ in 0..50 {
+            raw.push_str(r#""bogus":1,"#);
+        }
+        for i in 0..300 {
+            write!(raw, r#""u{i}":1,"#).unwrap();
+        }
+        raw.push_str(r#""name":"x"}"#);
+        let mut w = Vec::new();
+        let m: ObjectMeta = decode_json(raw.as_bytes(), &DecodeOptions::default(), &mut w).unwrap();
+        assert_eq!(m.name, "x");
+        assert_eq!(w.len(), MAX_FIELD_DIAGNOSTICS);
+        assert_eq!(w[0], r#"unknown field "bogus""#);
+        assert_eq!(w.iter().filter(|x| x.contains("bogus")).count(), 1);
+        assert_eq!(w[1], r#"unknown field "u0""#);
+        assert_eq!(w[99], r#"unknown field "u98""#);
+        let e = decode_json::<ObjectMeta>(
+            raw.as_bytes(),
+            &DecodeOptions::with_validation(FieldValidation::Strict),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(e.detail().matches(" field ").count(), MAX_FIELD_DIAGNOSTICS);
+        // Repeated duplicates of one map key / field are reported once.
+        let mut w = Vec::new();
+        decode_json::<ObjectMeta>(
+            br#"{"labels":{"k":"1","k":"2","k":"3"},"name":"a","name":"b","name":"c"}"#,
+            &DecodeOptions::default(),
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(
+            w,
+            [r#"duplicate field "labels.k""#, r#"duplicate field "name""#]
+        );
+    }
+
+    /// `[]byte` accepts base64 text and arrays of `0..=255` integers.
+    #[test]
+    fn bytes_accept_uint8_arrays() {
+        use rk_api_core::Secret;
+        let mut w = Vec::new();
+        let s: Secret = decode_json(
+            br#"{"data":{"a":"aGk=","b":[104, 105],"c":[],"d":[0,null,255],"e":null}}"#,
+            &DecodeOptions::with_validation(FieldValidation::Strict),
+            &mut w,
+        )
+        .unwrap();
+        let data = s.data.unwrap();
+        assert_eq!(data["a"].as_deref(), Some(&b"hi"[..]));
+        assert_eq!(data["b"].as_deref(), Some(&b"hi"[..]));
+        assert_eq!(data["c"].as_deref(), Some(&b""[..]));
+        assert_eq!(data["d"].as_deref(), Some(&[0_u8, 0, 255][..]));
+        assert_eq!(data["e"], None);
+        for bad in [
+            &br#"{"data":{"a":[256]}}"#[..],
+            br#"{"data":{"a":[-1]}}"#,
+            br#"{"data":{"a":[1.5]}}"#,
+            br#"{"data":{"a":["x"]}}"#,
+            br#"{"data":{"a":[1,]}}"#,
+        ] {
+            assert!(
+                decode_json::<Secret>(bad, &DecodeOptions::default(), &mut w).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// Duplicate map keys are tracked within the incoming JSON object only:
+    /// keys already present in the destination are not duplicates.
+    #[test]
+    fn decode_into_does_not_flag_existing_map_keys() {
+        let mut m = ObjectMeta {
+            labels: Some([("k".to_owned(), "old".to_owned())].into()),
+            ..ObjectMeta::default()
+        };
+        let mut w = Vec::new();
+        decode_json_into(
+            br#"{"labels":{"k":"new","j":"1"}}"#,
+            &DecodeOptions::with_validation(FieldValidation::Strict),
+            &mut m,
+            &mut w,
+        )
+        .unwrap();
+        assert!(w.is_empty());
+        let labels = m.labels.as_ref().unwrap();
+        assert_eq!((labels["k"].as_str(), labels["j"].as_str()), ("new", "1"));
+        decode_json_into(
+            br#"{"labels":{"j":"2","j":"3"}}"#,
+            &DecodeOptions::default(),
+            &mut m,
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(w, [r#"duplicate field "labels.j""#]);
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        for n in 0..10 {
+            let data: Vec<u8> = (0..n).map(|i: u8| i.wrapping_mul(37)).collect();
+            let mut enc = Vec::new();
+            base64_encode(&data, &mut enc);
+            let mut dec = Vec::new();
+            base64_decode(&enc, &mut dec).unwrap();
+            assert_eq!(dec, data);
+        }
+        let mut d = Vec::new();
+        assert!(base64_decode(b"abc", &mut d).is_none());
+        assert!(base64_decode(b"ab==ab==", &mut d).is_none());
+    }
+
+    #[test]
+    fn skip_is_bounded() {
+        let deep = "[".repeat(5000);
+        assert!(matches!(
+            skip_value(deep.as_bytes(), 0, 64),
+            Err((ScanErr::Depth, _))
+        ));
+        assert_eq!(
+            skip_value(br#" {"a":[1,{"b":null}],"c":"\u00e9"} "#, 0, 64).unwrap(),
+            34
+        );
+    }
+}

@@ -1610,6 +1610,63 @@ fn lease_failure_reports_servable_compacted_revision() {
 }
 
 #[test]
+fn batch_txn_per_op_expect_is_all_or_nothing() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+
+    let s = MvccCacher::new();
+    let r1 = match s.txn_sync(TxnRequest::put("/b/1", "v")).unwrap() {
+        TxnOutcome::Committed { rev, .. } => rev,
+        o => panic!("unexpected {o:?}"),
+    };
+    let head = s.current_revision();
+    // Op 1 would succeed alone; op 2's `Absent` fails on the live `/b/1`.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+            BatchOp::put("/b/1", "y").with_expect(ExpectRev::Absent),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: Some(r1) });
+    // Stale `Exact` aborts the batch too.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+            BatchOp::delete("/b/1").with_expect(ExpectRev::Exact(Revision(r1.get() + 7))),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: Some(r1) });
+    // `Exact` on an absent key fails before the no-op fast path.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::delete("/b/none").with_expect(ExpectRev::Exact(r1)),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: None });
+    assert_eq!(s.current_revision(), head, "no revision advanced");
+    assert!(s.get_sync(b"/b/2", None).unwrap().0.is_none());
+    assert_eq!(s.get_sync(b"/b/1", None).unwrap().0.unwrap().mod_rev, r1);
+    // Duplicate keys check the pre-batch snapshot, not earlier ops.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/3", "x").with_expect(ExpectRev::Absent),
+            BatchOp::put("/b/3", "y").with_expect(ExpectRev::Exact(Revision(head.get() + 1))),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: None });
+    // All preconditions hold: commits atomically at one revision.
+    let ok = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+            BatchOp::delete("/b/1").with_expect(ExpectRev::Exact(r1)),
+        ]))
+        .unwrap();
+    assert!(ok.mutated);
+    assert_eq!(ok.rev.get(), head.get() + 1);
+    assert!(s.get_sync(b"/b/1", None).unwrap().0.is_none());
+    assert!(s.get_sync(b"/b/2", None).unwrap().0.is_some());
+}
+
+#[test]
 fn batch_txn_commits_atomically_at_one_revision_with_catchup_and_rollback() {
     use rk_store_api::{BatchOp, BatchTxnRequest};
 
@@ -1765,4 +1822,224 @@ fn ring_max_events_counts_individual_batch_events_and_evicts_cleanly() {
         s.subscribe(b"/e/", r0),
         Err(StoreError::Compacted { compacted, .. }) if compacted == r1
     ));
+}
+
+#[test]
+fn restore_rebuilds_exact_head_with_floor_at_restore_revision() {
+    let src = MvccCacher::new();
+    put(&src, "/r/a", "1");
+    put(&src, "/r/b", "2");
+    put(&src, "/r/a", "3");
+    del(&src, "/r/b");
+    put(&src, "/r/c", "4");
+    let snap = src.snapshot();
+    let entries: Vec<KvEntry> = snap.iter_prefix(b"").map(|e| KvEntry::clone(e)).collect();
+
+    let dst = MvccCacher::builder()
+        .restore(snap.revision(), entries.iter().rev().cloned())
+        .unwrap();
+    assert_eq!(dst.current_revision(), src.current_revision());
+    assert_eq!(dst.compacted_revision(), snap.revision());
+    let page = dst.list_page_counted(b"/r/", None, 10, None).unwrap().page;
+    assert_eq!(page.entries, entries);
+    assert!(matches!(
+        dst.get_sync(b"/r/a", Some(Revision(snap.revision().get() - 1))),
+        Err(StoreError::Compacted { .. })
+    ));
+    // Writes continue densely with exact create_rev / version.
+    let a = dst
+        .txn_sync(TxnRequest::update("/r/a", entries[0].mod_rev, "5"))
+        .unwrap();
+    let TxnOutcome::Committed { rev, current, .. } = a else {
+        panic!("update must commit");
+    };
+    assert_eq!(rev.get(), snap.revision().get() + 1);
+    let cur = current.unwrap();
+    assert_eq!((cur.create_rev, cur.version), (entries[0].create_rev, 3));
+
+    // Impossible or duplicate entries are refused.
+    let mut dup = entries.clone();
+    dup.push(entries[0].clone());
+    assert!(MvccCacher::builder().restore(snap.revision(), dup).is_err());
+    let future = KvEntry {
+        mod_rev: Revision(snap.revision().get() + 1),
+        ..entries[0].clone()
+    };
+    assert!(
+        MvccCacher::builder()
+            .restore(snap.revision(), [future])
+            .is_err()
+    );
+    assert!(MvccCacher::builder().restore(Revision(7), []).is_err());
+}
+
+#[test]
+fn version_overflow_fails_cleanly_and_saturated_restore_is_refused() {
+    let base = Revision(INITIAL_REVISION + 10);
+    let near = KvEntry {
+        key: Bytes::from_static(b"/v/a"),
+        value: Bytes::from_static(b"x"),
+        create_rev: Revision(INITIAL_REVISION + 1),
+        mod_rev: base,
+        version: crate::MAX_KEY_VERSION - 2,
+    };
+    // A checkpoint can never smuggle in a version no write could commit.
+    let saturated = KvEntry {
+        version: u64::MAX,
+        ..near.clone()
+    };
+    assert!(MvccCacher::builder().restore(base, [saturated]).is_err());
+
+    let s = MvccCacher::builder().restore(base, [near]).unwrap();
+    let TxnOutcome::Committed { current, .. } = s
+        .txn_sync(TxnRequest {
+            return_flags: TxnReturnFlags {
+                return_prev: false,
+                return_current: true,
+            },
+            ..TxnRequest::put("/v/a", "y")
+        })
+        .unwrap()
+    else {
+        panic!("put must commit");
+    };
+    assert_eq!(current.unwrap().version, crate::MAX_KEY_VERSION - 1);
+    put(&s, "/v/a", "z");
+    let maxed = KvEntry::clone(s.snapshot().get(b"/v/a").unwrap());
+    assert_eq!(maxed.version, crate::MAX_KEY_VERSION);
+    let head = s.current_revision();
+    // The next put would exceed the ceiling: refused with a clean 503, nothing staged.
+    assert!(matches!(
+        s.txn_sync(TxnRequest::put("/v/a", "w")),
+        Err(StoreError::Transient(_))
+    ));
+    let batch = BatchTxnRequest {
+        ops: vec![
+            rk_store_api::BatchOp::put("/v/b", "1"),
+            rk_store_api::BatchOp::put("/v/a", "2"),
+        ],
+        return_flags: TxnReturnFlags::default(),
+    };
+    assert!(matches!(
+        s.batch_txn_sync(batch),
+        Err(StoreError::Transient(_))
+    ));
+    assert_eq!(s.current_revision(), head);
+    assert!(s.snapshot().get(b"/v/b").is_none());
+    // Every committed version restores: write path and restore share one ceiling.
+    let again = MvccCacher::builder().restore(head, [maxed]).unwrap();
+    assert_eq!(
+        again.snapshot().get(b"/v/a").unwrap().version,
+        crate::MAX_KEY_VERSION
+    );
+}
+
+#[test]
+fn close_watches_fails_parked_cursors_and_refuses_new_ones() {
+    let s = MvccCacher::new();
+    put(&s, "/c/a", "1");
+    let mut live = s.subscribe(b"/c/", s.current_revision()).unwrap();
+    let mut list = s.watch_list(b"/c/").unwrap();
+    let waker = Arc::new(CountingWaker::default());
+    let w = Waker::from(waker.clone());
+    let mut cx = Context::from_waker(&w);
+    assert!(live.poll_event(&mut cx).is_pending());
+    assert_eq!(s.close_watches(), 2);
+    assert!(
+        waker.0.load(Ordering::SeqCst) >= 1,
+        "parked cursor is woken"
+    );
+    assert!(matches!(
+        live.poll_event(&mut cx),
+        Poll::Ready(Err(StoreError::Transient(_)))
+    ));
+    // Even buffered WatchList initial events are not delivered once closed.
+    assert!(matches!(
+        list.poll_event(&mut cx),
+        Poll::Ready(Err(StoreError::Transient(_)))
+    ));
+    assert!(matches!(
+        s.subscribe(b"/c/", s.current_revision()),
+        Err(StoreError::Transient(_))
+    ));
+    assert!(matches!(
+        s.watch_list(b"/c/"),
+        Err(StoreError::Transient(_))
+    ));
+    assert_eq!(s.stats().watchers, 0);
+    assert_eq!(s.close_watches(), 0);
+    // Reads are unaffected.
+    assert!(s.get_sync(b"/c/a", None).unwrap().0.is_some());
+    drop((live, list));
+    assert_eq!(s.stats().watchers, 0);
+}
+
+#[test]
+fn close_watches_preserves_resume_cursor_of_undelivered_events() {
+    let s = MvccCacher::new();
+    let from = s.current_revision();
+    let mut live = s.subscribe(b"/r/", from).unwrap();
+    let w = Waker::from(Arc::new(CountingWaker::default()));
+    let mut cx = Context::from_waker(&w);
+    assert!(live.poll_event(&mut cx).is_pending());
+    let first = put(&s, "/r/a", "1");
+    put(&s, "/r/b", "2");
+    put(&s, "/r/c", "3");
+    assert!(matches!(
+        live.poll_event(&mut cx),
+        Poll::Ready(Ok(WatchEvent::Added { .. }))
+    ));
+    assert_eq!(live.position(), first);
+    assert_eq!(s.close_watches(), 1);
+    // A poll racing the close (past the cursor's own closed check, straight into the
+    // live queue) must neither deliver nor advance past the undelivered events.
+    assert!(live.poll_live(&mut cx).is_none());
+    assert_eq!(live.position(), first, "resume cursor never skips events");
+    assert!(matches!(
+        live.poll_event(&mut cx),
+        Poll::Ready(Err(StoreError::Transient(_)))
+    ));
+    assert_eq!(live.position(), first);
+}
+
+/// A waker whose destructor closes every watch of `s` (e.g. drops the last store
+/// handle, which shuts the store down).
+struct CloseOnDrop(MvccCacher, Arc<AtomicUsize>, AtomicUsize);
+
+impl Wake for CloseOnDrop {
+    fn wake(self: Arc<Self>) {
+        self.2.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close_watches();
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn replaced_waker_is_dropped_outside_the_slot_mutex() {
+    let s = MvccCacher::new();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut live = s.subscribe(b"/d/", s.current_revision()).unwrap();
+    {
+        let a = Waker::from(Arc::new(CloseOnDrop(
+            s.clone(),
+            Arc::clone(&dropped),
+            AtomicUsize::new(0),
+        )));
+        assert!(live.poll_event(&mut Context::from_waker(&a)).is_pending());
+    }
+    // The slot now holds the only reference to waker A: replacing it with B drops A,
+    // whose destructor locks every slot in `close_watches()` — this must not deadlock.
+    let b = Waker::from(Arc::new(CountingWaker::default()));
+    let mut cx = Context::from_waker(&b);
+    assert!(matches!(
+        live.poll_event(&mut cx),
+        Poll::Ready(Err(StoreError::Transient(_)))
+    ));
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(s.watches_closed());
 }

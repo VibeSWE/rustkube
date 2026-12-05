@@ -1,0 +1,566 @@
+//! Zero-trust kubelet `:10250` authentication and authorization.
+//!
+//! Every request is first authenticated (mTLS peer certificate chain or HTTP `Bearer`
+//! token via [`ChainAuthenticator`] wrapping [`rk_authn::AuthenticatorChain`], or any
+//! custom [`KubeletAuthenticator`]) and then authorized against `nodes/<subresource>`
+//! for the serving node name via [`AuthzAdapter`] wrapping any [`rk_authz::Authorizer`],
+//! or any custom [`KubeletAuthorizer`].
+//!
+//! Upstream kubelet subresource mapping (`pkg/kubelet/server/auth.go`):
+//! * `/containerLogs/...` → `get` on `nodes/proxy` (`nodes/log` is only for `/logs`)
+//! * `/exec/...`, `/attach/...`, `/portForward/...` → HTTP-method verb (`get` for `GET`,
+//!   `create` for `POST`) on `nodes/proxy`
+//! * `/metrics/resource` → `get` on `nodes/metrics`
+//! * `/healthz` → `get` on `nodes/healthz`, falling back to `get` on `nodes/proxy`
+
+use std::sync::Arc;
+
+use http::Method;
+use rk_authn::{AuthRequest, AuthenticatorChain, BoundObjectLookup, Clock, SystemClock};
+use rk_authz::{Attributes, Authorizer, AuthzRequest, Decision, ResourceAttrs, sar::Extra};
+use rk_client_api::{GROUP_SYSTEM_UNAUTHENTICATED, Identity};
+
+use crate::route::Route;
+
+/// Kubelet `nodes/log` subresource (host `/logs` only, never `/containerLogs`).
+pub const SUBRESOURCE_LOG: &str = "log";
+/// Kubelet `nodes/proxy` subresource.
+pub const SUBRESOURCE_PROXY: &str = "proxy";
+/// Kubelet `nodes/stats` subresource.
+pub const SUBRESOURCE_STATS: &str = "stats";
+/// Kubelet `nodes/metrics` subresource.
+pub const SUBRESOURCE_METRICS: &str = "metrics";
+/// Kubelet `nodes/healthz` subresource.
+pub const SUBRESOURCE_HEALTHZ: &str = "healthz";
+
+/// Returns `true` when `identity` represents an anonymous or unauthenticated caller
+/// (`system:anonymous` or member of `system:unauthenticated`).
+#[must_use]
+pub fn is_unauthenticated_identity(identity: &Identity) -> bool {
+    identity.is_anonymous() || identity.in_group(GROUP_SYSTEM_UNAUTHENTICATED)
+}
+
+/// Credentials extracted from a TLS connection and HTTP request headers.
+#[derive(Clone, Copy)]
+pub struct Credentials<'a> {
+    /// Peer X.509 DER certificate chain presented during the TLS handshake (leaf first).
+    pub client_cert_chain: &'a [&'a [u8]],
+    /// Raw `Authorization` HTTP header value, if present.
+    pub authorization_header: Option<&'a str>,
+}
+
+impl core::fmt::Debug for Credentials<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("client_cert_chain_len", &self.client_cert_chain.len())
+            .field(
+                "authorization_header",
+                &self.authorization_header.map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Pluggable kubelet request authenticator.
+///
+/// Returning `Err` causes the server to respond with `401 Unauthorized` without
+/// dispatching to any handler.
+pub trait KubeletAuthenticator: Send + Sync + 'static {
+    /// Authenticate `creds` into a Kubernetes [`Identity`].
+    ///
+    /// # Errors
+    /// Human-readable reason (returned in the `401` body; never include secrets).
+    fn authenticate(&self, creds: &Credentials<'_>) -> Result<Identity, String>;
+}
+
+/// [`KubeletAuthenticator`] backed by [`rk_authn::AuthenticatorChain`] (X.509 mTLS +
+/// bound ServiceAccount JWT + bootstrap tokens).
+///
+/// Callers must supply a [`BoundObjectLookup`] so revoked/deleted bound Pods or
+/// ServiceAccounts are rejected. Anonymous or `system:unauthenticated` outcomes are
+/// always rejected with `401 Unauthorized` even if the wrapped chain enables anonymous
+/// fallback.
+pub struct ChainAuthenticator {
+    chain: Arc<AuthenticatorChain>,
+    lookup: Arc<dyn BoundObjectLookup>,
+    clock: Arc<dyn Clock>,
+}
+
+impl core::fmt::Debug for ChainAuthenticator {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChainAuthenticator")
+            .field("allows_anonymous", &false)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChainAuthenticator {
+    /// Wrap `chain` with an explicit bound-object `lookup` (for JWT revocation) and
+    /// [`SystemClock`].
+    #[must_use]
+    pub fn new(chain: Arc<AuthenticatorChain>, lookup: Arc<dyn BoundObjectLookup>) -> Self {
+        Self {
+            chain,
+            lookup,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Override the bound-object lookup used for ServiceAccount JWT revocation checks.
+    #[must_use]
+    pub fn with_lookup(mut self, lookup: Arc<dyn BoundObjectLookup>) -> Self {
+        self.lookup = lookup;
+        self
+    }
+
+    /// Override the clock used for certificate and JWT validity checks.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+}
+
+impl KubeletAuthenticator for ChainAuthenticator {
+    fn authenticate(&self, creds: &Credentials<'_>) -> Result<Identity, String> {
+        let req = AuthRequest {
+            client_cert_chain: creds.client_cert_chain,
+            authorization_header: creds.authorization_header,
+            required_audiences: &[],
+        };
+        let outcome = self
+            .chain
+            .authenticate(&req, &*self.lookup, &*self.clock)
+            .map_err(|err| err.to_string())?;
+        if is_unauthenticated_identity(&outcome.identity) {
+            return Err(String::from("anonymous requests are disallowed on kubelet"));
+        }
+        Ok(outcome.identity)
+    }
+}
+
+/// Attributes checked for a single kubelet `nodes/<subresource>` authorization decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthzAttrs<'a> {
+    /// Kubernetes verb (`"get"`, `"create"`, `"update"`, `"patch"`, `"delete"`).
+    pub verb: &'a str,
+    /// `nodes` subresource (`"proxy"`, `"metrics"`, `"stats"`, `"log"`, `"healthz"`).
+    pub subresource: &'a str,
+    /// Serving node name (`resourceName`).
+    pub node_name: &'a str,
+}
+
+/// Pluggable kubelet request authorizer.
+pub trait KubeletAuthorizer: Send + Sync + 'static {
+    /// Return `true` only when `identity` is explicitly allowed to perform `attrs`.
+    fn authorize(&self, identity: &Identity, attrs: &AuthzAttrs<'_>) -> bool;
+}
+
+/// [`KubeletAuthorizer`] backed by any [`rk_authz::Authorizer`] (e.g.
+/// [`rk_authz::AuthorizerChain`] with [`rk_authz::PrivilegedGroups`] +
+/// [`rk_authz::RbacAuthorizer`]).
+pub struct AuthzAdapter {
+    authorizer: Arc<dyn Authorizer>,
+}
+
+impl core::fmt::Debug for AuthzAdapter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuthzAdapter").finish_non_exhaustive()
+    }
+}
+
+impl AuthzAdapter {
+    /// Wrap any [`rk_authz::Authorizer`].
+    #[must_use]
+    pub fn new(authorizer: Arc<dyn Authorizer>) -> Self {
+        Self { authorizer }
+    }
+}
+
+impl KubeletAuthorizer for AuthzAdapter {
+    fn authorize(&self, identity: &Identity, attrs: &AuthzAttrs<'_>) -> bool {
+        let resource = ResourceAttrs::new("", "nodes")
+            .subresource(attrs.subresource)
+            .name(attrs.node_name);
+        let req = AuthzRequest::resource(rk_authz::user_info(identity), attrs.verb, "", resource);
+        let mut full = Attributes::new(req);
+        full.uid = &identity.uid;
+        full.extra = Extra::Identity(&identity.extra);
+        full.api_version = "v1";
+        self.authorizer.decide(&full) == Decision::Allow
+    }
+}
+
+/// Required `nodes/<subresource>` permission for a [`Route`] and HTTP method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutePermission {
+    /// Kubernetes verb derived from the HTTP method (`"get"`, `"create"`, ...).
+    pub verb: &'static str,
+    /// Required `nodes` subresource.
+    pub subresource: &'static str,
+}
+
+/// Map an HTTP request method to its upstream kubelet RBAC verb
+/// (`pkg/kubelet/server/auth.go:mapVerb`).
+#[must_use]
+pub fn http_method_to_verb(method: &Method) -> &'static str {
+    if *method == Method::POST {
+        "create"
+    } else if *method == Method::PUT {
+        "update"
+    } else if *method == Method::PATCH {
+        "patch"
+    } else if *method == Method::DELETE {
+        "delete"
+    } else {
+        "get"
+    }
+}
+
+/// Map a routed endpoint and HTTP method to its primary upstream kubelet
+/// `nodes/<subresource>` permission (`pkg/kubelet/server/auth.go`).
+///
+/// For `/healthz`, [`authorize_route`] checks `get nodes/healthz` first and falls back to
+/// `get nodes/proxy` if denied (matching upstream `pkg/kubelet/server/auth.go:93-125`).
+#[must_use]
+pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
+    let verb = http_method_to_verb(method);
+    let subresource = match route {
+        Route::MetricsResource => SUBRESOURCE_METRICS,
+        Route::Healthz => SUBRESOURCE_HEALTHZ,
+        Route::ContainerLogs(_) | Route::Exec(_) | Route::Attach(_) | Route::PortForward(_) => {
+            SUBRESOURCE_PROXY
+        }
+    };
+    RoutePermission { verb, subresource }
+}
+
+/// Evaluate whether `identity` may invoke `route` with `method` on `node_name`.
+///
+/// For `/healthz`, checks least-privilege `get nodes/healthz` first and falls back to
+/// `get nodes/proxy` only if denied. `/containerLogs` stays strictly on `get nodes/proxy`.
+#[must_use]
+pub fn authorize_route(
+    authorizer: &dyn KubeletAuthorizer,
+    identity: &Identity,
+    route: &Route,
+    method: &Method,
+    node_name: &str,
+) -> bool {
+    let perm = route_permission(route, method);
+    let attrs = AuthzAttrs {
+        verb: perm.verb,
+        subresource: perm.subresource,
+        node_name,
+    };
+    if authorizer.authorize(identity, &attrs) {
+        return true;
+    }
+    if matches!(route, Route::Healthz) {
+        let fallback = AuthzAttrs {
+            verb: perm.verb,
+            subresource: SUBRESOURCE_PROXY,
+            node_name,
+        };
+        return authorizer.authorize(identity, &fallback);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{ContainerRef, PodRef};
+    use rk_authn::{
+        BoundObjectKind, InMemoryBoundObjectStore, IssueTokenParams, ObjectRef,
+        ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing,
+    };
+
+    struct SubresourceAllow {
+        verb: &'static str,
+        subresource: &'static str,
+        node: &'static str,
+    }
+
+    impl KubeletAuthorizer for SubresourceAllow {
+        fn authorize(&self, _identity: &Identity, attrs: &AuthzAttrs<'_>) -> bool {
+            attrs.verb == self.verb
+                && attrs.subresource == self.subresource
+                && attrs.node_name == self.node
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn upstream_kubelet_route_permissions() {
+        let id = Identity::new("alice");
+        let pod = PodRef {
+            namespace: "default".into(),
+            name: "web".into(),
+            uid: None,
+        };
+        let ctr = ContainerRef {
+            pod: pod.clone(),
+            container: "app".into(),
+        };
+        let logs = Route::ContainerLogs(ctr.clone());
+        let exec = Route::Exec(ctr.clone());
+        let attach = Route::Attach(ctr);
+        let pf = Route::PortForward(pod);
+
+        // `get nodes/log` must be DENIED on `/containerLogs` (only `/logs` uses `nodes/log`).
+        let log_only = SubresourceAllow {
+            verb: "get",
+            subresource: SUBRESOURCE_LOG,
+            node: "node-1",
+        };
+        assert!(!authorize_route(
+            &log_only,
+            &id,
+            &logs,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &log_only,
+            &id,
+            &exec,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &log_only,
+            &id,
+            &Route::MetricsResource,
+            &Method::GET,
+            "node-1"
+        ));
+
+        // `get nodes/proxy` allows GET on /containerLogs, /healthz, and GET upgrades on exec/attach/portForward,
+        // but NOT POST on exec/attach/portForward or GET on /metrics/resource.
+        let proxy_get = SubresourceAllow {
+            verb: "get",
+            subresource: SUBRESOURCE_PROXY,
+            node: "node-1",
+        };
+        assert!(authorize_route(
+            &proxy_get,
+            &id,
+            &logs,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &proxy_get,
+            &id,
+            &logs,
+            &Method::GET,
+            "node-2"
+        ));
+        assert!(authorize_route(
+            &proxy_get,
+            &id,
+            &Route::Healthz,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(authorize_route(
+            &proxy_get,
+            &id,
+            &exec,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(authorize_route(
+            &proxy_get,
+            &id,
+            &attach,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(authorize_route(
+            &proxy_get,
+            &id,
+            &pf,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &proxy_get,
+            &id,
+            &exec,
+            &Method::POST,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &proxy_get,
+            &id,
+            &pf,
+            &Method::POST,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &proxy_get,
+            &id,
+            &Route::MetricsResource,
+            &Method::GET,
+            "node-1"
+        ));
+
+        // `create nodes/proxy` allows POST on exec/attach/portForward, but NOT GET.
+        let proxy_create = SubresourceAllow {
+            verb: "create",
+            subresource: SUBRESOURCE_PROXY,
+            node: "node-1",
+        };
+        assert!(authorize_route(
+            &proxy_create,
+            &id,
+            &exec,
+            &Method::POST,
+            "node-1"
+        ));
+        assert!(authorize_route(
+            &proxy_create,
+            &id,
+            &attach,
+            &Method::POST,
+            "node-1"
+        ));
+        assert!(authorize_route(
+            &proxy_create,
+            &id,
+            &pf,
+            &Method::POST,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &proxy_create,
+            &id,
+            &exec,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &proxy_create,
+            &id,
+            &logs,
+            &Method::GET,
+            "node-1"
+        ));
+
+        let metrics_only = SubresourceAllow {
+            verb: "get",
+            subresource: SUBRESOURCE_METRICS,
+            node: "node-1",
+        };
+        assert!(authorize_route(
+            &metrics_only,
+            &id,
+            &Route::MetricsResource,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &metrics_only,
+            &id,
+            &logs,
+            &Method::GET,
+            "node-1"
+        ));
+
+        // P2-5: caller with ONLY `get nodes/healthz` gets allowed on `/healthz`,
+        // but denied on `/containerLogs`, `/exec`, and `/metrics/resource`.
+        let healthz_only = SubresourceAllow {
+            verb: "get",
+            subresource: SUBRESOURCE_HEALTHZ,
+            node: "node-1",
+        };
+        assert!(authorize_route(
+            &healthz_only,
+            &id,
+            &Route::Healthz,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &healthz_only,
+            &id,
+            &Route::Healthz,
+            &Method::GET,
+            "node-2"
+        ));
+        assert!(!authorize_route(
+            &healthz_only,
+            &id,
+            &logs,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &healthz_only,
+            &id,
+            &exec,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &healthz_only,
+            &id,
+            &Route::MetricsResource,
+            &Method::GET,
+            "node-1"
+        ));
+    }
+
+    #[test]
+    fn chain_authenticator_rejects_anonymous_even_when_chain_enables_it() {
+        let lookup = Arc::new(InMemoryBoundObjectStore::new());
+        let chain = AuthenticatorChain::new().with_allow_anonymous(true);
+        let auth = ChainAuthenticator::new(Arc::new(chain), lookup);
+        let creds = Credentials {
+            client_cert_chain: &[],
+            authorization_header: None,
+        };
+        assert!(auth.authenticate(&creds).is_err());
+    }
+
+    #[test]
+    fn chain_authenticator_enforces_bound_object_revocation() {
+        let clock = SystemClock;
+        let ring = Arc::new(SigningKeyRing::new(SigningKey::generate().unwrap()));
+        let sa_authn = Arc::new(
+            ServiceAccountTokenAuthenticator::new("https://kubernetes.default.svc", ring).unwrap(),
+        );
+        let store = Arc::new(InMemoryBoundObjectStore::new());
+        store.insert(
+            BoundObjectKind::ServiceAccount,
+            "default",
+            "app-sa",
+            "sa-uid-7",
+        );
+        store.insert_pod("default", "web-0", "pod-uid-42", "app-sa", None);
+
+        let mut params = IssueTokenParams::new("default", "app-sa", "sa-uid-7");
+        params.pod = Some(ObjectRef {
+            name: "web-0".into(),
+            uid: "pod-uid-42".into(),
+        });
+        let issued = sa_authn.issue_token(&params, &clock).unwrap();
+
+        let chain = AuthenticatorChain::new().with_service_account(sa_authn);
+        let lookup: Arc<dyn BoundObjectLookup> = store.clone();
+        let auth = ChainAuthenticator::new(Arc::new(chain), lookup);
+        let header = format!("Bearer {}", issued.token);
+        let creds = Credentials {
+            client_cert_chain: &[],
+            authorization_header: Some(&header),
+        };
+        let id = auth.authenticate(&creds).unwrap();
+        assert_eq!(id.username, "system:serviceaccount:default:app-sa");
+
+        // Deleting the bound pod immediately revokes the token!
+        store.remove_by_name(BoundObjectKind::Pod, "default", "web-0");
+        assert!(auth.authenticate(&creds).is_err());
+    }
+}

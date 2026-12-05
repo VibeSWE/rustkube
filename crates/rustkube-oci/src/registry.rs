@@ -48,8 +48,8 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
 use crate::auth::{
-    AuthChallenge, AuthStore, RegistryCredentials, TokenCache, TokenResponse,
-    select_www_authenticate_challenge,
+    AuthChallenge, AuthStore, CredentialSource, PullAuthOutcome, RegistryCredentials, TokenCache,
+    TokenResponse, select_www_authenticate_challenge,
 };
 use crate::digest::{Digest, Sha256Hasher};
 use crate::error::{Error, Result};
@@ -85,8 +85,14 @@ const DOCKER_HUB_AUTH_HOST: &str = "auth.docker.io";
 /// Configuration for [`RegistryClient`].
 #[derive(Clone, Debug)]
 pub struct RegistryConfig {
-    /// Registry credentials loaded from Kubernetes `imagePullSecrets` / Docker config.
+    /// Node-wide registry credentials (kubelet / Docker config).
     pub auth: AuthStore,
+    /// Per-pod `imagePullSecrets` credentials layered over [`Self::auth`]:
+    /// the most specific scope across both stores wins, and on an identical
+    /// scope the pod Secret wins (same as `auth.merge(pod_auth)`). Kept
+    /// separate so the client can report **which** store's credential
+    /// actually authenticated a pull ([`PullAuthOutcome`]).
+    pub pod_auth: AuthStore,
     /// Registry `host[:port]` entries allowed to use plaintext HTTP instead of HTTPS
     /// (for local/air-gapped/test registries, e.g. `127.0.0.1:5000`, `localhost:5000`).
     pub insecure_registries: Vec<String>,
@@ -116,6 +122,7 @@ impl Default for RegistryConfig {
     fn default() -> Self {
         Self {
             auth: AuthStore::new(),
+            pod_auth: AuthStore::new(),
             insecure_registries: Vec::new(),
             trusted_auth_realms: Vec::new(),
             extra_root_certs_der: Vec::new(),
@@ -155,6 +162,34 @@ impl RegistryConfig {
         self
     }
 
+    /// Sets the per-pod `imagePullSecrets` [`AuthStore`] ([`Self::pod_auth`]).
+    #[must_use]
+    pub fn with_pod_auth(mut self, pod_auth: AuthStore) -> Self {
+        self.pod_auth = pod_auth;
+        self
+    }
+
+    /// The single credential (and its source store) the client would send
+    /// for `(registry, repository)` when challenged: longest scope across
+    /// node and pod stores; a pod Secret wins an exact scope tie.
+    #[must_use]
+    pub fn select_credentials(
+        &self,
+        registry: &str,
+        repository: &str,
+    ) -> Option<(&RegistryCredentials, CredentialSource)> {
+        let node = self.auth.get_for_repository_scoped(registry, repository);
+        let pod = self
+            .pod_auth
+            .get_for_repository_scoped(registry, repository);
+        match (node, pod) {
+            (Some((nl, n)), Some((pl, _))) if nl > pl => Some((n, CredentialSource::Node)),
+            (_, Some((_, p))) => Some((p, CredentialSource::PodSecret)),
+            (Some((_, n)), None) => Some((n, CredentialSource::Node)),
+            (None, None) => None,
+        }
+    }
+
     fn is_insecure(&self, registry: &str) -> bool {
         self.insecure_registries
             .iter()
@@ -182,7 +217,13 @@ pub struct FetchedManifest {
     pub digest: Digest,
     /// Raw manifest JSON payload.
     pub raw_bytes: Vec<u8>,
+    /// The authentication the registry actually accepted for this manifest
+    /// request (observed on the wire, not inferred from configuration).
+    pub auth: PullAuthOutcome,
 }
+
+/// A credential selected for a request, with the store it came from.
+type SelectedCreds<'a> = Option<(&'a RegistryCredentials, CredentialSource)>;
 
 struct RedirectResponse {
     response: http::Response<Incoming>,
@@ -251,7 +292,7 @@ impl RegistryClient {
             &format!("/v2/{}/manifests/{ref_seg}", image.repository()),
         );
 
-        let resp = self
+        let (resp, auth) = self
             .get_with_auth_and_redirects(
                 &url,
                 image.registry(),
@@ -291,6 +332,7 @@ impl RegistryClient {
             document,
             digest: actual_digest,
             raw_bytes,
+            auth,
         })
     }
 
@@ -308,6 +350,51 @@ impl RegistryClient {
         max_bytes: u64,
         store: &ImageStore,
     ) -> Result<PathBuf> {
+        self.fetch_blob_to_store_with_auth(image, digest, expected_size, max_bytes, store)
+            .await
+            .map(|(path, _)| path)
+    }
+
+    /// Proves that the registry serves blob `digest` of `image` to this
+    /// client **without downloading it**: the request is authenticated
+    /// exactly like a real blob fetch (anonymous first, then the selected
+    /// credential on a challenge) and the response body is dropped unread
+    /// once the success status arrived.
+    ///
+    /// Used for blobs a pull satisfied from the local content store: a warm
+    /// cache is no evidence that the registry allows anonymous access to
+    /// them, so their access is re-verified before a pull is reported as
+    /// [`PullAuthOutcome::Anonymous`].
+    ///
+    /// # Errors
+    /// The registry refused the blob (e.g. `401` with no usable credential)
+    /// or the request failed.
+    pub async fn verify_blob_access(
+        &self,
+        image: &ImageReference,
+        digest: Digest,
+    ) -> Result<PullAuthOutcome> {
+        let url = self.registry_url(
+            image.registry(),
+            &format!("/v2/{}/blobs/{digest}", image.repository()),
+        );
+        let (resp, auth) = self
+            .get_with_auth_and_redirects(&url, image.registry(), image.repository(), None)
+            .await?;
+        drop(resp);
+        Ok(auth)
+    }
+
+    /// [`Self::fetch_blob_to_store`] plus the [`PullAuthOutcome`] the
+    /// registry accepted for the blob request (observed on the wire).
+    pub async fn fetch_blob_to_store_with_auth(
+        &self,
+        image: &ImageReference,
+        digest: Digest,
+        expected_size: Option<u64>,
+        max_bytes: u64,
+        store: &ImageStore,
+    ) -> Result<(PathBuf, PullAuthOutcome)> {
         if let Some(sz) = expected_size {
             if sz > max_bytes {
                 return Err(Error::size_limit_exceeded(
@@ -322,7 +409,7 @@ impl RegistryClient {
             image.registry(),
             &format!("/v2/{}/blobs/{digest}", image.repository()),
         );
-        let resp = self
+        let (resp, auth) = self
             .get_with_auth_and_redirects(&url, image.registry(), image.repository(), None)
             .await?;
 
@@ -390,11 +477,12 @@ impl RegistryClient {
         let (tmp_guard, _written_bytes) = writer_result?;
 
         let store_commit = store.clone();
-        tokio::task::spawn_blocking(move || store_commit.commit_blob(tmp_guard, digest))
+        let path = tokio::task::spawn_blocking(move || store_commit.commit_blob(tmp_guard, digest))
             .await
             .map_err(|err| {
                 Error::http(format!("blob commit task join ({digest})"), err.to_string())
-            })?
+            })??;
+        Ok((path, auth))
     }
 
     fn registry_url(&self, registry: &str, path: &str) -> String {
@@ -430,7 +518,7 @@ impl RegistryClient {
         registry: &str,
         repository: &str,
         accept: Option<&str>,
-    ) -> Result<http::Response<Incoming>> {
+    ) -> Result<(http::Response<Incoming>, PullAuthOutcome)> {
         let allow_insecure_downgrade = self.config.is_insecure(registry);
         let err_timeout = safe_timeout_duration(self.config.request_timeout);
 
@@ -440,7 +528,8 @@ impl RegistryClient {
             .await?;
 
         if first.response.status().is_success() {
-            return Ok(first.response);
+            // Served without any credential being sent.
+            return Ok((first.response, PullAuthOutcome::Anonymous));
         }
         if first.response.status() != StatusCode::UNAUTHORIZED {
             return Err(response_status_error(first.response, url, err_timeout).await);
@@ -466,17 +555,24 @@ impl RegistryClient {
         // to a 401 returned after a cross-origin redirect!
         let allow_credentials = !crossed_origin;
 
-        let (auth_header, used_bearer_cache) = match &challenge {
+        let (auth_header, used_bearer_cache, outcome) = match &challenge {
             AuthChallenge::Bearer(bearer) => {
                 // Select the repository credential FIRST and include its SHA-256
                 // fingerprint in the TokenCache key so two repositories with
                 // different credentials receiving an identical Bearer challenge
                 // NEVER share a cached Bearer token.
-                let (realm_parsed, selected_creds, cred_fp) =
+                let (realm_parsed, selected, cred_fp) =
                     self.resolve_bearer_creds(bearer, registry, repository, allow_credentials)?;
+                // No credential selected ⇒ an anonymous Bearer token.
+                let outcome = PullAuthOutcome::from_selected(selected);
+                let selected_creds = selected.map(|(c, _)| c);
                 if allow_credentials {
                     if let Some(cached) = self.token_cache.get(registry, cred_fp, bearer) {
-                        (format!("Bearer {cached}"), Some((bearer.clone(), cred_fp)))
+                        (
+                            format!("Bearer {cached}"),
+                            Some((bearer.clone(), cred_fp)),
+                            outcome,
+                        )
                     } else {
                         let token = self
                             .fetch_bearer_token(
@@ -488,36 +584,19 @@ impl RegistryClient {
                                 true,
                             )
                             .await?;
-                        (format!("Bearer {token}"), None)
+                        (format!("Bearer {token}"), None, outcome)
                     }
                 } else {
                     let token = self
                         .fetch_bearer_token(bearer, &realm_parsed, registry, None, None, false)
                         .await?;
-                    (format!("Bearer {token}"), None)
+                    (format!("Bearer {token}"), None, PullAuthOutcome::Anonymous)
                 }
             }
             AuthChallenge::Basic { .. } => {
-                if !allow_credentials {
-                    return Err(Error::invalid_auth(
-                        "refusing to send registry Basic credentials to cross-origin redirect target",
-                    ));
-                }
-                let creds = self
-                    .config
-                    .auth
-                    .get_for_repository(registry, repository)
-                    .ok_or_else(|| {
-                        Error::invalid_auth(format!(
-                            "registry `{registry}` requires Basic auth, but no credentials configured"
-                        ))
-                    })?;
-                let basic = creds.try_basic_authorization_header().ok_or_else(|| {
-                    Error::invalid_auth(format!(
-                        "registry `{registry}` requires Basic auth, but configured credentials only contain an identitytoken"
-                    ))
-                })?;
-                (basic, None)
+                let (basic, outcome) =
+                    self.basic_challenge_header(registry, repository, allow_credentials)?;
+                (basic, None, outcome)
             }
         };
 
@@ -525,7 +604,7 @@ impl RegistryClient {
             .send_get_following_redirects(url, accept, Some(&auth_header), allow_insecure_downgrade)
             .await?;
         if second.response.status().is_success() {
-            return Ok(second.response);
+            return Ok((second.response, outcome));
         }
 
         // If a cached Bearer token was rejected with 401, invalidate and refresh once.
@@ -533,8 +612,9 @@ impl RegistryClient {
             if let Some((bearer, cred_fp)) = used_bearer_cache {
                 drop(second);
                 self.token_cache.invalidate(registry, cred_fp, &bearer);
-                let (realm_parsed, selected_creds, _) =
+                let (realm_parsed, selected, _) =
                     self.resolve_bearer_creds(&bearer, registry, repository, allow_credentials)?;
+                let selected_creds = selected.map(|(c, _)| c);
                 let fresh = self
                     .fetch_bearer_token(
                         &bearer,
@@ -555,7 +635,7 @@ impl RegistryClient {
                     )
                     .await?;
                 if third.response.status().is_success() {
-                    return Ok(third.response);
+                    return Ok((third.response, outcome));
                 }
                 return Err(response_status_error(third.response, url, err_timeout).await);
             }
@@ -564,13 +644,42 @@ impl RegistryClient {
         Err(response_status_error(second.response, url, err_timeout).await)
     }
 
+    /// `Authorization: Basic …` for a Basic challenge, with the outcome
+    /// crediting the selected credential.
+    fn basic_challenge_header(
+        &self,
+        registry: &str,
+        repository: &str,
+        allow_credentials: bool,
+    ) -> Result<(String, PullAuthOutcome)> {
+        if !allow_credentials {
+            return Err(Error::invalid_auth(
+                "refusing to send registry Basic credentials to cross-origin redirect target",
+            ));
+        }
+        let (creds, source) = self
+            .config
+            .select_credentials(registry, repository)
+            .ok_or_else(|| {
+                Error::invalid_auth(format!(
+                    "registry `{registry}` requires Basic auth, but no credentials configured"
+                ))
+            })?;
+        let basic = creds.try_basic_authorization_header().ok_or_else(|| {
+            Error::invalid_auth(format!(
+                "registry `{registry}` requires Basic auth, but configured credentials only contain an identitytoken"
+            ))
+        })?;
+        Ok((basic, PullAuthOutcome::from_selected(Some((creds, source)))))
+    }
+
     fn resolve_bearer_creds<'a>(
         &'a self,
         bearer: &crate::auth::BearerChallenge,
         registry: &str,
         repository: &str,
         allow_credentials: bool,
-    ) -> Result<(ParsedUrl, Option<&'a RegistryCredentials>, Option<Digest>)> {
+    ) -> Result<(ParsedUrl, SelectedCreds<'a>, Option<Digest>)> {
         let realm_parsed = ParsedUrl::parse(&bearer.realm)?;
         let registry_is_insecure = self.config.is_insecure(registry);
         if !realm_parsed.is_https && !registry_is_insecure {
@@ -582,13 +691,13 @@ impl RegistryClient {
         let realm_trusted_for_creds = allow_credentials
             && (realm_parsed.is_https || registry_is_insecure)
             && self.is_trusted_auth_realm(registry, &realm_parsed);
-        let selected_creds = if realm_trusted_for_creds {
-            self.config.auth.get_for_repository(registry, repository)
+        let selected = if realm_trusted_for_creds {
+            self.config.select_credentials(registry, repository)
         } else {
             None
         };
-        let cred_fp = selected_creds.map(RegistryCredentials::cache_fingerprint);
-        Ok((realm_parsed, selected_creds, cred_fp))
+        let cred_fp = selected.map(|(c, _)| c.cache_fingerprint());
+        Ok((realm_parsed, selected, cred_fp))
     }
 
     async fn fetch_bearer_token(

@@ -39,21 +39,23 @@ type extractor struct {
 	groups  []*groupState
 	byKey   map[string]*groupState
 	byPkg   map[string]*groupState
-	msgs    map[reflect.Type]*msgState
-	wk      map[reflect.Type]wellKnown
-	srcs    map[string]*pkgSource
-	srcDirs map[string]string
+	msgs       map[reflect.Type]*msgState
+	wk         map[reflect.Type]wellKnown
+	unions     map[reflect.Type]string
+	srcs       map[string]*pkgSource
+	srcDirs    map[string]string
 	// quirksSeen records the knownLabelQuirks entries actually hit.
 	quirksSeen map[string]bool
 }
 
 func newExtractor() (*extractor, error) {
 	x := &extractor{
-		byKey: map[string]*groupState{},
-		byPkg: map[string]*groupState{},
-		msgs:  map[reflect.Type]*msgState{},
-		wk:    map[reflect.Type]wellKnown{},
-		srcs:  map[string]*pkgSource{},
+		byKey:  map[string]*groupState{},
+		byPkg:  map[string]*groupState{},
+		msgs:   map[reflect.Type]*msgState{},
+		wk:     map[reflect.Type]wellKnown{},
+		unions: jsonUnionTypes(),
+		srcs:   map[string]*pkgSource{},
 
 		quirksSeen: map[string]bool{},
 	}
@@ -157,10 +159,13 @@ func (x *extractor) visit(t reflect.Type) error {
 	if prev := g.byName[t.Name()]; prev != nil {
 		return fmt.Errorf("%s: duplicate message name %s", g.spec.key, t.Name())
 	}
-	if err := x.checkCustom(t); err != nil {
-		return err
+	unionKind := x.unions[t]
+	if unionKind == "" {
+		if err := x.checkCustom(t); err != nil {
+			return err
+		}
 	}
-	m := &msgState{t: t, g: g, ir: &irMsg{Name: t.Name(), Fields: []*irField{}}}
+	m := &msgState{t: t, g: g, ir: &irMsg{Name: t.Name(), JSONUnion: unionKind, Fields: []*irField{}}}
 	x.msgs[t] = m
 	g.byName[t.Name()] = m
 	g.msgs = append(g.msgs, m)
@@ -169,7 +174,7 @@ func (x *extractor) visit(t reflect.Type) error {
 		if !sf.IsExported() {
 			continue
 		}
-		f, elem, named, err := x.classify(sf)
+		f, elem, named, err := x.classify(sf, unionKind != "")
 		if err != nil {
 			return fmt.Errorf("%s.%s: %w", t.Name(), sf.Name, err)
 		}
@@ -299,6 +304,9 @@ func (x *extractor) scalarOrMsg(t reflect.Type) (string, reflect.Type, error) {
 		}
 		return w.kind, nil, nil
 	}
+	if _, ok := x.unions[t]; ok {
+		return "msg", t, nil
+	}
 	if err := x.checkCustom(t); err != nil {
 		return "", nil, err
 	}
@@ -343,6 +351,9 @@ func isBytes(t reflect.Type) bool {
 // not in the well-known registry (registered types have hand-written codecs).
 func (x *extractor) checkCustomUnlessWellKnown(t reflect.Type) error {
 	if _, ok := x.wk[t]; ok {
+		return nil
+	}
+	if _, ok := x.unions[t]; ok {
 		return nil
 	}
 	return x.checkCustom(t)
@@ -412,7 +423,7 @@ func (x *extractor) typeRef(t reflect.Type) (irType, reflect.Type, bool, error) 
 }
 
 // classify maps one exported struct field; nil means `json:"-"`.
-func (x *extractor) classify(sf reflect.StructField) (*irField, reflect.Type, bool, error) {
+func (x *extractor) classify(sf reflect.StructField, isJSONUnion bool) (*irField, reflect.Type, bool, error) {
 	jtag, hasJSON := sf.Tag.Lookup("json")
 	ptag := sf.Tag.Get("protobuf")
 	if jtag == "-" {
@@ -438,6 +449,12 @@ func (x *extractor) classify(sf reflect.StructField) (*irField, reflect.Type, bo
 	if f.JSON == "" {
 		if sf.Anonymous {
 			f.Inline = true
+		} else if isJSONUnion {
+			// Union structs carry a custom JSON marshaler and omit `json:` tags.
+			// Keeping the Go name lets Rust snake_case turn `JSONSchemas` into
+			// `json_schemas` (rather than `j_son_schemas`).
+			f.JSON = sf.Name
+			f.OmitEmpty = true
 		} else if !hasJSON {
 			return nil, nil, false, fmt.Errorf("exported field without a json tag")
 		} else {
@@ -480,11 +497,15 @@ func (x *extractor) classify(sf reflect.StructField) (*irField, reflect.Type, bo
 	}
 	f.Type = typ
 	// Nullable: Go nil and empty are observably different, so the Rust storage
-	// is Option<_>. A slice / []byte without omitempty marshals nil as `null`
-	// and empty as `[]` / `""`. A map is always nullable: besides `null` vs
-	// `{}` on the wire, decoding `{}` yields an empty non-nil map, which
-	// defaulting observes (SetDefaults_NodeStatus copies capacity only when
-	// allocatable == nil; ConfigMap.data is allocated only when nil).
+	// is Option<_>. A slice without omitempty marshals nil as `null` and empty
+	// as `[]`. A `[]byte` field is ALWAYS nullable regardless of JSON omitempty
+	// because gogo protobuf marshals nil by omitting the field and non-nil empty
+	// `[]byte{}` as a zero-length bytes field (`tag 00`), e.g.
+	// `admissionregistration/v1.WebhookClientConfig.CABundle` (`if m.CABundle != nil`).
+	// A map is always nullable: besides `null` vs `{}` on the wire, decoding `{}`
+	// yields an empty non-nil map, which defaulting observes
+	// (SetDefaults_NodeStatus copies capacity only when allocatable == nil;
+	// ConfigMap.data is allocated only when nil).
 	switch typ.Shape {
 	case "list":
 		f.Nullable = !f.OmitEmpty
@@ -492,7 +513,7 @@ func (x *extractor) classify(sf reflect.StructField) (*irField, reflect.Type, bo
 		f.Nullable = true
 	case "value":
 		if typ.Kind == "bytes" {
-			f.Nullable = !f.OmitEmpty
+			f.Nullable = true
 		}
 	}
 	// NullableValue: the map value is itself a slice ([]byte, []string), so a

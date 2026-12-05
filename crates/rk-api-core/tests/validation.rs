@@ -18,12 +18,13 @@ use rk_api_core::core_v1::{
     Volume, VolumeDevice, VolumeProjection, VolumeSource,
 };
 use rk_api_core::validation::{
-    ErrorList, FieldError, FieldErrorType as T, ServiceValidationOptions, validate_binding,
-    validate_config_map, validate_config_map_update, validate_endpoints, validate_namespace,
-    validate_node, validate_node_update, validate_pod, validate_pod_template_spec,
-    validate_pod_update, validate_secret, validate_secret_update, validate_service,
-    validate_service_account, validate_service_update, validate_service_update_with_options,
-    validate_service_with_options,
+    ErrorList, FieldError, FieldErrorType as T, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
+    PodValidationOptions, ServiceValidationOptions, validate_binding, validate_config_map,
+    validate_config_map_update, validate_endpoints, validate_namespace, validate_node,
+    validate_node_update, validate_pod, validate_pod_specific_annotation_updates,
+    validate_pod_template_spec, validate_pod_template_spec_with_options, validate_pod_update,
+    validate_secret, validate_secret_update, validate_service, validate_service_account,
+    validate_service_update, validate_service_update_with_options, validate_service_with_options,
 };
 use rk_api_meta::validation::FieldPath;
 use rk_api_meta::{GroupResource, ObjectMeta, Quantity};
@@ -1877,4 +1878,177 @@ fn legacy_indivisible_hugepages_are_kept_on_update() {
         errs.contains(T::Invalid, "spec.resources.limits[hugepages-2Mi]"),
         "{errs}"
     );
+}
+
+#[test]
+fn pod_deletion_cost_strict_grammar_and_legacy_update_compat() {
+    let cost_field = format!("metadata.annotations[{POD_DELETION_COST}]");
+    let set_cost = |p: &mut Pod, v: &str| {
+        p.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(POD_DELETION_COST.to_owned(), v.to_owned());
+    };
+
+    // Valid values matching upstream `helper.GetDeletionCostFromPodAnnotations`
+    // (`pkg/apis/core/helper/helpers.go:529`) pass on create.
+    for valid in ["0", "10", "-5", "-0", "-08", "2147483647", "-2147483648"] {
+        let errs = pod_with(|p| set_cost(p, valid));
+        assert_valid(&errs);
+    }
+
+    // Leading '+', leading zeros, empty, non-integers and int32 overflow are
+    // rejected on create with the exact upstream path and message.
+    for invalid in [
+        "+10",
+        "+0",
+        "008",
+        "00",
+        "",
+        "-",
+        "-+1",
+        "text",
+        "2147483648",
+        "-2147483649",
+        " 10",
+        "10 ",
+    ] {
+        let errs = pod_with(|p| set_cost(p, invalid));
+        assert_only(&errs, T::Invalid, &cost_field);
+        assert!(
+            errs.iter()
+                .all(|e| e.body().contains("must be a 32bit integer")),
+            "{invalid}: {errs}"
+        );
+    }
+
+    // Update / status-update from a Pod without (or with valid) deletion cost
+    // rejects "+10", "008", and "invalid".
+    let clean_old = fixtures::pod();
+    let mut valid_old = fixtures::pod();
+    set_cost(&mut valid_old, "10");
+    for old in [&clean_old, &valid_old] {
+        for bad in ["+10", "008", "invalid"] {
+            let mut new = old.clone();
+            set_cost(&mut new, bad);
+            assert_only(&validate_pod_update(&new, old), T::Invalid, &cost_field);
+            assert_only(
+                &validate_pod_specific_annotation_updates(
+                    &new,
+                    old,
+                    &FieldPath::new("metadata").child("annotations"),
+                ),
+                T::Invalid,
+                &cost_field,
+            );
+        }
+    }
+
+    // Pre-existing invalid `pod-deletion-cost` on the old Pod allows both
+    // Pod updates and `/status` updates (`pkg/api/pod/util.go:498`), while
+    // keeping immutable-annotation guards intact.
+    for legacy in ["invalid", "+10", "008"] {
+        let mut old = fixtures::pod();
+        set_cost(&mut old, legacy);
+
+        let updated = with_new_image(&old);
+        assert_valid(&validate_pod_update(&updated, &old));
+
+        let mut status_updated = old.clone();
+        status_updated.status.phase = "Running".to_owned();
+        assert_valid(&validate_pod_specific_annotation_updates(
+            &status_updated,
+            &old,
+            &FieldPath::new("metadata").child("annotations"),
+        ));
+
+        let mut mirror_added = old.clone();
+        mirror_added
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(MIRROR_POD_ANNOTATION_KEY.to_owned(), "hash".to_owned());
+        let mirror_errs = validate_pod_specific_annotation_updates(
+            &mirror_added,
+            &old,
+            &FieldPath::new("metadata").child("annotations"),
+        );
+        assert!(
+            mirror_errs.contains(
+                T::Forbidden,
+                &format!("metadata.annotations[{MIRROR_POD_ANNOTATION_KEY}]")
+            ),
+            "{mirror_errs}"
+        );
+    }
+}
+
+#[test]
+fn pod_template_spec_deletion_cost_update_compat() {
+    let path = FieldPath::new("spec").child("template");
+    let cost_field = format!("spec.template.annotations[{POD_DELETION_COST}]");
+    let set_cost = |t: &mut rk_api_core::core_v1::PodTemplateSpec, v: &str| {
+        t.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(POD_DELETION_COST.to_owned(), v.to_owned());
+    };
+
+    // Create validation stays strict.
+    for bad in ["+10", "008", "invalid"] {
+        let mut t = fixtures::pod_template();
+        set_cost(&mut t, bad);
+        assert_only(
+            &validate_pod_template_spec(&t, &path),
+            T::Invalid,
+            &cost_field,
+        );
+    }
+
+    // Update from a clean or valid old template still rejects invalid values.
+    let clean_old = fixtures::pod_template();
+    let mut valid_old = fixtures::pod_template();
+    set_cost(&mut valid_old, "10");
+    for old in [&clean_old, &valid_old] {
+        let opts = PodValidationOptions::for_pod_template_update(old);
+        assert!(!opts.resource_is_pod);
+        assert!(!opts.allow_invalid_pod_deletion_cost);
+        for bad in ["+10", "008", "invalid"] {
+            let mut new = old.clone();
+            set_cost(&mut new, bad);
+            assert_only(
+                &validate_pod_template_spec_with_options(&new, opts, &path),
+                T::Invalid,
+                &cost_field,
+            );
+        }
+    }
+
+    // Pre-existing invalid `pod-deletion-cost` on the old template relaxes
+    // only that check on update while keeping template rules intact.
+    for legacy in ["+10", "008", "invalid"] {
+        let mut old = fixtures::pod_template();
+        set_cost(&mut old, legacy);
+        let opts = PodValidationOptions::for_pod_template_update(&old);
+        assert!(!opts.resource_is_pod);
+        assert!(opts.allow_invalid_pod_deletion_cost);
+
+        let updated = old.clone();
+        assert_valid(&validate_pod_template_spec_with_options(
+            &updated, opts, &path,
+        ));
+
+        // Unrelated template validation (e.g. forbidden ephemeralContainers)
+        // still runs.
+        let mut with_ephemeral = old.clone();
+        with_ephemeral
+            .spec
+            .ephemeral_containers
+            .push(Default::default());
+        let errs = validate_pod_template_spec_with_options(&with_ephemeral, opts, &path);
+        assert!(
+            errs.contains(T::Forbidden, "spec.template.spec.ephemeralContainers"),
+            "{errs}"
+        );
+    }
 }

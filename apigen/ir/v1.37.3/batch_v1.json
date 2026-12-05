@@ -1,0 +1,144 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "batch/v1",
+ "group": "batch",
+ "version": "v1",
+ "go_package": "k8s.io/api/batch/v1",
+ "proto_package": "k8s.io.api.batch.v1",
+ "messages": [
+  {"name":"CronJob","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"batch/v1.CronJobSpec"},"go_type":"v1.CronJobSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"batch/v1.CronJobStatus"},"go_type":"v1.CronJobStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CronJobList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"batch/v1.CronJob"},"go_type":"[]v1.CronJob","nullable":true}
+  ]},
+  {"name":"CronJobSpec","fields": [
+   {"go":"Schedule","json":"schedule","tag":1,"proto_name":"schedule","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"TimeZone","json":"timeZone","tag":8,"proto_name":"timeZone","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"StartingDeadlineSeconds","json":"startingDeadlineSeconds","tag":2,"proto_name":"startingDeadlineSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"ConcurrencyPolicy","json":"concurrencyPolicy","tag":3,"proto_name":"concurrencyPolicy","type":{"shape":"value","kind":"str"},"go_type":"v1.ConcurrencyPolicy","omit_empty":true,"optional":true},
+   {"go":"Suspend","json":"suspend","tag":4,"proto_name":"suspend","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"JobTemplate","json":"jobTemplate","tag":5,"proto_name":"jobTemplate","type":{"shape":"value","kind":"msg","msg":"batch/v1.JobTemplateSpec"},"go_type":"v1.JobTemplateSpec"},
+   {"go":"SuccessfulJobsHistoryLimit","json":"successfulJobsHistoryLimit","tag":6,"proto_name":"successfulJobsHistoryLimit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"FailedJobsHistoryLimit","json":"failedJobsHistoryLimit","tag":7,"proto_name":"failedJobsHistoryLimit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CronJobStatus","fields": [
+   {"go":"Active","json":"active","tag":1,"proto_name":"active","type":{"shape":"list","kind":"msg","msg":"core/v1.ObjectReference"},"go_type":"[]v1.ObjectReference","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"LastScheduleTime","json":"lastScheduleTime","tag":4,"proto_name":"lastScheduleTime","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"LastSuccessfulTime","json":"lastSuccessfulTime","tag":5,"proto_name":"lastSuccessfulTime","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true}
+  ]},
+  {"name":"Job","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"batch/v1.JobSpec"},"go_type":"v1.JobSpec","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"batch/v1.JobStatus"},"go_type":"v1.JobStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"JobCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.JobConditionType"},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus"},
+   {"go":"LastProbeTime","json":"lastProbeTime","tag":3,"proto_name":"lastProbeTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":4,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":5,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":6,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"JobList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"batch/v1.Job"},"go_type":"[]v1.Job","nullable":true}
+  ]},
+  {"name":"JobSchedulingConfiguration","fields": [
+   {"go":"SchedulingPolicy","json":"schedulingPolicy","tag":1,"proto_name":"schedulingPolicy","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupSchedulingPolicy"},"go_type":"*v1alpha3.WorkloadPodGroupSchedulingPolicy","omit_empty":true,"optional":true},
+   {"go":"SchedulingConstraints","json":"schedulingConstraints","tag":2,"proto_name":"schedulingConstraints","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupSchedulingConstraints"},"go_type":"*v1alpha3.WorkloadPodGroupSchedulingConstraints","omit_empty":true,"optional":true},
+   {"go":"DisruptionMode","json":"disruptionMode","tag":3,"proto_name":"disruptionMode","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupDisruptionMode"},"go_type":"*v1alpha3.WorkloadPodGroupDisruptionMode","omit_empty":true,"optional":true},
+   {"go":"ResourceClaims","json":"resourceClaims","tag":4,"proto_name":"resourceClaims","type":{"shape":"list","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupResourceClaim"},"go_type":"[]v1alpha3.WorkloadPodGroupResourceClaim","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
+  ]},
+  {"name":"JobSpec","fields": [
+   {"go":"Parallelism","json":"parallelism","tag":1,"proto_name":"parallelism","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Completions","json":"completions","tag":2,"proto_name":"completions","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"ActiveDeadlineSeconds","json":"activeDeadlineSeconds","tag":3,"proto_name":"activeDeadlineSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"PodFailurePolicy","json":"podFailurePolicy","tag":11,"proto_name":"podFailurePolicy","type":{"shape":"ptr","kind":"msg","msg":"batch/v1.PodFailurePolicy"},"go_type":"*v1.PodFailurePolicy","omit_empty":true,"optional":true},
+   {"go":"SuccessPolicy","json":"successPolicy","tag":16,"proto_name":"successPolicy","type":{"shape":"ptr","kind":"msg","msg":"batch/v1.SuccessPolicy"},"go_type":"*v1.SuccessPolicy","omit_empty":true,"optional":true},
+   {"go":"BackoffLimit","json":"backoffLimit","tag":7,"proto_name":"backoffLimit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"BackoffLimitPerIndex","json":"backoffLimitPerIndex","tag":12,"proto_name":"backoffLimitPerIndex","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"MaxFailedIndexes","json":"maxFailedIndexes","tag":13,"proto_name":"maxFailedIndexes","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Selector","json":"selector","tag":4,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true},
+   {"go":"ManualSelector","json":"manualSelector","tag":5,"proto_name":"manualSelector","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"Template","json":"template","tag":6,"proto_name":"template","type":{"shape":"value","kind":"msg","msg":"core/v1.PodTemplateSpec"},"go_type":"v1.PodTemplateSpec"},
+   {"go":"TTLSecondsAfterFinished","json":"ttlSecondsAfterFinished","tag":8,"proto_name":"ttlSecondsAfterFinished","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"CompletionMode","json":"completionMode","tag":9,"proto_name":"completionMode","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.CompletionMode","omit_empty":true,"optional":true},
+   {"go":"Suspend","json":"suspend","tag":10,"proto_name":"suspend","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"PodReplacementPolicy","json":"podReplacementPolicy","tag":14,"proto_name":"podReplacementPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PodReplacementPolicy","omit_empty":true,"optional":true},
+   {"go":"ManagedBy","json":"managedBy","tag":15,"proto_name":"managedBy","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Scheduling","json":"scheduling","tag":17,"proto_name":"scheduling","type":{"shape":"ptr","kind":"msg","msg":"batch/v1.JobSchedulingConfiguration"},"go_type":"*v1.JobSchedulingConfiguration","omit_empty":true,"optional":true}
+  ]},
+  {"name":"JobStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"batch/v1.JobCondition"},"go_type":"[]v1.JobCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"atomic"},
+   {"go":"StartTime","json":"startTime","tag":2,"proto_name":"startTime","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"CompletionTime","json":"completionTime","tag":3,"proto_name":"completionTime","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"Active","json":"active","tag":4,"proto_name":"active","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"Succeeded","json":"succeeded","tag":5,"proto_name":"succeeded","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"Failed","json":"failed","tag":6,"proto_name":"failed","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"Terminating","json":"terminating","tag":11,"proto_name":"terminating","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"CompletedIndexes","json":"completedIndexes","tag":7,"proto_name":"completedIndexes","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"FailedIndexes","json":"failedIndexes","tag":10,"proto_name":"failedIndexes","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"UncountedTerminatedPods","json":"uncountedTerminatedPods","tag":8,"proto_name":"uncountedTerminatedPods","type":{"shape":"ptr","kind":"msg","msg":"batch/v1.UncountedTerminatedPods"},"go_type":"*v1.UncountedTerminatedPods","omit_empty":true,"optional":true},
+   {"go":"Ready","json":"ready","tag":9,"proto_name":"ready","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true}
+  ]},
+  {"name":"JobTemplateSpec","fields": [
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"batch/v1.JobSpec"},"go_type":"v1.JobSpec","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodFailurePolicy","fields": [
+   {"go":"Rules","json":"rules","tag":1,"proto_name":"rules","type":{"shape":"list","kind":"msg","msg":"batch/v1.PodFailurePolicyRule"},"go_type":"[]v1.PodFailurePolicyRule","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"PodFailurePolicyOnExitCodesRequirement","fields": [
+   {"go":"ContainerName","json":"containerName","tag":1,"proto_name":"containerName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Operator","json":"operator","tag":2,"proto_name":"operator","type":{"shape":"value","kind":"str"},"go_type":"v1.PodFailurePolicyOnExitCodesOperator"},
+   {"go":"Values","json":"values","tag":3,"proto_name":"values","type":{"shape":"list","kind":"i32"},"go_type":"[]int32","nullable":true,"list_type":"set"}
+  ]},
+  {"name":"PodFailurePolicyOnPodConditionsPattern","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.PodConditionType"},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus","optional":true}
+  ]},
+  {"name":"PodFailurePolicyRule","fields": [
+   {"go":"Action","json":"action","tag":1,"proto_name":"action","type":{"shape":"value","kind":"str"},"go_type":"v1.PodFailurePolicyAction"},
+   {"go":"OnExitCodes","json":"onExitCodes","tag":2,"proto_name":"onExitCodes","type":{"shape":"ptr","kind":"msg","msg":"batch/v1.PodFailurePolicyOnExitCodesRequirement"},"go_type":"*v1.PodFailurePolicyOnExitCodesRequirement","omit_empty":true,"optional":true},
+   {"go":"OnPodConditions","json":"onPodConditions","tag":3,"proto_name":"onPodConditions","type":{"shape":"list","kind":"msg","msg":"batch/v1.PodFailurePolicyOnPodConditionsPattern"},"go_type":"[]v1.PodFailurePolicyOnPodConditionsPattern","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"SuccessPolicy","fields": [
+   {"go":"Rules","json":"rules","tag":1,"proto_name":"rules","type":{"shape":"list","kind":"msg","msg":"batch/v1.SuccessPolicyRule"},"go_type":"[]v1.SuccessPolicyRule","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"SuccessPolicyRule","fields": [
+   {"go":"SucceededIndexes","json":"succeededIndexes","tag":1,"proto_name":"succeededIndexes","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"SucceededCount","json":"succeededCount","tag":2,"proto_name":"succeededCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"UncountedTerminatedPods","fields": [
+   {"go":"Succeeded","json":"succeeded","tag":1,"proto_name":"succeeded","type":{"shape":"list","kind":"str"},"go_type":"[]types.UID","omit_empty":true,"optional":true,"list_type":"set"},
+   {"go":"Failed","json":"failed","tag":2,"proto_name":"failed","type":{"shape":"list","kind":"str"},"go_type":"[]types.UID","omit_empty":true,"optional":true,"list_type":"set"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"CronJob","msg":"batch/v1.CronJob","list_kind":"CronJobList","list_msg":"batch/v1.CronJobList","plural":"cronjobs","singular":"cronjob","namespaced":true,"short_names":["cj"],"categories":["all"],"subresources":["status"]},
+  {"kind":"Job","msg":"batch/v1.Job","list_kind":"JobList","list_msg":"batch/v1.JobList","plural":"jobs","singular":"job","namespaced":true,"short_names":[],"categories":["all"],"subresources":["status"]}
+ ],
+ "defaults": [
+  {"msg":"batch/v1.CronJobSpec","field":"concurrencyPolicy","root":"batch/v1.CronJob","op":"set_if_empty","value":"\"Allow\"","source":"set_defaults","func":"SetDefaults_CronJob"},
+  {"msg":"batch/v1.CronJobSpec","field":"failedJobsHistoryLimit","root":"batch/v1.CronJob","op":"set_if_nil","value":"1","source":"set_defaults","func":"SetDefaults_CronJob"},
+  {"msg":"batch/v1.CronJobSpec","field":"successfulJobsHistoryLimit","root":"batch/v1.CronJob","op":"set_if_nil","value":"3","source":"set_defaults","func":"SetDefaults_CronJob"},
+  {"msg":"batch/v1.CronJobSpec","field":"suspend","root":"batch/v1.CronJob","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_CronJob"},
+  {"msg":"batch/v1.JobSpec","field":"backoffLimit","root":"batch/v1.Job","op":"computed","value":"6","source":"set_defaults","func":"SetDefaults_Job","rule":"job.backoffLimit"},
+  {"msg":"batch/v1.JobSpec","field":"completionMode","root":"batch/v1.Job","op":"set_if_nil","value":"\"NonIndexed\"","source":"set_defaults","func":"SetDefaults_Job"},
+  {"msg":"batch/v1.JobSpec","field":"completions","root":"batch/v1.Job","op":"computed","value":"1","source":"set_defaults","func":"SetDefaults_Job","rule":"job.completionsWhenBothNil"},
+  {"msg":"batch/v1.JobSpec","field":"manualSelector","root":"batch/v1.Job","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_Job"},
+  {"msg":"batch/v1.JobSpec","field":"parallelism","root":"batch/v1.Job","op":"set_if_nil","value":"1","source":"set_defaults","func":"SetDefaults_Job"},
+  {"msg":"batch/v1.JobSpec","field":"podReplacementPolicy","root":"batch/v1.Job","op":"computed","value":"\"TerminatingOrFailed\"","source":"set_defaults","func":"SetDefaults_Job","rule":"job.podReplacementPolicy"},
+  {"msg":"batch/v1.JobSpec","field":"suspend","root":"batch/v1.Job","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_Job"},
+  {"msg":"batch/v1.PodFailurePolicyOnPodConditionsPattern","field":"status","op":"set_if_empty","value":"\"True\"","source":"set_defaults","func":"SetDefaults_PodFailurePolicyOnPodConditionsPattern"},
+  {"msg":"meta/v1.ObjectMeta","field":"labels","root":"batch/v1.Job","op":"computed","source":"set_defaults","func":"SetDefaults_Job","rule":"job.labelsFromTemplateLabels"}
+ ]
+}

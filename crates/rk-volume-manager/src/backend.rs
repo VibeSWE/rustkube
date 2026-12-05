@@ -1,0 +1,149 @@
+//! The CSI operation seam between the reconciler and real drivers.
+
+use std::future::Future;
+use std::time::Duration;
+
+use rk_csi_node::csi::{
+    NodePublishVolumeRequest, NodeStageVolumeRequest, NodeUnpublishVolumeRequest,
+    NodeUnstageVolumeRequest,
+};
+use rk_csi_node::{Code, CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver, Status};
+
+/// CSI node operations used by the volume manager.
+///
+/// Implementations must be idempotent per the CSI spec (the reconciler
+/// re-issues calls whose outcome is uncertain after timeouts or crashes).
+/// [`CsiRegistryBackend`] is the production implementation; tests plug in
+/// fault-injecting fakes.
+pub trait VolumeBackend: Send + Sync + 'static {
+    /// `NodeGetCapabilities` of `driver` (`UNAVAILABLE` while unregistered).
+    fn node_capabilities(
+        &self,
+        driver: &str,
+    ) -> impl Future<Output = Result<NodeCapabilities, Status>> + Send;
+
+    /// `NodeStageVolume`.
+    fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> impl Future<Output = Result<(), Status>> + Send;
+
+    /// `NodeUnstageVolume`.
+    fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> impl Future<Output = Result<(), Status>> + Send;
+
+    /// `NodePublishVolume`.
+    fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> impl Future<Output = Result<(), Status>> + Send;
+
+    /// `NodeUnpublishVolume`.
+    fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> impl Future<Output = Result<(), Status>> + Send;
+}
+
+/// [`VolumeBackend`] over drivers registered by `rk-csi-node`'s
+/// `PluginWatcher`.
+#[derive(Clone, Debug)]
+pub struct CsiRegistryBackend {
+    registry: CsiPluginRegistry,
+    timeout: Option<Duration>,
+}
+
+impl CsiRegistryBackend {
+    /// Backend over `registry` using each driver's configured RPC deadline.
+    #[must_use]
+    pub fn new(registry: CsiPluginRegistry) -> Self {
+        Self {
+            registry,
+            timeout: None,
+        }
+    }
+
+    /// Overrides the per-RPC deadline for volume operations.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// The registry.
+    #[must_use]
+    pub fn registry(&self) -> &CsiPluginRegistry {
+        &self.registry
+    }
+
+    fn driver(&self, name: &str) -> Result<std::sync::Arc<RegisteredCsiDriver>, Status> {
+        self.registry.get(name).ok_or_else(|| {
+            Status::new(
+                Code::Unavailable,
+                format!("driver name {name} not found in the list of registered CSI drivers"),
+            )
+        })
+    }
+
+    fn client(&self, name: &str) -> Result<rk_csi_node::CsiNodeClient, Status> {
+        let d = self.driver(name)?;
+        Ok(match self.timeout {
+            Some(t) => d.client.with_timeout(t),
+            None => d.client.clone(),
+        })
+    }
+}
+
+impl VolumeBackend for CsiRegistryBackend {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        // Registration cached the capabilities; avoid an RPC per volume.
+        Ok(self.driver(driver)?.capabilities)
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.client(driver)?.node_stage_volume(&req).await.map(drop)
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.client(driver)?
+            .node_unstage_volume(&req)
+            .await
+            .map(drop)
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.client(driver)?
+            .node_publish_volume(&req)
+            .await
+            .map(drop)
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.client(driver)?
+            .node_unpublish_volume(&req)
+            .await
+            .map(drop)
+    }
+}

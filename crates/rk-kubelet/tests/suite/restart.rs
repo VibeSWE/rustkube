@@ -1,0 +1,158 @@
+//! Kubelet restart: running containers are adopted (never restarted, hooks
+//! not re-run, readiness not flapped), crashed-while-down containers are
+//! restarted, and orphaned runtime pods are cleaned up.
+
+use std::time::Duration;
+
+use rk_api_core::core_v1 as v1;
+use rk_kubelet::fake::ContainerScript;
+use rk_kubelet::runtime::{ContainerConfig, PodRuntime, SandboxConfig, container_id};
+
+use crate::harness::{
+    Harness, condition, container, exec_handler, exec_probe, pod, status_of, wait_until,
+};
+
+fn probed_app() -> v1::Container {
+    let mut c = container("app");
+    c.readiness_probe = Some(exec_probe(&["ready"], 1, 1));
+    c.liveness_probe = Some(exec_probe(&["live"], 5, 3));
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        post_start: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(&["hook"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    c
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_adopts_running_pods_and_cleans_orphans() {
+    let mut h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![probed_app()]));
+    let uid = created.metadata.uid.clone();
+    wait_until("Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    let before = h.pod("web").expect("pod");
+    let cid_before = status_of(&before, "app").expect("app").container_id.clone();
+
+    // An orphan: runtime pod whose API object no longer exists.
+    let orphan = "orphan-uid-1";
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: orphan.to_owned(),
+        name: "gone".to_owned(),
+        namespace: "default".to_owned(),
+        ..SandboxConfig::default()
+    })
+    .await
+    .expect("sandbox");
+    let oid = container_id(orphan, "app", 0);
+    h.rt.create_container(&ContainerConfig {
+        pod_uid: orphan.to_owned(),
+        name: "app".to_owned(),
+        id: oid.clone(),
+        ..ContainerConfig::default()
+    })
+    .await
+    .expect("create");
+    h.rt.start_container(&oid).await.expect("start");
+
+    let history_len = h.api.history::<v1::Pod>("default", "web").len();
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    assert_eq!(
+        h.ops_matching("start app#").len(),
+        2,
+        "only the app + the orphan ever started"
+    );
+    assert_eq!(
+        h.ops_matching("exec app hook").len(),
+        1,
+        "postStart is not re-run"
+    );
+    assert!(
+        h.ops_matching("stop app#0")
+            .iter()
+            .all(|o| o.op.contains("grace=2s")),
+        "only the orphan was stopped"
+    );
+    let after = h.pod("web").expect("pod");
+    assert_eq!(
+        status_of(&after, "app").expect("app").container_id,
+        cid_before
+    );
+    assert_eq!(status_of(&after, "app").expect("app").restart_count, 0);
+    let flapped = h.api.history::<v1::Pod>("default", "web")[history_len..]
+        .iter()
+        .any(|p| condition(p, "Ready").as_deref() == Some("False"));
+    assert!(!flapped, "readiness seeded from the last reported status");
+    assert!(!h.rt.sandbox_uids().contains(&orphan.to_owned()));
+    assert_eq!(h.kubelet.stats().orphans_cleaned, 1);
+    assert!(
+        h.containers_named(&uid, "app")
+            .iter()
+            .all(|c| c.attempt == 0)
+    );
+
+    // The adopting kubelet fully owns the pod: graceful delete works.
+    h.api
+        .delete::<v1::Pod>("default", "web", Some(5))
+        .expect("delete");
+    wait_until("deleted", Duration::from_secs(30), || {
+        h.pod("web").is_none()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn containers_that_crashed_while_the_kubelet_was_down_are_restarted() {
+    let mut h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    let id = h.containers_named(&uid, "app").pop().expect("app").id;
+    h.rt.crash(&id, 137);
+    h.restart_kubelet().await;
+    wait_until("restarted", Duration::from_secs(30), || {
+        h.pod("web")
+            .and_then(|p| status_of(&p, "app").map(|s| s.restart_count))
+            == Some(1)
+    })
+    .await;
+    let p = h.pod("web").expect("pod");
+    let last = status_of(&p, "app")
+        .and_then(|s| s.last_state.terminated.clone())
+        .expect("lastState");
+    assert_eq!(last.exit_code, 137);
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pods_deleted_while_the_kubelet_was_down_are_torn_down() {
+    let mut h = Harness::start().await;
+    h.rt.script("app", ContainerScript::default());
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    h.api
+        .delete::<v1::Pod>("default", "web", Some(0))
+        .expect("force delete");
+    h.restart_kubelet().await;
+    assert!(!h.rt.sandbox_uids().contains(&uid));
+    assert!(h.vols.teardowns().contains(&uid));
+    assert!(h.net.teardowns().contains(&uid));
+    h.kubelet.shutdown().await;
+}

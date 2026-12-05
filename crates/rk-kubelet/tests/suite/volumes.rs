@@ -1,0 +1,494 @@
+//! Phase-1 volumes: real materialisation through `HostVolumeManager`
+//! (`rk-projected` / `rk-mount`, unprivileged: tmpfs falls back to disk)
+//! and kubelet integration (mounts, `subPath`, `readOnly`, missing sources).
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_api_core::core_v1 as v1;
+use rk_client_api::{Identity, RequestContext};
+use rk_kubelet::SystemClock;
+use rk_kubelet::downward::PodRuntimeFacts;
+use rk_kubelet::fake::FakeApiServer;
+use rk_kubelet::volumes::{HostVolumeManager, VolumeManager, fetch_volume_sources, plan_volumes};
+
+use crate::harness::{Harness, NS, container, pod, wait_until, waiting_reason};
+
+fn scratch(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "rk-kubelet-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&d).expect("scratch");
+    d
+}
+
+fn vol(name: &str, src: v1::VolumeSource) -> v1::Volume {
+    v1::Volume {
+        name: name.to_owned(),
+        volume_source: src,
+    }
+}
+
+fn key(k: &str, p: &str, mode: Option<i32>) -> v1::KeyToPath {
+    v1::KeyToPath {
+        key: k.to_owned(),
+        path: p.to_owned(),
+        mode,
+        ..v1::KeyToPath::default()
+    }
+}
+
+fn config_map(name: &str, data: &[(&str, &str)]) -> v1::ConfigMap {
+    let mut cm = v1::ConfigMap::default();
+    cm.metadata.name = name.to_owned();
+    cm.metadata.namespace = NS.to_owned();
+    cm.data = Some(
+        data.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    );
+    cm
+}
+
+fn cm_source(name: &str) -> v1::LocalObjectReference {
+    v1::LocalObjectReference {
+        name: name.to_owned(),
+    }
+}
+
+fn phase1_pod(host_dir: &str) -> v1::Pod {
+    let mut p = pod("vols", vec![container("app")]);
+    p.metadata.uid = "pod-vols-1".to_owned();
+    p.metadata.labels = Some(BTreeMap::from([("app".to_owned(), "web".to_owned())]));
+    p.spec.volumes = vec![
+        vol(
+            "scratch",
+            v1::VolumeSource {
+                empty_dir: Some(Box::default()),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "cache",
+            v1::VolumeSource {
+                empty_dir: Some(Box::new(v1::EmptyDirVolumeSource {
+                    medium: "Memory".to_owned(),
+                    size_limit: Some(rk_api_meta::Quantity::new(
+                        64 << 20,
+                        rk_api_meta::Format::BinarySI,
+                    )),
+                    ..v1::EmptyDirVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "host",
+            v1::VolumeSource {
+                host_path: Some(Box::new(v1::HostPathVolumeSource {
+                    path: host_dir.to_owned(),
+                    type_: Some("DirectoryOrCreate".to_owned()),
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "config",
+            v1::VolumeSource {
+                config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                    local_object_reference: cm_source("app-config"),
+                    items: vec![key("mode", "conf/mode.txt", None)],
+                    default_mode: Some(0o440),
+                    ..v1::ConfigMapVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "creds",
+            v1::VolumeSource {
+                secret: Some(Box::new(v1::SecretVolumeSource {
+                    secret_name: "app-secret".to_owned(),
+                    items: vec![key("password", "password", Some(0o400))],
+                    ..v1::SecretVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "podinfo",
+            v1::VolumeSource {
+                downward_api: Some(Box::new(v1::DownwardAPIVolumeSource {
+                    items: vec![v1::DownwardAPIVolumeFile {
+                        path: "labels".to_owned(),
+                        field_ref: Some(Box::new(v1::ObjectFieldSelector {
+                            field_path: "metadata.labels".to_owned(),
+                            ..v1::ObjectFieldSelector::default()
+                        })),
+                        ..v1::DownwardAPIVolumeFile::default()
+                    }],
+                    ..v1::DownwardAPIVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "kube-api-access",
+            v1::VolumeSource {
+                projected: Some(Box::new(v1::ProjectedVolumeSource {
+                    sources: Some(vec![
+                        v1::VolumeProjection {
+                            service_account_token: Some(Box::new(
+                                v1::ServiceAccountTokenProjection {
+                                    audience: "api".to_owned(),
+                                    expiration_seconds: Some(3607),
+                                    path: "token".to_owned(),
+                                    ..v1::ServiceAccountTokenProjection::default()
+                                },
+                            )),
+                            ..v1::VolumeProjection::default()
+                        },
+                        v1::VolumeProjection {
+                            config_map: Some(Box::new(v1::ConfigMapProjection {
+                                local_object_reference: cm_source("app-config"),
+                                items: vec![key("mode", "mode", None)],
+                                ..v1::ConfigMapProjection::default()
+                            })),
+                            ..v1::VolumeProjection::default()
+                        },
+                        v1::VolumeProjection {
+                            downward_api: Some(Box::new(v1::DownwardAPIProjection {
+                                items: vec![v1::DownwardAPIVolumeFile {
+                                    path: "namespace".to_owned(),
+                                    field_ref: Some(Box::new(v1::ObjectFieldSelector {
+                                        field_path: "metadata.namespace".to_owned(),
+                                        ..v1::ObjectFieldSelector::default()
+                                    })),
+                                    ..v1::DownwardAPIVolumeFile::default()
+                                }],
+                            })),
+                            ..v1::VolumeProjection::default()
+                        },
+                    ]),
+                    default_mode: Some(0o420),
+                    ..v1::ProjectedVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+    p
+}
+
+fn read(p: &std::path::Path) -> String {
+    std::fs::read_to_string(p).expect("read volume file")
+}
+
+fn mode(p: &std::path::Path) -> u32 {
+    std::fs::metadata(p).expect("stat").permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn host_volume_manager_materialises_every_phase1_volume() {
+    let root = scratch("vols");
+    let host_dir = root.join("host-data");
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    api.create(&config_map("app-config", &[("mode", "prod")]))
+        .expect("cm");
+    let mut secret = v1::Secret::default();
+    secret.metadata.name = "app-secret".to_owned();
+    secret.metadata.namespace = NS.to_owned();
+    secret.data = Some(BTreeMap::from([(
+        "password".to_owned(),
+        Some(b"hunter2".to_vec()),
+    )]));
+    api.create(&secret).expect("secret");
+
+    let p = phase1_pod(host_dir.to_str().expect("utf8"));
+    let ctx = RequestContext::new(Identity::node("node-1").expect("id"));
+    let sources = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("sources");
+    assert_eq!(sources.tokens.len(), 1, "one bound SA token requested");
+    let facts = PodRuntimeFacts {
+        host_ip: "192.168.1.10".to_owned(),
+        ..PodRuntimeFacts::default()
+    };
+    let plans = plan_volumes(&p, &sources, &facts).expect("plans");
+    assert_eq!(plans.len(), 7);
+
+    let mgr = HostVolumeManager::new(&root, false);
+    let vols = mgr.setup("pod-vols-1", &plans).expect("setup");
+    let path = |n: &str| vols.paths.get(n).cloned().expect(n);
+    assert!(path("scratch").is_dir());
+    assert!(path("cache").is_dir());
+    assert!(host_dir.is_dir(), "DirectoryOrCreate created the host path");
+    assert_eq!(read(&path("config").join("conf/mode.txt")), "prod");
+    assert_eq!(mode(&path("config").join("conf/mode.txt")), 0o440);
+    assert_eq!(read(&path("creds").join("password")), "hunter2");
+    assert_eq!(mode(&path("creds").join("password")), 0o400);
+    assert_eq!(read(&path("podinfo").join("labels")), "app=\"web\"");
+    let token = read(&path("kube-api-access").join("token"));
+    assert!(
+        token.starts_with("fake-token:default/default:api:3607:vols"),
+        "{token}"
+    );
+    assert_eq!(read(&path("kube-api-access").join("mode")), "prod");
+    assert_eq!(read(&path("kube-api-access").join("namespace")), NS);
+    assert_eq!(mode(&path("kube-api-access").join("token")), 0o420);
+    assert_eq!(
+        mgr.list_pods().expect("list"),
+        vec!["pod-vols-1".to_owned()]
+    );
+
+    // Idempotent re-setup, then teardown removes everything of the pod.
+    mgr.setup("pod-vols-1", &plans).expect("re-setup");
+    mgr.teardown("pod-vols-1").expect("teardown");
+    assert!(!path("config").exists());
+    assert!(mgr.list_pods().expect("list").is_empty());
+    assert!(host_dir.is_dir(), "hostPath contents are never removed");
+    mgr.teardown("pod-vols-1").expect("teardown is idempotent");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn mounts_sub_path_read_only_and_missing_sources() {
+    let h = Harness::start().await;
+    let mut c = container("app");
+    c.volume_mounts = vec![
+        v1::VolumeMount {
+            name: "config".to_owned(),
+            mount_path: "/etc/app".to_owned(),
+            read_only: true,
+            ..v1::VolumeMount::default()
+        },
+        v1::VolumeMount {
+            name: "data".to_owned(),
+            mount_path: "/var/lib/app".to_owned(),
+            sub_path: "app".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    ];
+    let mut p = pod("web", vec![c]);
+    p.spec.volumes = vec![
+        vol(
+            "config",
+            v1::VolumeSource {
+                config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                    local_object_reference: cm_source("late-config"),
+                    ..v1::ConfigMapVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "data",
+            v1::VolumeSource {
+                empty_dir: Some(Box::default()),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until("FailedMount", Duration::from_secs(10), || {
+        h.has_event("FailedMount", "late-config")
+    })
+    .await;
+    let pending = h.pod("web").expect("pod");
+    assert_eq!(
+        waiting_reason(&pending, "app").as_deref(),
+        Some("ContainerCreating")
+    );
+    assert!(
+        h.rt.sandbox_uids().is_empty(),
+        "no sandbox before volumes are ready"
+    );
+
+    h.api
+        .create(&config_map("late-config", &[("k", "v")]))
+        .expect("cm");
+    wait_until("running", Duration::from_secs(120), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let info = h.containers_named(&uid, "app").pop().expect("container");
+    let cfg = h.rt.container_config(&info.id).expect("cfg");
+    let config_mount = cfg
+        .mounts
+        .iter()
+        .find(|m| m.container_path == "/etc/app")
+        .expect("config mount");
+    assert!(config_mount.read_only);
+    assert_eq!(
+        config_mount.host_path,
+        PathBuf::from(format!("/fake/pods/{uid}/volumes/config"))
+    );
+    let data = cfg
+        .mounts
+        .iter()
+        .find(|m| m.container_path == "/var/lib/app")
+        .expect("data mount");
+    assert_eq!(data.sub_path, "app");
+    assert!(!data.read_only);
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_sub_path_and_unsupported_volume_types_are_reported() {
+    let h = Harness::start().await;
+    let mut c = container("app");
+    c.volume_mounts = vec![v1::VolumeMount {
+        name: "data".to_owned(),
+        mount_path: "/data".to_owned(),
+        sub_path: "../escape".to_owned(),
+        ..v1::VolumeMount::default()
+    }];
+    let mut p = pod("escape", vec![c]);
+    p.spec.volumes = vec![vol(
+        "data",
+        v1::VolumeSource {
+            empty_dir: Some(Box::default()),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    h.create_pod(&p);
+
+    let mut nfs = pod("nfs", vec![container("app")]);
+    nfs.spec.volumes = vec![vol(
+        "remote",
+        v1::VolumeSource {
+            nfs: Some(Box::new(v1::NFSVolumeSource {
+                server: "nfs.local".to_owned(),
+                path: "/export".to_owned(),
+                ..v1::NFSVolumeSource::default()
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    h.create_pod(&nfs);
+
+    wait_until("subPath rejected", Duration::from_secs(10), || {
+        h.pod("escape").is_some_and(|p| {
+            waiting_reason(&p, "app").as_deref() == Some("CreateContainerConfigError")
+        })
+    })
+    .await;
+    assert!(h.has_event("Failed", "invalid subPath \"../escape\""));
+    wait_until("nfs unsupported", Duration::from_secs(10), || {
+        h.has_event("FailedMount", "not supported by the Phase-1 kubelet")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+#[test]
+fn whole_file_host_path_binds_with_an_empty_sub_path() {
+    use std::os::unix::fs::MetadataExt;
+
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    let root = scratch("hostfile");
+    let file = root.join("host.conf");
+    std::fs::write(&file, b"cfg").expect("host file");
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let plans = vec![VolumePlan {
+        name: "conf".to_owned(),
+        kind: VolumeKind::HostPath {
+            path: file.to_str().expect("utf-8").to_owned(),
+            type_: "File".to_owned(),
+        },
+    }];
+    let vols = mgr.setup("pod-hostfile-1", &plans).expect("setup");
+    let mount = |sub: &str| Mount {
+        host_path: file.clone(),
+        root: vols.handles.get("conf").cloned(),
+        sub_path: sub.to_owned(),
+        container_path: "/etc/app.conf".to_owned(),
+        read_only: true,
+    };
+    let fd = mount("").open_source().expect("whole-file bind source");
+    let got = std::fs::File::from(fd).metadata().expect("fstat");
+    let want = std::fs::metadata(&file).expect("stat");
+    assert!(got.is_file());
+    assert_eq!(
+        (got.dev(), got.ino()),
+        (want.dev(), want.ino()),
+        "the pinned file itself"
+    );
+    // Nothing resolves *beneath* a file.
+    assert_eq!(
+        mount("x").open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    mgr.teardown("pod-hostfile-1").expect("teardown");
+    assert!(file.exists(), "hostPath sources are never removed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    let root = scratch("subpath");
+    let mgr = HostVolumeManager::new(&root, false);
+    let plans = vec![VolumePlan {
+        name: "data".to_owned(),
+        kind: VolumeKind::EmptyDir {
+            memory: false,
+            size_limit: None,
+        },
+    }];
+    let vols = mgr.setup("pod-subpath-1", &plans).expect("setup");
+    let dir = vols.paths.get("data").cloned().expect("path");
+    std::fs::create_dir_all(dir.join("app/conf")).expect("mkdir");
+    std::fs::write(dir.join("app/conf/file"), b"x").expect("write");
+    std::os::unix::fs::symlink("/etc", dir.join("evil")).expect("symlink");
+    std::os::unix::fs::symlink("../../..", dir.join("app/up")).expect("symlink");
+    let mount = |sub: &str| Mount {
+        host_path: dir.clone(),
+        root: vols.handles.get("data").cloned(),
+        sub_path: sub.to_owned(),
+        container_path: "/data".to_owned(),
+        read_only: false,
+    };
+    assert!(mount("").open_source().is_ok());
+    assert!(mount("app/conf/file").open_source().is_ok());
+    for escape in ["../outside", "evil/passwd", "app/up/etc", "/etc"] {
+        let e = mount(escape).open_source().expect_err(escape);
+        assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
+    }
+    // Swapping the volume directory after setup cannot redirect the bind:
+    // resolution goes through the fd pinned at setup time.
+    let moved = root.join("moved-away");
+    std::fs::rename(&dir, &moved).expect("rename");
+    std::os::unix::fs::symlink("/etc", &dir).expect("swap in a symlink");
+    assert!(mount("app/conf/file").open_source().is_ok());
+    assert_eq!(
+        mount("passwd").open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    let unpinned = Mount {
+        root: None,
+        ..mount("")
+    };
+    assert_eq!(
+        unpinned.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Volume)
+    );
+    std::fs::remove_file(&dir).ok();
+    std::fs::rename(&moved, &dir).ok();
+    mgr.teardown("pod-subpath-1").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}

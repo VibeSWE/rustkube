@@ -1,0 +1,37 @@
+[package]
+name = "rk-raft-store"
+description = "Tier 1 durable store (ADR-001/013, Track 01): single-voter (term, index) CRC32C log over rk-wal, leader-side CAS pre-evaluation, adaptive group commit, apply-after-durable into rk-mvcc-cacher, atomic CRC32C checkpoints, checkpoint-gated WAL compaction and crash recovery; plus the multi-voter Sans-I/O Raft (rk-raft-store-ha): parallel leader WAL write, ReadIndex, chunked zstd snapshots, membership change and a TCP + rustls mTLS peer transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# rk-wal: the durable log (BlockStore seam, CRC32C kernel, durable dir creation).
+# rk-mvcc-cacher: the applied state machine + watch cache. bytes: zero-copy values.
+# No async runtime: writes run on a dedicated bounded writer thread and checkpoints on
+# a dedicated checkpoint thread; the KvStore futures are hand-written state machines.
+# rk-raft-store-ha (ADR-001 "stripped Sans-I/O core"): no raft-rs / openraft / protoc.
+# rustls (ring, TLS 1.3 only at runtime) + rustls-webpki: blocking mTLS peer transport
+# on plain std threads (no async runtime) with per-node SAN identity binding.
+# zstd: InstallSnapshot payload compression (bounded-capacity bulk decode).
+# rustix: fd-relative (`openat` / `renameat` / `unlinkat` / `fsync`) checkpoint directory I/O
+# on one pinned directory fd (the same safe syscall layer rk-wal uses; zero `unsafe`).
+[dependencies]
+rk-store-api.workspace = true
+rk-wal.workspace = true
+rk-mvcc-cacher.workspace = true
+bytes.workspace = true
+rustix.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+rk-dst.workspace = true
+rk-authn.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

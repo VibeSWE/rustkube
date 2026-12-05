@@ -1,0 +1,25 @@
+[package]
+name = "rustkube"
+description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore) and `rustkube server --single-node` (execs the sibling `rustkube-server-single`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustkube"
+path = "src/main.rs"
+
+# Lean by design: hand-rolled argv parsing and JSON output (no clap, no serde_json),
+# zero async runtime. All storage logic lives in rk-raft-store-snapshot.
+[dependencies]
+rk-raft-store-snapshot.workspace = true
+
+[dev-dependencies]
+rk-raft-store.workspace = true
+rk-store-api.workspace = true
+rk-wal.workspace = true
+
+[lints]
+workspace = true

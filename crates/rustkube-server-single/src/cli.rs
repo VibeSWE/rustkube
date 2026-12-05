@@ -1,0 +1,438 @@
+//! Zero-dependency CLI parser for `rustkube-server-single server --single-node`
+//! (and multicall `rustkube server --single-node`).
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+
+use crate::config::{
+    DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, Ipv4Cidr, ManagedRuntime, RuntimeMode, ServerConfig,
+    StorageMode, WalSync,
+};
+use crate::error::{ServerError, err_config};
+
+/// Parsed CLI command.
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// Run `server --single-node`.
+    RunSingleNode(Box<ServerConfig>),
+    /// Print usage text and exit 0.
+    Help,
+    /// Print version string and exit 0.
+    Version,
+}
+
+/// Usage summary printed for `--help`.
+pub const USAGE: &str = "\
+Usage: rustkube-server-single server --single-node [OPTIONS]
+
+Options:
+  --single-node                Run single-node control plane + kubelet (required)
+  --data-dir <PATH>            Data root (default: /var/lib/rustkube)
+  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
+  --advertise-host <HOST>      Host written into admin.kubeconfig server URL
+  --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
+  --no-metrics                 Disable dedicated metrics listener
+  --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
+  --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
+  --service-cidr <CIDR>        Service ClusterIP range (default: 10.96.0.0/12)
+  --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
+  --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
+  --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
+  --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
+                               --spawn-runtime its directory must be a dedicated 0700 dir
+  --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
+  --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
+                               every container, on shutdown)
+  --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
+  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); the server
+                               creates and owns <PATH>/rk-managed-<pid>-<nonce> for its pods
+  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
+  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
+  --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --audit-log <PATH>           Append JSON-lines audit log to PATH
+  --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
+  --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
+  --wal-slots <N>              Number of WAL ring slots (default: 4)
+  --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
+  --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
+  -h, --help                   Show this help message
+  -V, --version                Show version
+";
+
+struct ParseState {
+    cfg: ServerConfig,
+    single_node: bool,
+    fake_runtime: bool,
+    runtime_socket: PathBuf,
+    cni_bin_dirs: Vec<PathBuf>,
+}
+
+fn managed(state: &mut ParseState) -> &mut ManagedRuntime {
+    state
+        .cfg
+        .managed_runtime
+        .get_or_insert_with(ManagedRuntime::default)
+}
+
+fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
+    match flag {
+        "--data-dir" => state.cfg.data_dir = PathBuf::from(value),
+        "--bind-addr" => {
+            state.cfg.bind_addr = value
+                .parse::<SocketAddr>()
+                .map_err(|e| err_config(format!("invalid --bind-addr {value:?}: {e}")))?;
+        }
+        "--advertise-host" => state.cfg.advertise_host = Some(value),
+        "--metrics-bind-addr" => {
+            let addr = value
+                .parse::<SocketAddr>()
+                .map_err(|e| err_config(format!("invalid --metrics-bind-addr {value:?}: {e}")))?;
+            state.cfg.metrics_bind_addr = Some(addr);
+        }
+        "--node-name" => state.cfg.node_name = value,
+        "--node-ip" => {
+            state.cfg.node_ip = value
+                .parse::<IpAddr>()
+                .map_err(|e| err_config(format!("invalid --node-ip {value:?}: {e}")))?;
+        }
+        "--service-cidr" => state.cfg.service_cidr = value.parse::<Ipv4Cidr>()?,
+        "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
+        "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
+        "--runtime-socket" => state.runtime_socket = PathBuf::from(value),
+        "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
+        "--rt-cgroup-parent" => managed(state).cgroup_parent = PathBuf::from(value),
+        "--cni-conf-dir" => state.cfg.cni.conf_dir = PathBuf::from(value),
+        "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
+        "--insecure-registry" => state.cfg.insecure_registries.push(value),
+        "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
+        "--audit-capacity" => {
+            state.cfg.audit_capacity = value
+                .parse::<usize>()
+                .map_err(|e| err_config(format!("invalid --audit-capacity {value:?}: {e}")))?;
+        }
+        "--wal-segment-mib" => {
+            let mib: u64 = value
+                .parse()
+                .map_err(|e| err_config(format!("invalid --wal-segment-mib {value:?}: {e}")))?;
+            state.cfg.wal.segment_bytes = mib
+                .checked_shl(20)
+                .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
+        }
+        "--wal-slots" => {
+            state.cfg.wal.slots = value
+                .parse::<u32>()
+                .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
+        }
+        other => return Err(err_config(format!("unrecognized flag {other:?}"))),
+    }
+    Ok(())
+}
+
+/// A boolean switch: bare `--flag` (or `--flag=true`) enables it and
+/// `--flag=false` disables it; any other inline value is rejected (so
+/// `--spawn-runtime=false` can never silently enable managed mode).
+fn bool_switch(flag: &str, inline_val: Option<&str>) -> Result<bool, ServerError> {
+    match inline_val {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(v) => Err(err_config(format!(
+            "invalid value {v:?} for {flag} (expected `{flag}`, `{flag}=true` or `{flag}=false`)"
+        ))),
+    }
+}
+
+/// Parses command-line arguments (excluding argv[0]).
+///
+/// # Errors
+/// [`ServerError`] on unrecognized flags or invalid values.
+pub fn parse_args<I, S>(args: I) -> Result<Command, ServerError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let first = items.first().map_or("", String::as_str);
+    if items.is_empty() || matches!(first, "-h" | "--help" | "help") {
+        return Ok(Command::Help);
+    }
+    if matches!(first, "-V" | "--version" | "version") {
+        return Ok(Command::Version);
+    }
+    if first != "server" {
+        return Err(err_config(format!(
+            "unknown subcommand {first:?} (expected `server --single-node`)"
+        )));
+    }
+
+    let mut state = ParseState {
+        cfg: ServerConfig::new(DEFAULT_DATA_DIR),
+        single_node: false,
+        fake_runtime: false,
+        runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
+        cni_bin_dirs: Vec::new(),
+    };
+    let mut spawn_runtime = false;
+    let mut no_metrics = false;
+    let mut i = 1usize;
+
+    while let Some(arg) = items.get(i) {
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg.as_str(), None),
+        };
+        let switch = || bool_switch(flag, inline_val);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            "--single-node" => state.single_node = switch()?,
+            // Every boolean switch is last-wins: a later `--flag=false`
+            // restores the default instead of being ignored.
+            "--ephemeral" => {
+                state.cfg.storage = if switch()? {
+                    StorageMode::Ephemeral
+                } else {
+                    ServerConfig::new(DEFAULT_DATA_DIR).storage
+                };
+            }
+            "--no-metrics" => {
+                no_metrics = switch()?;
+            }
+            "--fake-runtime" => state.fake_runtime = switch()?,
+            "--spawn-runtime" => spawn_runtime = switch()?,
+            "--wal-fdatasync" => {
+                state.cfg.wal.sync = if switch()? {
+                    WalSync::Fdatasync
+                } else {
+                    ServerConfig::new(DEFAULT_DATA_DIR).wal.sync
+                };
+            }
+            "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
+            _ => {
+                let value = match inline_val {
+                    Some(v) => v.to_owned(),
+                    None => {
+                        i += 1;
+                        items
+                            .get(i)
+                            .cloned()
+                            .ok_or_else(|| err_config(format!("missing value for {flag}")))?
+                    }
+                };
+                apply_flag(&mut state, flag, value)?;
+            }
+        }
+        i += 1;
+    }
+
+    if no_metrics {
+        state.cfg.metrics_bind_addr = None;
+    }
+    if !state.single_node {
+        return Err(err_config(
+            "`server` requires `--single-node` in `rustkube-server-single`",
+        ));
+    }
+    if !state.cni_bin_dirs.is_empty() {
+        state.cfg.cni.bin_dirs = core::mem::take(&mut state.cni_bin_dirs);
+    }
+    if state.cfg.managed_runtime.is_some() && !spawn_runtime {
+        return Err(err_config(
+            "--runtime-bin-dir / --rt-cgroup-parent require --spawn-runtime",
+        ));
+    }
+    if spawn_runtime {
+        let _managed = managed(&mut state);
+    }
+    state.cfg.runtime = if state.fake_runtime {
+        RuntimeMode::Fake
+    } else {
+        RuntimeMode::Rt {
+            socket: state.runtime_socket,
+        }
+    };
+    state.cfg.validate()?;
+    Ok(Command::RunSingleNode(Box::new(state.cfg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_single_node_flags() {
+        let cmd = parse_args([
+            "server",
+            "--single-node",
+            "--data-dir",
+            "/tmp/rk",
+            "--bind-addr=127.0.0.1:0",
+            "--node-name",
+            "node-a",
+            "--ephemeral",
+            "--fake-runtime",
+            "--no-metrics",
+        ])
+        .unwrap();
+        let Command::RunSingleNode(cfg) = cmd else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/rk"));
+        assert_eq!(cfg.bind_addr.port(), 0);
+        assert_eq!(cfg.node_name, "node-a");
+        assert_eq!(cfg.storage, StorageMode::Ephemeral);
+        assert_eq!(cfg.runtime, RuntimeMode::Fake);
+        assert!(cfg.metrics_bind_addr.is_none());
+    }
+
+    /// R2 P2: boolean switches are last-wins — a later `=false` restores
+    /// the default instead of being ignored.
+    #[test]
+    fn boolean_switches_honor_a_later_false() {
+        let parse = |extra: &[&str]| {
+            let mut a = vec!["server", "--single-node"];
+            a.extend_from_slice(extra);
+            match parse_args(a).unwrap() {
+                Command::RunSingleNode(cfg) => cfg,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        let def = parse(&[]);
+        let cfg = parse(&["--ephemeral", "--no-metrics", "--wal-fdatasync"]);
+        assert_eq!(cfg.storage, StorageMode::Ephemeral);
+        assert!(cfg.metrics_bind_addr.is_none());
+        assert_eq!(cfg.wal.sync, WalSync::Fdatasync);
+        let cfg = parse(&[
+            "--ephemeral",
+            "--no-metrics",
+            "--wal-fdatasync",
+            "--ephemeral=false",
+            "--no-metrics=false",
+            "--wal-fdatasync=false",
+        ]);
+        assert_eq!(cfg.storage, def.storage);
+        assert_eq!(cfg.metrics_bind_addr, def.metrics_bind_addr);
+        assert!(cfg.metrics_bind_addr.is_some());
+        assert_eq!(cfg.wal.sync, def.wal.sync);
+        assert_ne!(cfg.wal.sync, WalSync::Fdatasync);
+    }
+
+    #[test]
+    fn parses_real_runtime_cni_and_registry_flags() {
+        let cmd = parse_args([
+            "server",
+            "--single-node",
+            "--spawn-runtime",
+            "--runtime-socket=/run/rk/rt.sock",
+            "--runtime-bin-dir",
+            "/opt/rk/bin",
+            "--rt-cgroup-parent",
+            "/sys/fs/cgroup/rk",
+            "--cni-conf-dir",
+            "/etc/rk/cni",
+            "--cni-bin-dir",
+            "/opt/cni/bin",
+            "--cni-bin-dir=/usr/lib/cni",
+            "--insecure-registry",
+            "127.0.0.1:5000",
+        ])
+        .unwrap();
+        let Command::RunSingleNode(cfg) = cmd else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.runtime,
+            RuntimeMode::Rt {
+                socket: PathBuf::from("/run/rk/rt.sock")
+            }
+        );
+        assert_eq!(
+            cfg.managed_runtime,
+            Some(ManagedRuntime {
+                bin_dir: Some(PathBuf::from("/opt/rk/bin")),
+                cgroup_parent: PathBuf::from("/sys/fs/cgroup/rk"),
+            })
+        );
+        assert_eq!(cfg.cni.conf_dir, PathBuf::from("/etc/rk/cni"));
+        assert_eq!(
+            cfg.cni.bin_dirs,
+            [PathBuf::from("/opt/cni/bin"), PathBuf::from("/usr/lib/cni")]
+        );
+        assert_eq!(cfg.insecure_registries, ["127.0.0.1:5000"]);
+
+        // Defaults: external runtime, stock CNI dirs.
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--single-node"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
+        assert_eq!(cfg.cni.bin_dirs, [PathBuf::from("/opt/cni/bin")]);
+
+        // Managed-runtime knobs without --spawn-runtime, and with the fake runtime.
+        assert!(parse_args(["server", "--single-node", "--runtime-bin-dir", "/x"]).is_err());
+        assert!(
+            parse_args([
+                "server",
+                "--single-node",
+                "--spawn-runtime",
+                "--fake-runtime"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(["server", "--single-node", "--insecure-registry", "http://x"]).is_err()
+        );
+    }
+
+    #[test]
+    fn boolean_switches_parse_inline_true_false_and_reject_other_values() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(cfg) = parse(&["--spawn-runtime=false"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(
+            cfg.managed_runtime.is_none(),
+            "=false must NOT enable managed mode"
+        );
+        let Command::RunSingleNode(cfg) = parse(&["--spawn-runtime=true"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_some());
+        let Command::RunSingleNode(cfg) = parse(&["--spawn-runtime"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_some());
+        for bad in [
+            "--spawn-runtime=no",
+            "--spawn-runtime=",
+            "--spawn-runtime=0",
+            "--fake-runtime=yes",
+        ] {
+            let err = parse(&[bad]).unwrap_err();
+            assert!(err.message().contains("invalid value"), "{bad}: {err}");
+        }
+        // `=false` on a later flag overrides an earlier enable.
+        let Command::RunSingleNode(cfg) =
+            parse(&["--spawn-runtime", "--spawn-runtime=false"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
+        assert!(parse_args(["server", "--single-node=false"]).is_err());
+        let Command::RunSingleNode(cfg) =
+            parse(&["--ephemeral=false", "--fake-runtime=true"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.storage, ServerConfig::new("/x").storage);
+        assert_eq!(cfg.runtime, RuntimeMode::Fake);
+    }
+
+    #[test]
+    fn rejects_missing_single_node_flag() {
+        let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
+        assert!(err.message().contains("--single-node"));
+    }
+}

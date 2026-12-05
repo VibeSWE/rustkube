@@ -306,6 +306,7 @@ pub const DESIGNATED_HOT_KERNEL_CRATES: &[&str] = &[
     "rk-authz-eval",
     "rk-dns-wire",
     "rk-cel",
+    "rk-dyndoc",
 ];
 
 /// Heavy/cold dependencies forbidden in normal dependencies of hot `opt-level = 3`
@@ -424,7 +425,8 @@ pub fn is_apiserver_crate(name: &str) -> bool {
 /// Per Track 10 §2.1 & ADR-013, only `rk-apiserver*`, storage engine crates
 /// (`rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`, `rk-etcd-shim`),
 /// server binaries (`rustkube`, `rustkube-server*`), and `rk-dst*` test tooling
-/// may depend on storage crates.
+/// may depend on storage crates. Narrower single-edge exceptions live in
+/// [`STORE_EDGE_EXCEPTIONS`] (see [`is_allowed_store_edge`]).
 pub fn is_allowed_store_dependent(name: &str) -> bool {
     is_store_crate(name)
         || is_apiserver_crate(name)
@@ -434,6 +436,26 @@ pub fn is_allowed_store_dependent(name: &str) -> bool {
         || name == "rustkube"
         || name == "rustkube-server"
         || name.starts_with("rustkube-server-")
+}
+
+/// Exact `(dependent, storage crate)` edges allowed outside
+/// [`is_allowed_store_dependent`].
+///
+/// `rk-crypto-kms` (Track 04 §2.5 encryption at rest) wraps the Tier-0
+/// `rk_store_api::KvStore` *contract* between the API server and whichever engine is
+/// configured. It may depend on exactly `rk-store-api` and on no storage engine
+/// (`rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`), and no other `rk-crypto*`
+/// crate inherits the exception.
+pub const STORE_EDGE_EXCEPTIONS: &[(&str, &str)] = &[("rk-crypto-kms", "rk-store-api")];
+
+/// Returns `true` if workspace crate `root` may (transitively or directly) depend on
+/// storage crate `dep`: either `root` is a blanket-allowed store dependent, or the
+/// exact edge is listed in [`STORE_EDGE_EXCEPTIONS`].
+pub fn is_allowed_store_edge(root: &str, dep: &str) -> bool {
+    is_allowed_store_dependent(root)
+        || STORE_EDGE_EXCEPTIONS
+            .iter()
+            .any(|&(r, d)| r == root && d == dep)
 }
 
 /// Returns `true` if `name` is a shipped/core crate subject to ADR-020
@@ -798,7 +820,7 @@ pub fn check_metadata_with_hot_crates(
             }
 
             // Rule 4: Storage isolation (`rk-store-*`, `rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`).
-            if is_store_crate(dep_name) && !is_allowed_store_dependent(root_name) {
+            if is_store_crate(dep_name) && !is_allowed_store_edge(root_name, dep_name) {
                 let rule = if root_tier == CrateTier::Tier2 {
                     RuleId::Tier2StoreIsolation
                 } else {
@@ -920,7 +942,7 @@ fn check_declared_store_deps(
         if !declared_checked.insert(mdep.name.as_str()) {
             continue;
         }
-        if is_store_crate(&mdep.name) && !is_allowed_store_dependent(root_name) {
+        if is_store_crate(&mdep.name) && !is_allowed_store_edge(root_name, &mdep.name) {
             let already_reported = reachable
                 .keys()
                 .any(|id| packages.get(id).is_some_and(|p| p.name == mdep.name));
@@ -1256,6 +1278,7 @@ mod tests {
         g.add_pkg("rk-raft-store-single", true, &["rk-store-api"], &[], &[]);
         g.add_pkg("rk-etcd-shim", true, &["rk-store-api"], &[], &[]);
         g.add_pkg("rk-apiserver-core", true, &["rk-store-api"], &[], &[]);
+        g.add_pkg("rk-crypto-kms", true, &["rk-store-api"], &[], &[]);
         g.add_pkg("rk-dst", true, &["rk-store-api"], &[], &[]);
         g.add_pkg(
             "rk-scheduler-core",
@@ -1270,6 +1293,55 @@ mod tests {
             report.is_ok(),
             "expected clean report, got: {:?}",
             report.violations
+        );
+    }
+
+    #[test]
+    fn store_edge_exception_is_exactly_rk_crypto_kms_to_rk_store_api() {
+        assert!(is_allowed_store_edge("rk-crypto-kms", "rk-store-api"));
+        for (root, dep) in [
+            ("rk-crypto-kms", "rk-wal"),
+            ("rk-crypto-kms", "rk-mvcc-cacher"),
+            ("rk-crypto-kms", "rk-raft-store"),
+            ("rk-crypto-kms", "rk-cacher"),
+            ("rk-crypto", "rk-store-api"),
+            ("rk-crypto-other", "rk-store-api"),
+            ("rk-crypto-kms-extra", "rk-store-api"),
+        ] {
+            assert!(!is_allowed_store_edge(root, dep), "{root} -> {dep}");
+            assert!(!is_allowed_store_dependent(root), "{root}");
+        }
+
+        // Resolved graph: the exact edge passes; an engine edge (even transitive
+        // through rk-store-api's sibling) and another rk-crypto crate are rejected.
+        let mut g = MockGraph::new();
+        g.add_pkg("rk-store-api", true, &[], &[], &[]);
+        g.add_pkg("rk-wal", true, &[], &[], &[]);
+        g.add_pkg("rk-crypto-kms", true, &["rk-store-api", "rk-wal"], &[], &[]);
+        g.add_pkg("rk-crypto-other", true, &["rk-store-api"], &[], &[]);
+        let report = check_metadata(&g.build()).expect("valid metadata");
+        let offenders: BTreeSet<(&str, &str)> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == RuleId::StoreIsolation)
+            .map(|v| {
+                (
+                    v.crate_name.as_str(),
+                    v.path.last().map_or("", String::as_str),
+                )
+            })
+            .collect();
+        assert!(
+            offenders.contains(&("rk-crypto-kms", "rk-wal")),
+            "{offenders:?}"
+        );
+        assert!(
+            offenders.contains(&("rk-crypto-other", "rk-store-api")),
+            "{offenders:?}"
+        );
+        assert!(
+            !offenders.contains(&("rk-crypto-kms", "rk-store-api")),
+            "{offenders:?}"
         );
     }
 

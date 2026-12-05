@@ -77,6 +77,10 @@
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
    {"go":"ResourceVersion","json":"resourceVersion","tag":1,"proto_name":"resourceVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
   ]},
+  {"name":"GroupResource","fields": [
+   {"go":"Group","json":"group","tag":1,"proto_name":"group","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Resource","json":"resource","tag":2,"proto_name":"resource","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
   {"name":"GroupVersionForDiscovery","fields": [
    {"go":"GroupVersion","json":"groupVersion","tag":1,"proto_name":"groupVersion","type":{"shape":"value","kind":"str"},"go_type":"string"},
    {"go":"Version","json":"version","tag":2,"proto_name":"version","type":{"shape":"value","kind":"str"},"go_type":"string"}

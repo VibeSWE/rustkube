@@ -1,0 +1,103 @@
+//! # `rk-apiserver` — Tier-2 Kubernetes v1.37 API server core
+//!
+//! * [`registry`] — the built-in Phase-1 resource registry (35 resources over
+//!   10 API groups): storage prefixes, scope, subresources, short names,
+//!   generation tracking, field labels.
+//! * [`kind`] — per-kind strategies ([`ApiKind`]): defaulting,
+//!   `PrepareForCreate` / `PrepareForUpdate` (status/spec reset rules),
+//!   validation, tables, scale views, admission conversion.
+//! * [`pipeline`] — [`ApiPipeline<S: KvStore>`]: create / get / list (label +
+//!   field selectors, continue tokens, `resourceVersionMatch`) / update (CAS,
+//!   create-on-update) / delete (graceful deletion, finalizers, preconditions,
+//!   propagation, `dryRun`) / deletecollection, plus [`watch`] (WatchList
+//!   bookmarks, `410 Gone`, selector transitions) and [`subresource`]
+//!   (`status`, `scale`, `binding`, `eviction` with PDBs,
+//!   `namespaces/finalize`). Authentication, authorization and admission
+//!   are pluggable and allow-all by default.
+//! * [`catalog`] — the live served-API catalog (generation-stamped
+//!   snapshots) behind legacy [`discovery`], KEP-3352 [`aggregated`]
+//!   discovery and [`openapi`] v2 / v3 (built-in or an external
+//!   `openapi.gz` bundle, ETag / `304`, gzip, gnostic protobuf).
+//! * [`rest`] — the transport-neutral REST layer (routing, negotiation of
+//!   JSON / protobuf / Table / `PartialObjectMetadata`, `fieldValidation`,
+//!   PATCH) shared by the in-process [`loopback::LoopbackClient`]
+//!   ([`rk_client_api::RkClient`]) and the hyper HTTP/1.1 + HTTP/2 (+ TLS /
+//!   mTLS) ingress in [`server`].
+//! * [`node_proxy`] — upgrade-aware connect subresources (`pods/log`,
+//!   `pods/exec|attach|portforward` over WebSocket v5 / SPDY/3.1,
+//!   `pods|services|nodes/proxy`) to verified-mTLS kubelets and backends.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
+pub mod admission;
+pub mod aggregated;
+pub mod alloc;
+pub mod auth;
+mod auth_review;
+pub mod catalog;
+pub mod discovery;
+pub mod error;
+pub mod httpcache;
+pub mod kind;
+pub mod loopback;
+pub mod node_proxy;
+pub mod openapi;
+pub mod patch;
+pub mod pipeline;
+pub mod rbac;
+pub mod registry;
+pub mod rest;
+pub mod selector;
+pub mod server;
+pub mod ssa;
+pub mod subresource;
+pub(crate) mod table;
+pub mod watch;
+
+pub use admission::AdmissionPlugin;
+pub use auth::{
+    AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
+    BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
+    ImpersonationRequest,
+};
+pub use catalog::{
+    ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo, SubresourceInfo, VersionInfo,
+};
+pub use discovery::KUBE_VERSION;
+pub use error::{ApiError, ApiResult};
+pub use kind::ApiKind;
+pub use loopback::{LoopbackClient, LoopbackWatch};
+pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
+pub use openapi::{BundleError, OpenApiBundle};
+pub use pipeline::{
+    ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, Readiness, SystemClock,
+    UpdateMode, WriteOpts,
+};
+pub use registry::{ResourceDef, ResourceId};
+pub use rest::{RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut};
+pub use server::{
+    ApiServer, ObservedImpersonation, ObservedRequest, RequestObserver, ServerHandle, TlsConfig,
+};
+pub use ssa::{Tracking, manager_or_user_agent};
+pub use watch::{KindWatch, WatchItem, WatchParams};
+
+/// The default single-process pipeline over the in-memory MVCC store.
+pub type InMemoryPipeline = ApiPipeline<rk_mvcc_cacher::MvccCacher>;
+
+impl InMemoryPipeline {
+    /// A pipeline over a fresh in-memory [`rk_mvcc_cacher::MvccCacher`]
+    /// (allow-all authorization, no admission).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::new(rk_mvcc_cacher::MvccCacher::new())
+    }
+}

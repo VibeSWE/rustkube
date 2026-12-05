@@ -1,0 +1,32 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "coordination/v1alpha2",
+ "group": "coordination.k8s.io",
+ "version": "v1alpha2",
+ "go_package": "k8s.io/api/coordination/v1alpha2",
+ "proto_package": "k8s.io.api.coordination.v1alpha2",
+ "messages": [
+  {"name":"LeaseCandidate","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"coordination/v1alpha2.LeaseCandidateSpec"},"go_type":"v1alpha2.LeaseCandidateSpec","omit_empty":true}
+  ]},
+  {"name":"LeaseCandidateList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"coordination/v1alpha2.LeaseCandidate"},"go_type":"[]v1alpha2.LeaseCandidate","nullable":true}
+  ]},
+  {"name":"LeaseCandidateSpec","fields": [
+   {"go":"LeaseName","json":"leaseName","tag":1,"proto_name":"leaseName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"PingTime","json":"pingTime","tag":2,"proto_name":"pingTime","type":{"shape":"ptr","kind":"micro_time"},"go_type":"*v1.MicroTime","omit_empty":true,"optional":true},
+   {"go":"RenewTime","json":"renewTime","tag":3,"proto_name":"renewTime","type":{"shape":"ptr","kind":"micro_time"},"go_type":"*v1.MicroTime","omit_empty":true,"optional":true},
+   {"go":"BinaryVersion","json":"binaryVersion","tag":4,"proto_name":"binaryVersion","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"EmulationVersion","json":"emulationVersion","tag":5,"proto_name":"emulationVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Strategy","json":"strategy","tag":6,"proto_name":"strategy","type":{"shape":"value","kind":"str"},"go_type":"v1.CoordinatedLeaseStrategy","omit_empty":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"LeaseCandidate","msg":"coordination/v1alpha2.LeaseCandidate","list_kind":"LeaseCandidateList","list_msg":"coordination/v1alpha2.LeaseCandidateList","plural":"leasecandidates","singular":"leasecandidate","namespaced":true,"short_names":[],"categories":[],"subresources":[]}
+ ],
+ "defaults": []
+}

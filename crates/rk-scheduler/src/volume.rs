@@ -1,0 +1,673 @@
+//! `VolumeBinding` + `NodeVolumeLimits` scheduler plugins (Track 05 ×
+//! Track 09) over the shared [`rk_volume_binding`] library.
+//!
+//! * [`VolumeState`]: the informer-fed [`VolumeBinder`] (PVC / PV assume
+//!   caches, StorageClasses, CSINodes, CSIDrivers, CSIStorageCapacities,
+//!   per-node pod volume usage) plus node labels.
+//! * [`VolumeFilter`]: the statically dispatched kernel
+//!   [`NodeExtension`] — `NodeVolumeLimits` then `VolumeBinding` Filter for
+//!   every node that passed `NodeResourcesFit`, memoizing each node's
+//!   [`PodVolumes`] for Reserve, plus the weighted `VolumeBinding` Score.
+//! * [`bind_pod_volumes`]: the async PreBind — persists the reserved
+//!   [`BindPlan`] entries it owns (PV `claimRef` + `bound-by-controller`,
+//!   PVC `volume.kubernetes.io/selected-node`) with `resourceVersion`
+//!   preconditions, then polls until the PV controller / provisioner
+//!   completed every binding (`checkBindings` against the node's
+//!   **current** labels, re-read on every pass), failing (→ Unreserve +
+//!   retry) when a binding can no longer complete, a provisioned claim's
+//!   latched PV `(name, uid)` changed, a claim already `Bound` at Reserve
+//!   no longer is (or its PV no longer admits the node), the node
+//!   vanished, or `bind_timeout` expires — the whole write-and-poll
+//!   operation (every API call included) runs under one
+//!   `timeout_at(deadline)`, with an absurd `bind_timeout` clamped to
+//!   [`MAX_BIND_TIMEOUT`] (never "no deadline").
+//!
+//! Storage informer events pass a per-kind `(uid, resourceVersion)` tracker
+//! whose floor is sealed at each kind's seed list `resourceVersion`, so a
+//! startup replay never regresses the seeded snapshot.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_api_core::Pod;
+use rk_api_meta::ObjectMeta;
+use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions};
+use rk_informer::InformerEvent;
+use rk_scheduler_core::{ExtVerdict, FailReason, NodeExtension, NodeId};
+use rk_volume_binding::{
+    BindPlan, BindingCheck, ConflictReasons, NodeView, PodClaims, PodVolumes, ProvisionLatch,
+    VolumeBinder, check_bound_claim, check_provisioned_claim, check_static_binding,
+};
+
+use crate::objects::{
+    CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, NodeObject, PvObject, PvcObject,
+    StorageClassObject, VolumeAttachmentObject,
+};
+use crate::queue::ClusterEvent;
+use crate::rv::RvTracker;
+
+/// `VolumeBindingArgs` (+ the score weight of the default profile entry).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct VolumeBindingOptions {
+    /// `bindTimeoutSeconds` (default 600 s): how long PreBind waits for the
+    /// PV controller / provisioner to complete the bindings.
+    pub bind_timeout: Duration,
+    /// PreBind completion poll period (upstream: 1 s).
+    pub poll_interval: Duration,
+    /// `VolumeBinding` Score weight (default `0`: upstream only scores with
+    /// the `StorageCapacityScoring` gate, which is off by default).
+    pub score_weight: i64,
+}
+
+impl Default for VolumeBindingOptions {
+    fn default() -> Self {
+        Self {
+            bind_timeout: Duration::from_secs(600),
+            poll_interval: Duration::from_secs(1),
+            score_weight: 0,
+        }
+    }
+}
+
+/// A storage informer event (one variant per watched kind).
+#[derive(Clone, Debug)]
+pub enum VolumeEvent {
+    /// `PersistentVolumeClaim`.
+    Pvc(InformerEvent<PvcObject>),
+    /// `PersistentVolume`.
+    Pv(InformerEvent<PvObject>),
+    /// `StorageClass`.
+    StorageClass(InformerEvent<StorageClassObject>),
+    /// `CSINode`.
+    CsiNode(InformerEvent<CsiNodeObject>),
+    /// `CSIDriver`.
+    CsiDriver(InformerEvent<CsiDriverObject>),
+    /// `CSIStorageCapacity`.
+    Capacity(InformerEvent<CsiStorageCapacityObject>),
+    /// `VolumeAttachment`.
+    Attachment(InformerEvent<VolumeAttachmentObject>),
+}
+
+/// The storage kind of a [`VolumeEvent`] (one `resourceVersion` floor each).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum VolumeKind {
+    /// `PersistentVolumeClaim`.
+    Pvc,
+    /// `PersistentVolume`.
+    Pv,
+    /// `StorageClass`.
+    StorageClass,
+    /// `CSINode`.
+    CsiNode,
+    /// `CSIDriver`.
+    CsiDriver,
+    /// `CSIStorageCapacity`.
+    Capacity,
+    /// `VolumeAttachment`.
+    Attachment,
+}
+
+fn split<T>(ev: &InformerEvent<T>) -> (&Arc<T>, bool) {
+    match ev {
+        InformerEvent::Deleted(o) => (o, true),
+        InformerEvent::Added(o)
+        | InformerEvent::Resync(o)
+        | InformerEvent::Modified { new: o, .. } => (o, false),
+    }
+}
+
+impl VolumeEvent {
+    /// `(kind, metadata, is_delete)`.
+    fn parts(&self) -> (VolumeKind, &ObjectMeta, bool) {
+        fn p<T>(e: &InformerEvent<T>, m: fn(&T) -> &ObjectMeta) -> (&ObjectMeta, bool) {
+            let (o, del) = split(e);
+            (m(o), del)
+        }
+        let (kind, (meta, del)) = match self {
+            Self::Pvc(e) => (VolumeKind::Pvc, p(e, |o| &o.0.metadata)),
+            Self::Pv(e) => (VolumeKind::Pv, p(e, |o| &o.0.metadata)),
+            Self::StorageClass(e) => (VolumeKind::StorageClass, p(e, |o| &o.0.metadata)),
+            Self::CsiNode(e) => (VolumeKind::CsiNode, p(e, |o| &o.0.metadata)),
+            Self::CsiDriver(e) => (VolumeKind::CsiDriver, p(e, |o| &o.0.metadata)),
+            Self::Capacity(e) => (VolumeKind::Capacity, p(e, |o| &o.0.metadata)),
+            Self::Attachment(e) => (VolumeKind::Attachment, p(e, |o| &o.0.metadata)),
+        };
+        (kind, meta, del)
+    }
+}
+
+/// Per-kind `(uid, resourceVersion)` admission of storage events.
+#[derive(Debug, Default)]
+struct VolumeRv {
+    pvc: RvTracker,
+    pv: RvTracker,
+    class: RvTracker,
+    csi_node: RvTracker,
+    csi_driver: RvTracker,
+    capacity: RvTracker,
+    attachment: RvTracker,
+}
+
+impl VolumeRv {
+    fn get(&mut self, kind: VolumeKind) -> &mut RvTracker {
+        match kind {
+            VolumeKind::Pvc => &mut self.pvc,
+            VolumeKind::Pv => &mut self.pv,
+            VolumeKind::StorageClass => &mut self.class,
+            VolumeKind::CsiNode => &mut self.csi_node,
+            VolumeKind::CsiDriver => &mut self.csi_driver,
+            VolumeKind::Capacity => &mut self.capacity,
+            VolumeKind::Attachment => &mut self.attachment,
+        }
+    }
+}
+
+/// Scheduler-side volume state.
+#[derive(Debug, Default)]
+pub struct VolumeState {
+    binder: VolumeBinder,
+    node_labels: HashMap<String, Arc<BTreeMap<String, String>>>,
+    options: VolumeBindingOptions,
+    rv: VolumeRv,
+}
+
+impl VolumeState {
+    /// Empty state.
+    #[must_use]
+    pub fn new(options: VolumeBindingOptions) -> Self {
+        Self {
+            binder: VolumeBinder::new(),
+            node_labels: HashMap::new(),
+            options,
+            rv: VolumeRv::default(),
+        }
+    }
+
+    /// Raises `kind`'s `resourceVersion` floor to its seed list's
+    /// `resourceVersion` (after the lister snapshot was applied).
+    pub fn seal(&mut self, kind: VolumeKind, list_rv: &str) {
+        self.rv.get(kind).seal(list_rv);
+    }
+
+    /// Options.
+    #[must_use]
+    pub fn options(&self) -> VolumeBindingOptions {
+        self.options
+    }
+
+    /// The binder.
+    #[must_use]
+    pub fn binder(&self) -> &VolumeBinder {
+        &self.binder
+    }
+
+    /// Mutable binder.
+    pub fn binder_mut(&mut self) -> &mut VolumeBinder {
+        &mut self.binder
+    }
+
+    /// Records / forgets a node's labels.
+    pub fn set_node_labels(&mut self, name: &str, labels: Option<BTreeMap<String, String>>) {
+        match labels {
+            Some(l) => {
+                self.node_labels.insert(name.to_owned(), Arc::new(l));
+            }
+            None => {
+                self.node_labels.remove(name);
+            }
+        }
+    }
+
+    /// Labels of `name` (empty when unknown).
+    #[must_use]
+    pub fn node_labels(&self, name: &str) -> Arc<BTreeMap<String, String>> {
+        self.node_labels.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Applies a storage informer event; returns the cluster event that may
+    /// make unschedulable pods schedulable, or `None` when the event was
+    /// dropped as stale (not newer than the last applied / seeded version
+    /// of its key, or a delete of another incarnation).
+    pub fn apply(&mut self, ev: &VolumeEvent) -> Option<ClusterEvent> {
+        let (kind, meta, del) = ev.parts();
+        let key = if meta.namespace.is_empty() {
+            meta.name.clone()
+        } else {
+            rk_volume_binding::pvc_key(&meta.namespace, &meta.name)
+        };
+        let tracker = self.rv.get(kind);
+        let admitted = if del {
+            tracker.admit_delete(&key, &meta.uid, &meta.resource_version)
+        } else {
+            tracker.admit_upsert(&key, &meta.uid, &meta.resource_version)
+        };
+        admitted.then(|| self.apply_admitted(ev))
+    }
+
+    fn apply_admitted(&mut self, ev: &VolumeEvent) -> ClusterEvent {
+        let b = &mut self.binder;
+        match ev {
+            VolumeEvent::Pvc(e) => {
+                let (o, del) = split(e);
+                if del {
+                    b.remove_pvc(&o.0.metadata.namespace, &o.0.metadata.name);
+                    return ClusterEvent::NONE;
+                }
+                b.upsert_pvc(Arc::new(o.0.clone()));
+                ClusterEvent::PVC_CHANGE
+            }
+            VolumeEvent::Pv(e) => {
+                let (o, del) = split(e);
+                if del {
+                    b.remove_pv(&o.0.metadata.name);
+                } else {
+                    b.upsert_pv(Arc::new(o.0.clone()));
+                }
+                ClusterEvent::PV_CHANGE
+            }
+            VolumeEvent::StorageClass(e) => {
+                let (o, del) = split(e);
+                b.set_class(&o.0.metadata.name, (!del).then(|| Arc::new(o.0.clone())));
+                ClusterEvent::STORAGE_CLASS_CHANGE
+            }
+            VolumeEvent::CsiNode(e) => {
+                let (o, del) = split(e);
+                b.set_csi_node(&o.0.metadata.name, (!del).then(|| Arc::new(o.0.clone())));
+                ClusterEvent::CSI_NODE_CHANGE
+            }
+            VolumeEvent::CsiDriver(e) => {
+                let (o, del) = split(e);
+                b.set_csi_driver(&o.0.metadata.name, (!del).then(|| Arc::new(o.0.clone())));
+                ClusterEvent::CSI_DRIVER_CHANGE
+            }
+            VolumeEvent::Capacity(e) => {
+                let (o, del) = split(e);
+                let key = rk_volume_binding::pvc_key(&o.0.metadata.namespace, &o.0.metadata.name);
+                b.set_capacity(&key, (!del).then(|| Arc::new(o.0.clone())));
+                ClusterEvent::CSI_CAPACITY_CHANGE
+            }
+            VolumeEvent::Attachment(e) => {
+                let (o, del) = split(e);
+                b.set_attachment(&o.0.metadata.name, (!del).then_some(&o.0));
+                if del {
+                    ClusterEvent::VOLUME_ATTACHMENT_DELETE
+                } else {
+                    ClusterEvent::NONE
+                }
+            }
+        }
+    }
+}
+
+/// Maps binder reasons onto kernel [`FailReason`]s.
+#[must_use]
+pub fn verdict_of(reasons: ConflictReasons) -> ExtVerdict {
+    const MAP: [(ConflictReasons, FailReason); 5] = [
+        (
+            ConflictReasons::NODE_CONFLICT,
+            FailReason::VolumeNodeConflict,
+        ),
+        (
+            ConflictReasons::BIND_CONFLICT,
+            FailReason::VolumeBindConflict,
+        ),
+        (
+            ConflictReasons::NOT_ENOUGH_SPACE,
+            FailReason::VolumeNotEnoughSpace,
+        ),
+        (ConflictReasons::PV_NOT_EXIST, FailReason::VolumePvNotExist),
+        (
+            ConflictReasons::MAX_VOLUME_COUNT,
+            FailReason::MaxVolumeCountExceeded,
+        ),
+    ];
+    MAP.iter()
+        .filter(|(c, _)| reasons.contains(*c))
+        .fold(ExtVerdict::PASS, |v, (_, r)| v.with(*r))
+}
+
+/// The per-cycle kernel extension for one pod with PVCs.
+#[derive(Debug)]
+pub struct VolumeFilter<'a> {
+    state: &'a VolumeState,
+    pod: &'a Pod,
+    claims: &'a PodClaims,
+    /// slot -> (reasons, volumes) memo (also feeds Reserve).
+    memo: BTreeMap<u32, (ConflictReasons, PodVolumes)>,
+}
+
+impl<'a> VolumeFilter<'a> {
+    /// Filter for `pod` whose PreFilter produced `claims`.
+    #[must_use]
+    pub fn new(state: &'a VolumeState, pod: &'a Pod, claims: &'a PodClaims) -> Self {
+        Self {
+            state,
+            pod,
+            claims,
+            memo: BTreeMap::new(),
+        }
+    }
+
+    fn evaluate(&mut self, node: NodeId, name: &str) -> &(ConflictReasons, PodVolumes) {
+        let state = self.state;
+        let (pod, claims) = (self.pod, self.claims);
+        self.memo.entry(node.index()).or_insert_with(|| {
+            let labels = state.node_labels(name);
+            let view = NodeView {
+                name,
+                labels: &labels,
+            };
+            // The node's static / dynamic plan first, so `NodeVolumeLimits`
+            // charges a statically matched PV's own CSI driver.
+            let (reasons, vols) = state.binder.find_pod_volumes(claims, view);
+            if !state.binder.volume_limits_ok(pod, view, &vols) {
+                return (ConflictReasons::MAX_VOLUME_COUNT, PodVolumes::default());
+            }
+            (reasons, vols)
+        })
+    }
+
+    /// Volumes found for the selected node (Reserve input).
+    #[must_use]
+    pub fn take_volumes(mut self, node: NodeId) -> PodVolumes {
+        self.memo
+            .remove(&node.index())
+            .map(|(_, v)| v)
+            .unwrap_or_default()
+    }
+}
+
+impl NodeExtension for VolumeFilter<'_> {
+    fn active(&self) -> bool {
+        true
+    }
+
+    fn filter(&mut self, node: NodeId, name: &str) -> ExtVerdict {
+        verdict_of(self.evaluate(node, name).0)
+    }
+
+    fn score(&mut self, node: NodeId, name: &str) -> i64 {
+        let weight = self.state.options.score_weight;
+        if weight == 0 {
+            return 0;
+        }
+        let state = self.state;
+        let vols = &self.evaluate(node, name).1;
+        state.binder.score(vols).saturating_mul(weight)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn prebind_err(what: &str, err: &rk_client_api::ClientError) -> String {
+    format!("binding volumes: {what}: {}", err.message())
+}
+
+/// Persists the plan's owned API updates (upstream `bindAPIUpdate`),
+/// returning the expected objects per entry: the written object (its
+/// `resourceVersion` is the floor for completion) or, for an entry another
+/// reservation already wrote / owns, the planned object (PreBind only
+/// waits for it).
+async fn write_plan<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &BindPlan,
+) -> Result<(Vec<PvObject>, Vec<PvcObject>), String> {
+    let opts = UpdateOptions::default();
+    let mut pvs = Vec::with_capacity(plan.static_bindings.len());
+    for b in &plan.static_bindings {
+        if !b.owned {
+            pvs.push(PvObject(b.pv.clone()));
+            continue;
+        }
+        let out = client
+            .update_typed(ctx, &PvObject(b.pv.clone()), &opts)
+            .await
+            .map_err(|e| prebind_err(&format!("update pv {:?}", b.pv.metadata.name), &e))?;
+        pvs.push(out);
+    }
+    let mut pvcs = Vec::with_capacity(plan.provisions.len());
+    for p in &plan.provisions {
+        if !p.owned {
+            pvcs.push(PvcObject(p.pvc.clone()));
+            continue;
+        }
+        let out = client
+            .update_typed(ctx, &PvcObject(p.pvc.clone()), &opts)
+            .await
+            .map_err(|e| prebind_err(&format!("update pvc {:?}", p.pvc.metadata.name), &e))?;
+        pvcs.push(out);
+    }
+    Ok((pvs, pvcs))
+}
+
+async fn get_node<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+) -> Result<Option<NodeObject>, String> {
+    match client
+        .get_typed::<NodeObject>(ctx, NamespaceScope::cluster(), name, &GetOptions::default())
+        .await
+    {
+        Ok(o) => Ok(Some(o)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(prebind_err("get node", &e)),
+    }
+}
+
+async fn get_pv<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+) -> Result<Option<PvObject>, String> {
+    match client
+        .get_typed::<PvObject>(ctx, NamespaceScope::cluster(), name, &GetOptions::default())
+        .await
+    {
+        Ok(o) => Ok(Some(o)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(prebind_err("get pv", &e)),
+    }
+}
+
+async fn get_pvc<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ns: &str,
+    name: &str,
+) -> Result<Option<PvcObject>, String> {
+    match client
+        .get_typed::<PvcObject>(
+            ctx,
+            NamespaceScope::namespaced(ns),
+            name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(o) => Ok(Some(o)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(prebind_err("get pvc", &e)),
+    }
+}
+
+/// Folds one binding's state into the pass result (`Some`: stop, failed).
+fn fold_check(all: &mut BindingCheck, c: BindingCheck) -> Option<BindingCheck> {
+    match c {
+        BindingCheck::Failed(m) => Some(BindingCheck::Failed(m)),
+        BindingCheck::Pending => {
+            *all = BindingCheck::Pending;
+            None
+        }
+        BindingCheck::Complete => None,
+    }
+}
+
+/// One `checkBindings` pass over live API objects: the node is re-read
+/// first, so node affinity is always checked against its current labels
+/// (a vanished node fails the PreBind). `latches` (one per provisioned
+/// claim, kept across passes) pin each provisioned claim's first observed
+/// PV `(name, uid)`; every already-`Bound` claim of the plan is re-verified.
+async fn check_once<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &BindPlan,
+    written: &(Vec<PvObject>, Vec<PvcObject>),
+    latches: &mut [ProvisionLatch],
+) -> Result<BindingCheck, String> {
+    let Some(node_obj) = get_node(client, ctx, &plan.node).await? else {
+        return Ok(BindingCheck::Failed(format!(
+            "node {:?} not found",
+            plan.node
+        )));
+    };
+    let empty = BTreeMap::new();
+    let node = NodeView {
+        name: &plan.node,
+        labels: node_obj.0.metadata.labels.as_ref().unwrap_or(&empty),
+    };
+    let mut all = BindingCheck::Complete;
+    for (expected, b) in written.0.iter().zip(plan.static_bindings.iter()) {
+        let api_pv = get_pv(client, ctx, &expected.0.metadata.name).await?;
+        let m = &b.pvc.metadata;
+        let api_pvc = get_pvc(client, ctx, &m.namespace, &m.name).await?;
+        let c = check_static_binding(
+            &expected.0,
+            &b.pvc,
+            api_pv.as_ref().map(|o| &o.0),
+            api_pvc.as_ref().map(|o| &o.0),
+            node,
+        );
+        if let Some(failed) = fold_check(&mut all, c) {
+            return Ok(failed);
+        }
+    }
+    for (expected, latch) in written.1.iter().zip(latches.iter_mut()) {
+        let m = &expected.0.metadata;
+        let api_pvc = get_pvc(client, ctx, &m.namespace, &m.name).await?;
+        let vol = api_pvc
+            .as_ref()
+            .map_or("", |p| p.0.spec.volume_name.as_str());
+        let api_pv = if vol.is_empty() {
+            None
+        } else {
+            get_pv(client, ctx, vol).await?
+        };
+        if let Some(failed) = latch.observe(
+            api_pvc.as_ref().map(|o| &o.0),
+            api_pv.as_ref().map(|o| &o.0),
+        ) {
+            return Ok(failed);
+        }
+        let c = check_provisioned_claim(
+            &expected.0,
+            api_pvc.as_ref().map(|o| &o.0),
+            api_pv.as_ref().map(|o| &o.0),
+            node,
+        );
+        if let Some(failed) = fold_check(&mut all, c) {
+            return Ok(failed);
+        }
+    }
+    for expected in &plan.bound_claims {
+        let api_pvc = get_pvc(client, ctx, &expected.namespace, &expected.name).await?;
+        let api_pv = get_pv(client, ctx, &expected.pv_name).await?;
+        let c = check_bound_claim(
+            expected,
+            api_pvc.as_ref().map(|o| &o.0),
+            api_pv.as_ref().map(|o| &o.0),
+            node,
+        );
+        if let Some(failed) = fold_check(&mut all, c) {
+            return Ok(failed);
+        }
+    }
+    Ok(all)
+}
+
+/// Writes the plan, then polls every `poll_interval` until complete.
+async fn write_and_wait<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &BindPlan,
+    poll_interval: Duration,
+) -> Result<(), String> {
+    let written = Box::pin(write_plan(client, ctx, plan)).await?;
+    let mut latches = vec![ProvisionLatch::default(); written.1.len()];
+    loop {
+        match Box::pin(check_once(client, ctx, plan, &written, &mut latches)).await? {
+            BindingCheck::Complete => return Ok(()),
+            BindingCheck::Failed(m) => return Err(format!("binding volumes: {m}")),
+            BindingCheck::Pending => {}
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Message of an expired PreBind.
+pub const PREBIND_TIMEOUT: &str = "binding volumes: timed out waiting for the condition";
+
+/// Largest effective `bind_timeout` (~136 years): a larger one (e.g.
+/// `Duration::MAX`) is clamped to it, never treated as "no deadline".
+pub const MAX_BIND_TIMEOUT: Duration = Duration::from_secs(4_294_967_295);
+
+/// PreBind deadline `now + min(bind_timeout, MAX_BIND_TIMEOUT)`. Never
+/// unbounded: should even the clamped deadline be unrepresentable, the
+/// PreBind expires at once (`now`) rather than running forever.
+#[must_use]
+pub fn prebind_deadline(now: tokio::time::Instant, bind_timeout: Duration) -> tokio::time::Instant {
+    now.checked_add(bind_timeout.min(MAX_BIND_TIMEOUT))
+        .unwrap_or(now)
+}
+
+/// PreBind (`BindPodVolumes`): writes `plan`, then waits (polling every
+/// `poll_interval`) until every binding is complete. The **entire**
+/// write-and-poll operation — every PV / PVC update and every Node / PV /
+/// PVC `GET` — runs under `timeout_at(`[`prebind_deadline`]`)`, so a
+/// stalled API call can never hang the bind task. Any error means the pod
+/// must be unreserved and retried.
+///
+/// # Errors
+///
+/// A write / read failed, a binding can no longer complete (PV `claimRef`
+/// reset, a UID changed, provisioning failed and `selected-node` was
+/// cleared, the node vanished or no longer satisfies node affinity) or the
+/// timeout ([`PREBIND_TIMEOUT`]) expired.
+pub async fn bind_pod_volumes<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &BindPlan,
+    options: VolumeBindingOptions,
+) -> Result<(), String> {
+    let deadline = prebind_deadline(tokio::time::Instant::now(), options.bind_timeout);
+    let work = Box::pin(write_and_wait(client, ctx, plan, options.poll_interval));
+    match tokio::time::timeout_at(deadline, work).await {
+        Ok(r) => r,
+        Err(_) => Err(PREBIND_TIMEOUT.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2 P1-8: a huge / unrepresentable `bind_timeout` (`Duration::MAX`)
+    /// is clamped to [`MAX_BIND_TIMEOUT`], never turned into "no deadline".
+    #[test]
+    fn huge_bind_timeout_is_clamped_never_unbounded() {
+        let now = tokio::time::Instant::now();
+        let d = prebind_deadline(now, Duration::MAX);
+        assert_eq!(d, now + MAX_BIND_TIMEOUT);
+        assert!(d > now, "the clamped deadline is still in the future");
+        assert_eq!(
+            prebind_deadline(now, Duration::from_secs(5)),
+            now + Duration::from_secs(5)
+        );
+        assert_eq!(
+            prebind_deadline(now, MAX_BIND_TIMEOUT + Duration::from_secs(1)),
+            now + MAX_BIND_TIMEOUT
+        );
+    }
+}

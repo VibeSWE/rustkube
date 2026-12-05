@@ -42,6 +42,12 @@ pub mod reason {
     pub const SERVICE_UNAVAILABLE: &str = "ServiceUnavailable";
     /// `StatusReasonMethodNotAllowed` (405).
     pub const METHOD_NOT_ALLOWED: &str = "MethodNotAllowed";
+    /// `StatusReasonNotAcceptable` (406).
+    pub const NOT_ACCEPTABLE: &str = "NotAcceptable";
+    /// `StatusReasonUnsupportedMediaType` (415).
+    pub const UNSUPPORTED_MEDIA_TYPE: &str = "UnsupportedMediaType";
+    /// `StatusReasonRequestEntityTooLarge` (413).
+    pub const REQUEST_ENTITY_TOO_LARGE: &str = "RequestEntityTooLarge";
 }
 
 /// `schema.GroupResource` (`String()` = `resource[.group]`).
@@ -312,6 +318,45 @@ impl Status {
         .with_details(details(qr.group, qr.resource, ""))
     }
 
+    /// `negotiation.NewNotAcceptableError(accepted).Status()` (406):
+    /// `"only the following media types are accepted: <a>, <b>"`.
+    #[must_use]
+    pub fn not_acceptable(accepted: &[&str]) -> Self {
+        Self::failure(
+            406,
+            reason::NOT_ACCEPTABLE,
+            format!(
+                "only the following media types are accepted: {}",
+                accepted.join(", ")
+            ),
+        )
+    }
+
+    /// `negotiation.NewUnsupportedMediaTypeError(accepted).Status()` (415):
+    /// `"the body of the request was in an unknown format - accepted media
+    /// types include: <a>, <b>"`.
+    #[must_use]
+    pub fn unsupported_media_type(accepted: &[&str]) -> Self {
+        Self::failure(
+            415,
+            reason::UNSUPPORTED_MEDIA_TYPE,
+            format!(
+                "the body of the request was in an unknown format - accepted media types include: {}",
+                accepted.join(", ")
+            ),
+        )
+    }
+
+    /// `errors.NewRequestEntityTooLargeError(message)` (413).
+    #[must_use]
+    pub fn request_entity_too_large(message: &str) -> Self {
+        Self::failure(
+            413,
+            reason::REQUEST_ENTITY_TOO_LARGE,
+            format!("Request entity too large: {message}"),
+        )
+    }
+
     /// `errors.NewTooManyRequests(message, retryAfterSeconds)` (429).
     #[must_use]
     pub fn too_many_requests(message: &str, retry_after_seconds: i32) -> Self {
@@ -467,6 +512,37 @@ mod tests {
         assert_eq!(
             (d.group.as_str(), d.kind.as_str(), d.name.as_str()),
             ("apps", "deployments", "")
+        );
+    }
+
+    #[test]
+    fn negotiation_errors_match_upstream() {
+        let s = Status::not_acceptable(&["application/json", "application/yaml"]);
+        assert_eq!(
+            (s.code, s.reason.as_str(), s.message.as_str()),
+            (
+                406,
+                "NotAcceptable",
+                "only the following media types are accepted: application/json, application/yaml"
+            )
+        );
+        let s = Status::unsupported_media_type(&["application/json"]);
+        assert_eq!(
+            (s.code, s.reason.as_str(), s.message.as_str()),
+            (
+                415,
+                "UnsupportedMediaType",
+                "the body of the request was in an unknown format - accepted media types include: application/json"
+            )
+        );
+        let s = Status::request_entity_too_large("limit is 3145728");
+        assert_eq!(
+            (s.code, s.reason.as_str(), s.message.as_str()),
+            (
+                413,
+                "RequestEntityTooLarge",
+                "Request entity too large: limit is 3145728"
+            )
         );
     }
 

@@ -112,6 +112,9 @@ pub(crate) struct Slot {
     /// Lock-free mirror of `state.overflow.is_some()` (set once, never cleared),
     /// checked by the cursor before every delivery.
     overflowed: AtomicBool,
+    /// Set once by [`Registry::close_all`] (store shut down): the cursor fails closed
+    /// with a retryable `503` before any further delivery.
+    closed: AtomicBool,
 }
 
 impl Slot {
@@ -128,6 +131,7 @@ impl Slot {
                 last_bookmark: skip_through,
             }),
             overflowed: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         })
     }
 }
@@ -292,6 +296,32 @@ impl Registry {
         self.evict = evict;
         self.evict.clear();
         overflowed
+    }
+
+    /// Closes every registered watcher (store shut down): marks its slot closed under
+    /// the slot lock, collects its waker into `wakers` (woken — and dropped — by the
+    /// caller **after** every lock is released) and empties the registry. Returns how
+    /// many were closed.
+    ///
+    /// Queued events are deliberately **left in place**: clearing them would let a
+    /// racing [`MvccWatch::poll_live`] see an empty queue and advance the cursor's
+    /// resume position past events it never delivered. The cursor instead observes
+    /// `closed` under the same lock and fails with `503` at its last delivered revision
+    /// (the queue is freed with the cursor).
+    pub(crate) fn close_all(&mut self, wakers: &mut Vec<Waker>) -> usize {
+        let closed = self.watchers;
+        for (_, bucket) in core::mem::take(&mut self.buckets) {
+            for (_, slot) in bucket {
+                let mut st = lock(&slot.state);
+                slot.closed.store(true, Ordering::Release);
+                if let Some(w) = st.waker.take() {
+                    wakers.push(w);
+                }
+            }
+        }
+        self.lens.clear();
+        self.watchers = 0;
+        closed
     }
 
     /// Queue a progress bookmark at `rev` for every bookmark-enabled watcher with
@@ -467,6 +497,16 @@ impl MvccWatch {
         self.phase = Phase::Failed(err);
     }
 
+    /// Enter the sticky `503` state once the store closed this watcher
+    /// ([`crate::MvccCacher::close_watches`]). Returns `true` when it (now) failed so.
+    fn check_closed(&mut self) -> bool {
+        if matches!(self.phase, Phase::Failed(_)) || !self.slot.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.fail(StoreError::Transient("watch closed: store shut down"));
+        true
+    }
+
     /// Enter the sticky `410 Gone` state if the writer overflowed this watcher.
     /// Returns `true` when the cursor is (now) failed because of overflow.
     fn check_overflow(&mut self) -> bool {
@@ -562,8 +602,10 @@ impl MvccWatch {
         let mut st = lock(&self.slot.state);
         // An overflow frees the queue, so an empty queue does *not* prove delivery:
         // events that were queued (then dropped) are undelivered. Never advance
-        // `pos` past them — resuming from `position()` must replay them.
-        if st.overflow.is_some() {
+        // `pos` past them — resuming from `position()` must replay them. A close
+        // (set under this lock by `Registry::close_all`) is terminal the same way: the
+        // caller fails with `503` at the last *delivered* revision.
+        if st.overflow.is_some() || self.slot.closed.load(Ordering::Acquire) {
             return None;
         }
         if let Some(item) = st.queue.pop_front() {
@@ -573,11 +615,14 @@ impl MvccWatch {
             );
             return Some((item, !more_same_rev));
         }
-        match &st.waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => st.waker = Some(cx.waker().clone()),
-        }
+        let replaced = match &st.waker {
+            Some(w) if w.will_wake(cx.waker()) => None,
+            _ => st.waker.replace(cx.waker().clone()),
+        };
         drop(st);
+        // Dropping a waker may run arbitrary code (e.g. drop the last store handle and
+        // call `close_watches()`): never while the slot mutex is held.
+        drop(replaced);
         self.pos = self.pos.max(head);
         None
     }
@@ -596,8 +641,9 @@ impl MvccWatch {
 impl WatchCursor for MvccWatch {
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         loop {
-            // Overflow is terminal and checked before *any* delivery (buffered
-            // catch-up deltas and WatchList initial events included).
+            // Close and overflow are terminal and checked before *any* delivery
+            // (buffered catch-up deltas and WatchList initial events included).
+            self.check_closed();
             self.check_overflow();
             if let Some(item) = self.buf.pop_front() {
                 let more_same_rev = matches!(
@@ -614,9 +660,9 @@ impl WatchCursor for MvccWatch {
                     return match self.poll_live(cx) {
                         Some((item, advance_pos)) => self.deliver(item, advance_pos),
                         None => {
-                            // An overflow racing the empty-queue check must not be
-                            // missed: re-check after registering the waker.
-                            if self.check_overflow() {
+                            // An overflow / close racing the empty-queue check must
+                            // not be missed: re-check after registering the waker.
+                            if self.check_closed() || self.check_overflow() {
                                 continue;
                             }
                             Poll::Pending

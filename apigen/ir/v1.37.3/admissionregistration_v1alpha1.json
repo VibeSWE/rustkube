@@ -1,0 +1,153 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "admissionregistration/v1alpha1",
+ "group": "admissionregistration.k8s.io",
+ "version": "v1alpha1",
+ "go_package": "k8s.io/api/admissionregistration/v1alpha1",
+ "proto_package": "k8s.io.api.admissionregistration.v1alpha1",
+ "messages": [
+  {"name":"ApplyConfiguration","fields": [
+   {"go":"Expression","json":"expression","tag":1,"proto_name":"expression","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]},
+  {"name":"AuditAnnotation","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ValueExpression","json":"valueExpression","tag":2,"proto_name":"valueExpression","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"ExpressionWarning","fields": [
+   {"go":"FieldRef","json":"fieldRef","tag":2,"proto_name":"fieldRef","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Warning","json":"warning","tag":3,"proto_name":"warning","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"JSONPatch","fields": [
+   {"go":"Expression","json":"expression","tag":1,"proto_name":"expression","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]},
+  {"name":"MatchCondition","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Expression","json":"expression","tag":2,"proto_name":"expression","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"MatchResources","struct_type":"atomic","fields": [
+   {"go":"NamespaceSelector","json":"namespaceSelector","tag":1,"proto_name":"namespaceSelector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true},
+   {"go":"ObjectSelector","json":"objectSelector","tag":2,"proto_name":"objectSelector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true},
+   {"go":"ResourceRules","json":"resourceRules","tag":3,"proto_name":"resourceRules","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.NamedRuleWithOperations"},"go_type":"[]v1alpha1.NamedRuleWithOperations","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ExcludeResourceRules","json":"excludeResourceRules","tag":4,"proto_name":"excludeResourceRules","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.NamedRuleWithOperations"},"go_type":"[]v1alpha1.NamedRuleWithOperations","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"MatchPolicy","json":"matchPolicy","tag":7,"proto_name":"matchPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1alpha1.MatchPolicyType","omit_empty":true,"optional":true}
+  ]},
+  {"name":"MutatingAdmissionPolicy","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicySpec"},"go_type":"v1alpha1.MutatingAdmissionPolicySpec","omit_empty":true}
+  ]},
+  {"name":"MutatingAdmissionPolicyBinding","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicyBindingSpec"},"go_type":"v1alpha1.MutatingAdmissionPolicyBindingSpec","omit_empty":true}
+  ]},
+  {"name":"MutatingAdmissionPolicyBindingList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicyBinding"},"go_type":"[]v1alpha1.MutatingAdmissionPolicyBinding","nullable":true}
+  ]},
+  {"name":"MutatingAdmissionPolicyBindingSpec","fields": [
+   {"go":"PolicyName","json":"policyName","tag":1,"proto_name":"policyName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"ParamRef","json":"paramRef","tag":2,"proto_name":"paramRef","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.ParamRef"},"go_type":"*v1alpha1.ParamRef","omit_empty":true,"optional":true},
+   {"go":"MatchResources","json":"matchResources","tag":3,"proto_name":"matchResources","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.MatchResources"},"go_type":"*v1alpha1.MatchResources","omit_empty":true,"optional":true}
+  ]},
+  {"name":"MutatingAdmissionPolicyList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicy"},"go_type":"[]v1alpha1.MutatingAdmissionPolicy","nullable":true}
+  ]},
+  {"name":"MutatingAdmissionPolicySpec","fields": [
+   {"go":"ParamKind","json":"paramKind","tag":1,"proto_name":"paramKind","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.ParamKind"},"go_type":"*v1alpha1.ParamKind","omit_empty":true,"optional":true},
+   {"go":"MatchConstraints","json":"matchConstraints","tag":2,"proto_name":"matchConstraints","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.MatchResources"},"go_type":"*v1alpha1.MatchResources","omit_empty":true},
+   {"go":"Variables","json":"variables","tag":3,"proto_name":"variables","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.Variable"},"go_type":"[]v1alpha1.Variable","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Mutations","json":"mutations","tag":4,"proto_name":"mutations","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.Mutation"},"go_type":"[]v1alpha1.Mutation","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"FailurePolicy","json":"failurePolicy","tag":5,"proto_name":"failurePolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1alpha1.FailurePolicyType","omit_empty":true,"optional":true},
+   {"go":"MatchConditions","json":"matchConditions","tag":6,"proto_name":"matchConditions","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.MatchCondition"},"go_type":"[]v1alpha1.MatchCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]},
+   {"go":"ReinvocationPolicy","json":"reinvocationPolicy","tag":7,"proto_name":"reinvocationPolicy","type":{"shape":"value","kind":"str"},"go_type":"v1.ReinvocationPolicyType","omit_empty":true}
+  ]},
+  {"name":"Mutation","fields": [
+   {"go":"PatchType","json":"patchType","tag":2,"proto_name":"patchType","type":{"shape":"value","kind":"str"},"go_type":"v1alpha1.PatchType"},
+   {"go":"ApplyConfiguration","json":"applyConfiguration","tag":3,"proto_name":"applyConfiguration","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.ApplyConfiguration"},"go_type":"*v1alpha1.ApplyConfiguration","omit_empty":true},
+   {"go":"JSONPatch","json":"jsonPatch","tag":4,"proto_name":"jsonPatch","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.JSONPatch"},"go_type":"*v1alpha1.JSONPatch","omit_empty":true}
+  ]},
+  {"name":"NamedRuleWithOperations","struct_type":"atomic","fields": [
+   {"go":"ResourceNames","json":"resourceNames","tag":1,"proto_name":"resourceNames","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"RuleWithOperations","tag":2,"proto_name":"ruleWithOperations","type":{"shape":"value","kind":"msg","msg":"admissionregistration/v1.RuleWithOperations"},"go_type":"v1.RuleWithOperations","inline":true}
+  ]},
+  {"name":"ParamKind","struct_type":"atomic","fields": [
+   {"go":"APIVersion","json":"apiVersion","tag":1,"proto_name":"apiVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Kind","json":"kind","tag":2,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]},
+  {"name":"ParamRef","struct_type":"atomic","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Namespace","json":"namespace","tag":2,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Selector","json":"selector","tag":3,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true},
+   {"go":"ParameterNotFoundAction","json":"parameterNotFoundAction","tag":4,"proto_name":"parameterNotFoundAction","type":{"shape":"ptr","kind":"str"},"go_type":"*v1alpha1.ParameterNotFoundActionType","omit_empty":true,"optional":true}
+  ]},
+  {"name":"TypeChecking","fields": [
+   {"go":"ExpressionWarnings","json":"expressionWarnings","tag":1,"proto_name":"expressionWarnings","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.ExpressionWarning"},"go_type":"[]v1alpha1.ExpressionWarning","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"ValidatingAdmissionPolicy","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"admissionregistration/v1alpha1.ValidatingAdmissionPolicySpec"},"go_type":"v1alpha1.ValidatingAdmissionPolicySpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"admissionregistration/v1alpha1.ValidatingAdmissionPolicyStatus"},"go_type":"v1alpha1.ValidatingAdmissionPolicyStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ValidatingAdmissionPolicyBinding","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"admissionregistration/v1alpha1.ValidatingAdmissionPolicyBindingSpec"},"go_type":"v1alpha1.ValidatingAdmissionPolicyBindingSpec","omit_empty":true}
+  ]},
+  {"name":"ValidatingAdmissionPolicyBindingList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.ValidatingAdmissionPolicyBinding"},"go_type":"[]v1alpha1.ValidatingAdmissionPolicyBinding","nullable":true}
+  ]},
+  {"name":"ValidatingAdmissionPolicyBindingSpec","fields": [
+   {"go":"PolicyName","json":"policyName","tag":1,"proto_name":"policyName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"ParamRef","json":"paramRef","tag":2,"proto_name":"paramRef","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.ParamRef"},"go_type":"*v1alpha1.ParamRef","omit_empty":true,"optional":true},
+   {"go":"MatchResources","json":"matchResources","tag":3,"proto_name":"matchResources","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.MatchResources"},"go_type":"*v1alpha1.MatchResources","omit_empty":true,"optional":true},
+   {"go":"ValidationActions","json":"validationActions","tag":4,"proto_name":"validationActions","type":{"shape":"list","kind":"str"},"go_type":"[]v1alpha1.ValidationAction","omit_empty":true,"list_type":"set"}
+  ]},
+  {"name":"ValidatingAdmissionPolicyList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.ValidatingAdmissionPolicy"},"go_type":"[]v1alpha1.ValidatingAdmissionPolicy","nullable":true}
+  ]},
+  {"name":"ValidatingAdmissionPolicySpec","fields": [
+   {"go":"ParamKind","json":"paramKind","tag":1,"proto_name":"paramKind","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.ParamKind"},"go_type":"*v1alpha1.ParamKind","omit_empty":true,"optional":true},
+   {"go":"MatchConstraints","json":"matchConstraints","tag":2,"proto_name":"matchConstraints","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.MatchResources"},"go_type":"*v1alpha1.MatchResources","omit_empty":true},
+   {"go":"Validations","json":"validations","tag":3,"proto_name":"validations","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.Validation"},"go_type":"[]v1alpha1.Validation","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"FailurePolicy","json":"failurePolicy","tag":4,"proto_name":"failurePolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1alpha1.FailurePolicyType","omit_empty":true,"optional":true},
+   {"go":"AuditAnnotations","json":"auditAnnotations","tag":5,"proto_name":"auditAnnotations","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.AuditAnnotation"},"go_type":"[]v1alpha1.AuditAnnotation","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"MatchConditions","json":"matchConditions","tag":6,"proto_name":"matchConditions","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.MatchCondition"},"go_type":"[]v1alpha1.MatchCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]},
+   {"go":"Variables","json":"variables","tag":7,"proto_name":"variables","type":{"shape":"list","kind":"msg","msg":"admissionregistration/v1alpha1.Variable"},"go_type":"[]v1alpha1.Variable","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
+  ]},
+  {"name":"ValidatingAdmissionPolicyStatus","fields": [
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":1,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"TypeChecking","json":"typeChecking","tag":2,"proto_name":"typeChecking","type":{"shape":"ptr","kind":"msg","msg":"admissionregistration/v1alpha1.TypeChecking"},"go_type":"*v1alpha1.TypeChecking","omit_empty":true,"optional":true},
+   {"go":"Conditions","json":"conditions","tag":3,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"Validation","fields": [
+   {"go":"Expression","json":"expression","tag":1,"proto_name":"Expression","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Message","json":"message","tag":2,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":3,"proto_name":"reason","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.StatusReason","omit_empty":true,"optional":true},
+   {"go":"MessageExpression","json":"messageExpression","tag":4,"proto_name":"messageExpression","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"Variable","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"Name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Expression","json":"expression","tag":2,"proto_name":"Expression","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"MutatingAdmissionPolicy","msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicy","list_kind":"MutatingAdmissionPolicyList","list_msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicyList","plural":"mutatingadmissionpolicies","singular":"mutatingadmissionpolicy","namespaced":false,"short_names":[],"categories":["api-extensions"],"subresources":[]},
+  {"kind":"MutatingAdmissionPolicyBinding","msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicyBinding","list_kind":"MutatingAdmissionPolicyBindingList","list_msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicyBindingList","plural":"mutatingadmissionpolicybindings","singular":"mutatingadmissionpolicybinding","namespaced":false,"short_names":[],"categories":["api-extensions"],"subresources":[]}
+ ],
+ "defaults": [
+  {"msg":"admissionregistration/v1alpha1.MatchResources","field":"matchPolicy","op":"set_if_nil","value":"\"Equivalent\"","source":"set_defaults","func":"SetDefaults_MatchResources"},
+  {"msg":"admissionregistration/v1alpha1.MatchResources","field":"namespaceSelector","op":"allocate_if_nil","value":"{}","source":"set_defaults","func":"SetDefaults_MatchResources"},
+  {"msg":"admissionregistration/v1alpha1.MatchResources","field":"objectSelector","op":"allocate_if_nil","value":"{}","source":"set_defaults","func":"SetDefaults_MatchResources"},
+  {"msg":"admissionregistration/v1alpha1.MutatingAdmissionPolicySpec","field":"failurePolicy","op":"set_if_nil","value":"\"Fail\"","source":"set_defaults","func":"SetDefaults_MutatingAdmissionPolicySpec"},
+  {"msg":"admissionregistration/v1alpha1.ParamRef","field":"parameterNotFoundAction","op":"set_if_nil","value":"\"Deny\"","source":"set_defaults","func":"SetDefaults_ParamRef"}
+ ]
+}

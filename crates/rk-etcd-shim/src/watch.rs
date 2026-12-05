@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use prost::Message;
-use rk_store_api::{INITIAL_REVISION, KvStore, Revision, StoreError, WatchCursor, WatchEvent};
+use rk_store_api::{KvStore, Revision, StoreError, WatchCursor, WatchEvent};
+
+use crate::revision::{ETCD_INITIAL_REVISION, EtcdRevisions};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::{Status, Streaming};
@@ -158,14 +160,18 @@ pub fn spawn_watch_stream<S: KvStore>(
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
     let sink = OutboundSink::new(out_tx);
 
+    let shutdown = backend.shutdown_requested();
     tokio::spawn(async move {
         let mut watchers: BTreeMap<i64, ActiveWatcher> = BTreeMap::new();
         let mut next_auto_id: i64 = 0;
+        tokio::pin!(shutdown);
 
         loop {
             let next_req = tokio::select! {
                 biased;
                 _ = sink.closed() => break,
+                // Server shutdown: end the response stream so the connection drains.
+                () = &mut shutdown => break,
                 msg = inbound.message() => match msg {
                     Ok(Some(req)) => req,
                     _ => break,
@@ -208,8 +214,9 @@ pub fn spawn_watch_stream<S: KvStore>(
             }
         }
 
-        // Client disconnected or dropped the response half: abort and await all
-        // child watcher tasks promptly so zero `KvStore::Watch` cursors leak.
+        // Client disconnected, dropped the response half, or the server is shutting
+        // down: abort and await all child watcher tasks promptly so zero
+        // `KvStore::Watch` cursors leak (and every sender of the response stream drops).
         for (_, active) in watchers {
             active.handle.abort();
             // Aborted watcher task exits with JoinError::is_cancelled.
@@ -292,7 +299,6 @@ fn plan_watch_subscription(
     start_revision: i64,
     head: u64,
     floor: u64,
-    explicit_compact: u64,
 ) -> Result<(Revision, u64), u64> {
     // Matching stock etcd v3.7.3 (`watcher_group.go:255`), `start_revision == floor`
     // is ALLOWED and replays events committed AT `floor` (only `< floor` is compacted).
@@ -302,8 +308,9 @@ fn plan_watch_subscription(
     let sr = start_revision as u64;
     if sr < floor {
         Err(floor)
-    } else if sr == INITIAL_REVISION && explicit_compact == 0 {
-        Ok((Revision(INITIAL_REVISION), INITIAL_REVISION))
+    } else if sr <= ETCD_INITIAL_REVISION {
+        // Nothing commits at or below the empty-store revision: replay everything.
+        Ok((Revision(ETCD_INITIAL_REVISION), sr))
     } else if sr > head.saturating_add(1) {
         // Future watch: subscribe at `head` and suppress events `< sr`.
         Ok((Revision(head), sr))
@@ -356,9 +363,7 @@ async fn handle_create<S: KvStore>(
 
     let head = backend.read_barrier_revision().await;
     let floor = backend.effective_compact_rev();
-    let explicit_compact = backend.explicit_compact_rev();
-    let subscribe_plan =
-        plan_watch_subscription(creq.start_revision, head, floor, explicit_compact);
+    let subscribe_plan = plan_watch_subscription(creq.start_revision, head, floor);
 
     // Real etcd ALWAYS emits `created: true` before any compaction cancellation
     // so `clientv3` registers the watch substream and delivers the error.
@@ -391,10 +396,10 @@ async fn handle_create<S: KvStore>(
         Ok(c) => c,
         Err(StoreError::Compacted { compacted, .. }) => {
             drop(watcher_pin);
-            let replayable = if compacted.get() > INITIAL_REVISION {
+            let replayable = if compacted.get() > ETCD_INITIAL_REVISION {
                 compacted.get().saturating_add(1)
             } else {
-                INITIAL_REVISION
+                ETCD_INITIAL_REVISION
             };
             let report_rev = replayable.max(backend.effective_compact_rev());
             return send_compacted(backend, sink, watch_id, report_rev).await;
@@ -482,7 +487,7 @@ impl<S: KvStore> Drop for WatcherLeasePin<S> {
 }
 
 struct WatcherState<S: KvStore> {
-    cursor: S::Watch,
+    cursor: <EtcdRevisions<S> as KvStore>::Watch,
     batch: Vec<WatchEvent>,
     peeked: Option<WatchEvent>,
     last_notified_rev: u64,
@@ -1144,9 +1149,9 @@ mod tests {
 
         // Register a live watcher pin + cursor BEFORE any writes and do NOT poll
         // the cursor until AFTER put(lease=77), update(lease=0), and Compact!
-        let start_rev = store.current_revision();
+        let start_rev = backend.store().current_revision();
         let pin = backend.register_watcher_pin(start_rev.get());
-        let mut cursor = store.subscribe(b"/k", start_rev).unwrap();
+        let mut cursor = backend.store().subscribe(b"/k", start_rev).unwrap();
 
         let r1 = backend
             .put(PutRequest {
@@ -1279,9 +1284,9 @@ mod tests {
             ..MvccConfig::default()
         }));
         let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
-        let start_rev = store.current_revision();
+        let start_rev = backend.store().current_revision();
         let pin = backend.register_watcher_pin(start_rev.get());
-        let mut cursor = store.subscribe(b"/p/", start_rev).unwrap();
+        let mut cursor = backend.store().subscribe(b"/p/", start_rev).unwrap();
 
         let txn_rev = backend
             .txn(make_65_put_txn("/p/"))
@@ -1358,9 +1363,9 @@ mod tests {
             ..MvccConfig::default()
         }));
         let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
-        let start_rev = store.current_revision();
+        let start_rev = backend.store().current_revision();
         let pin = backend.register_watcher_pin(start_rev.get());
-        let mut cursor = store.subscribe(b"/b/", start_rev).unwrap();
+        let mut cursor = backend.store().subscribe(b"/b/", start_rev).unwrap();
 
         let txn_rev = backend
             .txn(make_65_put_txn("/b/"))
@@ -1428,8 +1433,8 @@ mod tests {
             ..MvccConfig::default()
         }));
         let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
-        let start_rev = store.current_revision();
-        let mut cursor = store.subscribe(b"/m/", start_rev).unwrap();
+        let start_rev = backend.store().current_revision();
+        let mut cursor = backend.store().subscribe(b"/m/", start_rev).unwrap();
 
         let r1 = backend
             .put(PutRequest {

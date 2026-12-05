@@ -1,0 +1,95 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "certificates/v1",
+ "group": "certificates.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/certificates/v1",
+ "proto_package": "k8s.io.api.certificates.v1",
+ "messages": [
+  {"name":"CertificateSigningRequest","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"certificates/v1.CertificateSigningRequestSpec"},"go_type":"v1.CertificateSigningRequestSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"certificates/v1.CertificateSigningRequestStatus"},"go_type":"v1.CertificateSigningRequestStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CertificateSigningRequestCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.RequestConditionType"},
+   {"go":"Status","json":"status","tag":6,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus"},
+   {"go":"Reason","json":"reason","tag":2,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":3,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"LastUpdateTime","json":"lastUpdateTime","tag":4,"proto_name":"lastUpdateTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":5,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CertificateSigningRequestList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"certificates/v1.CertificateSigningRequest"},"go_type":"[]v1.CertificateSigningRequest","nullable":true}
+  ]},
+  {"name":"CertificateSigningRequestSpec","fields": [
+   {"go":"Request","json":"request","tag":1,"proto_name":"request","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","nullable":true},
+   {"go":"SignerName","json":"signerName","tag":7,"proto_name":"signerName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ExpirationSeconds","json":"expirationSeconds","tag":8,"proto_name":"expirationSeconds","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Usages","json":"usages","tag":5,"proto_name":"usages","type":{"shape":"list","kind":"str"},"go_type":"[]v1.KeyUsage","omit_empty":true,"list_type":"atomic"},
+   {"go":"Username","json":"username","tag":2,"proto_name":"username","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"UID","json":"uid","tag":3,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Groups","json":"groups","tag":4,"proto_name":"groups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Extra","json":"extra","tag":6,"proto_name":"extra","type":{"shape":"map_list","kind":"str"},"go_type":"map[string]v1.ExtraValue","omit_empty":true,"nullable":true,"nullable_value":true,"proto_wrapped":true,"optional":true}
+  ]},
+  {"name":"CertificateSigningRequestStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"certificates/v1.CertificateSigningRequestCondition"},"go_type":"[]v1.CertificateSigningRequestCondition","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["type"]},
+   {"go":"Certificate","json":"certificate","tag":2,"proto_name":"certificate","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","omit_empty":true,"nullable":true,"optional":true}
+  ]},
+  {"name":"ClusterTrustBundle","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"certificates/v1.ClusterTrustBundleSpec"},"go_type":"v1.ClusterTrustBundleSpec"}
+  ]},
+  {"name":"ClusterTrustBundleList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"certificates/v1.ClusterTrustBundle"},"go_type":"[]v1.ClusterTrustBundle","nullable":true}
+  ]},
+  {"name":"ClusterTrustBundleSpec","fields": [
+   {"go":"SignerName","json":"signerName","tag":1,"proto_name":"signerName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"TrustBundle","json":"trustBundle","tag":2,"proto_name":"trustBundle","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"PodCertificateRequest","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"certificates/v1.PodCertificateRequestSpec"},"go_type":"v1.PodCertificateRequestSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"certificates/v1.PodCertificateRequestStatus"},"go_type":"v1.PodCertificateRequestStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodCertificateRequestList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"certificates/v1.PodCertificateRequest"},"go_type":"[]v1.PodCertificateRequest","nullable":true}
+  ]},
+  {"name":"PodCertificateRequestSpec","fields": [
+   {"go":"SignerName","json":"signerName","tag":1,"proto_name":"signerName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"PodName","json":"podName","tag":2,"proto_name":"podName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"PodUID","json":"podUID","tag":3,"proto_name":"podUID","type":{"shape":"value","kind":"str"},"go_type":"types.UID"},
+   {"go":"ServiceAccountName","json":"serviceAccountName","tag":4,"proto_name":"serviceAccountName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ServiceAccountUID","json":"serviceAccountUID","tag":5,"proto_name":"serviceAccountUID","type":{"shape":"value","kind":"str"},"go_type":"types.UID"},
+   {"go":"NodeName","json":"nodeName","tag":6,"proto_name":"nodeName","type":{"shape":"value","kind":"str"},"go_type":"types.NodeName"},
+   {"go":"NodeUID","json":"nodeUID","tag":7,"proto_name":"nodeUID","type":{"shape":"value","kind":"str"},"go_type":"types.UID"},
+   {"go":"MaxExpirationSeconds","json":"maxExpirationSeconds","tag":8,"proto_name":"maxExpirationSeconds","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"StubPKCS10Request","json":"stubPKCS10Request","tag":12,"proto_name":"stubPKCS10Request","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","nullable":true},
+   {"go":"UnverifiedUserAnnotations","json":"unverifiedUserAnnotations","tag":11,"proto_name":"unverifiedUserAnnotations","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true}
+  ]},
+  {"name":"PodCertificateRequestStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]},
+   {"go":"CertificateChain","json":"certificateChain","tag":2,"proto_name":"certificateChain","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"NotBefore","json":"notBefore","tag":4,"proto_name":"notBefore","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"BeginRefreshAt","json":"beginRefreshAt","tag":5,"proto_name":"beginRefreshAt","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"NotAfter","json":"notAfter","tag":6,"proto_name":"notAfter","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"CertificateSigningRequest","msg":"certificates/v1.CertificateSigningRequest","list_kind":"CertificateSigningRequestList","list_msg":"certificates/v1.CertificateSigningRequestList","plural":"certificatesigningrequests","singular":"certificatesigningrequest","namespaced":false,"short_names":["csr"],"categories":[],"subresources":["approval","status"]},
+  {"kind":"ClusterTrustBundle","msg":"certificates/v1.ClusterTrustBundle","list_kind":"ClusterTrustBundleList","list_msg":"certificates/v1.ClusterTrustBundleList","plural":"clustertrustbundles","singular":"clustertrustbundle","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"PodCertificateRequest","msg":"certificates/v1.PodCertificateRequest","list_kind":"PodCertificateRequestList","list_msg":"certificates/v1.PodCertificateRequestList","plural":"podcertificaterequests","singular":"podcertificaterequest","namespaced":true,"short_names":[],"categories":[],"subresources":["status"]}
+ ],
+ "defaults": [
+  {"msg":"certificates/v1.PodCertificateRequestSpec","field":"maxExpirationSeconds","op":"set_if_nil","value":"86400","source":"marker","func":"+default"}
+ ]
+}
