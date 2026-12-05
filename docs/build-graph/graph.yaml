@@ -1894,7 +1894,7 @@
   title: All 28 CRDs and their CRs validate offline
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-schema
   - rk-cel
@@ -1909,6 +1909,8 @@
   dogfood: k3s-interop
   proposed_by:
   - fable
+  owner: neon-4 (wave-5)
+  notes: "Landed in ef5ec06 (offline CRD+CR corpus validator + synthetic CI fixture suite; verified locally against captured K3s corpus: 28/28 CRDs, 37/37 versions [32 served], 309/309 x-kubernetes-validations CEL rules within KEP-2876 budget, 42/42 live CRs accepted, 167 printer columns, 0 unknown warnings, 0 failures; hardened rk-cel with 0-alloc 3 MiB canonical JSON entry guard, sound Quantity printable-length & 1 B Dyn min-size bounds, and embedded-resource conservation; Astra 6.2 R4 APPROVED, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-crd
   kind: crate
   title: Dynamic CRD registry, routes, discovery and OpenAPI publication
