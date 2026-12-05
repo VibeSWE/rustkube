@@ -273,12 +273,16 @@ const IP_ADDRESS_COLUMNS: &[Column] = &[
 ];
 
 /// Server-side `Table` for `networking.k8s.io/v1` `IPAddress`.
+///
+/// Mirrors upstream Kubernetes v1.37.3 (`printers.go:746,3231`): two column
+/// definitions (`Name`, `ParentRef`) and three row cells (`name`, `parentRef`,
+/// `age`).
 pub(crate) fn ip_address(
     items: &[IPAddress],
     list: Option<&ListMeta>,
     opts: &TableOptions,
 ) -> Result<Table, WireError> {
-    dispatch(items, list, IP_ADDRESS_COLUMNS, opts, |ip, _now, row| {
+    dispatch(items, list, IP_ADDRESS_COLUMNS, opts, |ip, now, row| {
         let parent = match ip.spec.parent_ref.as_deref() {
             None => "<none>".to_owned(),
             Some(p) => {
@@ -300,6 +304,7 @@ pub(crate) fn ip_address(
         };
         row.push_str(&ip.metadata.name);
         row.push_str(&parent);
+        row.push_str(&since(&ip.metadata.creation_timestamp, now));
     })
 }
 
@@ -409,6 +414,227 @@ const HPA_COLUMNS: &[Column] = &[
     AGE,
 ];
 
+const HPA_METRIC_SPECS_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/metrics";
+const HPA_METRIC_STATUSES_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/current-metrics";
+const HPA_DEFAULT_CPU_UTILIZATION: i32 = 80;
+
+fn json_str<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(s) = v.get(k).and_then(serde_json::Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn json_i64(v: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+    for &k in keys {
+        if let Some(n) = v.get(k).and_then(serde_json::Value::as_i64) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn format_hpa_resource_metric(
+    spec_obj: &serde_json::Value,
+    status_obj: Option<&serde_json::Value>,
+) -> String {
+    let name = spec_obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let target_obj = spec_obj.get("target");
+    let current_obj = status_obj.and_then(|s| s.get("current"));
+    let target_avg_val = json_str(spec_obj, &["targetAverageValue"])
+        .or_else(|| target_obj.and_then(|t| json_str(t, &["averageValue"])));
+    if let Some(target_val) = target_avg_val {
+        let current = status_obj
+            .and_then(|s| {
+                json_str(s, &["currentAverageValue"])
+                    .or_else(|| current_obj.and_then(|c| json_str(c, &["averageValue"])))
+            })
+            .unwrap_or("<unknown>");
+        return format!("{name}: {current}/{target_val}");
+    }
+    let current = status_obj
+        .and_then(|s| {
+            json_i64(s, &["currentAverageUtilization"])
+                .or_else(|| current_obj.and_then(|c| json_i64(c, &["averageUtilization"])))
+        })
+        .map_or_else(|| "<unknown>".to_owned(), |v| format!("{v}%"));
+    let target = json_i64(spec_obj, &["targetAverageUtilization"])
+        .or_else(|| target_obj.and_then(|t| json_i64(t, &["averageUtilization"])))
+        .map_or_else(|| "<auto>".to_owned(), |v| format!("{v}%"));
+    format!("{name}: {current}/{target}")
+}
+
+fn format_hpa_annotation_metric(
+    spec: &serde_json::Value,
+    status: Option<&serde_json::Value>,
+) -> String {
+    match spec.get("type").and_then(serde_json::Value::as_str) {
+        Some("External") => {
+            let Some(ext) = spec.get("external") else {
+                return "<unknown type>".to_owned();
+            };
+            let st_ext = status.and_then(|s| s.get("external"));
+            let target_avg = json_str(ext, &["targetAverageValue"]).or_else(|| {
+                ext.get("target")
+                    .and_then(|t| json_str(t, &["averageValue"]))
+            });
+            if let Some(target_val) = target_avg {
+                let current = st_ext
+                    .and_then(|s| {
+                        json_str(s, &["currentAverageValue"]).or_else(|| {
+                            s.get("current")
+                                .and_then(|c| json_str(c, &["averageValue"]))
+                        })
+                    })
+                    .unwrap_or("<unknown>");
+                format!("{current}/{target_val} (avg)")
+            } else {
+                let target_val = json_str(ext, &["targetValue"])
+                    .or_else(|| ext.get("target").and_then(|t| json_str(t, &["value"])))
+                    .unwrap_or("0");
+                let current = st_ext
+                    .and_then(|s| {
+                        json_str(s, &["currentValue"])
+                            .or_else(|| s.get("current").and_then(|c| json_str(c, &["value"])))
+                    })
+                    .unwrap_or("<unknown>");
+                format!("{current}/{target_val}")
+            }
+        }
+        Some("Pods") => {
+            let Some(pods) = spec.get("pods") else {
+                return "<unknown type>".to_owned();
+            };
+            let st_pods = status.and_then(|s| s.get("pods"));
+            let target_val = json_str(pods, &["targetAverageValue"])
+                .or_else(|| {
+                    pods.get("target")
+                        .and_then(|t| json_str(t, &["averageValue"]))
+                })
+                .unwrap_or("0");
+            let current = st_pods
+                .and_then(|s| {
+                    json_str(s, &["currentAverageValue"]).or_else(|| {
+                        s.get("current")
+                            .and_then(|c| json_str(c, &["averageValue"]))
+                    })
+                })
+                .unwrap_or("<unknown>");
+            format!("{current}/{target_val}")
+        }
+        Some("Object") => {
+            let Some(obj) = spec.get("object") else {
+                return "<unknown type>".to_owned();
+            };
+            let st_obj = status.and_then(|s| s.get("object"));
+            let target_avg = json_str(obj, &["averageValue"]).or_else(|| {
+                obj.get("target")
+                    .and_then(|t| json_str(t, &["averageValue"]))
+            });
+            if let Some(target_val) = target_avg {
+                let current = st_obj
+                    .and_then(|s| {
+                        json_str(s, &["averageValue"]).or_else(|| {
+                            s.get("current")
+                                .and_then(|c| json_str(c, &["averageValue"]))
+                        })
+                    })
+                    .unwrap_or("<unknown>");
+                format!("{current}/{target_val} (avg)")
+            } else {
+                let target_val = json_str(obj, &["targetValue"])
+                    .or_else(|| obj.get("target").and_then(|t| json_str(t, &["value"])))
+                    .unwrap_or("0");
+                let current = st_obj
+                    .and_then(|s| {
+                        json_str(s, &["currentValue"])
+                            .or_else(|| s.get("current").and_then(|c| json_str(c, &["value"])))
+                    })
+                    .unwrap_or("<unknown>");
+                format!("{current}/{target_val}")
+            }
+        }
+        Some("Resource") => match spec.get("resource") {
+            Some(r) => format_hpa_resource_metric(r, status.and_then(|s| s.get("resource"))),
+            None => "<unknown type>".to_owned(),
+        },
+        Some("ContainerResource") => match spec.get("containerResource") {
+            Some(r) => {
+                format_hpa_resource_metric(r, status.and_then(|s| s.get("containerResource")))
+            }
+            None => "<unknown type>".to_owned(),
+        },
+        _ => "<unknown type>".to_owned(),
+    }
+}
+
+/// Formats `Targets` mirroring upstream `autoscaling/v1` conversion
+/// (`conversion.go:383-443`) + `formatHPAMetrics` (`printers.go:2543-2642`):
+/// round-trip metric annotations (`autoscaling.alpha.kubernetes.io/metrics` &
+/// `current-metrics`) are parsed first, followed by
+/// `targetCPUUtilizationPercentage`, and when no metrics are specified at all
+/// the implicit default 80% CPU utilization target applies.
+fn format_hpa_targets(hpa: &HorizontalPodAutoscaler) -> String {
+    let ann = hpa.metadata.annotations.as_ref();
+    let other_specs: Vec<serde_json::Value> = ann
+        .and_then(|a| a.get(HPA_METRIC_SPECS_ANNOTATION))
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
+        .unwrap_or_default();
+    let ann_statuses: Option<Vec<serde_json::Value>> = ann
+        .and_then(|a| a.get(HPA_METRIC_STATUSES_ANNOTATION))
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok());
+
+    let cpu_target = hpa.spec.target_cpu_utilization_percentage.or_else(|| {
+        other_specs
+            .is_empty()
+            .then_some(HPA_DEFAULT_CPU_UTILIZATION)
+    });
+
+    let mut entries: Vec<String> =
+        Vec::with_capacity(other_specs.len() + usize::from(cpu_target.is_some()));
+    for (i, spec) in other_specs.iter().enumerate() {
+        let st = ann_statuses.as_deref().and_then(|v| v.get(i));
+        entries.push(format_hpa_annotation_metric(spec, st));
+    }
+    if let Some(target) = cpu_target {
+        let idx = other_specs.len();
+        let current = if let Some(statuses) = ann_statuses.as_deref() {
+            statuses
+                .get(idx)
+                .and_then(|s| s.get("resource"))
+                .and_then(|r| {
+                    json_i64(r, &["currentAverageUtilization"]).or_else(|| {
+                        r.get("current")
+                            .and_then(|c| json_i64(c, &["averageUtilization"]))
+                    })
+                })
+                .map_or_else(|| "<unknown>".to_owned(), |v| format!("{v}%"))
+        } else {
+            hpa.status
+                .current_cpu_utilization_percentage
+                .map_or_else(|| "<unknown>".to_owned(), |v| format!("{v}%"))
+        };
+        entries.push(format!("cpu: {current}/{target}%"));
+    }
+
+    if entries.is_empty() {
+        return "<none>".to_owned();
+    }
+    const MAX: usize = 2;
+    if entries.len() > MAX {
+        let extra = entries.len() - MAX;
+        let head = entries.get(..MAX).unwrap_or(&entries).join(", ");
+        format!("{head} + {extra} more...")
+    } else {
+        entries.join(", ")
+    }
+}
+
 /// Server-side `Table` for `autoscaling/v1` `HorizontalPodAutoscaler`.
 pub(crate) fn horizontal_pod_autoscaler(
     items: &[HorizontalPodAutoscaler],
@@ -420,16 +646,7 @@ pub(crate) fn horizontal_pod_autoscaler(
             "{}/{}",
             hpa.spec.scale_target_ref.kind, hpa.spec.scale_target_ref.name
         );
-        let targets = match hpa.spec.target_cpu_utilization_percentage {
-            Some(target) => {
-                let current = hpa
-                    .status
-                    .current_cpu_utilization_percentage
-                    .map_or_else(|| "<unknown>".to_owned(), |v| format!("{v}%"));
-                format!("cpu: {current}/{target}%")
-            }
-            None => "<none>".to_owned(),
-        };
+        let targets = format_hpa_targets(hpa);
         let min_pods = hpa
             .spec
             .min_replicas
@@ -645,6 +862,120 @@ mod tests {
         assert_eq!(
             row_cells(&t),
             ["\"deny\"", "\"\\u003cnone\\u003e\"", "\"60s\""]
+        );
+
+        // Upstream v1.37.3 printers.go:746,3231: IPAddress advertises 2 columns
+        // (Name, ParentRef) and emits 3 cells (name, parentRef, age).
+        let ip = IPAddress {
+            metadata: ObjectMeta {
+                name: "10.96.0.10".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_networking::IPAddressSpec {
+                parent_ref: Some(Box::new(rk_api_networking::ParentReference {
+                    group: String::new(),
+                    resource: "services".into(),
+                    namespace: "default".into(),
+                    name: "web".into(),
+                })),
+            },
+            ..IPAddress::default()
+        };
+        let t = ip_address(&[ip], None, &opts).unwrap();
+        assert_eq!(
+            col_summary(&t),
+            [("Name", "string", 0), ("ParentRef", "string", 0)]
+        );
+        assert_eq!(
+            row_cells(&t),
+            ["\"10.96.0.10\"", "\"services/default/web\"", "\"60s\""]
+        );
+    }
+
+    #[test]
+    fn hpa_defaults_to_80pct_cpu_and_formats_v1_metric_annotations() {
+        let opts = TableOptions::at(1000);
+        let ts = Time::from_unix(940, 0);
+
+        // No explicit targetCPUUtilizationPercentage and no metric annotations -> 80% CPU default.
+        let default_hpa = HorizontalPodAutoscaler {
+            metadata: ObjectMeta {
+                name: "hpa-default".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_autoscaling::HorizontalPodAutoscalerSpec {
+                scale_target_ref: rk_api_autoscaling::CrossVersionObjectReference {
+                    kind: "Deployment".into(),
+                    name: "web".into(),
+                    api_version: "apps/v1".into(),
+                },
+                min_replicas: Some(1),
+                max_replicas: 5,
+                target_cpu_utilization_percentage: None,
+            },
+            ..HorizontalPodAutoscaler::default()
+        };
+        let t = horizontal_pod_autoscaler(&[default_hpa], None, &opts).unwrap();
+        assert_eq!(
+            row_cells(&t),
+            [
+                "\"hpa-default\"",
+                "\"Deployment/web\"",
+                "\"cpu: \\u003cunknown\\u003e/80%\"",
+                "\"1\"",
+                "5",
+                "0",
+                "\"60s\"",
+            ]
+        );
+
+        // Annotation-backed v2/v1 round-trip metrics + explicit CPU target (3 metrics -> "+ 1 more...").
+        let mut annotations = std::collections::BTreeMap::new();
+        annotations.insert(
+            HPA_METRIC_SPECS_ANNOTATION.to_owned(),
+            r#"[{"type":"Resource","resource":{"name":"memory","targetAverageValue":"500Mi"}},{"type":"Pods","pods":{"metricName":"qps","targetAverageValue":"100"}}]"#.to_owned(),
+        );
+        annotations.insert(
+            HPA_METRIC_STATUSES_ANNOTATION.to_owned(),
+            r#"[{"type":"Resource","resource":{"name":"memory","currentAverageValue":"250Mi"}},{"type":"Pods","pods":{"metricName":"qps","currentAverageValue":"50"}},{"type":"Resource","resource":{"name":"cpu","currentAverageUtilization":40}}]"#.to_owned(),
+        );
+        let ann_hpa = HorizontalPodAutoscaler {
+            metadata: ObjectMeta {
+                name: "hpa-ann".into(),
+                creation_timestamp: ts,
+                annotations: Some(annotations),
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_autoscaling::HorizontalPodAutoscalerSpec {
+                scale_target_ref: rk_api_autoscaling::CrossVersionObjectReference {
+                    kind: "Deployment".into(),
+                    name: "web".into(),
+                    api_version: "apps/v1".into(),
+                },
+                min_replicas: Some(2),
+                max_replicas: 10,
+                target_cpu_utilization_percentage: Some(75),
+            },
+            status: rk_api_autoscaling::HorizontalPodAutoscalerStatus {
+                current_replicas: 3,
+                ..Default::default()
+            },
+            ..HorizontalPodAutoscaler::default()
+        };
+        let t = horizontal_pod_autoscaler(&[ann_hpa], None, &opts).unwrap();
+        assert_eq!(
+            row_cells(&t),
+            [
+                "\"hpa-ann\"",
+                "\"Deployment/web\"",
+                "\"memory: 250Mi/500Mi, 50/100 + 1 more...\"",
+                "\"2\"",
+                "10",
+                "3",
+                "\"60s\"",
+            ]
         );
     }
 }

@@ -105,28 +105,53 @@ pub fn if_none_match(header: &str, etag: &str) -> bool {
     false
 }
 
+/// RFC 9110 §12.5.3 content-coding acceptability for `(gzip, identity)`.
+///
+/// An explicit `gzip` / `x-gzip` / `identity` entry wins over `*`; `q=0`
+/// refuses that coding. When `identity` is not explicitly rejected (and `*`
+/// does not carry `q=0`), `identity` remains acceptable.
+#[must_use]
+pub fn encoding_acceptability(header: &str) -> (bool, bool) {
+    let mut gzip: Option<f32> = None;
+    let mut identity: Option<f32> = None;
+    let mut star: Option<f32> = None;
+    for part in header.split(',') {
+        let mut it = part.split(';');
+        let coding = it.next().unwrap_or("").trim();
+        if coding.is_empty() {
+            continue;
+        }
+        let mut q = 1.0_f32;
+        for p in it {
+            if let Some((k, v)) = p.trim().split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    q = v
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                }
+            }
+        }
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            gzip = Some(gzip.map_or(q, |prev| prev.max(q)));
+        } else if coding.eq_ignore_ascii_case("identity") {
+            identity = Some(identity.map_or(q, |prev| prev.max(q)));
+        } else if coding == "*" {
+            star = Some(star.map_or(q, |prev| prev.max(q)));
+        }
+    }
+    let can_gzip = gzip.or(star).unwrap_or(0.0) > 0.0;
+    let can_identity = identity.or(star).unwrap_or(1.0) > 0.0;
+    (can_gzip, can_identity)
+}
+
 /// RFC 9110 §12.5.3: whether `Accept-Encoding` admits `gzip` (an explicit
 /// `gzip` coding wins over `*`; `q=0` refuses).
 #[must_use]
 pub fn accepts_gzip(header: &str) -> bool {
-    let mut gzip: Option<bool> = None;
-    let mut star: Option<bool> = None;
-    for part in header.split(',') {
-        let mut it = part.split(';');
-        let coding = it.next().unwrap_or("").trim();
-        let ok = it.all(|p| {
-            p.trim()
-                .split_once('=')
-                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("q"))
-                .is_none_or(|(_, v)| v.trim().parse::<f32>().is_ok_and(|q| q > 0.0))
-        });
-        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-            gzip = Some(ok);
-        } else if coding == "*" {
-            star = Some(ok);
-        }
-    }
-    gzip.or(star).unwrap_or(false)
+    encoding_acceptability(header).0
 }
 
 /// gzip (default level) of `data`.
@@ -213,7 +238,20 @@ pub fn representation_etag(a: &Artifact, gzip: bool) -> String {
 /// carry distinct strong ETags (see the module docs).
 #[must_use]
 pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse {
-    let gz = o.gzip && a.body().len() >= GZIP_MIN_BYTES && accepts_gzip(req.accept_encoding);
+    let (can_gzip, can_identity) = encoding_acceptability(req.accept_encoding);
+    if !can_identity && (!o.gzip || !can_gzip) {
+        let mut r = crate::rest::error_response(
+            req.accept,
+            &crate::error::ApiError::from_status(rk_api_meta::Status::failure(
+                406,
+                "NotAcceptable",
+                "none of the requested content-codings are supported",
+            )),
+        );
+        r.headers.push(("Vary", o.vary.to_owned()));
+        return r;
+    }
+    let gz = o.gzip && can_gzip && (a.body().len() >= GZIP_MIN_BYTES || !can_identity);
     let etag = representation_etag(a, gz);
     let mut headers = Vec::with_capacity(5);
     headers.push(("ETag", quoted(&etag)));
@@ -532,6 +570,12 @@ mod tests {
         assert!(!accepts_gzip("gzip;q=0, *"));
         assert!(!accepts_gzip("identity"));
         assert!(!accepts_gzip(""));
+        assert_eq!(encoding_acceptability("gzip, identity;q=0"), (true, false));
+        assert_eq!(encoding_acceptability("gzip;q=0.5, *;q=0"), (true, false));
+        assert_eq!(encoding_acceptability("identity;q=0"), (false, false));
+        assert_eq!(encoding_acceptability("*;q=0"), (false, false));
+        assert_eq!(encoding_acceptability("br, *;q=0"), (false, false));
+        assert_eq!(encoding_acceptability("identity, *;q=0"), (false, true));
     }
 
     #[test]

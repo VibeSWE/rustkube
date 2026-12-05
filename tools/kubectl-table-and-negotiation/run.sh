@@ -77,9 +77,10 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
         exit "${code}"
     }
 
+    pending_build_signal=0
     trap cleanup_build EXIT
-    trap 'on_build_signal 130' INT
-    trap 'on_build_signal 143' TERM
+    trap 'pending_build_signal=130' INT
+    trap 'pending_build_signal=143' TERM
 
     had_monitor=0
     [[ $- == *m* ]] && had_monitor=1
@@ -87,6 +88,15 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     (cd "$repo_root" && exec cargo "${cargo_args[@]}") >"$build_json_file" &
     cargo_pid=$!
     (( had_monitor )) || set +m
+
+    if (( pending_build_signal != 0 )); then
+        on_build_signal "${pending_build_signal}"
+    fi
+    trap 'on_build_signal 130' INT
+    trap 'on_build_signal 143' TERM
+    if (( pending_build_signal != 0 )); then
+        on_build_signal "${pending_build_signal}"
+    fi
     build_rc=0
     wait "$cargo_pid" || build_rc=$?
     cargo_pid=""

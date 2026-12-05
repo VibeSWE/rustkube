@@ -35,6 +35,7 @@ import gzip
 import http.client
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -112,270 +113,166 @@ FULL_CLUSTER_NODES_STEPS: frozenset[str] = frozenset(
     }
 )
 
-# Exact upstream Kubernetes v1.37.3 / K3s v1.37.3 `columnDefinitions` for all 35
-# Phase-1 built-in resources registered in `rk-apiserver/src/registry.rs`.
+# Independent frozen baseline of all 43 Phase-1 built-in step IDs in
+# `GROUPS["table-and-negotiation"]` (cross-checked against the checked-in
+# `tools/kubectl-skew-harness/golden/kube-apiserver-v1.37.3/control-plane/table-and-negotiation/`
+# transcripts so removing any step from the registry fails immediately).
+PHASE1_EXPECTED_STEPS: frozenset[str] = frozenset(
+    {
+        "mk-cm",
+        "mk-cm2",
+        "mk-secret",
+        "mk-svc",
+        "mk-svc-headless",
+        "mk-deploy",
+        "mk-sa",
+        "mk-role",
+        "mk-rolebinding",
+        "table-cm",
+        "table-cm-wide",
+        "table-cm-show-labels",
+        "table-cm-label-columns",
+        "table-cm-no-headers",
+        "table-secret",
+        "table-svc-wide",
+        "table-deploy-wide",
+        "table-sa",
+        "table-role",
+        "table-rolebinding-wide",
+        "table-namespace",
+        "table-multi-kind",
+        "table-multi-kind-comma",
+        "table-negotiation-accept",
+        "as-table-list",
+        "as-table-include-none",
+        "as-table-include-object",
+        "as-table-deployment-wide",
+        "as-pom-list",
+        "as-pom",
+        "protobuf-get",
+        "protobuf-list",
+        "protobuf-watch-start-rv",
+        "protobuf-watch-change",
+        "protobuf-watch",
+        "protobuf-table-406",
+        "protobuf-pom-list",
+        "bogus-accept-406",
+        "json-wildcard-accept",
+        "unsupported-media-type",
+        "mk-big",
+        "gzip-large-list",
+        "gzip-small-not-compressed",
+    }
+)
+
+GOLDEN_COLUMNS_PATH = Path(__file__).resolve().parent / "golden-table-columns-v1.37.3.json"
+GOLDEN_APISERVER_DIR = SKEW_DIR / "golden" / "kube-apiserver-v1.37.3" / "control-plane" / "table-and-negotiation"
+GOLDEN_K3S_DIR = SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster" / "table-and-negotiation"
+
 # Tuple format: (name, type, format, priority)
 ColSpec = tuple[str, str, str, int]
-
-DEFAULT_COLS: list[ColSpec] = [
-    ("Name", "string", "name", 0),
-    ("Created At", "date", "", 0),
-]
-
-EVENT_COLS: list[ColSpec] = [
-    ("Last Seen", "string", "", 0),
-    ("Type", "string", "", 0),
-    ("Reason", "string", "", 0),
-    ("Object", "string", "", 0),
-    ("Subobject", "string", "", 1),
-    ("Source", "string", "", 1),
-    ("Message", "string", "", 0),
-    ("First Seen", "string", "", 1),
-    ("Count", "string", "", 1),
-    ("Name", "string", "name", 1),
-]
-
-EXPECTED_COLUMNS: dict[str, list[ColSpec]] = {
-    "pods": [
-        ("Name", "string", "name", 0),
-        ("Ready", "string", "", 0),
-        ("Status", "string", "", 0),
-        ("Restarts", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("IP", "string", "", 1),
-        ("Node", "string", "", 1),
-        ("Nominated Node", "string", "", 1),
-        ("Readiness Gates", "string", "", 1),
-    ],
-    "services": [
-        ("Name", "string", "name", 0),
-        ("Type", "string", "", 0),
-        ("Cluster-IP", "string", "", 0),
-        ("External-IP", "string", "", 0),
-        ("Port(s)", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("Selector", "string", "", 1),
-    ],
-    "endpoints": [
-        ("Name", "string", "name", 0),
-        ("Endpoints", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "configmaps": [
-        ("Name", "string", "name", 0),
-        ("Data", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "secrets": [
-        ("Name", "string", "name", 0),
-        ("Type", "string", "", 0),
-        ("Data", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "serviceaccounts": [
-        ("Name", "string", "name", 0),
-        ("Age", "string", "", 0),
-    ],
-    "namespaces": [
-        ("Name", "string", "name", 0),
-        ("Status", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "nodes": [
-        ("Name", "string", "name", 0),
-        ("Status", "string", "", 0),
-        ("Roles", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("Version", "string", "", 0),
-        ("Internal-IP", "string", "", 1),
-        ("External-IP", "string", "", 1),
-        ("OS-Image", "string", "", 1),
-        ("Kernel-Version", "string", "", 1),
-        ("Container-Runtime", "string", "", 1),
-    ],
-    "persistentvolumes": [
-        ("Name", "string", "name", 0),
-        ("Capacity", "string", "", 0),
-        ("Access Modes", "string", "", 0),
-        ("Reclaim Policy", "string", "", 0),
-        ("Status", "string", "", 0),
-        ("Claim", "string", "", 0),
-        ("StorageClass", "string", "", 0),
-        ("VolumeAttributesClass", "string", "", 0),
-        ("Reason", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("VolumeMode", "string", "", 1),
-    ],
-    "persistentvolumeclaims": [
-        ("Name", "string", "name", 0),
-        ("Status", "string", "", 0),
-        ("Volume", "string", "", 0),
-        ("Capacity", "string", "", 0),
-        ("Access Modes", "string", "", 0),
-        ("StorageClass", "string", "", 0),
-        ("VolumeAttributesClass", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("VolumeMode", "string", "", 1),
-    ],
-    "events": EVENT_COLS,
-    "limitranges": DEFAULT_COLS,
-    "resourcequotas": [
-        ("Name", "string", "name", 0),
-        ("Request", "string", "", 0),
-        ("Limit", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "replicationcontrollers": [
-        ("Name", "string", "name", 0),
-        ("Desired", "integer", "", 0),
-        ("Current", "integer", "", 0),
-        ("Ready", "integer", "", 0),
-        ("Age", "string", "", 0),
-        ("Containers", "string", "", 1),
-        ("Images", "string", "", 1),
-        ("Selector", "string", "", 1),
-    ],
-    "podtemplates": [
-        ("Name", "string", "name", 0),
-        ("Containers", "string", "", 0),
-        ("Images", "string", "", 0),
-        ("Pod Labels", "string", "", 0),
-    ],
-    "deployments.apps": [
-        ("Name", "string", "name", 0),
-        ("Ready", "string", "", 0),
-        ("Up-to-date", "string", "", 0),
-        ("Available", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("Containers", "string", "", 1),
-        ("Images", "string", "", 1),
-        ("Selector", "string", "", 1),
-    ],
-    "replicasets.apps": [
-        ("Name", "string", "name", 0),
-        ("Desired", "integer", "", 0),
-        ("Current", "integer", "", 0),
-        ("Ready", "integer", "", 0),
-        ("Age", "string", "", 0),
-        ("Containers", "string", "", 1),
-        ("Images", "string", "", 1),
-        ("Selector", "string", "", 1),
-    ],
-    "daemonsets.apps": [
-        ("Name", "string", "name", 0),
-        ("Desired", "integer", "", 0),
-        ("Current", "integer", "", 0),
-        ("Ready", "integer", "", 0),
-        ("Up-to-date", "integer", "", 0),
-        ("Available", "integer", "", 0),
-        ("Node Selector", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("Containers", "string", "", 1),
-        ("Images", "string", "", 1),
-        ("Selector", "string", "", 1),
-    ],
-    "statefulsets.apps": [
-        ("Name", "string", "name", 0),
-        ("Ready", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("Containers", "string", "", 1),
-        ("Images", "string", "", 1),
-    ],
-    "controllerrevisions.apps": [
-        ("Name", "string", "name", 0),
-        ("Controller", "string", "", 0),
-        ("Revision", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "leases.coordination.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("Holder", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "endpointslices.discovery.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("AddressType", "string", "", 0),
-        ("Ports", "string", "", 0),
-        ("Endpoints", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "events.events.k8s.io": EVENT_COLS,
-    "roles.rbac.authorization.k8s.io": DEFAULT_COLS,
-    "rolebindings.rbac.authorization.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("Role", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("Users", "string", "", 1),
-        ("Groups", "string", "", 1),
-        ("ServiceAccounts", "string", "", 1),
-    ],
-    "clusterroles.rbac.authorization.k8s.io": DEFAULT_COLS,
-    "clusterrolebindings.rbac.authorization.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("Role", "string", "", 0),
-        ("Age", "string", "", 0),
-        ("Users", "string", "", 1),
-        ("Groups", "string", "", 1),
-        ("ServiceAccounts", "string", "", 1),
-    ],
-    "ingresses.networking.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("Class", "string", "", 0),
-        ("Hosts", "string", "", 0),
-        ("Address", "string", "", 0),
-        ("Ports", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "networkpolicies.networking.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("Pod-Selector", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "ingressclasses.networking.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("Controller", "string", "", 0),
-        ("Parameters", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "ipaddresses.networking.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("ParentRef", "string", "", 0),
-    ],
-    "servicecidrs.networking.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("CIDRs", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "poddisruptionbudgets.policy": [
-        ("Name", "string", "name", 0),
-        ("Min Available", "string", "", 0),
-        ("Max Unavailable", "string", "", 0),
-        ("Allowed Disruptions", "integer", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "horizontalpodautoscalers.autoscaling": [
-        ("Name", "string", "name", 0),
-        ("Reference", "string", "", 0),
-        ("Targets", "string", "", 0),
-        ("MinPods", "string", "", 0),
-        ("MaxPods", "string", "", 0),
-        ("Replicas", "string", "", 0),
-        ("Age", "string", "", 0),
-    ],
-    "priorityclasses.scheduling.k8s.io": [
-        ("Name", "string", "name", 0),
-        ("Value", "integer", "", 0),
-        ("Global-Default", "boolean", "", 0),
-        ("Age", "string", "", 0),
-        ("PreemptionPolicy", "string", "", 0),
-    ],
-}
 
 
 def expect(cond: object, msg: object = "assertion failed") -> None:
     """Always-on check that cannot be stripped by `python3 -O` / `PYTHONOPTIMIZE`."""
     if not cond:
         raise AssertionError(str(msg))
+
+
+def _load_golden_columns() -> tuple[dict[str, list[ColSpec]], dict[str, int]]:
+    """Load the frozen upstream Kubernetes v1.37.3 / K3s columnDefinitions and
+    row cell counts for all 35 Phase-1 built-in resources."""
+    expect(GOLDEN_COLUMNS_PATH.is_file(), f"missing frozen golden columns file: {GOLDEN_COLUMNS_PATH}")
+    doc = json.loads(GOLDEN_COLUMNS_PATH.read_text(encoding="utf-8"))
+    resources = doc.get("resources")
+    expect(isinstance(resources, dict) and len(resources) == 35, f"expected 35 resources in {GOLDEN_COLUMNS_PATH}")
+    cols: dict[str, list[ColSpec]] = {}
+    cell_counts: dict[str, int] = {}
+    for key, entry in resources.items():
+        raw_cols = entry.get("columns")
+        expect(isinstance(raw_cols, list) and raw_cols, f"{key}: missing columns in {GOLDEN_COLUMNS_PATH}")
+        cols[key] = [(str(c[0]), str(c[1]), str(c[2]), int(c[3])) for c in raw_cols]
+        cc = entry.get("cellCount")
+        expect(isinstance(cc, int) and cc >= len(raw_cols), f"{key}: invalid cellCount {cc!r}")
+        cell_counts[key] = cc
+    return cols, cell_counts
+
+
+GOLDEN_COLUMNS, GOLDEN_CELL_COUNTS = _load_golden_columns()
+
+
+def _verify_checked_in_goldens() -> None:
+    """Independently cross-check our frozen column definitions and 43-step
+    Phase-1 baseline against the checked-in `kube-apiserver-v1.37.3` and
+    `k3s-v1.37.3` golden transcripts."""
+    expect(len(PHASE1_EXPECTED_STEPS) == 43, f"expected 43 Phase-1 steps, got {len(PHASE1_EXPECTED_STEPS)}")
+
+    # 1. Verify all 3 checked-in kube-apiserver control-plane transcripts match
+    #    the exact 43 Phase-1 + 10 CRD + 6 NODES step-ID partition.
+    for slot in ("1.36", "1.37", "1.38"):
+        gpath = GOLDEN_APISERVER_DIR / f"kubectl-{slot}.json"
+        expect(gpath.is_file(), f"missing checked-in golden transcript: {gpath}")
+        gdoc = json.loads(gpath.read_text(encoding="utf-8"))
+        passed = frozenset(s["id"] for s in gdoc.get("steps", []) if s.get("status") == "pass")
+        skipped = frozenset(s["id"] for s in gdoc.get("steps", []) if s.get("status") == "skip")
+        expect(
+            skipped == FULL_CLUSTER_NODES_STEPS,
+            f"{gpath}: skipped steps {sorted(skipped)} != FULL_CLUSTER_NODES_STEPS",
+        )
+        expect(
+            passed - PHASE2_CRD_STEPS == PHASE1_EXPECTED_STEPS,
+            f"{gpath}: passed Phase-1 steps differ from PHASE1_EXPECTED_STEPS: "
+            f"missing={sorted(PHASE1_EXPECTED_STEPS - (passed - PHASE2_CRD_STEPS))} "
+            f"extra={sorted((passed - PHASE2_CRD_STEPS) - PHASE1_EXPECTED_STEPS)}",
+        )
+
+    # 2. Verify checked-in kube-apiserver and K3s v1.37.3 Table columnDefinitions
+    #    and rendered headers agree with GOLDEN_COLUMNS.
+    k3s_path = GOLDEN_K3S_DIR / "kubectl-1.37.json"
+    expect(k3s_path.is_file(), f"missing checked-in K3s golden transcript: {k3s_path}")
+    k3s_steps = {s["id"]: s for s in json.loads(k3s_path.read_text(encoding="utf-8")).get("steps", [])}
+    apiserver_steps = {
+        s["id"]: s
+        for s in json.loads((GOLDEN_APISERVER_DIR / "kubectl-1.37.json").read_text(encoding="utf-8")).get("steps", [])
+    }
+
+    for src_name, steps_map, step_id, res_key in (
+        ("kube-apiserver-v1.37.3", apiserver_steps, "as-table-list", "configmaps"),
+        ("kube-apiserver-v1.37.3", apiserver_steps, "as-table-deployment-wide", "deployments.apps"),
+        ("k3s-v1.37.3", k3s_steps, "as-table-list", "configmaps"),
+        ("k3s-v1.37.3", k3s_steps, "as-table-deployment-wide", "deployments.apps"),
+        ("k3s-v1.37.3", k3s_steps, "as-table-pods", "pods"),
+        ("k3s-v1.37.3", k3s_steps, "as-table-nodes", "nodes"),
+    ):
+        st = steps_map.get(step_id)
+        expect(st is not None and st.get("status") == "pass", f"{src_name} missing passing {step_id}")
+        out = st.get("stdout") or {}
+        if "columns" in out:
+            got = [(str(c[0]), str(c[1]), str(c[2]), int(c[3])) for c in out["columns"]]
+        else:
+            got = _extract_col_specs(out.get("body") or {})
+        expect(
+            got == GOLDEN_COLUMNS[res_key],
+            f"{src_name} {step_id} columns != GOLDEN_COLUMNS[{res_key!r}]: got={got} want={GOLDEN_COLUMNS[res_key]}",
+        )
+
+    header_checks = [
+        (apiserver_steps, "table-cm", "configmaps", False),
+        (apiserver_steps, "table-secret", "secrets", False),
+        (apiserver_steps, "table-svc-wide", "services", True),
+        (apiserver_steps, "table-deploy-wide", "deployments.apps", True),
+        (apiserver_steps, "table-sa", "serviceaccounts", False),
+        (apiserver_steps, "table-role", "roles.rbac.authorization.k8s.io", False),
+        (apiserver_steps, "table-rolebinding-wide", "rolebindings.rbac.authorization.k8s.io", True),
+        (apiserver_steps, "table-namespace", "namespaces", False),
+        (k3s_steps, "table-pod-wide", "pods", True),
+        (k3s_steps, "table-node-wide", "nodes", True),
+    ]
+    for steps_map, step_id, res_key, wide in header_checks:
+        st = steps_map.get(step_id)
+        expect(st is not None and st.get("status") == "pass", f"golden missing passing {step_id}")
+        first_line = str(st.get("stdout") or "").splitlines()[0]
+        _header_matches_cols(first_line, GOLDEN_COLUMNS[res_key], wide=wide)
 
 
 class HarnessServer:
@@ -566,14 +463,12 @@ def _extract_col_specs(table_doc: dict) -> list[ColSpec]:
 
 def _header_matches_cols(header_line: str, cols: list[ColSpec], *, wide: bool) -> None:
     expected = [name.upper() for name, _, _, prio in cols if wide or prio == 0]
-    pos = 0
-    for col_name in expected:
-        idx = header_line.find(col_name, pos)
-        expect(
-            idx != -1,
-            f"missing header column {col_name!r} (after offset {pos}) in {header_line!r} (expected={expected})",
-        )
-        pos = idx + len(col_name)
+    stripped = header_line.strip()
+    actual = re.split(r"\s{2,}", stripped) if stripped else []
+    expect(
+        actual == expected,
+        f"rendered header columns mismatch: got={actual!r} expected={expected!r} (raw={header_line!r})",
+    )
 
 
 class Runner:
@@ -1138,6 +1033,18 @@ class Runner:
         )
         self._create_obj(
             {
+                "apiVersion": "autoscaling/v1",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "hpa-default"},
+                "spec": {
+                    "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "dep-a"},
+                    "minReplicas": 1,
+                    "maxReplicas": 5,
+                },
+            }
+        )
+        self._create_obj(
+            {
                 "apiVersion": "scheduling.k8s.io/v1",
                 "kind": "PriorityClass",
                 "metadata": {"name": pc_name},
@@ -1186,11 +1093,13 @@ class Runner:
             ("horizontalpodautoscalers.autoscaling", "horizontalpodautoscalers.autoscaling", "hpa-a", True, f"/apis/autoscaling/v1/namespaces/{self.ns}/horizontalpodautoscalers/hpa-a", ("Deployment/dep-a", "cpu: <unknown>/80%")),
             ("priorityclasses.scheduling.k8s.io", "priorityclasses.scheduling.k8s.io", pc_name, False, f"/apis/scheduling.k8s.io/v1/priorityclasses/{pc_name}", ("1000", "false", "PreemptLowerPriority")),
         ]
-        expect(len(checks) == len(EXPECTED_COLUMNS) == 35, f"expected 35 Phase-1 kinds, got {len(checks)}")
+        expect(len(checks) == len(GOLDEN_COLUMNS) == 35, f"expected 35 Phase-1 kinds, got {len(checks)}")
 
         for key, k_res, obj_name, is_ns, raw_path, cell_needles in checks:
-            want_cols = EXPECTED_COLUMNS[key]
-            # 1. Raw HTTP `as=Table` column definitions parity.
+            want_cols = GOLDEN_COLUMNS[key]
+            want_cell_count = GOLDEN_CELL_COUNTS[key]
+            # 1. Raw HTTP `as=Table` column definitions & row cell count parity
+            #    against the frozen upstream v1.37.3 / K3s golden.
             status, hdrs, raw = self.raw_https("GET", raw_path, headers={"Accept": ACCEPT_TABLE_V1})
             expect(status == 200, f"{key}: as=Table GET {raw_path} returned {status}: {raw[:200]!r}")
             expect(hdrs.get("content-type") == CT_JSON, f"{key}: unexpected Content-Type {hdrs}")
@@ -1200,10 +1109,21 @@ class Runner:
             expect(got_cols == want_cols, f"{key}: columnDefinitions mismatch:\n  got:  {got_cols}\n  want: {want_cols}")
             rows = doc.get("rows") or []
             expect(len(rows) == 1, f"{key}: expected 1 row, got {len(rows)}")
+            cells = rows[0].get("cells") or []
             expect(
-                len(rows[0].get("cells") or []) == len(want_cols),
-                f"{key}: cells length {len(rows[0].get('cells') or [])} != columns {len(want_cols)}",
+                len(cells) == want_cell_count,
+                f"{key}: cells length {len(cells)} != expected golden cellCount {want_cell_count}",
             )
+            if key == "ipaddresses.networking.k8s.io":
+                # Upstream v1.37.3 printers.go:746,3231 advertises 2 columns (Name, ParentRef)
+                # and emits 3 cells (name, parentRef, age).
+                expect(
+                    cells[0] == ip_name
+                    and cells[1] == f"services/{self.ns}/svc-cip"
+                    and isinstance(cells[2], str)
+                    and bool(cells[2]),
+                    f"ipaddresses cells mismatch upstream v1.37.3 (name, parentRef, age): {cells!r}",
+                )
 
             # 2. Live `kubectl get` (standard) & `kubectl get -o wide`.
             base_cmd = ["get", k_res, obj_name]
@@ -1226,7 +1146,20 @@ class Runner:
                     f"{key}: expected {needle!r} in `kubectl get -o wide` output:\n{r_wide.stdout}",
                 )
 
-        return "35/35 built-in Phase-1 kinds matched K3s/v1.37.3 columnDefinitions + standard & -o wide output"
+        # Verify no-target autoscaling/v1 HPA defaults to 80% CPU utilization
+        # (upstream conversion.go:428-443 -> "cpu: <unknown>/80%").
+        hpa_def_path = f"/apis/autoscaling/v1/namespaces/{self.ns}/horizontalpodautoscalers/hpa-default"
+        st_hd, _, raw_hd = self.raw_https("GET", hpa_def_path, headers={"Accept": ACCEPT_TABLE_V1})
+        expect(st_hd == 200, f"hpa-default as=Table returned {st_hd}: {raw_hd[:200]!r}")
+        hd_cells = json.loads(raw_hd)["rows"][0]["cells"]
+        expect(hd_cells[2] == "cpu: <unknown>/80%", f"hpa-default expected default 80% CPU target, got cells={hd_cells!r}")
+        r_hd = self.run_kubectl("get", "horizontalpodautoscalers.autoscaling", "hpa-default", "-n", self.ns)
+        expect(
+            r_hd.returncode == 0 and "cpu: <unknown>/80%" in r_hd.stdout,
+            f"hpa-default kubectl get mismatch:\n{r_hd.stdout}\n{r_hd.stderr}",
+        )
+
+        return "35/35 built-in Phase-1 kinds matched frozen K3s/v1.37.3 goldens + IPAddress 3-cell & HPA 80% default"
 
     def test_02_table_include_object_v1beta1_and_wire_accept(self) -> str:
         cm_path = f"/api/v1/namespaces/{self.ns}/configmaps/cm-a"
@@ -1264,11 +1197,23 @@ class Runner:
             f"includeObject=Object mismatch: {row_obj}",
         )
 
-        # 4. `includeObject=Bogus`: HTTP 400 BadRequest!
+        # 4. `includeObject=Bogus`: HTTP 400 BadRequest on GET AND on collection DELETE (without mutating storage!).
         st_bad, _, raw_bad = self.raw_https("GET", cm_path + "?includeObject=Bogus", headers={"Accept": ACCEPT_TABLE_V1})
         expect(st_bad == 400, f"includeObject=Bogus expected 400, got {st_bad}: {raw_bad!r}")
         bad_doc = json.loads(raw_bad)
         expect(bad_doc.get("kind") == "Status" and bad_doc.get("code") == 400, bad_doc)
+
+        cm_coll_sel = f"/api/v1/namespaces/{self.ns}/configmaps?labelSelector=tn%3Dyes"
+        st_del_bad, _, raw_del_bad = self.raw_https(
+            "DELETE",
+            cm_coll_sel + "&includeObject=Bogus",
+            headers={"Accept": ACCEPT_TABLE_V1},
+        )
+        expect(st_del_bad == 400, f"DELETE collection includeObject=Bogus expected 400, got {st_del_bad}: {raw_del_bad!r}")
+        st_chk, _, raw_chk = self.raw_https("GET", cm_coll_sel, headers={"Accept": CT_JSON})
+        expect(st_chk == 200, f"GET after rejected DELETE collection failed: {st_chk}")
+        surviving = sorted(i["metadata"]["name"] for i in json.loads(raw_chk).get("items", []))
+        expect(surviving == ["cm-a", "cm-b"], f"DELETE collection mutated storage on 400: surviving={surviving}")
 
         # 5. `meta.k8s.io/v1beta1` Table negotiation.
         st_b1, hdrs_b1, raw_b1 = self.raw_https("GET", cm_path, headers={"Accept": ACCEPT_TABLE_V1BETA1})
@@ -1349,35 +1294,52 @@ class Runner:
                 )
             expect(any(i["metadata"]["name"] == expected_name for i in items), f"POML {kind} missing {expected_name}")
 
-        # 3. Protobuf `PartialObjectMetadata` (GET) & `PartialObjectMetadataList` (LIST).
+        # 3. Protobuf `PartialObjectMetadata` (GET) & `PartialObjectMetadataList` (LIST)
+        #    across all 5 kinds (ConfigMap, Secret, Pod, Deployment, Service), verifying
+        #    empty `_unknownFields` on BOTH the enclosing list root AND every item.
+        for kind, single_path, list_path, expected_name in targets:
+            st_pb, hdrs_pb, raw_pb = self.raw_https("GET", single_path, headers={"Accept": ACCEPT_POM_PB})
+            expect(st_pb == 200 and hdrs_pb.get("content-type") == CT_PB, f"PB POM {kind}: {st_pb} {hdrs_pb}")
+            expect(raw_pb.startswith(b"k8s\x00"), f"PB POM {kind} missing k8s\\0 magic: {raw_pb[:8]!r}")
+            dec_pb = skew_proto.decode_unknown(raw_pb)
+            pb_obj = dec_pb["object"]
+            expect(
+                dec_pb["apiVersion"] == "meta.k8s.io/v1"
+                and dec_pb["kind"] == "PartialObjectMetadata"
+                and pb_obj["metadata"]["name"] == expected_name
+                and "_unknownFields" not in pb_obj
+                and set(pb_obj.keys()) <= {"apiVersion", "kind", "metadata"}
+                and not (set(pb_obj.keys()) & forbidden_keys),
+                f"PB POM {kind} decode mismatch: {dec_pb}",
+            )
+
+            st_pbl, hdrs_pbl, raw_pbl = self.raw_https("GET", list_path, headers={"Accept": ACCEPT_POML_PB})
+            expect(st_pbl == 200 and hdrs_pbl.get("content-type") == CT_PB, f"PB POML {kind}: {st_pbl} {hdrs_pbl}")
+            expect(raw_pbl.startswith(b"k8s\x00"), f"PB POML {kind} missing k8s\\0 magic: {raw_pbl[:8]!r}")
+            dec_pbl = skew_proto.decode_unknown(raw_pbl)
+            pbl_root = dec_pbl["object"]
+            pbl_items = pbl_root.get("items") or []
+            pbl_names = sorted(i["metadata"]["name"] for i in pbl_items)
+            expect(
+                dec_pbl["apiVersion"] == "meta.k8s.io/v1"
+                and dec_pbl["kind"] == "PartialObjectMetadataList"
+                and "_unknownFields" not in pbl_root
+                and set(pbl_root.keys()) <= {"apiVersion", "kind", "metadata", "items"}
+                and len(pbl_items) >= 1
+                and expected_name in pbl_names
+                and all(
+                    "_unknownFields" not in i
+                    and set(i.keys()) <= {"apiVersion", "kind", "metadata"}
+                    and not (set(i.keys()) & forbidden_keys)
+                    for i in pbl_items
+                ),
+                f"PB POML {kind} decode mismatch: {dec_pbl}",
+            )
+            if kind == "ConfigMap":
+                expect(pbl_names == ["cm-a", "cm-b"], f"PB POML ConfigMap names mismatch: {pbl_names}")
+
         cm_single = f"/api/v1/namespaces/{self.ns}/configmaps/cm-a"
         cm_list = f"/api/v1/namespaces/{self.ns}/configmaps?labelSelector=tn%3Dyes"
-
-        st_pb, hdrs_pb, raw_pb = self.raw_https("GET", cm_single, headers={"Accept": ACCEPT_POM_PB})
-        expect(st_pb == 200 and hdrs_pb.get("content-type") == CT_PB, f"PB POM: {st_pb} {hdrs_pb}")
-        expect(raw_pb.startswith(b"k8s\x00"), f"PB POM missing k8s\\0 magic: {raw_pb[:8]!r}")
-        dec_pb = skew_proto.decode_unknown(raw_pb)
-        expect(
-            dec_pb["apiVersion"] == "meta.k8s.io/v1"
-            and dec_pb["kind"] == "PartialObjectMetadata"
-            and dec_pb["object"]["metadata"]["name"] == "cm-a"
-            and "_unknownFields" not in dec_pb["object"]
-            and "data" not in dec_pb["object"],
-            f"PB POM decode mismatch: {dec_pb}",
-        )
-
-        st_pbl, hdrs_pbl, raw_pbl = self.raw_https("GET", cm_list, headers={"Accept": ACCEPT_POML_PB})
-        expect(st_pbl == 200 and hdrs_pbl.get("content-type") == CT_PB, f"PB POML: {st_pbl} {hdrs_pbl}")
-        expect(raw_pbl.startswith(b"k8s\x00"), f"PB POML missing k8s\\0 magic: {raw_pbl[:8]!r}")
-        dec_pbl = skew_proto.decode_unknown(raw_pbl)
-        pbl_names = sorted(i["metadata"]["name"] for i in dec_pbl["object"].get("items", []))
-        expect(
-            dec_pbl["apiVersion"] == "meta.k8s.io/v1"
-            and dec_pbl["kind"] == "PartialObjectMetadataList"
-            and pbl_names == ["cm-a", "cm-b"]
-            and all("_unknownFields" not in i and "data" not in i for i in dec_pbl["object"]["items"]),
-            f"PB POML decode mismatch: {dec_pbl}",
-        )
 
         # 4. Verb mismatch returns 406 NotAcceptable.
         st_m1, _, raw_m1 = self.raw_https("GET", cm_list, headers={"Accept": ACCEPT_POM_JSON})
@@ -1483,15 +1445,44 @@ class Runner:
         expect(plain_pb.startswith(b"k8s\x00"), "decompressed gzip PB missing k8s\\0 magic")
         expect(skew_proto.decode_unknown(plain_pb)["object"]["metadata"]["name"] == "cm-big", "gzip PB name mismatch")
 
-        # `Accept-Encoding: gzip;q=0` must NOT compress even when >= 128 KiB.
+        # `Accept-Encoding: gzip;q=0` must NOT compress even when >= 128 KiB,
+        # and still advertises `Vary: Accept-Encoding` for the large identity variant.
         sq0, hq0, bq0 = self.raw_https("GET", big_single, headers={"Accept": CT_JSON, "Accept-Encoding": "gzip;q=0"})
-        expect(sq0 == 200 and "content-encoding" not in hq0, f"gzip;q=0 unexpectedly compressed: {hq0}")
+        expect(
+            sq0 == 200
+            and "content-encoding" not in hq0
+            and "accept-encoding" in hq0.get("vary", "").lower(),
+            f"gzip;q=0 unexpected headers: {hq0}",
+        )
         expect(json.loads(bq0)["metadata"]["name"] == "cm-big", "gzip;q=0 bad JSON")
 
         # Small response (< 128 KiB) with `Accept-Encoding: gzip` must NOT compress.
         ss, hs, bs = self.raw_https("GET", cm_single, headers={"Accept": CT_JSON, "Accept-Encoding": "gzip"})
         expect(ss == 200 and "content-encoding" not in hs, f"small response unexpectedly gzipped: {hs}")
         expect(json.loads(bs)["metadata"]["name"] == "cm-a", "small response bad JSON")
+
+        # Small response with `Accept-Encoding: gzip, identity;q=0` MUST compress with gzip.
+        sfg, hfg, bfg = self.raw_https(
+            "GET", cm_single, headers={"Accept": CT_JSON, "Accept-Encoding": "gzip, identity;q=0"}
+        )
+        expect(
+            sfg == 200
+            and hfg.get("content-encoding") == "gzip"
+            and "accept-encoding" in hfg.get("vary", "").lower()
+            and bfg[:2] == b"\x1f\x8b",
+            f"gzip, identity;q=0 failed: {sfg} {hfg}",
+        )
+        expect(json.loads(gzip.decompress(bfg))["metadata"]["name"] == "cm-a", "gzip, identity;q=0 body mismatch")
+
+        # `Accept-Encoding: *;q=0` and `identity;q=0` return 406 NotAcceptable + `Vary: Accept-Encoding`.
+        for bad_ae in ("*;q=0", "identity;q=0"):
+            sae, hae, bae = self.raw_https("GET", cm_single, headers={"Accept": CT_JSON, "Accept-Encoding": bad_ae})
+            expect(
+                sae == 406
+                and "accept-encoding" in hae.get("vary", "").lower()
+                and json.loads(bae).get("reason") == "NotAcceptable",
+                f"Accept-Encoding: {bad_ae!r} expected 406 + Vary, got {sae} {hae} {bae[:200]!r}",
+            )
 
         # 4. `406 Not Acceptable` matrix.
         bad_accepts = [
@@ -1645,12 +1636,18 @@ def _phase1_table_negotiation_group():
 
     excluded = PHASE2_CRD_STEPS | FULL_CLUSTER_NODES_STEPS
     phase1_steps = [s for s in all_steps if s.id not in excluded]
-    expected_ids = frozenset(s.id for s in phase1_steps)
+    registry_phase1_ids = frozenset(s.id for s in phase1_steps)
     expect(
-        len(phase1_steps) == len(all_steps) - len(excluded) and bool(expected_ids),
+        registry_phase1_ids == PHASE1_EXPECTED_STEPS,
+        f"Phase-1 registry steps drifted from independent 43-step baseline: "
+        f"missing={sorted(PHASE1_EXPECTED_STEPS - registry_phase1_ids)} "
+        f"extra={sorted(registry_phase1_ids - PHASE1_EXPECTED_STEPS)}",
+    )
+    expect(
+        len(phase1_steps) == len(all_steps) - len(excluded) == 43,
         f"Phase-1 step filter mismatch: kept {len(phase1_steps)} of {len(all_steps)}",
     )
-    return dataclasses.replace(base, build=lambda: phase1_steps, uses_crd=False), expected_ids
+    return dataclasses.replace(base, build=lambda: phase1_steps, uses_crd=False), PHASE1_EXPECTED_STEPS
 
 
 def run_registered_table_negotiation_group(
@@ -1837,6 +1834,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output for registered skew-harness steps")
     args = ap.parse_args(argv)
 
+    _verify_checked_in_goldens()
     versions = skew_install.load_versions()
     slots = args.kubectl.split(",") if args.kubectl else list(versions["kubectl"])
     bad = [s for s in slots if s not in versions["kubectl"]]

@@ -1744,22 +1744,34 @@ impl Printer for ServiceAccount {
 
 const BETA_STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
 
-/// `helper.GetAccessModesAsString` (`RWO`, `ROX`, `RWX`, `RWOP`, deduplicated).
+/// `helper.GetAccessModesAsString` (`pkg/apis/core/helper/helpers.go:354`):
+/// canonical order `RWO,ROX,RWX,RWOP`, deduplicated.
 fn format_access_modes(modes: &[String]) -> String {
-    let mut out: Vec<&str> = Vec::new();
+    const ORDER: [(&str, &str); 4] = [
+        ("ReadWriteOnce", "RWO"),
+        ("ReadOnlyMany", "ROX"),
+        ("ReadWriteMany", "RWX"),
+        ("ReadWriteOncePod", "RWOP"),
+    ];
+    let mut mask = 0_u8;
     for m in modes {
-        let short = match m.as_str() {
-            "ReadWriteOnce" => "RWO",
-            "ReadOnlyMany" => "ROX",
-            "ReadWriteMany" => "RWX",
-            "ReadWriteOncePod" => "RWOP",
-            _ => continue,
-        };
-        if !out.contains(&short) {
-            out.push(short);
+        for (i, &(full, _)) in ORDER.iter().enumerate() {
+            if m == full {
+                mask |= 1_u8 << i;
+                break;
+            }
         }
     }
-    out.join(",")
+    let mut out = String::new();
+    for (i, &(_, short)) in ORDER.iter().enumerate() {
+        if (mask & (1_u8 << i)) != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(short);
+        }
+    }
+    out
 }
 
 impl Printer for PersistentVolume {
@@ -1823,7 +1835,7 @@ impl Printer for PersistentVolume {
             .capacity
             .as_ref()
             .and_then(|m| m.get("storage"))
-            .map_or_else(String::new, ToString::to_string);
+            .map_or_else(|| "0".to_owned(), ToString::to_string);
         let phase = if self.metadata.deletion_timestamp.is_some() {
             "Terminating"
         } else {
@@ -2455,5 +2467,72 @@ mod tests {
             ]
         );
         assert_eq!(row_cells(&t), ["\"web\"", "\"10.0.0.1:8080\"", "\"60s\""]);
+    }
+
+    #[test]
+    fn pv_pvc_access_modes_canonical_order_and_missing_capacity_zero() {
+        let opts = TableOptions::at(1000);
+        let ts = Time::from_unix(940, 0);
+
+        assert_eq!(
+            format_access_modes(&["ReadWriteMany".into(), "ReadWriteOnce".into()]),
+            "RWO,RWX"
+        );
+        assert_eq!(
+            format_access_modes(&[
+                "ReadWriteOncePod".into(),
+                "ReadWriteMany".into(),
+                "ReadOnlyMany".into(),
+                "ReadWriteOnce".into(),
+                "ReadWriteOnce".into(),
+            ]),
+            "RWO,ROX,RWX,RWOP"
+        );
+
+        let pv = PersistentVolume {
+            metadata: ObjectMeta {
+                name: "pv-empty-cap".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_core::core_v1::PersistentVolumeSpec {
+                capacity: None,
+                access_modes: vec!["ReadWriteMany".into(), "ReadWriteOnce".into()],
+                persistent_volume_reclaim_policy: "Retain".into(),
+                ..Default::default()
+            },
+            ..PersistentVolume::default()
+        };
+        let t = table_for_object(&pv, &opts).unwrap();
+        let cells = row_cells(&t);
+        assert_eq!(cells.first().map(String::as_str), Some("\"pv-empty-cap\""));
+        assert_eq!(cells.get(1).map(String::as_str), Some("\"0\""));
+        assert_eq!(cells.get(2).map(String::as_str), Some("\"RWO,RWX\""));
+
+        let pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: "pvc-bound".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_core::core_v1::PersistentVolumeClaimSpec {
+                volume_name: "pv-empty-cap".into(),
+                ..Default::default()
+            },
+            status: rk_api_core::core_v1::PersistentVolumeClaimStatus {
+                phase: "Bound".into(),
+                access_modes: vec![
+                    "ReadWriteOncePod".into(),
+                    "ReadWriteMany".into(),
+                    "ReadWriteOnce".into(),
+                ],
+                ..Default::default()
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        let t = table_for_object(&pvc, &opts).unwrap();
+        let cells = row_cells(&t);
+        assert_eq!(cells.get(3).map(String::as_str), Some("\"0\""));
+        assert_eq!(cells.get(4).map(String::as_str), Some("\"RWO,RWX,RWOP\""));
     }
 }
