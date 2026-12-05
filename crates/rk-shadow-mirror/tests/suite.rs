@@ -8220,3 +8220,285 @@ async fn r10_p1_5_crd_cel_transition_rule_never_deletes_legacy_cr() {
     );
     tgt_proxy.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Astra R10 regression tests fixed in R11 (P1-1, P1-2; P1-2, P1-3, P1-4
+// white-box tests live in `engine_r11_tests.rs`, and P1-1's built-in vs.
+// custom-resource classification matrix in `target.rs`)
+// ---------------------------------------------------------------------------
+
+// R11 P1-1 ------------------------------------------------------------------
+
+/// Against a real `rk-apiserver`: a custom resource with CEL transition rules
+/// emitting generic immutable diagnostics (`"may not change once set"` and
+/// `"field is immutable"`) MUST propagate `422` and NEVER delete/recreate an
+/// existing legacy (unannotated) CR.
+#[tokio::test]
+async fn r11_p1_1_cr_cel_generic_immutable_message_propagates_422_without_delete() {
+    let target = TestCluster::start().await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&target, "default").await;
+
+    let crd_name = "items.r11p11.example.io";
+    let gvr = GroupVersionResource::new("r11p11.example.io", "v1", "items");
+    let cr_res = rk_shadow_mirror::DiscoveredResource {
+        gvr: gvr.clone(),
+        kind: "Item".to_owned(),
+        namespaced: true,
+        has_status: false,
+        has_finalize: false,
+    };
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": crd_name},
+        "spec": {
+            "group": "r11p11.example.io",
+            "scope": "Namespaced",
+            "names": {"plural": "items", "singular": "item", "kind": "Item"},
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {
+                    "openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {
+                            "spec": {
+                                "type": "object",
+                                "properties": {
+                                    "token": {
+                                        "type": "string",
+                                        "x-kubernetes-validations": [{
+                                            "rule": "self == oldSelf",
+                                            "message": "may not change once set"
+                                        }]
+                                    },
+                                    "region": {
+                                        "type": "string",
+                                        "x-kubernetes-validations": [{
+                                            "rule": "self == oldSelf",
+                                            "message": "field is immutable"
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    let _ = target.create_json(crd_gvr_t(), None, &crd).await;
+    let _ = wait_crd_established_on(&target, crd_name).await;
+
+    let legacy = create_eventually(
+        &target,
+        gvr.clone(),
+        Some("default"),
+        &json!({
+            "apiVersion": "r11p11.example.io/v1",
+            "kind": "Item",
+            "metadata": {"name": "item-1", "namespace": "default"},
+            "spec": {"token": "tok-a", "region": "us-east"}
+        }),
+    )
+    .await;
+    assert_eq!(source_uid_tag(&legacy), None, "legacy CR");
+
+    let tgt = target_client(&tgt_proxy.url);
+    let metrics = Arc::new(rk_shadow_mirror::MirrorMetrics::default());
+
+    for (field, new_val, expected_msg) in [
+        ("token", "tok-b", "may not change once set"),
+        ("region", "eu-west", "field is immutable"),
+    ] {
+        // Confirm real rk-apiserver emits the exact structured 422 message.
+        let mut probe = legacy.clone();
+        set_nested(&mut probe, "spec", field, json!(new_val));
+        let probe_err = target
+            .admin
+            .update(
+                &RequestContext::default(),
+                &obj_ref(gvr.clone(), Some("default"), "item-1"),
+                EncodedBody::new(
+                    ContentFormat::Json,
+                    serde_json::to_vec(&probe).expect("enc"),
+                ),
+                &UpdateOptions::default(),
+            )
+            .await
+            .expect_err("CEL transition rule rejects update");
+        assert!(probe_err.is_invalid(), "{probe_err}");
+        assert!(
+            probe_err.to_string().contains(expected_msg),
+            "expected {expected_msg:?}, got: {probe_err}"
+        );
+
+        let mut desired = with_source_uid(
+            json!({
+                "apiVersion": "r11p11.example.io/v1",
+                "kind": "Item",
+                "metadata": {"name": "item-1", "namespace": "default"},
+                "spec": {"token": "tok-a", "region": "us-east"}
+            }),
+            "src-item-1",
+        );
+        set_nested(&mut desired, "spec", field, json!(new_val));
+
+        let err = tgt
+            .apply_object(&cr_res, &desired, true, &metrics)
+            .await
+            .expect_err("CR CEL 422 must propagate and NEVER delete/recreate");
+        assert!(
+            err.client_error()
+                .is_some_and(rk_client_api::ClientError::is_invalid),
+            "expected 422 TargetApi error for {field}, got: {err}"
+        );
+        assert!(
+            target_deletes(&tgt_proxy, "/items/item-1").is_empty(),
+            "legacy CR must NEVER be deleted on {field}: {:?}",
+            tgt_proxy.non_get_requests()
+        );
+        let still = target
+            .get_json(gvr.clone(), Some("default"), "item-1")
+            .await
+            .expect("legacy CR preserved intact");
+        assert_eq!(uid_of(&still), uid_of(&legacy));
+        assert_eq!(still.pointer("/spec/token"), Some(&json!("tok-a")));
+        assert_eq!(still.pointer("/spec/region"), Some(&json!("us-east")));
+    }
+
+    tgt_proxy.shutdown().await;
+}
+
+// R11 P1-2 ------------------------------------------------------------------
+
+/// Continuous mode with real `410 Gone` CRD relist: mirrored CRD A (owning
+/// dependent ConfigMap `cm-crd-dep` directly) disappears from BOTH clusters,
+/// and an unannotated target CRD B takes its name before the `410 Gone` relist
+/// fires. `reconcile_crds_pass` must evict retained identity A FIRST before
+/// pruning orphan B so `cm-crd-dep` strips A's dead target UID cleanly.
+#[tokio::test]
+async fn r11_p1_2_410_relist_evicts_vanished_crd_a_before_pruning_target_b() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+
+    let def = simple_crd("r11p12.example.io", "ghosts", "ghost", "Ghost");
+    let crd_name = "ghosts.r11p12.example.io";
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+
+    let src_crd_a = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&def))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = source
+        .create_json(
+            cm_gvr.clone(),
+            Some("default"),
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "cm-crd-dep",
+                    "namespace": "default",
+                    "ownerReferences": [{
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "CustomResourceDefinition",
+                        "name": crd_name,
+                        "uid": uid_of(&src_crd_a),
+                    }]
+                },
+                "data": {"k": "v"}
+            }),
+        )
+        .await;
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let cfg = MirrorConfig {
+        reconcile_interval: None,
+        watch_timeout_seconds: Some(30),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start mirror");
+
+    // Wait until CRD A and `cm-crd-dep` (pointing at target CRD A UID) are mirrored.
+    let tgt_crd_a_uid = {
+        wait_until(Duration::from_secs(10), || {
+            let target_ref = &target;
+            let cm_gvr_c = cm_gvr.clone();
+            async move {
+                let Some(tgt_crd) = target_ref.get_json(crd_gvr_t(), None, crd_name).await else {
+                    return false;
+                };
+                let Some(tgt_cm) = target_ref
+                    .get_json(cm_gvr_c, Some("default"), "cm-crd-dep")
+                    .await
+                else {
+                    return false;
+                };
+                tgt_cm.pointer("/metadata/ownerReferences/0/uid") == Some(&json!(uid_of(&tgt_crd)))
+            }
+        })
+        .await;
+        let tgt_crd = target
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .expect("target CRD A");
+        uid_of(&tgt_crd)
+    };
+
+    // Hold the live CRD watch so no watch events or early relists fire while
+    // CRD A vanishes on BOTH clusters and unannotated target CRD B takes its name.
+    proxy.hold_watch(CRD_LIST_PATH);
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    target.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+    })
+    .await;
+
+    let tgt_crd_b = target
+        .create_json(crd_gvr_t(), None, &build_crd_json(&def))
+        .await;
+    let _ = wait_crd_established_on(&target, crd_name).await;
+    assert_ne!(uid_of(&tgt_crd_b), tgt_crd_a_uid);
+    assert_eq!(source_uid_tag(&tgt_crd_b), None, "target CRD B unannotated");
+
+    // Now force a `410 Gone` relist on the CRD watch while orphan target CRD B
+    // holds the name.
+    proxy.set_blackout(CRD_LIST_PATH);
+    proxy.release_watch();
+    wait_until(Duration::from_secs(5), || async {
+        proxy.blackout_hits() > 0
+    })
+    .await;
+    proxy.clear_blackout();
+
+    // After the 410 Gone relist: orphan B is pruned AND retained A was evicted
+    // BEFORE pruning B so `cm-crd-dep` strips A's dead target UID!
+    wait_until(Duration::from_secs(5), || async {
+        let crd_gone = target.get_json(crd_gvr_t(), None, crd_name).await.is_none();
+        let cm_repaired = target
+            .get_json(cm_gvr.clone(), Some("default"), "cm-crd-dep")
+            .await
+            .is_some_and(|cm| {
+                cm.pointer("/metadata/ownerReferences")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            });
+        crd_gone && cm_repaired
+    })
+    .await;
+
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}

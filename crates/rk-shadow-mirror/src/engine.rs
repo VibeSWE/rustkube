@@ -1350,6 +1350,16 @@ async fn reconcile_crds_pass(
         if present_names.contains(&id.name) {
             continue;
         }
+        // R11 P1-2: if a retained incarnation A under this name is already
+        // gone (target now holds a different incarnation B), evict A FIRST
+        // (stop+join watcher, evict CRD & CR mappings, route dependent
+        // repairs, clear retained identity) before pruning B — never let
+        // `tgt_names` containing B skip A's eviction.
+        if let Some(retained) = ctx.crd_idents.get(&id.name) {
+            if object_uid(tgt_crd) != retained.target_uid {
+                evict_vanished_retained_crd(ctx, crd_res, &id.name, &retained).await;
+            }
+        }
         let src_ref = id.object_ref(crd_res.gvr.clone());
         if ctx.source.get_json_optional(&src_ref).await?.is_some() {
             // R10 P1-1: source LIST missed a live/terminating CRD under this
@@ -1502,7 +1512,8 @@ async fn apply_crd_with_provenance(
         // The provenance-verified target uid and its source uid annotation.
         let mut expected: Option<(String, Option<String>)> = None;
         let existing = ctx.target.get_json_optional(crd_ref).await?;
-        if let Some(retained) = ctx.crd_idents.get(&id.name) {
+        let retained = ctx.crd_idents.get(&id.name);
+        if let Some(retained) = retained.as_ref() {
             let still_present = existing
                 .as_ref()
                 .is_some_and(|cur| object_uid(cur) == retained.target_uid);
@@ -1511,12 +1522,26 @@ async fn apply_crd_with_provenance(
                 // (404 or different target UID): stop + join its watcher,
                 // evict its CRD & CR collection mappings, and route dependent
                 // repairs BEFORE creating/recording the replacement.
-                evict_vanished_retained_crd(ctx, crd_res, &id.name, &retained).await;
+                evict_vanished_retained_crd(ctx, crd_res, &id.name, retained).await;
+                // R11 P1-3: restart the bounded provenance loop so the next
+                // iteration re-verifies the source CRD UID via GET and
+                // re-reads target after awaiting the watcher join.
+                continue;
             }
         }
         if let Some(existing) = existing {
             let annotated = source_uid_annotation(&existing);
-            let foreign = !src_uid.is_empty() && annotated.is_some_and(|have| have != src_uid);
+            // R11 P1-4: even if target CRD A lost its `source-uid` annotation,
+            // matching our retained `target_uid` with a DIFFERENT retained
+            // `source_uid` proves `existing` is foreign -> recheck source and
+            // run pinned teardown instead of adopting/updating A in place.
+            let retained_src = retained.as_ref().and_then(|r| {
+                (!r.source_uid.is_empty() && object_uid(&existing) == r.target_uid)
+                    .then_some(r.source_uid.as_str())
+            });
+            let foreign = !src_uid.is_empty()
+                && (annotated.is_some_and(|have| have != src_uid)
+                    || retained_src.is_some_and(|have| have != src_uid));
             let dead = object_is_deleting(&existing) && !id.is_deleting;
             let unproven = annotated.is_none() && !mapped_to_target(ctx, src_uid, &existing);
             if (foreign || dead || unproven)
@@ -1525,12 +1550,12 @@ async fn apply_crd_with_provenance(
                 return Ok(None);
             }
             if foreign || dead {
+                let stale = CrdPin::TargetUid {
+                    target_uid: object_uid(&existing),
+                    source_uid: annotated.or(retained_src),
+                };
                 let torn = Box::pin(replace_stale_target_crd(
-                    ctx,
-                    crd_res,
-                    &id.name,
-                    crd_ref,
-                    CrdPin::observed(&existing),
+                    ctx, crd_res, &id.name, crd_ref, stale,
                 ))
                 .await?;
                 match torn {
@@ -1610,6 +1635,9 @@ async fn evict_vanished_retained_crd(
     if let Some(gr) = gr.as_ref() {
         stop_watcher(ctx, gr).await;
         ctx.set_cr_terminating(gr, false);
+    }
+    if let Some(cr) = retained.cr.as_ref() {
+        ctx.owners.remove_kind(cr);
     }
     ctx.owners.forget_mapping(&retained.source_uid);
     forget_removed_crd(
@@ -1903,7 +1931,10 @@ async fn teardown_target_crd(
         }
     };
     let pinned_uid = object_uid(&crd).to_owned();
-    let pinned_src = source_uid_annotation(&crd);
+    let pinned_src = source_uid_annotation(&crd).or(match pin {
+        CrdPin::TargetUid { source_uid, .. } => source_uid,
+        CrdPin::SourceUid(s) => (!s.is_empty()).then_some(s),
+    });
     let cr_res = resource_from_crd_json(&crd);
     let gr = cr_res
         .as_ref()
@@ -3643,6 +3674,10 @@ mod r9_tests;
 #[cfg(test)]
 #[path = "engine_r10_tests.rs"]
 mod r10_tests;
+
+#[cfg(test)]
+#[path = "engine_r11_tests.rs"]
+mod r11_tests;
 
 #[cfg(test)]
 mod tests {

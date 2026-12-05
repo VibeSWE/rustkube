@@ -1086,14 +1086,87 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
     is_immutable_field_rejection_inner(None, err)
 }
 
-/// [`is_immutable_field_rejection`] scoped to `res` (R10 P1-5): in addition
-/// to the generic diagnostics in [`IMMUTABLE_FIELD_DIAGNOSTICS`], accepts
-/// resource-specific update-immutability diagnostics (Pod, Node,
-/// PriorityClass, PVC, Service) ONLY when `res` is that exact built-in
-/// resource AND the cause's field path matches the validator's expected field.
+/// [`is_immutable_field_rejection`] scoped to `res` (R10 P1-5, R11 P1-1):
+/// STRICTLY restricted to verified built-in Kubernetes resources (never custom
+/// resources, so a CR's CEL transition rule emitting `"may not change once
+/// set"` or `"field is immutable"` always propagates `422` without deleting
+/// the existing CR). For verified built-ins, accepts both
+/// [`IMMUTABLE_FIELD_DIAGNOSTICS`] and resource-and-field-scoped diagnostics
+/// (Pod, Node, PriorityClass, PVC, Service).
 #[must_use]
 pub fn is_immutable_field_rejection_for(res: &DiscoveredResource, err: &ClientError) -> bool {
-    is_immutable_field_rejection_inner(Some(res), err)
+    is_builtin_resource(res) && is_immutable_field_rejection_inner(Some(res), err)
+}
+
+/// `true` iff `res` is a verified built-in Kubernetes resource (never a custom
+/// resource, even one registered inside a built-in API group; R11 P1-1).
+fn is_builtin_resource(res: &DiscoveredResource) -> bool {
+    matches!(
+        (res.gvr.group.as_str(), res.gvr.resource.as_str()),
+        (
+            "",
+            "configmaps"
+                | "endpoints"
+                | "events"
+                | "limitranges"
+                | "namespaces"
+                | "nodes"
+                | "persistentvolumeclaims"
+                | "persistentvolumes"
+                | "pods"
+                | "podtemplates"
+                | "replicationcontrollers"
+                | "resourcequotas"
+                | "secrets"
+                | "serviceaccounts"
+                | "services"
+        ) | (
+            "apps",
+            "controllerrevisions" | "daemonsets" | "deployments" | "replicasets" | "statefulsets"
+        ) | ("batch", "cronjobs" | "jobs")
+            | (
+                "rbac.authorization.k8s.io",
+                "clusterrolebindings" | "clusterroles" | "rolebindings" | "roles"
+            )
+            | (
+                "networking.k8s.io",
+                "ingressclasses" | "ingresses" | "ipaddresses" | "networkpolicies" | "servicecidrs"
+            )
+            | (
+                "storage.k8s.io",
+                "csidrivers"
+                    | "csinodes"
+                    | "csistoragecapacities"
+                    | "storageclasses"
+                    | "volumeattachments"
+                    | "volumeattributesclasses"
+            )
+            | ("scheduling.k8s.io", "priorityclasses")
+            | ("policy", "poddisruptionbudgets")
+            | ("autoscaling", "horizontalpodautoscalers")
+            | ("coordination.k8s.io", "leasecandidates" | "leases")
+            | ("discovery.k8s.io", "endpointslices")
+            | ("node.k8s.io", "runtimeclasses")
+            | ("events.k8s.io", "events")
+            | ("apiextensions.k8s.io", "customresourcedefinitions")
+            | ("apiregistration.k8s.io", "apiservices")
+            | (
+                "admissionregistration.k8s.io",
+                "mutatingwebhookconfigurations"
+                    | "validatingadmissionpolicies"
+                    | "validatingadmissionpolicybindings"
+                    | "validatingwebhookconfigurations"
+            )
+            | ("certificates.k8s.io", "certificatesigningrequests")
+            | (
+                "flowcontrol.apiserver.k8s.io",
+                "flowschemas" | "prioritylevelconfigurations"
+            )
+            | (
+                "resource.k8s.io",
+                "deviceclasses" | "resourceclaims" | "resourceclaimtemplates" | "resourceslices"
+            )
+    )
 }
 
 fn is_immutable_field_rejection_inner(res: Option<&DiscoveredResource>, err: &ClientError) -> bool {
@@ -2195,6 +2268,87 @@ mod tests {
             "only deletion is allowed",
         ] {
             assert!(!super::is_added_scheduling_gate(bad), "{bad}");
+        }
+    }
+
+    /// R11 P1-1: `is_immutable_field_rejection_for` is strictly restricted to
+    /// verified built-in Kubernetes resources; ANY custom resource (even one
+    /// emitting `"may not change once set"` or `"field is immutable"`, or even
+    /// registered inside a built-in API group) MUST return `false`.
+    #[test]
+    fn r11_p1_1_immutable_rejection_for_rejects_all_custom_resources() {
+        use crate::target::{IMMUTABLE_FIELD_DIAGNOSTICS, is_immutable_field_rejection_for};
+
+        let custom_resources = [
+            test_resource("example.io", "v1", "widgets", "Widget"),
+            test_resource("cert-manager.io", "v1", "certificates", "Certificate"),
+            test_resource("scheduling.k8s.io", "v1", "widgets", "Widget"),
+        ];
+        let builtin_resources = [
+            test_resource("", "v1", "pods", "Pod"),
+            test_resource("", "v1", "services", "Service"),
+            test_resource("", "v1", "persistentvolumeclaims", "PersistentVolumeClaim"),
+            test_resource("", "v1", "configmaps", "ConfigMap"),
+            test_resource("", "v1", "secrets", "Secret"),
+            test_resource("batch", "v1", "jobs", "Job"),
+            test_resource("apps", "v1", "statefulsets", "StatefulSet"),
+            test_resource("apps", "v1", "daemonsets", "DaemonSet"),
+            test_resource(
+                "rbac.authorization.k8s.io",
+                "v1",
+                "rolebindings",
+                "RoleBinding",
+            ),
+            test_resource(
+                "rbac.authorization.k8s.io",
+                "v1",
+                "clusterrolebindings",
+                "ClusterRoleBinding",
+            ),
+            test_resource("", "v1", "nodes", "Node"),
+            test_resource(
+                "scheduling.k8s.io",
+                "v1",
+                "priorityclasses",
+                "PriorityClass",
+            ),
+            test_resource("storage.k8s.io", "v1", "storageclasses", "StorageClass"),
+            test_resource(
+                "storage.k8s.io",
+                "v1",
+                "volumeattachments",
+                "VolumeAttachment",
+            ),
+            test_resource("networking.k8s.io", "v1", "ingressclasses", "IngressClass"),
+            test_resource(
+                "apiextensions.k8s.io",
+                "v1",
+                "customresourcedefinitions",
+                "CustomResourceDefinition",
+            ),
+        ];
+
+        for diag in IMMUTABLE_FIELD_DIAGNOSTICS {
+            let msg = format!("Invalid value: \"x\": {diag}");
+            let err = invalid_with_fields(
+                "obj",
+                "Object \"obj\" is invalid",
+                &[("FieldValueInvalid", "spec.field", &msg)],
+            );
+            for cr in &custom_resources {
+                assert!(
+                    !is_immutable_field_rejection_for(cr, &err),
+                    "custom resource {} must NEVER match generic diagnostic {diag:?}",
+                    cr.gvr
+                );
+            }
+            for builtin in &builtin_resources {
+                assert!(
+                    is_immutable_field_rejection_for(builtin, &err),
+                    "built-in resource {} must continue matching {diag:?}",
+                    builtin.gvr
+                );
+            }
         }
     }
 }
