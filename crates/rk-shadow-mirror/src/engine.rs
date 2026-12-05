@@ -1568,7 +1568,11 @@ async fn apply_crd_with_provenance(
                     }
                     // The stale incarnation was already missing and the
                     // source `GET` issued AFTER its watcher join still
-                    // returned `crd`: nothing was awaited since.
+                    // returned `crd`. Only `replace_stale_target_crd`'s
+                    // target `GET` (the stale uid no longer holds the name)
+                    // was awaited since, and the create below is pinned
+                    // `ApplyPin::Absent`, so it cannot overwrite a target
+                    // CRD that appeared meanwhile.
                     TornDown::SourcePresent(_) => {}
                     // R6 P1-4 (`Replaced`) and R12 P1-1 (`Deleted` /
                     // `NotDeleted`): the teardown awaited the watcher join
@@ -1906,7 +1910,8 @@ enum TornDown {
 ///
 /// R12 P1-2: when the pinned incarnation is NOT the retained
 /// [`CrdIdentity`] of `name`, that retained incarnation is evicted
-/// ([`evict_vanished_retained_crd`]) before step 2, on every caller's path.
+/// ([`evict_vanished_retained_crd`]) before step 2, on every caller's path;
+/// R13 P1-1 does the same when the pinned incarnation is already MISSING.
 ///
 /// Any error leaves the CRD in place so teardown is retried.
 async fn teardown_target_crd(
@@ -2076,6 +2081,10 @@ async fn evict_replaced_crd(
 /// (replacement) gets its watcher restarted cleanly by the reconciliation
 /// that follows; only without one are its deferred repairs dropped.
 ///
+/// R13 P1-1: a retained [`CrdIdentity`] of `name` that is NOT the pinned
+/// incarnation is equally proven gone by the target `404` and is evicted
+/// too ([`evict_vanished_retained_crd`]) before the source `GET` below.
+///
 /// Returns `Some(crd)` when that fresh source `GET` observed a live
 /// same-name source CRD (a replacement), which callers reconcile instead of
 /// treating the name as removed (R9 P1-2).
@@ -2104,6 +2113,16 @@ async fn forget_missing_crd(
             ctx.crd_idents.forget(name, target_uid);
             ctx.owners.forget_target_uid(target_uid, source_uid);
         }
+    }
+    // R13 P1-1: the target `404` proves EVERY incarnation of `name` gone,
+    // not only the pinned one. A retained identity that survived the
+    // pin-scoped forget above is a DIFFERENT incarnation (e.g. `--once`
+    // pinned an unannotated B that finalized before the pin resolved, while
+    // A is still retained): evict it as well, so no dependent keeps — and no
+    // later repair rewrites — its dead target uid. Its watcher was already
+    // stopped + joined above.
+    if let Some(retained) = ctx.crd_idents.get(name) {
+        evict_vanished_retained_crd(ctx, crd_res, name, &retained).await;
     }
     if let Some(gr) = gr.as_ref() {
         ctx.owners.forget_collection(gr);

@@ -1,6 +1,8 @@
 //! White-box regression tests for Astra R11 P1-1 and P1-2 (landed in R12)
 //! against real in-process `rk-apiserver` clusters. R12 P1-3's exact
 //! `(group, version, resource)` built-in matrix is unit-tested in `target.rs`.
+//! The `r13_*` tests at the end close the two Astra R12 findings on that
+//! eviction (missing pinned incarnation; eviction ordered before pruning).
 #![allow(clippy::panic)]
 
 use core::time::Duration;
@@ -18,9 +20,9 @@ use super::r6_tests::{
 };
 use super::r9_tests::{cm_owner_uids, cm_res, create_default_ns, seed_crd_widget_and_owned_cm};
 use super::{
-    ControlLoop, CrdMirrored, MirrorContext, Pending, TornDown, drain_repairs_sequentially,
+    ControlLoop, CrdMirrored, CrdPin, MirrorContext, Pending, TornDown, drain_repairs_sequentially,
     mirror_crd, mirror_object, reconcile_crds_pass, remirror_dependent, remove_crd,
-    repair_crd_once,
+    repair_crd_once, teardown_target_crd,
 };
 use crate::discovery::{DiscoveredResource, crd_gvr, group_resource};
 use crate::normalize::{object_uid, source_uid_annotation};
@@ -438,4 +440,90 @@ async fn r12_p1_2_live_deleted_evicts_vanished_crd_a_before_pruning_unannotated_
     );
 
     assert_a_evicted_b_pruned_and_cm_repaired(&target, &ctx, &seeded).await;
+}
+
+// R13 (Astra R12 P1-1 / P1-2) ------------------------------------------------
+
+/// `--once` race: `repair_crd_once` observed the unannotated target B after
+/// the source `404` and pinned its teardown to B's uid, but B finalized
+/// BEFORE the pin resolved (`PinState::Missing`). The target `404` proves
+/// every incarnation of the name gone, so the retained incarnation A (a
+/// DIFFERENT target uid than the pin) must be evicted on this path too:
+/// otherwise `--once` succeeds while `cm-crd-dep` keeps A's dead target uid.
+#[tokio::test]
+async fn r13_p1_1_missing_pinned_b_still_evicts_vanished_retained_crd_a() {
+    let source = Cluster::start().await;
+    let target = Cluster::start().await;
+    create_default_ns(&source).await;
+    create_default_ns(&target).await;
+    let crd_r = crd_res();
+    let (ctx, _root) = test_ctx(&source, &target);
+    let seeded = seed_vanished_a_and_unannotated_target_b(&source, &target, &ctx, &crd_r).await;
+
+    // B as `repair_crd_once` observed it; it vanishes before the teardown
+    // resolves its pin.
+    let tgt_b = get(&target.admin, crd_gvr(), None, CRD_NAME)
+        .await
+        .expect("observed target CRD B");
+    delete(&target.admin, crd_gvr(), CRD_NAME).await;
+    wait_crd_gone(&target.admin, CRD_NAME).await;
+
+    let torn = teardown_target_crd(&ctx, &crd_r, CRD_NAME, CrdPin::observed(&tgt_b))
+        .await
+        .expect("a missing pinned incarnation is a clean no-delete teardown");
+    assert_eq!(torn, TornDown::NotDeleted, "nothing left to delete");
+
+    assert_a_evicted_b_pruned_and_cm_repaired(&target, &ctx, &seeded).await;
+}
+
+/// ORDER of the eviction: the teardown of the pinned orphan B fails right
+/// before its first instance `LIST` (no concurrency permit can be acquired).
+/// B is still untouched on target, yet the retained incarnation A — its
+/// watcher, retained identity and CRD mapping — is ALREADY evicted. An
+/// eviction that ran only after B was pruned would leave A's dead mapping
+/// in place whenever pruning B fails.
+#[tokio::test]
+async fn r13_p1_2_vanished_crd_a_is_evicted_before_any_pruning_of_b() {
+    let source = Cluster::start().await;
+    let target = Cluster::start().await;
+    create_default_ns(&source).await;
+    create_default_ns(&target).await;
+    let crd_r = crd_res();
+    let (ctx, _root) = test_ctx(&source, &target);
+    let seeded = seed_vanished_a_and_unannotated_target_b(&source, &target, &ctx, &crd_r).await;
+    let tgt_b = get(&target.admin, crd_gvr(), None, CRD_NAME)
+        .await
+        .expect("observed target CRD B");
+
+    ctx.permits.close();
+    let err = teardown_target_crd(&ctx, &crd_r, CRD_NAME, CrdPin::observed(&tgt_b))
+        .await
+        .expect_err("the teardown must stop before B's first instance LIST");
+    assert!(
+        err.to_string().contains("semaphore closed"),
+        "failed at the permit preceding the instance drain: {err}"
+    );
+
+    let tgt_now = get(&target.admin, crd_gvr(), None, CRD_NAME)
+        .await
+        .expect("B must not be pruned by the failed teardown");
+    assert_eq!(object_uid(&tgt_now), object_uid(&tgt_b), "still B");
+    assert!(
+        seeded.watcher_exited.load(Ordering::SeqCst),
+        "A's watcher JOINED before the teardown failed"
+    );
+    assert!(
+        ctx.crd_idents.get(CRD_NAME).is_none(),
+        "A's retained identity cleared BEFORE any pruning of B"
+    );
+    assert_eq!(
+        ctx.owners.target_uid_of(&seeded.src_crd_a_uid),
+        None,
+        "A's dead CRD mapping evicted BEFORE any pruning of B"
+    );
+    assert_eq!(
+        ctx.owners.target_uid_of(&seeded.src_w1_uid),
+        None,
+        "A's dead CR instance mapping evicted BEFORE any pruning of B"
+    );
 }
