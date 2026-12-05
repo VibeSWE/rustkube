@@ -17,11 +17,21 @@
 //!   statically dispatched [`DeviceSelectorEval`]; evaluation errors are
 //!   propagated ([`DraAllocError::Eval`]), never coerced to `false`, so `All`
 //!   can never silently skip an errored device. Device taints / tolerations,
-//!   capacity requests (with the device's `requestPolicy`), and devices that
-//!   require unsupported `bindingConditions` (never allocated). Claims
-//!   **already allocated** elsewhere with `bindingConditions` follow upstream
-//!   ([`claim_binding_state`]): pending and unexpired passes Filter (PreBind
-//!   waits), failed or timed out rejects every node.
+//!   capacity requests (with the device's `requestPolicy`). Devices with
+//!   `bindingConditions` are allocated like any other (their conditions are
+//!   copied into the result; pools holding such devices are tried last, like
+//!   upstream) and an allocated claim follows [`claim_binding_state`]:
+//!   pending and unexpired passes Filter (PreBind waits), failed or timed out
+//!   rejects every node.
+//! * **Shared counters** (partitionable devices, upstream
+//!   `checkAvailableCounters`): each pool's `sharedCounters` minus the
+//!   `consumesCounters` of every allocated device of that pool is what the
+//!   devices being allocated may still consume — across claims and within
+//!   one claim. Counter names are resolved to indices when the inventory is
+//!   rebuilt; the per-cycle availability lives in [`DraUsage`] and the
+//!   in-search consumption in [`DraScratch`], so the search stays
+//!   allocation-free. A pool with a duplicate counter set, or a device
+//!   consuming an unknown counter, is invalid and never allocated from.
 //! * **One backtracking search over every unallocated claim of the pod**
 //!   ([`DraState::solve_node`]): `ExactCount`, `All` (the FULL matching set
 //!   must be available or the request fails), `firstAvailable` alternatives,
@@ -46,6 +56,7 @@
 //!   (`tests/alloc.rs`); owned [`DraPodAllocationPlan`]s are materialized
 //!   only for the winning node ([`DraState::materialize`]).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -310,14 +321,33 @@ pub struct DraDeviceInput {
     /// `Device.bindsToNode`.
     pub binds_to_node: bool,
     /// `Device.bindingConditions`: external conditions that must become
-    /// `True` before the pod may bind. Unsupported here, so such devices are
-    /// never allocated (the pod is not bound without them being satisfied).
+    /// `True` before the pod may bind. Copied into the allocation result;
+    /// PreBind waits for them ([`claim_binding_state`]).
     pub binding_conditions: Vec<String>,
     /// `Device.bindingFailureConditions`.
     pub binding_failure_conditions: Vec<String>,
-    /// `true` when `Device.consumesCounters` is non-empty (unsupported here:
-    /// excluded so shared pool counters can never be over-allocated).
-    pub consumes_counters: bool,
+    /// `Device.consumesCounters`: what allocating this device draws from
+    /// the pool's shared counter sets.
+    pub consumes_counters: Vec<DraCounterConsumption>,
+}
+
+/// Mirror of `resource.k8s.io/v1.CounterSet`: one named set of shared
+/// counters of a pool (`ResourceSlice.spec.sharedCounters`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DraCounterSet {
+    /// `CounterSet.name` (unique within the pool).
+    pub name: String,
+    /// `CounterSet.counters`: `(name, value)` in exact nano-units.
+    pub counters: Vec<(String, i128)>,
+}
+
+/// Mirror of `resource.k8s.io/v1.DeviceCounterConsumption`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DraCounterConsumption {
+    /// `counterSet`: the pool counter set consumed from.
+    pub counter_set: String,
+    /// `counters`: `(name, amount)` in exact nano-units.
+    pub counters: Vec<(String, i128)>,
 }
 
 /// Node visibility of a `ResourceSlice`.
@@ -570,10 +600,40 @@ pub enum DraBindingState {
 /// `DynamicResourcesArgs.bindingTimeout`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DraBindingClock {
-    /// Current time (Unix epoch seconds).
+    /// Current time (Unix epoch seconds). Build it with [`Self::at`] to keep
+    /// the sub-second part of the wall clock and of the timeout.
     pub now_secs: i64,
     /// Binding timeout in seconds.
     pub timeout_secs: i64,
+}
+
+impl DraBindingClock {
+    /// The clock at wall-clock time `now` (since the Unix epoch) for a
+    /// binding `timeout`, at full precision.
+    ///
+    /// Upstream compares `allocationTimestamp.Add(timeout).Before(now)` on
+    /// nanoseconds, while an `allocationTimestamp` only has whole seconds on
+    /// the wire. For a whole-second `ts`, `ts + timeout < now` holds exactly
+    /// when `ts < ceil(now - timeout)`, so the two whole-second fields are
+    /// normalised to `timeout_secs = floor(timeout)` and
+    /// `now_secs = ceil(now - timeout) + timeout_secs`: the comparison
+    /// [`claim_binding_state`] makes on them is then upstream's, with no
+    /// truncation of either input (a claim allocated at `100` with a `600 s`
+    /// timeout is expired at `700.000000001`, not only at `701`).
+    #[must_use]
+    pub fn at(now: core::time::Duration, timeout: core::time::Duration) -> Self {
+        let nanos = |d: core::time::Duration| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX);
+        let threshold = nanos(now).saturating_sub(nanos(timeout));
+        let ceil_secs = threshold
+            .div_euclid(NANO)
+            .saturating_add(i128::from(threshold.rem_euclid(NANO) != 0));
+        let timeout_secs = i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX);
+        let clamp = |v: i128| i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX });
+        Self {
+            now_secs: clamp(ceil_secs).saturating_add(timeout_secs),
+            timeout_secs,
+        }
+    }
 }
 
 /// Classifies an allocated claim exactly like upstream v1.37.3
@@ -770,6 +830,8 @@ pub struct DraPick {
     consumed_len: u32,
     exclusive: bool,
     shared: bool,
+    /// The pick reserved the device's `consumesCounters` in the scratch.
+    counters: bool,
 }
 
 /// A node's compact solution (picks + consumed amounts), materialized into a
@@ -793,6 +855,9 @@ pub struct DraUsage {
     blocked: Vec<u8>,
     /// `(inventory device, capacity index, consumed)` sorted.
     consumed: Vec<(u32, u32, i128)>,
+    /// Per inventory counter: its value minus what every allocated device of
+    /// the pool consumes (may be negative: nothing is available then).
+    counters: Vec<i128>,
 }
 
 impl DraUsage {
@@ -845,6 +910,11 @@ pub struct DraScratch {
     local_excl: Vec<bool>,
     local_shared: Vec<u32>,
     claim_counts: Vec<u32>,
+    /// Per inventory counter: consumed by the picks of the running search.
+    counters_used: Vec<i128>,
+    /// Per pool: a slice of the pool visible on the node holds a device
+    /// with `bindingConditions` (such pools are tried last).
+    pool_binding: Vec<bool>,
     steps: usize,
     cache_generation: u64,
 }
@@ -908,14 +978,27 @@ struct InvDevice {
     slice: Arc<ResourceSliceInput>,
     dev_idx: usize,
     pool: u32,
+    /// Range of [`Inventory::dev_counters`] this device consumes.
+    counters_start: u32,
+    counters_len: u32,
+    /// The device's slice holds a device with `bindingConditions`.
+    slice_binding: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Inventory {
     devices: Vec<InvDevice>,
     index: BTreeMap<DeviceKey, u32>,
-    /// Per pool: complete?
+    /// Per pool: complete and valid (unique device names, unique counter
+    /// sets, every consumed counter declared)?
     pool_complete: Vec<bool>,
+    /// Shared counter values (nano-units), grouped by pool.
+    counters: Vec<i128>,
+    /// Per pool: its range of [`Self::counters`].
+    pool_counters: Vec<(u32, u32)>,
+    /// `(counter index, amount)` consumed per device
+    /// ([`InvDevice::counters_start`]), resolved once per rebuild.
+    dev_counters: Vec<(u32, i128)>,
     /// Latest-generation slices belonging to incomplete pools (so `All` defers
     /// whenever a potentially affected node sees an incomplete pool, even if
     /// the missing slice is the one that would contain matching devices).
@@ -943,7 +1026,27 @@ impl Inventory {
             .and_then(|i| u32::try_from(i).ok())
     }
 
-    fn rebuild(slices: &BTreeMap<String, Arc<ResourceSliceInput>>) -> Self {
+    /// `(counter index, amount)` entries device `d` consumes.
+    fn device_counters(&self, d: &InvDevice) -> &[(u32, i128)] {
+        let start = d.counters_start as usize;
+        let end = start.saturating_add(d.counters_len as usize);
+        self.dev_counters.get(start..end).unwrap_or(&[])
+    }
+
+    /// Counter index range of `pool`.
+    fn pool_counter_range(&self, pool: u32) -> core::ops::Range<usize> {
+        let (start, len) = self
+            .pool_counters
+            .get(pool as usize)
+            .copied()
+            .unwrap_or((0, 0));
+        (start as usize)..(start as usize).saturating_add(len as usize)
+    }
+
+    fn rebuild(
+        slices: &BTreeMap<String, Arc<ResourceSliceInput>>,
+        counter_sets: &BTreeMap<String, Vec<DraCounterSet>>,
+    ) -> Self {
         let mut max_gen: BTreeMap<PoolKey, i64> = BTreeMap::new();
         for s in slices.values() {
             let pk = PoolKey {
@@ -986,17 +1089,47 @@ impl Inventory {
                     }
                 }
             }
-            let expected = usize::try_from(expected.max(1)).unwrap_or(usize::MAX);
-            let complete = consistent && !dup && members.len() == expected;
-            inv.pool_complete.push(complete);
-            if !complete {
-                for s in &members {
-                    inv.incomplete_slices.push(Arc::clone(s));
+            // The pool's shared counters (upstream `getAndValidateCounterSets`
+            // over every slice of the pool): `(set, counter)` -> index.
+            let mut counter_index: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+            let mut set_names: BTreeSet<&str> = BTreeSet::new();
+            let mut invalid = false;
+            let counters_base = inv.counters.len();
+            for s in &members {
+                for set in counter_sets.get(&s.name).map_or(&[][..], Vec::as_slice) {
+                    if !set_names.insert(set.name.as_str()) {
+                        invalid = true;
+                        continue;
+                    }
+                    for (name, value) in &set.counters {
+                        let key = (set.name.as_str(), name.as_str());
+                        if let Entry::Vacant(slot) = counter_index.entry(key) {
+                            slot.insert(u32::try_from(inv.counters.len()).unwrap_or(u32::MAX));
+                            inv.counters.push(*value);
+                        }
+                    }
                 }
             }
+            inv.pool_counters.push((
+                u32::try_from(counters_base).unwrap_or(u32::MAX),
+                u32::try_from(inv.counters.len() - counters_base).unwrap_or(u32::MAX),
+            ));
             let pool = u32::try_from(pool_idx).unwrap_or(u32::MAX);
-            for s in members {
+            for s in &members {
+                let slice_binding = s.devices.iter().any(|d| !d.binding_conditions.is_empty());
                 for (dev_idx, d) in s.devices.iter().enumerate() {
+                    // Upstream `validateDeviceCounterConsumption`: a consumed
+                    // counter set / counter the pool does not declare
+                    // invalidates the pool.
+                    let counters_start = inv.dev_counters.len();
+                    for c in &d.consumes_counters {
+                        for (name, amount) in &c.counters {
+                            match counter_index.get(&(c.counter_set.as_str(), name.as_str())) {
+                                Some(idx) => inv.dev_counters.push((*idx, *amount)),
+                                None => invalid = true,
+                            }
+                        }
+                    }
                     inv.devices.push(InvDevice {
                         key: DeviceKey {
                             driver: pk.driver.clone(),
@@ -1006,7 +1139,19 @@ impl Inventory {
                         slice: Arc::clone(s),
                         dev_idx,
                         pool,
+                        counters_start: u32::try_from(counters_start).unwrap_or(u32::MAX),
+                        counters_len: u32::try_from(inv.dev_counters.len() - counters_start)
+                            .unwrap_or(u32::MAX),
+                        slice_binding,
                     });
+                }
+            }
+            let expected = usize::try_from(expected.max(1)).unwrap_or(usize::MAX);
+            let complete = consistent && !dup && !invalid && members.len() == expected;
+            inv.pool_complete.push(complete);
+            if !complete {
+                for s in &members {
+                    inv.incomplete_slices.push(Arc::clone(s));
                 }
             }
         }
@@ -1024,6 +1169,9 @@ impl Inventory {
 pub struct DraState {
     classes: BTreeMap<String, DeviceClassInput>,
     slices: BTreeMap<String, Arc<ResourceSliceInput>>,
+    /// Slice name -> `spec.sharedCounters` of a counter slice
+    /// ([`Self::upsert_counter_slice`]).
+    counter_sets: BTreeMap<String, Vec<DraCounterSet>>,
     claims: BTreeMap<String, ResourceClaimInput>,
     /// `claim_key` -> in-flight reservations (Reserve .. bind completion).
     assumed: BTreeMap<String, Vec<AssumedClaimEntry>>,
@@ -1047,7 +1195,7 @@ impl DraState {
     }
 
     fn bump_inventory(&mut self) {
-        self.inventory = Inventory::rebuild(&self.slices);
+        self.inventory = Inventory::rebuild(&self.slices, &self.counter_sets);
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1067,14 +1215,35 @@ impl DraState {
         self.classes.get(name)
     }
 
-    /// Adds or replaces a `ResourceSlice` (rebuilds the pool inventory).
+    /// Adds or replaces a `ResourceSlice` that publishes devices (rebuilds
+    /// the pool inventory).
     pub fn upsert_resource_slice(&mut self, slice: ResourceSliceInput) {
+        self.counter_sets.remove(&slice.name);
         self.slices.insert(slice.name.clone(), Arc::new(slice));
         self.bump_inventory();
     }
 
-    /// Removes a `ResourceSlice` (rebuilds the pool inventory).
+    /// Adds or replaces a `ResourceSlice` that publishes
+    /// `spec.sharedCounters` (rebuilds the pool inventory). A slice carries
+    /// either counter sets or devices, never both, so — like upstream
+    /// `buildPool` — such a slice contributes its `counter_sets` to its pool
+    /// (and counts towards the pool's `resourceSliceCount`) while any
+    /// `slice.devices` are ignored.
+    pub fn upsert_counter_slice(
+        &mut self,
+        mut slice: ResourceSliceInput,
+        counter_sets: Vec<DraCounterSet>,
+    ) {
+        slice.devices.clear();
+        self.counter_sets.insert(slice.name.clone(), counter_sets);
+        self.slices.insert(slice.name.clone(), Arc::new(slice));
+        self.bump_inventory();
+    }
+
+    /// Removes a `ResourceSlice` of either kind (rebuilds the pool
+    /// inventory).
     pub fn remove_resource_slice(&mut self, name: &str) -> bool {
+        self.counter_sets.remove(name);
         let removed = self.slices.remove(name).is_some();
         if removed {
             self.bump_inventory();
@@ -1331,6 +1500,7 @@ impl DraState {
             generation: self.generation,
             blocked: vec![0; n],
             consumed: Vec::new(),
+            counters: Vec::new(),
         };
         let mut keys: BTreeSet<&str> = self.claims.keys().map(String::as_str).collect();
         keys.extend(self.persisted.keys().map(String::as_str));
@@ -1380,7 +1550,32 @@ impl DraState {
                 false
             }
         });
+        usage.counters = self.counter_availability(&usage.blocked);
         usage
+    }
+
+    /// What is left of every shared counter once the `consumesCounters` of
+    /// each **allocated** device (`blocked != 0`: exclusively allocated, or
+    /// shared at least once — a device is charged once however many shares
+    /// it has) are subtracted, like upstream `checkAvailableCounters` builds
+    /// `availableCounters` from the allocated state. One `Vec` per
+    /// [`DraUsage`] (none when no pool declares counters), never per node.
+    fn counter_availability(&self, blocked: &[u8]) -> Vec<i128> {
+        let mut avail = self.inventory.counters.clone();
+        if avail.is_empty() {
+            return avail;
+        }
+        for (d, state) in self.inventory.devices.iter().zip(blocked) {
+            if *state == 0 {
+                continue;
+            }
+            for &(counter, amount) in self.inventory.device_counters(d) {
+                if let Some(a) = avail.get_mut(counter as usize) {
+                    *a = a.saturating_sub(amount);
+                }
+            }
+        }
+        avail
     }
 
     fn claim_freed_by_removals(&self, key: &str, removed_pod_uids: &[&str]) -> bool {
@@ -1494,6 +1689,13 @@ impl DraState {
             };
             if device_visible(&d.slice, dev, node, node_name, interner) {
                 scratch.visible.push(u32::try_from(i).unwrap_or(u32::MAX));
+                // Upstream `poolHasBindingConditions`: over the pool's
+                // slices relevant for this node.
+                if d.slice_binding {
+                    if let Some(b) = scratch.pool_binding.get_mut(d.pool as usize) {
+                        *b = true;
+                    }
+                }
             }
         }
         scratch.cand_state.fill(CAND_NONE);
@@ -1564,6 +1766,11 @@ impl DraState {
         s.local_shared.resize(n_inv, 0);
         s.claim_counts.clear();
         s.claim_counts.resize(prefilter.unallocated_claims.len(), 0);
+        s.counters_used.clear();
+        s.counters_used.resize(self.inventory.counters.len(), 0);
+        s.pool_binding.clear();
+        s.pool_binding
+            .resize(self.inventory.pool_complete.len(), false);
         s.steps = 0;
     }
 
@@ -1693,8 +1900,8 @@ impl DraState {
     /// # Errors
     ///
     /// When a concurrent reservation already allocated a claim, took an
-    /// exclusive device, exhausted a shared capacity, or filled a claim's
-    /// `reservedFor` limit (all-or-nothing).
+    /// exclusive device, exhausted a shared capacity or a shared counter, or
+    /// filled a claim's `reservedFor` limit (all-or-nothing).
     pub fn reserve(
         &mut self,
         owner_uid: &str,
@@ -1706,15 +1913,27 @@ impl DraState {
         let mut plan_excl: BTreeSet<u32> = BTreeSet::new();
         let mut plan_shared: BTreeSet<u32> = BTreeSet::new();
         let mut plan_consumed: BTreeMap<(u32, u32), i128> = BTreeMap::new();
+        let mut plan_counters: BTreeMap<u32, i128> = BTreeMap::new();
         for (key, alloc) in &plan.new_allocations {
             if self.effective_allocation(key).is_some() {
                 return Err(err_claim_allocated(key));
             }
             for res in &alloc.results {
+                let found = self.inventory.lookup(&res.driver, &res.pool, &res.device);
+                // Shared counters are charged in result order exactly like
+                // the search charged its picks (`Solver::try_pick`): every
+                // result, except a further share of a device that is
+                // already shared.
+                if let Some(inv) = found {
+                    let already_shared = usage.blocked(inv) == 1 || plan_shared.contains(&inv);
+                    if !self.charge_plan_counters(inv, already_shared, &usage, &mut plan_counters) {
+                        return Err(err_counters_exhausted(&res.key()));
+                    }
+                }
                 if res.admin_access {
                     continue;
                 }
-                let Some(inv) = self.inventory.lookup(&res.driver, &res.pool, &res.device) else {
+                let Some(inv) = found else {
                     return Err(err_device_in_use(&res.key()));
                 };
                 let blocked = usage.blocked(inv);
@@ -1774,6 +1993,33 @@ impl DraState {
                 });
         }
         Ok(())
+    }
+
+    /// [`Self::reserve`]'s counterpart of `Solver::reserve_counters`: adds
+    /// what device `inv` consumes to `plan_counters` and checks every counter
+    /// of its pool against `usage`. `false`: a counter is exhausted.
+    fn charge_plan_counters(
+        &self,
+        inv: u32,
+        already_shared: bool,
+        usage: &DraUsage,
+        plan_counters: &mut BTreeMap<u32, i128>,
+    ) -> bool {
+        let Some((d, dev)) = self.inventory.device(inv) else {
+            return true;
+        };
+        if d.counters_len == 0 || (dev.allow_multiple_allocations && already_shared) {
+            return true;
+        }
+        for &(counter, amount) in self.inventory.device_counters(d) {
+            let total = plan_counters.entry(counter).or_insert(0);
+            *total = total.saturating_add(amount);
+        }
+        self.inventory.pool_counter_range(d.pool).all(|c| {
+            let counter = u32::try_from(c).unwrap_or(u32::MAX);
+            let used = plan_counters.get(&counter).copied().unwrap_or(0);
+            usage.counters.get(c).copied().unwrap_or(0) >= used
+        })
     }
 
     /// Marks `(owner_uid, attempt)`'s reservation on `(claim_key, claim_uid)`
@@ -2064,13 +2310,27 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
         }
         let stride = self.s.sel_stride;
         let mut deferred = false;
-        for vpos in 0..self.s.visible.len() {
+        // Upstream `GatherPools` order: pools (by id) without binding
+        // conditions first, then those with — a device that makes the pod
+        // wait in PreBind is only chosen when no other pool has one.
+        let n_visible = self.s.visible.len();
+        for step in 0..n_visible.saturating_mul(2) {
+            let (binding_pass, vpos) = (step >= n_visible, step % n_visible.max(1));
             let Some(&inv) = self.s.visible.get(vpos) else {
                 continue;
             };
             let Some((d, dev)) = state.inventory.device(inv) else {
                 continue;
             };
+            let binding_pool = self
+                .s
+                .pool_binding
+                .get(d.pool as usize)
+                .copied()
+                .unwrap_or(false);
+            if binding_pool != binding_pass {
+                continue;
+            }
             let complete = state
                 .inventory
                 .pool_complete
@@ -2248,6 +2508,14 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
                 self.s.consumed.push((inv, ci, want));
             }
         }
+        // A further share of a device that is already shared (persisted,
+        // assumed or picked by this search) does not charge its counters
+        // again (upstream `skipCounterCheck`).
+        let already_shared = dev.allow_multiple_allocations && (blocked == 1 || local_shared > 0);
+        let Some(counters) = self.reserve_counters(d, already_shared) else {
+            self.s.consumed.truncate(consumed_start);
+            return false;
+        };
         let consumed_len = self.s.consumed.len() - consumed_start;
         self.s.picks.push(DraPick {
             claim: slot.claim,
@@ -2258,6 +2526,7 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
             consumed_len: u32::try_from(consumed_len).unwrap_or(0),
             exclusive,
             shared,
+            counters,
         });
         if let Some(c) = self.s.claim_counts.get_mut(slot.claim as usize) {
             *c += 1;
@@ -2280,12 +2549,62 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
         true
     }
 
+    /// Upstream `checkAvailableCounters` for one candidate: adds what `d`
+    /// consumes to the search's running consumption and requires every
+    /// counter of `d`'s pool to stay within what the allocated devices left
+    /// ([`DraUsage`]). All counters of the pool are checked, not only the
+    /// ones `d` draws on, so — like upstream — a pool with an over-committed
+    /// counter hands out no counter-consuming device at all. Applies to
+    /// `adminAccess` requests too (upstream reserves counters before it
+    /// looks at the access mode).
+    ///
+    /// `Some(true)`: reserved (released by [`Self::undo_to`]);
+    /// `Some(false)`: nothing to reserve; `None`: a counter is exhausted
+    /// (nothing stays reserved). Index arithmetic only — no allocation.
+    fn reserve_counters(&mut self, d: &InvDevice, already_shared: bool) -> Option<bool> {
+        if d.counters_len == 0 || already_shared {
+            return Some(false);
+        }
+        let state: &'a DraState = self.state;
+        let inv = &state.inventory;
+        let usage = self.usage;
+        let used = &mut self.s.counters_used;
+        for &(counter, amount) in inv.device_counters(d) {
+            if let Some(u) = used.get_mut(counter as usize) {
+                *u = u.saturating_add(amount);
+            }
+        }
+        let fits = inv.pool_counter_range(d.pool).all(|c| {
+            usage.counters.get(c).copied().unwrap_or(0) >= used.get(c).copied().unwrap_or(0)
+        });
+        if fits {
+            return Some(true);
+        }
+        Self::release_counters(inv, used, d);
+        None
+    }
+
+    fn release_counters(inv: &Inventory, used: &mut [i128], d: &InvDevice) {
+        for &(counter, amount) in inv.device_counters(d) {
+            if let Some(u) = used.get_mut(counter as usize) {
+                *u = u.saturating_sub(amount);
+            }
+        }
+    }
+
     fn undo_to(&mut self, mark: usize) {
         while self.s.picks.len() > mark {
             let Some(p) = self.s.picks.pop() else {
                 break;
             };
             let i = p.inv as usize;
+            if p.counters {
+                let state: &'a DraState = self.state;
+                let inv = &state.inventory;
+                if let Some(d) = inv.devices.get(i) {
+                    Self::release_counters(inv, &mut self.s.counters_used, d);
+                }
+            }
             if p.exclusive {
                 if let Some(e) = self.s.local_excl.get_mut(i) {
                     *e = false;
@@ -2385,10 +2704,12 @@ fn first_available_score(index: usize) -> i64 {
 }
 
 /// Static (occupancy-independent) eligibility of `dev` for `sub`: class and
-/// request selectors, taints, capacity requests (after `requestPolicy`), and
-/// the unsupported device features this allocator must never hand out:
-/// binding (failure) conditions and `consumesCounters` (two devices drawing
-/// on one shared counter set could otherwise be over-allocated).
+/// request selectors, taints and capacity requests (after `requestPolicy`).
+/// Devices with `bindingConditions` and devices that consume shared counters
+/// are eligible like any other (upstream `isSelectable` with
+/// `DRADeviceBindingConditions` and `DRAPartitionableDevices` enabled, the
+/// v1.37.3 defaults): the former make PreBind wait, the latter are subject
+/// to the dynamic counter check in `Solver::reserve_counters`.
 fn static_match<E: DeviceSelectorEval>(
     class: &DeviceClassInput,
     sub: &DraSubRequestInput,
@@ -2397,12 +2718,6 @@ fn static_match<E: DeviceSelectorEval>(
     dev: &DraDeviceInput,
     eval: &mut E,
 ) -> Result<bool, Error> {
-    if !dev.binding_conditions.is_empty()
-        || !dev.binding_failure_conditions.is_empty()
-        || dev.consumes_counters
-    {
-        return Ok(false);
-    }
     if !device_taints_tolerated(&dev.taints, &sub.tolerations) {
         return Ok(false);
     }
@@ -2517,6 +2832,18 @@ fn err_device_in_use(dk: &DeviceKey) -> Error {
         ErrorKind::InvalidInput,
         format!(
             "DRA Reserve: device {}/{}/{} is no longer available",
+            dk.driver, dk.pool, dk.device
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn err_counters_exhausted(dk: &DeviceKey) -> Error {
+    err_cold(
+        ErrorKind::InvalidInput,
+        format!(
+            "shared counters of pool {}/{} are exhausted for DRA device {}",
             dk.driver, dk.pool, dk.device
         ),
     )

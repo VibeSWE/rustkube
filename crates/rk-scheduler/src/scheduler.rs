@@ -74,8 +74,8 @@ use tokio::task::JoinSet;
 use crate::defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 use crate::dra::{
     DraControllerState, DraCycleResources, DraEvent, DraFilter, DraKind, DraOptions,
-    DraPreBindPlan, DraRecoveryJob, DraRecoveryOutcome, bind_pod_dra, recover_claim,
-    rollback_dra_claims,
+    DraPreBindPlan, DraRecoveryJob, DraRecoveryOutcome, bind_pod_dra, end_expected_node,
+    nominate_expected_node, recover_claim, rollback_dra_claims,
 };
 use crate::objects::{
     CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject, NamespaceObject,
@@ -1816,10 +1816,17 @@ impl<K: Clock> SchedulerCore<K> {
                         d.deallocate_unavailable(&obj.0, std::time::SystemTime::now());
                     }
                 }
+                // Upstream `resourceclaim.Name` names the pod in this one.
+                let subject = if reason == FailReason::DraClaimNotCreated {
+                    let m = &obj.0.metadata;
+                    format!("pod \"{}/{}\": ", m.namespace, m.name)
+                } else {
+                    String::new()
+                };
                 return Err((
                     PluginSet::of(&[Plugin::DynamicResources]),
                     format!(
-                        "0/{} nodes are available: {}.",
+                        "0/{} nodes are available: {subject}{}.",
                         self.snapshot.num_nodes(),
                         reason.message()
                     ),
@@ -3747,7 +3754,7 @@ fn on_bind_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
                 key: req.key,
                 pod: req.pod,
                 kind: ReportKind::SchedulerError,
-                message: format!("binding rejected: {message}"),
+                message: bind_failure_message(&message),
                 clear_nominated_node: false,
             };
             reports.submit(io, stats, job);
@@ -3824,8 +3831,38 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     }
 }
 
+/// `PodScheduled=False` / `FailedScheduling` message of a bind attempt that
+/// failed with `message` (PreBind or `pods/binding`).
+fn bind_failure_message(message: &str) -> String {
+    format!("binding rejected: {message}")
+}
+
+/// Ends the expected-node nomination `expected` of the failed bind attempt
+/// `req` ([`end_expected_node`]): the nomination is cleared and — unless the
+/// attempt was cancelled (ticket retired: its failure is not reported) —
+/// `PodScheduled=False` is recorded with the failure report's own message in
+/// the same patch. `req.pod` then becomes the pod as patched, so that the
+/// failure report (computed from `req.pod`) finds its condition in place
+/// instead of being dropped as obsolete because of the nomination patch.
+async fn end_expectation<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    req: &mut BindRequest,
+    expected: Option<(Pod, Duration)>,
+    message: &str,
+) {
+    let Some((nominated, limit)) = expected else {
+        return;
+    };
+    let message = (!ticket_is_retired(req.retired.as_ref())).then(|| bind_failure_message(message));
+    let patched = end_expected_node(client, ctx, &nominated, message.as_deref(), limit).await;
+    if let (Some(p), Some(_)) = (patched, message) {
+        req.pod = Arc::new(PodObject(p));
+    }
+}
+
 /// Unique Event-name suffix (wall-clock nanos, bumped per call).
-fn event_suffix() -> u64 {
+pub(crate) fn event_suffix() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -3891,6 +3928,22 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         let volume_opts = self.volume_opts;
         let dra_opts = self.dra_opts;
         async move {
+            let mut req = req;
+            // Upstream `bindingCycle` (`NominatedNodeNameForExpectation`): a
+            // pod whose PreBind has ResourceClaim work publishes the node it
+            // is being bound to while that work — e.g. a binding-condition
+            // wait — runs.
+            let expected = match (req.dra.as_deref(), dra_opts) {
+                (Some(_), Some(o)) if !ticket_is_retired(req.retired.as_ref()) => {
+                    let limit = o.claim_request_timeout;
+                    Box::pin(nominate_expected_node(
+                        &client, &ctx, &req.pod.0, &req.node, limit,
+                    ))
+                    .await
+                    .map(|p| (p, limit))
+                }
+                _ => None,
+            };
             // `VolumeBinding` + `DynamicResources` PreBind before `pods/binding`.
             let res = match Box::pin(prebind_and_bind_with_dra(
                 &client,
@@ -3903,9 +3956,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
             {
                 Ok(res) => res,
                 Err(m) => {
+                    let m = format!("running PreBind plugin: {m}");
+                    Box::pin(end_expectation(&client, &ctx, &mut req, expected, &m)).await;
                     return BindDone {
                         req,
-                        result: BindResult::Failed(format!("running PreBind plugin: {m}")),
+                        result: BindResult::Failed(m),
                         assume_deadline: None,
                     };
                 }
@@ -3945,15 +4000,17 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 Err(e) => BindResult::Failed(e.message().to_owned()),
             };
             match &result {
-                BindResult::Failed(_) => {
+                BindResult::Failed(m) => {
                     if let (Some(plan), Some(opts)) = (req.dra.as_deref(), dra_opts) {
                         Box::pin(rollback_dra_claims(&client, &ctx, plan, opts)).await;
                     }
+                    Box::pin(end_expectation(&client, &ctx, &mut req, expected, m)).await;
                 }
                 BindResult::Bound => {
                     // Best-effort clear of stale `status.nominatedNodeName` once
-                    // the pod is scheduled.
-                    if !pod.status.nominated_node_name.is_empty() {
+                    // the pod is scheduled (its own expected-node nomination
+                    // included).
+                    if expected.is_some() || !pod.status.nominated_node_name.is_empty() {
                         let target = ObjectRef::namespaced(
                             PodObject::gvr(),
                             &pod.metadata.namespace,

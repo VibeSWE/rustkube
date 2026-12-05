@@ -377,9 +377,10 @@ fn dra_steady_state_solve_node_is_allocation_free() {
     use rk_scheduler_core::{
         AcceptAllSelectors, DeviceClassInput, DraAllocatedDevice, DraAllocationMode,
         DraAttributeValue, DraCapacity, DraClaimAllocation, DraConstraintInput, DraConsumerRef,
-        DraDeviceInput, DraNodeSelection, DraRequestInput, DraRequestMode, DraScratch, DraState,
-        DraSubRequestInput, FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE, NANO, PodDraClaimRef,
-        RequirementInput, ResourceClaimInput, ResourceSliceInput,
+        DraCounterConsumption, DraCounterSet, DraDeviceInput, DraNodeSelection, DraRequestInput,
+        DraRequestMode, DraScratch, DraState, DraSubRequestInput,
+        FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE, NANO, PodDraClaimRef, RequirementInput,
+        ResourceClaimInput, ResourceSliceInput,
     };
 
     let mut snap = ClusterSnapshot::new();
@@ -396,7 +397,7 @@ fn dra_steady_state_solve_node_is_allocation_free() {
         driver: "gpu.example.com".to_owned(),
         pool_name: "n1".to_owned(),
         pool_generation: 1,
-        resource_slice_count: 1,
+        resource_slice_count: 2,
         node_selection: DraNodeSelection::NodeName("n1".to_owned()),
         devices: (0..8)
             .map(|i| DraDeviceInput {
@@ -407,10 +408,31 @@ fn dra_steady_state_solve_node_is_allocation_free() {
                 )],
                 capacity: vec![DraCapacity::new("memory", 40 * NANO, "40")],
                 allow_multiple_allocations: true,
+                // Every device draws on the pool's shared counter set, so the
+                // steady-state search below also runs the counter accounting.
+                consumes_counters: vec![DraCounterConsumption {
+                    counter_set: "board".to_owned(),
+                    counters: vec![("memory".to_owned(), 40 * NANO)],
+                }],
                 ..DraDeviceInput::default()
             })
             .collect(),
     });
+    dra.upsert_counter_slice(
+        ResourceSliceInput {
+            name: "s-n1-counters".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 2,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: Vec::new(),
+        },
+        vec![DraCounterSet {
+            name: "board".to_owned(),
+            counters: vec![("memory".to_owned(), 320 * NANO)],
+        }],
+    );
     dra.upsert_resource_claim(ResourceClaimInput {
         namespace: "ns".to_owned(),
         name: "c1".to_owned(),

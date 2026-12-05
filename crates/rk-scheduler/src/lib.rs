@@ -41,12 +41,12 @@ pub mod volume;
 
 pub use defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 pub use dra::{
-    DraCelEvaluator, DraClaimRecovery, DraClaimUpdate, DraControllerState, DraCycleResources,
-    DraEvent, DraFilter, DraInFlightWrite, DraKind, DraLogEntry, DraOptions, DraPreBindPlan,
-    DraRecoveryJob, DraRecoveryOutcome, DraWriteLog, POD_CLAIM_NAME_ANNOTATION,
-    allocation_from_api, allocation_to_api, bind_pod_dra, device_class_to_input, nanos_quantity,
-    quantity_nanos, recover_claim, resource_claim_to_input, resource_slice_to_input,
-    rollback_dra_claims,
+    DRA_SCORE_WEIGHT, DraCelEvaluator, DraClaimRecovery, DraClaimUpdate, DraControllerState,
+    DraCycleResources, DraEvent, DraFilter, DraInFlightWrite, DraKind, DraLogEntry, DraOptions,
+    DraPreBindPlan, DraRecoveryJob, DraRecoveryOutcome, DraWriteLog, POD_CLAIM_NAME_ANNOTATION,
+    REASON_BINDING_CONDITIONS_PENDING, allocation_from_api, allocation_to_api, bind_pod_dra,
+    bind_pod_dra_at, device_class_to_input, nanos_quantity, quantity_nanos, recover_claim,
+    resource_claim_to_input, resource_slice_to_input, rollback_dra_claims,
 };
 pub use objects::{
     BindingObject, CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject,

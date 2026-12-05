@@ -9,8 +9,10 @@
 //!   and non-boolean results are **errors** (never a silent non-match).
 //! * [`DraControllerState`]: informer-fed state wrapping
 //!   [`rk_scheduler_core::DraState`] + raw caches + per-kind
-//!   `(uid, resourceVersion)` admission; resolves template claims strictly
-//!   (controller owner reference + exact claim slot identity).
+//!   `(uid, resourceVersion)` admission; resolves template claims only
+//!   through `pod.status.resourceClaimStatuses` (upstream
+//!   `resourceclaim.Name`), then requires the pod's controller owner
+//!   reference on them.
 //! * [`DraFilter`]: statically dispatched kernel [`NodeExtension`] (Filter
 //!   memoizes compact per-node solutions, Score normalizes `firstAvailable`
 //!   preference, preemption simulation via `filter_without_pods`).
@@ -21,7 +23,8 @@
 //!   [`DraWriteLog`] outside the cancellable future so a timeout, ticket
 //!   retirement or partial failure is settled and rolled back with
 //!   claim-UID / full allocation-identity checks and `409` retries. PreBind
-//!   then waits for the `bindingConditions` of already-allocated claims.
+//!   then waits, under one deadline, for the `bindingConditions` of the
+//!   pod's claims, re-verifying **every** planned claim on each pass.
 //! * [`DraClaimRecovery`] / [`recover_claim`]: whatever a failed attempt
 //!   could not settle or roll back keeps its reservation charged and is
 //!   owned by a recovery task until it is (see [`DraClaimRecovery`] for the
@@ -45,7 +48,8 @@ use rk_cel::{
     ObjectSchema, ProgramCache,
 };
 use rk_client_api::{
-    ClientError, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+    ClientError, CreateOptions, GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions,
+    RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
 };
 use rk_dyndoc::DynDoc;
 use rk_informer::InformerEvent;
@@ -53,21 +57,26 @@ use rk_scheduler_core::{
     ClusterSnapshot, DELETE_PROTECTION_FINALIZER, DeviceClassInput, DeviceSelectorEval,
     DraAllocError, DraAllocatedDevice, DraAllocatedDeviceStatus, DraAllocationMode,
     DraAttributeValue, DraBindingClock, DraBindingState, DraCapacity, DraClaimAllocation,
-    DraConstraintInput, DraConsumerRef, DraDeviceInput, DraDeviceTaint, DraDeviceToleration,
-    DraDeviceView, DraNodeSelection, DraNodeSolution, DraPodAllocationPlan, DraPodPreFilter,
-    DraRequestInput, DraRequestMode, DraRequestPolicy, DraScratch, DraState, DraSubRequestInput,
-    DraUsage, DraValidRange, Error, ErrorKind, ExtVerdict, FailReason, NANO, NodeExtension, NodeId,
-    NodeSelectorTermInput, PodDraClaimRef, RequirementInput, ResourceClaimInput,
-    ResourceSliceInput, claim_binding_state,
+    DraConstraintInput, DraConsumerRef, DraCounterConsumption, DraCounterSet, DraDeviceInput,
+    DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraNodeSelection, DraNodeSolution,
+    DraPodAllocationPlan, DraPodPreFilter, DraRequestInput, DraRequestMode, DraRequestPolicy,
+    DraScratch, DraState, DraSubRequestInput, DraUsage, DraValidRange, Error, ErrorKind,
+    ExtVerdict, FailReason, NANO, NodeExtension, NodeId, NodeSelectorTermInput, PodDraClaimRef,
+    RequirementInput, ResourceClaimInput, ResourceSliceInput, claim_binding_state,
 };
 use tokio::sync::watch;
 
 use crate::objects::{
-    DeviceClassObject, ResourceClaimObject, ResourceClaimTemplateObject, ResourceSliceObject,
+    DeviceClassObject, PodObject, ResourceClaimObject, ResourceClaimTemplateObject,
+    ResourceSliceObject,
 };
 use crate::queue::ClusterEvent;
+use crate::report::{
+    EventType, REASON_SCHEDULER_ERROR, clear_nominated_node_patch, pod_event,
+    pod_status_patch_with_nomination,
+};
 use crate::rv::RvTracker;
-use crate::translate::node_term;
+use crate::translate::{DEFAULT_SCHEDULER_NAME, node_term};
 
 /// Annotation stamped by the ResourceClaim controller linking a template-created
 /// claim back to its `pod.spec.resourceClaims[].name`.
@@ -76,25 +85,41 @@ pub const POD_CLAIM_NAME_ANNOTATION: &str = "resource.kubernetes.io/pod-claim-na
 /// Conflict retries for one claim write (PreBind and rollback).
 const CLAIM_WRITE_ATTEMPTS: usize = 5;
 
-/// Weight of the normalized (`0..=100`) DRA `firstAvailable` score.
-const DRA_SCORE_WEIGHT: i64 = 1;
+/// Weight of the normalized (`0..=100`) DRA `firstAvailable` score: the
+/// upstream default (`getDefaultPlugins` enables `DynamicResources` with
+/// weight `2`), so its `100` vs `87` outweighs a `25`-point lead another
+/// plugin gives the other node.
+pub const DRA_SCORE_WEIGHT: i64 = 2;
+
+/// Reason of the Event PreBind emits when it starts waiting for the
+/// `bindingConditions` of the pod's devices (upstream v1.37.3).
+pub const REASON_BINDING_CONDITIONS_PENDING: &str = "BindingConditionsPending";
+
+/// Upstream `ErrDeviceBindingTimeout`.
+const ERR_DEVICE_BINDING_TIMEOUT: &str = "device binding timeout";
+
+/// Upstream `ErrDeviceBindingFailed`.
+const ERR_DEVICE_BINDING_FAILED: &str = "device binding failed";
 
 /// DRA scheduler plugin configuration.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DraOptions {
     /// Timeout for the DRA PreBind `ResourceClaim` writes.
     pub prebind_timeout: Duration,
-    /// Upstream `DynamicResourcesArgs.bindingTimeout`: how long an allocated
-    /// device may take to report its `bindingConditions`, counted from
-    /// `status.allocation.allocationTimestamp` (and the longest PreBind waits
-    /// for them).
+    /// Upstream `DynamicResourcesArgs.bindingTimeout`, used twice like
+    /// upstream: how long an allocated device may take to report its
+    /// `bindingConditions`, counted on the wall clock from
+    /// `status.allocation.allocationTimestamp`; and the single deadline of
+    /// the whole PreBind wait for them (reads included).
     pub binding_timeout: Duration,
-    /// Interval between two PreBind reads of a claim whose
+    /// Interval between two PreBind passes over the pod's claims while
     /// `bindingConditions` are still pending (upstream polls every 5 s).
     pub binding_poll_interval: Duration,
     /// Bound of a single API request made while settling or rolling back a
     /// claim write (reconciliation `GET`, fencing write, rollback write): a
-    /// request that stalls is abandoned and retried.
+    /// request that stalls is abandoned and retried. Also bounds one claim
+    /// read of the PreBind wait, where a failed or stalled read fails the
+    /// attempt.
     pub claim_request_timeout: Duration,
 }
 
@@ -110,14 +135,15 @@ impl Default for DraOptions {
 }
 
 impl DraOptions {
-    /// The binding-timeout clock at wall-clock time `now`.
+    /// The binding-timeout clock at wall-clock time `now`, at the full
+    /// precision of both `now` and `binding_timeout`
+    /// ([`DraBindingClock::at`]).
     #[must_use]
     pub fn binding_clock(&self, now: SystemTime) -> DraBindingClock {
-        let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-        DraBindingClock {
-            now_secs: now.duration_since(UNIX_EPOCH).map_or(0, secs),
-            timeout_secs: secs(self.binding_timeout),
-        }
+        DraBindingClock::at(
+            now.duration_since(UNIX_EPOCH).unwrap_or_default(),
+            self.binding_timeout,
+        )
     }
 }
 
@@ -621,11 +647,19 @@ impl DraControllerState {
             }
             DraEvent::ResourceSlice(e) => {
                 let (o, del) = split_event(e);
-                if del {
+                if del || slice_uses_compatibility_groups(&o.0) {
+                    // Upstream ignores a slice that uses compatibility
+                    // groups while `DRADeviceCompatibilityGroups` is off
+                    // (the v1.37.3 default): its pool is then incomplete.
                     self.core.remove_resource_slice(&o.0.metadata.name);
-                } else {
+                } else if o.0.spec.shared_counters.is_empty() {
                     self.core
                         .upsert_resource_slice(resource_slice_to_input(&o.0));
+                } else {
+                    self.core.upsert_counter_slice(
+                        resource_slice_to_input(&o.0),
+                        counter_sets_to_input(&o.0),
+                    );
                 }
                 ClusterEvent::RESOURCE_SLICE_CHANGE
             }
@@ -667,13 +701,16 @@ impl DraControllerState {
     /// Resolves `pod.spec.resourceClaims` into concrete `ResourceClaim` keys.
     ///
     /// * `resourceClaimName`: used as is.
-    /// * `resourceClaimTemplateName`: `pod.status.resourceClaimStatuses`
-    ///   (exact `name` match; an entry without `resourceClaimName` means no
-    ///   claim is needed), else a claim in the namespace **controller-owned**
-    ///   by this pod whose `resource.kubernetes.io/pod-claim-name` annotation
-    ///   equals the entry name exactly — or, without that annotation, whose
-    ///   name is `<pod>-<entry>-<suffix>` with a dash-free suffix (so slot
-    ///   `gpu` never resolves `gpu-fast`'s claim).
+    /// * `resourceClaimTemplateName`: **only** through
+    ///   `pod.status.resourceClaimStatuses` (exact `name` match; an entry
+    ///   without `resourceClaimName` means no claim is needed), exactly like
+    ///   upstream `resourceclaim.Name`. Until the ResourceClaim controller
+    ///   has published the slot the pod is unschedulable
+    ///   ([`FailReason::DraClaimNotCreated`], upstream `ErrClaimNotFound`) —
+    ///   the scheduler never guesses among the claims the pod owns: the
+    ///   kubelet uses the published claim, so reserving any other one would
+    ///   bind the pod on a claim it does not run with. The status update
+    ///   that publishes the slot requeues the pod.
     ///
     /// Template claims are then validated as controller-owned by the pod
     /// **before** de-duplication ([`DraState::prefilter_pod`]).
@@ -745,15 +782,15 @@ impl DraControllerState {
                 .resource_claim_statuses
                 .iter()
                 .find(|s| s.name == rc.name);
-            let claim_name = match status {
-                Some(s) => match s.resource_claim_name.as_deref() {
-                    Some(n) if !n.is_empty() => n.to_owned(),
-                    // The controller decided no claim is needed.
-                    _ => continue,
-                },
-                None => self
-                    .find_template_claim(pod, &rc.name)
-                    .ok_or(FailReason::DraClaimNotFound)?,
+            // Upstream `resourceclaim.Name`: no status entry for the slot
+            // yet means "ResourceClaim not created yet".
+            let Some(status) = status else {
+                return Err(FailReason::DraClaimNotCreated);
+            };
+            let claim_name = match status.resource_claim_name.as_deref() {
+                Some(n) if !n.is_empty() => n.to_owned(),
+                // The controller decided no claim is needed.
+                _ => continue,
             };
             refs.push(PodDraClaimRef {
                 pod_claim_name: rc.name.clone(),
@@ -847,40 +884,6 @@ impl DraControllerState {
         false
     }
 
-    fn find_template_claim(&self, pod: &Pod, slot: &str) -> Option<String> {
-        let ns = &pod.metadata.namespace;
-        let pod_uid = &pod.metadata.uid;
-        if pod_uid.is_empty() {
-            return None;
-        }
-        let prefix = format!("{}-{}-", pod.metadata.name, slot);
-        let mut found: Vec<&str> = self
-            .raw_claims
-            .values()
-            .filter(|c| {
-                c.metadata.namespace == *ns && controller_pod_uid(&c.metadata) == Some(pod_uid)
-            })
-            .filter(|c| {
-                match c
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| a.get(POD_CLAIM_NAME_ANNOTATION))
-                {
-                    Some(v) => v == slot,
-                    None => c
-                        .metadata
-                        .name
-                        .strip_prefix(&prefix)
-                        .is_some_and(|rest| !rest.is_empty() && !rest.contains('-')),
-                }
-            })
-            .map(|c| c.metadata.name.as_str())
-            .collect();
-        found.sort_unstable();
-        found.first().map(|s| (*s).to_owned())
-    }
-
     /// Reserves `plan` in memory under `(pod_uid, attempt)` and builds the
     /// [`DraPreBindPlan`] carrying the raw `ResourceClaim`s (with their
     /// current `resourceVersion` preconditions) plus the allocation
@@ -964,8 +967,15 @@ impl DraControllerState {
         self.core
             .reserve(&pod.metadata.uid, attempt, &consumer, plan)
             .map_err(|e| e.to_string())?;
+        let scheduler_name = if pod.spec.scheduler_name.is_empty() {
+            DEFAULT_SCHEDULER_NAME
+        } else {
+            pod.spec.scheduler_name.as_str()
+        };
         Ok(DraPreBindPlan {
             node_name: plan.node_name.clone(),
+            namespace: pod.metadata.namespace.clone(),
+            scheduler_name: scheduler_name.to_owned(),
             log: Arc::new(Mutex::new(DraWriteLog {
                 consumer_uid: consumer.uid.clone(),
                 ..DraWriteLog::default()
@@ -1537,6 +1547,11 @@ impl DraWriteLog {
 pub struct DraPreBindPlan {
     /// Selected node.
     pub node_name: String,
+    /// Namespace of the pod being bound (and of its claims).
+    pub namespace: String,
+    /// The pod's `spec.schedulerName`: reporting component of the Event
+    /// PreBind emits about it (upstream: the profile's recorder).
+    pub scheduler_name: String,
     /// Consumer reference for the pod being bound.
     pub consumer: DraConsumerRef,
     /// Claims to update before `pods/binding`.
@@ -1728,7 +1743,8 @@ impl NodeExtension for DraFilter<'_> {
 
     /// Upstream DRA prioritized-list scoring: nodes allocating earlier
     /// `firstAvailable` alternatives score higher, normalized to `0..=100`
-    /// across the feasible nodes.
+    /// across the feasible nodes, then weighted by [`DRA_SCORE_WEIGHT`]
+    /// (the value is this plugin's share of the node total).
     fn score(&mut self, node: NodeId, _name: &str) -> i64 {
         if self.max_rank <= 0 {
             return 0;
@@ -1761,6 +1777,29 @@ pub async fn bind_pod_dra<C: RkClient>(
     plan: &DraPreBindPlan,
     options: DraOptions,
 ) -> Result<(), String> {
+    Box::pin(bind_pod_dra_at(client, ctx, plan, options, SystemTime::now)).await
+}
+
+/// [`bind_pod_dra`] reading the wall clock through `wall_clock`: the clock
+/// `allocationTimestamp + bindingTimeout` is compared against while PreBind
+/// waits for binding conditions (upstream `isClaimTimeout` uses
+/// `time.Now()`). Timers (deadlines, the poll interval) run on the tokio
+/// clock.
+///
+/// # Errors
+///
+/// As [`bind_pod_dra`].
+pub async fn bind_pod_dra_at<C, W>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &DraPreBindPlan,
+    options: DraOptions,
+    wall_clock: W,
+) -> Result<(), String>
+where
+    C: RkClient,
+    W: Fn() -> SystemTime + Send + Sync,
+{
     let deadline = tokio::time::Instant::now()
         .checked_add(options.prebind_timeout)
         .unwrap_or_else(tokio::time::Instant::now);
@@ -1778,7 +1817,14 @@ pub async fn bind_pod_dra<C: RkClient>(
             );
         }
     }
-    Box::pin(wait_binding_conditions(client, ctx, plan, options)).await
+    Box::pin(wait_binding_conditions(
+        client,
+        ctx,
+        plan,
+        options,
+        &wall_clock,
+    ))
+    .await
 }
 
 /// `true` when `alloc` has a result with `bindingConditions`.
@@ -1790,117 +1836,331 @@ fn has_binding_conditions(alloc: &DraClaimAllocation) -> bool {
 }
 
 /// Second half of PreBind (upstream v1.37.3 `PreBind` after `bindClaim`:
+/// `hasBindingConditions`, the `BindingConditionsPending` Event, then
 /// `wait.PollUntilContextTimeout(5s, bindingTimeout, immediate)` over
-/// `isPodReadyForBinding`): every claim of the pod whose allocation carries
-/// `bindingConditions` — allocated by this attempt **or already allocated** —
-/// is read **live** until its devices report them.
+/// `isPodReadyForBinding`).
 ///
-/// Each read re-verifies that the claim still is the one Filter chose (same
-/// UID, exactly the same allocation, this pod in `reservedFor`), then
-/// classifies it with [`claim_binding_state`]:
+/// Nothing is read when no claim of the pod has `bindingConditions`.
+/// Otherwise the pod only binds on a pass ([`pod_ready_for_binding`]) that
+/// found **every** planned claim — with or without binding conditions —
+/// still the claim Filter chose and ready.
 ///
-/// * `Ready` for every claim: the pod may bind;
-/// * `Pending`: sleep `binding_poll_interval` and read again (a failed or
-///   stalled read counts as pending);
-/// * `Failed` (`bindingFailureConditions`): error — the caller rolls the
-///   attempt back and the next Filter sees the claim as unavailable;
-/// * `TimedOut` (`allocationTimestamp + binding_timeout` passed, or this
-///   wait itself lasted `binding_timeout`): error, likewise.
-async fn wait_binding_conditions<C: RkClient>(
+/// **One deadline** (`binding_timeout`, started here) bounds the whole
+/// wait, the Event and every read included: a pass that is still running
+/// at the deadline is abandoned and the attempt fails with upstream's
+/// `device binding timeout: context deadline exceeded` — a slow read can
+/// neither extend the wait nor turn into a late success.
+async fn wait_binding_conditions<C, W>(
     client: &C,
     ctx: &RequestContext,
     plan: &DraPreBindPlan,
     options: DraOptions,
-) -> Result<(), String> {
-    let waiting: Vec<&DraClaimUpdate> = plan
-        .updates
-        .iter()
-        .filter(|u| {
-            u.set_allocation
-                .as_ref()
-                .or(u.expected_allocation.as_ref())
-                .is_some_and(has_binding_conditions)
-        })
-        .collect();
-    if waiting.is_empty() {
+    wall_clock: &W,
+) -> Result<(), String>
+where
+    C: RkClient,
+    W: Fn() -> SystemTime + Send + Sync,
+{
+    let must_wait = plan.updates.iter().any(|u| {
+        u.set_allocation
+            .as_ref()
+            .or(u.expected_allocation.as_ref())
+            .is_some_and(has_binding_conditions)
+    });
+    if !must_wait {
         return Ok(());
     }
-    let started = tokio::time::Instant::now();
-    loop {
-        let mut pending = false;
-        for u in &waiting {
-            let ns = u.claim.metadata.namespace.as_str();
-            let name = u.claim.metadata.name.as_str();
-            let read = get_claim(client, ctx, ns, name);
-            let claim = match tokio::time::timeout(options.claim_request_timeout, read).await {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) if e.is_not_found() => {
-                    return Err(format!(
-                        "ResourceClaim {ns}/{name} was deleted while waiting for binding conditions"
-                    ));
-                }
-                Ok(Err(_)) | Err(_) => {
-                    pending = true;
-                    continue;
-                }
-            };
-            // What this attempt wrote, or what Filter matched.
-            let expected = if u.set_allocation.is_some() {
-                plan.lock_log()
-                    .entries
-                    .iter()
-                    .find(|e| e.uid == u.claim.metadata.uid)
-                    .and_then(|e| e.our_api_allocation.clone())
-            } else {
-                u.expected_api_allocation.clone()
-            };
-            let same_allocation = match (claim.status.allocation.as_deref(), expected.as_ref()) {
-                (Some(cur), Some(exp)) => allocation_results_equal(cur, exp),
-                _ => false,
-            };
-            let reserved = claim
-                .status
-                .reserved_for
-                .iter()
-                .any(|r| r.uid == plan.consumer.uid);
-            if claim.metadata.uid != u.claim.metadata.uid || !same_allocation || !reserved {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(options.binding_timeout)
+        .unwrap_or_else(tokio::time::Instant::now);
+    let poll = async {
+        Box::pin(binding_conditions_pending_event(client, ctx, plan, options)).await;
+        loop {
+            if Box::pin(pod_ready_for_binding(
+                client, ctx, plan, options, wall_clock,
+            ))
+            .await?
+            {
+                return Ok::<(), String>(());
+            }
+            tokio::time::sleep(options.binding_poll_interval).await;
+        }
+    };
+    match tokio::time::timeout_at(deadline, poll).await {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "{ERR_DEVICE_BINDING_TIMEOUT}: context deadline exceeded"
+        )),
+    }
+}
+
+/// Best-effort upstream Event `BindingConditionsPending` (type `Normal`,
+/// action `Scheduling`) about the pod, reported by the pod's scheduler.
+async fn binding_conditions_pending_event<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &DraPreBindPlan,
+    options: DraOptions,
+) {
+    let mut pod = Pod::default();
+    pod.metadata.namespace.clone_from(&plan.namespace);
+    pod.metadata.name.clone_from(&plan.consumer.name);
+    pod.metadata.uid.clone_from(&plan.consumer.uid);
+    let event = pod_event(
+        &pod,
+        &plan.scheduler_name,
+        EventType::Normal,
+        REASON_BINDING_CONDITIONS_PENDING,
+        "Scheduling",
+        &format!(
+            "waiting for binding conditions for device on node {}",
+            plan.node_name
+        ),
+        crate::scheduler::event_suffix(),
+    );
+    let opts = CreateOptions::default();
+    let create = client.create_typed(ctx, &event, &opts);
+    drop(tokio::time::timeout(options.claim_request_timeout, create).await);
+}
+
+/// One pass of the binding-condition wait (upstream `isPodReadyForBinding`):
+/// reads **every** claim of the plan live and returns `Ok(true)` only when
+/// all of them may be bound on, `Ok(false)` while a device still has to
+/// report.
+///
+/// For each claim, in plan order:
+///
+/// * the read itself must succeed within `claim_request_timeout` — a
+///   failed, stalled or `404` read fails the attempt (it is never "still
+///   pending": nothing is known about the claim);
+/// * it must still be the claim Filter chose: same UID, exactly the
+///   allocation this attempt wrote or matched
+///   ([`allocation_results_equal`]) and this pod in `reservedFor`. A claim
+///   without binding conditions that was deallocated, reallocated or
+///   unreserved while another claim was waiting therefore fails the attempt
+///   instead of being bound on;
+/// * [`claim_binding_state`] at `wall_clock()`: a `True` failure condition
+///   fails the attempt with the driver's `reason` and `message`, a claim
+///   not ready `binding_timeout` after its `allocationTimestamp` fails it
+///   with `device binding timeout: claim=<name>`.
+async fn pod_ready_for_binding<C, W>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &DraPreBindPlan,
+    options: DraOptions,
+    wall_clock: &W,
+) -> Result<bool, String>
+where
+    C: RkClient,
+    W: Fn() -> SystemTime + Send + Sync,
+{
+    let mut ready = true;
+    for u in &plan.updates {
+        let ns = u.claim.metadata.namespace.as_str();
+        let name = u.claim.metadata.name.as_str();
+        let read = get_claim(client, ctx, ns, name);
+        let claim = match tokio::time::timeout(options.claim_request_timeout, read).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) if e.is_not_found() => {
                 return Err(format!(
-                    "ResourceClaim {ns}/{name} changed while waiting for binding conditions"
+                    "ResourceClaim {ns}/{name} was deleted while waiting for binding conditions"
                 ));
             }
-            let input = resource_claim_to_input(&claim);
-            let state = input
-                .allocation
-                .as_ref()
-                .map_or(DraBindingState::Ready, |a| {
-                    claim_binding_state(
-                        a,
-                        &input.device_statuses,
-                        input.allocation_timestamp_secs,
-                        Some(options.binding_clock(SystemTime::now())),
-                    )
-                });
-            match state {
-                DraBindingState::Ready => {}
-                DraBindingState::Pending => pending = true,
-                DraBindingState::Failed => {
-                    return Err(format!("ResourceClaim {ns}/{name}: device binding failed"));
-                }
-                DraBindingState::TimedOut => {
-                    return Err(format!("ResourceClaim {ns}/{name}: device binding timeout"));
-                }
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "reading ResourceClaim {ns}/{name} while waiting for binding conditions: {}",
+                    e.message()
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "reading ResourceClaim {ns}/{name} while waiting for binding conditions: \
+                     request timed out"
+                ));
+            }
+        };
+        // What this attempt wrote, or what Filter matched.
+        let expected = if u.set_allocation.is_some() {
+            plan.lock_log()
+                .entries
+                .iter()
+                .find(|e| e.uid == u.claim.metadata.uid)
+                .and_then(|e| e.our_api_allocation.clone())
+        } else {
+            u.expected_api_allocation.clone()
+        };
+        let same_allocation = match (claim.status.allocation.as_deref(), expected.as_ref()) {
+            (Some(cur), Some(exp)) => allocation_results_equal(cur, exp),
+            _ => false,
+        };
+        let reserved = claim
+            .status
+            .reserved_for
+            .iter()
+            .any(|r| r.uid == plan.consumer.uid);
+        if claim.metadata.uid != u.claim.metadata.uid || !same_allocation || !reserved {
+            return Err(format!(
+                "ResourceClaim {ns}/{name} changed while waiting for binding conditions"
+            ));
+        }
+        let input = resource_claim_to_input(&claim);
+        let state = input
+            .allocation
+            .as_ref()
+            .map_or(DraBindingState::Ready, |a| {
+                claim_binding_state(
+                    a,
+                    &input.device_statuses,
+                    input.allocation_timestamp_secs,
+                    Some(options.binding_clock(wall_clock())),
+                )
+            });
+        match state {
+            DraBindingState::Ready => {}
+            DraBindingState::Pending => ready = false,
+            DraBindingState::Failed => {
+                let (reason, message) = binding_failure(&claim).unwrap_or_default();
+                return Err(format!(
+                    "{ERR_DEVICE_BINDING_FAILED}: claim={name}, reason={reason}, \
+                     message={message:?}"
+                ));
+            }
+            DraBindingState::TimedOut => {
+                return Err(format!("{ERR_DEVICE_BINDING_TIMEOUT}: claim={name}"));
             }
         }
-        if !pending {
-            return Ok(());
-        }
-        if started.elapsed() >= options.binding_timeout {
-            return Err(
-                "timed out waiting for the binding conditions of allocated devices".to_owned(),
-            );
-        }
-        tokio::time::sleep(options.binding_poll_interval).await;
     }
+    Ok(ready)
+}
+
+/// `reason` and `message` of the `True` binding-failure condition that
+/// makes `claim` [`DraBindingState::Failed`] (the first one in upstream
+/// `isClaimReadyForBinding` order: allocation results, then their
+/// `bindingFailureConditions`).
+fn binding_failure(claim: &ResourceClaim) -> Option<(&str, &str)> {
+    let alloc = claim.status.allocation.as_deref()?;
+    for res in &alloc.devices.results {
+        if res.binding_conditions.is_empty() {
+            continue;
+        }
+        let status = claim
+            .status
+            .devices
+            .iter()
+            .find(|s| s.driver == res.driver && s.pool == res.pool && s.device == res.device)?;
+        let conditions = status.conditions.as_deref().unwrap_or(&[]);
+        for failure in &res.binding_failure_conditions {
+            if let Some(c) = conditions
+                .iter()
+                .find(|c| &c.type_ == failure && c.status == "True")
+            {
+                return Some((c.reason.as_str(), c.message.as_str()));
+            }
+        }
+        if !res.binding_conditions.iter().all(|want| {
+            conditions
+                .iter()
+                .any(|c| &c.type_ == want && c.status == "True")
+        }) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Upstream `bindingCycle` under `NominatedNodeNameForExpectation` (on by
+/// default in v1.37.3): before a PreBind that has API work to do — here: the
+/// pod has ResourceClaims — the scheduler publishes the node it is about to
+/// bind the pod to as `status.nominatedNodeName`, so that other components
+/// see the expected node while PreBind (e.g. a binding-condition wait)
+/// runs.
+///
+/// Best effort like upstream (errors are ignored), with a UID precondition
+/// only. Returns the pod as patched — `None` when nothing was written
+/// (already nominated there, or the patch failed).
+pub(crate) async fn nominate_expected_node<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pod: &Pod,
+    node: &str,
+    limit: Duration,
+) -> Option<Pod> {
+    if pod.status.nominated_node_name == node {
+        return None;
+    }
+    let mut body = Vec::with_capacity(96 + pod.metadata.uid.len() + node.len());
+    body.extend_from_slice(br#"{"metadata":{"uid":"#);
+    write_json_string(&pod.metadata.uid, &mut body);
+    body.extend_from_slice(br#"},"status":{"nominatedNodeName":"#);
+    write_json_string(node, &mut body);
+    body.extend_from_slice(b"}}");
+    patch_pod_status_once(client, ctx, pod, body, limit).await
+}
+
+/// Ends an expected-node nomination ([`nominate_expected_node`] returned
+/// `nominated`) after the bind attempt failed, like upstream
+/// `handleBindingCycleError` (`clearNominatedNode`): **one** `pods/status`
+/// patch conditional on the nominated object's `resourceVersion` clears
+/// `status.nominatedNodeName` and — with `Some(message)` — records
+/// `PodScheduled=False/SchedulerError` with that message. Returns the pod as
+/// patched.
+///
+/// When the pod changed meanwhile (or the patch failed) the nomination is
+/// still cleared (UID precondition only) and `None` is returned: the
+/// condition is then the regular failure report's to write.
+pub(crate) async fn end_expected_node<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    nominated: &Pod,
+    message: Option<&str>,
+    limit: Duration,
+) -> Option<Pod> {
+    let meta = &nominated.metadata;
+    let body = match message {
+        Some(m) => pod_status_patch_with_nomination(
+            &meta.uid,
+            &meta.resource_version,
+            REASON_SCHEDULER_ERROR,
+            m,
+            Some(""),
+            SystemTime::now(),
+        ),
+        None => clear_nominated_node_patch(&meta.uid, &meta.resource_version),
+    };
+    if let Some(p) = patch_pod_status_once(client, ctx, nominated, body, limit).await {
+        return Some(p);
+    }
+    if message.is_some() {
+        let body = clear_nominated_node_patch(&meta.uid, "");
+        drop(patch_pod_status_once(client, ctx, nominated, body, limit).await);
+    }
+    None
+}
+
+/// One strategic-merge patch of `pod`'s `status`, bounded by `limit`;
+/// `None` on any error.
+async fn patch_pod_status_once<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pod: &Pod,
+    body: Vec<u8>,
+    limit: Duration,
+) -> Option<Pod> {
+    let target = ObjectRef::namespaced(
+        PodObject::gvr(),
+        &pod.metadata.namespace,
+        &pod.metadata.name,
+    );
+    let opts = PatchOptions::default();
+    let patch = client.patch_subresource(
+        ctx,
+        &target,
+        &Subresource::Status,
+        PatchBody::strategic_merge_patch(body),
+        &opts,
+    );
+    let raw = tokio::time::timeout(limit, patch).await.ok()?.ok()?;
+    PodObject::decode(&raw.body).ok().map(|o| o.0)
 }
 
 fn write_definitely_rejected(e: &ClientError) -> bool {
@@ -2640,8 +2900,48 @@ fn device_to_input(d: &Device) -> DraDeviceInput {
         binds_to_node: d.binds_to_node == Some(true),
         binding_conditions: d.binding_conditions.clone(),
         binding_failure_conditions: d.binding_failure_conditions.clone(),
-        consumes_counters: !d.consumes_counters.is_empty(),
+        consumes_counters: d
+            .consumes_counters
+            .iter()
+            .map(|c| DraCounterConsumption {
+                counter_set: c.counter_set.clone(),
+                counters: c
+                    .counters
+                    .iter()
+                    .flatten()
+                    .map(|(name, counter)| (name.clone(), quantity_nanos(&counter.value)))
+                    .collect(),
+            })
+            .collect(),
     }
+}
+
+/// `spec.sharedCounters` of a counter slice as the kernel's counter sets.
+fn counter_sets_to_input(rs: &ResourceSlice) -> Vec<DraCounterSet> {
+    rs.spec
+        .shared_counters
+        .iter()
+        .map(|set| DraCounterSet {
+            name: set.name.clone(),
+            counters: set
+                .counters
+                .iter()
+                .flatten()
+                .map(|(name, counter)| (name.clone(), quantity_nanos(&counter.value)))
+                .collect(),
+        })
+        .collect()
+}
+
+/// `true` when a device of `rs` restricts a counter consumption to
+/// `compatibilityGroups` (`DRADeviceCompatibilityGroups`, alpha and off by
+/// default in v1.37.3: upstream then ignores the whole slice).
+fn slice_uses_compatibility_groups(rs: &ResourceSlice) -> bool {
+    rs.spec.devices.iter().any(|d| {
+        d.consumes_counters
+            .iter()
+            .any(|c| !c.compatibility_groups.is_empty())
+    })
 }
 
 fn attr_to_input(a: &DeviceAttribute) -> Option<DraAttributeValue> {

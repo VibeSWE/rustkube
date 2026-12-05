@@ -187,9 +187,13 @@ pub enum FailReason {
     /// `dynamicresources`: a `/status` write of this scheduler on the claim
     /// has an unknown outcome and is still being settled / rolled back.
     DraClaimWriteUnsettled = 24,
+    /// `dynamicresources`: a `resourceClaimTemplateName` slot of the pod is
+    /// not published in `pod.status.resourceClaimStatuses` yet (upstream
+    /// `resourceclaim.ErrClaimNotFound`).
+    DraClaimNotCreated = 25,
 }
 
-const REASON_COUNT: usize = 25;
+const REASON_COUNT: usize = 26;
 
 impl FailReason {
     /// All reasons.
@@ -219,6 +223,7 @@ impl FailReason {
         Self::DraReservedForFull,
         Self::DraClaimNotAvailable,
         Self::DraClaimWriteUnsettled,
+        Self::DraClaimNotCreated,
     ];
 
     /// Upstream status reason string.
@@ -260,6 +265,7 @@ impl FailReason {
             Self::DraClaimWriteUnsettled => {
                 "resource claim has a status write whose outcome is still being settled"
             }
+            Self::DraClaimNotCreated => "ResourceClaim not created yet",
         }
     }
 
@@ -290,7 +296,8 @@ impl FailReason {
             | Self::DraCannotAllocate
             | Self::DraReservedForFull
             | Self::DraClaimNotAvailable
-            | Self::DraClaimWriteUnsettled => Plugin::DynamicResources,
+            | Self::DraClaimWriteUnsettled
+            | Self::DraClaimNotCreated => Plugin::DynamicResources,
         }
     }
 }

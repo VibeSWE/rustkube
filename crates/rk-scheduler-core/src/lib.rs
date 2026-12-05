@@ -70,13 +70,13 @@ pub use dra::{
     AcceptAllSelectors, DELETE_PROTECTION_FINALIZER, DeviceClassInput, DeviceKey,
     DeviceSelectorEval, DraAllocError, DraAllocatedDevice, DraAllocatedDeviceStatus,
     DraAllocationMode, DraAttributeValue, DraBindingClock, DraBindingState, DraCapacity,
-    DraClaimAllocation, DraConstraintInput, DraConsumerRef, DraDeviceInput, DraDeviceTaint,
-    DraDeviceToleration, DraDeviceView, DraNodeSelection, DraNodeSolution, DraPodAllocationPlan,
-    DraPodPreFilter, DraRequestInput, DraRequestMode, DraRequestPolicy, DraScratch, DraState,
-    DraSubRequestInput, DraUsage, DraValidRange, FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE,
-    MAX_ALLOCATION_RESULTS, NANO, PodDraClaimRef, PoolKey, RESOURCE_CLAIM_MAX_RESERVED_FOR,
-    ResourceClaimInput, ResourceSliceInput, claim_binding_state, is_lowercase_uuid,
-    lookup_device_attribute, share_uuid,
+    DraClaimAllocation, DraConstraintInput, DraConsumerRef, DraCounterConsumption, DraCounterSet,
+    DraDeviceInput, DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraNodeSelection,
+    DraNodeSolution, DraPodAllocationPlan, DraPodPreFilter, DraRequestInput, DraRequestMode,
+    DraRequestPolicy, DraScratch, DraState, DraSubRequestInput, DraUsage, DraValidRange,
+    FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE, MAX_ALLOCATION_RESULTS, NANO, PodDraClaimRef, PoolKey,
+    RESOURCE_CLAIM_MAX_RESERVED_FOR, ResourceClaimInput, ResourceSliceInput, claim_binding_state,
+    is_lowercase_uuid, lookup_device_attribute, share_uuid,
 };
 pub use error::{Error, ErrorKind};
 pub use extension::{ExtVerdict, NoExtension, NodeExtension};

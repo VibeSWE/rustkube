@@ -2339,10 +2339,10 @@ mod dra_tests {
     use super::*;
     use rk_scheduler_core::{
         AcceptAllSelectors, DeviceClassInput, DraAllocationMode, DraAttributeValue,
-        DraConstraintInput, DraConsumerRef, DraDeviceInput, DraDeviceTaint, DraDeviceToleration,
-        DraNodeSelection, DraRequestInput, DraRequestMode, DraState, DraSubRequestInput,
-        ExtVerdict, NodeExtension, NodeId, PodDraClaimRef, PreemptionOutcome,
-        RESOURCE_CLAIM_MAX_RESERVED_FOR, ResourceClaimInput, ResourceSliceInput,
+        DraConstraintInput, DraConsumerRef, DraCounterConsumption, DraCounterSet, DraDeviceInput,
+        DraDeviceTaint, DraDeviceToleration, DraNodeSelection, DraRequestInput, DraRequestMode,
+        DraState, DraSubRequestInput, ExtVerdict, NodeExtension, NodeId, PodDraClaimRef,
+        PreemptionOutcome, RESOURCE_CLAIM_MAX_RESERVED_FOR, ResourceClaimInput, ResourceSliceInput,
         select_preemption_candidate_with,
     };
     use rk_scheduler_core::{DraCapacity, DraPodAllocationPlan, DraPodPreFilter, NANO};
@@ -3526,8 +3526,9 @@ mod dra_tests {
         assert_eq!(res_lim[0].tolerations.len(), 1);
         assert_eq!(res_lim[0].tolerations[0].toleration_seconds, Some(30));
 
-        // 4. Unsupported `bindingConditions` devices are never allocated; CEL eval errors
-        //    are propagated as `DraAllocError::Eval` (never coerced to false).
+        // 4. A device with `bindingConditions` is allocated like any other (R5: its
+        //    conditions are carried into the result for PreBind to wait on); CEL eval
+        //    errors are propagated as `DraAllocError::Eval` (never coerced to false).
         let mut bc_dev = gpu_dev("bc-gpu", "A100", 40, "nv0");
         bc_dev.binding_conditions = vec!["FabricReady".to_owned()];
         dra.upsert_resource_slice(ResourceSliceInput {
@@ -3556,11 +3557,10 @@ mod dra_tests {
                 }],
             )
             .unwrap();
-        assert_eq!(
-            alloc(&dra, &snap, n1, &pf_bc),
-            Err(FailReason::DraCannotAllocate),
-            "device with unsupported bindingConditions must never be allocated"
-        );
+        let plan_bc = alloc(&dra, &snap, n1, &pf_bc).unwrap();
+        let res_bc = &plan_bc.new_allocations[0].1.results[0];
+        assert_eq!(res_bc.device, "bc-gpu");
+        assert_eq!(res_bc.binding_conditions, ["FabricReady"]);
 
         // Selector error propagation:
         dra.upsert_resource_slice(ResourceSliceInput {
@@ -3941,8 +3941,10 @@ mod dra_tests {
         }
 
         // ------------------------------------------------------------------
-        // P1-9: Devices declaring `consumes_counters` are excluded so shared
-        // pool counters can never be over-allocated.
+        // P1-9: shared pool counters can never be over-allocated. Devices
+        // consuming a counter set that no slice of their pool declares make
+        // the pool invalid (R5: counter accounting itself is covered by
+        // `dra_r5_12_shared_counters_*`).
         // ------------------------------------------------------------------
         {
             let snap = snap_with(&[node("n1")]);
@@ -3962,12 +3964,12 @@ mod dra_tests {
                 devices: vec![
                     DraDeviceInput {
                         name: "part-0".to_owned(),
-                        consumes_counters: true,
+                        consumes_counters: vec![consumes("undeclared", "slots", 1)],
                         ..DraDeviceInput::default()
                     },
                     DraDeviceInput {
                         name: "part-1".to_owned(),
-                        consumes_counters: true,
+                        consumes_counters: vec![consumes("undeclared", "slots", 1)],
                         ..DraDeviceInput::default()
                     },
                 ],
@@ -3993,9 +3995,429 @@ mod dra_tests {
             assert_eq!(
                 alloc(&dra, &snap, n1, &pf),
                 Err(FailReason::DraCannotAllocate),
-                "devices with consumesCounters must be excluded"
+                "devices consuming an undeclared counter set must not be allocated"
             );
         }
+    }
+
+    fn consumes(set: &str, counter: &str, units: i128) -> DraCounterConsumption {
+        DraCounterConsumption {
+            counter_set: set.to_owned(),
+            counters: vec![(counter.to_owned(), units * NANO)],
+        }
+    }
+
+    fn slice_in_pool(
+        name: &str,
+        pool: &str,
+        slices_in_pool: i64,
+        devices: Vec<DraDeviceInput>,
+    ) -> ResourceSliceInput {
+        ResourceSliceInput {
+            name: name.to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: pool.to_owned(),
+            pool_generation: 1,
+            resource_slice_count: slices_in_pool,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices,
+        }
+    }
+
+    fn count_claim(name: &str, count: u64) -> ResourceClaimInput {
+        ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: name.to_owned(),
+            uid: format!("uid-{name}"),
+            resource_version: "1".to_owned(),
+            requests: vec![exact_req("r1", "gpu", DraAllocationMode::ExactCount(count))],
+            ..ResourceClaimInput::default()
+        }
+    }
+
+    fn claim_ref(name: &str) -> [PodDraClaimRef; 1] {
+        [PodDraClaimRef {
+            pod_claim_name: "gpu".to_owned(),
+            claim_key: format!("ns/{name}"),
+            from_template: false,
+        }]
+    }
+
+    fn pod_consumer(uid: &str) -> DraConsumerRef {
+        DraConsumerRef {
+            api_group: String::new(),
+            resource: "pods".to_owned(),
+            name: uid.to_owned(),
+            uid: uid.to_owned(),
+        }
+    }
+
+    /// Devices the next allocation of claim `name` for `pod` gets on `n1`.
+    fn devices_for(
+        dra: &DraState,
+        snap: &ClusterSnapshot,
+        pod: &str,
+        name: &str,
+    ) -> Result<Vec<String>, FailReason> {
+        let n1 = snap.node_id("n1").unwrap();
+        let pf = dra.prefilter_pod(pod, &claim_ref(name))?;
+        let plan = alloc(dra, snap, n1, &pf)?;
+        Ok(plan
+            .new_allocations
+            .iter()
+            .flat_map(|(_, a)| a.results.iter().map(|r| r.device.clone()))
+            .collect())
+    }
+
+    /// Allocates claim `name` for `pod` on `n1` and reserves it in memory.
+    fn take(dra: &mut DraState, snap: &ClusterSnapshot, pod: &str, name: &str) -> Vec<String> {
+        let n1 = snap.node_id("n1").unwrap();
+        let pf = dra.prefilter_pod(pod, &claim_ref(name)).unwrap();
+        let plan = alloc(dra, snap, n1, &pf).unwrap();
+        dra.reserve(pod, 1, &pod_consumer(pod), &plan).unwrap();
+        plan.new_allocations
+            .iter()
+            .flat_map(|(_, a)| a.results.iter().map(|r| r.device.clone()))
+            .collect()
+    }
+
+    fn gpu_state() -> (ClusterSnapshot, DraState) {
+        let snap = snap_with(&[node("n1")]);
+        let mut dra = DraState::new();
+        dra.upsert_device_class(DeviceClassInput {
+            name: "gpu".to_owned(),
+            cel_selectors: Vec::new(),
+        });
+        (snap, dra)
+    }
+
+    /// R5 finding 12 (binding conditions). Invariant (upstream v1.37.3,
+    /// `DRADeviceBindingConditions` on by default): a device with
+    /// `bindingConditions` is allocatable like any other — its conditions
+    /// are copied into the allocation result so that PreBind waits for them
+    /// — and pools holding such a device are only drawn on after the pools
+    /// that do not make the pod wait (`GatherPools` order).
+    #[test]
+    fn dra_r5_12_binding_condition_devices_are_allocated_and_tried_last() {
+        let fpga = |name: &str| DraDeviceInput {
+            name: name.to_owned(),
+            binding_conditions: vec!["FabricReady".to_owned()],
+            binding_failure_conditions: vec!["FabricFailed".to_owned()],
+            ..DraDeviceInput::default()
+        };
+
+        // The only device of the node has binding conditions: an initially
+        // unallocated claim gets it, conditions included.
+        let (snap, mut dra) = gpu_state();
+        let n1 = snap.node_id("n1").unwrap();
+        dra.upsert_resource_slice(slice_in_pool("s-fpga", "a-fpga", 1, vec![fpga("f0")]));
+        dra.upsert_resource_claim(count_claim("c1", 1));
+        dra.upsert_resource_claim(count_claim("c2", 1));
+        let pf = dra.prefilter_pod("pod-1", &claim_ref("c1")).unwrap();
+        let plan = alloc(&dra, &snap, n1, &pf).expect("a binding-condition device is allocatable");
+        let res = &plan.new_allocations[0].1.results[0];
+        assert_eq!(res.device, "f0");
+        assert_eq!(res.binding_conditions, ["FabricReady"]);
+        assert_eq!(res.binding_failure_conditions, ["FabricFailed"]);
+        // It is exclusive like any other device.
+        dra.reserve("pod-1", 1, &pod_consumer("pod-1"), &plan)
+            .unwrap();
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-2", "c2"),
+            Err(FailReason::DraCannotAllocate)
+        );
+
+        // With a pool that needs no wait on the same node, that pool goes
+        // first although it sorts after the binding-condition pool; the
+        // binding-condition device is used once nothing else is left.
+        let (snap, mut dra) = gpu_state();
+        dra.upsert_resource_slice(slice_in_pool("s-fpga", "a-fpga", 1, vec![fpga("f0")]));
+        dra.upsert_resource_slice(slice_in_pool(
+            "s-plain",
+            "z-plain",
+            1,
+            vec![DraDeviceInput {
+                name: "p0".to_owned(),
+                ..DraDeviceInput::default()
+            }],
+        ));
+        for c in ["c1", "c2", "c3"] {
+            dra.upsert_resource_claim(count_claim(c, 1));
+        }
+        dra.upsert_resource_claim(count_claim("c-both", 2));
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-b", "c-both").unwrap(),
+            ["p0", "f0"],
+            "pools with binding conditions are tried last"
+        );
+        assert_eq!(take(&mut dra, &snap, "pod-1", "c1"), ["p0"]);
+        assert_eq!(take(&mut dra, &snap, "pod-2", "c2"), ["f0"]);
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-3", "c3"),
+            Err(FailReason::DraCannotAllocate)
+        );
+    }
+
+    /// R5 finding 12 (shared counters). Invariant (upstream v1.37.3
+    /// `checkAvailableCounters`, `DRAPartitionableDevices` on by default):
+    /// the `consumesCounters` of the devices allocated from a pool —
+    /// persisted, assumed, or picked for the claim being allocated — never
+    /// exceed any counter of the pool's `sharedCounters`.
+    ///
+    /// One board with `memory = 8`: two partitions of `4` each fit, a third
+    /// one or the whole board (`8`) does not.
+    #[test]
+    fn dra_r5_12_shared_counters_bound_allocation_across_and_within_claims() {
+        use rk_scheduler_core::{DraAllocatedDevice, DraClaimAllocation};
+
+        let part = |name: &str, units: i128| DraDeviceInput {
+            name: name.to_owned(),
+            consumes_counters: vec![consumes("board", "memory", units)],
+            ..DraDeviceInput::default()
+        };
+        let board = || {
+            let (snap, mut dra) = gpu_state();
+            // A pool of two slices: its counter sets and its devices.
+            dra.upsert_counter_slice(
+                slice_in_pool("s-counters", "n1", 2, Vec::new()),
+                vec![DraCounterSet {
+                    name: "board".to_owned(),
+                    counters: vec![("memory".to_owned(), 8 * NANO)],
+                }],
+            );
+            dra.upsert_resource_slice(slice_in_pool(
+                "s-devices",
+                "n1",
+                2,
+                vec![
+                    part("a-part", 4),
+                    part("b-whole", 8),
+                    part("c-part", 4),
+                    part("d-part", 4),
+                ],
+            ));
+            for c in ["c1", "c2", "c3"] {
+                dra.upsert_resource_claim(count_claim(c, 1));
+            }
+            dra.upsert_resource_claim(count_claim("c-two", 2));
+            dra.upsert_resource_claim(count_claim("c-three", 3));
+            (snap, dra)
+        };
+
+        // An initially unallocated claim gets a counter-backed device.
+        let (snap, mut dra) = board();
+        assert_eq!(take(&mut dra, &snap, "pod-1", "c1"), ["a-part"]);
+        // Across claims: 4 of 8 are left — the whole board no longer fits,
+        // the next partition does, and then the counter is exhausted.
+        assert_eq!(take(&mut dra, &snap, "pod-2", "c2"), ["c-part"]);
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-3", "c3"),
+            Err(FailReason::DraCannotAllocate),
+            "a third partition would over-allocate the board"
+        );
+        // Releasing one reservation returns its share of the counter.
+        assert!(dra.unreserve("pod-2", 1));
+        assert_eq!(devices_for(&dra, &snap, "pod-3", "c3").unwrap(), ["c-part"]);
+
+        // Within one claim: the search skips the device that would exceed
+        // the counter (`b-whole` after `a-part`) and backs out of it ...
+        let (snap, dra) = board();
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-1", "c-two").unwrap(),
+            ["a-part", "c-part"]
+        );
+        // ... and no three devices of this board fit together.
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-1", "c-three"),
+            Err(FailReason::DraCannotAllocate),
+            "three devices would need 12 of 8"
+        );
+
+        // A persisted allocation (another scheduler, or before a restart)
+        // charges its device's counters too: the whole board is taken.
+        let (snap, mut dra) = board();
+        let mut taken = count_claim("c-taken", 1);
+        taken.allocation = Some(DraClaimAllocation {
+            results: vec![DraAllocatedDevice {
+                request: "r1".to_owned(),
+                driver: "gpu.example.com".to_owned(),
+                pool: "n1".to_owned(),
+                device: "b-whole".to_owned(),
+                ..DraAllocatedDevice::default()
+            }],
+            node_selector: None,
+        });
+        dra.upsert_resource_claim(taken);
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-1", "c1"),
+            Err(FailReason::DraCannotAllocate),
+            "the allocated whole board leaves nothing for a partition"
+        );
+        // The reservation guard agrees with the search: a plan computed
+        // before another allocation used up the counter is refused, even
+        // though its own device is still free.
+        let (snap, mut dra) = board();
+        assert_eq!(take(&mut dra, &snap, "pod-1", "c1"), ["a-part"]);
+        let n1 = snap.node_id("n1").unwrap();
+        let pf = dra.prefilter_pod("pod-2", &claim_ref("c2")).unwrap();
+        let stale_plan = alloc(&dra, &snap, n1, &pf).unwrap();
+        assert_eq!(stale_plan.new_allocations[0].1.results[0].device, "c-part");
+        let mut elsewhere = count_claim("c-elsewhere", 1);
+        elsewhere.allocation = Some(DraClaimAllocation {
+            results: vec![DraAllocatedDevice {
+                request: "r1".to_owned(),
+                driver: "gpu.example.com".to_owned(),
+                pool: "n1".to_owned(),
+                device: "d-part".to_owned(),
+                ..DraAllocatedDevice::default()
+            }],
+            node_selector: None,
+        });
+        dra.upsert_resource_claim(elsewhere);
+        assert!(
+            dra.reserve("pod-2", 1, &pod_consumer("pod-2"), &stale_plan)
+                .is_err(),
+            "c-part is free, but a-part + d-part already hold all 8 of the board"
+        );
+    }
+
+    /// R5 finding 12 (shared counters, invalid pools). Invariant (upstream
+    /// `buildPool`): a pool whose counter sets are ambiguous (the same set
+    /// declared twice) or whose devices consume a counter the pool does not
+    /// declare is invalid — nothing is allocated from it, not even its
+    /// devices that consume no counter.
+    #[test]
+    fn dra_r5_12_invalid_counter_pools_are_never_allocated_from() {
+        let set = |units: i128| DraCounterSet {
+            name: "board".to_owned(),
+            counters: vec![("memory".to_owned(), units * NANO)],
+        };
+        let devices = |counter: &str| {
+            vec![
+                DraDeviceInput {
+                    name: "a-part".to_owned(),
+                    consumes_counters: vec![consumes("board", counter, 4)],
+                    ..DraDeviceInput::default()
+                },
+                DraDeviceInput {
+                    name: "b-plain".to_owned(),
+                    ..DraDeviceInput::default()
+                },
+            ]
+        };
+
+        // Valid: counter slice + device slice.
+        let (snap, mut dra) = gpu_state();
+        dra.upsert_resource_claim(count_claim("c1", 2));
+        dra.upsert_counter_slice(
+            slice_in_pool("s-counters", "n1", 2, Vec::new()),
+            vec![set(8)],
+        );
+        dra.upsert_resource_slice(slice_in_pool("s-devices", "n1", 2, devices("memory")));
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-1", "c1").unwrap(),
+            ["a-part", "b-plain"]
+        );
+
+        // A device consuming a counter the set does not have.
+        dra.upsert_resource_slice(slice_in_pool("s-devices", "n1", 2, devices("cores")));
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-1", "c1"),
+            Err(FailReason::DraCannotAllocate)
+        );
+        dra.upsert_resource_slice(slice_in_pool("s-devices", "n1", 2, devices("memory")));
+        assert!(devices_for(&dra, &snap, "pod-1", "c1").is_ok());
+
+        // The same counter set declared by two slices of the pool.
+        dra.upsert_resource_slice(slice_in_pool("s-devices", "n1", 3, devices("memory")));
+        dra.upsert_counter_slice(
+            slice_in_pool("s-counters", "n1", 3, Vec::new()),
+            vec![set(8)],
+        );
+        dra.upsert_counter_slice(
+            slice_in_pool("s-counters-2", "n1", 3, Vec::new()),
+            vec![set(16)],
+        );
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-1", "c1"),
+            Err(FailReason::DraCannotAllocate)
+        );
+
+        // Removing the counter slices leaves the device slice's consumption
+        // undeclared (and the pool incomplete): still nothing.
+        assert!(dra.remove_resource_slice("s-counters-2"));
+        assert!(dra.remove_resource_slice("s-counters"));
+        assert_eq!(
+            devices_for(&dra, &snap, "pod-1", "c1"),
+            Err(FailReason::DraCannotAllocate)
+        );
+    }
+
+    /// R5 finding 11 (clock). Invariant (upstream `isClaimTimeout`:
+    /// `allocationTimestamp.Add(bindingTimeout).Before(time.Now())`): the
+    /// binding timeout is judged on the full precision of the wall clock
+    /// and of the timeout — neither is truncated to whole seconds.
+    #[test]
+    fn dra_r5_11_binding_clock_keeps_sub_second_precision() {
+        use core::time::Duration;
+        use rk_scheduler_core::{
+            DraAllocatedDevice, DraBindingClock, DraBindingState, DraClaimAllocation,
+            claim_binding_state,
+        };
+
+        let alloc = DraClaimAllocation {
+            results: vec![DraAllocatedDevice {
+                request: "r1".to_owned(),
+                driver: "fpga.example.com".to_owned(),
+                pool: "n1".to_owned(),
+                device: "f0".to_owned(),
+                binding_conditions: vec!["FabricReady".to_owned()],
+                ..DraAllocatedDevice::default()
+            }],
+            node_selector: None,
+        };
+        // Allocated at t = 100 s; no device status yet.
+        let state = |now: Duration, timeout: Duration| {
+            claim_binding_state(
+                &alloc,
+                &[],
+                Some(100),
+                Some(DraBindingClock::at(now, timeout)),
+            )
+        };
+        let secs = Duration::from_secs;
+        let t = |s: u64, nanos: u32| Duration::new(s, nanos);
+
+        // 600 s timeout: expired strictly after 700 s.
+        assert_eq!(state(t(700, 0), secs(600)), DraBindingState::Pending);
+        assert_eq!(state(t(700, 1), secs(600)), DraBindingState::TimedOut);
+        assert_eq!(
+            state(t(700, 500_000_000), secs(600)),
+            DraBindingState::TimedOut
+        );
+        assert_eq!(
+            state(t(699, 999_999_999), secs(600)),
+            DraBindingState::Pending
+        );
+        // A sub-second timeout is honoured too (100 + 600.5 = 700.5).
+        let timeout = Duration::from_millis(600_500);
+        assert_eq!(
+            state(t(700, 400_000_000), timeout),
+            DraBindingState::Pending
+        );
+        assert_eq!(
+            state(t(700, 500_000_000), timeout),
+            DraBindingState::Pending
+        );
+        assert_eq!(
+            state(t(700, 500_000_001), timeout),
+            DraBindingState::TimedOut
+        );
+        // A timeout longer than the time elapsed since the epoch.
+        assert_eq!(state(t(50, 0), secs(600)), DraBindingState::Pending);
+        // The whole-second fields keep their meaning.
+        let c = DraBindingClock::at(t(1_700, 0), secs(600));
+        assert_eq!((c.now_secs, c.timeout_secs), (1_700, 600));
     }
 
     /// R3 P1-3 / R4 P0-1, P0-2: a reservation whose `/status` write is
