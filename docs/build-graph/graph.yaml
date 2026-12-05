@@ -1376,7 +1376,7 @@
   title: First pod running on RustKube alone
   phase: 1
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rustkube-server-single
   - rk-cni
@@ -1529,7 +1529,7 @@
   title: kubectl apply --server-side and diff --server-side
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   - rk-ssa-apply
