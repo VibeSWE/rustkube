@@ -169,7 +169,7 @@ jobs:
 
   # Phase-1 Milestone — kubectl-core-green (12 groups x kubectl v1.36/v1.37/v1.38 + K3s golden diff)
   kubectl-core-green:
-    name: Phase-1 kubectl-core-green (12 groups x 3 minors)
+    name: kubectl-core-green
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -199,5 +199,18 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
 
-      - name: Run Phase-1 kubectl-core-green matrix + K3s golden diff
-        run: SKEW_HARNESS_CACHE="${HOME}/.cache/rustkube/kubectl-skew-harness" ./tools/kubectl-core-green/run.sh --json-report "${RUNNER_TEMP}/kubectl-core-green-report.json"
+      - name: Run Phase-1 kubectl-core-green matrix + K3s golden diff (strict milestone mode)
+        run: |
+          set -euo pipefail
+          report="${RUNNER_TEMP}/kubectl-core-green-report.json"
+          SKEW_HARNESS_CACHE="${HOME}/.cache/rustkube/kubectl-skew-harness" \
+            ./tools/kubectl-core-green/run.sh --require-milestone --json-report "${report}"
+          python3 - "${report}" <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1], encoding="utf-8"))
+          if doc.get("scope") != "milestone" or doc.get("milestone_complete") is not True or doc.get("overall") != "PASS":
+              raise SystemExit(
+                  f"ERROR: expected strict milestone PASS, got scope={doc.get('scope')!r} "
+                  f"milestone_complete={doc.get('milestone_complete')!r} overall={doc.get('overall')!r}"
+              )
+          PY

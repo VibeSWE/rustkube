@@ -9,10 +9,11 @@
 #      `tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster`.
 #
 # Environment knobs:
-#   RK_HARNESS_PROFILE=debug|release   Cargo profile for `client_go_harness` (default: debug)
-#   RK_APISERVER_HARNESS_BIN=<path>    Use a pre-built harness binary instead of running cargo
-#   KUBECTL_SLOTS=1.36,1.37,1.38       Subset of pinned kubectl minors (default: all pinned)
-#   SKEW_HARNESS_CACHE=<dir>           Pinned binary cache directory
+#   RK_HARNESS_PROFILE=debug|release      Cargo profile for `client_go_harness` (default: debug)
+#   RK_APISERVER_HARNESS_BIN=<path>       Use a pre-built harness binary instead of running cargo
+#   RK_CORE_GREEN_GROUP_TIMEOUT_S=<secs>  Per-group execution timeout in seconds (default: 300)
+#   SKEW_HARNESS_CACHE=<dir>              Pinned binary cache directory
+#   (Note: inherited KUBECTL_SLOTS is ignored; pass `--kubectl 1.36,...` for scoped runs.)
 #
 # Usage:
 #   tools/kubectl-core-green/run.sh [run_core_green.py options...]
