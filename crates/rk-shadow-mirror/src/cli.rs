@@ -1,0 +1,296 @@
+//! Hand-rolled CLI argument parser for the `rk-shadow-mirror` binary
+//! (zero external CLI crate dependencies).
+
+use core::time::Duration;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use crate::discovery::DiscoveryFilter;
+use crate::engine::{DEFAULT_MAX_CONCURRENCY, MirrorConfig};
+use crate::error::MirrorError;
+
+/// Help text printed for `-h` / `--help`.
+pub const USAGE: &str = "\
+Usage: rk-shadow-mirror [verify] [options]
+
+One-way K3s-to-RustKube shadow mirror. Source cluster is accessed strictly via
+read-only HTTP GET discovery, list, and watch requests.
+
+Options:
+  --source-kubeconfig <path>       Path to source K3s/Kubernetes kubeconfig (required)
+  --target-kubeconfig <path>       Path to target RustKube kubeconfig (required)
+  --source-context <name>          Optional kubeconfig context name for source
+  --target-context <name>          Optional kubeconfig context name for target
+  --once                           Run one phased mirror pass and exit 0
+  --verify                         Run read-only equality check (exit 0 equal, 1 drift)
+  --json                           Emit JSON report for --verify / --once
+  --exclude-gvr <pattern>          Exclude group, group/version, or GVR (repeatable)
+  --include-gvr <pattern>          Include group, group/version, or GVR (overrides defaults)
+  --status-addr <ip:port>          Optional HTTP bind address for /healthz, /readyz, /metrics
+  --max-concurrency <N>            Max concurrent GVR sync workers (default: 16)
+  --reconcile-interval-secs <N>    Periodic full relist + prune seconds (default: 300, 0=off)
+  -h, --help                       Show this help
+";
+
+/// Execution mode selected via CLI flags or subcommand.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RunMode {
+    /// Continuous phased bootstrap + live watch mirroring until SIGINT/SIGTERM.
+    Continuous,
+    /// Single phased mirror pass then exit.
+    Once,
+    /// Read-only equality verification across all mirrored GVRs.
+    Verify,
+}
+
+/// Parsed CLI options for `rk-shadow-mirror`.
+#[derive(Clone, Debug)]
+pub struct CliOptions {
+    /// Selected execution mode.
+    pub mode: RunMode,
+    /// Path to source kubeconfig YAML file.
+    pub source_kubeconfig: PathBuf,
+    /// Path to target kubeconfig YAML file.
+    pub target_kubeconfig: PathBuf,
+    /// Optional kubeconfig context override for source.
+    pub source_context: Option<String>,
+    /// Optional kubeconfig context override for target.
+    pub target_context: Option<String>,
+    /// Emit JSON output for `--verify` / `--once`.
+    pub json_output: bool,
+    /// Constructed engine configuration.
+    pub mirror_config: MirrorConfig,
+}
+
+#[derive(Default)]
+struct ParseBuilder {
+    mode: Option<RunMode>,
+    source_kubeconfig: Option<PathBuf>,
+    target_kubeconfig: Option<PathBuf>,
+    source_context: Option<String>,
+    target_context: Option<String>,
+    json_output: bool,
+    filter: DiscoveryFilter,
+    max_concurrency: usize,
+    reconcile_interval: Option<Duration>,
+    status_addr: Option<SocketAddr>,
+}
+
+/// Parses CLI arguments (excluding `argv[0]`). Returns `Ok(None)` for `--help`.
+pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, MirrorError> {
+    let mut b = ParseBuilder {
+        max_concurrency: DEFAULT_MAX_CONCURRENCY,
+        reconcile_interval: MirrorConfig::default().reconcile_interval,
+        ..ParseBuilder::default()
+    };
+
+    let mut idx = 0usize;
+    if let Some(first) = args.first() {
+        match first.as_str() {
+            "verify" => {
+                b.mode = Some(RunMode::Verify);
+                idx = 1;
+            }
+            "mirror" | "run" => {
+                idx = 1;
+            }
+            "-h" | "--help" | "help" => return Ok(None),
+            _ => {}
+        }
+    }
+
+    while idx < args.len() {
+        let Some(raw) = args.get(idx) else {
+            break;
+        };
+        if !apply_flag(args, &mut idx, raw, &mut b)? {
+            return Ok(None);
+        }
+    }
+
+    let source_kubeconfig = b
+        .source_kubeconfig
+        .ok_or_else(|| MirrorError::config("missing required --source-kubeconfig <path>"))?;
+    let target_kubeconfig = b
+        .target_kubeconfig
+        .ok_or_else(|| MirrorError::config("missing required --target-kubeconfig <path>"))?;
+
+    Ok(Some(CliOptions {
+        mode: b.mode.unwrap_or(RunMode::Continuous),
+        source_kubeconfig,
+        target_kubeconfig,
+        source_context: b.source_context,
+        target_context: b.target_context,
+        json_output: b.json_output,
+        mirror_config: MirrorConfig {
+            filter: b.filter,
+            max_concurrency: b.max_concurrency,
+            reconcile_interval: b.reconcile_interval,
+            status_addr: b.status_addr,
+            ..MirrorConfig::default()
+        },
+    }))
+}
+
+fn apply_flag(
+    args: &[String],
+    idx: &mut usize,
+    raw: &str,
+    b: &mut ParseBuilder,
+) -> Result<bool, MirrorError> {
+    let (flag, inline) = split_flag(raw);
+    match flag {
+        "-h" | "--help" => return Ok(false),
+        "--once" => {
+            if b.mode == Some(RunMode::Verify) {
+                return Err(MirrorError::config(
+                    "--once and --verify are mutually exclusive",
+                ));
+            }
+            b.mode = Some(RunMode::Once);
+            *idx += 1;
+        }
+        "--verify" => {
+            if b.mode == Some(RunMode::Once) {
+                return Err(MirrorError::config(
+                    "--once and --verify are mutually exclusive",
+                ));
+            }
+            b.mode = Some(RunMode::Verify);
+            *idx += 1;
+        }
+        "--json" => {
+            b.json_output = true;
+            *idx += 1;
+        }
+        "--source-kubeconfig" => {
+            b.source_kubeconfig = Some(PathBuf::from(take_value(args, idx, inline, flag)?));
+        }
+        "--target-kubeconfig" => {
+            b.target_kubeconfig = Some(PathBuf::from(take_value(args, idx, inline, flag)?));
+        }
+        "--source-context" => {
+            b.source_context = Some(take_value(args, idx, inline, flag)?);
+        }
+        "--target-context" => {
+            b.target_context = Some(take_value(args, idx, inline, flag)?);
+        }
+        "--exclude-gvr" => b.filter.exclude(take_value(args, idx, inline, flag)?),
+        "--include-gvr" => b.filter.include(take_value(args, idx, inline, flag)?),
+        "--status-addr" => {
+            let val = take_value(args, idx, inline, flag)?;
+            let parsed: SocketAddr = val
+                .parse()
+                .map_err(|e| MirrorError::config(format!("invalid --status-addr {val:?}: {e}")))?;
+            b.status_addr = Some(parsed);
+        }
+        "--max-concurrency" => {
+            let val = take_value(args, idx, inline, flag)?;
+            let n: usize = val.parse().map_err(|e| {
+                MirrorError::config(format!("invalid --max-concurrency {val:?}: {e}"))
+            })?;
+            if n == 0 {
+                return Err(MirrorError::config("--max-concurrency must be >= 1"));
+            }
+            b.max_concurrency = n;
+        }
+        "--reconcile-interval-secs" => {
+            let val = take_value(args, idx, inline, flag)?;
+            let secs: u64 = val.parse().map_err(|e| {
+                MirrorError::config(format!("invalid --reconcile-interval-secs {val:?}: {e}"))
+            })?;
+            b.reconcile_interval = (secs > 0).then(|| Duration::from_secs(secs));
+        }
+        other => return Err(MirrorError::config(format!("unknown flag {other:?}"))),
+    }
+    Ok(true)
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
+    }
+}
+
+fn take_value(
+    args: &[String],
+    idx: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<String, MirrorError> {
+    if let Some(v) = inline {
+        *idx += 1;
+        return Ok(v.to_owned());
+    }
+    let next_idx = idx.saturating_add(1);
+    let val = args
+        .get(next_idx)
+        .ok_or_else(|| MirrorError::config(format!("{flag} requires a value")))?;
+    *idx = next_idx + 1;
+    Ok(val.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use rk_client_api::GroupVersionResource;
+
+    use crate::cli::{RunMode, parse_args};
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_verify_and_filters() {
+        let parsed = parse_args(&s(&[
+            "verify",
+            "--source-kubeconfig=/tmp/src.yaml",
+            "--target-kubeconfig",
+            "/tmp/tgt.yaml",
+            "--source-context",
+            "k3s",
+            "--exclude-gvr",
+            "v1/secrets",
+            "--include-gvr",
+            "events.k8s.io",
+            "--max-concurrency=8",
+            "--reconcile-interval-secs=0",
+            "--json",
+        ]))
+        .expect("parse ok")
+        .expect("not help");
+
+        assert_eq!(parsed.mode, RunMode::Verify);
+        assert_eq!(parsed.source_context.as_deref(), Some("k3s"));
+        assert!(parsed.json_output);
+        assert_eq!(parsed.mirror_config.max_concurrency, 8);
+        assert_eq!(parsed.mirror_config.reconcile_interval, None);
+        assert!(
+            parsed
+                .mirror_config
+                .filter
+                .is_excluded(&GroupVersionResource::core_v1("secrets"))
+        );
+        assert!(
+            !parsed
+                .mirror_config
+                .filter
+                .is_excluded(&GroupVersionResource::new("events.k8s.io", "v1", "events"))
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_once_and_verify() {
+        let err = parse_args(&s(&[
+            "--source-kubeconfig",
+            "/tmp/src.yaml",
+            "--target-kubeconfig",
+            "/tmp/tgt.yaml",
+            "--once",
+            "--verify",
+        ]))
+        .expect_err("mutually exclusive");
+        assert!(err.message().contains("mutually exclusive"));
+    }
+}

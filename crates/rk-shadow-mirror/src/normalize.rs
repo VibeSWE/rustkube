@@ -1,0 +1,594 @@
+//! Object identity extraction, target-replay payload normalization, and
+//! canonical equality/diffing between source and target Kubernetes JSON objects.
+
+use std::collections::BTreeSet;
+
+use rk_client_api::{GroupVersionResource, ObjectRef};
+use rk_informer::ObjectKey;
+use serde_json::{Map, Value};
+
+use crate::discovery::DiscoveredResource;
+use crate::error::MirrorError;
+
+/// Metadata keys always generated/managed by the target API server and stripped
+/// when preparing replay payloads or performing semantic equality verification.
+const SERVER_MANAGED_META_KEYS: &[&str] = &[
+    "uid",
+    "resourceVersion",
+    "generation",
+    "creationTimestamp",
+    "managedFields",
+    "selfLink",
+];
+
+/// Deletion-lifecycle metadata keys stripped from replay create/update payloads.
+const DELETION_META_KEYS: &[&str] = &["deletionTimestamp", "deletionGracePeriodSeconds"];
+
+/// Extracted identity and metadata fields from a raw Kubernetes JSON object.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectIdentity {
+    /// Object `metadata.name`.
+    pub name: String,
+    /// Object `metadata.namespace` (`None` for cluster-scoped objects).
+    pub namespace: Option<String>,
+    /// Object `metadata.resourceVersion` (`""` if absent).
+    pub resource_version: String,
+    /// Whether `metadata.deletionTimestamp` is set.
+    pub is_deleting: bool,
+    /// Whether `metadata.finalizers` is non-empty.
+    pub has_finalizers: bool,
+}
+
+impl ObjectIdentity {
+    /// Builds an [`ObjectKey`] for set/map indexing.
+    #[must_use]
+    pub fn key(&self) -> ObjectKey {
+        match self.namespace.as_deref() {
+            Some(ns) if !ns.is_empty() => ObjectKey::namespaced(ns, &self.name),
+            _ => ObjectKey::cluster(&self.name),
+        }
+    }
+
+    /// Builds an [`ObjectRef`] targeting `gvr`.
+    #[must_use]
+    pub fn object_ref(&self, gvr: GroupVersionResource) -> ObjectRef {
+        match self.namespace.as_deref() {
+            Some(ns) if !ns.is_empty() => ObjectRef::namespaced(gvr, ns, &self.name),
+            _ => ObjectRef::cluster(gvr, &self.name),
+        }
+    }
+}
+
+/// Extracts [`ObjectIdentity`] from a decoded Kubernetes JSON object.
+pub fn extract_identity(obj: &Value, namespaced: bool) -> Result<ObjectIdentity, MirrorError> {
+    let meta = obj
+        .get("metadata")
+        .and_then(Value::as_object)
+        .ok_or_else(|| MirrorError::codec("Kubernetes object missing metadata object"))?;
+    let name = meta
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MirrorError::codec("Kubernetes object missing metadata.name"))?
+        .to_owned();
+    let namespace = if namespaced {
+        let ns = meta
+            .get("namespace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MirrorError::codec(format!(
+                    "namespaced object {name:?} missing metadata.namespace"
+                ))
+            })?;
+        Some(ns.to_owned())
+    } else {
+        None
+    };
+    let resource_version = meta
+        .get("resourceVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let is_deleting = meta
+        .get("deletionTimestamp")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+    let has_finalizers = meta
+        .get("finalizers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+
+    Ok(ObjectIdentity {
+        name,
+        namespace,
+        resource_version,
+        is_deleting,
+        has_finalizers,
+    })
+}
+
+/// Ensures `apiVersion` and `kind` are populated on `obj` (Kubernetes `*List`
+/// items frequently omit them).
+pub fn ensure_type_meta(obj: &mut Value, res: &DiscoveredResource) {
+    let Some(map) = obj.as_object_mut() else {
+        return;
+    };
+    let needs_av = map
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    if needs_av {
+        map.insert(
+            "apiVersion".to_owned(),
+            Value::String(res.gvr.api_version()),
+        );
+    }
+    let needs_kind = map
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    if needs_kind && !res.kind.is_empty() {
+        map.insert("kind".to_owned(), Value::String(res.kind.clone()));
+    }
+}
+
+/// Prepares a source JSON object for target `POST` (create).
+///
+/// Strips server-managed metadata (`uid`, `resourceVersion`, `generation`,
+/// `creationTimestamp`, `deletionTimestamp`, `managedFields`, `selfLink`),
+/// preserves `labels`, `annotations`, `ownerReferences`, `finalizers`, `spec`,
+/// `data`, `binaryData`, etc., and strips `status` for CRDs / status-subresource
+/// kinds (status is replayed separately via `PUT .../status`).
+pub fn prepare_for_create(source: &Value, res: &DiscoveredResource) -> Result<Value, MirrorError> {
+    let mut out = source.clone();
+    ensure_type_meta(&mut out, res);
+    let map = out
+        .as_object_mut()
+        .ok_or_else(|| MirrorError::codec("source object is not a JSON object"))?;
+
+    if res.is_crd() || res.has_status {
+        map.remove("status");
+    }
+
+    let meta = map
+        .get_mut("metadata")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| MirrorError::codec("source object missing metadata object"))?;
+    strip_server_metadata(meta, true);
+    if res.is_crd() {
+        strip_crd_cleanup_finalizer(meta);
+    }
+
+    Ok(out)
+}
+
+/// Prepares a source JSON object for target `PUT` (update) given the current
+/// live `target` object on the destination cluster.
+///
+/// Injects target's `metadata.resourceVersion` (required for optimistic
+/// concurrency and `unconditional_update = false` kinds), preserves target's
+/// `status` field so the main `PUT` does not spuriously conflict with `/status`,
+/// and preserves server-allocated `Service.spec.clusterIP(s)` if omitted by source.
+pub fn prepare_for_update(
+    source: &Value,
+    target: &Value,
+    res: &DiscoveredResource,
+) -> Result<Value, MirrorError> {
+    let mut out = prepare_for_create(source, res)?;
+    let target_rv = target
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let map = out
+        .as_object_mut()
+        .ok_or_else(|| MirrorError::codec("prepared object is not a JSON object"))?;
+
+    if let Some(meta) = map.get_mut("metadata").and_then(Value::as_object_mut) {
+        if !target_rv.is_empty() {
+            meta.insert(
+                "resourceVersion".to_owned(),
+                Value::String(target_rv.to_owned()),
+            );
+        }
+        // Preserve target's CRD cleanup finalizer if target already owns it.
+        if res.is_crd() && target_has_finalizer(target, rk_crd::CLEANUP_FINALIZER) {
+            ensure_finalizer(meta, rk_crd::CLEANUP_FINALIZER);
+        }
+    }
+
+    // Preserve target's existing status in main PUT body when /status is separate.
+    if (res.has_status || res.is_crd()) && target.get("status").is_some() {
+        if let Some(st) = target.get("status").cloned() {
+            map.insert("status".to_owned(), st);
+        }
+    }
+
+    // Preserve server-allocated Service clusterIP/clusterIPs when source omitted them.
+    if res.gvr.group.is_empty() && res.gvr.resource == "services" {
+        preserve_service_cluster_ip(map, target);
+    }
+
+    Ok(out)
+}
+
+/// Prepares a `/status` subresource `PUT` payload using `target`'s latest
+/// metadata (`resourceVersion`) and `source`'s `status` object.
+///
+/// Returns `None` when `source` has no non-null `status` field or `res.is_crd()`.
+pub fn prepare_status_update(
+    source: &Value,
+    target: &Value,
+    res: &DiscoveredResource,
+) -> Result<Option<Value>, MirrorError> {
+    if !res.has_status || res.is_crd() {
+        return Ok(None);
+    }
+    let Some(src_status) = source.get("status") else {
+        return Ok(None);
+    };
+    if src_status.is_null() {
+        return Ok(None);
+    }
+
+    let mut out = target.clone();
+    ensure_type_meta(&mut out, res);
+    let map = out
+        .as_object_mut()
+        .ok_or_else(|| MirrorError::codec("target object is not a JSON object"))?;
+    map.insert("status".to_owned(), src_status.clone());
+    Ok(Some(out))
+}
+
+/// Produces a copy of `target` with `metadata.finalizers` cleared (and
+/// `spec.finalizers` cleared when `clear_spec_finalizers` is `true`, e.g. for
+/// `namespaces/finalize`) so deleted source objects never stall in `Terminating`.
+pub fn prepare_clear_finalizers(
+    target: &Value,
+    res: &DiscoveredResource,
+    clear_spec_finalizers: bool,
+) -> Result<Value, MirrorError> {
+    let mut out = target.clone();
+    ensure_type_meta(&mut out, res);
+    let map = out
+        .as_object_mut()
+        .ok_or_else(|| MirrorError::codec("target object is not a JSON object"))?;
+    if let Some(meta) = map.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("finalizers");
+    }
+    if clear_spec_finalizers {
+        if let Some(spec) = map.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert("finalizers".to_owned(), Value::Array(Vec::new()));
+        }
+    }
+    Ok(out)
+}
+
+/// Canonicalizes a Kubernetes JSON object for semantic equality verification,
+/// stripping ONLY server-generated volatile fields (`uid`, `resourceVersion`,
+/// `creationTimestamp`, `generation`, `managedFields`, `selfLink`, and CRD
+/// condition timestamps / server cleanup finalizer).
+#[must_use]
+pub fn canonicalize_for_compare(obj: &Value, res: &DiscoveredResource) -> Value {
+    let mut out = obj.clone();
+    ensure_type_meta(&mut out, res);
+    if let Some(map) = out.as_object_mut() {
+        if let Some(meta) = map.get_mut("metadata").and_then(Value::as_object_mut) {
+            strip_server_metadata(meta, false);
+            if res.is_crd() {
+                strip_crd_cleanup_finalizer(meta);
+            }
+            prune_empty_optional_meta_fields(meta);
+        }
+        if res.is_crd() {
+            normalize_crd_status_for_compare(map);
+        }
+    }
+    out
+}
+
+/// Compares the main (non-status when `res.has_status`) semantic body of
+/// `source` vs `target` to skip no-op `PUT` writes.
+#[must_use]
+pub fn main_body_equal(source: &Value, target: &Value, res: &DiscoveredResource) -> bool {
+    let mut a = canonicalize_for_compare(source, res);
+    let mut b = canonicalize_for_compare(target, res);
+    if res.has_status || res.is_crd() {
+        if let Some(m) = a.as_object_mut() {
+            m.remove("status");
+        }
+        if let Some(m) = b.as_object_mut() {
+            m.remove("status");
+        }
+    }
+    a == b
+}
+
+/// Compares the `status` field of `source` vs `target`.
+#[must_use]
+pub fn status_equal(source: &Value, target: &Value, res: &DiscoveredResource) -> bool {
+    let a = canonicalize_for_compare(source, res);
+    let b = canonicalize_for_compare(target, res);
+    a.get("status") == b.get("status")
+}
+
+/// Computes a bounded list of differing JSON paths between two canonicalized
+/// JSON values (`a` = source, `b` = target).
+#[must_use]
+pub fn diff_json_paths(a: &Value, b: &Value, max_paths: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    diff_recursive("", a, b, max_paths, &mut out);
+    out
+}
+
+fn diff_recursive(prefix: &str, a: &Value, b: &Value, max_paths: usize, out: &mut Vec<String>) {
+    if out.len() >= max_paths || a == b {
+        return;
+    }
+    match (a, b) {
+        (Value::Object(ma), Value::Object(mb)) => {
+            let mut keys: BTreeSet<&str> = BTreeSet::new();
+            for k in ma.keys() {
+                keys.insert(k.as_str());
+            }
+            for k in mb.keys() {
+                keys.insert(k.as_str());
+            }
+            for k in keys {
+                if out.len() >= max_paths {
+                    return;
+                }
+                let child = if prefix.is_empty() {
+                    k.to_owned()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match (ma.get(k), mb.get(k)) {
+                    (Some(va), Some(vb)) => diff_recursive(&child, va, vb, max_paths, out),
+                    (Some(_), None) => out.push(format!("{child} (missing on target)")),
+                    (None, Some(_)) => out.push(format!("{child} (extra on target)")),
+                    (None, None) => {}
+                }
+            }
+        }
+        (Value::Array(la), Value::Array(lb)) => {
+            let max_len = la.len().max(lb.len());
+            for idx in 0..max_len {
+                if out.len() >= max_paths {
+                    return;
+                }
+                let child = format!("{prefix}[{idx}]");
+                match (la.get(idx), lb.get(idx)) {
+                    (Some(va), Some(vb)) => diff_recursive(&child, va, vb, max_paths, out),
+                    (Some(_), None) => out.push(format!("{child} (missing on target)")),
+                    (None, Some(_)) => out.push(format!("{child} (extra on target)")),
+                    (None, None) => {}
+                }
+            }
+        }
+        _ => {
+            let path = if prefix.is_empty() { "<root>" } else { prefix };
+            out.push(path.to_owned());
+        }
+    }
+}
+
+fn strip_server_metadata(meta: &mut Map<String, Value>, strip_deletion: bool) {
+    for &key in SERVER_MANAGED_META_KEYS {
+        meta.remove(key);
+    }
+    if strip_deletion {
+        for &key in DELETION_META_KEYS {
+            meta.remove(key);
+        }
+    }
+}
+
+fn strip_crd_cleanup_finalizer(meta: &mut Map<String, Value>) {
+    let should_remove = if let Some(arr) = meta.get_mut("finalizers").and_then(Value::as_array_mut)
+    {
+        arr.retain(|v| v.as_str() != Some(rk_crd::CLEANUP_FINALIZER));
+        arr.is_empty()
+    } else {
+        false
+    };
+    if should_remove {
+        meta.remove("finalizers");
+    }
+}
+
+fn target_has_finalizer(target: &Value, finalizer: &str) -> bool {
+    target
+        .get("metadata")
+        .and_then(|m| m.get("finalizers"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(finalizer)))
+}
+
+fn ensure_finalizer(meta: &mut Map<String, Value>, finalizer: &str) {
+    let entry = meta
+        .entry("finalizers".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = entry.as_array_mut() {
+        if !arr.iter().any(|v| v.as_str() == Some(finalizer)) {
+            arr.push(Value::String(finalizer.to_owned()));
+        }
+    }
+}
+
+fn prune_empty_optional_meta_fields(meta: &mut Map<String, Value>) {
+    for key in ["labels", "annotations"] {
+        let is_empty = meta
+            .get(key)
+            .is_some_and(|v| v.is_null() || v.as_object().is_some_and(Map::is_empty));
+        if is_empty {
+            meta.remove(key);
+        }
+    }
+    for key in ["finalizers", "ownerReferences"] {
+        let is_empty = meta
+            .get(key)
+            .is_some_and(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty));
+        if is_empty {
+            meta.remove(key);
+        }
+    }
+}
+
+fn normalize_crd_status_for_compare(map: &mut Map<String, Value>) {
+    let Some(status) = map.get_mut("status").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(conds) = status.get_mut("conditions").and_then(Value::as_array_mut) {
+        for cond in conds.iter_mut() {
+            if let Some(cm) = cond.as_object_mut() {
+                cm.remove("lastTransitionTime");
+            }
+        }
+        conds.sort_by(|a, b| {
+            let ta = a.get("type").and_then(Value::as_str).unwrap_or("");
+            let tb = b.get("type").and_then(Value::as_str).unwrap_or("");
+            ta.cmp(tb)
+        });
+    }
+}
+
+fn preserve_service_cluster_ip(out_map: &mut Map<String, Value>, target: &Value) {
+    let Some(t_spec) = target.get("spec").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(o_spec) = out_map.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let src_ip_empty = o_spec
+        .get("clusterIP")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    if src_ip_empty {
+        if let Some(ip) = t_spec.get("clusterIP") {
+            o_spec.insert("clusterIP".to_owned(), ip.clone());
+        }
+    }
+    let src_ips_empty = o_spec
+        .get("clusterIPs")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if src_ips_empty {
+        if let Some(ips) = t_spec.get("clusterIPs") {
+            o_spec.insert("clusterIPs".to_owned(), ips.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rk_client_api::GroupVersionResource;
+    use serde_json::json;
+
+    use crate::discovery::DiscoveredResource;
+    use crate::normalize::{
+        canonicalize_for_compare, diff_json_paths, main_body_equal, prepare_for_create,
+        prepare_for_update, prepare_status_update,
+    };
+
+    fn cm_res() -> DiscoveredResource {
+        DiscoveredResource {
+            gvr: GroupVersionResource::core_v1("configmaps"),
+            kind: "ConfigMap".to_owned(),
+            namespaced: true,
+            has_status: false,
+            has_finalize: false,
+        }
+    }
+
+    fn deploy_res() -> DiscoveredResource {
+        DiscoveredResource {
+            gvr: GroupVersionResource::new("apps", "v1", "deployments"),
+            kind: "Deployment".to_owned(),
+            namespaced: true,
+            has_status: true,
+            has_finalize: false,
+        }
+    }
+
+    #[test]
+    fn prepare_strips_server_fields_and_preserves_user_metadata() {
+        let src = json!({
+            "metadata": {
+                "name": "cfg",
+                "namespace": "app",
+                "uid": "src-uid-1",
+                "resourceVersion": "42",
+                "generation": 3,
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "managedFields": [{"manager": "kubectl"}],
+                "labels": {"env": "prod"},
+                "annotations": {"note": "hi"},
+                "finalizers": ["example.io/keep"],
+                "ownerReferences": [{"apiVersion": "v1", "kind": "ConfigMap", "name": "parent", "uid": "p-uid"}]
+            },
+            "data": {"k": "v"}
+        });
+
+        let created = prepare_for_create(&src, &cm_res()).expect("create payload");
+        assert_eq!(created["apiVersion"], "v1");
+        assert_eq!(created["kind"], "ConfigMap");
+        assert!(created["metadata"].get("uid").is_none());
+        assert!(created["metadata"].get("resourceVersion").is_none());
+        assert!(created["metadata"].get("managedFields").is_none());
+        assert_eq!(created["metadata"]["labels"]["env"], "prod");
+        assert_eq!(created["metadata"]["annotations"]["note"], "hi");
+        assert_eq!(created["metadata"]["finalizers"][0], "example.io/keep");
+        assert_eq!(created["metadata"]["ownerReferences"][0]["name"], "parent");
+
+        let target = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "cfg",
+                "namespace": "app",
+                "uid": "tgt-uid-9",
+                "resourceVersion": "99",
+                "creationTimestamp": "2026-01-02T00:00:00Z",
+                "labels": {"env": "prod"},
+                "annotations": {"note": "hi"},
+                "finalizers": ["example.io/keep"],
+                "ownerReferences": [{"apiVersion": "v1", "kind": "ConfigMap", "name": "parent", "uid": "p-uid"}]
+            },
+            "data": {"k": "v"}
+        });
+        assert!(main_body_equal(&src, &target, &cm_res()));
+        let updated = prepare_for_update(&src, &target, &cm_res()).expect("update payload");
+        assert_eq!(updated["metadata"]["resourceVersion"], "99");
+    }
+
+    #[test]
+    fn status_update_and_diff_paths_work() {
+        let res = deploy_res();
+        let src = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "default", "resourceVersion": "10"},
+            "spec": {"replicas": 2},
+            "status": {"readyReplicas": 2}
+        });
+        let tgt = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "default", "resourceVersion": "55"},
+            "spec": {"replicas": 2},
+            "status": {"readyReplicas": 1}
+        });
+        let status_body = prepare_status_update(&src, &tgt, &res)
+            .expect("status payload")
+            .expect("has status");
+        assert_eq!(status_body["metadata"]["resourceVersion"], "55");
+        assert_eq!(status_body["status"]["readyReplicas"], 2);
+
+        let ca = canonicalize_for_compare(&src, &res);
+        let cb = canonicalize_for_compare(&tgt, &res);
+        let diffs = diff_json_paths(&ca, &cb, 16);
+        assert_eq!(diffs, vec!["status.readyReplicas"]);
+    }
+}

@@ -120,6 +120,36 @@ fn finish_uri(url: &str) -> Result<http::Uri, ClientError> {
     })
 }
 
+/// Validates and builds a full request [`http::Uri`] for a read-only discovery
+/// or well-known API path (e.g. `/api`, `/api/v1`, `/apis`, `/apis/apps/v1`).
+pub(crate) fn build_raw_path_uri(base_url: &str, api_path: &str) -> Result<http::Uri, ClientError> {
+    if !api_path.starts_with('/') {
+        return Err(ClientError::invalid_argument(format!(
+            "API path must start with '/': {api_path:?}"
+        )));
+    }
+    for b in api_path.bytes() {
+        if !b.is_ascii()
+            || b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'\\' | b'?' | b'#' | b'%')
+        {
+            return Err(ClientError::invalid_argument(format!(
+                "API path contains forbidden byte 0x{b:02x}"
+            )));
+        }
+    }
+    for seg in api_path.split('/').skip(1) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ClientError::invalid_argument(format!(
+                "API path contains invalid segment {seg:?}: {api_path:?}"
+            )));
+        }
+    }
+    let url = append_validated_path(base_url, api_path);
+    finish_uri(&url)
+}
+
 /// Builds the full request [`http::Uri`] for a `GET` single-object operation.
 pub(crate) fn build_get_uri(
     base_url: &str,

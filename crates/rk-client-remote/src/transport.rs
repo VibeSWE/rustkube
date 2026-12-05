@@ -40,7 +40,7 @@ use crate::tls::{
 };
 use crate::url::{
     build_create_uri, build_delete_collection_uri, build_delete_uri, build_get_uri, build_list_uri,
-    build_patch_uri, build_update_uri, build_watch_uri,
+    build_patch_uri, build_raw_path_uri, build_update_uri, build_watch_uri,
 };
 use crate::watch::RemoteWatch;
 
@@ -238,6 +238,18 @@ impl RemoteClient {
     #[must_use]
     pub fn wire_preference(&self) -> WirePreference {
         self.inner.wire_format
+    }
+
+    /// Issues a strict HTTP `GET` request against a validated server path such
+    /// as `/api`, `/api/v1`, `/apis`, or `/apis/<group>/<version>`.
+    pub async fn get_path(
+        &self,
+        ctx: &RequestContext,
+        api_path: &str,
+    ) -> Result<(ContentFormat, Bytes), ClientError> {
+        let uri = build_raw_path_uri(&self.inner.base_url, api_path)?;
+        self.send_unary(Method::GET, uri, None, Bytes::new(), ctx)
+            .await
     }
 
     /// Returns the active pooled `hyper` client, transparently rebuilding the

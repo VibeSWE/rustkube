@@ -68,7 +68,7 @@ mod tests {
     use crate::config::RemoteClientConfig;
     use crate::url::{
         build_create_uri, build_delete_collection_uri, build_delete_uri, build_get_uri,
-        build_list_uri, build_patch_uri, build_update_uri, build_watch_uri,
+        build_list_uri, build_patch_uri, build_raw_path_uri, build_update_uri, build_watch_uri,
     };
 
     #[test]
@@ -235,6 +235,28 @@ mod tests {
             del_col_uri
                 .to_string()
                 .contains("labelSelector=env%3Ddev&propagationPolicy=Foreground")
+        );
+
+        let raw_apis = build_raw_path_uri(base, "/apis/apps/v1").unwrap();
+        assert_eq!(
+            raw_apis.to_string(),
+            "https://api.example.com:6443/k8s/apis/apps/v1"
+        );
+        assert_eq!(
+            build_raw_path_uri(base, "apis").unwrap_err().kind(),
+            ClientErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            build_raw_path_uri(base, "/apis/../secrets")
+                .unwrap_err()
+                .kind(),
+            ClientErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            build_raw_path_uri(base, "/apis?watch=true")
+                .unwrap_err()
+                .kind(),
+            ClientErrorKind::InvalidArgument
         );
     }
 
