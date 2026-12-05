@@ -327,6 +327,8 @@ def self_test() -> int:
     _self_test_krew_verify_immune_to_decoy_path()
     # R3 P1-3: who-can comparison is raw (one dropped system:* row/entry MUST fail).
     _self_test_who_can_raw_unfiltered()
+    # R6 finding 4: the stern comparison is ordered per container stream (reordered lines MUST fail).
+    _self_test_stern_order()
     # R4 P0-5: ... and byte-exact through the real command runner (CRLF vs LF MUST fail).
     _self_test_who_can_byte_exact_through_command_runner()
     # R3 P1-5 / R4 P1-6: --reference-kubeconfig MUST be strictly read-only (only HTTP GETs reach it,
@@ -343,6 +345,70 @@ def self_test() -> int:
 
     print("test-kubectl-krew-plugins: self-test OK", flush=True)
     return 0
+
+
+def stern_streams(lines: list[str]) -> dict[tuple[str, str], list[str]]:
+    """Split stern's `<pod> <container> <message>` lines into one ordered list of messages
+    per `(pod, container)` stream. A line that does not have that shape is kept under the
+    stream `("", "")` so it can never be dropped silently."""
+    streams: dict[tuple[str, str], list[str]] = {}
+    for ln in lines:
+        parts = ln.split(" ", 2)
+        key, msg = ((parts[0], parts[1]), parts[2]) if len(parts) == 3 else (("", ""), ln)
+        streams.setdefault(key, []).append(msg)
+    return streams
+
+
+def stern_order_mismatches(got: list[str], want: list[str]) -> list[str]:
+    """Compare stern output with the lines the containers wrote, IN ORDER PER STREAM.
+
+    stern prints the streams of several containers interleaved in arrival order, so the
+    order between two streams is not defined. Within one `(pod, container)` stream it is:
+    the lines must be exactly the ones written, in the order written. A lost, duplicated,
+    foreign or reordered line is a mismatch (a `sorted()` comparison accepts the last)."""
+    got_s, want_s = stern_streams(got), stern_streams(want)
+    out: list[str] = []
+    for key in sorted(set(got_s) | set(want_s)):
+        g, w = got_s.get(key, []), want_s.get(key, [])
+        if g == w:
+            continue
+        at = next((i for i, (x, y) in enumerate(zip(g, w)) if x != y), min(len(g), len(w)))
+        kind = "reordered" if sorted(g) == sorted(w) else "lost/duplicated/foreign"
+        out.append(
+            f"stream {key[0]}/{key[1]}: {kind} lines, first difference at line {at}: "
+            f"got {g[at:at + 3]!r} want {w[at:at + 3]!r} ({len(g)} got, {len(w)} want)"
+        )
+    return out
+
+
+def _self_test_stern_order() -> None:
+    """R6 finding 4 regression: the stern comparison is ordered per container stream.
+
+    Each seeded difference keeps the multiset of lines intact or nearly intact; comparing
+    `sorted()` outputs accepted the reordered ones. All of them must be reported."""
+    want = [f"pod-a app a-{i}" for i in range(4)] + [f"pod-b app b-{i}" for i in range(3)]
+    a, b = want[:4], want[4:]
+    # Interleaving BETWEEN streams is how stern prints and is accepted.
+    interleaved = [a[0], b[0], a[1], a[2], b[1], b[2], a[3]]
+    expect(not stern_order_mismatches(interleaved, want), stern_order_mismatches(interleaved, want))
+    expect(not stern_order_mismatches(b + a, want), "streams printed one after the other")
+    seeded = {
+        "two lines of one stream swapped": [a[0], a[2], a[1], a[3], *b],
+        "a late line printed first": [a[3], *a[:3], *b],
+        "one stream reversed": [*a, *reversed(b)],
+        "a line lost": [*a[:3], *b],
+        "a line duplicated": [*a, a[3], *b],
+        "a line moved to another stream": [*a[:3], "pod-b app a-3", *b],
+        "an unexpected line": [*a, *b, "stern: warning"],
+    }
+    for what, got in seeded.items():
+        errs = stern_order_mismatches(got, want)
+        expect(errs, f"stern comparison accepted {what}: {got!r}")
+    for what in ("two lines of one stream swapped", "a late line printed first", "one stream reversed"):
+        got = seeded[what]
+        expect(sorted(got) == sorted(want), f"{what}: the seeded difference must be a pure reordering")
+        expect("reordered" in stern_order_mismatches(got, want)[0], f"{what}: not reported as reordered")
+    expect(stern_streams(["x"]) == {("", ""): ["x"]}, "malformed line kept")
 
 
 def _self_test_krew_cache_verification() -> None:
@@ -2951,8 +3017,10 @@ class Gate:
             time.sleep(0.5)
             out, err = stern.stdout(), stern.stderr()
 
+        # Ordered per (pod, container) stream: lost, duplicated AND reordered lines fail.
         got = lines(out)
-        expect(sorted(got) == sorted(expected), f"stern lines (lost/duplicated):\n{sorted(got)}\nwant\n{sorted(expected)}")
+        order_errs = stern_order_mismatches(got, expected)
+        expect(not order_errs, "stern lines:\n" + "\n".join(order_errs) + f"\ngot\n{got}\nwant\n{expected}")
         lifecycle = [ln for ln in err.splitlines() if ln[:2] in ("+ ", "- ")]
         want_counts = {
             f"+ {an} › app": 2,
@@ -2971,7 +3039,8 @@ class Gate:
         want_nf = [
             ln for ln in expected if ln.startswith(f"{an} app a-run1") or ln.startswith(f"{cn} app ")
         ]
-        expect(sorted(lines(res.stdout)) == sorted(want_nf), f"stern --no-follow: {res.stdout!r}")
+        nf_errs = stern_order_mismatches(lines(res.stdout), want_nf)
+        expect(not nf_errs, "stern --no-follow:\n" + "\n".join(nf_errs) + f"\ngot {res.stdout!r}")
 
         # P1-1: Completed/Terminated Pod whose 0.log remains readable on disk:
         # `kubectl logs -f` MUST drain all lines and exit cleanly with rc=0 (never hang).

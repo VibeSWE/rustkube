@@ -306,6 +306,13 @@ pub struct ServerConfig {
     pub local_csi: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
+    /// Port of the node's kubelet HTTPS endpoint on [`Self::node_ip`]
+    /// (`--kubelet-port`; serves container logs to the API server, see
+    /// `kubelet_api`). `0` (default) binds an ephemeral port; either way the
+    /// port actually bound is published in the Node's
+    /// `status.daemonEndpoints.kubeletEndpoint`. Upstream's fixed port is
+    /// `10250`.
+    pub kubelet_port: u16,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -416,6 +423,7 @@ impl ServerConfig {
             rt_pod_cgroup_root: None,
             local_csi: true,
             agent_join: None,
+            kubelet_port: 0,
         }
     }
 

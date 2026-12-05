@@ -72,7 +72,7 @@ use rk_controller_manager::{
     ResourceRegistry,
 };
 use rk_kubelet_streaming::auth::{AuthzAdapter, ChainAuthenticator as KubeletAuthn};
-use rk_kubelet_streaming::backend::{BoxFuture, locate_cri_log_confined};
+use rk_kubelet_streaming::backend::{BoxFuture, locate_cri_log_at_least, locate_cri_log_confined};
 use rk_kubelet_streaming::{
     AttemptState, BackendError, ConfinedLogTarget, ContainerRef, KubeletServer,
     ObservedKubeletUpgrade, PodRef, ProcessIo, ProcessStdio, ServerLimits, StreamRequest,
@@ -2834,6 +2834,18 @@ fn attempt_is_terminated(pod: &Pod, container: &str, attempt: u64) -> bool {
     }
 }
 
+/// The attempt (`restartCount`) the Pod status describes for `container`, if it has a
+/// status at all (regular, init or ephemeral).
+fn status_attempt(pod: &Pod, container: &str) -> Option<u64> {
+    pod.status
+        .container_statuses
+        .iter()
+        .chain(pod.status.init_container_statuses.iter())
+        .chain(pod.status.ephemeral_container_statuses.iter())
+        .find(|cs| cs.name == container)
+        .map(|cs| u64::try_from(cs.restart_count).unwrap_or(0))
+}
+
 /// Restart attempt index encoded in a CRI log file name (`<attempt>.log`).
 fn log_attempt_index(file_name: &str) -> Option<u64> {
     file_name.strip_suffix(".log")?.parse().ok()
@@ -2952,7 +2964,18 @@ impl StreamingBackend for HarnessStreamingBackend {
                 }
             }
         }
-        let mut confined = locate_cri_log_confined(&self.log_root, &resolved_ref, previous, None)?;
+        // Bind the resolution to the container attempt: the status' `restartCount` is
+        // the oldest attempt that can be current, so a `<n>.log` below it is never
+        // served as the current log. While the current attempt's file is renamed away
+        // by a rotation, or not created yet after a restart, the answer names that
+        // attempt's `<n>.log` anyway (its open is the transient "no log file" a starting
+        // stream waits out, and a follower of an older attempt sees it was superseded),
+        // not the previous attempt's log. Without a status there is only the directory.
+        let status_attempt = matching_pod.and_then(|pod| status_attempt(pod, &target.container));
+        let mut confined = match status_attempt {
+            Some(min) => locate_cri_log_at_least(&self.log_root, &resolved_ref, previous, min)?,
+            None => locate_cri_log_confined(&self.log_root, &resolved_ref, previous, None)?,
+        };
         // Apply the live status only to the attempt it describes (see
         // `attempt_is_terminated`): the selected `<attempt>.log` is matched against the
         // container status' `restartCount` before `Terminated` is reported.
@@ -5591,6 +5614,79 @@ mod tests {
         assert_eq!(log_attempt_index("x.log"), None);
     }
 
+    /// R6 finding 6: the status says attempt 1 is current, and its `1.log` is not on disk
+    /// (a rotation renamed it away and the runtime has not reopened it; or the restarted
+    /// container has not created it yet). The newest numeric file is attempt 0's. The
+    /// resolver must report the transient "no log file" (which opening a stream waits
+    /// out, and a follow probe reads as `Rotating`), never `0.log`; `--previous` still
+    /// names attempt 0. Once `1.log` exists it is selected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn log_target_never_serves_an_attempt_older_than_the_status_names() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = seed_attach_pod(&pipeline, "rotating", vec!["true".to_owned()]).await;
+        let uid = pipeline
+            .get::<Pod>("default", "rotating", "")
+            .await
+            .expect("pod")
+            .metadata
+            .uid;
+        let log_dir = td
+            .path()
+            .join(format!("default_rotating_{uid}"))
+            .join("main");
+        std::fs::create_dir_all(&log_dir).expect("log dir");
+        let line = |text: &str| format!("2026-01-01T00:00:01Z stdout F {text}\n");
+        std::fs::write(log_dir.join("0.log"), line("attempt0")).expect("0.log");
+        std::fs::write(
+            log_dir.join("1.log.20260101-000001.000000007"),
+            line("attempt1-rotated"),
+        )
+        .expect("rotated 1.log");
+        let backend = Arc::new(HarnessStreamingBackend::new(
+            td.path().to_path_buf(),
+            None,
+            &BTreeMap::new(),
+            &pipeline,
+        ));
+        set_pod_status(&pipeline, "rotating", |pod| {
+            pod.status.phase = "Running".to_owned();
+            let mut cs = log_test_attempt_status("main", 1, false);
+            cs.last_state = log_test_container_status("main", true).state;
+            pod.status.container_statuses = vec![cs];
+        })
+        .await;
+
+        // The resolution names attempt 1 although only `0.log` is on disk; opening it is
+        // the transient "no log file" condition a starting stream waits out.
+        let gap = resolve_log(&backend, &target, false).await.expect("gap");
+        assert_eq!(gap.file_name, "1.log");
+        assert!(!gap.is_terminated());
+        let open_err = rk_kubelet_streaming::logs::LogFollower::open_confined(
+            gap,
+            rk_kubelet_streaming::logs::LogOptions::default(),
+            rk_kubelet_streaming::logs::Timestamp::now(),
+        )
+        .map(|_| ())
+        .expect_err("attempt 1 has no log file right now");
+        assert_eq!(open_err.kind(), std::io::ErrorKind::NotFound, "{open_err}");
+        match probe_log_status(&backend, &target).await.expect("probe") {
+            ContainerLogStatus::Active(current) => assert_eq!(current.file_name, "1.log"),
+            other => panic!("expected Active(1.log), got {other:?}"),
+        }
+        let previous = resolve_log(&backend, &target, true)
+            .await
+            .expect("previous");
+        assert_eq!(previous.file_name, "0.log");
+
+        std::fs::write(log_dir.join("1.log"), line("attempt1-reopened")).expect("1.log");
+        let current = resolve_log(&backend, &target, false)
+            .await
+            .expect("current");
+        assert_eq!(current.file_name, "1.log");
+        assert!(!current.is_terminated());
+    }
+
     /// R4 P1-3: a restarted container creates `1.log` before its new status is published,
     /// so for a while the Pod status still reports attempt 0 as terminated. The resolver
     /// selects `1.log` and must report it *running* in that interval (the stale status
@@ -5723,11 +5819,14 @@ mod tests {
             pod.status.container_statuses = vec![log_test_attempt_status("main", 2, false)];
         })
         .await;
+        // The resolution is bound to attempt 2 (never the older `1.log`), which is what
+        // tells the follower of attempt 1 that it was superseded.
         let superseded = resolve_log(&backend, &target, false)
             .await
             .expect("superseded");
-        assert_eq!(superseded.file_name, "1.log");
-        assert!(superseded.is_terminated());
+        assert_eq!(superseded.file_name, "2.log");
+        assert!(!superseded.is_terminated());
+        assert!(follower.attempt_ended(&superseded));
     }
 
     /// R4 P1-4: once the Pod is deleted from the API store the resolver answers `NotFound`

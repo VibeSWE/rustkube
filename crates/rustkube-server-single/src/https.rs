@@ -22,13 +22,15 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use rk_apiserver::node_proxy::{ProxyKind, ProxyRoute};
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
-    BOOKMARK_INTERVAL, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES, TLS_HANDSHAKE_TIMEOUT,
+    BOOKMARK_INTERVAL, BodyError, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES,
+    ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT,
 };
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
-    ImpersonationRequest, RestReply, RestRequest, RestResponse, TlsConfig, WatchOut,
+    ImpersonationRequest, NodeProxy, RestReply, RestRequest, RestResponse, TlsConfig, WatchOut,
 };
 use rk_client_api::Identity;
 use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
@@ -46,29 +48,36 @@ use crate::error::{ServerError, err_server};
 const WATCH_BUFFER: usize = 64;
 const IMPERSONATE_PREFIX: &str = "impersonate-";
 
-/// Response body: complete buffer or streamed watch frames.
+/// Response body: complete buffer, streamed watch frames, or a response relayed
+/// from the node (`pods/log`; its error is the upstream connection failing
+/// mid-stream, which aborts the response).
 #[derive(Debug)]
 enum ResBody {
     Full(Option<Bytes>),
     Stream(mpsc::Receiver<Bytes>),
+    Proxied(ProxiedBody),
 }
 
 impl Body for ResBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = BodyError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::Proxied(b) => Pin::new(b).poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, Self::Full(None))
+        match self {
+            Self::Proxied(b) => b.is_end_stream(),
+            _ => matches!(self, Self::Full(None)),
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -76,6 +85,7 @@ impl Body for ResBody {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
             Self::Stream(_) => SizeHint::default(),
+            Self::Proxied(b) => b.size_hint(),
         }
     }
 }
@@ -88,6 +98,9 @@ struct Shared<S: KvStore> {
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
+    /// `Some` on the API listener: where `pods/log` requests are relayed to
+    /// the pod's node (see [`crate::kubelet_api`]).
+    node_proxy: Option<Arc<NodeProxy>>,
     stop: watch::Receiver<Option<Instant>>,
 }
 
@@ -150,6 +163,7 @@ pub(crate) fn serve_https<S>(
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
+    node_proxy: Option<Arc<NodeProxy>>,
 ) -> Result<HttpsHandle, ServerError>
 where
     S: KvStore + 'static,
@@ -168,6 +182,7 @@ where
         rbac_authoritative,
         rbac_syncer_healthy,
         metrics_only,
+        node_proxy,
         stop: stop_rx,
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_cfg));
@@ -364,7 +379,7 @@ fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
     // unbounded stream) gets no `Content-Length`.
     let len = match resp.body_mut() {
         ResBody::Full(body) => body.take().map(|b| b.len()),
-        ResBody::Stream(_) => None,
+        ResBody::Stream(_) | ResBody::Proxied(_) => None,
     };
     if let Some(len) = len {
         if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
@@ -719,6 +734,35 @@ where
                 &accept,
                 "rbac-syncer failed: RBAC snapshot refresh degraded",
             );
+            return HandleOutcome {
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            };
+        }
+    }
+
+    // `pods/log` is relayed to the pod's node (the request body, if any, is
+    // the proxy's to read). It is the only connect subresource routed, and the
+    // only one in discovery; the others fall through to the pipeline's `404`.
+    if let Some(node_proxy) = &shared.node_proxy {
+        let route = ProxyRoute::parse(path).filter(|r| r.kind == ProxyKind::PodLog);
+        if let Some(route) = route {
+            let stop = shared.stop.clone();
+            let served =
+                Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;
+            let (response, status_code, reason) = match served {
+                Ok(r) => {
+                    let code = r.status().as_u16();
+                    (r.map(ResBody::Proxied), code, String::new())
+                }
+                Err(e) => (
+                    full(error_response(&accept, &e)),
+                    e.code(),
+                    e.status().message.clone(),
+                ),
+            };
             return HandleOutcome {
                 response,
                 identity: Some(identity),

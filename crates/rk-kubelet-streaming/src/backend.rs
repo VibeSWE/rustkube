@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::RwLock;
 
+use rk_crilog::RotationStamp;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
 use crate::error::BackendError;
@@ -364,6 +365,7 @@ fn stat_confined_leaf(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<(u6
 
 /// Open the leaf regular file under `root_fd` step-by-step with `O_NOFOLLOW` on every
 /// component and `O_NONBLOCK` on the leaf, verifying `fstat` is a regular file (`S_ISREG`).
+#[cfg(test)]
 pub(crate) fn open_confined_log_file(
     root_fd: BorrowedFd<'_>,
     dirs: &[String],
@@ -434,34 +436,99 @@ impl ConfinedLogDir {
         stat_confined_leaf(self.0.as_fd(), file_name)
     }
 
-    /// Every entry name in this directory that starts with `prefix`, unsorted.
+    /// `ctime` (`(seconds, nanoseconds)`) of the regular file `file_name` in this
+    /// directory (no symlinks): when its inode was last written, renamed or linked.
+    pub(crate) fn stat_ctime(&self, file_name: &str) -> io::Result<(i128, i128)> {
+        if !is_single_component(file_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid log file name",
+            ));
+        }
+        let st = rustix::fs::statat(&self.0, file_name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(map_confined_errno)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "log target is not a regular file",
+            ));
+        }
+        // The field widths and signedness differ per target; `i128` holds all of them.
+        Ok((i128::from(st.st_ctime), i128::from(st.st_ctime_nsec)))
+    }
+
+    /// The rotated generations of the log `file_name` in this directory: every entry
+    /// named `<file_name>.<stamp>` ([`RotationStamp`], either writer's format), plus
+    /// which of them also exist compressed (`<file_name>.<stamp>.gz`).
+    ///
+    /// Only entries that match this log's rotated-name pattern are kept or counted
+    /// against `max_generations`; when there are more, the newest `max_generations`
+    /// are kept. Everything else in the directory (other attempts' logs and their
+    /// generations, temporary files) is skipped without being stored. The walk itself
+    /// stops after `max_scan` entries, so one listing is bounded however large the
+    /// directory is; [`RotatedListing::complete`] is then `false` and the generations
+    /// found so far are returned.
     ///
     /// # Errors
-    /// I/O errors, or `InvalidData` once more than `max_scan` entries were examined (a
-    /// container log directory holds a handful of files; refuse to walk a huge one).
-    pub(crate) fn names_with_prefix(
+    /// I/O errors of the directory read.
+    pub(crate) fn rotated_generations(
         &self,
-        prefix: &str,
+        file_name: &str,
+        max_generations: usize,
         max_scan: usize,
-    ) -> io::Result<Vec<String>> {
+    ) -> io::Result<RotatedListing> {
         let dir = Dir::read_from(&self.0).map_err(io::Error::from)?;
-        let mut names = Vec::new();
+        let mut listing = RotatedListing {
+            rotated: Vec::new(),
+            compressed: Vec::new(),
+            complete: true,
+        };
         for (scanned, entry) in dir.enumerate() {
             if scanned >= max_scan {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "container log directory has too many entries",
-                ));
+                listing.complete = false;
+                break;
             }
             let entry = entry.map_err(io::Error::from)?;
-            if let Ok(name) = entry.file_name().to_str() {
-                if name.starts_with(prefix) {
-                    names.push(name.to_owned());
+            let name = entry.file_name().to_bytes();
+            let (plain, gz) = match name.strip_suffix(b".gz") {
+                Some(plain) => (plain, true),
+                None => (name, false),
+            };
+            let Some(stamp) = RotationStamp::of_rotated(file_name.as_bytes(), plain) else {
+                continue;
+            };
+            // A stamp is ASCII, so `plain` is valid UTF-8 whenever `file_name` is.
+            let Ok(plain) = core::str::from_utf8(plain) else {
+                continue;
+            };
+            let bucket = if gz {
+                &mut listing.compressed
+            } else {
+                &mut listing.rotated
+            };
+            bucket.push((stamp, plain.to_owned()));
+            if bucket.len() > max_generations {
+                listing.complete = false;
+                if let Some(oldest) = (0..bucket.len()).min_by_key(|i| bucket.get(*i)) {
+                    bucket.swap_remove(oldest);
                 }
             }
         }
-        Ok(names)
+        listing.rotated.sort_unstable();
+        Ok(listing)
     }
+}
+
+/// What [`ConfinedLogDir::rotated_generations`] found for one log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RotatedListing {
+    /// `(stamp, entry name)` of every plain rotated generation, in rotation order.
+    pub(crate) rotated: Vec<(RotationStamp, String)>,
+    /// `(stamp, plain entry name)` of every generation that exists as `<name>.gz`.
+    pub(crate) compressed: Vec<(RotationStamp, String)>,
+    /// `false` when the directory was not read to its end or held more matching
+    /// entries than were kept.
+    pub(crate) complete: bool,
 }
 
 /// Exec / attach options (`command` is empty for attach).
@@ -710,8 +777,45 @@ pub fn locate_cri_log_confined(
     if let Some(resolver) = resolver {
         return locate_with_resolver(root, target, previous, resolver);
     }
+    discover_cri_log(root, target, previous, None)
+}
 
-    // Fallback discovery without explicit runtime state: confined via `openat(O_NOFOLLOW)`.
+/// Like [`locate_cri_log_confined`] without a resolver (directory discovery), for a
+/// caller that knows from the container's status which restart attempt is current
+/// but not whether a newer one already logs: the current attempt is the newest
+/// `<attempt>.log` on disk, and **never one older than `min_current_attempt`**.
+///
+/// This binds the resolution to the attempt. While the current attempt's file is
+/// absent (a rotation renamed it away and the runtime has not reopened it, or a
+/// restarted container has not created it yet) the newest file on disk belongs to an
+/// earlier attempt; instead of selecting that one, the result names
+/// `<min_current_attempt>.log` itself, exactly as a [`ContainerLogResolver`] would.
+/// Opening it then reports the transient "no log file" condition
+/// ([`BackendError::is_missing_log_file_only`], retried for a bounded time when a
+/// stream starts), and a follow probe sees an [`ContainerLogStatus::Active`] target
+/// that supersedes a follower of any earlier attempt without ending a follower of
+/// this one. With `previous`, the attempt selected is the newest one on disk below
+/// the current attempt.
+///
+/// # Errors
+/// As [`locate_cri_log_confined`].
+pub fn locate_cri_log_at_least(
+    root: &Path,
+    target: &ContainerRef,
+    previous: bool,
+    min_current_attempt: u64,
+) -> Result<ConfinedLogTarget, BackendError> {
+    discover_cri_log(root, target, previous, Some(min_current_attempt))
+}
+
+/// Directory discovery of a container's `<attempt>.log`, confined via
+/// `openat(O_NOFOLLOW)`; see [`locate_cri_log_at_least`] for `min_current_attempt`.
+fn discover_cri_log(
+    root: &Path,
+    target: &ContainerRef,
+    previous: bool,
+    min_current_attempt: Option<u64>,
+) -> Result<ConfinedLogTarget, BackendError> {
     let pod = &target.pod;
     let root_fd = open_root_dir_fd(root)?;
     let pod_dir = discover_pod_dir(root_fd.as_fd(), pod)?;
@@ -758,10 +862,24 @@ pub fn locate_cri_log_confined(
         }
     }
     indices.sort_unstable_by(|a, b| b.cmp(a));
+    // The current attempt is the newest `<attempt>.log` on disk, but never one older
+    // than the attempt the caller knows to be current: while that attempt's file is
+    // renamed away by a rotation (or not created yet after a restart) the newest file
+    // on disk belongs to an *earlier* attempt, and must not be selected in its place.
+    // The known attempt is named instead; opening it reports the missing file.
+    let newest = indices.first().copied();
+    let current = match (newest, min_current_attempt) {
+        (Some(newest), Some(min)) => Some(newest.max(min)),
+        (None, min) => min,
+        (newest, None) => newest,
+    };
     let pick = if previous {
-        indices.get(1)
+        indices
+            .iter()
+            .copied()
+            .find(|i| current.is_some_and(|c| *i < c))
     } else {
-        indices.first()
+        current
     };
     match pick {
         Some(i) => Ok(ConfinedLogTarget::cri(

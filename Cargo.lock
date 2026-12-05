@@ -1856,6 +1856,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-crilog"
+version = "0.0.1"
+
+[[package]]
 name = "rk-crypto-kms"
 version = "0.0.1"
 dependencies = [
@@ -2003,6 +2007,7 @@ dependencies = [
  "rk-authn",
  "rk-authz",
  "rk-client-api",
+ "rk-crilog",
  "rk-metrics",
  "rk-stream",
  "rustix 1.1.6",
@@ -2449,6 +2454,7 @@ name = "rustkube-rt"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-crilog",
  "rk-mount",
  "rustix 1.1.6",
  "rustkube-anchor",
@@ -2483,6 +2489,7 @@ dependencies = [
  "rk-csi-node",
  "rk-informer",
  "rk-kubelet",
+ "rk-kubelet-streaming",
  "rk-metrics",
  "rk-proxy",
  "rk-raft-store",
@@ -2494,6 +2501,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustkube-kubelet-rt",
  "rustkube-oci",
+ "rustkube-rt",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

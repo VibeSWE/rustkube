@@ -8,6 +8,12 @@
 //! idempotent cluster bootstrap, `rk-scheduler`, and `rk-kubelet` inside one
 //! process over the authenticated `RkClient` `AuditingLoopback` transport.
 //!
+//! Container logs (`kubectl logs [-f]`, `pods/log`) are served the upstream
+//! way: the HTTPS API authorizes the request and relays it to the node's
+//! kubelet HTTPS endpoint (`rk-kubelet-streaming`, started with the kubelet),
+//! which follows the runtime's CRI log files. `pods/log` is the only connect
+//! subresource served and listed in discovery (`kubelet_api` module docs).
+//!
 //! Every `Loopback` write — from bootstrap (`system:rk-bootstrap`), RBAC syncer
 //! (`system:rk-rbac-syncer`), controllers (`system:controller:node-controller`,
 //! `system:controller:serviceaccount-controller`), scheduler
@@ -37,6 +43,7 @@ pub mod controllers;
 pub mod csi;
 pub mod error;
 mod https;
+mod kubelet_api;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod node_graph;

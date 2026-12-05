@@ -7423,3 +7423,514 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     assert!(err.is_not_found(), "{err}");
     h.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// test-kubectl-krew-plugins R6: `pods/log` in the shipped server, and the log
+// follower over files written by the runtime's real rotation code.
+// ---------------------------------------------------------------------------
+
+/// One CRI record per `text`, appended through `rustkube-rt`'s real log writer
+/// (which rotates by size, naming and pruning generations itself).
+fn write_cri_lines(
+    log: &mut rustkube_rt::crilog::CriLog,
+    now: std::time::SystemTime,
+    texts: &[String],
+) {
+    use rustkube_rt::crilog::{StreamKind, push_cri_line};
+    for text in texts {
+        let mut record = Vec::new();
+        push_cri_line(&mut record, now, StreamKind::Stdout, true, text.as_bytes());
+        log.append(&record, now).unwrap();
+    }
+}
+
+fn numbered(tag: &str, range: core::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("{tag}-{i:05}")).collect()
+}
+
+fn joined(lines: &[String]) -> String {
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Polls `follower` until it reports "caught up" twice in a row (the poll that
+/// moves to a new generation does not read it yet), collecting its output.
+fn drain_follower(follower: &mut rk_kubelet_streaming::logs::LogFollower) -> String {
+    let mut out = Vec::new();
+    let mut idle = 0;
+    for _ in 0..10_000 {
+        let batch = follower.poll_batch().unwrap();
+        assert!(!batch.done, "a running attempt's follow must not finish");
+        idle = if batch.wait_for_more && batch.chunks.is_empty() {
+            idle + 1
+        } else {
+            0
+        };
+        out.extend(batch.chunks.concat());
+        if idle == 2 {
+            return String::from_utf8(out).unwrap();
+        }
+    }
+    panic!("follower never caught up");
+}
+
+/// [R6 finding 1] The follower walks the generations `rustkube-rt` itself leaves
+/// on disk. The writer below is the runtime's real rotation code (`CriLog`),
+/// not hand-written file names: while the follower is caught up on generation
+/// `A`, the writer rotates several times (`A -> B -> C -> …`), so retained
+/// generations lie between the follower's file and the live `0.log`. Every
+/// line must arrive exactly once, in the order written, whether the wall clock
+/// behaves, stands still (rotations within one tick) or steps back.
+#[test]
+fn krew_r6_follower_walks_generations_written_by_the_real_rotation_code() {
+    use rk_kubelet_streaming::backend::ConfinedLogTarget;
+    use rk_kubelet_streaming::logs::{LogFollower, LogOptions, Timestamp};
+    use rustkube_rt::crilog::{CriLog, RotationPolicy, rotated_files};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let base = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    // Wall-clock second of each burst of lines (a burst spans several rotations).
+    let clocks: [(&str, [u64; 4]); 3] = [
+        ("advancing", [10, 20, 30, 40]),
+        ("standing still", [10, 10, 10, 10]),
+        ("stepping back", [50, 20, 20, 5]),
+    ];
+    for (what, seconds) in clocks {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("logs");
+        let live = root.join("default_web_0a1b2c3d").join("app").join("0.log");
+        let policy = RotationPolicy {
+            max_size: 400,
+            max_files: 64,
+        };
+        let mut log = CriLog::open(&root, &live, policy).unwrap();
+        let mut expected = Vec::new();
+        let mut received = String::new();
+
+        let first = numbered("warmup", 0..3);
+        write_cri_lines(&mut log, base, &first);
+        expected.extend(first);
+        let target = ConfinedLogTarget::cri(
+            root.clone(),
+            "default_web_0a1b2c3d".to_owned(),
+            "app".to_owned(),
+            "0.log".to_owned(),
+        )
+        .unwrap();
+        let opts = LogOptions {
+            follow: true,
+            ..LogOptions::default()
+        };
+        let (mut follower, initial) =
+            LogFollower::open_confined(target, opts, Timestamp::now()).unwrap();
+        received.push_str(core::str::from_utf8(&initial.concat()).unwrap());
+        received.push_str(&drain_follower(&mut follower));
+
+        for (burst, secs) in seconds.into_iter().enumerate() {
+            let before = log.rotations;
+            let lines = numbered(&format!("burst{burst}"), 0..40);
+            write_cri_lines(&mut log, base + Duration::from_secs(secs), &lines);
+            assert!(
+                log.rotations >= before + 3,
+                "{what}: a burst must leave generations between the follower and 0.log"
+            );
+            expected.extend(lines);
+            received.push_str(&drain_follower(&mut follower));
+        }
+        assert_eq!(log.prune_errors, 0, "{what}");
+        assert!(rotated_files(&live).unwrap().len() >= 12, "{what}");
+        assert_eq!(received, joined(&expected), "clock {what}");
+    }
+}
+
+/// An HTTP/1.1 connection to one of the server's TLS listeners (verified as
+/// `server_name`) as `client`.
+async fn open_tls_connection(
+    addr: SocketAddr,
+    server_name: &'static str,
+    ca_pem: &str,
+    client: (&str, &str),
+) -> hyper::client::conn::http1::SendRequest<Empty<Bytes>> {
+    let mut roots = rustls::RootCertStore::empty();
+    for der in rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap() {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs: Vec<CertificateDer<'static>> = rk_authn::decode_pem_all(client.0, "CERTIFICATE")
+        .unwrap()
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let key = rk_authn::decode_pem_single_secret(client.1, "PRIVATE KEY").unwrap();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            certs,
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+        )
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+        .connect(ServerName::try_from(server_name).unwrap(), tcp)
+        .await
+        .unwrap();
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    sender
+}
+
+/// A streamed `GET` (`kubectl logs -f`): the status and the still-open body.
+async fn open_log_stream(
+    addr: SocketAddr,
+    server_name: &'static str,
+    path: &str,
+    ca_pem: &str,
+    client: (&str, &str),
+) -> (u16, hyper::body::Incoming) {
+    let mut sender = open_tls_connection(addr, server_name, ca_pem, client).await;
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", addr.port()))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    (resp.status().as_u16(), resp.into_body())
+}
+
+/// Reads `body` until `buf` holds `lines` complete lines (10 s without a frame fails).
+async fn read_stream_lines(body: &mut hyper::body::Incoming, buf: &mut Vec<u8>, lines: usize) {
+    while buf.iter().filter(|b| **b == b'\n').count() < lines {
+        let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "log stream stalled after {} of {lines} lines",
+                    buf.iter().filter(|b| **b == b'\n').count()
+                )
+            })
+            .expect("log stream ended early")
+            .unwrap();
+        if let Some(data) = frame.data_ref() {
+            buf.extend_from_slice(data);
+        }
+    }
+}
+
+/// Reads `body` to its end (the server closes a follow when the attempt ended).
+async fn read_stream_to_end(body: &mut hyper::body::Incoming, buf: &mut Vec<u8>) {
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(15), body.frame())
+        .await
+        .expect("log stream did not end")
+    {
+        if let Some(data) = frame.unwrap().data_ref() {
+            buf.extend_from_slice(data);
+        }
+    }
+}
+
+/// The fake runtime's newest attempt of `default/<pod uid>`'s `app` container
+/// that is running, with the log path the kubelet gave the runtime for it.
+async fn running_app_attempt(
+    handle: &ServerHandle,
+    pod_uid: &str,
+    attempt: u32,
+) -> (String, PathBuf) {
+    let fake = handle.fake_kubelet().expect("fake kubelet handles");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = fake.runtime.containers().into_iter().find(|c| {
+            c.pod_uid == pod_uid && c.name == "app" && c.attempt == attempt && c.is_running()
+        });
+        if let Some(c) = found {
+            let cfg = fake.runtime.container_config(&c.id).unwrap();
+            return (c.id, PathBuf::from(cfg.log_path));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attempt {attempt} of the app container never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// [R6 finding 5] `kubectl logs` / `kubectl logs -f` against the shipped server:
+/// `pods/log` is in discovery (and no connect subresource the server does not
+/// serve), the request is authorized as `get pods/log`, relayed by the API
+/// server to the node's kubelet endpoint (the port the Node publishes) and
+/// answered by the log follower from the files under the kubelet's log root.
+///
+/// The log files are written by `rustkube-rt`'s real writer at the path the
+/// kubelet handed the (fake) runtime, so rotation is the runtime's own. One
+/// follow stays open across several rotations and ends, complete, when the
+/// container is restarted; a request that arrives while the new attempt has no
+/// log file yet waits for it instead of serving the previous attempt's log
+/// ([R6 finding 6]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_endpoint() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "log-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    // Discovery lists what is served: `pods/log`, and no other connect subresource.
+    let (code, body) = raw_https_get(addr, "/api/v1", &ca, Some(admin)).await;
+    assert_eq!(code, 200, "{body}");
+    let v1: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let resources: Vec<&serde_json::Value> = v1["resources"].as_array().unwrap().iter().collect();
+    let log = resources
+        .iter()
+        .find(|r| r["name"] == "pods/log")
+        .expect("pods/log must be in /api/v1 discovery");
+    assert_eq!(log["kind"], "Pod");
+    assert_eq!(log["namespaced"], true);
+    assert_eq!(log["verbs"], serde_json::json!(["get"]));
+    for unserved in [
+        "pods/exec",
+        "pods/attach",
+        "pods/portforward",
+        "pods/proxy",
+        "services/proxy",
+        "nodes/proxy",
+    ] {
+        assert!(
+            !resources.iter().any(|r| r["name"] == unserved),
+            "{unserved} is not served and must not be in discovery"
+        );
+    }
+
+    // The Node publishes the port the kubelet endpoint really listens on.
+    let kubelet_addr = handle.kubelet_addr().expect("kubelet endpoint");
+    let node = remote
+        .get_typed::<NodeObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "log-node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.0.status.daemon_endpoints.kubelet_endpoint.port,
+        i32::from(kubelet_addr.port())
+    );
+
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "logs"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod = wait_for_pod_running(&remote, &ctx, "default", "logs", Duration::from_secs(10)).await;
+    let uid = pod.metadata.uid.clone();
+    let (id0, path0) = running_app_attempt(&handle, &uid, 0).await;
+    let log_root = dir.path().join("logs");
+    assert_eq!(
+        path0,
+        log_root
+            .join(format!("default_logs_{uid}"))
+            .join("app")
+            .join("0.log")
+    );
+    let policy = RotationPolicy {
+        max_size: 2048,
+        max_files: 64,
+    };
+    let mut log0 = CriLog::open(&log_root, &path0, policy).unwrap();
+    let mut attempt0 = numbered("attempt0", 0..5);
+    write_cri_lines(&mut log0, SystemTime::now(), &attempt0);
+
+    let base = "/api/v1/namespaces/default/pods/logs/log";
+    let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
+    assert_eq!((code, body.as_str()), (200, joined(&attempt0).as_str()));
+    let (code, body) = raw_https_get(addr, &format!("{base}?tailLines=2"), &ca, Some(admin)).await;
+    assert_eq!(
+        (code, body.as_str()),
+        (200, joined(&attempt0[3..]).as_str())
+    );
+    let (code, body) =
+        raw_https_get(addr, &format!("{base}?container=nosuch"), &ca, Some(admin)).await;
+    assert_eq!(code, 400, "{body}");
+
+    // `kubectl logs -f`, held open across rotations made by the real writer.
+    let (code, mut stream) = open_log_stream(
+        addr,
+        "localhost",
+        &format!("{base}?follow=true"),
+        &ca,
+        admin,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let mut followed = Vec::new();
+    read_stream_lines(&mut stream, &mut followed, attempt0.len()).await;
+    for burst in 0..6 {
+        let lines = numbered(&format!("attempt0-burst{burst}"), 0..40);
+        write_cri_lines(&mut log0, SystemTime::now(), &lines);
+        attempt0.extend(lines);
+        // Mostly let the follower fall generations behind; sometimes let it catch up.
+        if burst % 3 == 2 {
+            read_stream_lines(&mut stream, &mut followed, attempt0.len()).await;
+        }
+    }
+    assert!(log0.rotations >= 4, "rotations: {}", log0.rotations);
+    read_stream_lines(&mut stream, &mut followed, attempt0.len()).await;
+    assert_eq!(
+        String::from_utf8(followed.clone()).unwrap(),
+        joined(&attempt0)
+    );
+
+    // Container restart during the follow: the last lines of the attempt are
+    // delivered, then the stream ends (as upstream: a follow is of one attempt).
+    let last = numbered("attempt0-last", 0..3);
+    write_cri_lines(&mut log0, SystemTime::now(), &last);
+    attempt0.extend(last);
+    drop(log0);
+    handle.fake_kubelet().unwrap().runtime.crash(&id0, 1);
+    read_stream_to_end(&mut stream, &mut followed).await;
+    assert_eq!(
+        String::from_utf8(followed).unwrap(),
+        joined(&attempt0),
+        "the follow must deliver every line of the attempt once, in order"
+    );
+
+    // The restarted attempt logs to `1.log`, which does not exist yet: a request
+    // now waits for it. The newest file on disk is attempt 0's and is not served.
+    let (_id1, path1) = running_app_attempt(&handle, &uid, 1).await;
+    assert_eq!(path1.file_name().unwrap(), "1.log");
+    assert!(!path1.exists());
+    let pending = {
+        let (ca, cert, key) = (
+            ca.clone(),
+            kc.client_cert_pem.clone(),
+            kc.client_key_pem.clone(),
+        );
+        tokio::spawn(async move { raw_https_get(addr, base, &ca, Some((&cert, &key))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !pending.is_finished(),
+        "a request must wait for the attempt's log file"
+    );
+    let attempt1 = numbered("attempt1", 0..4);
+    let mut log1 = CriLog::open(&log_root, &path1, policy).unwrap();
+    write_cri_lines(&mut log1, SystemTime::now(), &attempt1);
+    let (code, body) = pending.await.unwrap();
+    assert_eq!((code, body.as_str()), (200, joined(&attempt1).as_str()));
+
+    // `--previous` is the attempt before the runtime's current one.
+    let (code, body) =
+        raw_https_get(addr, &format!("{base}?previous=true"), &ca, Some(admin)).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body.ends_with(&joined(&attempt0[attempt0.len() - 3..])),
+        "{body}"
+    );
+    assert!(!body.contains("attempt1"), "{body}");
+
+    // Authorized like upstream: `get pods/log` in the namespace, nothing less.
+    let alice = handle
+        .pki()
+        .issue_client_cert("alice", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let alice_pem = (alice.cert_pem.as_str(), alice.key_pem.as_str());
+    let (code, body) = raw_https_get(addr, base, &ca, Some(alice_pem)).await;
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("pods/log") || body.contains("\"log\""),
+        "{body}"
+    );
+    remote
+        .create_typed(
+            &ctx,
+            &CrObj(ClusterRole {
+                type_meta: ClusterRole::type_meta(),
+                metadata: ObjectMeta {
+                    name: "pod-log-reader".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![rule(&["get"], "", &["pods/log"], &[])]),
+                aggregation_rule: None,
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .create_typed(
+            &ctx,
+            &user_binding("alice-pod-log-reader", "alice", "pod-log-reader"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    wait_until("alice may read pod logs", || async {
+        raw_https_get(addr, base, &ca, Some(alice_pem)).await.0 == 200
+    })
+    .await;
+    // ... which does not open the node's kubelet endpoint to her.
+    // (Its certificate is the node's: the node name and IP, not `localhost`.)
+    let kubelet_path = "/containerLogs/default/logs/app";
+    for (who, client, want) in [("alice", alice_pem, 403), ("admin", admin, 200)] {
+        let (code, mut body) =
+            open_log_stream(kubelet_addr, "log-node", kubelet_path, &ca, client).await;
+        let mut text = Vec::new();
+        read_stream_to_end(&mut body, &mut text).await;
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(code, want, "{who} at the kubelet endpoint: {text}");
+        if want == 200 {
+            assert_eq!(text, joined(&attempt1));
+        }
+    }
+
+    // The other connect subresources are not served (and not in discovery).
+    for unserved in ["exec?command=true", "attach", "portforward", "proxy/"] {
+        let path = format!("/api/v1/namespaces/default/pods/logs/{unserved}");
+        let (code, body) = raw_https_get(addr, &path, &ca, Some(admin)).await;
+        assert_eq!(code, 404, "{path}: {body}");
+    }
+
+    // A pod that is not there.
+    let (code, body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/pods/absent/log",
+        &ca,
+        Some(admin),
+    )
+    .await;
+    assert_eq!(code, 404, "{body}");
+
+    // The request is audited as what it is.
+    let audited = handle.audit().any(|r| {
+        r.username == "alice"
+            && r.resource == "pods"
+            && r.subresource == "log"
+            && r.status_code == 200
+    });
+    assert!(audited, "the relayed pods/log request must be audited");
+
+    handle.shutdown().await.unwrap();
+}

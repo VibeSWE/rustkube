@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -39,7 +39,8 @@ use rk_kubelet_streaming::auth::{
 };
 use rk_kubelet_streaming::backend::{
     AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogState, ContainerLogStatus,
-    InMemoryLogResolver, ProcessIo, StreamingBackend, locate_cri_log_confined,
+    InMemoryLogResolver, ProcessIo, StreamingBackend, locate_cri_log_at_least,
+    locate_cri_log_confined,
 };
 use rk_kubelet_streaming::portforward::{NetnsDialer, NetnsPathDialer};
 use rk_kubelet_streaming::scm::{HelperHandler, HelperServer, ScmBackend, Spawned, dial_in_netns};
@@ -2145,6 +2146,282 @@ async fn container_logs_follow_survives_slow_log_rotation_under_fs_discovery() {
     .expect("follow stream did not end after pod log directory removal");
 
     handle.shutdown().await;
+}
+
+/// A backend that, like a kubelet, knows from the container's status which restart
+/// attempt is current (`attempt`), and resolves its log with
+/// [`locate_cri_log_at_least`]. `after_first_resolve` runs once, right after the first
+/// resolution: whatever happens to the container between "which attempt?" and the open.
+struct AttemptBoundBackend {
+    log_root: PathBuf,
+    attempt: AtomicU64,
+    resolves: AtomicUsize,
+    after_first_resolve: Box<dyn Fn(&AttemptBoundBackend) + Send + Sync>,
+}
+
+impl StreamingBackend for AttemptBoundBackend {
+    fn exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn attach<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn dial<'a>(
+        &'a self,
+        _pod: &'a PodRef,
+        _port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn log_target(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        let attempt = self.attempt.load(Ordering::SeqCst);
+        let resolved = locate_cri_log_at_least(&self.log_root, target, previous, attempt);
+        if self.resolves.fetch_add(1, Ordering::SeqCst) == 0 {
+            (self.after_first_resolve)(self);
+        }
+        resolved
+    }
+}
+
+/// R6 finding 6: a log request is bound to the container attempt that is current, not
+/// to whichever `<n>.log` happens to be the newest on disk when it arrives.
+///
+/// Over real mTLS HTTP, with a backend that knows the current attempt:
+/// * **start during a rotation** — the current attempt's `1.log` was just renamed away
+///   and the runtime has not reopened it; `0.log` (the previous attempt) is the newest
+///   numeric file. The request waits for `1.log` and serves it.
+/// * **start during a restart** — attempt 2 is current but has not created `2.log`;
+///   a follow waits for it and streams attempt 2.
+/// * **restart between "which attempt?" and the open** — the attempt named first is
+///   already replaced when its file is opened; the stream starts on the new one.
+/// * **the file never appears** — `404` after the bounded wait, never another
+///   attempt's log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_start_is_bound_to_the_current_attempt() {
+    fn line(text: &str) -> String {
+        format!("2026-01-01T00:00:01Z stdout F {text}\n")
+    }
+    async fn start(pki: &TestPki, backend: Arc<AttemptBoundBackend>) -> ServerHandle {
+        KubeletServer::new(
+            NODE_NAME,
+            pki.tls_material(),
+            pki.authenticator(),
+            test_authorizer(),
+            backend,
+        )
+        .unwrap()
+        .with_limits(ServerLimits {
+            log_poll_interval: Duration::from_millis(15),
+            ..ServerLimits::default()
+        })
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap()
+    }
+    async fn get(
+        pki: &TestPki,
+        addr: SocketAddr,
+        uri: &str,
+    ) -> (StatusCode, hyper::body::Incoming) {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = pki
+            .tls_connector(Some(&pki.admin_client))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (resp.status(), resp.into_body())
+    }
+    async fn read_until(body: &mut hyper::body::Incoming, out: &mut String, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !out.contains(needle) {
+                let frame = body.frame().await.expect("stream ended early").unwrap();
+                if let Ok(data) = frame.into_data() {
+                    out.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {needle:?}; got {out:?}"));
+    }
+    fn fixture(pod: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let log_root = dir.path().join("pods");
+        let ctr_dir = log_root
+            .join(format!("default_{pod}_0006-f00d"))
+            .join("app");
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        (dir, log_root, ctr_dir)
+    }
+    fn backend(
+        log_root: &Path,
+        attempt: u64,
+        after_first_resolve: Box<dyn Fn(&AttemptBoundBackend) + Send + Sync>,
+    ) -> Arc<AttemptBoundBackend> {
+        Arc::new(AttemptBoundBackend {
+            log_root: log_root.to_path_buf(),
+            attempt: AtomicU64::new(attempt),
+            resolves: AtomicUsize::new(0),
+            after_first_resolve,
+        })
+    }
+    let pki = Arc::new(TestPki::new());
+    // A rotated generation named as `rustkube-rt` names it.
+    let rotated_1 = format!(
+        "1.log.{}",
+        rk_crilog::RotationStamp::from_unix(1_767_225_601, 7)
+    );
+
+    // Start during a rotation of the current attempt.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("rotating");
+        std::fs::write(ctr_dir.join("0.log"), line("attempt0-must-not-be-served")).unwrap();
+        std::fs::write(ctr_dir.join(&rotated_1), line("attempt1-rotated")).unwrap();
+        let handle = start(&pki, backend(&log_root, 1, Box::new(|_| {}))).await;
+        let addr = handle.local_addr();
+        let pending = {
+            let pki = Arc::clone(&pki);
+            tokio::spawn(async move {
+                let (status, body) = get(&pki, addr, "/containerLogs/default/rotating/app").await;
+                (status, body.collect().await.unwrap().to_bytes())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !pending.is_finished(),
+            "the request must wait for the current attempt's log file"
+        );
+        std::fs::write(ctr_dir.join("1.log"), line("attempt1-reopened")).unwrap();
+        let (status, body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "attempt1-reopened\n", "during a rotation");
+        handle.shutdown().await;
+    }
+
+    // Start during a container restart: the new attempt has no log file yet.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("restarting");
+        std::fs::write(ctr_dir.join("0.log"), line("attempt0-must-not-be-served")).unwrap();
+        std::fs::write(ctr_dir.join("1.log"), line("attempt1-must-not-be-served")).unwrap();
+        let handle = start(&pki, backend(&log_root, 2, Box::new(|_| {}))).await;
+        let addr = handle.local_addr();
+        let pending = {
+            let pki = Arc::clone(&pki);
+            tokio::spawn(async move {
+                get(
+                    &pki,
+                    addr,
+                    "/containerLogs/default/restarting/app?follow=true",
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !pending.is_finished(),
+            "a follow must wait for the restarted attempt's log file"
+        );
+        std::fs::write(ctr_dir.join("2.log"), line("attempt2-first")).unwrap();
+        let (status, mut body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let mut out = String::new();
+        read_until(&mut body, &mut out, "attempt2-first\n").await;
+        let mut log2 = OpenOptions::new()
+            .append(true)
+            .open(ctr_dir.join("2.log"))
+            .unwrap();
+        log2.write_all(line("attempt2-second").as_bytes()).unwrap();
+        read_until(&mut body, &mut out, "attempt2-second\n").await;
+        assert_eq!(out, "attempt2-first\nattempt2-second\n", "during a restart");
+        // `previous` is the attempt before the current one, whether or not the
+        // current one has a file.
+        let (status, body) = get(
+            &pki,
+            addr,
+            "/containerLogs/default/restarting/app?previous=true",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.collect().await.unwrap().to_bytes(),
+            "attempt1-must-not-be-served\n"
+        );
+        handle.shutdown().await;
+    }
+
+    // The container restarts between the resolution and the open.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("raced");
+        std::fs::write(ctr_dir.join("1.log"), line("attempt1-already-replaced")).unwrap();
+        let next = ctr_dir.join("2.log");
+        let restart = Box::new(move |b: &AttemptBoundBackend| {
+            std::fs::write(&next, line("attempt2-current")).unwrap();
+            b.attempt.store(2, Ordering::SeqCst);
+        });
+        let handle = start(&pki, backend(&log_root, 1, restart)).await;
+        let (status, body) = get(
+            &pki,
+            handle.local_addr(),
+            "/containerLogs/default/raced/app",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.collect().await.unwrap().to_bytes(),
+            "attempt2-current\n",
+            "a stream must not begin on an attempt that was already replaced"
+        );
+        handle.shutdown().await;
+    }
+
+    // The current attempt's file never appears: not found, never another attempt's log.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("stuck");
+        std::fs::write(ctr_dir.join("0.log"), line("attempt0-must-not-be-served")).unwrap();
+        std::fs::write(ctr_dir.join(&rotated_1), line("attempt1-rotated")).unwrap();
+        let handle = start(&pki, backend(&log_root, 1, Box::new(|_| {}))).await;
+        let started = std::time::Instant::now();
+        let (status, body) = get(
+            &pki,
+            handle.local_addr(),
+            "/containerLogs/default/stuck/app",
+        )
+        .await;
+        let text = String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+        assert!(!text.contains("attempt0"), "{text}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(500) && waited < Duration::from_secs(10),
+            "the wait for the attempt's file must be bounded, took {waited:?}"
+        );
+        handle.shutdown().await;
+    }
 }
 
 // -----------------------------------------------------------------------------

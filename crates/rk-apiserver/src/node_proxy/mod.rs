@@ -329,8 +329,19 @@ impl NodeProxy {
         self.tunnels.get()
     }
 
-    /// Serves one routed connect-subresource request for `identity`.
-    pub(crate) async fn serve<S: KvStore>(
+    /// Serves one routed connect-subresource request for `identity`:
+    /// authorizes it against `p` (`get pods/log`, `create pods/exec`, …),
+    /// admits its options, locates the kubelet (or backend) and relays.
+    ///
+    /// Public for a server with its own HTTP front end that routes
+    /// ([`ProxyRoute::parse`]) some or all connect subresources here instead
+    /// of using [`ApiServer::with_node_proxy`](crate::ApiServer::with_node_proxy);
+    /// such a server advertises exactly what it routes
+    /// ([`ApiCatalog::set_connect_subresource`](crate::catalog::ApiCatalog::set_connect_subresource)).
+    ///
+    /// # Errors
+    /// The `Status` to answer with (`403`, `404`, `400`, `502`, …).
+    pub async fn serve<S: KvStore>(
         &self,
         p: &ApiPipeline<S>,
         identity: &Identity,

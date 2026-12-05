@@ -1,0 +1,16 @@
+[package]
+name = "rk-crilog"
+description = "Tier 1: the on-disk naming contract of rotated CRI container logs (`<attempt>.log.<stamp>`), shared by the runtime's writer (rustkube-rt) and the kubelet's log follower (rk-kubelet-streaming). Zero dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Zero dependencies on purpose: `rustkube-rt` (rustix + anchor protocol only) and the
+# Tier-2 kubelet streaming server both link it, so writer and reader can never
+# disagree about what a rotated generation is called or how generations are ordered.
+[dependencies]
+
+[lints]
+workspace = true

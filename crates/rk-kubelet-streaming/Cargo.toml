@@ -8,7 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 # Tier 2 subsystem service (`cargo xtask dep-lint`): Tier-0/1 libraries only
-# (`rk-stream` framing, `rk-authn` / `rk-authz` policy, `rk-metrics` encoder). The
+# (`rk-stream` framing, `rk-authn` / `rk-authz` policy, `rk-metrics` encoder, the
+# `rk-crilog` rotated-log naming contract it shares with the runtime's writer). The
 # container runtime is reached exclusively through the `StreamingBackend` seam or the
 # `SCM_RIGHTS` helper socket (`scm`), never by linking a Tier-3 runtime crate.
 [dependencies]
@@ -20,6 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rk-authn.workspace = true
 rk-authz.workspace = true
 rk-client-api.workspace = true
+rk-crilog.workspace = true
 rk-metrics.workspace = true
 rk-stream.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "pipe", "pty", "termios", "thread"] }

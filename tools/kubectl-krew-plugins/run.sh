@@ -18,6 +18,9 @@
 #                                      (default: ~/.cache/rustkube/kubectl-krew-plugins)
 #   SKEW_HARNESS_CACHE=<dir>           Pinned kubectl binary cache directory
 #
+# The release-binary stage (`kubectl logs -f` + stern against the shipped
+# `rustkube server --single-node` binary) is `run-release.sh` next to this script.
+#
 # Usage:
 #   tools/kubectl-krew-plugins/run.sh [extra test_krew_plugins.py args...]
 set -euo pipefail

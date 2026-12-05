@@ -622,6 +622,36 @@ impl ClusterPki {
             .sign_leaf(&spec, &SystemClock)
             .map_err(|e| err_pki(format!("sign client cert for {common_name:?}: {e}")))
     }
+
+    /// Signs a serving certificate for this node's kubelet endpoint under the
+    /// cluster CA (`CN=system:node:<node-name>`; SANs: the node name and,
+    /// unless unspecified, the node IP the API server dials). It is issued
+    /// anew on every start and never written to disk.
+    ///
+    /// # Errors
+    /// [`ServerError`] if signing fails.
+    pub fn issue_kubelet_serving_cert(
+        &self,
+        node_name: &str,
+        node_ip: IpAddr,
+    ) -> Result<rk_authn::SignedCertificate, ServerError> {
+        let ips = if node_ip.is_unspecified() {
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ]
+        } else {
+            vec![node_ip]
+        };
+        let spec = LeafCertSpec::server(
+            format!("system:node:{node_name}"),
+            vec![node_name.to_owned()],
+            ips,
+        );
+        self.ca
+            .sign_leaf(&spec, &SystemClock)
+            .map_err(|e| err_pki(format!("sign kubelet serving cert for {node_name:?}: {e}")))
+    }
 }
 
 fn path_entry_exists(path: &Path) -> Result<bool, ServerError> {
