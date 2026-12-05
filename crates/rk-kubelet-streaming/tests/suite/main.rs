@@ -1404,6 +1404,117 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
     rig.handle.shutdown().await;
 }
 
+/// Kubelet `ReadLogs` parity: a caught-up `follow=true` stream ends with EOF once the
+/// followed container instance exits (restart to a newer attempt, or runtime state
+/// removed on pod teardown) after draining its last bytes, while a live instance keeps
+/// streaming across several state checks. `previous=true&follow=true` ends at EOF.
+/// (`stern` relies on this: it prints `- pod › container` and re-tails the restarted
+/// instance; `kubectl logs -f` returns instead of hanging on a dead attempt.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_ends_when_followed_container_exits() {
+    let rig = TestRig::start(ServerLimits {
+        log_poll_interval: Duration::from_millis(15),
+        ..ServerLimits::default()
+    })
+    .await;
+    let log_dir = rig.log_root.join("default_restarter_dead-0001").join("app");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let state = |current_attempt, previous_attempt| ContainerLogState {
+        pod_uid: "dead-0001".into(),
+        current_attempt,
+        previous_attempt,
+    };
+    rig.log_resolver
+        .set("default", "restarter", "app", state(0, None));
+    let run0 = log_dir.join("0.log");
+    std::fs::write(&run0, "2026-01-01T00:00:01Z stdout F run0-line-0\n").unwrap();
+
+    async fn open_follow(rig: &TestRig, query: &str) -> hyper::body::Incoming {
+        let (mut sender, task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/containerLogs/default/restarter/app?{query}"))
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(task);
+        resp.into_body()
+    }
+    async fn read_until(collected: &mut String, body: &mut hyper::body::Incoming, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !collected.contains(needle) {
+                let frame = body.frame().await.expect("stream ended early").unwrap();
+                if let Ok(data) = frame.into_data() {
+                    collected.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for log line");
+    }
+    async fn read_to_eof(collected: &mut String, body: &mut hyper::body::Incoming, secs: u64) {
+        tokio::time::timeout(Duration::from_secs(secs), async {
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.unwrap().into_data() {
+                    collected.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        })
+        .await
+        .expect("follow stream did not end after the followed container exited");
+    }
+
+    // 1. A live instance keeps streaming across >2 liveness checks (no false EOF).
+    let mut body = open_follow(&rig, "follow=true").await;
+    let mut collected = String::new();
+    read_until(&mut collected, &mut body, "run0-line-0\n").await;
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+    let mut w0 = OpenOptions::new().append(true).open(&run0).unwrap();
+    writeln!(w0, "2026-01-01T00:00:02Z stdout F run0-line-1").unwrap();
+    w0.flush().unwrap();
+    read_until(&mut collected, &mut body, "run0-line-1\n").await;
+
+    // 2. Restart: the exiting instance flushes its last words, then attempt 1 starts.
+    writeln!(w0, "2026-01-01T00:00:03Z stdout F run0-last-words").unwrap();
+    w0.flush().unwrap();
+    drop(w0);
+    std::fs::write(
+        log_dir.join("1.log"),
+        "2026-01-01T00:00:04Z stdout F run1-line-0\n",
+    )
+    .unwrap();
+    rig.log_resolver
+        .set("default", "restarter", "app", state(1, Some(0)));
+    read_to_eof(&mut collected, &mut body, 10).await;
+    assert_eq!(
+        collected, "run0-line-0\nrun0-line-1\nrun0-last-words\n",
+        "old instance drained fully, never mixed with the new attempt, then EOF"
+    );
+
+    // 3. A new follow tails attempt 1 and ends once the runtime state is removed.
+    let mut body = open_follow(&rig, "follow=true").await;
+    let mut collected = String::new();
+    read_until(&mut collected, &mut body, "run1-line-0\n").await;
+    assert!(rig.log_resolver.remove("default", "restarter", "app"));
+    read_to_eof(&mut collected, &mut body, 10).await;
+    assert_eq!(collected, "run1-line-0\n");
+
+    // 4. `previous=true&follow=true` returns the terminated instance and ends at EOF.
+    rig.log_resolver
+        .set("default", "restarter", "app", state(1, Some(0)));
+    let mut body = open_follow(&rig, "previous=true&follow=true").await;
+    let mut collected = String::new();
+    read_to_eof(&mut collected, &mut body, 5).await;
+    assert_eq!(collected, "run0-line-0\nrun0-line-1\nrun0-last-words\n");
+
+    rig.handle.shutdown().await;
+}
+
 // -----------------------------------------------------------------------------
 // 3. /exec & /attach: WebSocket v5 + SPDY/3.1, real SCM_RIGHTS, PTY resize,
 //    NonZeroExitCode Status on channel 3, and v5 CLOSE half-close

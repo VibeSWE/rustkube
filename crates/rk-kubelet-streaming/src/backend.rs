@@ -444,7 +444,8 @@ pub trait StreamingBackend: Send + Sync + 'static {
     }
 }
 
-fn restart_index(name: &str) -> Option<u64> {
+/// Parse a CRI `<attempt>.log` file name into its container restart attempt index.
+pub(crate) fn restart_index(name: &str) -> Option<u64> {
     name.strip_suffix(".log")?.parse().ok()
 }
 
