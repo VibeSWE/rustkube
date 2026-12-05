@@ -27,6 +27,7 @@
 //! recorded terminal status (upstream `pod_workers.go`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -40,17 +41,20 @@ use tokio::time::Instant;
 use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
+use crate::dns::{read_host_resolv_conf, render_pod_resolv_conf};
 use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::lifecycle::{
-    backoff_key, container_argv, log_path, pod_grace, probe_kill_grace, pull_backoff_key,
-    pull_policy, resolve_env, resource_limits, security_config, should_restart,
+    backoff_key, container_argv, inject_kubernetes_service_env, log_path, pod_grace,
+    probe_kill_grace, pull_backoff_key, pull_policy, resolve_env, resource_limits, security_config,
+    should_restart,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
-    ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, NetworkAttachment,
-    PodNetwork, PodRuntime, SandboxConfig, SandboxInfo, TeardownHold, container_id,
+    ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, Mount,
+    NetworkAttachment, PodNetwork, PodRuntime, SandboxConfig, SandboxInfo, TeardownHold,
+    VolumeHandle, container_id,
 };
 use crate::status::{
     ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
@@ -187,6 +191,8 @@ struct PodState {
     sandbox_retry_at: Option<Instant>,
     pod_ips: Vec<String>,
     volumes: Option<PodVolumes>,
+    /// Materialised per-pod `/etc/resolv.conf` `(host_path, pinned_handle)`.
+    resolv_conf: Option<(PathBuf, VolumeHandle)>,
     /// Sources **as materialised** by the last successful `vols.setup`
     /// (token refresh deadlines included): a freshly fetched token only
     /// lands here once it is on disk.
@@ -788,13 +794,28 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
-        let res = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans))
-            .await
-            .map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
-            .and_then(|r| r);
+        let resolv_path = self.sh.config.resolv_conf_path.clone();
+        let kubelet_cfg = self.sh.config.clone();
+        let pod_snapshot = Arc::clone(&self.pod);
+        let res = tokio::task::spawn_blocking(move || {
+            let v = vols.setup(&uid, &plans)?;
+            let host_resolv = read_host_resolv_conf(&resolv_path);
+            let resolv_file =
+                match render_pod_resolv_conf(&pod_snapshot, &kubelet_cfg, host_resolv.as_deref()) {
+                    Some(content) => {
+                        vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
+                    }
+                    None => None,
+                };
+            Ok::<_, Error>((v, resolv_file))
+        })
+        .await
+        .map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
+        .and_then(|r| r);
         match res {
-            Ok(v) => {
+            Ok((v, resolv_file)) => {
                 self.st.volumes = Some(v);
+                self.st.resolv_conf = resolv_file;
                 // Materialised: commit the sources (and token deadlines).
                 self.st.sources = Some(pending);
                 self.st.sources_stale = false;
@@ -1416,12 +1437,33 @@ impl<E: KubeletEnv> Worker<E> {
         sources: &VolumeSources,
     ) -> Result<ContainerConfig> {
         let pod = &self.pod;
-        let env = resolve_env(pod, c, image, sources, &self.facts())?;
+        let mut env = resolve_env(pod, c, image, sources, &self.facts())?;
+        if let (Some(host), Some(port)) = (
+            self.sh.config.kubernetes_service_host.as_deref(),
+            self.sh.config.kubernetes_service_port,
+        ) {
+            inject_kubernetes_service_env(&mut env, host, port);
+        }
         let argv = container_argv(c, image, &env)?;
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
         let vols = self.st.volumes.as_ref().unwrap_or(&empty);
-        let mounts = container_mounts(c, vols, &forced_read_only(pod), &|s| expand(s, &lookup))?;
+        let mut mounts =
+            container_mounts(c, vols, &forced_read_only(pod), &|s| expand(s, &lookup))?;
+        if let Some((host_path, handle)) = &self.st.resolv_conf {
+            if !mounts
+                .iter()
+                .any(|m| m.container_path == "/etc/resolv.conf")
+            {
+                mounts.push(Mount {
+                    host_path: host_path.clone(),
+                    root: Some(handle.clone()),
+                    sub_path: String::new(),
+                    container_path: "/etc/resolv.conf".to_owned(),
+                    read_only: true,
+                });
+            }
+        }
         Ok(ContainerConfig {
             pod_uid: self.uid.clone(),
             pod_name: pod.metadata.name.clone(),

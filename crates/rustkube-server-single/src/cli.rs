@@ -36,6 +36,11 @@ Options:
   --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
   --service-cidr <CIDR>        Service ClusterIP range (default: 10.96.0.0/12)
   --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
+  --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
+  --cluster-domain <DOMAIN>    Cluster DNS domain suffix (default: cluster.local)
+  --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
+  --no-controllers             Disable in-process rk-controller-manager core controllers
+  --no-proxy                   Disable in-process rk-proxy nftables service proxy
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
   --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
   --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
@@ -97,6 +102,14 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         }
         "--service-cidr" => state.cfg.service_cidr = value.parse::<Ipv4Cidr>()?,
         "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
+        "--cluster-dns" => {
+            let ip = value
+                .parse::<IpAddr>()
+                .map_err(|e| err_config(format!("invalid --cluster-dns {value:?}: {e}")))?;
+            state.cfg.cluster_dns = Some(ip);
+        }
+        "--cluster-domain" => state.cfg.cluster_domain = value,
+        "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--runtime-socket" => state.runtime_socket = PathBuf::from(value),
         "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
@@ -196,6 +209,12 @@ where
             }
             "--no-metrics" => {
                 no_metrics = switch()?;
+            }
+            "--no-controllers" => {
+                state.cfg.enable_controllers = !switch()?;
+            }
+            "--no-proxy" => {
+                state.cfg.enable_proxy = !switch()?;
             }
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,

@@ -219,6 +219,8 @@ pub struct LaunchSpec {
     pub caps: Option<u64>,
     /// `KEY=VALUE` environment.
     pub env: Vec<OsString>,
+    /// Bind mounts `(host_path, container_path, read_only)`.
+    pub mounts: Vec<(PathBuf, PathBuf, bool)>,
     /// Allocate a pty (`exec` only).
     pub tty: bool,
     /// Sandbox hostname (`sandbox` only).
@@ -294,6 +296,16 @@ impl LaunchSpec {
                 self.caps = Some(u64::from_str_radix(hex, 16).map_err(|_| bad("bad --caps"))?);
             }
             "--env" => self.env.push(it.next().ok_or_else(|| bad("--env"))?),
+            "--mount-ro" => {
+                let src = path(it.next())?;
+                let dst = path(it.next())?;
+                self.mounts.push((src, dst, true));
+            }
+            "--mount-rw" => {
+                let src = path(it.next())?;
+                let dst = path(it.next())?;
+                self.mounts.push((src, dst, false));
+            }
             "--hostname" => {
                 let v = it.next().ok_or_else(|| bad("--hostname"))?;
                 self.hostname = Some(v.into_string().map_err(|_| bad("bad --hostname"))?);
@@ -366,6 +378,11 @@ impl LaunchSpec {
         }
         if let Some(h) = &self.hostname {
             kv("--hostname", h.as_ref());
+        }
+        for (src, dst, ro) in &self.mounts {
+            a.push(if *ro { "--mount-ro" } else { "--mount-rw" }.into());
+            a.push(src.as_os_str().to_owned());
+            a.push(dst.as_os_str().to_owned());
         }
         for (k, on) in [
             ("--readonly-rootfs", self.readonly_rootfs),
@@ -694,7 +711,81 @@ fn setup_dev(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn setup_rootfs(root: &Path) -> io::Result<()> {
+/// Resolves `container_path` inside `root` without escaping `root` through
+/// symlinks (clamping absolute symlink targets like `/var/run -> /run` to
+/// `root`). Returns `(host_side_target, in_container_resolved_path)`.
+fn resolve_mount_target_in_rootfs(
+    root: &Path,
+    container_path: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    for c in container_path.components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(p) => pending.push_back(p.to_os_string()),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(bad("mount destination must be normalized absolute"));
+            }
+        }
+    }
+    let mut resolved_parts: Vec<OsString> = Vec::new();
+    let mut symlinks_followed = 0u32;
+    while let Some(comp) = pending.pop_front() {
+        let mut cur = root.to_path_buf();
+        for p in &resolved_parts {
+            cur.push(p);
+        }
+        cur.push(&comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                symlinks_followed += 1;
+                if symlinks_followed > 40 {
+                    return Err(bad("too many levels of symbolic links in mount target"));
+                }
+                let link = std::fs::read_link(&cur)?;
+                let mut extra: Vec<OsString> = Vec::new();
+                if link.is_absolute() {
+                    resolved_parts.clear();
+                }
+                for lc in link.components() {
+                    match lc {
+                        Component::RootDir | Component::CurDir => {}
+                        Component::Normal(p) => extra.push(p.to_os_string()),
+                        Component::ParentDir => {
+                            if extra.pop().is_none() {
+                                resolved_parts.pop();
+                            }
+                        }
+                        Component::Prefix(_) => {
+                            return Err(bad("invalid symlink target in rootfs"));
+                        }
+                    }
+                }
+                for item in extra.into_iter().rev() {
+                    pending.push_front(item);
+                }
+            }
+            Ok(_) | Err(_) => {
+                resolved_parts.push(comp);
+            }
+        }
+    }
+    let mut host_target = root.to_path_buf();
+    let mut in_container = PathBuf::from("/");
+    for p in &resolved_parts {
+        host_target.push(p);
+        in_container.push(p);
+    }
+    Ok((host_target, in_container))
+}
+
+fn setup_rootfs(
+    root: &Path,
+    mounts: &[(PathBuf, PathBuf, bool)],
+) -> io::Result<Vec<(PathBuf, bool)>> {
     step(
         "bind rootfs",
         rustix::mount::mount_bind_recursive(root, root),
@@ -722,13 +813,36 @@ fn setup_rootfs(root: &Path) -> io::Result<()> {
             None,
         );
     }
+    // Apply container bind mounts in increasing container-path depth order so
+    // parent mounts precede nested sub-mounts.
+    let mut ordered: Vec<&(PathBuf, PathBuf, bool)> = mounts.iter().collect();
+    ordered.sort_by_key(|(_, dst, _)| dst.components().count());
+    let mut applied_mounts: Vec<(PathBuf, bool)> = Vec::with_capacity(ordered.len());
+    for (src, dst, read_only) in ordered {
+        let src_meta = step("stat mount source", std::fs::metadata(src))?;
+        let (target, in_container) = step(
+            "resolve mount target",
+            resolve_mount_target_in_rootfs(root, dst),
+        )?;
+        if src_meta.is_dir() {
+            step("mkdir mount target", std::fs::create_dir_all(&target))?;
+        } else {
+            if let Some(parent) = target.parent() {
+                step("mkdir mount parent", std::fs::create_dir_all(parent))?;
+            }
+            step("touch mount target", ensure_file(&target))?;
+        }
+        step("bind mount", rustix::mount::mount_bind(src, &target))?;
+        applied_mounts.push((in_container, *read_only));
+    }
     step("chdir rootfs", rustix::process::chdir(root))?;
     step("pivot_root", rustix::process::pivot_root(".", "."))?;
     step(
         "umount old root",
         rustix::mount::unmount(".", UnmountFlags::DETACH),
     )?;
-    step("chdir /", rustix::process::chdir("/"))
+    step("chdir /", rustix::process::chdir("/"))?;
+    Ok(applied_mounts)
 }
 
 fn build_mounts(spec: &LaunchSpec) -> io::Result<()> {
@@ -744,32 +858,60 @@ fn build_mounts(spec: &LaunchSpec) -> io::Result<()> {
             MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
         ),
     )?;
-    match &spec.rootfs {
-        Some(root) => setup_rootfs(root)?,
-        None => step(
-            "mount /proc",
-            rustix::mount::mount(
-                "proc",
-                "/proc",
-                "proc",
-                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-                None,
-            ),
-        )?,
-    }
-    if spec.readonly_rootfs {
-        if spec.rootfs.is_none() {
+    let applied_mounts = match &spec.rootfs {
+        Some(root) => setup_rootfs(root, &spec.mounts)?,
+        None => {
+            if !spec.mounts.is_empty() {
+                return Err(bad("mounts require a rootfs"));
+            }
+            step(
+                "mount /proc",
+                rustix::mount::mount(
+                    "proc",
+                    "/proc",
+                    "proc",
+                    MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                    None,
+                ),
+            )?;
+            Vec::new()
+        }
+    };
+    let has_ro_mounts = applied_mounts.iter().any(|(_, ro)| *ro);
+    if spec.readonly_rootfs || has_ro_mounts {
+        if spec.readonly_rootfs && spec.rootfs.is_none() {
             return Err(bad("readonly_rootfs requires a rootfs"));
         }
         let info = step(
             "read mountinfo",
             std::fs::read_to_string("/proc/self/mountinfo"),
         )?;
-        for (point, flags) in readonly_targets(&info) {
-            step(
-                "remount read-only",
-                rustix::mount::mount_remount(&point, flags, ""),
-            )?;
+        let targets = readonly_targets(&info);
+        if spec.readonly_rootfs {
+            for (point, flags) in &targets {
+                let is_rw_mount = applied_mounts.iter().any(|(dst, ro)| !ro && dst == point);
+                if is_rw_mount {
+                    continue;
+                }
+                step(
+                    "remount read-only",
+                    rustix::mount::mount_remount(point, *flags, ""),
+                )?;
+            }
+        } else {
+            for (dst, ro) in &applied_mounts {
+                if !ro {
+                    continue;
+                }
+                let flags = targets
+                    .iter()
+                    .find(|(point, _)| point == dst)
+                    .map_or(MountFlags::BIND | MountFlags::RDONLY, |(_, f)| *f);
+                step(
+                    "remount bind read-only",
+                    rustix::mount::mount_remount(dst, flags, ""),
+                )?;
+            }
         }
     }
     Ok(())

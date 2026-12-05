@@ -150,6 +150,18 @@ pub struct KubeletConfig {
     pub delete_terminated_pods: bool,
     /// Mutable-volume rematerialisation period ([`defaults::VOLUME_REFRESH`]).
     pub volume_refresh_interval: Duration,
+    /// Cluster DNS server IPs injected into `ClusterFirst` pod `/etc/resolv.conf`
+    /// (empty disables automatic `/etc/resolv.conf` generation in hermetic tests).
+    pub cluster_dns: Vec<String>,
+    /// Cluster DNS domain suffix (default `"cluster.local"`).
+    pub cluster_domain: String,
+    /// Node upstream `resolv.conf` path for `dnsPolicy: Default` pods.
+    pub resolv_conf_path: PathBuf,
+    /// `default/kubernetes` Service ClusterIP injected as `KUBERNETES_SERVICE_HOST`
+    /// (when set together with [`Self::kubernetes_service_port`]).
+    pub kubernetes_service_host: Option<String>,
+    /// `default/kubernetes` Service port injected as `KUBERNETES_SERVICE_PORT` (typically `443`).
+    pub kubernetes_service_port: Option<u16>,
 }
 
 impl KubeletConfig {
@@ -185,6 +197,11 @@ impl KubeletConfig {
             pod_resync: defaults::POD_RESYNC,
             delete_terminated_pods: true,
             volume_refresh_interval: defaults::VOLUME_REFRESH,
+            cluster_dns: Vec::new(),
+            cluster_domain: "cluster.local".to_owned(),
+            resolv_conf_path: PathBuf::from("/etc/resolv.conf"),
+            kubernetes_service_host: None,
+            kubernetes_service_port: None,
         }
     }
 

@@ -20,6 +20,10 @@ pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
 pub const DEFAULT_POD_CIDR: &str = "10.244.0.0/16";
 /// Default `--node-name`.
 pub const DEFAULT_NODE_NAME: &str = "rustkube-node";
+/// Default `--cluster-domain` (upstream kubelet `--cluster-domain`).
+pub const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
+/// Default `--resolv-conf` (upstream kubelet `--resolv-conf`).
+pub const DEFAULT_RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Default `--data-dir`.
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/rustkube";
 /// Default `rustkube-rt` API socket (`--runtime-socket`), aligned with
@@ -59,7 +63,14 @@ impl Ipv4Cidr {
     /// ClusterIP for a service CIDR.
     #[must_use]
     pub fn first_host(self) -> Ipv4Addr {
-        Ipv4Addr::from(u32::from(self.addr).wrapping_add(1))
+        self.nth_host(1)
+    }
+
+    /// `offset`-th host address (`network + offset`), e.g. `+10` for `kube-dns`
+    /// (`10.96.0.10` in `10.96.0.0/12`).
+    #[must_use]
+    pub fn nth_host(self, offset: u32) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr).wrapping_add(offset))
     }
 
     /// `true` if `other` lies entirely inside `self`.
@@ -243,6 +254,20 @@ pub struct ServerConfig {
     pub service_cidr: Ipv4Cidr,
     /// Pod network range assigned to the node (`spec.podCIDR`).
     pub pod_cidr: Ipv4Cidr,
+    /// Cluster DNS IP (`kube-dns` Service ClusterIP) injected into `ClusterFirst`
+    /// pods' `/etc/resolv.conf` (default: `service_cidr + 10`, e.g. `10.96.0.10`).
+    pub cluster_dns: Option<IpAddr>,
+    /// Cluster DNS domain suffix (default: `"cluster.local"`).
+    pub cluster_domain: String,
+    /// Node upstream `resolv.conf` path for `dnsPolicy: Default` pods.
+    pub resolv_conf: PathBuf,
+    /// Run the Phase-1 `rk-controller-manager` core controllers (`Deployment`,
+    /// `ReplicaSet`, `EndpointSlice`, `Namespace`, `ServiceAccount`,
+    /// `RootCaPublisher`, `GarbageCollector`) in-process.
+    pub enable_controllers: bool,
+    /// Run `rk-proxy` (`inet rustkube_proxy` nftables Service proxy) in-process
+    /// when using [`RuntimeMode::Rt`].
+    pub enable_proxy: bool,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
     /// Optional JSON-lines audit log file (in addition to the in-memory ring).
@@ -298,6 +323,11 @@ impl ServerConfig {
                 addr: Ipv4Addr::new(10, 244, 0, 0),
                 prefix: 16,
             },
+            cluster_dns: None,
+            cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
+            resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
+            enable_controllers: true,
+            enable_proxy: true,
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
             },
@@ -322,6 +352,8 @@ impl ServerConfig {
         c.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         c.metrics_bind_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         c.runtime = RuntimeMode::Fake;
+        c.enable_controllers = false;
+        c.enable_proxy = false;
         c.wal = WalTuning {
             segment_bytes: 4 << 20,
             slots: 4,
@@ -373,6 +405,28 @@ impl ServerConfig {
     #[must_use]
     pub fn kubernetes_service_ip(&self) -> Ipv4Addr {
         self.service_cidr.first_host()
+    }
+
+    /// The `kube-dns` ClusterIP injected into `ClusterFirst` pods'
+    /// `/etc/resolv.conf` (`--cluster-dns`, or `service_cidr + 10` = `10.96.0.10`).
+    #[must_use]
+    pub fn cluster_dns_ip(&self) -> IpAddr {
+        self.cluster_dns
+            .unwrap_or_else(|| IpAddr::V4(self.service_cidr.nth_host(10)))
+    }
+
+    /// Non-loopback IPv4 endpoint address published in `EndpointSlice/default/kubernetes`.
+    /// Returns `None` when the server is loopback-only (`EndpointSlice` validation
+    /// forbids `127.0.0.0/8`).
+    #[must_use]
+    pub fn kubernetes_endpoint_ip(&self) -> Option<Ipv4Addr> {
+        let usable = |ip: IpAddr| match ip {
+            IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_link_local() => {
+                Some(v4)
+            }
+            _ => None,
+        };
+        usable(self.node_ip).or_else(|| usable(self.bind_addr.ip()))
     }
 
     /// Rejects configurations that can never work.

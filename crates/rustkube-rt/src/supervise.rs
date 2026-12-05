@@ -195,6 +195,20 @@ pub fn launch_spec(
         no_new_privs: spec.no_new_privs,
         caps: full.then_some(spec.capabilities),
         env: spec.env.iter().map(OsString::from).collect(),
+        mounts: if full {
+            spec.mounts
+                .iter()
+                .map(|m| {
+                    (
+                        PathBuf::from(&m.host_path),
+                        PathBuf::from(&m.container_path),
+                        m.read_only,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         tty: false,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),

@@ -211,6 +211,10 @@ run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEP
 run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh
 run_step "single-node-crash-recovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/single-node-crash-recovery/harness.py tools/single-node-crash-recovery/node_agent.py tools/single-node-crash-recovery/test_harness.py
 run_step "single-node-crash-recovery unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/single-node-crash-recovery/test_harness.py
+run_step "coredns-stock run.sh syntax check" bash -n tools/coredns-stock/run.sh
+run_step "coredns-stock syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/coredns-stock/test_coredns_stock.py tools/coredns-stock/test_unit.py
+run_step "coredns-stock unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
+run_step "coredns-stock unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh

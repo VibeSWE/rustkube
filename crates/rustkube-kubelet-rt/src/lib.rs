@@ -30,10 +30,9 @@
 //! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
 //!   with [`ErrorKind::Unsupported`] (the kubelet reports
 //!   `FailedCreatePodSandBox` and backs off).
-//! * `ContainerSpec` has no mount table: containers with volume mounts are
-//!   always rejected with [`ErrorKind::Unsupported`] (fail closed: a
-//!   container never starts without the volumes — and read-only guarantees —
-//!   its pod spec requires).
+//! * Bind mounts (`ContainerConfig::mounts`) are verified fd-only through
+//!   [`rk_kubelet::runtime::Mount::open_source`] before forwarding to
+//!   `rustkube-rt`'s `ContainerSpec::mounts`.
 //! * `shareProcessNamespace` is forwarded and rejected by `rustkube-rt` itself.
 //! * On kernels without `PIDFD_INFO_EXIT` (`< 6.15`) an exec's exit status is
 //!   not published and `exec_sync` reports `timed_out`.
@@ -468,16 +467,36 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
+/// Every bind mount is verified fd-only through [`rk_kubelet::runtime::Mount::open_source`]
+/// (rejecting unpinned roots or escaping `subPath`s before passing the path to
+/// `rustkube-rt`).
+///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for volume mounts (never silently dropped),
-/// [`ErrorKind::Invalid`] for unusable ids.
+/// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
+/// [`ErrorKind::Invalid`] for unusable ids or non-UTF-8 mount paths.
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
-    if !cfg.mounts.is_empty() {
-        return Err(err(
-            ErrorKind::Unsupported,
-            "volume mounts",
-            "the rustkube-rt Phase-1 ContainerSpec has no mount table",
-        ));
+    let mut mounts = Vec::with_capacity(cfg.mounts.len());
+    for m in &cfg.mounts {
+        // Verify source beneath the pinned volume root fd-only (guards against
+        // symlink / `..` / mount-crossing escapes in `subPath`).
+        let _verified_fd = m.open_source()?;
+        let host_path = if m.sub_path.is_empty() {
+            m.host_path.clone()
+        } else {
+            m.host_path.join(&m.sub_path)
+        };
+        let host_path = host_path.into_os_string().into_string().map_err(|p| {
+            err(
+                ErrorKind::Invalid,
+                "mount host path is not UTF-8",
+                &p.to_string_lossy(),
+            )
+        })?;
+        mounts.push(rustkube_rt::api::MountSpec {
+            host_path,
+            container_path: m.container_path.clone(),
+            read_only: m.read_only,
+        });
     }
     let s = &cfg.security;
     let capabilities = if s.privileged {
@@ -504,6 +523,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_quota_us: cfg.resources.cpu_quota_us,
         cpu_period_us: cfg.resources.cpu_period_us,
         log_path: cfg.log_path.clone(),
+        mounts,
     })
 }
 
@@ -1553,8 +1573,8 @@ mod tests {
             container_path: "/data".to_owned(),
             read_only: true,
         });
-        let e = container_spec(&cfg).expect_err("mounts");
-        assert_eq!(e.kind(), ErrorKind::Unsupported, "mounts fail closed");
+        let e = container_spec(&cfg).expect_err("unpinned mount");
+        assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
 
         cfg.mounts.clear();
         cfg.id = "../escape".to_owned();

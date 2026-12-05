@@ -58,13 +58,34 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             ));
         }
     }
-    if iso == Isolation::None && (!s.rootfs.is_empty() || s.readonly_rootfs) {
-        return bad("rootfs requires --isolation full");
+    if iso == Isolation::None && (!s.rootfs.is_empty() || s.readonly_rootfs || !s.mounts.is_empty())
+    {
+        return bad("rootfs and mounts require --isolation full");
     }
     if s.readonly_rootfs && s.rootfs.is_empty() {
         // Host-binary mode has no root of its own to make read-only: refuse instead of
         // reporting a read-only root that is not.
         return bad("readonly_rootfs requires a rootfs");
+    }
+    if !s.mounts.is_empty() && s.rootfs.is_empty() {
+        return bad("mounts require a rootfs");
+    }
+    for m in &s.mounts {
+        if m.host_path.is_empty()
+            || m.host_path.contains('\0')
+            || !ids::is_normalized_absolute(Path::new(&m.host_path))
+        {
+            return bad("mount host_path must be a normalized absolute NUL-free path");
+        }
+        if m.container_path.is_empty()
+            || m.container_path == "/"
+            || m.container_path.contains('\0')
+            || !ids::is_normalized_absolute(Path::new(&m.container_path))
+        {
+            return bad(
+                "mount container_path must be a non-root normalized absolute NUL-free path",
+            );
+        }
     }
     if s.cpu_quota_us > 0 && s.cpu_period_us > 0 && s.cpu_period_us < 1000 {
         return bad("cpu_period_us must be >= 1000");

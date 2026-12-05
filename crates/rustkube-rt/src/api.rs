@@ -100,6 +100,17 @@ pub struct SandboxSpec {
     pub share_pid: bool,
 }
 
+/// Bind mount applied inside a container's mount namespace before `pivot_root`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MountSpec {
+    /// Absolute source path on the host (validated/pinned by kubelet).
+    pub host_path: String,
+    /// Absolute destination path inside the container rootfs.
+    pub container_path: String,
+    /// Remount the bind target read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`).
+    pub read_only: bool,
+}
+
 /// Container spec (OCI-process subset the launcher applies).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainerSpec {
@@ -140,6 +151,8 @@ pub struct ContainerSpec {
     pub cpu_period_us: u32,
     /// Absolute CRI log path, strictly below rt's `--log-root`.
     pub log_path: String,
+    /// Host-to-container bind mounts (applied only in `--isolation full` with a rootfs).
+    pub mounts: Vec<MountSpec>,
 }
 
 /// Container lifecycle state.
@@ -555,6 +568,12 @@ pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     w.u32(s.cpu_quota_us);
     w.u32(s.cpu_period_us);
     w.str(&s.log_path);
+    let nm = w.len(s.mounts.len());
+    for m in s.mounts.iter().take(nm) {
+        w.str(&m.host_path);
+        w.str(&m.container_path);
+        w.bool(m.read_only);
+    }
 }
 
 /// Encodes exit info (also used by the journal).
@@ -879,6 +898,18 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
         cpu_quota_us: r.u32()?,
         cpu_period_us: r.u32()?,
         log_path: r.string()?,
+        mounts: {
+            let nm = r.len(9)?;
+            let mut mounts = Vec::with_capacity(nm);
+            for _ in 0..nm {
+                mounts.push(MountSpec {
+                    host_path: r.string()?,
+                    container_path: r.string()?,
+                    read_only: r.bool()?,
+                });
+            }
+            mounts
+        },
     })
 }
 
@@ -1144,6 +1175,7 @@ pub(crate) mod strategies {
                 cpu_quota_us: t.7,
                 cpu_period_us: t.8,
                 log_path: "/var/log/pods/x/0.log".into(),
+                mounts: Vec::new(),
             })
     }
 

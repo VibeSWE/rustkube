@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_core::{Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
+use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding, Subject};
 use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
@@ -22,9 +23,10 @@ use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
 
 use crate::authz::{
-    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER,
-    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, rbac_syncer_identity, strip_node_scoped_resources, write_bootstrap_marker,
+    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER,
+    ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings,
+    bootstrap_cluster_roles, bootstrap_identity, rbac_syncer_identity, strip_node_scoped_resources,
+    write_bootstrap_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -111,6 +113,15 @@ wire_object!(
     true
 );
 wire_object!(ServiceObj, Service, "", "v1", "services", "Service", true);
+wire_object!(
+    EndpointSliceObj,
+    EndpointSlice,
+    "discovery.k8s.io",
+    "v1",
+    "endpointslices",
+    "EndpointSlice",
+    true
+);
 wire_object!(
     ClusterRoleObj,
     ClusterRole,
@@ -291,6 +302,101 @@ async fn ensure_kubernetes_service<C: RkClient>(
     Ok(())
 }
 
+fn kubernetes_endpoint_slice(
+    endpoint_ip: std::net::Ipv4Addr,
+    apiserver_port: u16,
+) -> EndpointSliceObj {
+    let mut labels = BTreeMap::new();
+    labels.insert(
+        "kubernetes.io/service-name".to_owned(),
+        "kubernetes".to_owned(),
+    );
+    labels.insert(
+        "endpointslice.kubernetes.io/managed-by".to_owned(),
+        "rustkube-apiserver".to_owned(),
+    );
+    let ip = endpoint_ip.to_string();
+    EndpointSliceObj(EndpointSlice {
+        type_meta: EndpointSlice::type_meta(),
+        metadata: ObjectMeta {
+            name: "kubernetes".to_owned(),
+            namespace: "default".to_owned(),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        address_type: "IPv4".to_owned(),
+        endpoints: Some(vec![Endpoint {
+            addresses: Some(vec![ip]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            ..Endpoint::default()
+        }]),
+        ports: Some(vec![EndpointPort {
+            name: Some("https".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(i32::from(apiserver_port)),
+            app_protocol: None,
+        }]),
+    })
+}
+
+async fn ensure_kubernetes_endpoint_slice<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    config: &ServerConfig,
+    apiserver_port: u16,
+) -> Result<(), ServerError> {
+    let Some(endpoint_ip) = config.kubernetes_endpoint_ip() else {
+        return Ok(());
+    };
+    let desired = kubernetes_endpoint_slice(endpoint_ip, apiserver_port);
+    let existing = match client
+        .get_typed::<EndpointSliceObj>(
+            ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(es) => Some(es),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => {
+            return Err(err_bootstrap(format!(
+                "get default/kubernetes EndpointSlice: {e}"
+            )));
+        }
+    };
+    let Some(mut existing) = existing else {
+        return match client
+            .create_typed(ctx, &desired, &CreateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_already_exists() => Ok(()),
+            Err(e) => Err(err_bootstrap(format!(
+                "create default/kubernetes EndpointSlice: {e}"
+            ))),
+        };
+    };
+    if existing.0.endpoints != desired.0.endpoints
+        || existing.0.ports != desired.0.ports
+        || existing.0.address_type != desired.0.address_type
+    {
+        existing.0.address_type = desired.0.address_type;
+        existing.0.endpoints = desired.0.endpoints;
+        existing.0.ports = desired.0.ports;
+        client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+            .map_err(|e| err_bootstrap(format!("update default/kubernetes EndpointSlice: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Reconciles `ClusterRoleBinding/system:node` so that the server-managed node
 /// subject matches ONLY the active `system:node:<node-name>`, replacing any
 /// stale previous `system:node:*` subject on node-name change.
@@ -367,6 +473,7 @@ fn is_server_managed_cluster_role(name: &str) -> bool {
             | ROLE_SA_CONTROLLER
             | ROLE_RBAC_SYNCER
             | ROLE_BOOTSTRAP
+            | ROLE_CONTROLLER_MANAGER
     )
 }
 
@@ -526,7 +633,10 @@ where
         let c = client.clone();
         let ctx = ctx.clone();
         let cfg = config.clone();
-        wave2.spawn(async move { ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await });
+        wave2.spawn(async move {
+            ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await?;
+            ensure_kubernetes_endpoint_slice(&c, &ctx, &cfg, apiserver_port).await
+        });
     }
     if plan == BootstrapPlan::UpgradePreMarker {
         // Narrow ONLY the PERSISTED `ClusterRole/system:node` rules in place (if

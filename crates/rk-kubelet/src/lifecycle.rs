@@ -180,6 +180,29 @@ fn push_env(out: &mut Vec<(String, String)>, k: String, v: String) {
     }
 }
 
+/// Injects the standard `default/kubernetes` Service environment variables
+/// (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, etc.) unless already
+/// present in `env` (so explicit container `env` entries always take precedence).
+pub fn inject_kubernetes_service_env(env: &mut Vec<(String, String)>, host: &str, port: u16) {
+    let port_str = port.to_string();
+    let tcp_url = format!("tcp://{host}:{port}");
+    let defaults = [
+        ("KUBERNETES_SERVICE_HOST", host.to_owned()),
+        ("KUBERNETES_SERVICE_PORT", port_str.clone()),
+        ("KUBERNETES_SERVICE_PORT_HTTPS", port_str.clone()),
+        ("KUBERNETES_PORT", tcp_url.clone()),
+        ("KUBERNETES_PORT_443_TCP", tcp_url),
+        ("KUBERNETES_PORT_443_TCP_PROTO", "tcp".to_owned()),
+        ("KUBERNETES_PORT_443_TCP_PORT", port_str),
+        ("KUBERNETES_PORT_443_TCP_ADDR", host.to_owned()),
+    ];
+    for (k, v) in defaults {
+        if !env.iter().any(|(existing, _)| existing == k) {
+            env.push((k.to_owned(), v));
+        }
+    }
+}
+
 /// Resolves the container environment: image `Env`, then `envFrom` (in
 /// order), then `env` (with `$(VAR)` expansion against earlier entries) —
 /// later definitions win, like upstream `makeEnvironmentVariables`.

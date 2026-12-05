@@ -94,6 +94,20 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// # Errors
     /// [`ErrorKind::Volume`].
     fn list_pods(&self) -> Result<Vec<String>>;
+    /// Writes a kubelet-managed per-pod file (e.g. `etc-resolv.conf`) under
+    /// `<root>/pods/<pod_uid>/<name>` and returns its host path and pinned
+    /// `O_PATH` handle. Cleaned up automatically by [`Self::teardown`].
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn write_pod_file(
+        &self,
+        _pod_uid: &str,
+        _name: &str,
+        _content: &[u8],
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        Ok(None)
+    }
 }
 
 /// Lifetime facts of one bound service-account token.
@@ -1271,6 +1285,79 @@ impl VolumeManager for HostVolumeManager {
             }
         }
         Ok(out)
+    }
+
+    fn write_pod_file(
+        &self,
+        pod_uid: &str,
+        name: &str,
+        content: &[u8],
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if pod_uid.is_empty()
+            || pod_uid.contains('/')
+            || pod_uid == "."
+            || pod_uid == ".."
+            || name.is_empty()
+            || name.contains('/')
+            || name == "."
+            || name == ".."
+        {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("invalid pod file target {pod_uid:?}/{name:?}"),
+            ));
+        }
+        let pod_dir = self.pods_dir.join(pod_uid);
+        std::fs::create_dir_all(&pod_dir).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("mkdir {}: {e}", pod_dir.display()),
+            )
+        })?;
+        let tmp_path = pod_dir.join(format!(".{name}.tmp"));
+        let final_path = pod_dir.join(name);
+        {
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("create {}: {e}", tmp_path.display()),
+                )
+            })?;
+            f.write_all(content).map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("write {}: {e}", tmp_path.display()),
+                )
+            })?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| {
+                    err(
+                        ErrorKind::Volume,
+                        format!("chmod {}: {e}", tmp_path.display()),
+                    )
+                })?;
+        }
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!(
+                    "rename {} -> {}: {e}",
+                    tmp_path.display(),
+                    final_path.display()
+                ),
+            )
+        })?;
+        let parent = std::fs::File::open(&pod_dir).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("open {}: {e}", pod_dir.display()),
+            )
+        })?;
+        let fd = pin_child(&parent, name)?;
+        Ok(Some((final_path, VolumeHandle::new(fd))))
     }
 }
 
