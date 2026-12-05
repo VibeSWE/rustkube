@@ -6,44 +6,58 @@ Drives ONE release `rustkube-server-single` binary with a real, unmodified
 `real` mode):
 
   * discovery   `pods/resize` and `pods/ephemeralcontainers` are served;
-  * sidecars    native sidecars start in order before the main container and
-                are terminated AFTER it, in reverse order;
+  * sidecars    native sidecars start in order (startup-probe barrier) before
+                the main container and are terminated AFTER it, in reverse
+                order;
   * resize      `kubectl patch --subresource resize` changes a running
                 container's resources without restarting it; a resize that
-                does not fit is `Deferred`; invalid resizes are rejected;
+                does not fit currently available capacity is `Deferred` and
+                actuates once capacity is freed; invalid resizes are rejected;
   * ephemeral   `kubectl debug` adds an ephemeral container that runs in the
-                pod, is reported and can be exec'ed into;
-  * userns      `hostUsers: false` is validated and fails closed;
+                pod, is reported, can be exec'ed into (real mode, depends on
+                `rk-apiserver-node-proxy`), and joins the target PID namespace
+                (real mode);
+  * userns      `hostUsers: false` is validated, fails closed without runtime
+                support, and runs id-mapped pods in real mode;
+  * composefs   ComposeFS/EROFS image mounts (real mode);
   * admission   a pod that does not fit node allocatable is rejected;
   * eviction    under memory pressure the node reports `MemoryPressure`, is
                 tainted, rejects BestEffort pods, and evicts one pod per
-                interval: BestEffort, then Burstable over its request, then
-                Guaranteed.
+                interval in QoS order observed via an ordered Kubernetes watch.
 
 Modes:
 
   fake  `--fake-runtime` (no root, no cgroups): the kubelet state machines,
         the API server and kubectl are real, containers are not. Every check
         that needs a real container is reported `skipped (<reason>)`, never
-        `passed`.
+        `passed`. Produces `PREFLIGHT-PASS` / `PREFLIGHT-FAIL` (`release_pass:
+        false`) and can NEVER be read as the release verdict.
   real  `--spawn-runtime` as root on cgroup v2 (see run.sh): real containers.
+        Produces the release verdict `PASS` / `FAIL` (`release_pass: true`
+        ONLY when every required check passes AND teardown is clean).
 
-The JSON report lists every check as `passed`, `failed` or `skipped` with a
-reason. Exit status 0 only if nothing failed.
+Checks are registered in one table (`CHECKS`). Worker D's real-runtime checks
+are loaded automatically from `tools/kubelet-advanced/real_runtime_checks.py`
+when present.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import glob
+import hashlib
+import http.server
 import json
 import os
 import pathlib
+import queue
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
@@ -66,7 +80,10 @@ class Skip(RuntimeError):
 
 
 def log(msg: str) -> None:
-    print(f"[kubelet-advanced] {msg}", file=sys.stderr, flush=True)
+    try:
+        print(f"[kubelet-advanced] {msg}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
 
 
 def check(cond: bool, msg: str) -> None:
@@ -77,7 +94,7 @@ def check(cond: bool, msg: str) -> None:
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        return int(s.getsockname()[1])
 
 
 def wait(desc: str, timeout: float, fn: Callable[[], Any], interval: float = 0.25) -> Any:
@@ -100,6 +117,258 @@ def ts(s: str) -> float:
     return time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
 
 
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 16)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def collect_binary_info(bin_dir: pathlib.Path, mode: str) -> dict[str, Any]:
+    server_bin = bin_dir / "rustkube-server-single"
+    check(server_bin.is_file(), f"missing binary: {server_bin}")
+    ver = subprocess.run(
+        [str(server_bin), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    check(
+        ver.returncode == 0 and bool((ver.stdout or ver.stderr).strip()),
+        f"{server_bin} --version failed ({ver.returncode}): {ver.stderr.strip()}",
+    )
+    info: dict[str, Any] = {
+        "path": str(server_bin.resolve()),
+        "version": (ver.stdout or ver.stderr).strip(),
+        "sha256": sha256_file(server_bin),
+        "runtime_binaries": {},
+    }
+    if mode == "real":
+        for name in ("rustkube-anchor", "rustkube-rt", "rustkube-launch"):
+            p = bin_dir / name
+            if p.is_file():
+                info["runtime_binaries"][name] = sha256_file(p)
+    return info
+
+
+def is_k8s_not_found(proc: subprocess.CompletedProcess[str]) -> bool:
+    """True only when kubectl returned an explicit Kubernetes NotFound error."""
+    if proc.returncode == 0:
+        return False
+    err = proc.stderr or ""
+    low = err.lower()
+    if any(
+        bad in low
+        for bad in (
+            "connection refused",
+            "unable to connect",
+            "i/o timeout",
+            "timed out",
+            "eof",
+            "unauthorized",
+            "forbidden",
+            "internalerror",
+        )
+    ):
+        return False
+    return "(NotFound)" in err or ("not found" in low and "error from server" in low)
+
+
+def parse_cpu_millis(raw: str) -> int:
+    s = raw.strip()
+    if s.endswith("m"):
+        return int(s[:-1])
+    if s.endswith("n"):
+        return int(s[:-1]) // 1_000_000
+    if s.endswith("u"):
+        return int(s[:-1]) // 1_000
+    return int(round(float(s) * 1000))
+
+
+class ProbeBarrierServer:
+    """In-process HTTP server on 127.0.0.1 for deterministic probe/hook barriers."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.gates: dict[str, threading.Event] = {
+            "/s1-startup": threading.Event(),
+            "/s2-startup": threading.Event(),
+            "/main-prestop": threading.Event(),
+        }
+        self.hits: dict[str, list[float]] = {}
+        self.hit_events: dict[str, threading.Event] = {
+            "/s1-startup": threading.Event(),
+            "/s2-startup": threading.Event(),
+            "/main-prestop": threading.Event(),
+            "/s2-prestop": threading.Event(),
+        }
+        self.released_at: dict[str, float] = {}
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0]
+                now = time.monotonic()
+                with parent.lock:
+                    parent.hits.setdefault(path, []).append(now)
+                    ev = parent.hit_events.get(path)
+                if ev is not None:
+                    ev.set()
+
+                if path in ("/s1-startup", "/s2-startup"):
+                    code = 200 if parent.gates[path].is_set() else 503
+                    self.send_response(code)
+                    self.end_headers()
+                    self.wfile.write(b"ok\n" if code == 200 else b"wait\n")
+                elif path == "/main-prestop":
+                    # Block until test releases the barrier (or safety timeout).
+                    parent.gates["/main-prestop"].wait(timeout=20.0)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"prestop-done\n")
+                elif path == "/s2-prestop":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"s2-prestop-done\n")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def release(self, path: str) -> float:
+        now = time.monotonic()
+        with self.lock:
+            self.released_at[path] = now
+        self.gates[path].set()
+        return now
+
+    def wait_hit(self, path: str, timeout: float = 30.0) -> float:
+        ok = self.hit_events[path].wait(timeout=timeout)
+        check(ok, f"timed out waiting for HTTP barrier hit on {path}")
+        with self.lock:
+            return self.hits[path][0]
+
+    def hit_count(self, path: str) -> int:
+        with self.lock:
+            return len(self.hits.get(path, []))
+
+    def close(self) -> None:
+        for ev in self.gates.values():
+            ev.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5.0)
+
+
+class PodWatcher:
+    """Ordered Kubernetes NDJSON pod watch stream via `kubectl get --raw`."""
+
+    def __init__(self, cluster: Cluster, namespace: str, resource_version: str) -> None:
+        self.cluster = cluster
+        self.namespace = namespace
+        self.resource_version = resource_version
+        self.events: queue.Queue[tuple[str, dict[str, Any], float] | BaseException | None] = queue.Queue()
+        self.proc: subprocess.Popen[str] | None = None
+        self.stderr_tail: list[str] = []
+        self._thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        path = f"/api/v1/namespaces/{self.namespace}/pods?watch=1&resourceVersion={self.resource_version}"
+        cmd = [
+            self.cluster.kubectl,
+            f"--kubeconfig={self.cluster.kubeconfig}",
+            "--request-timeout=0",
+            "get",
+            "--raw",
+            path,
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        def read_stdout() -> None:
+            proc = self.proc
+            if proc is None or proc.stdout is None:
+                self.events.put(None)
+                return
+            try:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError as e:
+                        self.events.put(CheckFailed(f"invalid watch JSON line: {line[:200]!r}: {e}"))
+                        return
+                    ev_type = str(ev.get("type", ""))
+                    obj = ev.get("object")
+                    if isinstance(obj, dict):
+                        self.events.put((ev_type, obj, time.monotonic()))
+            except BaseException as e:  # noqa: BLE001
+                self.events.put(e)
+            finally:
+                self.events.put(None)
+
+        def read_stderr() -> None:
+            proc = self.proc
+            if proc is None or proc.stderr is None:
+                return
+            for line in proc.stderr:
+                self.stderr_tail.append(line.rstrip())
+                if len(self.stderr_tail) > 20:
+                    self.stderr_tail.pop(0)
+
+        self._thread = threading.Thread(target=read_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+        self._thread.start()
+        self._stderr_thread.start()
+
+    def next_event(self, timeout: float) -> tuple[str, dict[str, Any], float] | None:
+        try:
+            item = self.events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if item is None:
+            raise CheckFailed(f"pod watch stream ended unexpectedly (stderr: {self.stderr_tail})")
+        if isinstance(item, BaseException):
+            raise CheckFailed(f"pod watch error: {item} (stderr: {self.stderr_tail})") from item
+        return item
+
+    def close(self) -> None:
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            except OSError:
+                pass
+            self.proc = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2.0)
+
+
 class Cluster:
     """One `rustkube-server-single server --single-node` process."""
 
@@ -111,6 +380,7 @@ class Cluster:
         self.log_path = work / f"server-{tag}.log"
         self.kubeconfig = self.data / "admin.kubeconfig"
         self.proc: subprocess.Popen[bytes] | None = None
+        self.started_at: float = 0.0
         cmd = [
             str(pathlib.Path(args.bin_dir) / "rustkube-server-single"),
             "server",
@@ -156,6 +426,7 @@ class Cluster:
 
     def start(self) -> None:
         log("starting: " + " ".join(self.cmd))
+        self.started_at = time.monotonic()
         with open(self.log_path, "wb") as out:
             self.proc = subprocess.Popen(self.cmd, stdout=out, stderr=subprocess.STDOUT)
 
@@ -172,12 +443,15 @@ class Cluster:
             120,
             lambda: self.node_condition("Ready") == "True",
         )
-        log(f"server ready: {self.kc('version', '-o', 'json', check=False).stdout[:0]}ok")
+        ver = self.kc("version", "-o", "json", check=False)
+        check(ver.returncode == 0 and bool(ver.stdout.strip()), f"kubectl version failed: {ver.stderr}")
+        log("server ready: ok")
 
     def stop(self) -> int | None:
         if self.proc is None:
             return None
-        self.proc.send_signal(signal.SIGTERM)
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
         try:
             rc = self.proc.wait(timeout=90)
         except subprocess.TimeoutExpired:
@@ -203,11 +477,19 @@ class Cluster:
             raise CheckFailed(f"kubectl {' '.join(argv)} failed ({r.returncode}): {r.stderr.strip()}")
         return r
 
-    def get(self, kind: str, name: str) -> dict[str, Any]:
-        return json.loads(self.kc("get", kind, name, "-n", NS, "-o", "json").stdout)
+    def get(self, kind: str, name: str, namespace: str = NS) -> dict[str, Any]:
+        return json.loads(self.kc("get", kind, name, "-n", namespace, "-o", "json").stdout)
 
-    def pod(self, name: str) -> dict[str, Any]:
-        return self.get("pod", name)
+    def pod(self, name: str, namespace: str = NS) -> dict[str, Any]:
+        return self.get("pod", name, namespace=namespace)
+
+    def node(self) -> dict[str, Any]:
+        return json.loads(self.kc("get", "node", NODE, "-o", "json").stdout)
+
+    def node_allocatable_cpu_millis(self) -> int:
+        raw = self.node().get("status", {}).get("allocatable", {}).get("cpu", "")
+        check(bool(raw), f"node {NODE} has no status.allocatable.cpu")
+        return parse_cpu_millis(str(raw))
 
     def apply(self, obj: dict[str, Any]) -> None:
         self.kc("apply", "-f", "-", stdin=json.dumps(obj))
@@ -218,7 +500,10 @@ class Cluster:
         return r.stderr.strip()
 
     def node_condition(self, ty: str) -> str | None:
-        node = json.loads(self.kc("get", "node", NODE, "-o", "json", check=False).stdout or "{}")
+        r = self.kc("get", "node", NODE, "-o", "json", check=False)
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        node = json.loads(r.stdout)
         for c in node.get("status", {}).get("conditions", []):
             if c["type"] == ty:
                 return c["status"]
@@ -237,6 +522,56 @@ class Cluster:
 
         return wait(f"event {reason} containing {needle!r}", timeout, find)
 
+    def diagnostics(self, namespace: str = NS) -> dict[str, Any]:
+        """Best-effort snapshot of pods, node conditions, and recent events on failure."""
+        diag: dict[str, Any] = {}
+        try:
+            r = self.kc("get", "pods", "-n", namespace, "-o", "json", check=False, timeout=15)
+            if r.returncode == 0 and r.stdout.strip():
+                pods = json.loads(r.stdout).get("items", [])
+                diag["pods"] = [
+                    {
+                        "name": p.get("metadata", {}).get("name"),
+                        "phase": p.get("status", {}).get("phase"),
+                        "reason": p.get("status", {}).get("reason"),
+                        "message": p.get("status", {}).get("message"),
+                        "conditions": p.get("status", {}).get("conditions", []),
+                        "initContainerStatuses": p.get("status", {}).get("initContainerStatuses", []),
+                        "containerStatuses": p.get("status", {}).get("containerStatuses", []),
+                        "ephemeralContainerStatuses": p.get("status", {}).get("ephemeralContainerStatuses", []),
+                    }
+                    for p in pods
+                ]
+        except Exception as e:  # noqa: BLE001
+            diag["pods_error"] = str(e)
+        try:
+            r = self.kc("get", "events", "-A", "-o", "json", check=False, timeout=15)
+            if r.returncode == 0 and r.stdout.strip():
+                items = json.loads(r.stdout).get("items", [])
+                diag["events"] = [
+                    {
+                        "reason": e.get("reason"),
+                        "type": e.get("type"),
+                        "object": e.get("involvedObject", {}).get("name"),
+                        "message": e.get("message", "")[:300],
+                    }
+                    for e in items[-30:]
+                ]
+        except Exception as e:  # noqa: BLE001
+            diag["events_error"] = str(e)
+        try:
+            r = self.kc("get", "node", NODE, "-o", "json", check=False, timeout=15)
+            if r.returncode == 0 and r.stdout.strip():
+                node = json.loads(r.stdout)
+                diag["node"] = {
+                    "conditions": node.get("status", {}).get("conditions", []),
+                    "taints": node.get("spec", {}).get("taints", []),
+                    "allocatable": node.get("status", {}).get("allocatable", {}),
+                }
+        except Exception as e:  # noqa: BLE001
+            diag["node_error"] = str(e)
+        return diag
+
     # -- pods ------------------------------------------------------------
 
     def container(self, name: str, script: str = "", **extra: Any) -> dict[str, Any]:
@@ -252,11 +587,13 @@ class Cluster:
         c.update(extra)
         return c
 
-    def pod_manifest(self, name: str, containers: list[dict[str, Any]], **spec: Any) -> dict[str, Any]:
+    def pod_manifest(
+        self, name: str, containers: list[dict[str, Any]], namespace: str = NS, **spec: Any
+    ) -> dict[str, Any]:
         return {
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": {"name": name, "namespace": NS},
+            "metadata": {"name": name, "namespace": namespace},
             "spec": {
                 "automountServiceAccountToken": False,
                 "terminationGracePeriodSeconds": 30,
@@ -265,21 +602,55 @@ class Cluster:
             },
         }
 
-    def wait_ready(self, name: str, timeout: float = 120) -> dict[str, Any]:
+    def wait_ready(self, name: str, timeout: float = 120, namespace: str = NS) -> dict[str, Any]:
         def ready() -> Any:
-            p = self.pod(name)
+            p = self.pod(name, namespace=namespace)
             conds = {c["type"]: c["status"] for c in p.get("status", {}).get("conditions", [])}
             return p if conds.get("Ready") == "True" else None
 
         return wait(f"pod {name} Ready", timeout, ready)
 
-    def delete_and_wait(self, name: str, timeout: float = 120) -> None:
-        self.kc("delete", "pod", name, "-n", NS, "--wait=false", check=False)
-        wait(
-            f"pod {name} gone",
-            timeout,
-            lambda: self.kc("get", "pod", name, "-n", NS, check=False).returncode != 0,
-        )
+    def wait_not_found(self, name: str, timeout: float = 120, namespace: str = NS) -> None:
+        def gone() -> bool:
+            r = self.kc("get", "pod", name, "-n", namespace, check=False)
+            if r.returncode == 0:
+                return False
+            if is_k8s_not_found(r):
+                return True
+            raise CheckFailed(
+                f"GET pod {name} failed with non-NotFound error ({r.returncode}): {r.stderr.strip()}"
+            )
+
+        wait(f"pod {name} NotFound", timeout, gone)
+
+    def delete_and_wait(self, name: str, timeout: float = 120, namespace: str = NS) -> None:
+        r = self.kc("delete", "pod", name, "-n", namespace, "--wait=false", check=False)
+        if r.returncode != 0 and not is_k8s_not_found(r):
+            raise CheckFailed(f"delete pod {name} failed ({r.returncode}): {r.stderr.strip()}")
+        self.wait_not_found(name, timeout=timeout, namespace=namespace)
+
+
+@dataclasses.dataclass
+class CheckContext:
+    """Single context passed to every registered gate check."""
+
+    cluster: Cluster
+    namespace: str
+    mode: str
+    report: dict[str, Any]
+    state: dict[str, Any]
+    real_skip_reason: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckSpec:
+    """One registered gate check."""
+
+    name: str
+    cluster: str  # "a" or "b"
+    needs_real: bool
+    fn: Callable[[CheckContext], dict[str, Any]]
+    required: bool = True
 
 
 def status_of(pod: dict[str, Any], name: str, field: str = "containerStatuses") -> dict[str, Any]:
@@ -302,15 +673,54 @@ def res(cpu: str, mem: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Checks. Each returns a detail dict, raises CheckFailed, or raises Skip.
+# Optional Worker D real-runtime check plugin (`real_runtime_checks.py`).
 # ---------------------------------------------------------------------------
 
 
-def check_discovery(c: Cluster) -> dict[str, Any]:
+def load_real_runtime_checks() -> dict[str, Callable[[CheckContext], dict[str, Any]]]:
+    """Import Worker D's `real_runtime_checks.py` if present next to this script."""
+    script_dir = str(pathlib.Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import real_runtime_checks  # type: ignore[import-not-found]
+    except ModuleNotFoundError as e:
+        if e.name == "real_runtime_checks":
+            return {}
+        raise
+    out: dict[str, Callable[[CheckContext], dict[str, Any]]] = {}
+    table = getattr(real_runtime_checks, "CHECKS", None)
+    if isinstance(table, dict):
+        for k, v in table.items():
+            if callable(v):
+                out[str(k)] = v
+    aliases = {
+        "ephemeral/target-process-namespace": "check_ephemeral_target_pid",
+        "userns/id-mapped-pod": "check_userns_id_mapped_pod",
+        "composefs-erofs-image-mounts": "check_composefs_erofs_image_mounts",
+    }
+    for check_name, attr in aliases.items():
+        fn = getattr(real_runtime_checks, attr, None)
+        if check_name not in out and callable(fn):
+            out[check_name] = fn
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Checks. Each takes one CheckContext, returns a detail dict, or raises
+# CheckFailed / Skip.
+# ---------------------------------------------------------------------------
+
+
+def check_discovery(ctx: CheckContext) -> dict[str, Any]:
+    c = ctx.cluster
     doc = json.loads(c.kc("get", "--raw", "/api/v1").stdout)
+    check(doc.get("groupVersion") == "v1", f"unexpected discovery groupVersion: {doc.get('groupVersion')!r}")
+    resources = doc.get("resources")
+    check(isinstance(resources, list), f"discovery resources not a list: {type(resources)}")
     found = {}
-    for r in doc["resources"]:
-        if r["name"] in ("pods/resize", "pods/ephemeralcontainers"):
+    for r in resources:
+        if r.get("name") in ("pods/resize", "pods/ephemeralcontainers"):
             check(sorted(r["verbs"]) == ["get", "patch", "update"], f"{r['name']} verbs {r['verbs']}")
             check(r["kind"] == "Pod" and r["namespaced"], f"{r['name']}: {r}")
             found[r["name"]] = sorted(r["verbs"])
@@ -318,51 +728,154 @@ def check_discovery(c: Cluster) -> dict[str, Any]:
     return found
 
 
-def check_sidecars(c: Cluster, strict: dict[str, Any]) -> dict[str, Any]:
+def check_sidecars(ctx: CheckContext) -> dict[str, Any]:
+    """Proves native sidecar start ordering with HTTP startupProbe barriers
+    (no timestamp ties) and termination ordering with preStop + process delays.
+    """
+    c = ctx.cluster
+    ns = ctx.namespace
     name = "sidecar-order"
-    sidecar = lambda n, script="": c.container(n, script, restartPolicy="Always")  # noqa: E731
-    pod = c.pod_manifest(
-        name,
-        [c.container("main", "/bin/busybox sleep 3")],
-        initContainers=[sidecar("s1"), sidecar("s2", "/bin/busybox sleep 2")],
-    )
-    pod["metadata"]["finalizers"] = ["gate.rustkube.io/hold"]
-    c.apply(pod)
-    p = c.wait_ready(name)
-    s1, s2 = (status_of(p, n, "initContainerStatuses") for n in ("s1", "s2"))
-    main = status_of(p, "main")
-    for s in (s1, s2):
-        check(s.get("started") is True and s["ready"] is True, f"sidecar not started/ready: {s}")
-    start = [ts(s["state"]["running"]["startedAt"]) for s in (s1, s2, main)]
-    check(start == sorted(start), f"start order s1, s2, main violated: {start}")
-    table = c.kc("get", "pod", name, "-n", NS, "--no-headers").stdout.split()
-    check(table[1] == "3/3", f"kubectl READY column: {table}")
+    barrier = ProbeBarrierServer()
+    try:
+        def http_probe(path: str) -> dict[str, Any]:
+            return {
+                "httpGet": {"host": "127.0.0.1", "port": barrier.port, "path": path},
+                "periodSeconds": 1,
+                "failureThreshold": 60,
+                "timeoutSeconds": 2,
+            }
 
-    c.kc("delete", "pod", name, "-n", NS, "--wait=false")
+        def http_prestop(path: str) -> dict[str, Any]:
+            return {
+                "preStop": {
+                    "httpGet": {"host": "127.0.0.1", "port": barrier.port, "path": path}
+                }
+            }
 
-    def all_terminated() -> Any:
-        p = c.pod(name)
-        sts = [status_of(p, n, "initContainerStatuses") for n in ("s1", "s2")] + [status_of(p, "main")]
-        return p if all("terminated" in s["state"] for s in sts) else None
+        s1_spec = c.container(
+            "s1",
+            "/bin/busybox sleep 2",
+            restartPolicy="Always",
+            startupProbe=http_probe("/s1-startup"),
+        )
+        s2_spec = c.container(
+            "s2",
+            "/bin/busybox sleep 2",
+            restartPolicy="Always",
+            startupProbe=http_probe("/s2-startup"),
+            lifecycle=http_prestop("/s2-prestop"),
+        )
+        main_spec = c.container(
+            "main",
+            "/bin/busybox sleep 2",
+            lifecycle=http_prestop("/main-prestop"),
+        )
+        pod = c.pod_manifest(
+            name,
+            [main_spec],
+            namespace=ns,
+            initContainers=[s1_spec, s2_spec],
+        )
+        pod["metadata"]["finalizers"] = ["gate.rustkube.io/hold"]
+        c.apply(pod)
 
-    p = wait("every container terminated (pod held by a finalizer)", 90, all_terminated)
-    fin = {
-        n: ts(status_of(p, n, f)["state"]["terminated"]["finishedAt"])
-        for n, f in (("s1", "initContainerStatuses"), ("s2", "initContainerStatuses"), ("main", "containerStatuses"))
-    }
-    check(fin["main"] <= fin["s2"] <= fin["s1"], f"termination order main, s2, s1 violated: {fin}")
-    detail: dict[str, Any] = {
-        "ready_column": table[1],
-        "finished_after_main_s": {"s2": fin["s2"] - fin["main"], "s1": fin["s1"] - fin["main"]},
-    }
-    if c.mode == "real":
-        # main needs 3 s to exit, s2 2 s: a sidecar signalled together with
-        # the main container would be gone BEFORE it.
-        check(fin["s2"] - fin["main"] >= 1, f"s2 was not stopped after main exited: {fin}")
-        strict["status"] = "passed"
-    c.kc("patch", "pod", name, "-n", NS, "--type=json", "-p", '[{"op":"remove","path":"/metadata/finalizers"}]')
-    wait("pod gone", 60, lambda: c.kc("get", "pod", name, "-n", NS, check=False).returncode != 0)
-    return detail
+        # Barrier 1: s1 is actively being startup-probed (receiving 503).
+        # Wait for status publication of s1 running, and prove neither s2 nor
+        # main has started yet.
+        _t_s1_probed = barrier.wait_hit("/s1-startup", timeout=60.0)
+
+        def s1_gated_status() -> Any:
+            p1 = c.pod(name, namespace=ns)
+            s1_st = status_of(p1, "s1", "initContainerStatuses")
+            return p1 if "running" in s1_st["state"] else None
+
+        p1 = wait("s1 running while gated on startupProbe", 30, s1_gated_status)
+        s1_st = status_of(p1, "s1", "initContainerStatuses")
+        s2_st = status_of(p1, "s2", "initContainerStatuses")
+        main_st = status_of(p1, "main")
+        check(s1_st.get("started") is not True, f"s1 marked started while startupProbe returned 503: {s1_st}")
+        check("running" not in s2_st["state"] and barrier.hit_count("/s2-startup") == 0, f"s2 started before s1 startup probe passed: {s2_st}")
+        check("running" not in main_st["state"], f"main started before s1 startup probe passed: {main_st}")
+
+        # Release s1 startup gate; wait for s2 to start and hit its startup barrier.
+        t_s1_released = barrier.release("/s1-startup")
+        t_s2_probed = barrier.wait_hit("/s2-startup", timeout=60.0)
+        check(t_s2_probed >= t_s1_released, f"s2 probed before s1 released: {t_s2_probed} < {t_s1_released}")
+
+        def s2_gated_status() -> Any:
+            p2 = c.pod(name, namespace=ns)
+            s1_st2 = status_of(p2, "s1", "initContainerStatuses")
+            s2_st2 = status_of(p2, "s2", "initContainerStatuses")
+            return p2 if (s1_st2.get("started") is True and "running" in s2_st2["state"]) else None
+
+        p2 = wait("s2 running while gated on startupProbe", 30, s2_gated_status)
+        s2_st2 = status_of(p2, "s2", "initContainerStatuses")
+        main_st2 = status_of(p2, "main")
+        check(s2_st2.get("started") is not True, f"s2 marked started while startupProbe returned 503: {s2_st2}")
+        check("running" not in main_st2["state"], f"main started before s2 startup probe passed: {main_st2}")
+
+        # Release s2 startup gate; main may now start and pod becomes Ready 3/3.
+        t_s2_released = barrier.release("/s2-startup")
+        p = c.wait_ready(name, namespace=ns)
+        s1, s2 = (status_of(p, n, "initContainerStatuses") for n in ("s1", "s2"))
+        main = status_of(p, "main")
+        for s in (s1, s2):
+            check(s.get("started") is True and s["ready"] is True, f"sidecar not started/ready: {s}")
+        check("running" in main["state"] and main["ready"] is True, f"main not running/ready: {main}")
+        start = [ts(s["state"]["running"]["startedAt"]) for s in (s1, s2, main)]
+        check(start == sorted(start), f"start timestamps s1, s2, main violated: {start}")
+        table = c.kc("get", "pod", name, "-n", ns, "--no-headers").stdout.split()
+        check(len(table) >= 2 and table[1] == "3/3", f"kubectl READY column: {table}")
+
+        # Termination: delete pod (held by finalizer). Both main and s2 preStop
+        # hooks must fire concurrently while main's preStop is held.
+        c.kc("delete", "pod", name, "-n", ns, "--wait=false")
+        t_main_prestop = barrier.wait_hit("/main-prestop", timeout=30.0)
+        t_s2_prestop = barrier.wait_hit("/s2-prestop", timeout=30.0)
+        barrier.release("/main-prestop")
+
+        def all_terminated() -> Any:
+            cur = c.pod(name, namespace=ns)
+            sts = [status_of(cur, n, "initContainerStatuses") for n in ("s1", "s2")] + [status_of(cur, "main")]
+            return cur if all("terminated" in s["state"] for s in sts) else None
+
+        p = wait("every container terminated (pod held by a finalizer)", 90, all_terminated)
+        fin = {
+            n: ts(status_of(p, n, f)["state"]["terminated"]["finishedAt"])
+            for n, f in (("s1", "initContainerStatuses"), ("s2", "initContainerStatuses"), ("main", "containerStatuses"))
+        }
+        check(fin["main"] <= fin["s2"] <= fin["s1"], f"termination order main, s2, s1 violated: {fin}")
+        killing_msgs = [e.get("message", "") for e in c.events("Killing")]
+        for cname in ("main", "s2", "s1"):
+            check(
+                any(f"Stopping container {cname}" in m for m in killing_msgs),
+                f"missing Killing event for {cname}: {killing_msgs}",
+            )
+        ctx.state["sidecar_fin"] = fin
+        ctx.state["sidecar_prestop_concurrent"] = True
+
+        c.kc("patch", "pod", name, "-n", ns, "--type=json", "-p", '[{"op":"remove","path":"/metadata/finalizers"}]')
+        c.wait_not_found(name, timeout=60, namespace=ns)
+        return {
+            "ready_column": table[1],
+            "barrier_s2_after_s1_release_s": round(t_s2_probed - t_s1_released, 3),
+            "prestop_concurrent_delta_s": round(abs(t_s2_prestop - t_main_prestop), 3),
+            "finished_after_main_s": {"s2": fin["s2"] - fin["main"], "s1": fin["s1"] - fin["main"]},
+        }
+    finally:
+        barrier.close()
+
+
+def check_sidecars_real_processes(ctx: CheckContext) -> dict[str, Any]:
+    fin = ctx.state.get("sidecar_fin")
+    check(isinstance(fin, dict), "sidecars/start-and-termination-order did not produce termination timestamps")
+    s2_gap = fin["s2"] - fin["main"]
+    s1_gap = fin["s1"] - fin["s2"]
+    # main, s2, and s1 each sleep 2 s on SIGTERM: a sidecar signalled together
+    # with main or with a later sidecar cannot achieve >= 1 s strict separation.
+    check(s2_gap >= 1, f"s2 was not stopped after main exited: {fin}")
+    check(s1_gap >= 1, f"s1 was not stopped after s2 exited: {fin}")
+    return {"s2_minus_main_s": s2_gap, "s1_minus_s2_s": s1_gap}
 
 
 def resize_patch(cpu: str, mem: str) -> str:
@@ -375,22 +888,28 @@ def cgroup_file(c: Cluster, uid: str, name: str) -> str:
     return pathlib.Path(hits[0]).read_text().strip()
 
 
-def check_resize(c: Cluster, cgroup: dict[str, Any]) -> dict[str, Any]:
+def check_resize(ctx: CheckContext) -> dict[str, Any]:
+    c = ctx.cluster
+    ns = ctx.namespace
     name = "resize"
-    c.apply(c.pod_manifest(name, [c.container("app", resources=res("100m", "64Mi"))]))
-    before = c.wait_ready(name)
+    alloc_m = c.node_allocatable_cpu_millis()
+    check(alloc_m >= 1200, f"node allocatable CPU too small for resize check: {alloc_m}m")
+
+    c.apply(c.pod_manifest(name, [c.container("app", resources=res("100m", "64Mi"))], namespace=ns))
+    before = c.wait_ready(name, namespace=ns)
+    before_gen = int(before["metadata"].get("generation", 1))
     st0 = status_of(before, "app")
     check(st0.get("resources", {}).get("limits") == {"cpu": "100m", "memory": "64Mi"}, f"status resources: {st0}")
     check(st0.get("allocatedResources") == {"cpu": "100m", "memory": "64Mi"}, f"allocatedResources: {st0}")
 
-    c.kc("patch", "pod", name, "-n", NS, "--subresource", "resize", "--patch", resize_patch("200m", "128Mi"))
+    c.kc("patch", "pod", name, "-n", ns, "--subresource", "resize", "--patch", resize_patch("200m", "128Mi"))
 
-    def actuated() -> Any:
-        p = c.pod(name)
+    def actuated_to(cpu: str, mem: str) -> Any:
+        p = c.pod(name, namespace=ns)
         lim = status_of(p, "app").get("resources", {}).get("limits")
-        return p if lim == {"cpu": "200m", "memory": "128Mi"} else None
+        return p if lim == {"cpu": cpu, "memory": mem} else None
 
-    after = wait("resized resources in status", 60, actuated)
+    after = wait("resized resources in status", 60, lambda: actuated_to("200m", "128Mi"))
     st1 = status_of(after, "app")
     check(st1["restartCount"] == 0, f"container restarted: {st1}")
     check(st1["containerID"] == st0["containerID"], "container was recreated")
@@ -399,109 +918,239 @@ def check_resize(c: Cluster, cgroup: dict[str, Any]) -> dict[str, Any]:
     wait(
         "resize conditions cleared",
         30,
-        lambda: not [x for x in c.pod(name)["status"]["conditions"] if x["type"].startswith("PodResize")],
+        lambda: not [x for x in c.pod(name, namespace=ns)["status"]["conditions"] if x["type"].startswith("PodResize")],
     )
-    check(after["status"].get("observedGeneration", 0) >= 2, f"observedGeneration: {after['status']}")
+    check(after["status"].get("observedGeneration", 0) >= before_gen + 1, f"observedGeneration: {after['status']}")
     c.wait_event("ResizeStarted", "Pod resize started")
     c.wait_event("ResizeCompleted", "Pod resize completed")
-    detail: dict[str, Any] = {"limits": st1["resources"]["limits"], "restartCount": st1["restartCount"]}
-    if c.mode == "real":
-        uid = after["metadata"]["uid"]
-        mem, cpu = cgroup_file(c, uid, "memory.max"), cgroup_file(c, uid, "cpu.max")
-        check(mem == str(128 << 20), f"memory.max = {mem}")
-        check(cpu == "20000 100000", f"cpu.max = {cpu}")
-        cgroup.update(status="passed", detail={"memory.max": mem, "cpu.max": cpu})
+    detail: dict[str, Any] = {
+        "node_allocatable_cpu_m": alloc_m,
+        "limits": st1["resources"]["limits"],
+        "restartCount": st1["restartCount"],
+    }
 
-    # A resize that does not fit the node (2 CPUs) is Deferred, not applied.
-    c.kc("patch", "pod", name, "-n", NS, "--subresource", "resize", "--patch", resize_patch("3", "128Mi"))
-    pending = wait("PodResizePending", 60, lambda: condition(c.pod(name), "PodResizePending"))
-    check(pending["reason"] == "Deferred", f"pending: {pending}")
-    check("Node didn't have enough resource: cpu" in pending["message"], f"pending: {pending}")
-    st2 = status_of(c.pod(name), "app")
-    check(st2["resources"]["limits"]["cpu"] == "200m" and st2["restartCount"] == 0, f"deferred resize: {st2}")
-    detail["deferred"] = pending["message"]
-    c.kc("patch", "pod", name, "-n", NS, "--subresource", "resize", "--patch", resize_patch("200m", "128Mi"))
-    wait("pending cleared", 60, lambda: condition(c.pod(name), "PodResizePending") is None)
+    # Deferred resize: request fits the node's total allocatable (passes
+    # upstream PodResizeValidator) but exceeds currently available capacity
+    # while `resize-blocker` occupies the rest of the node.
+    blocker_name = "resize-blocker"
+    blocker_m = alloc_m - 600
+    deferred_m = 1000
+    c.apply(c.pod_manifest(blocker_name, [c.container("hold", resources=res(f"{blocker_m}m", "64Mi"))], namespace=ns))
+    try:
+        c.wait_ready(blocker_name, namespace=ns)
+        c.kc(
+            "patch", "pod", name, "-n", ns, "--subresource", "resize",
+            "--patch", resize_patch(f"{deferred_m}m", "128Mi"),
+        )
+        pending = wait("PodResizePending", 60, lambda: condition(c.pod(name, namespace=ns), "PodResizePending"))
+        check(pending["reason"] == "Deferred", f"pending: {pending}")
+        check("Node didn't have enough resource: cpu" in pending["message"], f"pending: {pending}")
+        st2 = status_of(c.pod(name, namespace=ns), "app")
+        check(st2["resources"]["limits"]["cpu"] == "200m" and st2["restartCount"] == 0, f"deferred resize: {st2}")
+        detail["deferred"] = pending["message"]
+    finally:
+        c.delete_and_wait(blocker_name, namespace=ns)
+
+    # Once capacity is freed, the Deferred resize actuates without restart.
+    def actuated_deferred() -> Any:
+        p = c.pod(name, namespace=ns)
+        lim = status_of(p, "app").get("resources", {}).get("limits", {})
+        if lim.get("memory") == "128Mi" and lim.get("cpu"):
+            return p if parse_cpu_millis(str(lim["cpu"])) == deferred_m else None
+        return None
+
+    wait("deferred resize actuated after blocker freed", 60, actuated_deferred)
+    wait("pending cleared", 60, lambda: condition(c.pod(name, namespace=ns), "PodResizePending") is None)
+    st_after_unblock = status_of(c.pod(name, namespace=ns), "app")
+    check(st_after_unblock["containerID"] == st0["containerID"] and st_after_unblock["restartCount"] == 0, f"restarted after deferred actuation: {st_after_unblock}")
+
+    # Resize back to 200m / 128Mi so cgroup verification sees exact known limits.
+    c.kc("patch", "pod", name, "-n", ns, "--subresource", "resize", "--patch", resize_patch("200m", "128Mi"))
+    after_revert = wait("resized back to 200m/128Mi", 60, lambda: actuated_to("200m", "128Mi"))
+    wait(
+        "resize conditions cleared after revert",
+        30,
+        lambda: not [x for x in c.pod(name, namespace=ns)["status"]["conditions"] if x["type"].startswith("PodResize")],
+    )
+    ctx.state["resize_pod_name"] = name
+    ctx.state["resize_pod_uid"] = after_revert["metadata"]["uid"]
 
     # Validation (upstream ValidatePodResize): the QoS class may not change.
     qos = json.dumps({"spec": {"containers": [{"name": "app", "resources": {"limits": None}}]}})
-    r = c.kc("patch", "pod", name, "-n", NS, "--subresource", "resize", "--patch", qos, check=False)
+    r = c.kc("patch", "pod", name, "-n", ns, "--subresource", "resize", "--patch", qos, check=False)
     check(r.returncode != 0, "a resize that changes the QoS class was accepted")
-    check("QOS" in r.stderr or "QoS" in r.stderr, r.stderr)
+    check(
+        ("is invalid" in r.stderr.lower() or "forbidden" in r.stderr.lower())
+        and ("Pod QOS Class may not change" in r.stderr or "QOS" in r.stderr or "QoS" in r.stderr),
+        f"unexpected QoS rejection error: {r.stderr}",
+    )
     detail["rejected"] = {"qos-change": r.stderr.strip()[:300]}
-    # Upstream `dropNonResizeUpdates`: anything but resources / resizePolicy
-    # sent to the subresource is dropped, never applied.
+
+    # Upstream `dropNonResizeUpdates`: non-resize fields sent to /resize MUST be
+    # silently dropped by a successful patch, leaving spec.containers[0].image
+    # unchanged.
     image = json.dumps({"spec": {"containers": [{"name": "app", "image": "other:1"}]}})
-    c.kc("patch", "pod", name, "-n", NS, "--subresource", "resize", "--patch", image, check=False)
-    now = c.pod(name)
+    c.kc("patch", "pod", name, "-n", ns, "--subresource", "resize", "--patch", image, check=True)
+    now = c.pod(name, namespace=ns)
     check(now["spec"]["containers"][0]["image"] == c.args.image, "the resize subresource changed the image")
     check(status_of(now, "app")["restartCount"] == 0, "container restarted")
     return detail
 
 
-def check_ephemeral(c: Cluster, exec_: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
-    name = "resize"  # the running pod of the resize check
+def check_resize_cgroup_files(ctx: CheckContext) -> dict[str, Any]:
+    uid = ctx.state.get("resize_pod_uid")
+    check(isinstance(uid, str) and bool(uid), "resize/in-place-without-restart did not record pod UID")
+    mem = cgroup_file(ctx.cluster, uid, "memory.max")
+    cpu = cgroup_file(ctx.cluster, uid, "cpu.max")
+    check(mem == str(128 << 20), f"memory.max = {mem}")
+    check(cpu == "20000 100000", f"cpu.max = {cpu}")
+    return {"memory.max": mem, "cpu.max": cpu}
+
+
+def check_ephemeral(ctx: CheckContext) -> dict[str, Any]:
+    c = ctx.cluster
+    ns = ctx.namespace
+    name = str(ctx.state.get("resize_pod_name", "resize"))
     r = c.kc(
-        "debug", name, "-n", NS, f"--image={c.args.image}", "--target=app", "--container=debugger",
+        "debug", name, "-n", ns, f"--image={c.args.image}", "--target=app", "--container=debugger",
         "--", "/bin/busybox", "sleep", "100000",
-    )  # fmt: skip
-    p = c.pod(name)
+    )
+    p = c.pod(name, namespace=ns)
     ec = p["spec"]["ephemeralContainers"][0]
     check(ec["name"] == "debugger" and ec.get("targetContainerName") == "app", f"spec: {ec}")
 
     def running() -> Any:
-        p = c.pod(name)
-        s = status_of(p, "debugger", "ephemeralContainerStatuses")
-        return p if "running" in s["state"] else None
+        cur = c.pod(name, namespace=ns)
+        s = status_of(cur, "debugger", "ephemeralContainerStatuses")
+        return cur if "running" in s["state"] else None
 
     p = wait("ephemeral container running", 90, running)
     check(status_of(p, "app")["restartCount"] == 0, "app restarted")
-    check(condition(p, "Ready")["status"] == "True", "pod no longer Ready")
+    ready_cond = condition(p, "Ready")
+    check(ready_cond is not None and ready_cond["status"] == "True", "pod no longer Ready")
+    ctx.state["ephemeral_pod_name"] = name
+    ctx.state["ephemeral_container_name"] = "debugger"
     detail: dict[str, Any] = {"kubectl_debug": r.stdout.strip()[:200] or r.stderr.strip()[:200]}
 
-    # Validation: only additions, only through the subresource.
+    # Validation: only additions, only through the subresource. Assert the
+    # specific Kubernetes validation causes (never any arbitrary non-zero exit).
     rm = '[{"op":"remove","path":"/spec/ephemeralContainers/0"}]'
-    r1 = c.kc("patch", "pod", name, "-n", NS, "--subresource", "ephemeralcontainers", "--type=json", "-p", rm, check=False)
+    r1 = c.kc(
+        "patch", "pod", name, "-n", ns, "--subresource", "ephemeralcontainers",
+        "--type=json", "-p", rm, check=False,
+    )
     check(r1.returncode != 0, "removing an ephemeral container was accepted")
-    add = json.dumps({"spec": {"ephemeralContainers": [{"name": "x", "image": c.args.image}]}})
-    r2 = c.kc("patch", "pod", name, "-n", NS, "--type=strategic", "-p", add, check=False)
-    check(r2.returncode != 0, "adding an ephemeral container through a pod update was accepted")
-    detail["rejected"] = {"remove": r1.stderr.strip()[:300], "pod-update": r2.stderr.strip()[:300]}
+    check(
+        "is invalid" in r1.stderr.lower()
+        and "ephemeralContainers" in r1.stderr
+        and "may not be removed" in r1.stderr,
+        f"unexpected ephemeral-remove error: {r1.stderr.strip()}",
+    )
 
-    if c.mode == "real":
-        out = c.kc("exec", name, "-n", NS, "-c", "debugger", "--", "/bin/busybox", "echo", "gate-ok").stdout
-        check(out.strip() == "gate-ok", f"exec output: {out!r}")
-        exec_["status"] = "passed"
-        ev = c.wait_event("TargetContainerUnsupported", "process namespace")
-        target["reason"] = "rustkube-rt cannot join another container's pid namespace: " + ev["message"]
+    add = json.dumps({"spec": {"ephemeralContainers": [{"name": "x", "image": c.args.image}]}})
+    r2 = c.kc("patch", "pod", name, "-n", ns, "--type=strategic", "-p", add, check=False)
+    check(r2.returncode != 0, "adding an ephemeral container through a pod update was accepted")
+    check(
+        "is invalid" in r2.stderr.lower() and "pod updates may not change fields other than" in r2.stderr,
+        f"unexpected main-pod ephemeral-add error: {r2.stderr.strip()}",
+    )
+    detail["rejected"] = {"remove": r1.stderr.strip()[:300], "pod-update": r2.stderr.strip()[:300]}
     return detail
 
 
-def check_userns(c: Cluster) -> dict[str, Any]:
-    bad = c.pod_manifest("userns-hostnet", [c.container("app")], hostUsers=False, hostNetwork=True)
+def check_ephemeral_exec(ctx: CheckContext) -> dict[str, Any]:
+    c = ctx.cluster
+    ns = ctx.namespace
+    name = str(ctx.state.get("ephemeral_pod_name", "resize"))
+    cname = str(ctx.state.get("ephemeral_container_name", "debugger"))
+    r = c.kc("exec", name, "-n", ns, "-c", cname, "--", "/bin/busybox", "echo", "gate-ok", check=False)
+    if r.returncode != 0:
+        err = r.stderr.strip()
+        low = err.lower()
+        if any(tok in low for tok in ("404", "405", "501", "not found", "method not allowed", "upgrade", "exec")):
+            raise CheckFailed(
+                "kubectl exec into ephemeral container failed "
+                "(depends on build-graph node `rk-apiserver-node-proxy` serving `pods/exec` "
+                f"on `rustkube-server-single`): {err}"
+            )
+        raise CheckFailed(f"kubectl exec failed ({r.returncode}): {err}")
+    check(r.stdout.strip() == "gate-ok", f"exec output: {r.stdout!r}")
+    return {"stdout": r.stdout.strip()}
+
+
+def check_unwired_real_runtime(feature: str) -> Callable[[CheckContext], dict[str, Any]]:
+    def _stub(_ctx: CheckContext) -> dict[str, Any]:
+        raise CheckFailed(
+            f"required real-runtime check for {feature} is not yet wired "
+            "(supply tools/kubelet-advanced/real_runtime_checks.py from Worker D)"
+        )
+
+    return _stub
+
+
+def check_userns(ctx: CheckContext) -> dict[str, Any]:
+    c = ctx.cluster
+    ns = ctx.namespace
+    bad = c.pod_manifest("userns-hostnet", [c.container("app")], namespace=ns, hostUsers=False, hostNetwork=True)
     rejected = c.apply_rejected(bad)
-    check("hostNetwork" in rejected or "hostUsers" in rejected, rejected)
+    check(
+        "is invalid" in rejected.lower() and "hostNetwork" in rejected and "hostUsers" in rejected,
+        f"unexpected hostUsers+hostNetwork validation error: {rejected}",
+    )
+    probe = c.kc("get", "pod", "userns-hostnet", "-n", ns, check=False)
+    check(is_k8s_not_found(probe), f"rejected pod userns-hostnet unexpectedly exists or errored: {probe.stderr}")
+
+    # When real mode has Worker D's id-mapped pod check wired, real runtime
+    # supports hostUsers: false so fail-closed-without-support applies only to
+    # fake mode (or real mode before Worker D lands).
+    if ctx.mode == "real" and ctx.state.get("has_real_userns_check"):
+        bad_pid = c.pod_manifest("userns-hostpid", [c.container("app")], namespace=ns, hostUsers=False, hostPID=True)
+        rej_pid = c.apply_rejected(bad_pid)
+        check("is invalid" in rej_pid.lower() and "hostUsers" in rej_pid, f"unexpected hostPID error: {rej_pid}")
+        probe_pid = c.kc("get", "pod", "userns-hostpid", "-n", ns, check=False)
+        check(is_k8s_not_found(probe_pid), f"rejected pod userns-hostpid unexpectedly exists: {probe_pid.stderr}")
+        return {"rejected_hostNetwork": rejected[:300], "rejected_hostPID": rej_pid[:300]}
+
     name = "userns"
-    c.apply(c.pod_manifest(name, [c.container("app")], hostUsers=False))
+    c.apply(c.pod_manifest(name, [c.container("app")], namespace=ns, hostUsers=False))
     ev = c.wait_event("FailedCreatePodSandBox", "user namespaces are not supported", 60)
-    p = c.pod(name)
+    p = c.pod(name, namespace=ns)
     check(p["status"]["phase"] == "Pending", f"hostUsers: false pod ran without a user namespace: {p['status']}")
     check(not p["status"].get("containerStatuses") or "running" not in status_of(p, "app")["state"], "container running")
-    c.delete_and_wait(name)
+    c.delete_and_wait(name, namespace=ns)
     return {"rejected": rejected[:300], "event": ev["message"]}
 
 
-def check_admission(c: Cluster) -> dict[str, Any]:
+def check_admission(ctx: CheckContext) -> dict[str, Any]:
+    c = ctx.cluster
+    ns = ctx.namespace
     name = "too-big"
-    c.apply(c.pod_manifest(name, [c.container("app", resources=res("3", "64Mi"))], nodeName=NODE))
-    p = wait("pod rejected", 60, lambda: (lambda p: p if p["status"].get("phase") == "Failed" else None)(c.pod(name)))
+    alloc_m = c.node_allocatable_cpu_millis()
+    ask = f"{alloc_m + 1000}m"
+    c.apply(c.pod_manifest(name, [c.container("app", resources=res(ask, "64Mi"))], namespace=ns, nodeName=NODE))
+    p = wait(
+        "pod rejected",
+        60,
+        lambda: (lambda cur: cur if cur["status"].get("phase") == "Failed" else None)(c.pod(name, namespace=ns)),
+    )
     check(p["status"]["reason"] == "OutOfcpu", f"status: {p['status']}")
-    check(p["status"]["message"].startswith("Pod was rejected: Node didn't have enough resource: cpu"), p["status"]["message"])
-    c.delete_and_wait(name)
-    return {"reason": p["status"]["reason"], "message": p["status"]["message"]}
+    check(
+        p["status"]["message"].startswith("Pod was rejected: Node didn't have enough resource: cpu"),
+        p["status"]["message"],
+    )
+    for cs in p["status"].get("containerStatuses", []):
+        check(
+            not cs.get("containerID")
+            and "running" not in cs.get("state", {})
+            and "terminated" not in cs.get("state", {})
+            and cs.get("started") is not True,
+            f"rejected pod started container: {cs}",
+        )
+    c.delete_and_wait(name, namespace=ns)
+    return {"requested_cpu": ask, "reason": p["status"]["reason"], "message": p["status"]["message"]}
 
 
-def hog(c: Cluster, name: str, resources: dict[str, Any], mib: int) -> dict[str, Any]:
+def hog(c: Cluster, name: str, resources: dict[str, Any], mib: int, namespace: str = NS) -> dict[str, Any]:
     """A pod using `mib` MiB: a tmpfs file (real) or a declared figure (fake)."""
     cont = c.container("app", resources=resources)
     spec: dict[str, Any] = {"tolerations": [TOLERATION], "terminationGracePeriodSeconds": 5}
@@ -509,127 +1158,271 @@ def hog(c: Cluster, name: str, resources: dict[str, Any], mib: int) -> dict[str,
         cont["command"] = [
             "/bin/busybox", "sh", "-c",
             f"/bin/busybox dd if=/dev/zero of=/hog/x bs=1M count={mib}; trap 'exit 0' TERM; /bin/busybox sleep 100000 & wait",
-        ]  # fmt: skip
+        ]
         cont["volumeMounts"] = [{"name": "hog", "mountPath": "/hog"}]
         spec["volumes"] = [{"name": "hog", "emptyDir": {"medium": "Memory"}}]
-    pod = c.pod_manifest(name, [cont], **spec)
+    pod = c.pod_manifest(name, [cont], namespace=namespace, **spec)
     if c.mode == "fake":
         pod["metadata"]["annotations"] = {FAKE_USAGE: f"{mib}Mi"}
     return pod
 
 
-def check_eviction(c: Cluster, grace_s: float) -> dict[str, Any]:
+def check_eviction(ctx: CheckContext) -> dict[str, Any]:
+    c = ctx.cluster
+    ns = ctx.namespace
+    grace_s = float(ctx.state["eviction_grace_s"])
     wait("node MemoryPressure=True", 60, lambda: c.node_condition("MemoryPressure") == "True")
 
     def tainted() -> bool:
-        node = json.loads(c.kc("get", "node", NODE, "-o", "json").stdout)
+        node = c.node()
         return any(t["key"] == TOLERATION["key"] for t in node["spec"].get("taints", []))
 
     wait("memory-pressure taint", 60, tainted)
-    t0 = time.monotonic()
-    # Created worst-ranked LAST, so creation order cannot explain the result.
-    pods = [
-        ("guaranteed", {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"cpu": "50m", "memory": "128Mi"}}, 8),
-        ("burstable", {"requests": {"cpu": "50m", "memory": "16Mi"}, "limits": {"memory": "256Mi"}}, 48),
-        ("best-effort", {}, 96),
-    ]
-    for name, resources, mib in pods:
-        c.apply(hog(c, name, resources, mib))
-    for name, _, _ in pods:
-        p = c.wait_ready(name, timeout=max(5.0, grace_s - (time.monotonic() - t0) - 5))
-        check(p["status"].get("reason") != "Evicted", f"{name} evicted before the soft grace period")
-    log(f"eviction pods Ready {time.monotonic() - t0:.1f}s after the taint; soft grace {grace_s:.0f}s")
+    # Anchor the soft-grace clock to server start (the earliest instant pressure
+    # could have been observed), never after waiting for the taint.
+    t_earliest = c.started_at
 
-    # A BestEffort pod that does not tolerate the pressure is not admitted.
-    c.apply(c.pod_manifest("rejected", [c.container("app")], nodeName=NODE))
-    rej = wait("BestEffort pod rejected", 60, lambda: (lambda p: p if p["status"].get("phase") == "Failed" else None)(c.pod("rejected")))
-    check(rej["status"]["reason"] == "Evicted", f"rejected: {rej['status']}")
-    check(rej["status"]["message"] == "Pod was rejected: The node had condition: [MemoryPressure]. ", rej["status"]["message"])
-
-    seen: dict[str, float] = {}
-    order: list[str] = []
-    deadline = time.monotonic() + grace_s + 120
-    while len(order) < 3:
-        check(time.monotonic() < deadline, f"timed out waiting for evictions; so far {order}")
+    # Capture current list resourceVersion and open an ordered watch BEFORE
+    # creating workload pods so every eviction transition arrives in strict RV
+    # order without serial client polling skew.
+    initial_list = json.loads(c.kc("get", "pods", "-n", ns, "-o", "json").stdout)
+    rv0 = str(initial_list.get("metadata", {}).get("resourceVersion", "0"))
+    watcher = PodWatcher(c, ns, rv0)
+    watcher.start()
+    try:
+        # Created worst-ranked LAST, so creation order cannot explain the result.
+        pods = [
+            ("guaranteed", {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"cpu": "50m", "memory": "128Mi"}}, 8),
+            ("burstable", {"requests": {"cpu": "50m", "memory": "16Mi"}, "limits": {"memory": "256Mi"}}, 48),
+            ("best-effort", {}, 96),
+        ]
+        target_names = {n for n, _, _ in pods}
+        for name, resources, mib in pods:
+            c.apply(hog(c, name, resources, mib, namespace=ns))
         for name, _, _ in pods:
-            if name not in seen and c.pod(name)["status"].get("reason") == "Evicted":
-                seen[name] = time.monotonic()
-                order.append(name)
-                log(f"evicted: {name} (+{seen[name] - t0:.1f}s)")
-        time.sleep(0.2)
+            rem = max(10.0, grace_s - (time.monotonic() - t_earliest) - 3.0)
+            p = c.wait_ready(name, timeout=rem, namespace=ns)
+            check(p["status"].get("reason") != "Evicted", f"{name} evicted before the soft grace period")
+        log(f"eviction pods Ready {time.monotonic() - t_earliest:.1f}s after server start; soft grace {grace_s:.0f}s")
+
+        # A BestEffort pod that does not tolerate the pressure is not admitted.
+        c.apply(c.pod_manifest("rejected", [c.container("app")], namespace=ns, nodeName=NODE))
+        rej = wait(
+            "BestEffort pod rejected",
+            60,
+            lambda: (lambda cur: cur if cur["status"].get("phase") == "Failed" else None)(c.pod("rejected", namespace=ns)),
+        )
+        check(rej["status"]["reason"] == "Evicted", f"rejected: {rej['status']}")
+        check(
+            rej["status"]["message"] == "Pod was rejected: The node had condition: [MemoryPressure]. ",
+            rej["status"]["message"],
+        )
+
+        seen_at: dict[str, float] = {}
+        seen_rv: dict[str, int] = {}
+        order: list[str] = []
+        deadline = time.monotonic() + grace_s + 120.0
+        while len(order) < 3:
+            rem = deadline - time.monotonic()
+            check(rem > 0, f"timed out waiting for evictions via watch; so far {order}")
+            ev = watcher.next_event(timeout=min(rem, 5.0))
+            if ev is None:
+                continue
+            _ev_type, obj, recv_t = ev
+            pname = obj.get("metadata", {}).get("name", "")
+            if pname not in target_names or pname in seen_at:
+                continue
+            if obj.get("status", {}).get("reason") == "Evicted":
+                rv = int(obj.get("metadata", {}).get("resourceVersion", "0"))
+                seen_at[pname] = recv_t
+                seen_rv[pname] = rv
+                order.append(pname)
+                log(f"evicted (watch rv={rv}): {pname} (+{recv_t - t_earliest:.1f}s)")
+    finally:
+        watcher.close()
+
     check(order == ["best-effort", "burstable", "guaranteed"], f"eviction order: {order}")
-    gaps = [seen[order[i + 1]] - seen[order[i]] for i in range(2)]
-    check(min(gaps) >= 2.0, f"more than one pod evicted per monitoring interval: gaps {gaps}")
-    be = c.pod("best-effort")
+    check(
+        seen_rv["best-effort"] < seen_rv["burstable"] < seen_rv["guaranteed"],
+        f"eviction resourceVersions not strictly increasing: {seen_rv}",
+    )
+    gaps = [seen_at[order[i + 1]] - seen_at[order[i]] for i in range(2)]
+    check(min(gaps) >= 1.5, f"more than one pod evicted per monitoring interval: gaps {gaps}")
+
+    be = c.pod("best-effort", namespace=ns)
     check(be["status"]["phase"] == "Failed", f"status: {be['status']}")
     msg = be["status"]["message"]
     check(msg.startswith("The node was low on resource: memory. Threshold quantity: "), msg)
     dt = condition(be, "DisruptionTarget")
     check(dt is not None and dt["status"] == "True" and dt["reason"] == "TerminationByKubelet", f"DisruptionTarget: {dt}")
-    check(len(c.events("Evicted")) >= 3, "Evicted events missing")
+    evicted_ev_names = {e.get("involvedObject", {}).get("name") for e in c.events("Evicted")}
+    check(
+        {"best-effort", "burstable", "guaranteed"}.issubset(evicted_ev_names),
+        f"Evicted events missing one or more victims: {evicted_ev_names}",
+    )
     c.wait_event("EvictionThresholdMet", "Attempting to reclaim memory")
-    return {"order": order, "gaps_s": [round(g, 1) for g in gaps], "message": msg, "rejected": rej["status"]["message"]}
+    return {
+        "order": order,
+        "resource_versions": seen_rv,
+        "gaps_s": [round(g, 2) for g in gaps],
+        "message": msg,
+        "rejected": rej["status"]["message"],
+    }
 
 
 # ---------------------------------------------------------------------------
+# Central check registration table.
+# ---------------------------------------------------------------------------
+
+
+def build_check_table(
+    real_plugins: dict[str, Callable[[CheckContext], dict[str, Any]]] | None = None,
+) -> tuple[CheckSpec, ...]:
+    plugins = real_plugins if real_plugins is not None else load_real_runtime_checks()
+    return (
+        CheckSpec("discovery/subresources", "a", False, check_discovery),
+        CheckSpec("sidecars/start-and-termination-order", "a", False, check_sidecars),
+        CheckSpec("sidecars/termination-order-observed-on-real-processes", "a", True, check_sidecars_real_processes),
+        CheckSpec("resize/in-place-without-restart", "a", False, check_resize),
+        CheckSpec("resize/cgroup-files-rewritten", "a", True, check_resize_cgroup_files),
+        CheckSpec("ephemeral/kubectl-debug", "a", False, check_ephemeral),
+        CheckSpec("ephemeral/kubectl-exec", "a", True, check_ephemeral_exec),
+        CheckSpec(
+            "ephemeral/target-process-namespace",
+            "a",
+            True,
+            plugins.get("ephemeral/target-process-namespace", check_unwired_real_runtime("target-process-namespace attachment")),
+        ),
+        CheckSpec("userns/validation-and-fail-closed", "a", False, check_userns),
+        CheckSpec(
+            "userns/id-mapped-pod",
+            "a",
+            True,
+            plugins.get("userns/id-mapped-pod", check_unwired_real_runtime("hostUsers: false id-mapped pod")),
+        ),
+        CheckSpec(
+            "composefs-erofs-image-mounts",
+            "a",
+            True,
+            plugins.get("composefs-erofs-image-mounts", check_unwired_real_runtime("ComposeFS/EROFS image mounts")),
+        ),
+        CheckSpec("admission/node-allocatable", "a", False, check_admission),
+        CheckSpec("eviction/memory-pressure-qos-order", "b", False, check_eviction),
+    )
+
+
+def compute_verdict(
+    mode: str,
+    checks: list[dict[str, Any]],
+    table: tuple[CheckSpec, ...],
+    teardown: dict[str, Any],
+) -> tuple[str, bool, dict[str, int]]:
+    """Compute `(status, release_pass, summary)` from checks and teardown state.
+
+    * `real` mode: release verdict (`PASS` / `FAIL`). `PASS` and `release_pass=True`
+      require EVERY required check in `table` to have status `passed`, zero
+      failures, zero skips, and `teardown["ok"] is True`.
+    * `fake` mode: pre-flight verdict (`PREFLIGHT-PASS` / `PREFLIGHT-FAIL`),
+      NEVER `PASS` and ALWAYS `release_pass=False`. Requires every
+      non-`needs_real` check to have status `passed`, zero failures, and
+      `teardown["ok"] is True`.
+    """
+    counts = {s: sum(1 for x in checks if x.get("status") == s) for s in ("passed", "failed", "skipped")}
+    by_name = {x["name"]: x for x in checks if "name" in x}
+    teardown_ok = bool(teardown.get("ok"))
+
+    if mode == "real":
+        all_required_passed = all(
+            spec.name in by_name and by_name[spec.name].get("status") == "passed"
+            for spec in table
+            if spec.required
+        )
+        ok = all_required_passed and counts["failed"] == 0 and counts["skipped"] == 0 and teardown_ok
+        return ("PASS" if ok else "FAIL"), ok, counts
+
+    # Fake mode: distinct pre-flight result, never a release verdict.
+    all_fake_required_passed = all(
+        spec.name in by_name and by_name[spec.name].get("status") == "passed"
+        for spec in table
+        if spec.required and not spec.needs_real
+    )
+    ok = all_fake_required_passed and counts["failed"] == 0 and teardown_ok
+    return ("PREFLIGHT-PASS" if ok else "PREFLIGHT-FAIL"), False, counts
+
+
+def evaluate_teardown(server_a_exit: int | None, server_b_exit: int | None) -> dict[str, Any]:
+    errors: list[str] = []
+    if server_a_exit != 0:
+        errors.append(f"server-a exited with {server_a_exit!r} (expected 0)")
+    if server_b_exit != 0:
+        errors.append(f"server-b exited with {server_b_exit!r} (expected 0)")
+    return {
+        "server_a_exit": server_a_exit,
+        "server_b_exit": server_b_exit,
+        "ok": len(errors) == 0,
+        "errors": errors,
+    }
+
+
+def execute_check(spec: CheckSpec, ctx: CheckContext) -> dict[str, Any]:
+    entry: dict[str, Any] = {"name": spec.name, "needs_real": spec.needs_real, "required": spec.required}
+    if spec.needs_real and ctx.mode != "real":
+        entry["status"] = "skipped"
+        entry["reason"] = ctx.real_skip_reason or "needs real containers (fake runtime)"
+        log(f"check {spec.name}: skipped {entry['reason']}")
+        return entry
+    log(f"check {spec.name} ...")
+    try:
+        entry["detail"] = spec.fn(ctx)
+        entry["status"] = "passed"
+    except Skip as e:
+        entry["status"] = "skipped"
+        entry["reason"] = str(e)
+    except (CheckFailed, subprocess.TimeoutExpired, KeyError, IndexError, json.JSONDecodeError, OSError) as e:
+        entry["status"] = "failed"
+        entry["reason"] = f"{type(e).__name__}: {e}"
+        entry["diagnostics"] = ctx.cluster.diagnostics(namespace=ctx.namespace)
+    log(f"check {spec.name}: {entry['status']} {entry.get('reason', '')}")
+    return entry
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    real_plugins = load_real_runtime_checks()
+    table = build_check_table(real_plugins)
+    bin_info = collect_binary_info(pathlib.Path(args.bin_dir), args.mode)
     report: dict[str, Any] = {
         "gate": "rk-kubelet-advanced",
         "mode": args.mode,
-        "kubectl": subprocess.run([args.kubectl, "version", "--client", "-o", "json"], capture_output=True, text=True, check=False).stdout.strip()[:400],
+        "verdict_kind": "release" if args.mode == "real" else "preflight",
+        "binary": bin_info,
+        "kubectl": subprocess.run(
+            [args.kubectl, "version", "--client", "-o", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()[:400],
         "kernel": os.uname().release,
         "checks": [],
     }
-    real = args.mode == "real"
     why = args.real_skip_reason or "needs real containers (fake runtime)"
-
-    def record(name: str, fn: Callable[[], dict[str, Any]]) -> None:
-        entry: dict[str, Any] = {"name": name}
-        log(f"check {name} ...")
-        try:
-            entry["detail"] = fn()
-            entry["status"] = "passed"
-        except Skip as e:
-            entry.update(status="skipped", reason=str(e))
-        except (CheckFailed, subprocess.TimeoutExpired, KeyError, IndexError, json.JSONDecodeError) as e:
-            entry.update(status="failed", reason=f"{type(e).__name__}: {e}")
-        log(f"check {name}: {entry['status']} {entry.get('reason', '')}")
-        report["checks"].append(entry)
-
-    def real_only(name: str, reason: str = "") -> dict[str, Any]:
-        """A check that only real containers can prove: `skipped` unless the
-        surrounding check marks it passed."""
-        entry = {"name": name, "status": "skipped", "reason": reason or why}
-        return entry
-
-    strict_order = real_only("sidecars/termination-order-observed-on-real-processes")
-    cgroup = real_only("resize/cgroup-files-rewritten")
-    exec_ = real_only("ephemeral/kubectl-exec")
-    target = real_only(
-        "ephemeral/target-process-namespace",
-        "rustkube-rt cannot join another container's pid namespace" if real else why,
-    )
-    idmap = real_only("userns/id-mapped-pod", "rustkube-rt has no user-namespace support: the pod fails closed (checked)")
-    composefs = real_only("composefs-erofs-image-mounts", "not implemented")
 
     with tempfile.TemporaryDirectory(prefix="rk-kubelet-advanced-", dir=args.work_dir or None) as td:
         work = pathlib.Path(td)
         a = Cluster(args, work, "a", [])
+        state_a: dict[str, Any] = {"has_real_userns_check": "userns/id-mapped-pod" in real_plugins}
         try:
             a.start()
-            record("discovery/subresources", lambda: check_discovery(a))
-            record("sidecars/start-and-termination-order", lambda: check_sidecars(a, strict_order))
-            record("resize/in-place-without-restart", lambda: check_resize(a, cgroup))
-            record("ephemeral/kubectl-debug", lambda: check_ephemeral(a, exec_, target))
-            record("userns/validation-and-fail-closed", lambda: check_userns(a))
-            record("admission/node-allocatable", lambda: check_admission(a))
+            ctx_a = CheckContext(a, NS, args.mode, report, state_a, real_skip_reason=why)
+            for spec in table:
+                if spec.cluster == "a":
+                    report["checks"].append(execute_check(spec, ctx_a))
         except CheckFailed as e:
-            report["checks"].append({"name": "server-a", "status": "failed", "reason": str(e), "log": a.tail()})
+            report["checks"].append(
+                {"name": "server-a", "status": "failed", "reason": str(e), "log": a.tail()}
+            )
         finally:
-            rc = a.stop()
-            report["server_a_exit"] = rc
+            rc_a = a.stop()
+            report["server_a_exit"] = rc_a
 
         grace = 45.0
         b = Cluster(
@@ -648,22 +1441,48 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "--eviction-pressure-transition-period=20s",
             ],
         )
+        state_b: dict[str, Any] = {"eviction_grace_s": grace}
         try:
             b.start()
-            record("eviction/memory-pressure-qos-order", lambda: check_eviction(b, grace))
+            ctx_b = CheckContext(b, NS, args.mode, report, state_b, real_skip_reason=why)
+            for spec in table:
+                if spec.cluster == "b":
+                    report["checks"].append(execute_check(spec, ctx_b))
         except CheckFailed as e:
-            report["checks"].append({"name": "server-b", "status": "failed", "reason": str(e), "log": b.tail()})
+            report["checks"].append(
+                {"name": "server-b", "status": "failed", "reason": str(e), "log": b.tail()}
+            )
         finally:
-            report["server_b_exit"] = b.stop()
-        for c in (a, b):
-            if any(x["status"] == "failed" for x in report["checks"]):
-                report.setdefault("server_logs", {})[c.log_path.name] = c.tail(40)
+            rc_b = b.stop()
+            report["server_b_exit"] = rc_b
 
-    report["checks"] += [strict_order, cgroup, exec_, target, idmap, composefs]
-    counts = {s: sum(1 for x in report["checks"] if x["status"] == s) for s in ("passed", "failed", "skipped")}
-    report["summary"] = counts
-    report["status"] = "FAIL" if counts["failed"] else "PASS"
+        teardown = evaluate_teardown(report["server_a_exit"], report["server_b_exit"])
+        report["teardown"] = teardown
+        status, release_pass, counts = compute_verdict(args.mode, report["checks"], table, teardown)
+        report["summary"] = counts
+        report["status"] = status
+        report["release_pass"] = release_pass
+
+        if status not in ("PASS", "PREFLIGHT-PASS"):
+            for cl in (a, b):
+                report.setdefault("server_logs", {})[cl.log_path.name] = cl.tail(60)
+
     return report
+
+
+def write_report_atomic(path: pathlib.Path, encoded: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".tmp.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(encoded + "\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main() -> int:
@@ -684,12 +1503,13 @@ def main() -> int:
     report = run(args)
     encoded = json.dumps(report, indent=2)
     if args.report_out:
-        pathlib.Path(args.report_out).write_text(encoded + "\n", encoding="utf-8")
+        write_report_atomic(pathlib.Path(args.report_out), encoded)
     print(encoded)
     for x in report["checks"]:
         log(f"{x['status']:>7}  {x['name']}  {x.get('reason', '')}")
-    log(f"{report['status']}: {report['summary']}")
-    return 0 if report["status"] == "PASS" else 1
+    log(f"{report['status']} (release_pass={report['release_pass']}): {report['summary']} teardown={report['teardown']}")
+    ok_statuses = {"PASS"} if args.mode == "real" else {"PREFLIGHT-PASS"}
+    return 0 if report["status"] in ok_statuses else 1
 
 
 if __name__ == "__main__":

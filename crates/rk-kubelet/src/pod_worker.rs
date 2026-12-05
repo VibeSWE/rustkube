@@ -169,6 +169,27 @@ fn field_path(c: &v1::Container, init: bool) -> String {
     }
 }
 
+/// Highest init-container index already known to have been reached on the
+/// current sandbox, recovered from runtime containers: any app container means
+/// all init containers completed (`init_containers.len()`); any init container
+/// at index `i` means every earlier init container `0..i` already passed its
+/// initialization gate (upstream `computeInitContainerActions`).
+fn observed_init_progress(pod: &v1::Pod, groups: &HashMap<String, Incarnations>) -> usize {
+    let init_len = pod.spec.init_containers.len();
+    if app_containers(pod)
+        .iter()
+        .any(|c| groups.contains_key(&c.name))
+    {
+        return init_len;
+    }
+    for (i, c) in pod.spec.init_containers.iter().enumerate().rev() {
+        if groups.contains_key(&c.name) {
+            return i;
+        }
+    }
+    0
+}
+
 fn app_containers(pod: &v1::Pod) -> &[v1::Container] {
     pod.spec.containers.as_deref().unwrap_or(&[])
 }
@@ -345,6 +366,12 @@ struct PodState {
     target_warned: HashSet<String>,
     /// The fail-closed `hostUsers: false` event was recorded.
     userns_warned: bool,
+    /// Highest init-container index whose one-time initialization gate has
+    /// already been passed on the current sandbox (so a later crash/restart of
+    /// an earlier sidecar never re-blocks later init or app containers). Also
+    /// recovered from later runtime containers on adoption (upstream
+    /// `computeInitContainerActions`) and reset when the sandbox is invalidated.
+    init_progress: usize,
 }
 
 enum Outcome {
@@ -414,8 +441,13 @@ impl<E: KubeletEnv> Worker<E> {
     fn refresh(&mut self) {
         let u = self.rx.borrow_and_update().clone();
         if u.pod.metadata.uid == self.uid && !Arc::ptr_eq(&u.pod, &self.api_pod) {
+            let ephemeral_appended = u.pod.spec.ephemeral_containers.len()
+                > self.api_pod.spec.ephemeral_containers.len();
             self.api_pod = u.pod;
             self.reproject();
+            if ephemeral_appended {
+                self.st.sources_stale = true;
+            }
         }
         if u.removed {
             self.removed = true;
@@ -714,11 +746,13 @@ impl<E: KubeletEnv> Worker<E> {
         if Box::pin(self.kill_for_restart(&groups)).await || resized {
             groups = self.containers().await?;
         }
-        // Upstream `SyncPod` step 5: ephemeral containers are started before
-        // the init containers, so a pod stuck in init can still be debugged.
-        Box::pin(self.sync_ephemeral(&groups)).await?;
-        if Box::pin(self.sync_init(&groups)).await? {
-            Box::pin(self.sync_app(&groups)).await?;
+        if !self.pod_work_done(&groups) {
+            // Upstream `SyncPod` step 5: ephemeral containers are started before
+            // the init containers, so a pod stuck in init can still be debugged.
+            Box::pin(self.sync_ephemeral(&groups)).await?;
+            if Box::pin(self.sync_init(&groups)).await? {
+                Box::pin(self.sync_app(&groups)).await?;
+            }
         }
         let status = Box::pin(self.write_status(false)).await?;
         if is_terminal_phase(&status.phase)
@@ -786,6 +820,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.sandbox_ready = false;
         self.st.pod_ips.clear();
         self.st.initialized = false;
+        self.st.init_progress = 0;
         let rt = Arc::clone(&self.sh.deps.runtime);
         if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
             for c in &list {
@@ -1255,6 +1290,12 @@ impl<E: KubeletEnv> Worker<E> {
             .any(|c| groups.contains_key(&c.name))
         {
             self.st.initialized = true;
+            self.st.init_progress = pod.spec.init_containers.len();
+        } else {
+            self.st.init_progress = self
+                .st
+                .init_progress
+                .max(observed_init_progress(&pod, groups));
         }
         let now_ns = system_time_ns(self.sh.deps.clock.now());
         for inc in groups.values() {
@@ -1592,8 +1633,24 @@ impl<E: KubeletEnv> Worker<E> {
         let pod = Arc::clone(&self.pod);
         for ec in &pod.spec.ephemeral_containers {
             let common = &ec.ephemeral_container_common;
-            if groups.contains_key(&common.name) {
-                continue;
+            let mut attempt = 0;
+            if let Some(inc) = groups.get(&common.name) {
+                match inc.current.as_ref() {
+                    // Never-started incarnation left by a kubelet crash between
+                    // `create_container` and `start_container` (or a failed
+                    // cleanup after a failed start): remove the orphan record
+                    // and recreate it. Running or exited incarnations are never
+                    // restarted (one-shot).
+                    Some(x)
+                        if x.state == ContainerRunState::Created
+                            && x.attempt == 0
+                            && inc.previous.is_none() =>
+                    {
+                        self.sh.deps.runtime.remove_container(&x.id).await?;
+                        attempt = x.attempt;
+                    }
+                    _ => continue,
+                }
             }
             let c = rk_api_core::validation::ephemeral_as_container(common);
             if !ec.target_container_name.is_empty() {
@@ -1625,7 +1682,7 @@ impl<E: KubeletEnv> Worker<E> {
                     continue;
                 }
             }
-            Box::pin(self.start(&c, 0, false)).await?;
+            Box::pin(self.start(&c, attempt, false)).await?;
         }
         Ok(())
     }
@@ -1645,30 +1702,110 @@ impl<E: KubeletEnv> Worker<E> {
             && self.sh.probes.started(&cur.id, c)
     }
 
+    /// `true` when no application or init work remains on this pod (every app
+    /// container has exited and none wants a restart, or a regular init
+    /// container failed under `restartPolicy: Never`), so sidecars must NOT be
+    /// restarted (upstream `kuberuntime_manager.go` `keepCount == 0 &&
+    /// len(ContainersToStart) == 0` and `kuberuntime_container.go` init failure).
+    fn pod_work_done(&self, groups: &HashMap<String, Incarnations>) -> bool {
+        self.app_work_done(groups) || self.init_failed_terminal(groups)
+    }
+
+    fn app_work_done(&self, groups: &HashMap<String, Incarnations>) -> bool {
+        let apps = app_containers(&self.pod);
+        if apps.is_empty() {
+            return false;
+        }
+        let policy = restart_policy(&self.pod);
+        if policy == "Always" {
+            return false;
+        }
+        apps.iter().all(|c| {
+            groups
+                .get(&c.name)
+                .and_then(|g| g.current.as_ref())
+                .is_some_and(|x| {
+                    x.state == ContainerRunState::Exited && !self.wants_restart(policy, x)
+                })
+        })
+    }
+
+    fn init_failed_terminal(&self, groups: &HashMap<String, Incarnations>) -> bool {
+        if self.st.initialized || restart_policy(&self.pod) != "Never" {
+            return false;
+        }
+        let progress = self
+            .st
+            .init_progress
+            .max(observed_init_progress(&self.pod, groups));
+        for (i, c) in self.pod.spec.init_containers.iter().enumerate() {
+            if is_sidecar(c) || i < progress {
+                continue;
+            }
+            if let Some(x) = groups.get(&c.name).and_then(|g| g.current.as_ref()) {
+                if x.state == ContainerRunState::Exited
+                    && !x.succeeded()
+                    && !self.st.spec_changed.contains(&x.id)
+                    && self
+                        .st
+                        .started_image
+                        .get(&x.id)
+                        .is_none_or(|img| *img == c.image)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Init containers in order. `Ok(true)` once every regular init
-    /// container succeeded and every sidecar started.
+    /// container succeeded and every sidecar passed its initial startup gate.
+    ///
+    /// Initialization progress is tracked per-index (`init_progress`) and
+    /// recovered from any later runtime container (`observed_init_progress`,
+    /// upstream `computeInitContainerActions`), so a sidecar restarting after
+    /// initialization moved past it never blocks remaining init or app
+    /// containers — even across a kubelet restart.
     async fn sync_init(&mut self, groups: &HashMap<String, Incarnations>) -> Result<bool> {
         let pod = Arc::clone(&self.pod);
         let never = restart_policy(&pod) == "Never";
-        for c in &pod.spec.init_containers {
+        let init_len = pod.spec.init_containers.len();
+        if self.st.initialized {
+            self.st.init_progress = init_len;
+        } else {
+            self.st.init_progress = self
+                .st
+                .init_progress
+                .max(observed_init_progress(&pod, groups));
+        }
+        for (i, c) in pod.spec.init_containers.iter().enumerate() {
             let cur = groups.get(&c.name).and_then(|g| g.current.as_ref());
+            let previously_initialized = self.st.initialized || i < self.st.init_progress;
             if is_sidecar(c) {
                 let up = match cur {
                     Some(x) if x.is_running() => self.started(x, c),
+                    Some(x) if x.state == ContainerRunState::Created => {
+                        let _rm = self.sh.deps.runtime.remove_container(&x.id).await.is_err();
+                        Box::pin(self.start(c, x.attempt, true)).await? && c.startup_probe.is_none()
+                    }
                     Some(x) => {
                         Box::pin(self.restart(c, x, true)).await? && c.startup_probe.is_none()
                     }
                     None => Box::pin(self.start(c, 0, true)).await? && c.startup_probe.is_none(),
                 };
-                // Once the pod initialised, a restarting / backing-off sidecar
-                // never blocks the app containers again (upstream
-                // `HasAnyRegularContainerStarted`).
-                if !up && !self.st.initialized {
+                if up {
+                    self.st.init_progress = self.st.init_progress.max(i + 1);
+                }
+                // Once initialization moved past this sidecar (or the pod
+                // initialized), a restarting / backing-off sidecar never blocks
+                // later init containers or app containers again.
+                if !up && !previously_initialized {
                     return Ok(false);
                 }
                 continue;
             }
-            if self.st.initialized {
+            if self.st.initialized || (previously_initialized && cur.is_none()) {
                 continue;
             }
             match cur {
@@ -1690,7 +1827,9 @@ impl<E: KubeletEnv> Worker<E> {
                     Box::pin(self.restart(c, x, true)).await?;
                     return Ok(false);
                 }
-                Some(x) if x.succeeded() => {}
+                Some(x) if x.succeeded() => {
+                    self.st.init_progress = self.st.init_progress.max(i + 1);
+                }
                 Some(x) if x.state == ContainerRunState::Exited => {
                     if !never || self.st.spec_changed.contains(&x.id) {
                         Box::pin(self.restart(c, x, true)).await?;
@@ -1709,6 +1848,7 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
         }
+        self.st.init_progress = init_len;
         self.st.initialized = true;
         Ok(true)
     }

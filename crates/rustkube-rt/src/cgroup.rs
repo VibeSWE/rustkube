@@ -378,11 +378,46 @@ mod tests {
         assert_eq!(no_cpu_controller().kind(), io::ErrorKind::Unsupported);
     }
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("rk-cg-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir(&d).unwrap();
-        d
+    /// Exclusively created temporary directory; removes only what this
+    /// invocation created on drop and never deletes pre-existing paths.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), tag)
+        }
+
+        fn create_in(base: &Path, tag: &str) -> io::Result<Self> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            for attempt in 0..1024u64 {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("rk-cg-{tag}-{pid}-{nanos}-{n}-{attempt}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted unique scratch directory names",
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// `update_limits` against a directory standing in for a cgroup leaf: the
@@ -390,8 +425,8 @@ mod tests {
     /// reads and writes (descriptor-relative).
     #[test]
     fn update_limits_rewrites_only_the_leaf_files() {
-        let d = scratch("rewrite");
-        let leaf = d.join("ctr-a");
+        let d = ScratchDir::new("rewrite").unwrap();
+        let leaf = d.path().join("ctr-a");
         std::fs::create_dir(&leaf).unwrap();
         let read = |n: &str| std::fs::read_to_string(leaf.join(n)).unwrap();
         for (n, v) in [
@@ -424,13 +459,12 @@ mod tests {
         assert_eq!(read("memory.max"), "max");
         assert_eq!(read("cpu.max"), "max 100000");
         assert_eq!(read("pids.max"), "64\n");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn update_limits_fails_closed() {
-        let d = scratch("closed");
-        let leaf = d.join("ctr-a");
+        let d = ScratchDir::new("closed").unwrap();
+        let leaf = d.path().join("ctr-a");
         std::fs::create_dir(&leaf).unwrap();
         std::fs::write(leaf.join("memory.current"), "0\n").unwrap();
         std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
@@ -445,10 +479,10 @@ mod tests {
         );
         update_limits(&leaf, &LeafLimits::default()).unwrap();
         // A symlinked leaf, or a symlinked interface file, is never followed.
-        let outside = d.join("outside");
+        let outside = d.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("memory.max"), "untouched").unwrap();
-        let link = d.join("ctr-link");
+        let link = d.path().join("ctr-link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         assert!(update_limits(&link, &LeafLimits::default()).is_err());
         std::fs::remove_file(leaf.join("memory.max")).unwrap();
@@ -460,21 +494,36 @@ mod tests {
         );
         // A leaf that is gone.
         assert_eq!(
-            update_limits(&d.join("nope"), &LeafLimits::default())
+            update_limits(&d.path().join("nope"), &LeafLimits::default())
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound
         );
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn removal_of_plain_dirs() {
-        let d = std::env::temp_dir().join(format!("rk-cg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let root = ScratchDir::new("remove").unwrap();
+        let d = root.path().join("leaf");
         assert_eq!(try_remove(&d).unwrap(), Removal::Absent);
         std::fs::create_dir(&d).unwrap();
         assert_eq!(try_remove(&d).unwrap(), Removal::Removed);
+    }
+
+    #[test]
+    fn scratch_dir_creates_exclusively_and_only_cleans_its_own_dir() {
+        let parent = ScratchDir::new("parent").unwrap();
+        let sentinel = parent.path().join("preexisting");
+        std::fs::create_dir(&sentinel).unwrap();
+        std::fs::write(sentinel.join("keep"), b"keep").unwrap();
+        let a = ScratchDir::create_in(parent.path(), "same").unwrap();
+        let b = ScratchDir::create_in(parent.path(), "same").unwrap();
+        assert_ne!(a.path(), b.path());
+        let a_path = a.path().to_path_buf();
+        drop(a);
+        assert!(!a_path.exists());
+        assert!(b.path().exists());
+        assert_eq!(std::fs::read(sentinel.join("keep")).unwrap(), b"keep");
     }
 
     proptest! {
