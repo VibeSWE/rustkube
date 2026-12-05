@@ -36,6 +36,12 @@ use crate::source::{ListPage, ListedCollection};
 const MAX_CONFLICT_RETRIES: usize = 6;
 /// Maximum delete/finalizer-strip rounds before returning an error.
 const MAX_DELETE_ROUNDS: usize = 6;
+/// Maximum rounds waiting for the target API server's own CRD cleanup
+/// finalizer (`customresourcecleanup.apiextensions.k8s.io`) to remove a
+/// deleted CRD (R3 P1-3); each waiting round sleeps [`CRD_CLEANUP_POLL`].
+const MAX_CRD_CLEANUP_ROUNDS: usize = 200;
+/// Poll period while waiting for server-side CRD cleanup.
+const CRD_CLEANUP_POLL: Duration = Duration::from_millis(50);
 
 /// Outcome of replaying one source object into the target cluster.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -363,6 +369,12 @@ impl TargetClient {
         metrics: &Arc<MirrorMetrics>,
     ) -> Result<(ApplyOutcome, Value), MirrorError> {
         if needs_replacement(desired, &existing) {
+            if res.is_crd() {
+                // R3 P1-3: a CRD incarnation is never replaced here (that
+                // would bypass instance draining); the engine routes it
+                // through its pinned CRD teardown first.
+                return Err(crd_replacement_required(obj_ref, &existing));
+            }
             return Box::pin(self.replace_incarnation(res, obj_ref, desired, &existing, metrics))
                 .await;
         }
@@ -508,8 +520,13 @@ impl TargetClient {
                     return Ok((true, latest));
                 }
                 Err(err) if err.is_conflict() => {
+                    // R3 P1-9: a target that vanished during the `/status`
+                    // conflict retry is an error, never the stale object.
                     let Some(refreshed) = self.get_json_optional(obj_ref).await? else {
-                        return Ok((false, current));
+                        return Err(MirrorError::target_api(
+                            &format!("UPDATE {obj_ref:?}/status vanished during conflict retry"),
+                            err,
+                        ));
                     };
                     if object_uid(&refreshed) != pinned_uid {
                         return Err(replaced_during_retry(obj_ref, &pinned_uid, &refreshed, err));
@@ -567,6 +584,12 @@ impl TargetClient {
     /// same-name replacement with a different `uid` appears at any point, the
     /// delete/strip is aborted and the replacement is left untouched.
     ///
+    /// For a CRD (R3 P1-3) the server-owned
+    /// `customresourcecleanup.apiextensions.k8s.io` finalizer is NEVER
+    /// stripped: only foreign finalizers are removed and the target API
+    /// server's own cleanup removes any instance created after the caller's
+    /// final empty `LIST` before the CRD itself goes away.
+    ///
     /// Returns `Ok(true)` if the pinned incarnation was removed, `Ok(false)`
     /// if it was already absent or a different incarnation now holds the name.
     pub async fn delete_confirmed(
@@ -620,7 +643,12 @@ impl TargetClient {
             }
         }
 
-        for _round in 0..MAX_DELETE_ROUNDS {
+        let rounds = if res.is_crd() {
+            MAX_CRD_CLEANUP_ROUNDS
+        } else {
+            MAX_DELETE_ROUNDS
+        };
+        for _round in 0..rounds {
             match Box::pin(self.strip_round(res, &obj_ref, &pinned_uid, &delete_opts)).await? {
                 StripRound::Gone => {
                     metrics.deletes_total.inc();
@@ -638,7 +666,7 @@ impl TargetClient {
             }
             Some(obj) if object_uid(&obj) != pinned_uid => Ok(false),
             Some(_) => Err(MirrorError::codec(format!(
-                "target object {obj_ref:?} remained present after {MAX_DELETE_ROUNDS} finalizer-strip rounds"
+                "target object {obj_ref:?} remained present after {rounds} finalizer-strip rounds"
             ))),
         }
     }
@@ -656,6 +684,9 @@ impl TargetClient {
         };
         if object_uid(&remaining) != pinned_uid {
             return Ok(StripRound::Replaced);
+        }
+        if res.is_crd() {
+            return Box::pin(self.crd_strip_round(res, obj_ref, &remaining)).await;
         }
         let has_meta_fin = remaining
             .get("metadata")
@@ -721,6 +752,53 @@ impl TargetClient {
             Err(err) if err.is_conflict() => Ok(StripRound::Replaced),
             Err(err) => Err(MirrorError::target_api(
                 &format!("re-DELETE {obj_ref:?}"),
+                err,
+            )),
+        }
+    }
+
+    /// CRD variant of [`Self::strip_round`] (R3 P1-3): strips only foreign
+    /// finalizers, preserving the server-owned cleanup finalizer, and
+    /// otherwise waits for the target API server's CRD finalization.
+    async fn crd_strip_round(
+        &self,
+        res: &DiscoveredResource,
+        obj_ref: &ObjectRef,
+        remaining: &Value,
+    ) -> Result<StripRound, MirrorError> {
+        let finalizers: Vec<Value> = remaining
+            .get("metadata")
+            .and_then(|m| m.get("finalizers"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let kept: Vec<Value> = finalizers
+            .iter()
+            .filter(|f| f.as_str() == Some(rk_crd::CLEANUP_FINALIZER))
+            .cloned()
+            .collect();
+        if kept.len() == finalizers.len() {
+            // Only the server's own cleanup finalizer (or none) remains: the
+            // target API server finishes the deletion.
+            tokio::time::sleep(CRD_CLEANUP_POLL).await;
+            return Ok(StripRound::Again);
+        }
+        let mut cleared = remaining.clone();
+        crate::normalize::ensure_type_meta(&mut cleared, res);
+        if let Some(meta) = cleared.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.insert("finalizers".to_owned(), Value::Array(kept));
+        }
+        let encoded = encode_json_body(&cleared)?;
+        match self
+            .client
+            .update(&self.ctx, obj_ref, encoded, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(StripRound::Again),
+            Err(err) if err.is_not_found() => Ok(StripRound::Gone),
+            Err(err) if err.is_conflict() || err.is_invalid() => Ok(StripRound::Again),
+            Err(err) => Err(MirrorError::target_api(
+                &format!("strip foreign CRD finalizers on {obj_ref:?}"),
                 err,
             )),
         }
@@ -813,25 +891,83 @@ fn replaced_during_retry(
     )
 }
 
-/// `true` only for a `422 Invalid` whose Status explicitly reports an
-/// immutable-field violation (message or any `details.causes[]` entry
-/// mentioning `immutable`, e.g. `field is immutable`). Ordinary schema /
-/// validation `422`s are NOT immutable-field rejections.
+/// A CRD incarnation replacement must go through the engine's pinned CRD
+/// teardown (R3 P1-3).
+#[cold]
+#[inline(never)]
+fn crd_replacement_required(obj_ref: &ObjectRef, existing: &Value) -> MirrorError {
+    MirrorError::codec(format!(
+        "target CRD {obj_ref:?} (uid {:?}) is a stale incarnation; it must be torn down (instances drained) before the replacement is created",
+        object_uid(existing)
+    ))
+}
+
+/// `true` only for a `422 Invalid` whose STRUCTURED Status reports an
+/// immutable-field violation (R3 P1-8):
+///
+/// * with `details.causes[]`: some cause has reason `FieldValueInvalid` or
+///   `FieldValueForbidden` and its message — with every double-quoted
+///   segment (rejected values) and the object name removed — says the field
+///   `is immutable`;
+/// * without causes: the top-level message, with quoted segments and the
+///   object name removed, contains the exact phrase `field is immutable`.
+///
+/// The raw top-level message is never searched for `immutable` (an object
+/// named e.g. `immutable-config` must not match); ambiguous `422`s are NOT
+/// immutable-field rejections.
 #[must_use]
 pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
     if !err.is_invalid() {
         return false;
     }
-    let mentions_immutable = |text: &str| text.to_ascii_lowercase().contains("immutable");
     let Some(status) = err.status() else {
         return false;
     };
-    mentions_immutable(&status.message)
-        || status.details.as_ref().is_some_and(|d| {
-            d.causes
-                .iter()
-                .any(|c| mentions_immutable(&c.message) || mentions_immutable(&c.reason))
-        })
+    let object_name = status.details.as_ref().map_or("", |d| d.name.as_str());
+    let causes = status
+        .details
+        .as_ref()
+        .map(|d| d.causes.as_slice())
+        .unwrap_or_default();
+    if causes.is_empty() {
+        return unquoted_text(&status.message, object_name).contains("field is immutable");
+    }
+    causes.iter().any(|c| {
+        matches!(
+            c.reason.as_str(),
+            "FieldValueInvalid" | "FieldValueForbidden"
+        ) && unquoted_text(&c.message, object_name).contains("is immutable")
+    })
+}
+
+/// Lowercased `text` with every double-quoted segment (escape-aware) and
+/// every occurrence of `object_name` removed.
+fn unquoted_text(text: &str, object_name: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_quote = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quote = true;
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+    }
+    if !object_name.is_empty() {
+        out = out.replace(object_name, " ");
+    }
+    out.to_ascii_lowercase()
 }
 
 fn is_deleting(obj: &Value) -> bool {
@@ -895,5 +1031,99 @@ fn collect_served_gvrs(
         if !filter.is_excluded(&gvr) {
             out.insert(gvr);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rk_api_meta::{Status, StatusCause, StatusDetails};
+    use rk_client_api::ClientError;
+
+    use crate::target::is_immutable_field_rejection;
+
+    fn invalid(name: &str, message: &str, causes: &[(&str, &str)]) -> ClientError {
+        ClientError::from_status(Status {
+            status: "Failure".to_owned(),
+            reason: "Invalid".to_owned(),
+            code: 422,
+            message: message.to_owned(),
+            details: Some(Box::new(StatusDetails {
+                name: name.to_owned(),
+                kind: "ConfigMap".to_owned(),
+                causes: causes
+                    .iter()
+                    .map(|&(reason, msg)| StatusCause {
+                        reason: reason.to_owned(),
+                        message: msg.to_owned(),
+                        field: "data".to_owned(),
+                    })
+                    .collect(),
+                ..StatusDetails::default()
+            })),
+            ..Status::default()
+        })
+    }
+
+    /// R3 P1-8: only STRUCTURED immutable-field wording counts; object
+    /// names and rejected values never do.
+    #[test]
+    fn immutable_classification_uses_structured_causes_only() {
+        // Object name containing `immutable`, ordinary validation failure.
+        assert!(!is_immutable_field_rejection(&invalid(
+            "immutable-config",
+            "ConfigMap \"immutable-config\" is invalid: data[bad key]: Invalid value: \"bad key\": a valid config key must consist of alphanumeric characters",
+            &[(
+                "FieldValueInvalid",
+                "Invalid value: \"bad key\": a valid config key must consist of alphanumeric characters"
+            )],
+        )));
+        // Rejected VALUE containing the phrase.
+        assert!(!is_immutable_field_rejection(&invalid(
+            "cfg",
+            "ConfigMap \"cfg\" is invalid",
+            &[(
+                "FieldValueInvalid",
+                "Invalid value: \"field is immutable\": must be a DNS label"
+            )],
+        )));
+        // Right wording but the wrong cause type.
+        assert!(!is_immutable_field_rejection(&invalid(
+            "cfg",
+            "ConfigMap \"cfg\" is invalid",
+            &[("FieldValueRequired", "field is immutable")],
+        )));
+        // Genuine structured immutable-field causes.
+        assert!(is_immutable_field_rejection(&invalid(
+            "immutable-config",
+            "ConfigMap \"immutable-config\" is invalid: data: Forbidden: field is immutable when `immutable` is set",
+            &[(
+                "FieldValueForbidden",
+                "Forbidden: field is immutable when `immutable` is set"
+            )],
+        )));
+        assert!(is_immutable_field_rejection(&invalid(
+            "svc",
+            "Service \"svc\" is invalid",
+            &[(
+                "FieldValueInvalid",
+                "Invalid value: \"10.0.0.9\": field is immutable"
+            )],
+        )));
+        // No causes: only the exact phrase outside quoted names / values.
+        assert!(is_immutable_field_rejection(&invalid(
+            "job",
+            "Job \"job\" is invalid: spec.selector: field is immutable",
+            &[],
+        )));
+        assert!(!is_immutable_field_rejection(&invalid(
+            "field is immutable",
+            "ConfigMap \"field is immutable\" is invalid: data: too long",
+            &[],
+        )));
+        assert!(!is_immutable_field_rejection(&invalid(
+            "immutable-config",
+            "ConfigMap \"immutable-config\" is invalid: something immutable-ish happened",
+            &[],
+        )));
     }
 }

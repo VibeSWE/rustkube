@@ -39,10 +39,31 @@
 //!   (finalizers retained) and its CR watcher keeps running; forced teardown
 //!   happens only on CONFIRMED source removal (`DELETED` / relist `404`) and
 //!   only after every target CR instance is confirmed gone (R2 P1-8).
-//! * **Single-writer owner repairs (R2 P1-5/P1-6):** owner-triggered
+//! * **Single-writer owner repairs (R2 P1-5/P1-6, R3 P1-6):** owner-triggered
 //!   dependent repairs are queued per `(group, resource)` and executed by
-//!   that collection's own watcher (fresh source `GET`), never by the
-//!   owner's task; `--once` drains them sequentially until quiescent.
+//!   that collection's own writer as a FULL relist whose `LIST`
+//!   `resourceVersion` the watch then resumes from (CRD repairs: a full CRD
+//!   relist in the control loop) — never an out-of-band single-object `GET`
+//!   that older, still-buffered watch events could overwrite. `--once` (no
+//!   live watch) drains them sequentially until quiescent.
+//! * **Pinned CRD teardown (R3 P1-1/P1-2/P1-3):** a teardown first resolves
+//!   the exact target CRD incarnation (by source uid annotation or target
+//!   uid) and aborts if it is missing or belongs to another source
+//!   incarnation BEFORE touching any watcher or instance; the CR collection
+//!   is derived from that pinned target CRD; the pin is rechecked after
+//!   every instance `LIST` page; only a successful, complete, EMPTY `LIST`
+//!   (never a `404` or an underivable collection) authorizes the CRD
+//!   `DELETE`, which preserves the server-owned cleanup finalizer. A source
+//!   CRD recreated with a new uid goes through this teardown before its
+//!   replacement is created.
+//! * **Terminating CRD bootstrap (R3 P1-4):** a source CRD that is already
+//!   terminating is first created ACTIVE on target and established, its
+//!   extant instances are mirrored, and only then is the finalizer-retaining
+//!   target `DELETE` issued; instance writes under a terminating target CRD
+//!   are `GET`-first (no `POST`, which RustKube rejects with `405`).
+//! * **CRD phase failures stay pending (R3 P1-5):** a failed initial CRD
+//!   `LIST` / establishment is recorded as pending (with its diagnostic)
+//!   instead of aborting startup; continuous mode retries it.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,7 +176,34 @@ struct MirrorContext {
     /// Serializes namespace creation by the namespaced-object guard with
     /// namespace orphan pruning (P1-9).
     ns_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `(group, resource)`s whose target CRD is terminating: instance
+    /// writes are `GET`-first so no `POST` (`405` on RustKube) is issued
+    /// (R3 P1-4).
+    terminating_crs: Arc<Mutex<BTreeSet<GroupResource>>>,
     root_shutdown: ShutdownSignal,
+}
+
+impl MirrorContext {
+    fn set_cr_terminating(&self, gr: &GroupResource, terminating: bool) {
+        let mut set = self
+            .terminating_crs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if terminating {
+            let _new = set.insert(gr.clone());
+        } else {
+            let _was = set.remove(gr);
+        }
+    }
+
+    /// `true` when writes to `res` must look the object up first because
+    /// its target CRD is terminating (R3 P1-4).
+    fn get_first(&self, res: &DiscoveredResource) -> bool {
+        self.terminating_crs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&group_resource(res))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +309,9 @@ struct Pending {
     /// initial CRD sync, or (continuous mode) the CRD watch handoff has not
     /// succeeded yet (R2 P1-4).
     crd_bootstrap: bool,
+    /// Diagnostic of the last failed CRD phase attempt (initial CRD `LIST`,
+    /// establishment timeout, ...) — R3 P1-5.
+    crd_error: Option<String>,
 }
 
 impl Pending {
@@ -278,9 +329,14 @@ impl Pending {
     fn describe(&self) -> String {
         let mut parts = Vec::new();
         if self.crd_bootstrap {
-            parts.push(format!(
+            let mut msg = format!(
                 "CRD phase not established ({CRD_GROUP_VERSION} discovery, initial CRD sync, or CRD watch handoff pending)"
-            ));
+            );
+            if let Some(err) = self.crd_error.as_deref() {
+                msg.push_str(": last error: ");
+                msg.push_str(err);
+            }
+            parts.push(msg);
         }
         for f in &self.failures {
             parts.push(format!(
@@ -808,6 +864,7 @@ impl MirrorEngine {
             owners: Arc::new(OwnerTracker::new()),
             repairs: Arc::new(RepairRouter::default()),
             ns_lock: Arc::new(tokio::sync::Mutex::new(())),
+            terminating_crs: Arc::new(Mutex::new(BTreeSet::new())),
             root_shutdown,
         }
     }
@@ -865,16 +922,28 @@ async fn run_phased_bootstrap(
     let initial = discover_source(&ctx.source, &ctx.config.filter).await?;
     ctx.owners.set_kinds(initial.kind_index());
 
-    // Phase 1: CustomResourceDefinitions.
+    // Phase 1: CustomResourceDefinitions. A failed initial CRD sync (LIST
+    // error, establishment timeout, ...) is recorded as PENDING with its
+    // diagnostic — never propagated before pending state exists (R3 P1-5):
+    // continuous mode retries it, `--once` reports `Incomplete`.
     let mut crds = Vec::new();
+    let mut crd_error = None;
     let crd_phase = if let Some(crd_res) = initial.crds.clone() {
-        let (rv, live) = Box::pin(reconcile_crds_full(ctx, &crd_res)).await?;
-        crds = live;
-        Some((crd_res, rv))
+        match Box::pin(reconcile_crds_full(ctx, &crd_res)).await {
+            Ok((rv, live)) => {
+                crds = live;
+                Some((crd_res, rv))
+            }
+            Err(err) => {
+                ctx.metrics.errors_total.inc();
+                crd_error = Some(err.to_string());
+                None
+            }
+        }
     } else {
         None
     };
-    let crd_unsynced = crd_discovery_failed(&initial, &ctx.config.filter);
+    let crd_unsynced = crd_error.is_some() || crd_discovery_failed(&initial, &ctx.config.filter);
     let crd_names = crd_name_set(&crds);
     ctx.metrics
         .crds_mirrored
@@ -897,6 +966,7 @@ async fn run_phased_bootstrap(
     let mut pending = Pending {
         failures: core::mem::take(&mut refreshed.failures),
         crd_bootstrap: crd_unsynced || (continuous && crd_phase.is_some()),
+        crd_error,
         ..Pending::default()
     };
     let mut to_sync = Vec::new();
@@ -986,11 +1056,11 @@ async fn sync_gvrs_bounded(
 /// deletions only seen by a `410` relist), and tears down target CRDs whose
 /// source CRD is CONFIRMED gone (`404` recheck, uid-pinned).
 ///
-/// * A terminating source CRD (`deletionTimestamp`, still present) is NOT
-///   torn down: it is mirrored as a normal finalizer-retaining target
-///   `DELETE` and stays in the returned set so its CR watcher keeps running
-///   while instances exist (R2 P1-2).
-/// * The concurrency permit is held only for the list + replay part and
+/// * Every source CRD goes through [`mirror_crd`]: a stale target
+///   incarnation is torn down (instances drained) BEFORE its replacement is
+///   created (R3 P1-3), and a terminating source CRD is established and its
+///   instances synced before the target termination `DELETE` (R3 P1-4).
+/// * Concurrency permits are held only around list / replay steps and are
 ///   released BEFORE any watcher is stopped + joined (R2 P1-3).
 ///
 /// Returns the list `resourceVersion` and the source CRDs present.
@@ -999,39 +1069,37 @@ async fn reconcile_crds_full(
     crd_res: &DiscoveredResource,
 ) -> Result<(String, Vec<Value>), MirrorError> {
     ctx.metrics.relists_total.inc();
-    let (rv, present) = {
+    let src_listed = {
         let _permit = acquire_permit(ctx).await?;
-        let src_listed = ctx
-            .source
+        ctx.source
             .list_all_json(
                 &crd_res.gvr,
                 ctx.config.list_page_limit,
                 ctx.config.max_objects_per_gvr,
             )
-            .await?;
-        let mut present = Vec::with_capacity(src_listed.items.len());
-        for crd in src_listed.items {
-            Box::pin(mirror_object(ctx, crd_res, &crd, false)).await?;
-            present.push(crd);
-        }
-        for crd in &present {
-            let id = extract_identity(crd, false)?;
-            if id.is_deleting {
-                continue;
-            }
-            let expected = resource_from_crd_json(crd);
-            ctx.target
-                .wait_crd_established(
-                    &id.name,
-                    expected.as_ref(),
-                    ctx.config.crd_established_timeout,
-                )
-                .await?;
-        }
-        (src_listed.resource_version, present)
+            .await?
     };
+    let present = src_listed.items;
+    for crd in &present {
+        Box::pin(mirror_crd(ctx, crd_res, crd, false)).await?;
+    }
+    for crd in &present {
+        let id = extract_identity(crd, false)?;
+        if id.is_deleting {
+            continue;
+        }
+        let expected = resource_from_crd_json(crd);
+        ctx.target
+            .wait_crd_established(
+                &id.name,
+                expected.as_ref(),
+                ctx.config.crd_established_timeout,
+            )
+            .await?;
+    }
+    let rv = src_listed.resource_version;
 
-    // Permit released: stop + join watchers of CRDs gone from source.
+    // No permit held: stop + join watchers of CRDs gone from source.
     let present_grs = custom_group_resources(&present);
     for gr in ctx.watchers.custom_keys() {
         if !present_grs.contains(&gr) {
@@ -1062,9 +1130,8 @@ async fn reconcile_crds_full(
         let deleted = Box::pin(teardown_target_crd(
             ctx,
             crd_res,
-            tgt_crd,
             &id.name,
-            DeletePin::TargetUid(object_uid(tgt_crd)),
+            CrdPin::TargetUid(object_uid(tgt_crd)),
         ))
         .await?;
         if deleted {
@@ -1075,35 +1142,282 @@ async fn reconcile_crds_full(
     Ok((rv, present))
 }
 
+/// Mirrors one source CRD (the control loop / bootstrap is the CRDs' single
+/// writer):
+/// 1. a target CRD that is a stale incarnation (annotated with a DIFFERENT
+///    source uid, or terminating while the source CRD is live) is routed
+///    through the pinned [`teardown_target_crd`] — instances drained, the
+///    server cleanup finalizer preserved — BEFORE the replacement is created
+///    (R3 P1-3);
+/// 2. the CRD is applied WITHOUT replaying its termination;
+/// 3. a terminating source CRD whose target CRD is still active is
+///    established, its extant instances are mirrored (this task being the
+///    collection's only writer meanwhile), and only THEN is the
+///    finalizer-retaining target `DELETE` issued (R3 P1-4).
+///
+/// Live CRDs are NOT waited on here; callers wait for establishment.
+async fn mirror_crd(
+    ctx: &MirrorContext,
+    crd_res: &DiscoveredResource,
+    crd: &Value,
+    prefer_update: bool,
+) -> Result<(), MirrorError> {
+    let id = extract_identity(crd, false)?;
+    let src_uid = object_uid(crd);
+    let crd_ref = id.object_ref(crd_res.gvr.clone());
+    if let Some(existing) = ctx.target.get_json_optional(&crd_ref).await? {
+        let foreign = !src_uid.is_empty()
+            && source_uid_annotation(&existing).is_some_and(|have| have != src_uid);
+        let dead = object_is_deleting(&existing) && !id.is_deleting;
+        if foreign || dead {
+            let stale_uid = object_uid(&existing).to_owned();
+            let _deleted = Box::pin(teardown_target_crd(
+                ctx,
+                crd_res,
+                &id.name,
+                CrdPin::TargetUid(&stale_uid),
+            ))
+            .await?;
+            let lingering = ctx
+                .target
+                .get_json_optional(&crd_ref)
+                .await?
+                .is_some_and(|c| object_uid(&c) == stale_uid);
+            if lingering {
+                return Err(MirrorError::codec(format!(
+                    "stale target CRD incarnation {:?} (uid {stale_uid:?}) still present; replacement pending",
+                    id.name
+                )));
+            }
+        }
+    }
+
+    let applied = {
+        let _permit = acquire_permit(ctx).await?;
+        Box::pin(mirror_object_with(ctx, crd_res, crd, prefer_update, false)).await?
+    };
+    let derived = resource_from_crd_json(crd);
+    let gr = derived.as_ref().map(group_resource);
+    if applied.target_deleting() {
+        if let Some(gr) = gr.as_ref() {
+            ctx.set_cr_terminating(gr, true);
+        }
+        return Ok(());
+    }
+    if let Some(gr) = gr.as_ref() {
+        ctx.set_cr_terminating(gr, false);
+    }
+    if !id.is_deleting || applied.target_uid().is_empty() {
+        return Ok(());
+    }
+
+    // R3 P1-4: source terminating, target still active.
+    ctx.target
+        .wait_crd_established(
+            &id.name,
+            derived.as_ref(),
+            ctx.config.crd_established_timeout,
+        )
+        .await?;
+    if let Some(cr_res) = derived.filter(|r| !ctx.config.filter.is_excluded(&r.gvr)) {
+        // This task becomes the collection's only writer while syncing; the
+        // control loop re-ensures the watcher afterwards.
+        stop_watcher(ctx, &group_resource(&cr_res)).await;
+        ctx.owners.add_kind(&cr_res);
+        let _permit = acquire_permit(ctx).await?;
+        let _rv = Box::pin(reconcile_gvr_full(ctx, &cr_res)).await?;
+    }
+    ctx.target
+        .mark_terminating(&crd_ref, applied.target_uid())
+        .await?;
+    if let Some(gr) = gr.as_ref() {
+        ctx.set_cr_terminating(gr, true);
+    }
+    Ok(())
+}
+
+fn object_is_deleting(obj: &Value) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("deletionTimestamp"))
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+}
+
+/// Which target CRD incarnation a teardown may touch (R3 P1-1).
+#[derive(Copy, Clone, Debug)]
+enum CrdPin<'a> {
+    /// The target CRD mirrored from this source uid (a legacy target CRD
+    /// without the annotation is accepted; `""` accepts the observed one).
+    SourceUid(&'a str),
+    /// Exactly the target CRD with this `metadata.uid`.
+    TargetUid(&'a str),
+}
+
+/// Current state of a pinned target CRD.
+enum PinState {
+    /// The pinned incarnation (exact target uid known).
+    Pinned(Value),
+    /// No target CRD of that name exists.
+    Missing,
+    /// A different incarnation holds the name.
+    Foreign,
+}
+
+async fn resolve_crd_pin(
+    ctx: &MirrorContext,
+    crd_res: &DiscoveredResource,
+    name: &str,
+    pin: CrdPin<'_>,
+) -> Result<PinState, MirrorError> {
+    let crd_ref = ObjectRef::cluster(crd_res.gvr.clone(), name);
+    let Some(crd) = ctx.target.get_json_optional(&crd_ref).await? else {
+        return Ok(PinState::Missing);
+    };
+    let matches = match pin {
+        CrdPin::TargetUid(uid) => !uid.is_empty() && object_uid(&crd) == uid,
+        CrdPin::SourceUid(src) => {
+            src.is_empty() || source_uid_annotation(&crd).is_none_or(|have| have == src)
+        }
+    };
+    Ok(if matches {
+        PinState::Pinned(crd)
+    } else {
+        PinState::Foreign
+    })
+}
+
+/// `(group, resource)` named by a CRD `metadata.name` (`<plural>.<group>`).
+fn gr_from_crd_name(name: &str) -> Option<GroupResource> {
+    let (plural, group) = name.split_once('.')?;
+    (!plural.is_empty() && !group.is_empty()).then(|| (group.to_owned(), plural.to_owned()))
+}
+
+#[cold]
+#[inline(never)]
+fn crd_replaced_during_teardown(name: &str, pinned_uid: &str) -> MirrorError {
+    MirrorError::codec(format!(
+        "target CRD {name:?} (pinned uid {pinned_uid:?}) was replaced during teardown; teardown aborted"
+    ))
+}
+
 /// Forced teardown of a target CRD after CONFIRMED source removal
-/// (`DELETED` watch event or relist `404`), R2 P1-8:
-/// 1. stop + join the CR watcher (no permit held, R2 P1-3),
-/// 2. under a permit, delete every target CR instance — propagating every
-///    `LIST` / `DELETE` error — and confirm `0` instances remain,
-/// 3. only then delete (and finalizer-strip) the target CRD incarnation.
+/// (`DELETED` watch event, relist `404`, or a same-name source CRD
+/// recreated with a new uid):
+/// 1. resolve `pin` to ONE exact target CRD incarnation; if the target CRD
+///    is missing or belongs to another source incarnation, abort BEFORE
+///    touching any watcher or instance (R3 P1-1);
+/// 2. stop + join the CR watcher of the collection derived from the PINNED
+///    target CRD (no permit held, R2 P1-3; R3 P1-2);
+/// 3. under a permit, delete every target CR instance, rechecking the pin
+///    after every `LIST` page, until a successful, complete, EMPTY `LIST`
+///    (R3 P1-1/P1-2);
+/// 4. only then `DELETE` the pinned CRD, preserving the server-owned cleanup
+///    finalizer (R3 P1-3).
 ///
 /// Any error leaves the CRD in place so teardown is retried.
 async fn teardown_target_crd(
     ctx: &MirrorContext,
     crd_res: &DiscoveredResource,
-    crd: &Value,
     name: &str,
-    pin: DeletePin<'_>,
+    pin: CrdPin<'_>,
 ) -> Result<bool, MirrorError> {
-    let cr_res = resource_from_crd_json(crd);
+    let crd = match resolve_crd_pin(ctx, crd_res, name, pin).await? {
+        PinState::Pinned(crd) => crd,
+        PinState::Foreign => return Ok(false),
+        PinState::Missing => {
+            // Nothing to tear down. The CR watcher is stopped only when no
+            // same-name source CRD (replacement) exists.
+            let src_ref = ObjectRef::cluster(crd_res.gvr.clone(), name);
+            if ctx.source.get_json_optional(&src_ref).await?.is_none() {
+                if let Some(gr) = gr_from_crd_name(name) {
+                    stop_watcher(ctx, &gr).await;
+                    ctx.repairs.forget(&gr);
+                    ctx.set_cr_terminating(&gr, false);
+                }
+            }
+            return Ok(false);
+        }
+    };
+    let pinned_uid = object_uid(&crd).to_owned();
+    let cr_res = resource_from_crd_json(&crd);
+    let gr = cr_res
+        .as_ref()
+        .map(group_resource)
+        .or_else(|| gr_from_crd_name(name));
+    if let Some(gr) = gr.as_ref() {
+        stop_watcher(ctx, gr).await;
+        ctx.repairs.forget(gr);
+    }
     if let Some(cr_res) = cr_res.as_ref() {
-        let gr = group_resource(cr_res);
-        stop_watcher(ctx, &gr).await;
         ctx.owners.remove_kind(cr_res);
-        ctx.repairs.forget(&gr);
     }
     let _permit = acquire_permit(ctx).await?;
-    if let Some(cr_res) = cr_res.as_ref() {
-        Box::pin(delete_all_target_instances(ctx, cr_res)).await?;
+    let Some(cr_res) = cr_res else {
+        return Err(MirrorError::codec(format!(
+            "pinned target CRD {name:?} serves no derivable version; instance cleanup cannot be confirmed (teardown pending)"
+        )));
+    };
+    let pin = TeardownPin {
+        crd_res,
+        name,
+        pinned_uid: &pinned_uid,
+    };
+    match Box::pin(delete_all_target_instances(ctx, &cr_res, &pin)).await? {
+        Drained::Empty => {}
+        Drained::CrdGone => {
+            if let Some(gr) = gr.as_ref() {
+                ctx.set_cr_terminating(gr, false);
+            }
+            return Ok(false);
+        }
     }
-    ctx.target
-        .delete_confirmed(crd_res, None, name, pin, &ctx.metrics)
-        .await
+    let deleted = ctx
+        .target
+        .delete_confirmed(
+            crd_res,
+            None,
+            name,
+            DeletePin::TargetUid(&pinned_uid),
+            &ctx.metrics,
+        )
+        .await?;
+    if let Some(gr) = gr.as_ref() {
+        ctx.set_cr_terminating(gr, false);
+    }
+    Ok(deleted)
+}
+
+/// The exact target CRD incarnation an instance drain is pinned to.
+struct TeardownPin<'a> {
+    crd_res: &'a DiscoveredResource,
+    name: &'a str,
+    pinned_uid: &'a str,
+}
+
+impl TeardownPin<'_> {
+    /// `Ok(true)` while the pinned CRD still exists, `Ok(false)` once it is
+    /// gone; a different incarnation aborts the teardown.
+    async fn still_pinned(&self, ctx: &MirrorContext) -> Result<bool, MirrorError> {
+        match resolve_crd_pin(
+            ctx,
+            self.crd_res,
+            self.name,
+            CrdPin::TargetUid(self.pinned_uid),
+        )
+        .await?
+        {
+            PinState::Pinned(_) => Ok(true),
+            PinState::Missing => Ok(false),
+            PinState::Foreign => Err(crd_replaced_during_teardown(self.name, self.pinned_uid)),
+        }
+    }
+}
+
+/// Outcome of a confirmed instance drain.
+enum Drained {
+    /// A successful, complete `LIST` observed zero instances.
+    Empty,
+    /// The pinned CRD itself disappeared (its instances with it).
+    CrdGone,
 }
 
 /// Maximum full streaming passes deleting target CR instances before a
@@ -1112,13 +1426,16 @@ const MAX_INSTANCE_TEARDOWN_PASSES: usize = 4;
 
 /// Deletes every target instance of a removed custom resource collection
 /// (each pinned to its listed target uid), streaming target `LIST` pages
-/// incrementally (P2-2). Every `LIST` / `DELETE` error is propagated; success
-/// requires a complete pass that observes ZERO remaining instances (a
-/// collection no longer served — `404` — has none).
+/// incrementally (P2-2). After EVERY page — before deleting anything on it —
+/// the target CRD must still be the pinned incarnation (R3 P1-1). Every
+/// `LIST` / `DELETE` error is propagated; success requires a complete pass
+/// that observes ZERO remaining instances. A collection `404` while the
+/// pinned CRD still exists is an ERROR, never "empty" (R3 P1-2).
 async fn delete_all_target_instances(
     ctx: &MirrorContext,
     res: &DiscoveredResource,
-) -> Result<(), MirrorError> {
+    pin: &TeardownPin<'_>,
+) -> Result<Drained, MirrorError> {
     for _pass in 0..MAX_INSTANCE_TEARDOWN_PASSES {
         let mut pager = Pager::new(
             ListEndpoint::Target(&ctx.target),
@@ -1132,10 +1449,16 @@ async fn delete_all_target_instances(
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(err) if err.client_error().is_some_and(ClientError::is_not_found) => {
-                    return Ok(());
+                    if pin.still_pinned(ctx).await? {
+                        return Err(err);
+                    }
+                    return Ok(Drained::CrdGone);
                 }
                 Err(err) => return Err(err),
             };
+            if !pin.still_pinned(ctx).await? {
+                return Ok(Drained::CrdGone);
+            }
             for item in &chunk.items {
                 observed = observed.saturating_add(1);
                 let id = extract_identity(item, res.namespaced)?;
@@ -1152,7 +1475,7 @@ async fn delete_all_target_instances(
             }
         }
         if observed == 0 {
-            return Ok(());
+            return Ok(Drained::Empty);
         }
     }
     Err(MirrorError::codec(format!(
@@ -1190,7 +1513,7 @@ async fn reconcile_gvr_full(
         for item in &chunk.items {
             let id = extract_identity(item, res.namespaced)?;
             source_keys.insert(id.key());
-            Box::pin(mirror_object(ctx, res, item, false)).await?;
+            Box::pin(mirror_object(ctx, res, item, ctx.get_first(res))).await?;
         }
     }
     let rv = pager.into_resource_version();
@@ -1282,6 +1605,26 @@ async fn mirror_object(
     source_obj: &Value,
     prefer_update: bool,
 ) -> Result<Applied, MirrorError> {
+    Box::pin(mirror_object_with(
+        ctx,
+        res,
+        source_obj,
+        prefer_update,
+        true,
+    ))
+    .await
+}
+
+/// [`mirror_object`] with control over replaying a source termination
+/// (`replay_termination = false` is used by [`mirror_crd`], which
+/// sequences the CRD termination itself, R3 P1-4).
+async fn mirror_object_with(
+    ctx: &MirrorContext,
+    res: &DiscoveredResource,
+    source_obj: &Value,
+    prefer_update: bool,
+    replay_termination: bool,
+) -> Result<Applied, MirrorError> {
     let id = extract_identity(source_obj, res.namespaced)?;
     let mut desired = source_obj.clone();
     stamp_source_uid(&mut desired);
@@ -1311,7 +1654,11 @@ async fn mirror_object(
     // appeared or changed after translation.
     let _stale = ctx.owners.record_dependent(res, &id.key(), owner_uses);
 
-    if id.is_deleting && !applied.target_deleting() && !applied.target_uid().is_empty() {
+    if replay_termination
+        && id.is_deleting
+        && !applied.target_deleting()
+        && !applied.target_uid().is_empty()
+    {
         let obj_ref = id.object_ref(res.gvr.clone());
         if let Err(err) = ctx
             .target
@@ -1331,9 +1678,10 @@ async fn mirror_object(
 }
 
 /// Re-mirrors one dependent from its CURRENT source state (fresh read-only
-/// `GET`) after its owner's target UID became known or changed. Only ever
-/// called by the dependent collection's single writer (or sequentially by
-/// `--once` after the initial sync).
+/// `GET`) after its owner's target UID became known or changed. Only used
+/// by `--once`, sequentially after the initial sync (no live watch stream
+/// exists, so no older buffered event can follow it); live writers relist
+/// instead (R3 P1-6).
 async fn remirror_dependent(
     ctx: &MirrorContext,
     res: &DiscoveredResource,
@@ -1612,10 +1960,12 @@ async fn drive_gvr_stream(
             () = local_shutdown.cancelled() => return StreamOutcome::Shutdown,
             () = tick_opt(reconcile_tick) => return StreamOutcome::RelistNow,
             () = repairs.notify.notified() => {
-                if let Some(outcome) =
-                    Box::pin(process_repairs(ctx, res, repairs, local_shutdown)).await
-                {
-                    return outcome;
+                // R3 P1-6: a repair is a FULL relist; the watch then resumes
+                // from that LIST's resourceVersion, so older events still
+                // buffered in this stream can never be replayed over the
+                // freshly listed state.
+                if take_repairs_for_relist(ctx, repairs) {
+                    return StreamOutcome::RelistNow;
                 }
                 continue;
             }
@@ -1648,31 +1998,17 @@ async fn drive_gvr_stream(
     }
 }
 
-/// Runs queued owner-triggered repairs INSIDE this collection's single
-/// writer: each dependent is re-read fresh from source and re-mirrored. A
-/// failure falls back to a full relist (which re-mirrors every object with
-/// the current owner mappings).
-async fn process_repairs(
-    ctx: &MirrorContext,
-    res: &DiscoveredResource,
-    repairs: &RepairQueue,
-    local_shutdown: &mut ShutdownSignal,
-) -> Option<StreamOutcome> {
+/// Drains a writer's repair queue; `true` when repairs were queued (the
+/// caller must relist the whole collection, R3 P1-6).
+fn take_repairs_for_relist(ctx: &MirrorContext, repairs: &RepairQueue) -> bool {
     let keys = repairs.take_all();
     if keys.is_empty() {
-        return None;
+        return false;
     }
-    let Ok(_permit) = acquire_watcher_permit(ctx, local_shutdown).await else {
-        return Some(StreamOutcome::Shutdown);
-    };
-    for key in keys {
-        if Box::pin(remirror_dependent(ctx, res, &key)).await.is_err() {
-            ctx.metrics.errors_total.inc();
-            return Some(StreamOutcome::BackoffAndRelist);
-        }
-        ctx.metrics.owner_repairs_total.inc();
-    }
-    None
+    ctx.metrics
+        .owner_repairs_total
+        .inc_by(u64::try_from(keys.len()).unwrap_or(u64::MAX));
+    true
 }
 
 fn watch_error_outcome(status: &rk_api_meta::Status) -> StreamOutcome {
@@ -1724,7 +2060,7 @@ async fn handle_gvr_watch_event(
         return Some(StreamOutcome::Shutdown);
     };
     let replayed = match kind {
-        EventKind::Added => Box::pin(mirror_object(ctx, res, &val, false))
+        EventKind::Added => Box::pin(mirror_object(ctx, res, &val, ctx.get_first(res)))
             .await
             .map(drop),
         EventKind::Modified => Box::pin(mirror_object(ctx, res, &val, true))
@@ -1769,6 +2105,9 @@ impl ControlLoop {
     fn set_crd_phase_established(&mut self, established: bool, metrics: &MirrorMetrics) {
         self.crd_phase_established = established;
         self.pending.crd_bootstrap = !established;
+        if established {
+            self.pending.crd_error = None;
+        }
         self.pending.publish(metrics);
     }
 }
@@ -1856,13 +2195,11 @@ async fn run_control_loop(ctx: MirrorContext, mut state: ControlLoop) {
                     ev = next_crd_event(&mut stream) => Wake::Event(ev),
                 };
                 if matches!(wake, Wake::Repairs) {
-                    Box::pin(process_crd_repairs(
-                        &ctx,
-                        &state,
-                        &crd_repairs.queue,
-                        &mut needs_relist,
-                    ))
-                    .await;
+                    // R3 P1-6: CRD repairs run as a full CRD relist (the
+                    // stream is dropped and reopened from the LIST rv).
+                    if take_repairs_for_relist(&ctx, &crd_repairs.queue) {
+                        needs_relist = true;
+                    }
                     Flow::Next
                 } else {
                     Box::pin(handle_wake(
@@ -1890,37 +2227,6 @@ async fn run_control_loop(ctx: MirrorContext, mut state: ControlLoop) {
 
     ctx.repairs.deregister(&crd_repairs);
     ctx.metrics.active_watchers.dec();
-}
-
-/// Runs queued owner repairs of CRD dependents in the control loop (the
-/// CRDs' single writer).
-async fn process_crd_repairs(
-    ctx: &MirrorContext,
-    state: &ControlLoop,
-    queue: &RepairQueue,
-    needs_relist: &mut bool,
-) {
-    let Some((crd_res, _)) = state.crd.as_ref() else {
-        return;
-    };
-    let keys = queue.take_all();
-    if keys.is_empty() {
-        return;
-    }
-    let Ok(_permit) = acquire_permit(ctx).await else {
-        return;
-    };
-    for key in keys {
-        if Box::pin(remirror_dependent(ctx, crd_res, &key))
-            .await
-            .is_err()
-        {
-            ctx.metrics.errors_total.inc();
-            *needs_relist = true;
-            return;
-        }
-        ctx.metrics.owner_repairs_total.inc();
-    }
 }
 
 /// What the control loop does after one step.
@@ -2045,7 +2351,13 @@ async fn ensure_crd_phase(ctx: &MirrorContext, state: &mut ControlLoop) -> Resul
     let snap = discover_source(&ctx.source, &ctx.config.filter).await?;
     match snap.crds.clone() {
         Some(crd_res) => {
-            let (rv, present) = Box::pin(reconcile_crds_full(ctx, &crd_res)).await?;
+            let (rv, present) = match Box::pin(reconcile_crds_full(ctx, &crd_res)).await {
+                Ok(done) => done,
+                Err(err) => {
+                    state.pending.crd_error = Some(err.to_string());
+                    return Err(err);
+                }
+            };
             state.crd_names = crd_name_set(&present);
             ctx.metrics
                 .crds_mirrored
@@ -2251,8 +2563,10 @@ async fn handle_crd_watch_event(
 /// Live CRD add/modify: mirror + establish the CRD, then (re)concile its
 /// single `(group, resource)` watcher at the policy version.
 ///
-/// A terminating source CRD is mirrored as a normal, finalizer-retaining
-/// target `DELETE` (via [`mirror_object`]); its CR watcher is KEPT so
+/// Goes through [`mirror_crd`]: a same-name source CRD recreated with a new
+/// uid tears the old target incarnation down first (R3 P1-3), and a
+/// terminating source CRD is established + instance-synced before the
+/// finalizer-retaining target `DELETE` (R3 P1-4); its CR watcher is KEPT so
 /// instance terminations / finalizer releases keep replaying (R2 P1-2).
 async fn upsert_crd(
     ctx: &MirrorContext,
@@ -2262,10 +2576,7 @@ async fn upsert_crd(
 ) -> Result<(), MirrorError> {
     let id = extract_identity(crd, false)?;
     let name = id.name;
-    {
-        let _permit = acquire_permit(ctx).await?;
-        Box::pin(mirror_object(ctx, crd_res, crd, true)).await?;
-    }
+    Box::pin(mirror_crd(ctx, crd_res, crd, true)).await?;
     let derived = resource_from_crd_json(crd);
     if !id.is_deleting {
         ctx.target
@@ -2284,10 +2595,13 @@ async fn upsert_crd(
     Ok(())
 }
 
-/// Live CRD `DELETED` (CONFIRMED source removal): stop + join the CR
-/// watcher, delete every target CR instance (errors propagated, `0`
-/// remaining confirmed), and only then force-delete the target CRD
-/// incarnation (R2 P1-8). On error the CRD stays and teardown is retried.
+/// Live CRD `DELETED` (CONFIRMED source removal): the deleted source uid is
+/// first resolved to the matching target CRD incarnation; if none matches
+/// (missing, or a replacement mirrored from another source uid) nothing is
+/// touched (R3 P1-1). Otherwise stop + join the CR watcher, delete every
+/// target CR instance (pin rechecked per page, a complete empty `LIST`
+/// required), and only then delete the pinned target CRD (R2 P1-8, R3
+/// P1-2/P1-3). On error the CRD stays and teardown is retried.
 async fn remove_crd(
     ctx: &MirrorContext,
     state: &mut ControlLoop,
@@ -2295,17 +2609,21 @@ async fn remove_crd(
     crd: &Value,
 ) -> Result<(), MirrorError> {
     let name = extract_identity(crd, false)?.name;
-    if let Some(cr_res) = resource_from_crd_json(crd) {
-        let _was_pending = state.pending.watchers.remove(&group_resource(&cr_res));
-    }
     let src_uid = object_uid(crd);
-    let pin = if src_uid.is_empty() {
-        DeletePin::Observed
-    } else {
-        DeletePin::SourceUid(src_uid)
-    };
-    let _deleted = Box::pin(teardown_target_crd(ctx, crd_res, crd, &name, pin)).await?;
-    state.crd_names.remove(&name);
+    let _deleted = Box::pin(teardown_target_crd(
+        ctx,
+        crd_res,
+        &name,
+        CrdPin::SourceUid(src_uid),
+    ))
+    .await?;
+    let src_ref = ObjectRef::cluster(crd_res.gvr.clone(), &name);
+    if ctx.source.get_json_optional(&src_ref).await?.is_none() {
+        if let Some(gr) = gr_from_crd_name(&name) {
+            let _was_pending = state.pending.watchers.remove(&gr);
+        }
+        state.crd_names.remove(&name);
+    }
     Ok(())
 }
 

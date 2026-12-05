@@ -21,7 +21,7 @@
 use core::convert::Infallible;
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -277,6 +277,15 @@ struct ProxyState {
     pre_delay_done: AtomicUsize,
     write_faults: Mutex<Vec<WriteFault>>,
     write_fault_hits: AtomicUsize,
+    hold: Mutex<HoldState>,
+}
+
+/// Watch-frame hold: while `needle` is set, matching live watch bodies
+/// deliver NO frames (events stay buffered) until released.
+#[derive(Default)]
+struct HoldState {
+    needle: Option<String>,
+    wakers: Vec<Waker>,
 }
 
 /// One-shot delay applied BEFORE a matching request is forwarded upstream
@@ -530,6 +539,23 @@ impl SourceTripwireProxy {
         self.state.write_fault_hits.load(Ordering::SeqCst)
     }
 
+    /// Holds every matching live (and future) watch stream: frames are
+    /// buffered, not forwarded, until [`Self::release_watch`].
+    fn hold_watch(&self, needle: &str) {
+        lock(&self.state.hold).needle = Some(needle.to_owned());
+    }
+
+    fn release_watch(&self) {
+        let wakers = {
+            let mut hold = lock(&self.state.hold);
+            hold.needle = None;
+            core::mem::take(&mut hold.wakers)
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
     fn non_get_requests(&self) -> Vec<String> {
         self.requests()
             .into_iter()
@@ -566,6 +592,17 @@ impl http_body::Body for CuttableBody {
         if self.state.blackout_matches(&self.pq) {
             self.state.blackout_hits.fetch_add(1, Ordering::SeqCst);
             return Poll::Ready(None);
+        }
+        {
+            let mut hold = lock(&self.state.hold);
+            if hold
+                .needle
+                .as_deref()
+                .is_some_and(|needle| self.pq.contains(needle))
+            {
+                hold.wakers.push(cx.waker().clone());
+                return Poll::Pending;
+            }
         }
         Pin::new(&mut self.inner).poll_frame(cx)
     }
@@ -622,7 +659,12 @@ fn injected_get_response(state: &ProxyState, path: &str, pq: &str) -> Option<Res
             f.remaining -= 1;
             state.fault_hits.fetch_add(1, Ordering::SeqCst);
             let code = StatusCode::from_u16(f.status).expect("valid status");
-            let body = status_json(f.status, "ServiceUnavailable", "injected fault");
+            let reason = if f.status == 404 {
+                "NotFound"
+            } else {
+                "ServiceUnavailable"
+            };
+            let body = status_json(f.status, reason, "injected fault");
             return Some(boxed_json_response(code, &body));
         }
     }
@@ -4336,5 +4378,555 @@ async fn r2_p1_8_crd_teardown_waits_for_confirmed_instance_cleanup() {
     assert_verify_equal(&src, &tgt, "after CRD teardown").await;
     assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
     proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Astra R3 regression tests (R3 P1-2, P1-4 .. P1-6, P1-8, P1-9)
+// ---------------------------------------------------------------------------
+
+// R3 P1-2 -------------------------------------------------------------------
+
+/// A target instance-collection `404` while the pinned target CRD still
+/// exists is NOT "empty": the CRD is never force-deleted and teardown stays
+/// pending until a successful, complete, empty `LIST`.
+#[tokio::test]
+async fn r3_p1_2_collection_404_never_authorizes_forced_crd_deletion() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    for cluster in [&source, &target] {
+        let _ = create_ns(cluster, "default").await;
+    }
+    let gones = simple_crd("gone.example.io", "gones", "gone", "Gone");
+    let crd_name = "gones.gone.example.io";
+    let crd = target
+        .create_json(crd_gvr_t(), None, &build_crd_json(&gones))
+        .await;
+    wait_served(&target, "/apis/gone.example.io/v1").await;
+    let gone_gvr = GroupVersionResource::new("gone.example.io", "v1", "gones");
+    let inst = target
+        .create_json(
+            gone_gvr.clone(),
+            Some("default"),
+            &cr_body("gone.example.io", "Gone", "survivor", &json!({})),
+        )
+        .await;
+    tgt_proxy.add_fault("/apis/gone.example.io/v1/gones", false, usize::MAX, 404);
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+
+    let err = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect_err("a collection 404 must leave CRD teardown pending");
+    assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::Incomplete);
+    assert!(tgt_proxy.fault_hits() >= 1);
+    let crd_now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD must survive a collection 404");
+    assert_eq!(uid_of(&crd_now), uid_of(&crd));
+    assert!(!is_terminating(&crd_now));
+    let inst_now = try_get(&target, gone_gvr.clone(), Some("default"), "survivor")
+        .await
+        .expect("instance must not be stranded");
+    assert_eq!(uid_of(&inst_now), uid_of(&inst));
+    assert!(
+        !tgt_proxy
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("DELETE ") && r.contains(crd_name)),
+        "no CRD DELETE without a confirmed empty LIST"
+    );
+
+    tgt_proxy.clear_faults();
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("teardown completes once the LIST succeeds");
+    assert!(target.get_json(crd_gvr_t(), None, crd_name).await.is_none());
+    assert_verify_equal(&src, &tgt, "after pinned CRD teardown").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R3 P1-4 -------------------------------------------------------------------
+
+/// Source starts with an ALREADY-terminating CRD whose instance is held by
+/// a finalizer; target starts empty. Bootstrap must establish the target
+/// CRD, mirror the held instance, and only then terminate the target CRD;
+/// relists (GET-first under the terminating CRD) succeed and verify passes.
+#[tokio::test]
+async fn r3_p1_4_already_terminating_source_crd_bootstraps_extant_instances_first() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let termbs = simple_crd("termb.example.io", "termbs", "termb", "TermB");
+    let crd_name = "termbs.termb.example.io";
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&termbs))
+        .await;
+    wait_served(&source, "/apis/termb.example.io/v1").await;
+    let termb_gvr = GroupVersionResource::new("termb.example.io", "v1", "termbs");
+    let _ = source
+        .create_json(
+            termb_gvr.clone(),
+            Some("default"),
+            &cr_body(
+                "termb.example.io",
+                "TermB",
+                "held",
+                &json!({"finalizers": ["example.io/hold"]}),
+            ),
+        )
+        .await;
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        source
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .is_some_and(|c| is_terminating(&c))
+            && try_get(&source, termb_gvr.clone(), Some("default"), "held")
+                .await
+                .is_some_and(|o| is_terminating(&o))
+    })
+    .await;
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let assert_target_state = |label: &'static str| {
+        let target = &target;
+        let termb_gvr = termb_gvr.clone();
+        async move {
+            let crd = target
+                .get_json(crd_gvr_t(), None, crd_name)
+                .await
+                .unwrap_or_else(|| panic!("{label}: target CRD missing"));
+            assert!(is_terminating(&crd), "{label}: target CRD not terminating");
+            let held = try_get(target, termb_gvr, Some("default"), "held")
+                .await
+                .unwrap_or_else(|| panic!("{label}: held instance not mirrored"));
+            assert!(
+                is_terminating(&held),
+                "{label}: held instance not terminating"
+            );
+            assert_eq!(
+                held.pointer("/metadata/finalizers"),
+                Some(&json!(["example.io/hold"])),
+                "{label}"
+            );
+        }
+    };
+
+    // Bootstrap.
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("bootstrap of an already-terminating CRD must succeed");
+    assert_target_state("bootstrap").await;
+    assert_verify_equal(&src, &tgt, "after terminating-CRD bootstrap").await;
+
+    // Relist against the now-terminating target CRD (GET-first, no 405).
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("relist under a terminating target CRD must succeed");
+    assert_target_state("relist").await;
+
+    // Continuous mode, including a forced 410 relist of the CR collection.
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    wait_until(Duration::from_secs(10), || async { handle.is_ready() }).await;
+    let relists = handle.metrics().relists_total.get();
+    proxy.arm_410_watch("/apis/termb.example.io/v1/termbs?");
+    wait_until(Duration::from_secs(10), || async {
+        proxy.injected_410_count() >= 1 && handle.metrics().relists_total.get() > relists
+    })
+    .await;
+    wait_until(Duration::from_secs(10), || async { handle.is_ready() }).await;
+    assert_target_state("continuous relist").await;
+    assert_verify_equal(&src, &tgt, "continuous terminating CRD").await;
+
+    // Releasing the source finalizer completes the removal on both sides.
+    let mut held = try_get(&source, termb_gvr.clone(), Some("default"), "held")
+        .await
+        .expect("source instance");
+    set_nested(&mut held, "metadata", "finalizers", json!([]));
+    let _ = source
+        .update_json(termb_gvr.clone(), Some("default"), "held", &held)
+        .await;
+    wait_until(Duration::from_secs(15), || async {
+        source.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+            && target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "after termination completes").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R3 P1-5 -------------------------------------------------------------------
+
+/// A transient `503` on the initial CRD `LIST` is recorded as a pending CRD
+/// phase: `--once` returns `Incomplete`, continuous mode stays alive with
+/// `/readyz` `503`, and recovers automatically once the `503` clears.
+#[tokio::test]
+async fn r3_p1_5_initial_crd_list_failure_is_pending_not_fatal() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let pends = simple_crd("pend.example.io", "pends", "pend", "Pend");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&pends))
+        .await;
+    wait_served(&source, "/apis/pend.example.io/v1").await;
+    let pend_gvr = GroupVersionResource::new("pend.example.io", "v1", "pends");
+    let _ = source
+        .create_json(
+            pend_gvr.clone(),
+            Some("default"),
+            &cr_body("pend.example.io", "Pend", "p1", &json!({})),
+        )
+        .await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let crd_list = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+
+    // (a) --once.
+    proxy.add_fault(crd_list, false, usize::MAX, 503);
+    let err = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect_err("--once must not succeed without the CRD phase");
+    assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::Incomplete);
+    assert!(
+        err.message().contains("CRD phase") && err.message().contains("last error"),
+        "{err}"
+    );
+
+    // (b) continuous: stays alive and unready while the 503 persists.
+    let cfg = MirrorConfig {
+        status_addr: Some("127.0.0.1:0".parse().expect("addr")),
+        retry_interval: Duration::from_millis(150),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("a transient CRD LIST failure must not abort startup");
+    let status_addr = handle.status_addr().expect("status addr");
+    let hits = proxy.fault_hits();
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        let (code, _) = http_get_text(&format!("http://{status_addr}/readyz")).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!handle.is_ready());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        proxy.fault_hits() > hits,
+        "continuous mode must keep retrying the CRD phase"
+    );
+    assert!(
+        target
+            .get_json(crd_gvr_t(), None, "pends.pend.example.io")
+            .await
+            .is_none()
+    );
+
+    proxy.clear_faults();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (code, _) = http_get_text(&format!("http://{status_addr}/readyz")).await;
+        if code == StatusCode::OK {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never recovered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_until(Duration::from_secs(10), || async {
+        try_get(&target, pend_gvr.clone(), Some("default"), "p1")
+            .await
+            .is_some()
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "after CRD LIST recovery").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R3 P1-6 -------------------------------------------------------------------
+
+/// A live owner repair arriving while OLDER watch events of the dependent
+/// (`MODIFIED` / `DELETED` of incarnation A) are still buffered in the
+/// dependent collection's stream must relist and resume from the LIST
+/// `resourceVersion`: the buffered A events are never replayed over the
+/// freshly mirrored incarnation B.
+#[tokio::test]
+async fn r3_p1_6_live_repair_relists_and_never_replays_buffered_old_incarnation() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let secrets = GroupVersionResource::core_v1("secrets");
+    let cms = GroupVersionResource::core_v1("configmaps");
+    let owner = create_cm(&source, "default", "rp-owner", json!({})).await;
+    create_owned_secret(&source, "rp-dep", "rp-owner", &uid_of(&owner)).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    wait_until(Duration::from_secs(10), || async {
+        dependent_points_at_owner(&target, "rp-dep", "rp-owner").await
+    })
+    .await;
+    let dep_a = source
+        .get_json(secrets.clone(), Some("default"), "rp-dep")
+        .await
+        .expect("dep A");
+    let uid_a = uid_of(&dep_a);
+    let tagged = |obj: &Value| {
+        obj.pointer("/metadata/annotations")
+            .and_then(|a| a.get(rk_shadow_mirror::SOURCE_UID_ANNOTATION))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+
+    // Buffer incarnation-A events in the (held) secrets watch stream.
+    proxy.hold_watch("/api/v1/secrets?");
+    let mut modified = dep_a.clone();
+    set_field(&mut modified, "data", json!({"k": "bW9kaWZpZWQ="}));
+    let _ = source
+        .update_json(secrets.clone(), Some("default"), "rp-dep", &modified)
+        .await;
+    source
+        .delete(secrets.clone(), Some("default"), "rp-dep")
+        .await;
+    create_owned_secret(&source, "rp-dep", "rp-owner", &uid_of(&owner)).await;
+    let uid_b = uid_of(
+        &source
+            .get_json(secrets.clone(), Some("default"), "rp-dep")
+            .await
+            .expect("dep B"),
+    );
+    assert_ne!(uid_a, uid_b);
+
+    // Trigger a live owner repair of rp-dep: the owner's target incarnation
+    // changes (recreated by the configmaps writer).
+    let repairs_before = handle.metrics().owner_repairs_total.get();
+    target
+        .delete(cms.clone(), Some("default"), "rp-owner")
+        .await;
+    let mut touched = source
+        .get_json(cms.clone(), Some("default"), "rp-owner")
+        .await
+        .expect("owner");
+    set_field(&mut touched, "data", json!({"k": "touched"}));
+    let _ = source
+        .update_json(cms.clone(), Some("default"), "rp-owner", &touched)
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        handle.metrics().owner_repairs_total.get() > repairs_before
+            && target
+                .get_json(secrets.clone(), Some("default"), "rp-dep")
+                .await
+                .is_some_and(|d| tagged(&d).as_deref() == Some(uid_b.as_str()))
+            && dependent_points_at_owner(&target, "rp-dep", "rp-owner").await
+    })
+    .await;
+
+    // Release the buffered A events: none may be replayed over B.
+    let dep_path = "/api/v1/namespaces/default/secrets/rp-dep";
+    let count_deletes = || {
+        tgt_proxy
+            .requests()
+            .iter()
+            .filter(|r| r.starts_with("DELETE ") && r.contains(dep_path))
+            .count()
+    };
+    let deletes_before = count_deletes();
+    proxy.release_watch();
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        let now = target
+            .get_json(secrets.clone(), Some("default"), "rp-dep")
+            .await;
+        if let Some(now) = now {
+            assert_ne!(
+                tagged(&now).as_deref(),
+                Some(uid_a.as_str()),
+                "old incarnation A replayed over B"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        count_deletes(),
+        deletes_before,
+        "buffered old-incarnation events must not touch the new target incarnation"
+    );
+    let final_dep = target
+        .get_json(secrets.clone(), Some("default"), "rp-dep")
+        .await
+        .expect("dep B on target");
+    assert_eq!(tagged(&final_dep).as_deref(), Some(uid_b.as_str()));
+    assert!(dependent_points_at_owner(&target, "rp-dep", "rp-owner").await);
+    assert_verify_equal(&src, &tgt, "after live repair relist").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R3 P1-8 + P1-9 ------------------------------------------------------------
+
+/// R3 P1-8: a non-immutable `422` on an unannotated object NAMED
+/// `immutable-config` is an error and leaves the target object intact.
+/// R3 P1-9: a `/status` `409` whose refetch finds the target gone is an
+/// error (never the vanished previous object as success).
+#[tokio::test]
+async fn r3_p1_8_p1_9_structured_422_and_vanished_status_refetch() {
+    let target = TestCluster::start().await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&target, "default").await;
+    let tgt = target_client(&tgt_proxy.url);
+    let metrics = rk_shadow_mirror::MirrorMetrics::new();
+
+    // P1-8.
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+    let named = create_cm(&target, "default", "immutable-config", json!({})).await;
+    let named_path = "/api/v1/namespaces/default/configmaps/immutable-config";
+    tgt_proxy.add_write_fault(
+        Method::PUT,
+        named_path,
+        usize::MAX,
+        invalid_status(
+            "immutable-config",
+            "data[bad key]: Invalid value: \"bad key\": a valid config key must consist of alphanumeric characters",
+            "FieldValueInvalid",
+        ),
+        None,
+    );
+    let err = tgt
+        .apply_object(
+            &cm_resource(),
+            &desired_cm("immutable-config", "new"),
+            true,
+            &metrics,
+        )
+        .await
+        .expect_err("a non-immutable 422 must surface");
+    assert!(
+        err.client_error()
+            .is_some_and(rk_client_api::ClientError::is_invalid),
+        "{err}"
+    );
+    let still = target
+        .get_json(cm_gvr.clone(), Some("default"), "immutable-config")
+        .await
+        .expect("target object must survive");
+    assert_eq!(uid_of(&still), uid_of(&named));
+    assert!(!is_terminating(&still));
+    assert!(
+        !tgt_proxy
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("DELETE ") && r.contains(named_path)),
+        "an object name containing `immutable` must never trigger a replacement"
+    );
+    tgt_proxy.clear_write_faults();
+
+    // P1-9.
+    let stats = CrdSpecDef {
+        group: "stat.example.io",
+        plural: "stats",
+        singular: "stat",
+        kind: "Stat",
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: true,
+    };
+    let _ = target
+        .create_json(crd_gvr_t(), None, &build_crd_json(&stats))
+        .await;
+    wait_served(&target, "/apis/stat.example.io/v1").await;
+    let stat_gvr = GroupVersionResource::new("stat.example.io", "v1", "stats");
+    let _ = target
+        .create_json(
+            stat_gvr.clone(),
+            Some("default"),
+            &cr_body("stat.example.io", "Stat", "vanishing", &json!({})),
+        )
+        .await;
+    let stat_res = rk_shadow_mirror::DiscoveredResource {
+        gvr: stat_gvr.clone(),
+        kind: "Stat".to_owned(),
+        namespaced: true,
+        has_status: true,
+        has_finalize: false,
+    };
+    let mut desired = cr_body(
+        "stat.example.io",
+        "Stat",
+        "vanishing",
+        &json!({
+            "uid": "src-vanishing",
+            "annotations": {rk_shadow_mirror::SOURCE_UID_ANNOTATION: "src-vanishing"}
+        }),
+    );
+    set_field(
+        &mut desired,
+        "status",
+        json!({"ready": true, "observedState": "up"}),
+    );
+    let admin = target.admin.clone();
+    let hook: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            let obj_ref = ObjectRef::namespaced(
+                GroupVersionResource::new("stat.example.io", "v1", "stats"),
+                "default",
+                "vanishing",
+            );
+            let _ = admin
+                .delete(
+                    &RequestContext::default(),
+                    &obj_ref,
+                    &DeleteOptions::default(),
+                )
+                .await
+                .expect("delete during status conflict");
+        })
+    });
+    let hits_before = tgt_proxy.write_fault_hits();
+    tgt_proxy.add_write_fault(
+        Method::PUT,
+        "/apis/stat.example.io/v1/namespaces/default/stats/vanishing/status",
+        1,
+        status_json(409, "Conflict", "the object has been modified"),
+        Some(hook),
+    );
+    let err = tgt
+        .apply_object(&stat_res, &desired, true, &metrics)
+        .await
+        .expect_err("a target vanishing during the /status conflict retry must be an error");
+    assert!(err.message().contains("vanished"), "{err}");
+    assert_eq!(tgt_proxy.write_fault_hits(), hits_before + 1);
+    assert!(
+        try_get(&target, stat_gvr, Some("default"), "vanishing")
+            .await
+            .is_none()
+    );
     tgt_proxy.shutdown().await;
 }

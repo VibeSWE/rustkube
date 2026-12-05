@@ -25,7 +25,16 @@
 //! * Repairs are only *queued* here ([`OwnerTracker::take_repairs`]); the
 //!   engine routes each one to the dependent collection's single writer
 //!   (R2 P1-6), never writing from the owner's task.
+//! * **Epoch-guarded target lookups (R3 P1-7):** every owner key (source
+//!   uid) carries a monotonic `epoch`, bumped whenever its mapping is
+//!   updated or removed. [`resolve_from_target`] captures the epoch BEFORE
+//!   issuing its target `GET` and only caches the looked-up uid if the epoch
+//!   is unchanged when the `GET` returns, so a delayed lookup can never
+//!   overwrite a newer mapping (or resurrect a removed one). Removal also
+//!   queues every indexed dependent and makes any concurrent registration
+//!   that wrote the removed mapping stale.
 
+use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -55,9 +64,23 @@ pub struct OwnerUse {
     pub target_uid: Option<String>,
 }
 
+/// Per-owner-key lookup epoch (R3 P1-7). Present only while a target
+/// lookup for the key is in flight, so the map stays bounded; a fresh entry
+/// always starts from the global monotonic counter, so a captured epoch can
+/// never be confused with a later one.
+#[derive(Clone, Copy, Debug)]
+struct KeyEpoch {
+    epoch: u64,
+    inflight: usize,
+}
+
 #[derive(Default)]
 struct OwnerState {
     uid_map: BTreeMap<String, String>,
+    /// Global monotonic epoch counter (never reused).
+    next_epoch: u64,
+    /// Epochs of owner keys with in-flight target lookups.
+    epochs: BTreeMap<String, KeyEpoch>,
     kinds: BTreeMap<GroupKind, DiscoveredResource>,
     by_owner: BTreeMap<String, BTreeSet<DependentKey>>,
     by_dep: BTreeMap<DependentKey, (DiscoveredResource, Vec<String>)>,
@@ -66,6 +89,19 @@ struct OwnerState {
 }
 
 impl OwnerState {
+    fn fresh_epoch(&mut self) -> u64 {
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        self.next_epoch
+    }
+
+    /// Invalidates every in-flight target lookup of `source_uid`.
+    fn bump_epoch(&mut self, source_uid: &str) {
+        let fresh = self.fresh_epoch();
+        if let Some(entry) = self.epochs.get_mut(source_uid) {
+            entry.epoch = fresh;
+        }
+    }
+
     /// Queues every indexed dependent of `source_uid` for repair.
     fn queue_dependents_of(&mut self, source_uid: &str) {
         let Some(deps) = self.by_owner.get(source_uid) else {
@@ -163,19 +199,53 @@ impl OwnerTracker {
             return false;
         }
         let mut st = self.state();
-        let prev = st
-            .uid_map
-            .insert(source_uid.to_owned(), target_uid.to_owned());
-        let changed = prev.as_deref() != Some(target_uid);
-        if changed {
-            st.queue_dependents_of(source_uid);
-        }
-        changed
+        publish_mapping(&mut st, source_uid, target_uid)
     }
 
-    /// Forgets the mapping for a removed source object.
+    /// Forgets the mapping for a removed source object (R3 P1-7): bumps the
+    /// key's epoch (invalidating any in-flight [`resolve_from_target`]) and
+    /// queues every indexed dependent for repair; a concurrent registration
+    /// that wrote the removed mapping is reported stale by
+    /// [`Self::record_dependent`].
     pub fn forget_mapping(&self, source_uid: &str) {
-        self.state().uid_map.remove(source_uid);
+        if source_uid.is_empty() {
+            return;
+        }
+        let mut st = self.state();
+        st.bump_epoch(source_uid);
+        if st.uid_map.remove(source_uid).is_some() {
+            st.queue_dependents_of(source_uid);
+        }
+    }
+
+    /// Starts an epoch-guarded target lookup of owner `source_uid`: the
+    /// key's current epoch is captured BEFORE the lookup's `GET` is issued.
+    fn begin_lookup(&self, source_uid: &str) -> OwnerLookup<'_> {
+        let mut st = self.state();
+        let epoch = match st.epochs.get_mut(source_uid) {
+            Some(entry) => {
+                entry.inflight = entry.inflight.saturating_add(1);
+                entry.epoch
+            }
+            None => {
+                let epoch = st.fresh_epoch();
+                st.epochs
+                    .insert(source_uid.to_owned(), KeyEpoch { epoch, inflight: 1 });
+                epoch
+            }
+        };
+        OwnerLookup {
+            tracker: self,
+            source_uid: source_uid.to_owned(),
+            epoch,
+            finished: false,
+        }
+    }
+
+    /// Current epoch of `source_uid` while a lookup is in flight (tests).
+    #[cfg(test)]
+    fn lookup_epoch(&self, source_uid: &str) -> Option<u64> {
+        self.state().epochs.get(source_uid).map(|e| e.epoch)
     }
 
     /// Indexes `dep` (served by `res`) as a dependent of every owner in
@@ -196,11 +266,11 @@ impl OwnerTracker {
         if owners.is_empty() {
             return false;
         }
-        let stale = owners.iter().any(|o| {
-            st.uid_map
-                .get(&o.source_uid)
-                .is_some_and(|current| o.target_uid.as_deref() != Some(current.as_str()))
-        });
+        // Stale when the mapping appeared, changed, OR was removed (R3
+        // P1-7) after the dependent's references were translated.
+        let stale = owners
+            .iter()
+            .any(|o| st.uid_map.get(&o.source_uid).map(String::as_str) != o.target_uid.as_deref());
         let mut owner_uids = Vec::with_capacity(owners.len());
         for owner in owners {
             st.by_owner
@@ -261,6 +331,72 @@ impl OwnerTracker {
     pub fn mapping_count(&self) -> usize {
         self.state().uid_map.len()
     }
+}
+
+/// Publishes `source_uid -> target_uid` under the tracker lock; a new or
+/// changed mapping bumps the key's epoch and queues its dependents.
+fn publish_mapping(st: &mut OwnerState, source_uid: &str, target_uid: &str) -> bool {
+    let prev = st
+        .uid_map
+        .insert(source_uid.to_owned(), target_uid.to_owned());
+    let changed = prev.as_deref() != Some(target_uid);
+    if changed {
+        st.bump_epoch(source_uid);
+        st.queue_dependents_of(source_uid);
+    }
+    changed
+}
+
+/// An in-flight, epoch-guarded owner lookup (R3 P1-7). Dropping it without
+/// [`OwnerLookup::finish`] (error / cancellation) caches nothing.
+struct OwnerLookup<'a> {
+    tracker: &'a OwnerTracker,
+    source_uid: String,
+    epoch: u64,
+    finished: bool,
+}
+
+impl OwnerLookup<'_> {
+    /// Completes the lookup with the target uid it observed. The uid is
+    /// cached ONLY if the key's epoch is unchanged since the lookup began;
+    /// otherwise the (newer) current mapping — or `None` after a removal —
+    /// is returned and nothing is cached.
+    fn finish(mut self, observed: Option<String>) -> Option<String> {
+        self.finished = true;
+        let mut st = self.tracker.state();
+        let unchanged = release_lookup(&mut st, &self.source_uid, self.epoch);
+        match observed {
+            Some(uid) if unchanged => {
+                let _changed = publish_mapping(&mut st, &self.source_uid, &uid);
+                Some(uid)
+            }
+            _ if unchanged => None,
+            _ => st.uid_map.get(&self.source_uid).cloned(),
+        }
+    }
+}
+
+impl Drop for OwnerLookup<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut st = self.tracker.state();
+            let _unchanged = release_lookup(&mut st, &self.source_uid, self.epoch);
+        }
+    }
+}
+
+/// Releases one in-flight lookup of `source_uid`; returns `true` when the
+/// key's epoch still equals `epoch`.
+fn release_lookup(st: &mut OwnerState, source_uid: &str, epoch: u64) -> bool {
+    let Some(entry) = st.epochs.get_mut(source_uid) else {
+        return false;
+    };
+    let unchanged = entry.epoch == epoch;
+    entry.inflight = entry.inflight.saturating_sub(1);
+    if entry.inflight == 0 {
+        st.epochs.remove(source_uid);
+    }
+    unchanged
 }
 
 fn unlink_dependent(st: &mut OwnerState, dep: &DependentKey) {
@@ -354,7 +490,8 @@ pub async fn translate_owner_refs(
 }
 
 /// Rebuilds one mapping from the target: the target owner is accepted only
-/// when its source-UID annotation names exactly `src_uid`.
+/// when its source-UID annotation names exactly `src_uid`. Epoch-guarded
+/// (R3 P1-7): see [`resolve_guarded`].
 async fn resolve_from_target(
     tracker: &OwnerTracker,
     target: &TargetClient,
@@ -367,18 +504,35 @@ async fn resolve_from_target(
         Some(ns) if !ns.is_empty() => ObjectRef::namespaced(owner_res.gvr.clone(), ns, name),
         _ => ObjectRef::cluster(owner_res.gvr.clone(), name),
     };
-    let Some(owner) = target.get_json_optional(&obj_ref).await? else {
-        return Ok(None);
-    };
-    if source_uid_annotation(&owner) != Some(src_uid) {
-        return Ok(None);
-    }
-    let tgt_uid = object_uid(&owner).to_owned();
-    if tgt_uid.is_empty() {
-        return Ok(None);
-    }
-    let _changed = tracker.record_mapping(src_uid, &tgt_uid);
-    Ok(Some(tgt_uid))
+    Box::pin(resolve_guarded(
+        tracker,
+        src_uid,
+        target.get_json_optional(&obj_ref),
+    ))
+    .await
+}
+
+/// Runs the (lazy) target `fetch` of owner `src_uid` under an epoch guard:
+/// the key's epoch is captured BEFORE `fetch` is first polled (i.e. before
+/// the `GET` is issued), and the observed uid is cached only if no mapping
+/// update / removal bumped the epoch meanwhile (R3 P1-7).
+async fn resolve_guarded<F>(
+    tracker: &OwnerTracker,
+    src_uid: &str,
+    fetch: F,
+) -> Result<Option<String>, MirrorError>
+where
+    F: Future<Output = Result<Option<Value>, MirrorError>>,
+{
+    let lookup = tracker.begin_lookup(src_uid);
+    let observed = fetch.await?.and_then(|owner| {
+        if source_uid_annotation(&owner) != Some(src_uid) {
+            return None;
+        }
+        let tgt_uid = object_uid(&owner);
+        (!tgt_uid.is_empty()).then(|| tgt_uid.to_owned())
+    });
+    Ok(lookup.finish(observed))
 }
 
 #[cfg(test)]
@@ -386,8 +540,12 @@ mod tests {
     use rk_client_api::GroupVersionResource;
     use rk_informer::ObjectKey;
 
+    use serde_json::{Value, json};
+
     use crate::discovery::DiscoveredResource;
-    use crate::owners::{OwnerTracker, OwnerUse, api_version_group};
+    use crate::error::MirrorError;
+    use crate::normalize::SOURCE_UID_ANNOTATION;
+    use crate::owners::{OwnerTracker, OwnerUse, api_version_group, resolve_guarded};
 
     fn waiting(owner: &str) -> Vec<OwnerUse> {
         vec![OwnerUse {
@@ -502,5 +660,92 @@ mod tests {
                 "round {round}: the dependent must be queued for repair exactly once"
             );
         }
+    }
+
+    fn target_owner(src_uid: &str, tgt_uid: &str) -> Value {
+        json!({"metadata": {"name": "owner", "uid": tgt_uid,
+            "annotations": {SOURCE_UID_ANNOTATION: src_uid}}})
+    }
+
+    /// R3 P1-7: a delayed `resolve_from_target` that started before the
+    /// owner's mapping was updated to B (or removed) and then returns the
+    /// OLD target uid A must not overwrite B (or resurrect a removed
+    /// mapping). Deterministic interleaving via a gated fetch future.
+    #[tokio::test]
+    async fn delayed_target_lookup_never_overwrites_newer_owner_mapping() {
+        // (a) update published while the lookup GET is in flight.
+        let t = OwnerTracker::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let fetch = async move {
+            let _sent = started_tx.send(());
+            Ok::<_, MirrorError>(Some(rx.await.expect("gate")))
+        };
+        let resolver = async { resolve_guarded(&t, "owner-src", fetch).await };
+        let driver = async {
+            started_rx.await.expect("lookup started");
+            assert!(t.lookup_epoch("owner-src").is_some(), "epoch captured");
+            assert!(t.record_mapping("owner-src", "tgt-B"));
+            let _sent = tx.send(target_owner("owner-src", "tgt-A"));
+        };
+        let (resolved, ()) = tokio::join!(resolver, driver);
+        assert_eq!(
+            resolved.expect("resolve").as_deref(),
+            Some("tgt-B"),
+            "the stale lookup yields the newer mapping"
+        );
+        assert_eq!(t.target_uid_of("owner-src").as_deref(), Some("tgt-B"));
+        assert!(
+            t.lookup_epoch("owner-src").is_none(),
+            "epoch entry released"
+        );
+
+        // (b) removal published while the lookup GET is in flight.
+        let t = OwnerTracker::new();
+        assert!(t.record_mapping("owner-src", "tgt-B"));
+        let key = ObjectKey::namespaced("ns", "child");
+        let written_b = vec![OwnerUse {
+            source_uid: "owner-src".to_owned(),
+            target_uid: Some("tgt-B".to_owned()),
+        }];
+        assert!(!t.record_dependent(&cm(), &key, written_b.clone()));
+        let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let fetch = async move {
+            let _sent = started_tx.send(());
+            Ok::<_, MirrorError>(Some(rx.await.expect("gate")))
+        };
+        let resolver = async { resolve_guarded(&t, "owner-src", fetch).await };
+        let driver = async {
+            started_rx.await.expect("lookup started");
+            t.forget_mapping("owner-src");
+            let _sent = tx.send(target_owner("owner-src", "tgt-A"));
+        };
+        let (resolved, ()) = tokio::join!(resolver, driver);
+        assert_eq!(resolved.expect("resolve"), None);
+        assert_eq!(
+            t.target_uid_of("owner-src"),
+            None,
+            "a removed mapping is never resurrected by a stale lookup"
+        );
+        assert_eq!(
+            t.take_repairs().len(),
+            1,
+            "removal queues the affected dependent"
+        );
+        assert!(
+            t.record_dependent(&cm(), &key, written_b),
+            "a registration that wrote the removed mapping is stale"
+        );
+
+        // (c) an undisturbed lookup caches its result.
+        let t = OwnerTracker::new();
+        let fetch = async { Ok::<_, MirrorError>(Some(target_owner("owner-src", "tgt-A"))) };
+        let resolved = resolve_guarded(&t, "owner-src", fetch)
+            .await
+            .expect("resolve");
+        assert_eq!(resolved.as_deref(), Some("tgt-A"));
+        assert_eq!(t.target_uid_of("owner-src").as_deref(), Some("tgt-A"));
+        assert!(t.lookup_epoch("owner-src").is_none());
     }
 }
