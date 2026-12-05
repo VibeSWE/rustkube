@@ -1778,3 +1778,466 @@ async fn finding_13_forged_annotations_do_not_exempt_api_pod_in_kubelet() {
     .await;
     h.kubelet.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// R2 regression tests: native sidecars (findings 1, 2) and ephemeral
+// containers (findings 22, 23).
+// ---------------------------------------------------------------------------
+mod sidecar_and_ephemeral_r2 {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    use rk_kubelet::runtime::{ContainerConfig, ImageRef, PodRuntime, container_id};
+
+    use super::*;
+
+    fn with_post_start(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
+        c.lifecycle = Some(Box::new(v1::Lifecycle {
+            post_start: Some(Box::new(v1::LifecycleHandler {
+                exec: exec_handler(cmd),
+                ..v1::LifecycleHandler::default()
+            })),
+            ..v1::Lifecycle::default()
+        }));
+        c
+    }
+
+    /// Finding 1: once sidecar A has passed its startup probe and init B has
+    /// started, A crashing (and failing its startup probe on restart) must not
+    /// block init B finishing, subsequent init C, or the app container.
+    #[tokio::test(start_paused = true)]
+    async fn restarting_sidecar_does_not_block_remaining_init_or_app() {
+        let h = Harness::start().await;
+        let fail_a_startup = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fail_a_startup);
+        h.rt.script(
+            "sidecar-a",
+            ContainerScript::default().with_exec(move |cmd| {
+                if cmd.first().map(String::as_str) == Some("startup") {
+                    let code = i32::from(flag.load(AtomicOrdering::SeqCst));
+                    return (Duration::ZERO, code, String::new());
+                }
+                (Duration::ZERO, 0, String::new())
+            }),
+        );
+        // init-c succeeds quickly once started.
+        h.rt.script(
+            "init-c",
+            ContainerScript::exits_after(Duration::from_secs(1), 0),
+        );
+
+        let mut s_a = sidecar("sidecar-a");
+        s_a.startup_probe = Some(exec_probe(&["startup"], 1, 10));
+        let mut p = pod("web", vec![container("app")]);
+        p.spec.init_containers = vec![s_a, container("init-b"), container("init-c")];
+        let created = h.create_pod(&p);
+        let uid = created.metadata.uid.clone();
+
+        // Wait until sidecar-a passed its startup probe and init-b is running.
+        wait_until("init-b running", Duration::from_secs(30), || {
+            h.containers_named(&uid, "init-b")
+                .first()
+                .is_some_and(rk_kubelet::runtime::ContainerInfo::is_running)
+        })
+        .await;
+        let sa_id = h
+            .containers_named(&uid, "sidecar-a")
+            .first()
+            .unwrap()
+            .id
+            .clone();
+        let ib_id = h
+            .containers_named(&uid, "init-b")
+            .first()
+            .unwrap()
+            .id
+            .clone();
+
+        // Now sidecar-a's startup probe will fail on every future attempt, and
+        // sidecar-a crashes while init-b finishes cleanly.
+        fail_a_startup.store(true, AtomicOrdering::SeqCst);
+        h.rt.crash(&sa_id, 1);
+        // Let the kubelet observe sidecar-a's crash while init-b is still running.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        h.rt.crash(&ib_id, 0);
+
+        // Even though sidecar-a has not passed its startup probe again, init-c
+        // and app must still run to completion / Running.
+        wait_until(
+            "app running despite sidecar-a restart",
+            Duration::from_secs(60),
+            || {
+                h.containers_named(&uid, "app")
+                    .first()
+                    .is_some_and(rk_kubelet::runtime::ContainerInfo::is_running)
+            },
+        )
+        .await;
+        assert!(
+            h.containers_named(&uid, "init-c")
+                .first()
+                .is_some_and(rk_kubelet::runtime::ContainerInfo::succeeded),
+            "init-c must have run and succeeded"
+        );
+        h.kubelet.shutdown().await;
+    }
+
+    /// Finding 1 (restart recovery): if the kubelet restarts after init-b has
+    /// started and sidecar-a crashed, adoption recovers initialization progress
+    /// from init-b's runtime state so init-b completing still starts app.
+    #[tokio::test(start_paused = true)]
+    async fn restarting_sidecar_does_not_block_init_after_kubelet_restart() {
+        let mut h = Harness::start().await;
+        let fail_a_startup = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fail_a_startup);
+        h.rt.script(
+            "sidecar-a",
+            ContainerScript::default().with_exec(move |cmd| {
+                if cmd.first().map(String::as_str) == Some("startup") {
+                    let code = i32::from(flag.load(AtomicOrdering::SeqCst));
+                    return (Duration::ZERO, code, String::new());
+                }
+                (Duration::ZERO, 0, String::new())
+            }),
+        );
+        let mut s_a = sidecar("sidecar-a");
+        s_a.startup_probe = Some(exec_probe(&["startup"], 1, 10));
+        let mut p = pod("web", vec![container("app")]);
+        p.spec.init_containers = vec![s_a, container("init-b")];
+        let created = h.create_pod(&p);
+        let uid = created.metadata.uid.clone();
+
+        wait_until("init-b running", Duration::from_secs(30), || {
+            h.containers_named(&uid, "init-b")
+                .first()
+                .is_some_and(rk_kubelet::runtime::ContainerInfo::is_running)
+        })
+        .await;
+        let sa_id = h
+            .containers_named(&uid, "sidecar-a")
+            .first()
+            .unwrap()
+            .id
+            .clone();
+        let ib_id = h
+            .containers_named(&uid, "init-b")
+            .first()
+            .unwrap()
+            .id
+            .clone();
+
+        fail_a_startup.store(true, AtomicOrdering::SeqCst);
+        h.kubelet.shutdown().await;
+        // Crash sidecar-a and finish init-b while the kubelet is down.
+        h.rt.crash(&sa_id, 1);
+        h.rt.crash(&ib_id, 0);
+        let next = rk_kubelet::Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+        h.kubelet = next;
+        h.kubelet.start().await.expect("restart");
+
+        wait_until(
+            "app running after kubelet restart",
+            Duration::from_secs(60),
+            || {
+                h.containers_named(&uid, "app")
+                    .first()
+                    .is_some_and(rk_kubelet::runtime::ContainerInfo::is_running)
+            },
+        )
+        .await;
+        h.kubelet.shutdown().await;
+    }
+
+    /// Finding 2: when the last application container and a sidecar both exit
+    /// between observations under `OnFailure`, the sidecar is NOT restarted and
+    /// its `postStart` hook is NOT run again.
+    #[tokio::test(start_paused = true)]
+    async fn completed_job_does_not_restart_sidecar_or_run_post_start() {
+        let h = Harness::start().await;
+        let mut p = pod("job-pod", vec![container("app")]);
+        p.spec.restart_policy = "OnFailure".to_owned();
+        p.spec.init_containers = vec![with_post_start(sidecar("proxy"), &["/bin/post-start"])];
+        let created = h.create_pod(&p);
+        let uid = created.metadata.uid.clone();
+        ready(&h, "job-pod").await;
+
+        let proxy_id = h
+            .containers_named(&uid, "proxy")
+            .first()
+            .unwrap()
+            .id
+            .clone();
+        let app_id = h.containers_named(&uid, "app").first().unwrap().id.clone();
+        assert_eq!(h.ops_matching("start proxy#").len(), 1);
+        assert_eq!(h.ops_matching("exec proxy /bin/post-start").len(), 1);
+
+        // Both exit before the worker's next observation.
+        h.rt.crash(&proxy_id, 1);
+        h.rt.crash(&app_id, 0);
+
+        wait_until(
+            "pod Succeeded and sandbox torn down",
+            Duration::from_secs(60),
+            || {
+                h.pod("job-pod")
+                    .is_some_and(|p| p.status.phase == "Succeeded")
+                    && !h.rt.sandbox_uids().contains(&uid)
+            },
+        )
+        .await;
+
+        assert_eq!(
+            h.ops_matching("start proxy#").len(),
+            1,
+            "sidecar must not be restarted after Job completed: {:?}",
+            h.rt.op_names()
+        );
+        assert_eq!(
+            h.ops_matching("exec proxy /bin/post-start").len(),
+            1,
+            "sidecar postStart must not run again after Job completed: {:?}",
+            h.rt.op_names()
+        );
+        h.kubelet.shutdown().await;
+    }
+
+    /// Finding 2 (Never init failure): if a regular init container fails under
+    /// `restartPolicy: Never` and an earlier sidecar also exited, the pod
+    /// terminates without restarting the sidecar.
+    #[tokio::test(start_paused = true)]
+    async fn failed_init_under_never_does_not_restart_sidecar() {
+        let h = Harness::start().await;
+        let mut p = pod("never-init", vec![container("app")]);
+        p.spec.restart_policy = "Never".to_owned();
+        p.spec.init_containers = vec![
+            with_post_start(sidecar("proxy"), &["/bin/post-start"]),
+            container("setup"),
+        ];
+        let created = h.create_pod(&p);
+        let uid = created.metadata.uid.clone();
+
+        wait_until("setup running", Duration::from_secs(30), || {
+            h.containers_named(&uid, "setup")
+                .first()
+                .is_some_and(rk_kubelet::runtime::ContainerInfo::is_running)
+        })
+        .await;
+        let proxy_id = h
+            .containers_named(&uid, "proxy")
+            .first()
+            .unwrap()
+            .id
+            .clone();
+        let setup_id = h
+            .containers_named(&uid, "setup")
+            .first()
+            .unwrap()
+            .id
+            .clone();
+
+        h.rt.crash(&proxy_id, 1);
+        h.rt.crash(&setup_id, 1);
+
+        wait_until(
+            "pod Failed and sandbox torn down",
+            Duration::from_secs(60),
+            || {
+                h.pod("never-init")
+                    .is_some_and(|p| p.status.phase == "Failed")
+                    && !h.rt.sandbox_uids().contains(&uid)
+            },
+        )
+        .await;
+
+        assert_eq!(
+            h.ops_matching("start proxy#").len(),
+            1,
+            "sidecar must not restart when init failed under Never: {:?}",
+            h.rt.op_names()
+        );
+        assert_eq!(h.ops_matching("exec proxy /bin/post-start").len(), 1);
+        h.kubelet.shutdown().await;
+    }
+
+    /// Finding 22: ConfigMaps and Secrets referenced only by a newly appended
+    /// ephemeral container's `env` / `envFrom` are fetched and injected.
+    #[tokio::test(start_paused = true)]
+    async fn ephemeral_container_fetches_ephemeral_only_configmap_and_secret_env() {
+        let h = Harness::start().await;
+        let mut cm = v1::ConfigMap::default();
+        cm.metadata.namespace = NS.to_owned();
+        cm.metadata.name = "eph-cm".to_owned();
+        cm.data = Some(BTreeMap::from([(
+            "CM_KEY".to_owned(),
+            "from-cm".to_owned(),
+        )]));
+        h.api.create(&cm).expect("create cm");
+
+        let mut sec = v1::Secret::default();
+        sec.metadata.namespace = NS.to_owned();
+        sec.metadata.name = "eph-sec".to_owned();
+        sec.string_data = Some(BTreeMap::from([(
+            "SEC_KEY".to_owned(),
+            "from-sec".to_owned(),
+        )]));
+        h.api.create(&sec).expect("create secret");
+
+        let mut opt_sec = v1::Secret::default();
+        opt_sec.metadata.namespace = NS.to_owned();
+        opt_sec.metadata.name = "eph-opt-sec".to_owned();
+        opt_sec.string_data = Some(BTreeMap::from([(
+            "OPT_KEY".to_owned(),
+            "from-opt-sec".to_owned(),
+        )]));
+        h.api.create(&opt_sec).expect("create optional secret");
+
+        let created = h.create_pod(&pod("web", vec![container("app")]));
+        let uid = created.metadata.uid.clone();
+        ready(&h, "web").await;
+
+        update_spec(&h, "web", |spec| {
+            spec.ephemeral_containers.push(v1::EphemeralContainer {
+                ephemeral_container_common: v1::EphemeralContainerCommon {
+                    name: "debugger".to_owned(),
+                    image: "registry.local/debug:1.0".to_owned(),
+                    env: vec![v1::EnvVar {
+                        name: "INJECTED_CM".to_owned(),
+                        value_from: Some(Box::new(v1::EnvVarSource {
+                            config_map_key_ref: Some(Box::new(v1::ConfigMapKeySelector {
+                                local_object_reference: v1::LocalObjectReference {
+                                    name: "eph-cm".to_owned(),
+                                },
+                                key: "CM_KEY".to_owned(),
+                                optional: Some(false),
+                            })),
+                            ..v1::EnvVarSource::default()
+                        })),
+                        ..v1::EnvVar::default()
+                    }],
+                    env_from: vec![
+                        v1::EnvFromSource {
+                            secret_ref: Some(Box::new(v1::SecretEnvSource {
+                                local_object_reference: v1::LocalObjectReference {
+                                    name: "eph-sec".to_owned(),
+                                },
+                                optional: Some(false),
+                            })),
+                            ..v1::EnvFromSource::default()
+                        },
+                        v1::EnvFromSource {
+                            secret_ref: Some(Box::new(v1::SecretEnvSource {
+                                local_object_reference: v1::LocalObjectReference {
+                                    name: "eph-opt-sec".to_owned(),
+                                },
+                                optional: Some(true),
+                            })),
+                            ..v1::EnvFromSource::default()
+                        },
+                    ],
+                    ..v1::EphemeralContainerCommon::default()
+                },
+                target_container_name: "app".to_owned(),
+            });
+        });
+
+        wait_until("debugger running with env", Duration::from_secs(30), || {
+            h.pod("web")
+                .is_some_and(|p| eph_status(&p).is_some_and(|s| s.state.running.is_some()))
+        })
+        .await;
+        let dbg = h.containers_named(&uid, "debugger");
+        let cfg = h.rt.container_config(&dbg.first().unwrap().id).unwrap();
+        assert!(
+            cfg.env
+                .iter()
+                .any(|(k, v)| k == "INJECTED_CM" && v == "from-cm"),
+            "missing INJECTED_CM in {:?}",
+            cfg.env
+        );
+        assert!(
+            cfg.env
+                .iter()
+                .any(|(k, v)| k == "SEC_KEY" && v == "from-sec"),
+            "missing SEC_KEY in {:?}",
+            cfg.env
+        );
+        assert!(
+            cfg.env
+                .iter()
+                .any(|(k, v)| k == "OPT_KEY" && v == "from-opt-sec"),
+            "missing OPT_KEY in {:?}",
+            cfg.env
+        );
+        assert!(
+            !h.has_event("Failed", "eph-sec"),
+            "sources must be refreshed on ephemeral append without a spurious failure: {:?}",
+            h.events()
+        );
+        h.kubelet.shutdown().await;
+    }
+
+    /// Finding 23: an ephemeral container left in `Created` state by a kubelet
+    /// crash between create and start is recovered to `Running`, while an
+    /// exited ephemeral container remains strictly one-shot.
+    #[tokio::test(start_paused = true)]
+    async fn created_ephemeral_container_is_recovered_without_breaking_one_shot() {
+        let mut h = Harness::start().await;
+        let created = h.create_pod(&pod("web", vec![container("app")]));
+        let uid = created.metadata.uid.clone();
+        ready(&h, "web").await;
+
+        // Shut down the kubelet, leave a `Created` (never-started) ephemeral
+        // container in the runtime alongside the appended spec, then restart.
+        h.kubelet.shutdown().await;
+        add_debugger(&h, "app");
+        let orphan_cfg = ContainerConfig {
+            pod_uid: uid.clone(),
+            pod_name: "web".to_owned(),
+            pod_namespace: NS.to_owned(),
+            name: "debugger".to_owned(),
+            attempt: 0,
+            id: container_id(&uid, "debugger", 0),
+            image: ImageRef::default(),
+            argv: vec!["/bin/sh".to_owned()],
+            working_dir: String::new(),
+            env: Vec::new(),
+            mounts: Vec::new(),
+            security: rk_kubelet::runtime::SecurityConfig::default(),
+            resources: rk_kubelet::runtime::ResourceLimits::default(),
+            log_path: "/tmp/debugger.log".to_owned(),
+            tty: true,
+            pid_target: None,
+        };
+        h.rt.create_container(&orphan_cfg)
+            .await
+            .expect("seed Created ephemeral container");
+
+        let next = rk_kubelet::Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+        h.kubelet = next;
+        h.kubelet.start().await.expect("restart");
+
+        wait_until(
+            "Created ephemeral container recovered to Running",
+            Duration::from_secs(30),
+            || {
+                h.pod("web")
+                    .is_some_and(|p| eph_status(&p).is_some_and(|s| s.state.running.is_some()))
+            },
+        )
+        .await;
+        let dbg = h.containers_named(&uid, "debugger");
+        assert_eq!(dbg.len(), 1);
+        let dbg_id = dbg.first().unwrap().id.clone();
+
+        // Once it exits, one-shot behaviour is preserved: never restarted.
+        h.rt.crash(&dbg_id, 0);
+        wait_until("debugger terminated", Duration::from_secs(30), || {
+            h.pod("web")
+                .is_some_and(|p| eph_status(&p).is_some_and(|s| s.state.terminated.is_some()))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(h.ops_matching("start debugger").len(), 1);
+        assert_eq!(h.containers_named(&uid, "debugger").len(), 1);
+        h.kubelet.shutdown().await;
+    }
+}

@@ -161,17 +161,55 @@ impl CheckpointDir {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("rk-kubelet-ckpt-{tag}-{}", std::process::id()));
-        let _gone = std::fs::remove_dir_all(&d);
-        d
+    /// Exclusively created temporary directory; removes only what this
+    /// invocation created on drop and never deletes pre-existing paths.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> std::io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), tag)
+        }
+
+        fn create_in(base: &std::path::Path, tag: &str) -> std::io::Result<Self> {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            for attempt in 0..1024u64 {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("rk-kubelet-ckpt-{tag}-{pid}-{nanos}-{n}-{attempt}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted unique scratch directory names",
+            ))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     fn round_trips_and_replaces_atomically() {
-        let d = scratch("rt");
+        let root = ScratchDir::new("rt").unwrap();
+        let d = root.path().join("ckpt");
         let c = CheckpointDir::open(&d).unwrap();
         assert_eq!(c.load("state").unwrap(), None);
         c.store("state", b"one\n").unwrap();
@@ -180,12 +218,12 @@ mod tests {
         let c2 = CheckpointDir::open(&d).unwrap();
         assert_eq!(c2.load("state").unwrap().as_deref(), Some(&b"two\n"[..]));
         assert!(!d.join("state.tmp").exists(), "no temp file is left behind");
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn corrupt_or_truncated_checkpoints_are_rejected() {
-        let d = scratch("bad");
+        let root = ScratchDir::new("bad").unwrap();
+        let d = root.path().join("ckpt");
         let c = CheckpointDir::open(&d).unwrap();
         c.store("state", b"payload\n").unwrap();
         let mut raw = std::fs::read(d.join("state")).unwrap();
@@ -196,23 +234,39 @@ mod tests {
         assert!(c.load("state").is_err(), "flipped byte");
         std::fs::write(d.join("state"), b"x").unwrap();
         assert!(c.load("state").is_err(), "truncated");
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn a_symlinked_checkpoint_is_never_followed() {
-        let d = scratch("link");
+        let root = ScratchDir::new("link").unwrap();
+        let d = root.path().join("ckpt");
         let c = CheckpointDir::open(&d).unwrap();
-        let outside = scratch("link-target");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("secret"), b"outside").unwrap();
-        std::os::unix::fs::symlink(outside.join("secret"), d.join("state")).unwrap();
+        let outside = ScratchDir::new("link-target").unwrap();
+        std::fs::write(outside.path().join("secret"), b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), d.join("state")).unwrap();
         assert!(c.load("state").is_err(), "O_NOFOLLOW refuses the symlink");
         // A store replaces the link itself, never the file it points to.
         c.store("state", b"mine\n").unwrap();
-        assert_eq!(std::fs::read(outside.join("secret")).unwrap(), b"outside");
-        std::fs::remove_dir_all(&d).unwrap();
-        std::fs::remove_dir_all(&outside).unwrap();
+        assert_eq!(
+            std::fs::read(outside.path().join("secret")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[test]
+    fn scratch_dir_creates_exclusively_and_only_cleans_its_own_dir() {
+        let parent = ScratchDir::new("parent").unwrap();
+        let sentinel_dir = parent.path().join("preexisting");
+        std::fs::create_dir(&sentinel_dir).unwrap();
+        std::fs::write(sentinel_dir.join("keep"), b"keep").unwrap();
+        let a = ScratchDir::create_in(parent.path(), "same").unwrap();
+        let b = ScratchDir::create_in(parent.path(), "same").unwrap();
+        assert_ne!(a.path(), b.path());
+        let a_path = a.path().to_path_buf();
+        drop(a);
+        assert!(!a_path.exists());
+        assert!(b.path().exists());
+        assert_eq!(std::fs::read(sentinel_dir.join("keep")).unwrap(), b"keep");
     }
 
     #[test]
