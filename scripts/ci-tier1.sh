@@ -196,6 +196,8 @@ run_step "kubectl-logs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" pyt
 run_step "kubectl-logs run.sh syntax check" bash -n tools/kubectl-logs/run.sh
 run_step "kubectl-port-forward-proxy syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-port-forward-proxy/test_port_forward_proxy.py
 run_step "kubectl-port-forward-proxy run.sh syntax check" bash -n tools/kubectl-port-forward-proxy/run.sh
+run_step "kubectl-rollout-scale-events syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-rollout-scale-events/test_rollout_scale_events.py
+run_step "kubectl-rollout-scale-events run.sh syntax check" bash -n tools/kubectl-rollout-scale-events/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh

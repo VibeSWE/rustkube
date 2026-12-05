@@ -82,4 +82,4 @@ pub use storage::{
     AttachDetachController, PersistentVolumeController, PvProtectionController,
     PvcProtectionController,
 };
-pub use util::ControllerContext;
+pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};

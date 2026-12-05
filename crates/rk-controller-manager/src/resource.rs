@@ -11,8 +11,8 @@ use core::ops::{Deref, DerefMut};
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service,
-    ServiceAccount,
+    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret,
+    Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
@@ -96,6 +96,7 @@ api_kind!(Service, "", "v1", "v1", "Service", "services", true);
 api_kind!(Namespace, "", "v1", "v1", "Namespace", "namespaces", false);
 api_kind!(Node, "", "v1", "v1", "Node", "nodes", false);
 api_kind!(ConfigMap, "", "v1", "v1", "ConfigMap", "configmaps", true);
+api_kind!(Event, "", "v1", "v1", "Event", "events", true);
 api_kind!(Secret, "", "v1", "v1", "Secret", "secrets", true);
 api_kind!(
     ServiceAccount,

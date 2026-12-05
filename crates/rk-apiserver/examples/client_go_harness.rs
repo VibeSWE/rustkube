@@ -20,22 +20,24 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rk_admission::AdmissionChain;
 use rk_api_core::{
-    DaemonEndpoint, Namespace, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints,
-    ServiceAccount,
+    Binding, ContainerState, ContainerStateRunning, ContainerStatus, DaemonEndpoint, Event,
+    EventSource, Namespace, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints, ObjectReference,
+    Pod, PodCondition, PodIP, ServiceAccount,
 };
-use rk_api_meta::ObjectMeta;
+use rk_api_meta::{DeleteOptions, ObjectMeta, Preconditions, Quantity, Time};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
     ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision,
-    KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig,
+    KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, LoopbackClient, NodeProxy, NodeProxyConfig,
     ObservedImpersonation, ObservedRequest, ObservedUpgrade, PipelineConfig, ResourceInfo,
-    TlsConfig, UpdateMode, VersionInfo, WriteOpts,
+    TlsConfig, UpdateMode, VersionInfo, WatchItem, WatchParams, WriteOpts,
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AuthenticatorChain, BootstrapToken,
@@ -48,7 +50,11 @@ use rk_authz::{
     Decision as RbacDecision, PrivilegedGroups, RbacAuthorizer, RbacObjectCache, ResourceAttrs,
     RuleResolution, SnapshotStore, Subject, Target, UserInfo, bootstrap,
 };
-use rk_client_api::Identity;
+use rk_client_api::{Identity, RequestContext};
+use rk_controller_manager::{
+    ControllerManager, ControllerManagerConfig, ControllerName, ResourceInfo as CtrlResourceInfo,
+    ResourceRegistry,
+};
 use rk_kubelet_streaming::auth::{AuthzAdapter, ChainAuthenticator as KubeletAuthn};
 use rk_kubelet_streaming::backend::{BoxFuture, locate_cri_log_confined};
 use rk_kubelet_streaming::{
@@ -61,6 +67,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::os::fd::OwnedFd;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 const BOOTSTRAP_ID: &str = "rktest";
 const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
@@ -222,6 +229,8 @@ struct Args {
     readonly_kubeconfig: Option<PathBuf>,
     enable_rbac: bool,
     enable_admission: bool,
+    enable_controllers: bool,
+    simulate_pod_lifecycle: bool,
     enable_node_proxy: bool,
     kubelet_log_dir: Option<PathBuf>,
     kubelet_node_name: String,
@@ -238,6 +247,8 @@ fn parse_args() -> Result<Args, String> {
     let mut readonly_kubeconfig: Option<PathBuf> = None;
     let mut enable_rbac = false;
     let mut enable_admission = false;
+    let mut enable_controllers = false;
+    let mut simulate_pod_lifecycle = false;
     let mut enable_node_proxy = false;
     let mut kubelet_log_dir: Option<PathBuf> = None;
     let mut kubelet_node_name = "worker-1".to_owned();
@@ -263,6 +274,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--enable-rbac" => enable_rbac = true,
             "--enable-admission" => enable_admission = true,
+            "--enable-controllers" => enable_controllers = true,
+            "--simulate-pod-lifecycle" => simulate_pod_lifecycle = true,
             "--enable-node-proxy" => enable_node_proxy = true,
             "--kubelet-log-dir" => {
                 enable_node_proxy = true;
@@ -324,6 +337,8 @@ fn parse_args() -> Result<Args, String> {
         readonly_kubeconfig,
         enable_rbac,
         enable_admission,
+        enable_controllers,
+        simulate_pod_lifecycle,
         enable_node_proxy,
         kubelet_log_dir,
         kubelet_node_name,
@@ -334,6 +349,421 @@ fn parse_args() -> Result<Args, String> {
         ring_max_events,
         ring_max_bytes,
     })
+}
+
+const SIM_NODE_NAME: &str = "sim-node-1";
+static SIM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn controller_registry() -> ResourceRegistry {
+    let reg = ResourceRegistry::empty();
+    for def in rk_apiserver::registry::ALL {
+        // `events.k8s.io/v1` cohabits with core `v1/events`; register core only so
+        // GC/Namespace controllers don't duplicate monitors for the same store prefix.
+        if def.group == "events.k8s.io" {
+            continue;
+        }
+        reg.register(CtrlResourceInfo::new(
+            def.group,
+            def.version,
+            def.resource,
+            def.kind,
+            def.namespaced,
+        ));
+    }
+    reg
+}
+
+async fn seed_sim_node(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), String> {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts::new(&admin, false);
+    let now = Time::from_system_time(SystemTime::now()).truncate_to_seconds();
+    let mut node = Node::default();
+    node.metadata.name = SIM_NODE_NAME.to_owned();
+    node.metadata.labels = Some(BTreeMap::from([
+        (
+            "kubernetes.io/hostname".to_owned(),
+            SIM_NODE_NAME.to_owned(),
+        ),
+        ("kubernetes.io/os".to_owned(), "linux".to_owned()),
+    ]));
+    let created = Box::pin(pipeline.create::<Node>("", node, &opts))
+        .await
+        .map_err(|e| format!("seed sim node: {e}"))?;
+    let mut with_status = created;
+    with_status.status.addresses = vec![
+        NodeAddress {
+            type_: "InternalIP".to_owned(),
+            address: "127.0.0.1".to_owned(),
+        },
+        NodeAddress {
+            type_: "Hostname".to_owned(),
+            address: SIM_NODE_NAME.to_owned(),
+        },
+    ];
+    with_status.status.capacity = Some(BTreeMap::from([
+        (
+            "cpu".to_owned(),
+            Quantity::parse("4").map_err(|e| format!("parse cpu: {e}"))?,
+        ),
+        (
+            "memory".to_owned(),
+            Quantity::parse("8Gi").map_err(|e| format!("parse memory: {e}"))?,
+        ),
+        (
+            "pods".to_owned(),
+            Quantity::parse("110").map_err(|e| format!("parse pods: {e}"))?,
+        ),
+    ]));
+    with_status.status.allocatable = with_status.status.capacity.clone();
+    with_status.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        last_heartbeat_time: now,
+        last_transition_time: now,
+        reason: "KubeletReady".to_owned(),
+        message: "simulated kubelet is posting ready status".to_owned(),
+    }];
+    Box::pin(pipeline.update::<Node>("", SIM_NODE_NAME, with_status, UpdateMode::Status, &opts))
+        .await
+        .map_err(|e| format!("update sim node status: {e}"))?;
+    Ok(())
+}
+
+async fn emit_sim_pod_event(
+    pipeline: &ApiPipeline<MvccCacher>,
+    pod: &Pod,
+    component: &str,
+    host: &str,
+    reason: &str,
+    message: String,
+    field_path: &str,
+) {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts::new(&admin, false);
+    let now = Time::from_system_time(SystemTime::now()).truncate_to_seconds();
+    let seq = SIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ns = if pod.metadata.namespace.is_empty() {
+        "default"
+    } else {
+        pod.metadata.namespace.as_str()
+    };
+    let mut ev = Event::default();
+    ev.metadata.name = format!("{}.sim{seq:x}", pod.metadata.name);
+    ev.metadata.namespace = ns.to_owned();
+    ev.involved_object = ObjectReference {
+        kind: "Pod".to_owned(),
+        namespace: ns.to_owned(),
+        name: pod.metadata.name.clone(),
+        uid: pod.metadata.uid.clone(),
+        api_version: "v1".to_owned(),
+        resource_version: pod.metadata.resource_version.clone(),
+        field_path: field_path.to_owned(),
+    };
+    ev.reason = reason.to_owned();
+    ev.message = message;
+    ev.source = EventSource {
+        component: component.to_owned(),
+        host: host.to_owned(),
+    };
+    ev.first_timestamp = now;
+    ev.last_timestamp = now;
+    ev.count = 1;
+    ev.type_ = "Normal".to_owned();
+    ev.reporting_component = component.to_owned();
+    ev.reporting_instance = if host.is_empty() {
+        component.to_owned()
+    } else {
+        host.to_owned()
+    };
+    drop(Box::pin(pipeline.create::<Event>(ns, ev, &opts)).await);
+}
+
+async fn delete_sim_pod(pipeline: &ApiPipeline<MvccCacher>, pod: &Pod) {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts::new(&admin, false);
+    let ns = pod.metadata.namespace.as_str();
+    let name = pod.metadata.name.as_str();
+    let cname = pod
+        .spec
+        .containers
+        .as_deref()
+        .and_then(<[_]>::first)
+        .map_or("app", |c| c.name.as_str());
+    emit_sim_pod_event(
+        pipeline,
+        pod,
+        "kubelet",
+        SIM_NODE_NAME,
+        "Killing",
+        format!("Stopping container {cname}"),
+        &format!("spec.containers{{{cname}}}"),
+    )
+    .await;
+    let del_opts = DeleteOptions {
+        grace_period_seconds: Some(0),
+        preconditions: Some(Box::new(Preconditions {
+            uid: Some(pod.metadata.uid.clone()),
+            resource_version: None,
+        })),
+        ..DeleteOptions::default()
+    };
+    drop(Box::pin(pipeline.delete::<Pod>(ns, name, &del_opts, &opts)).await);
+}
+
+async fn bind_sim_pod(pipeline: &ApiPipeline<MvccCacher>, pod: &Pod) {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts::new(&admin, false);
+    let ns = pod.metadata.namespace.as_str();
+    let name = pod.metadata.name.as_str();
+    let mut binding = Binding::default();
+    binding.metadata.name = name.to_owned();
+    binding.metadata.namespace = ns.to_owned();
+    binding.metadata.uid.clone_from(&pod.metadata.uid);
+    binding.target = ObjectReference {
+        kind: "Node".to_owned(),
+        name: SIM_NODE_NAME.to_owned(),
+        ..ObjectReference::default()
+    };
+    if Box::pin(pipeline.bind(ns, name, &binding, &opts))
+        .await
+        .is_ok()
+    {
+        emit_sim_pod_event(
+            pipeline,
+            pod,
+            "default-scheduler",
+            "",
+            "Scheduled",
+            format!("Successfully assigned {ns}/{name} to {SIM_NODE_NAME}"),
+            "",
+        )
+        .await;
+    }
+}
+
+async fn mark_sim_pod_ready(pipeline: &ApiPipeline<MvccCacher>, pod: Pod) {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts::new(&admin, false);
+    let ns = pod.metadata.namespace.as_str();
+    let name = pod.metadata.name.as_str();
+    let now = Time::from_system_time(SystemTime::now()).truncate_to_seconds();
+    let seq = SIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let octet = (seq % 250) + 2;
+    let pod_ip = format!("10.244.0.{octet}");
+    let mut updated = pod.clone();
+    updated.status.phase = "Running".to_owned();
+    updated.status.host_ip = "127.0.0.1".to_owned();
+    updated.status.pod_ip.clone_from(&pod_ip);
+    updated.status.pod_ips = vec![PodIP { ip: pod_ip }];
+    updated.status.start_time = Some(now);
+    updated.status.conditions = vec![
+        PodCondition {
+            type_: "Initialized".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: now,
+            ..PodCondition::default()
+        },
+        PodCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: now,
+            ..PodCondition::default()
+        },
+        PodCondition {
+            type_: "ContainersReady".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: now,
+            ..PodCondition::default()
+        },
+        PodCondition {
+            type_: "PodScheduled".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: now,
+            ..PodCondition::default()
+        },
+    ];
+    let containers = pod.spec.containers.as_deref().unwrap_or_default();
+    updated.status.container_statuses = containers
+        .iter()
+        .map(|c| ContainerStatus {
+            name: c.name.clone(),
+            image: c.image.clone(),
+            image_id: format!("rustkube-sim://{}", c.image),
+            container_id: format!("rustkube://sim-{}-{}", pod.metadata.uid, c.name),
+            ready: true,
+            started: Some(true),
+            state: ContainerState {
+                running: Some(Box::new(ContainerStateRunning { started_at: now })),
+                ..ContainerState::default()
+            },
+            ..ContainerStatus::default()
+        })
+        .collect();
+    if Box::pin(pipeline.update::<Pod>(ns, name, updated, UpdateMode::Status, &opts))
+        .await
+        .is_ok()
+    {
+        for c in containers {
+            let fp = format!("spec.containers{{{}}}", c.name);
+            emit_sim_pod_event(
+                pipeline,
+                &pod,
+                "kubelet",
+                SIM_NODE_NAME,
+                "Pulled",
+                format!("Container image {:?} already present on machine", c.image),
+                &fp,
+            )
+            .await;
+            emit_sim_pod_event(
+                pipeline,
+                &pod,
+                "kubelet",
+                SIM_NODE_NAME,
+                "Created",
+                format!("Created container {}", c.name),
+                &fp,
+            )
+            .await;
+            emit_sim_pod_event(
+                pipeline,
+                &pod,
+                "kubelet",
+                SIM_NODE_NAME,
+                "Started",
+                format!("Started container {}", c.name),
+                &fp,
+            )
+            .await;
+        }
+    }
+}
+
+async fn drive_sim_pod(pipeline: &ApiPipeline<MvccCacher>, pod: Pod) {
+    if pod.metadata.deletion_timestamp.is_some() {
+        Box::pin(delete_sim_pod(pipeline, &pod)).await;
+        return;
+    }
+    if pod.spec.node_name.is_empty() {
+        Box::pin(bind_sim_pod(pipeline, &pod)).await;
+        return;
+    }
+    let already_ready = pod.status.phase == "Running"
+        && pod
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True");
+    if !already_ready {
+        Box::pin(mark_sim_pod_ready(pipeline, pod)).await;
+    }
+}
+
+async fn run_pod_lifecycle_sim(
+    pipeline: Arc<ApiPipeline<MvccCacher>>,
+    mut shutdown: oneshot::Receiver<()>,
+) -> Result<(), String> {
+    let mut watch = pipeline
+        .watch::<Pod>("", &WatchParams::default())
+        .map_err(|e| format!("pod lifecycle sim watch start failed: {e}"))?;
+    loop {
+        let next = tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            item = std::future::poll_fn(|cx| watch.poll_item(cx)) => item,
+        };
+        match next {
+            Some(WatchItem::Added(pod) | WatchItem::Modified(pod)) => {
+                Box::pin(drive_sim_pod(&pipeline, pod)).await;
+            }
+            Some(WatchItem::Deleted(_) | WatchItem::Bookmark { .. }) => {}
+            Some(WatchItem::Error(s)) => {
+                return Err(format!("pod lifecycle sim watch error: {}", s.message));
+            }
+            None => {
+                return Err("pod lifecycle sim watch stream closed unexpectedly".to_owned());
+            }
+        }
+    }
+}
+
+type SimAndControllers = (
+    Option<oneshot::Sender<()>>,
+    Option<tokio::task::JoinHandle<Result<(), String>>>,
+    Option<rk_controller_manager::ManagerHandle>,
+);
+
+async fn start_sim_and_controllers(
+    args: &Args,
+    pipeline: &Arc<ApiPipeline<MvccCacher>>,
+) -> Result<SimAndControllers, String> {
+    let (sim_shutdown_tx, sim_task) = if args.simulate_pod_lifecycle {
+        Box::pin(seed_sim_node(pipeline)).await?;
+        let (tx, rx) = oneshot::channel();
+        let sim_pipe = Arc::clone(pipeline);
+        let task = tokio::spawn(run_pod_lifecycle_sim(sim_pipe, rx));
+        (Some(tx), Some(task))
+    } else {
+        (None, None)
+    };
+    let controller_handle = if args.enable_controllers {
+        Some(Box::pin(start_controllers(pipeline)).await?)
+    } else {
+        None
+    };
+    Ok((sim_shutdown_tx, sim_task, controller_handle))
+}
+
+async fn shutdown_sim_and_controllers(
+    sim_shutdown_tx: Option<oneshot::Sender<()>>,
+    sim_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    controller_handle: Option<rk_controller_manager::ManagerHandle>,
+) -> Vec<String> {
+    let mut shutdown_errors: Vec<String> = Vec::new();
+    if let Some(tx) = sim_shutdown_tx {
+        let _sent = tx.send(());
+    }
+    if let Some(task) = sim_task {
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => shutdown_errors.push(e),
+            Err(e) => shutdown_errors.push(format!("pod lifecycle simulator task failed: {e}")),
+        }
+    }
+    if let Some(handle) = controller_handle {
+        let report = handle.shutdown().await;
+        if !report.is_clean() {
+            shutdown_errors.push(format!("controller manager shutdown unclean: {report:?}"));
+        }
+    }
+    shutdown_errors
+}
+
+async fn start_controllers(
+    pipeline: &Arc<ApiPipeline<MvccCacher>>,
+) -> Result<rk_controller_manager::ManagerHandle, String> {
+    let loopback = LoopbackClient::new(Arc::clone(pipeline));
+    let ctrl_cfg = ControllerManagerConfig {
+        controllers: vec![
+            ControllerName::ReplicaSet,
+            ControllerName::Deployment,
+            ControllerName::ServiceAccount,
+            ControllerName::Namespace,
+            ControllerName::GarbageCollector,
+        ],
+        request: RequestContext::new(
+            Identity::new("system:kube-controller-manager").with_group("system:masters"),
+        ),
+        registry: controller_registry(),
+        ..ControllerManagerConfig::default()
+    };
+    let handle = ControllerManager::new(loopback, ctrl_cfg)
+        .start()
+        .map_err(|e| format!("start controller manager: {e}"))?;
+    handle
+        .wait_for_cache_sync()
+        .await
+        .map_err(|e| format!("controller cache sync: {e}"))?;
+    Ok(handle)
 }
 
 /// Kubelet [`StreamingBackend`] serving confined CRI log files under `log_root`
@@ -1005,6 +1435,9 @@ async fn run_harness(
             .map_err(|e| format!("refresh RBAC snapshot: {e}"))?;
     }
 
+    let (sim_shutdown_tx, sim_task, controller_handle) =
+        start_sim_and_controllers(&args, &pipeline).await?;
+
     let ca_bundle =
         CaBundle::from_single_der(&material.ca_der).map_err(|e| format!("CA bundle: {e}"))?;
     let token_str = material.bootstrap_token.as_token_str().to_owned();
@@ -1088,9 +1521,14 @@ async fn run_harness(
         }
     }
 
+    let shutdown_errors =
+        shutdown_sim_and_controllers(sim_shutdown_tx, sim_task, controller_handle).await;
     server.shutdown().await;
     if let Some(rig) = kubelet_rig {
         rig.handle.shutdown().await;
+    }
+    if !shutdown_errors.is_empty() {
+        return Err(shutdown_errors.join("; "));
     }
     Ok(())
 }

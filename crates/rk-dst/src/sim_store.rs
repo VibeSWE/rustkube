@@ -641,6 +641,7 @@ impl KvStore for SimKvStore {
             prefix: Bytes::copy_from_slice(prefix),
             after: from_rev.get(),
             pending: VecDeque::new(),
+            more_in_rev: false,
         })
     }
 
@@ -670,6 +671,7 @@ impl KvStore for SimKvStore {
             prefix: Bytes::copy_from_slice(prefix),
             after: g.rev,
             pending,
+            more_in_rev: false,
         })
     }
 }
@@ -681,6 +683,8 @@ pub struct SimWatch {
     prefix: Bytes,
     after: u64,
     pending: VecDeque<WatchEvent>,
+    /// The last delivered event is followed by more events of its revision.
+    more_in_rev: bool,
 }
 
 impl SimWatch {
@@ -691,6 +695,10 @@ impl SimWatch {
 }
 
 impl WatchCursor for SimWatch {
+    fn rev_has_more(&self) -> bool {
+        self.more_in_rev
+    }
+
     fn poll_event(&mut self, _cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         if let Some(ev) = self.pending.pop_front() {
             let more_same_rev = self
@@ -700,6 +708,7 @@ impl WatchCursor for SimWatch {
             if !more_same_rev {
                 self.after = self.after.max(ev.rev().get());
             }
+            self.more_in_rev = more_same_rev && !matches!(ev, WatchEvent::Bookmark { .. });
             return Poll::Ready(Ok(ev));
         }
         let g = self
@@ -731,6 +740,7 @@ impl WatchCursor for SimWatch {
             if self.pending.is_empty() {
                 self.after = target_rev;
             }
+            self.more_in_rev = !self.pending.is_empty();
             return Poll::Ready(Ok(first));
         }
         // Nothing for this prefix in (after, rev]: advance so compaction of

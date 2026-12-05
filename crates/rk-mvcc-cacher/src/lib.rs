@@ -193,6 +193,9 @@ pub struct MvccStats {
     pub pin_hits: u64,
     /// Historical reads served by reverse-delta overlay.
     pub overlay_reads: u64,
+    /// Deltas examined by historical point reads (key-indexed: a key untouched
+    /// since the read revision examines none).
+    pub history_deltas_examined: u64,
     /// Rows in the secondary index.
     pub index_rows: usize,
     /// Live interned symbols in the secondary index.
@@ -335,6 +338,7 @@ pub(crate) struct Core {
     overflows: AtomicU64,
     pin_hits: AtomicU64,
     overlay_reads: AtomicU64,
+    history_examined: AtomicU64,
     /// Test-only hook run by a continuation `list_page_counted` after the page was
     /// read and *before* its lease is renewed (no locks held).
     #[cfg(test)]
@@ -478,6 +482,7 @@ impl MvccCacherBuilder {
                 overflows: AtomicU64::new(0),
                 pin_hits: AtomicU64::new(0),
                 overlay_reads: AtomicU64::new(0),
+                history_examined: AtomicU64::new(0),
                 #[cfg(test)]
                 before_lease_renew: Mutex::new(None),
             }),
@@ -555,6 +560,7 @@ impl MvccCacher {
             watchlist_snapshots: self.core.watchlists.load(Ordering::Acquire),
             pin_hits: self.core.pin_hits.load(Ordering::Relaxed),
             overlay_reads: self.core.overlay_reads.load(Ordering::Relaxed),
+            history_deltas_examined: self.core.history_examined.load(Ordering::Relaxed),
             index_rows: self.core.index.as_ref().map_or(0, |ix| read(ix).rows()),
             index_symbols: self.core.index.as_ref().map_or(0, |ix| read(ix).symbols()),
         }
@@ -893,7 +899,15 @@ impl MvccCacher {
         let ring = read(&self.core.ring);
         ring.check(at)?;
         // The earliest change after `at` carries the value as of `at` in `prev`.
-        let value = match ring.range(at, snap.rev).find(|d| d.key.as_ref() == key) {
+        // Key-indexed: an untouched key (e.g. an absent Event companion) costs one
+        // hash miss, never a scan of `(at, head]`.
+        let (change, examined) = ring.first_change_after(key, at);
+        if examined > 0 {
+            self.core
+                .history_examined
+                .fetch_add(examined, Ordering::Relaxed);
+        }
+        let value = match change {
             Some(d) => d.prev.as_deref().cloned(),
             None => cur.map(|e| KvEntry::clone(e)),
         };
@@ -1091,6 +1105,23 @@ impl MvccCacher {
         from_rev: Revision,
         opts: WatchOptions,
     ) -> Result<MvccWatch, StoreError> {
+        self.subscribe_prefixes_with(&[prefix], from_rev, opts)
+    }
+
+    /// [`Self::subscribe_with`] over the union of `prefixes`, registered exactly:
+    /// keys under none of them are never queued (nor charged against
+    /// [`WatchOptions::queue_capacity`]). Prefixes are normalized (sorted,
+    /// deduplicated, and a prefix covered by a shorter one dropped). An empty set
+    /// fails with [`StoreError::Transient`].
+    pub fn subscribe_prefixes_with(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+        opts: WatchOptions,
+    ) -> Result<MvccWatch, StoreError> {
+        if prefixes.is_empty() {
+            return Err(StoreError::Transient("watch needs at least one prefix"));
+        }
         let _w = lock(&self.core.writer);
         if self.core.watches_closed.load(Ordering::Acquire) {
             return Err(StoreError::Transient("watch closed: store shut down"));
@@ -1099,7 +1130,7 @@ impl MvccCacher {
         if from_rev.get() > head {
             return Err(StoreError::Transient("requested revision is in the future"));
         }
-        MvccWatch::subscribe_locked(&self.core, head, prefix, from_rev.get(), opts)
+        MvccWatch::subscribe_locked(&self.core, head, prefixes, from_rev.get(), opts)
     }
 
     /// `sendInitialEvents=true` WatchList with explicit [`WatchOptions`].
@@ -1112,12 +1143,26 @@ impl MvccCacher {
         prefix: &[u8],
         opts: WatchOptions,
     ) -> Result<MvccWatch, StoreError> {
+        self.watch_list_prefixes_with(&[prefix], opts)
+    }
+
+    /// [`Self::watch_list_with`] over the union of `prefixes` (normalized as in
+    /// [`Self::subscribe_prefixes_with`]): one snapshot slot, the initial snapshot
+    /// of every prefix in ascending key order, then exactly-filtered live events.
+    pub fn watch_list_prefixes_with(
+        &self,
+        prefixes: &[&[u8]],
+        opts: WatchOptions,
+    ) -> Result<MvccWatch, StoreError> {
+        if prefixes.is_empty() {
+            return Err(StoreError::Transient("watch needs at least one prefix"));
+        }
         let _w = lock(&self.core.writer);
         if self.core.watches_closed.load(Ordering::Acquire) {
             return Err(StoreError::Transient("watch closed: store shut down"));
         }
         let snap = read(&self.core.current).clone();
-        MvccWatch::watch_list_locked(&self.core, snap, prefix, opts)
+        MvccWatch::watch_list_locked(&self.core, snap, prefixes, opts)
     }
 
     fn default_watch_options(&self) -> WatchOptions {
@@ -1399,6 +1444,18 @@ impl KvStore for MvccCacher {
 
     fn watch_list(&self, prefix: &[u8]) -> Result<MvccWatch, StoreError> {
         self.watch_list_with(prefix, self.default_watch_options())
+    }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<MvccWatch, StoreError> {
+        self.subscribe_prefixes_with(prefixes, from_rev, self.default_watch_options())
+    }
+
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<MvccWatch, StoreError> {
+        self.watch_list_prefixes_with(prefixes, self.default_watch_options())
     }
 }
 

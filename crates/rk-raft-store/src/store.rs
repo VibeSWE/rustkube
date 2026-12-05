@@ -842,6 +842,23 @@ impl KvStore for RaftStore {
         self.fence()?;
         self.shared.mvcc.watch_list(prefix)
     }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.fence()?;
+        self.shared.mvcc.subscribe_prefixes(prefixes, from_rev)
+    }
+
+    fn watch_list_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.fence()?;
+        self.shared.mvcc.watch_list_prefixes(prefixes)
+    }
 }
 
 fn spawn(name: &str, stack: usize, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>> {

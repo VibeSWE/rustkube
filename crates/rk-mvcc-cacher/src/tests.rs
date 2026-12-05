@@ -2043,3 +2043,161 @@ fn replaced_waker_is_dropped_outside_the_slot_mutex() {
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert!(s.watches_closed());
 }
+
+/// R4 P1-5: a historical point read of a key no retained revision touched (an
+/// absent Event legacy companion) examines zero deltas, however much unrelated
+/// history is retained; a touched key examines only its own revision's batch.
+#[test]
+fn historical_point_read_is_key_indexed_not_a_ring_scan() {
+    use rk_store_api::BatchOp;
+    const N: usize = 1024;
+    let s = MvccCacher::new();
+    let before = s.current_revision();
+    let mut revs = Vec::with_capacity(N);
+    for i in 0..N {
+        revs.push(put(&s, &format!("/registry/events/ns/ev-{i:04}"), "v"));
+    }
+    let examined = || s.stats().history_deltas_examined;
+    let base = examined();
+    for (i, rev) in revs.iter().enumerate() {
+        let legacy = format!("/registry/events.k8s.io/events/ns/ev-{i:04}");
+        let at = Revision(rev.get() - 1);
+        assert_eq!(s.get_sync(legacy.as_bytes(), Some(at)).unwrap().0, None);
+    }
+    assert_eq!(
+        examined() - base,
+        0,
+        "absent-key historical reads must not scan unrelated deltas"
+    );
+
+    // A touched key resolves its exact historical value from its own revision.
+    let primary = "/registry/events/ns/ev-0000";
+    assert_eq!(
+        s.get_sync(primary.as_bytes(), Some(before)).unwrap().0,
+        None
+    );
+    put(&s, primary, "v2");
+    let base = examined();
+    let (old, _) = s
+        .get_sync(primary.as_bytes(), revs.first().copied())
+        .unwrap();
+    assert_eq!(old.unwrap().value.as_ref(), b"v");
+    assert_eq!(examined() - base, 1);
+
+    // A batch writing one key twice is indexed once and reads back the
+    // pre-batch value.
+    s.batch_txn_sync(BatchTxnRequest::new(vec![
+        BatchOp::put("/b/k", "x"),
+        BatchOp::put("/b/k", "y"),
+        BatchOp::put("/b/j", "z"),
+    ]))
+    .unwrap();
+    let head = s.current_revision();
+    assert_eq!(
+        s.get_sync(b"/b/k", Some(Revision(head.get() - 1)))
+            .unwrap()
+            .0,
+        None
+    );
+    assert_eq!(
+        s.get_sync(b"/b/k", None).unwrap().0.unwrap().value.as_ref(),
+        b"y"
+    );
+
+    // The index never outlives the ring.
+    s.compact_sync(head);
+    assert_eq!(read(&s.core.ring).indexed_keys(), 0);
+}
+
+/// R4 P1-3: a watcher registered on exact prefixes is never charged (nor
+/// overflowed) by keys under none of them, even with `queue_capacity = 1`.
+#[test]
+fn multi_prefix_watch_filters_other_keys_before_charging_the_queue() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::new();
+    let opts = WatchOptions {
+        queue_capacity: 1,
+        bookmarks: false,
+    };
+    let prefixes: [&[u8]; 3] = [b"/ev/ns/", b"/evk/ns/", b"/ev/ns/sub/"];
+    let mut w = s
+        .subscribe_prefixes_with(&prefixes, s.current_revision(), opts)
+        .unwrap();
+    assert_eq!(w.prefixes().len(), 2, "covered prefix normalized away");
+    assert_eq!(s.stats().watchers, 1);
+    s.batch_txn_sync(BatchTxnRequest::new(vec![
+        BatchOp::put("/ev/other/a", "1"),
+        BatchOp::put("/evk/other/b", "2"),
+        BatchOp::put("/ev/nsx/c", "3"),
+    ]))
+    .unwrap();
+    put(&s, "/evk/ns/x", "legacy");
+    match w.try_next() {
+        Ok(Some(WatchEvent::Added { entry })) => assert_eq!(entry.key.as_ref(), b"/evk/ns/x"),
+        other => panic!("expected the in-scope event, got {other:?}"),
+    }
+    assert!(!w.rev_has_more());
+    assert_eq!(w.try_next().unwrap(), None);
+    assert_eq!(s.stats().watch_overflows, 0);
+
+    // Catch-up and WatchList honour the same exact prefixes, in key order.
+    put(&s, "/ev/ns/y", "primary");
+    let mut cu = s
+        .subscribe_prefixes_with(
+            &prefixes,
+            Revision(INITIAL_REVISION),
+            WatchOptions::default(),
+        )
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(ev) = cu.try_next().unwrap() {
+        got.push(ev.key().cloned().unwrap());
+    }
+    assert_eq!(got, [Bytes::from("/evk/ns/x"), Bytes::from("/ev/ns/y")]);
+    let mut wl = s
+        .watch_list_prefixes_with(
+            &[b"/evk/ns/".as_slice(), b"/ev/ns/".as_slice()],
+            WatchOptions::default(),
+        )
+        .unwrap();
+    let mut initial = Vec::new();
+    loop {
+        match wl.try_next().unwrap() {
+            Some(WatchEvent::Added { entry }) => initial.push(entry.key),
+            Some(WatchEvent::Bookmark {
+                initial_events_end: true,
+                ..
+            }) => break,
+            other => panic!("unexpected initial item {other:?}"),
+        }
+    }
+    assert_eq!(initial, [Bytes::from("/ev/ns/y"), Bytes::from("/evk/ns/x")]);
+    drop((w, cu, wl));
+    assert_eq!(s.stats().watchers, 0);
+}
+
+/// R4 P1-1: the cursor marks every event of an atomic batch but the last with
+/// `rev_has_more`, live and in catch-up.
+#[test]
+fn rev_has_more_marks_atomic_batch_boundaries() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::new();
+    let start = s.current_revision();
+    let mut live = s.subscribe(b"/p/", start).unwrap();
+    s.batch_txn_sync(BatchTxnRequest::new(vec![
+        BatchOp::put("/p/a", "1"),
+        BatchOp::put("/q/x", "skip"),
+        BatchOp::put("/p/b", "2"),
+        BatchOp::put("/p/a", "3"),
+    ]))
+    .unwrap();
+    put(&s, "/p/c", "4");
+    let mut catch_up = s.subscribe(b"/p/", start).unwrap();
+    for w in [&mut live, &mut catch_up] {
+        let mut marks = Vec::new();
+        while let Some(ev) = w.try_next().unwrap() {
+            marks.push((ev.rev().get() - start.get(), w.rev_has_more()));
+        }
+        assert_eq!(marks, [(1, true), (1, true), (1, false), (2, false)]);
+    }
+}

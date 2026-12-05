@@ -160,6 +160,47 @@ impl ResourceDef {
         k
     }
 
+    /// Pre-upgrade storage prefix whose unexpired entries remain readable on
+    /// `GET` / `LIST` after prefix unification (e.g. `events.k8s.io/v1`
+    /// persisted under `/registry/events.k8s.io/events/` before unifying onto
+    /// `/registry/events/`).
+    #[must_use]
+    pub const fn legacy_prefix(&self) -> Option<&'static str> {
+        match self.id {
+            ResourceId::Events | ResourceId::EventsV1 => Some("/registry/events.k8s.io/events/"),
+            _ => None,
+        }
+    }
+
+    /// Pre-upgrade storage key of one object, if this resource has a legacy
+    /// read prefix.
+    #[must_use]
+    pub fn legacy_key(&self, namespace: &str, name: &str) -> Option<String> {
+        let prefix = self.legacy_prefix()?;
+        let mut k = String::with_capacity(prefix.len() + namespace.len() + name.len() + 1);
+        k.push_str(prefix);
+        if self.namespaced {
+            k.push_str(namespace);
+            k.push('/');
+        }
+        k.push_str(name);
+        Some(k)
+    }
+
+    /// Pre-upgrade collection prefix (`namespace = ""` lists every namespace),
+    /// if this resource has a legacy read prefix.
+    #[must_use]
+    pub fn legacy_collection_prefix(&self, namespace: &str) -> Option<String> {
+        let prefix = self.legacy_prefix()?;
+        let mut k = String::with_capacity(prefix.len() + namespace.len() + 1);
+        k.push_str(prefix);
+        if self.namespaced && !namespace.is_empty() {
+            k.push_str(namespace);
+            k.push('/');
+        }
+        Some(k)
+    }
+
     /// Whether `label` is a supported field-selector label.
     #[must_use]
     pub fn supports_field(&self, label: &str) -> bool {
@@ -282,8 +323,10 @@ def!(ENDPOINTSLICES, EndpointSlices, "discovery.k8s.io", "v1", "endpointslices",
     prefix = "/registry/endpointslices/", sub = 0, gen = true, ret = false, cou = false, uu = true, ttl = 0,
     short = [], fields = []);
 def!(EVENTS_V1, EventsV1, "events.k8s.io", "v1", "events", "event", "Event", "EventList",
-    ns = true, prefix = "/registry/events.k8s.io/events/", sub = 0, gen = false, ret = false,
-    cou = true, uu = true, ttl = 3600, short = ["ev"], fields = []);
+    ns = true, prefix = "/registry/events/", sub = 0, gen = false, ret = false,
+    cou = true, uu = true, ttl = 3600, short = ["ev"], fields = ["regarding.kind",
+    "regarding.namespace", "regarding.name", "regarding.uid", "regarding.apiVersion",
+    "regarding.resourceVersion", "regarding.fieldPath", "reason", "reportingController", "type"]);
 
 // ---- rbac.authorization.k8s.io/v1 ------------------------------------------
 def!(ROLES, Roles, "rbac.authorization.k8s.io", "v1", "roles", "role", "Role", "RoleList",

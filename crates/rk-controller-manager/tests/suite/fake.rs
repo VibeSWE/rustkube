@@ -24,8 +24,8 @@ use std::time::Duration;
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition, PodIP,
-    Secret, Service, ServiceAccount,
+    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
+    PodIP, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
@@ -121,6 +121,7 @@ obj_impl!(Node, status);
 obj_impl!(Namespace, status);
 obj_impl!(Lease, spec);
 obj_impl!(ConfigMap,);
+obj_impl!(Event,);
 obj_impl!(Secret,);
 obj_impl!(ServiceAccount,);
 obj_impl!(EndpointSlice,);
@@ -455,6 +456,10 @@ pub(crate) struct FakeServer {
     hang_gets: Arc<Mutex<Vec<(String, String)>>>,
     /// GETs currently parked by [`Self::hang_get`].
     pub(crate) hung_gets: Arc<AtomicUsize>,
+    /// Kind keys whose CREATEs stay pending indefinitely.
+    hang_creates: Arc<Mutex<Vec<String>>>,
+    /// CREATEs parked by [`Self::hang_creates`].
+    pub(crate) hung_creates: Arc<AtomicUsize>,
     /// `(kind key, namespace)` of every collection DELETE served.
     collection_deletes: Arc<Mutex<Vec<CollectionDelete>>>,
     /// One-shot hook run when a collection DELETE (plain or fenced)
@@ -599,7 +604,7 @@ impl FakeServer {
             decode_generic,
             true,
         );
-        reg("", "events", decode_generic, true);
+        reg("", "events", decode_box::<Event>, true);
         let server = Self {
             state: Arc::new(Mutex::new(State {
                 rv: 1,
@@ -622,6 +627,8 @@ impl FakeServer {
             list_delays: Arc::default(),
             hang_gets: Arc::default(),
             hung_gets: Arc::default(),
+            hang_creates: Arc::default(),
+            hung_creates: Arc::default(),
             collection_deletes: Arc::default(),
             collection_delete_hook: Arc::default(),
             paused_gets: Arc::default(),
@@ -1082,6 +1089,11 @@ impl FakeServer {
 
     async fn park_create(&self, collection: &CollectionRef) {
         let key = Self::kind_key(&collection.gvr);
+        let hang = self.hang_creates.lock().unwrap().contains(&key);
+        if hang {
+            self.hung_creates.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
         let parked = {
             let mut p = self.paused_creates.lock().unwrap();
             p.iter()
@@ -1272,6 +1284,14 @@ impl FakeServer {
             .lock()
             .unwrap()
             .push((gvr_key(group, resource), name.to_owned()));
+    }
+
+    /// CREATEs of `group/resource` stay pending indefinitely (`std::future::pending()`).
+    pub(crate) fn hang_creates(&self, group: &str, resource: &str) {
+        self.hang_creates
+            .lock()
+            .unwrap()
+            .push(gvr_key(group, resource));
     }
 
     /// Stops serving the kind (e.g. its CRD was deleted): its objects are

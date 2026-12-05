@@ -640,6 +640,21 @@ pub trait WatchCursor: Send {
     /// fallen behind the compaction floor (`410 Gone`); the watcher must relist.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>>;
 
+    /// End-of-revision signal: `true` while the event most recently returned by
+    /// [`Self::poll_event`] is followed by at least one more event of the **same**
+    /// revision for this cursor (an atomic multi-key batch still being
+    /// delivered); `false` once that event completes its revision.
+    ///
+    /// Consumers that must act on whole revisions (coalescing a batch, or
+    /// resolving several keys of one logical object) buffer events until this
+    /// returns `false`, and must not report progress through a revision before
+    /// then. The default claims every event completes its revision; a cursor
+    /// that can split one revision across polls (any cursor over
+    /// [`KvStore::batch_txn`] history) must override it.
+    fn rev_has_more(&self) -> bool {
+        false
+    }
+
     /// Non-blocking pull: `Ok(None)` when caught up.
     fn try_next(&mut self) -> Result<Option<WatchEvent>, StoreError> {
         let mut cx = Context::from_waker(Waker::noop());
@@ -742,6 +757,45 @@ pub trait KvStore: Send + Sync + 'static {
     /// `sendInitialEvents=true` WatchList: synthetic `Added` for every live key at a
     /// consistent snapshot, one `Bookmark { initial_events_end: true }`, then live events.
     fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError>;
+
+    /// [`Self::subscribe`] over the union of `prefixes` as ONE revision-ordered
+    /// stream (same-revision events of every prefix arrive together).
+    ///
+    /// The default subscribes to the prefixes' [`longest_common_prefix`], so it may
+    /// also deliver keys under none of them: callers filter by key. An exact
+    /// implementation registers each prefix with the store and never delivers (nor
+    /// charges the watcher's bounded queue for) a key outside them.
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.subscribe(longest_common_prefix(prefixes), from_rev)
+    }
+
+    /// [`Self::watch_list`] over the union of `prefixes`: the initial snapshot
+    /// streams in ascending key order across all prefixes, then live events as in
+    /// [`Self::subscribe_prefixes`]. The default (common-prefix) implementation may
+    /// include keys under none of `prefixes`; callers filter by key.
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+        self.watch_list(longest_common_prefix(prefixes))
+    }
+}
+
+/// Longest byte prefix shared by every element of `prefixes` (empty for none).
+pub fn longest_common_prefix<'a>(prefixes: &[&'a [u8]]) -> &'a [u8] {
+    let Some((first, rest)) = prefixes.split_first() else {
+        return &[];
+    };
+    let n = rest.iter().fold(first.len(), |n, p| {
+        first
+            .iter()
+            .zip(p.iter())
+            .take(n)
+            .take_while(|(a, b)| a == b)
+            .count()
+    });
+    first.get(..n).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -764,6 +818,18 @@ mod tests {
             Err(RevisionError::BadWidth(3))
         );
         assert_eq!(r.to_string().len(), REVISION_DIGITS);
+    }
+
+    #[test]
+    fn longest_common_prefix_of_prefix_sets() {
+        let p: [&[u8]; 2] = [
+            b"/registry/events/ns/",
+            b"/registry/events.k8s.io/events/ns/",
+        ];
+        assert_eq!(longest_common_prefix(&p), b"/registry/events");
+        assert_eq!(longest_common_prefix(&[b"/a/b/".as_slice()]), b"/a/b/");
+        assert_eq!(longest_common_prefix(&[b"/a/".as_slice(), b"/a/b"]), b"/a/");
+        assert_eq!(longest_common_prefix(&[]), b"");
     }
 
     #[test]

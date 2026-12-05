@@ -1654,6 +1654,7 @@ dependencies = [
  "rk-authz",
  "rk-authz-eval",
  "rk-client-api",
+ "rk-controller-manager",
  "rk-dst",
  "rk-kubelet-streaming",
  "rk-meta-soa",

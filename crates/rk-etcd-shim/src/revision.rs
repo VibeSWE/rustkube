@@ -173,6 +173,10 @@ impl<W: WatchCursor> WatchCursor for EtcdWatch<W> {
         })
     }
 
+    fn rev_has_more(&self) -> bool {
+        self.0.rev_has_more()
+    }
+
     fn try_next_batch(
         &mut self,
         out: &mut Vec<WatchEvent>,
@@ -274,6 +278,24 @@ impl<S: KvStore> KvStore for EtcdRevisions<S> {
     fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
         self.inner
             .watch_list(prefix)
+            .map(EtcdWatch)
+            .map_err(error_to_etcd)
+    }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .subscribe_prefixes(prefixes, to_store(from_rev))
+            .map(EtcdWatch)
+            .map_err(error_to_etcd)
+    }
+
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .watch_list_prefixes(prefixes)
             .map(EtcdWatch)
             .map_err(error_to_etcd)
     }

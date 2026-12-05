@@ -252,6 +252,19 @@ pub trait ApiKind:
         list: Option<&ListMeta>,
         opts: &TableOptions,
     ) -> Result<Table, WireError>;
+
+    /// Encodes `self` into the storage protobuf representation (defaults to
+    /// `self`'s own protobuf envelope; cohabiting versions like
+    /// `events.k8s.io/v1` `Event` convert to the storage version `core/v1`).
+    fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        rk_wire::encode_protobuf(self, out)
+    }
+
+    /// Decodes a stored protobuf entry into `Self` (defaults to `Self`'s own
+    /// protobuf envelope; cohabiting versions convert from the storage version).
+    fn decode_from_storage(raw: &[u8], opts: &rk_wire::DecodeOptions) -> Result<Self, WireError> {
+        rk_wire::decode_protobuf(raw, opts)
+    }
 }
 
 /// `ValidateObjectMeta` with the DNS-subdomain name rule.
@@ -934,10 +947,34 @@ api_kind!(Event, rk_api_core::EventList, EVENTS {
             "involvedObject.fieldPath" => io.field_path.as_str(),
             "reason" => self.reason.as_str(),
             "reportingComponent" => self.reporting_component.as_str(),
-            "source" => self.source.component.as_str(),
+            // Upstream `pkg/registry/core/event/strategy.go:115` (`ToSelectableFields`):
+            // when legacy `source.component` is empty, fall back to `reportingComponent`
+            // (populated from `events.k8s.io/v1`'s `reportingController`).
+            "source" => {
+                if self.source.component.is_empty() {
+                    self.reporting_component.as_str()
+                } else {
+                    self.source.component.as_str()
+                }
+            }
             "type" => self.type_.as_str(),
             _ => return None,
         }))
+    }
+
+    fn decode_from_storage(
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+    ) -> Result<Self, WireError> {
+        match rk_wire::decode_protobuf::<Self>(raw, opts) {
+            Ok(mut core) => {
+                translate_event_managed_fields(&mut core.metadata.managed_fields, true);
+                Ok(core)
+            }
+            Err(primary_err) => rk_wire::decode_protobuf::<EventV1>(raw, opts)
+                .map(|v1| event_v1_to_core(&v1))
+                .map_err(|_fallback_err| primary_err),
+        }
     }
 });
 
@@ -1253,12 +1290,254 @@ api_kind!(EndpointSlice, rk_api_discovery::EndpointSliceList, ENDPOINTSLICES {
     }
 });
 
+/// Equivalent top-level field names between `events.k8s.io/v1` and `core/v1`.
+const EVENT_MANAGED_FIELD_PAIRS: &[(&str, &str)] = &[
+    ("note", "message"),
+    ("regarding", "involvedObject"),
+    ("deprecatedSource", "source"),
+    ("deprecatedFirstTimestamp", "firstTimestamp"),
+    ("deprecatedLastTimestamp", "lastTimestamp"),
+    ("deprecatedCount", "count"),
+    ("reportingController", "reportingComponent"),
+];
+
+fn translate_event_field_name(name: &str, to_core: bool) -> Option<&'static str> {
+    EVENT_MANAGED_FIELD_PAIRS.iter().find_map(|&(ev1, core)| {
+        if to_core && name == ev1 {
+            Some(core)
+        } else if !to_core && name == core {
+            Some(ev1)
+        } else {
+            None
+        }
+    })
+}
+
+/// Unions two `FieldsV1` trees with SMD set semantics
+/// ([`rk_ssa::smd::FieldSet::union`]): a parent owned as a member (`{}`) and
+/// a child of it (`{"f:a":{}}`) merge to the canonical `{".":{},"f:a":{}}`,
+/// never dropping the parent ownership. `None` when either side is malformed.
+fn union_fields_v1(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    let a = rk_ssa::smd::FieldSet::from_fields_v1(a).ok()?;
+    let b = rk_ssa::smd::FieldSet::from_fields_v1(b).ok()?;
+    Some(a.union(&b).to_fields_v1())
+}
+
+/// Renames the top-level Event fields of one `FieldsV1` tree between the two
+/// schemas. Two source fields mapping onto one target (e.g. both `f:note`
+/// and `f:message`) are unioned with SMD set semantics. `None` when the tree
+/// is malformed or nothing needed renaming (the raw bytes are kept as-is).
+fn translate_fields_v1(raw: &[u8], to_core: bool) -> Option<Vec<u8>> {
+    use rk_ssa::smd::{FieldSet, PathElement};
+    let set = FieldSet::from_fields_v1(raw).ok()?;
+    let mut renamed = false;
+    let mut out = FieldSet::new();
+    for path in set.paths() {
+        let mut elems = path.0;
+        if let Some(PathElement::Field(name)) = elems.first_mut() {
+            if let Some(mapped) = translate_event_field_name(name, to_core) {
+                mapped.clone_into(name);
+                renamed = true;
+            }
+        }
+        out.insert(&elems);
+    }
+    renamed.then(|| out.to_fields_v1())
+}
+
+/// Manager identity of one `managedFields` entry, matching `rk-ssa`:
+/// `(manager, operation, api_version, subresource)` with `api_version`
+/// ignored for `Apply`.
+type ManagerIdentity = (String, String, String, String);
+
+fn manager_identity(e: &rk_api_meta::ManagedFieldsEntry) -> ManagerIdentity {
+    let api_version = if e.operation == "Apply" {
+        String::new()
+    } else {
+        e.api_version.clone()
+    };
+    (
+        e.manager.clone(),
+        e.operation.clone(),
+        api_version,
+        e.subresource.clone(),
+    )
+}
+
+/// Translates `metadata.managedFields` entries between `events.k8s.io/v1` and
+/// `core/v1` schemas so SSA conflict detection and ownership transfer see the
+/// exact same field paths across both cohabiting versions.
+///
+/// Whenever translation causes two entries to share the same manager identity
+/// ([`manager_identity`]), their `fields_v1` sets are unioned with SMD set
+/// semantics ([`union_fields_v1`]) into the first entry's slot, keeping the
+/// latest `time`. Deduplication is one `O(1)` hash lookup per entry
+/// (`O(M)` overall) and preserves the original output order.
+fn translate_event_managed_fields(
+    entries: &mut Vec<rk_api_meta::ManagedFieldsEntry>,
+    to_core: bool,
+) {
+    let (from_ver, to_ver) = if to_core {
+        ("events.k8s.io/v1", "v1")
+    } else {
+        ("v1", "events.k8s.io/v1")
+    };
+    for entry in entries.iter_mut() {
+        if entry.api_version != from_ver {
+            continue;
+        }
+        entry.api_version = to_ver.to_owned();
+        if let Some(fv1) = entry.fields_v1.as_mut().filter(|f| !f.is_zero()) {
+            if let Some(translated) = translate_fields_v1(fv1.raw(), to_core) {
+                *fv1 = rk_api_meta::FieldsV1::new(translated);
+            }
+        }
+    }
+    if entries.len() < 2 {
+        return;
+    }
+    let mut index: std::collections::HashMap<ManagerIdentity, usize> =
+        std::collections::HashMap::with_capacity(entries.len());
+    let mut merged: Vec<rk_api_meta::ManagedFieldsEntry> = Vec::with_capacity(entries.len());
+    for entry in core::mem::take(entries) {
+        let slot = match index.entry(manager_identity(&entry)) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(merged.len());
+                merged.push(entry);
+                continue;
+            }
+            std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+        };
+        let Some(existing) = merged.get_mut(slot) else {
+            continue;
+        };
+        existing.time = match (existing.time, entry.time) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if existing.fields_type.is_empty() && !entry.fields_type.is_empty() {
+            existing.fields_type = entry.fields_type;
+        }
+        if entry.operation == "Apply" && entry.api_version == to_ver {
+            existing.api_version = entry.api_version;
+        }
+        match (
+            existing.fields_v1.as_ref().filter(|f| !f.is_zero()),
+            entry.fields_v1.as_ref().filter(|f| !f.is_zero()),
+        ) {
+            (Some(a), Some(b)) => {
+                if let Some(unioned) = union_fields_v1(a.raw(), b.raw()) {
+                    existing.fields_v1 = Some(rk_api_meta::FieldsV1::new(unioned));
+                }
+            }
+            (None, Some(_)) => {
+                existing.fields_v1 = entry.fields_v1;
+            }
+            _ => {}
+        }
+    }
+    *entries = merged;
+}
+
+/// Converts `events.k8s.io/v1` `Event` into the storage version (`core/v1` `Event`).
+fn event_v1_to_core(v1: &EventV1) -> Event {
+    let mut metadata = v1.metadata.clone();
+    translate_event_managed_fields(&mut metadata.managed_fields, true);
+    Event {
+        type_meta: TypeMeta::new("v1", "Event"),
+        metadata,
+        involved_object: v1.regarding.clone(),
+        reason: v1.reason.clone(),
+        message: v1.note.clone(),
+        source: v1.deprecated_source.clone(),
+        first_timestamp: v1.deprecated_first_timestamp,
+        last_timestamp: v1.deprecated_last_timestamp,
+        count: v1.deprecated_count,
+        type_: v1.type_.clone(),
+        event_time: v1.event_time,
+        series: v1.series.as_deref().map(|s| {
+            Box::new(rk_api_core::EventSeries {
+                count: s.count,
+                last_observed_time: s.last_observed_time,
+            })
+        }),
+        action: v1.action.clone(),
+        related: v1.related.clone(),
+        reporting_component: v1.reporting_controller.clone(),
+        reporting_instance: v1.reporting_instance.clone(),
+    }
+}
+
+/// Converts the storage version (`core/v1` `Event`) into `events.k8s.io/v1` `Event`.
+fn core_to_event_v1(mut core: Event) -> EventV1 {
+    translate_event_managed_fields(&mut core.metadata.managed_fields, false);
+    EventV1 {
+        type_meta: TypeMeta::new("events.k8s.io/v1", "Event"),
+        metadata: core.metadata,
+        event_time: core.event_time,
+        series: core.series.map(|s| {
+            Box::new(rk_api_events::EventSeries {
+                count: s.count,
+                last_observed_time: s.last_observed_time,
+            })
+        }),
+        reporting_controller: core.reporting_component,
+        reporting_instance: core.reporting_instance,
+        action: core.action,
+        reason: core.reason,
+        regarding: core.involved_object,
+        related: core.related,
+        note: core.message,
+        type_: core.type_,
+        deprecated_source: core.source,
+        deprecated_first_timestamp: core.first_timestamp,
+        deprecated_last_timestamp: core.last_timestamp,
+        deprecated_count: core.count,
+    }
+}
+
 api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
     validators!(
         rk_api_events::validation::validate_event,
         rk_api_events::validation::validate_event_update
     );
 
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        let reg = &self.regarding;
+        Some(Cow::Borrowed(match label {
+            "regarding.kind" => reg.kind.as_str(),
+            "regarding.namespace" => reg.namespace.as_str(),
+            "regarding.name" => reg.name.as_str(),
+            "regarding.uid" => reg.uid.as_str(),
+            "regarding.apiVersion" => reg.api_version.as_str(),
+            "regarding.resourceVersion" => reg.resource_version.as_str(),
+            "regarding.fieldPath" => reg.field_path.as_str(),
+            "reason" => self.reason.as_str(),
+            "reportingController" => self.reporting_controller.as_str(),
+            "type" => self.type_.as_str(),
+            _ => return None,
+        }))
+    }
+
+    fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let core = event_v1_to_core(self);
+        rk_wire::encode_protobuf(&core, out)
+    }
+
+    fn decode_from_storage(
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+    ) -> Result<Self, WireError> {
+        match rk_wire::decode_protobuf::<Event>(raw, opts) {
+            Ok(core) => Ok(core_to_event_v1(core)),
+            Err(primary_err) => rk_wire::decode_protobuf::<Self>(raw, opts)
+                .map(|mut v1| {
+                    translate_event_managed_fields(&mut v1.metadata.managed_fields, false);
+                    v1
+                })
+                .map_err(|_fallback_err| primary_err),
+        }
+    }
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -1540,5 +1819,157 @@ mod tests {
             Some("false")
         );
         assert!(field_value(&p, "spec.nope").is_none());
+    }
+
+    fn mf_entry(
+        manager: &str,
+        operation: &str,
+        api_version: &str,
+        secs: i64,
+        fields: &str,
+    ) -> rk_api_meta::ManagedFieldsEntry {
+        rk_api_meta::ManagedFieldsEntry {
+            manager: manager.to_owned(),
+            operation: operation.to_owned(),
+            api_version: api_version.to_owned(),
+            time: Some(rk_api_meta::Time::from_unix_seconds(secs)),
+            fields_type: "FieldsV1".to_owned(),
+            fields_v1: Some(rk_api_meta::FieldsV1::new(fields.as_bytes().to_vec())),
+            subresource: String::new(),
+        }
+    }
+
+    fn fields_json(e: &rk_api_meta::ManagedFieldsEntry) -> serde_json::Value {
+        let raw = e
+            .fields_v1
+            .as_ref()
+            .map(|f| f.raw().to_vec())
+            .unwrap_or_default();
+        serde_json::from_slice(&raw).unwrap_or_default()
+    }
+
+    /// R3 P1-1: a parent owned as a member (`f:labels: {}`) unioned with a
+    /// child of it (`f:labels: {"f:a": {}}`) keeps the parent ownership.
+    #[test]
+    fn event_managed_fields_union_keeps_parent_and_child_ownership() {
+        for (first, second) in [("events.k8s.io/v1", "v1"), ("v1", "events.k8s.io/v1")] {
+            let parent = r#"{"f:metadata":{"f:labels":{}},"f:note":{}}"#;
+            let child = r#"{"f:metadata":{"f:labels":{"f:a":{}}},"f:reason":{}}"#;
+            let fields = |v: &str, f: &str| {
+                if v == "v1" {
+                    f.replace("f:note", "f:message")
+                } else {
+                    f.to_owned()
+                }
+            };
+            let mut entries = vec![
+                mf_entry("mgr", "Update", first, 10, &fields(first, parent)),
+                mf_entry("mgr", "Update", second, 20, &fields(second, child)),
+            ];
+            translate_event_managed_fields(&mut entries, true);
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let got = entries.first().map(fields_json).unwrap_or_default();
+            assert_eq!(
+                got,
+                serde_json::json!({
+                    "f:message": {},
+                    "f:metadata": {"f:labels": {".": {}, "f:a": {}}},
+                    "f:reason": {}
+                }),
+                "{first} + {second}"
+            );
+            assert_eq!(
+                entries.first().and_then(|e| e.time),
+                Some(rk_api_meta::Time::from_unix_seconds(20))
+            );
+            // Round-trip back to events.k8s.io/v1 keeps the same set.
+            translate_event_managed_fields(&mut entries, false);
+            let back = entries.first().map(fields_json).unwrap_or_default();
+            assert_eq!(
+                back,
+                serde_json::json!({
+                    "f:note": {},
+                    "f:metadata": {"f:labels": {".": {}, "f:a": {}}},
+                    "f:reason": {}
+                })
+            );
+        }
+
+        // Two source fields renamed onto one target inside ONE entry
+        // (`f:regarding` owned whole, `f:involvedObject.name` owned) union too.
+        let mut one = vec![mf_entry(
+            "mgr",
+            "Update",
+            "events.k8s.io/v1",
+            1,
+            r#"{"f:involvedObject":{"f:name":{}},"f:regarding":{}}"#,
+        )];
+        translate_event_managed_fields(&mut one, true);
+        assert_eq!(
+            one.first().map(fields_json).unwrap_or_default(),
+            serde_json::json!({"f:involvedObject": {".": {}, "f:name": {}}})
+        );
+    }
+
+    /// R3 P1-6: deduplication is one hash lookup per entry and keeps the
+    /// first-seen output order across many distinct managers.
+    #[test]
+    fn event_managed_fields_dedup_is_linear_and_order_preserving() {
+        const MANAGERS: usize = 2_000;
+        let mut entries = Vec::with_capacity(MANAGERS * 2);
+        for i in 0..MANAGERS {
+            entries.push(mf_entry(
+                &format!("mgr-{i:05}"),
+                "Update",
+                "v1",
+                1,
+                r#"{"f:reason":{}}"#,
+            ));
+        }
+        // Every manager also has an events.k8s.io/v1 twin that collides
+        // after translation, interleaved in reverse order.
+        for i in (0..MANAGERS).rev() {
+            entries.push(mf_entry(
+                &format!("mgr-{i:05}"),
+                "Update",
+                "events.k8s.io/v1",
+                2,
+                r#"{"f:note":{}}"#,
+            ));
+        }
+        // An Apply entry merges regardless of apiVersion.
+        entries.push(mf_entry("mgr-00007", "Apply", "v1", 3, r#"{"f:type":{}}"#));
+        entries.push(mf_entry(
+            "mgr-00007",
+            "Apply",
+            "events.k8s.io/v1",
+            4,
+            r#"{"f:action":{}}"#,
+        ));
+
+        let started = std::time::Instant::now();
+        translate_event_managed_fields(&mut entries, true);
+        let elapsed = started.elapsed();
+
+        assert_eq!(entries.len(), MANAGERS + 1);
+        for (i, e) in entries.iter().take(MANAGERS).enumerate() {
+            assert_eq!(e.manager, format!("mgr-{i:05}"), "order at {i}");
+            assert_eq!(e.operation, "Update");
+            assert_eq!(e.api_version, "v1");
+            assert_eq!(e.time, Some(rk_api_meta::Time::from_unix_seconds(2)));
+            assert_eq!(
+                fields_json(e),
+                serde_json::json!({"f:message": {}, "f:reason": {}})
+            );
+        }
+        let apply = entries.last().map(fields_json).unwrap_or_default();
+        assert_eq!(apply, serde_json::json!({"f:action": {}, "f:type": {}}));
+        // A quadratic scan over 4k entries is ~8M identity comparisons
+        // (plus re-encodes); the linear pass is a few milliseconds even in
+        // debug builds. Generous bound to stay deterministic on loaded CI.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "dedup took {elapsed:?}"
+        );
     }
 }

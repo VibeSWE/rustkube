@@ -61,6 +61,9 @@ rk-dst.workspace = true
 # Real kubelet `:10250` mTLS server for the `node_proxy` end-to-end suite (Tier 2
 # dev-only edge; never linked into the shipped apiserver).
 rk-kubelet-streaming.workspace = true
+# Live controller-manager for `client_go_harness --enable-controllers` (Tier 2
+# dev-only edge; never linked into the shipped apiserver).
+rk-controller-manager.workspace = true
 rustix = { workspace = true, features = ["fs", "pipe", "pty", "termios"] }
 tempfile = "3.27"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }

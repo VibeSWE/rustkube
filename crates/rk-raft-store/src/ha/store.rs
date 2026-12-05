@@ -769,6 +769,23 @@ impl KvStore for HaRaftStore {
         self.shared.fence()?;
         KvStore::watch_list(&self.shared.mvcc(), prefix)
     }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.shared.fence()?;
+        KvStore::subscribe_prefixes(&self.shared.mvcc(), prefixes, from_rev)
+    }
+
+    fn watch_list_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.shared.fence()?;
+        KvStore::watch_list_prefixes(&self.shared.mvcc(), prefixes)
+    }
 }
 
 // ---------------------------------------------------------------------- threads

@@ -51,14 +51,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_apps::{Deployment, ReplicaSet};
-use rk_api_core::{ConfigMap, Namespace, Node, Pod, Secret, Service, ServiceAccount};
+use rk_api_core::{ConfigMap, Event, Namespace, Node, Pod, Secret, Service, ServiceAccount};
 use rk_api_discovery::EndpointSlice;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
-use rk_client_api::{GroupVersionResource, Identity, RequestContext, ResourceObject, RkClient};
+use rk_client_api::{
+    CreateOptions, GroupVersionResource, Identity, RequestContext, ResourceObject, RkClient,
+};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
     DEFAULT_EXPECTATIONS_TIMEOUT, DryRunWriteSink, LeaderElectionConfig, LeaseElector, LeaseTerm,
-    LiveWriteSink, Reconciler, RecordedWrite, RuntimeClock,
+    LiveWriteSink, Reconciler, RecordedWrite, RuntimeClock, WriteSink,
 };
 use rk_informer::{
     FactoryHandle, SharedIndexInformer, SharedInformerFactory, ShutdownController, ShutdownSignal,
@@ -82,7 +84,7 @@ use crate::storage::{
     DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
     PvcObj, PvcProtectionController,
 };
-use crate::util::ControllerContext;
+use crate::util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
 
 /// Controllers the manager can run (upstream `--controllers` names).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -738,6 +740,7 @@ where
         &self,
         inf: &Informers,
         sink: &ManagerWriteSink<C, F>,
+        event_recorder: EventRecorder,
         gc_wiring: &mut Option<GcWiring>,
     ) -> Result<Vec<Entry>, ControllerError> {
         let cfg = &self.config;
@@ -746,7 +749,8 @@ where
             sink.clone(),
             cfg.request.clone(),
             cfg.clock.clone(),
-        );
+        )
+        .with_event_recorder(event_recorder);
         let w = cfg.workers;
         let mut out = Vec::new();
         for name in ControllerName::ALL
@@ -859,10 +863,18 @@ where
         let slot = TermSlot::default();
         let dry_run = DryRunWriteSink::new();
         let sink = self.build_sink(&slot, &dry_run);
+        let (event_recorder_tx, event_recorder_rx) =
+            EventRecorder::channel(DEFAULT_EVENT_QUEUE_CAPACITY);
         let mut gc_wiring = None;
-        let entries = self.build_controllers(&inf, &sink, &mut gc_wiring)?;
+        let entries = self.build_controllers(&inf, &sink, event_recorder_tx, &mut gc_wiring)?;
         let informers = factory.start()?;
         let global = ShutdownController::new();
+        let event_recorder = Some(tokio::spawn(run_event_recorder(
+            sink.clone(),
+            self.config.request.clone(),
+            event_recorder_rx,
+            global.signal(),
+        )));
         let mut gc_gate = None;
         let gc_monitors = gc_wiring.as_ref().map(|w| {
             // Raise the gate for every monitored kind BEFORE any controller
@@ -946,10 +958,39 @@ where
             gc_state,
             gc_monitors,
             gc_gate,
+            event_recorder,
             slot,
             elector: elector.map(|e| e as Arc<dyn LeaderView>),
             registry: self.config.registry.clone(),
         })
+    }
+}
+
+/// Drains the bounded asynchronous Event queue into `sink` until `stop` fires
+/// or every sender is dropped. Cancels any in-flight Event write promptly when
+/// `stop` fires so a slow or hanging Event sink never stalls manager shutdown.
+async fn run_event_recorder<S: WriteSink>(
+    sink: S,
+    request: RequestContext,
+    mut rx: tokio::sync::mpsc::Receiver<Kube<Event>>,
+    mut stop: ShutdownSignal,
+) {
+    let opts = CreateOptions::default();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            maybe_ev = rx.recv() => {
+                let Some(ev) = maybe_ev else { return; };
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    res = sink.create_typed(&request, &ev, &opts) => {
+                        drop(res);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1166,6 +1207,8 @@ pub struct ManagerHandle {
     /// Owns the collector's registry hook; dropped on shutdown (or with the
     /// handle) so the shared registry releases this manager's graph.
     gc_gate: Option<RegisterHookGuard>,
+    /// Background task draining the bounded controller Event queue.
+    event_recorder: Option<JoinHandle<()>>,
     slot: TermSlot,
     elector: Option<Arc<dyn LeaderView>>,
     registry: ResourceRegistry,
@@ -1300,6 +1343,15 @@ impl ManagerHandle {
                     .informer_errors
                     .push(ControllerError::cancelled(format!(
                         "gc monitors failed: {e}"
+                    )));
+            }
+        }
+        if let Some(rec) = self.event_recorder.take() {
+            if let Err(e) = rec.await {
+                report
+                    .informer_errors
+                    .push(ControllerError::cancelled(format!(
+                        "event recorder failed: {e}"
                     )));
             }
         }

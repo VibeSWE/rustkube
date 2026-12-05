@@ -40,7 +40,7 @@ use self::util::{
 use crate::resource::Kube;
 use crate::util::{
     ClaimDecision, ControllerContext, classify_claim, client_err, compute_hash, controller_ref,
-    is_already_exists, is_conflict, is_not_found, new_controller_ref, selector_matches,
+    is_already_exists, is_conflict, is_not_found, new_controller_ref, object_ref, selector_matches,
     time_add_secs,
 };
 
@@ -463,6 +463,19 @@ where
                 return Err(e);
             }
         };
+        if !already_exists && rs_spec_replicas(&created) > 0 {
+            self.ctx.emit_event(
+                "deployment-controller",
+                object_ref(&d.0),
+                "Normal",
+                "ScalingReplicaSet",
+                format!(
+                    "Scaled up replica set {} from 0 to {}",
+                    created.metadata.name,
+                    rs_spec_replicas(&created)
+                ),
+            );
+        }
         self.set_deployment_revision(d, &new_revision.to_string())
             .await?;
         if !already_exists && progress_deadline(d).is_some() {
@@ -508,7 +521,8 @@ where
     ) -> Result<(bool, RsObj), ControllerError> {
         let desired = d_replicas(d);
         let max = desired.saturating_add(max_surge(d));
-        let size_needs = rs_spec_replicas(rs) != new_scale;
+        let old_scale = rs_spec_replicas(rs);
+        let size_needs = old_scale != new_scale;
         if !size_needs && !replicas_annotations_need_update(rs, desired, max) {
             return Ok((false, rs.clone()));
         }
@@ -516,6 +530,19 @@ where
         copy.spec.replicas = Some(new_scale);
         set_replicas_annotations(&mut copy, desired, max);
         let updated = self.update_rs(&copy).await?;
+        if size_needs {
+            let dir = if new_scale > old_scale { "up" } else { "down" };
+            self.ctx.emit_event(
+                "deployment-controller",
+                object_ref(&d.0),
+                "Normal",
+                "ScalingReplicaSet",
+                format!(
+                    "Scaled {dir} replica set {} from {old_scale} to {new_scale}",
+                    updated.metadata.name
+                ),
+            );
+        }
         Ok((size_needs, updated))
     }
 

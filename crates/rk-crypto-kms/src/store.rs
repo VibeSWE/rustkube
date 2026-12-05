@@ -844,6 +844,26 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
     fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
         self.watch_list_typed(prefix)
     }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        Ok(EncryptedWatch {
+            inner: self.inner.subscribe_prefixes(prefixes, from_rev)?,
+            cell: Arc::clone(&self.cell),
+            pending: None,
+        })
+    }
+
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+        Ok(EncryptedWatch {
+            inner: self.inner.watch_list_prefixes(prefixes)?,
+            cell: Arc::clone(&self.cell),
+            pending: None,
+        })
+    }
 }
 
 /// A watch cursor decrypting `entry` and `prev` of every event.
@@ -924,6 +944,12 @@ impl<W: WatchCursor> WatchCursor for EncryptedWatch<W> {
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         self.poll_event_typed(cx)
             .map_err(EncStoreError::into_store_error)
+    }
+
+    /// The inner cursor's last event is the one delivered (a retried event is
+    /// re-delivered unchanged), so its end-of-revision signal applies as is.
+    fn rev_has_more(&self) -> bool {
+        self.inner.rev_has_more()
     }
 }
 

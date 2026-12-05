@@ -29,6 +29,7 @@
 //! `metadata.resourceVersion` (the store's `mod_revision` is authoritative).
 
 use core::sync::atomic::{AtomicU8, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::SystemTime;
 
@@ -40,8 +41,8 @@ use rk_api_meta::validation::{ErrorList, FieldPath};
 use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
 use rk_client_api::Identity;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnOutcome,
-    TxnRequest, TxnReturnFlags, WriteOp,
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListPage, Revision, StoreError,
+    TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
 };
 use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 
@@ -278,6 +279,9 @@ pub(crate) enum TokenReviewer {
 
 /// The typed REST request pipeline over a [`KvStore`].
 pub struct ApiPipeline<S: KvStore> {
+    /// Shared so long-lived watches can issue owned, revision-pinned point
+    /// reads (Event primary/legacy companion lookups) without borrowing the
+    /// pipeline.
     pub(crate) store: Arc<S>,
     pub(crate) cfg: PipelineConfig,
     pub(crate) clock: Box<dyn Clock>,
@@ -374,7 +378,7 @@ pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
     let rv = core::mem::take(&mut obj.meta_mut().resource_version);
     obj.stamp_type_meta();
     let mut out = Vec::with_capacity(512);
-    let r = rk_wire::encode_protobuf(obj, &mut out);
+    let r = obj.encode_for_storage(&mut out);
     obj.meta_mut().resource_version = rv;
     r.map_err(|e| ApiError::internal(format!("encode {}: {e}", K::DEF.resource)))?;
     Ok(Bytes::from(out))
@@ -383,7 +387,7 @@ pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
 /// Decodes a stored entry, re-applies scheme defaults and stamps
 /// `resourceVersion = mod_revision`.
 pub(crate) fn decode_stored<K: ApiKind>(entry: &KvEntry) -> ApiResult<K> {
-    let mut obj: K = rk_wire::decode_protobuf(&entry.value, &storage_decode_options())
+    let mut obj = K::decode_from_storage(&entry.value, &storage_decode_options())
         .map_err(|e| ApiError::internal(format!("decode {}: {e}", K::DEF.resource)))?;
     obj.apply_defaults();
     obj.normalize_stored();
@@ -750,13 +754,43 @@ impl<S: KvStore> ApiPipeline<S> {
         self.store.get(key.as_bytes(), None).await.map(|(e, _)| e)
     }
 
+    /// Fetches the stored entry for `K` at `(ns, name)` along with the storage
+    /// key where it resides, falling back to `K::DEF.legacy_key` (e.g.
+    /// `/registry/events.k8s.io/events/`) at the exact revision returned by the
+    /// primary miss so a concurrent atomic migration never causes a false `404`.
+    pub(crate) async fn fetch_entry<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<(String, KvEntry)>, StoreError> {
+        let key = K::DEF.key(ns, name);
+        let legacy = K::DEF.legacy_key(ns, name);
+        for attempt in 0..MAX_RETRIES {
+            let (entry, at_rev) = self.store.get(key.as_bytes(), None).await?;
+            if let Some(entry) = entry {
+                return Ok(Some((key, entry)));
+            }
+            let Some(legacy_key) = legacy.as_deref() else {
+                return Ok(None);
+            };
+            let at = (at_rev.get() > 0).then_some(at_rev);
+            match self.store.get(legacy_key.as_bytes(), at).await {
+                Ok((Some(entry), _)) => return Ok(Some((legacy_key.to_owned(), entry))),
+                Ok((None, _)) => return Ok(None),
+                Err(StoreError::Compacted { .. }) if attempt + 1 < MAX_RETRIES => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn fetch_obj<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
     ) -> ApiResult<(KvEntry, K)> {
-        let entry = self
-            .fetch(&K::DEF.key(ns, name))
+        let (_, entry) = self
+            .fetch_entry::<K>(ns, name)
             .await
             .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
             .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
@@ -767,11 +801,11 @@ impl<S: KvStore> ApiPipeline<S> {
     /// The stored object, `None` when absent (other storage errors propagate).
     pub async fn lookup<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Option<K>> {
         match self
-            .fetch(&K::DEF.key(ns, name))
+            .fetch_entry::<K>(ns, name)
             .await
             .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
         {
-            Some(e) => decode_stored::<K>(&e).map(Some),
+            Some((_, e)) => decode_stored::<K>(&e).map(Some),
             None => Ok(None),
         }
     }
@@ -809,8 +843,17 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         at: Option<Revision>,
     ) -> Result<(ApiResult<Vec<K>>, Revision), StoreError> {
-        let (entries, rev) = self.list_entries(&K::DEF.collection_prefix(ns), at).await?;
-        Ok((entries.iter().map(decode_stored::<K>).collect(), rev))
+        let prefix = K::DEF.collection_prefix(ns);
+        let (entries, rev) = self.list_entries(&prefix, at).await?;
+        let Some(legacy_prefix) = K::DEF.legacy_collection_prefix(ns) else {
+            return Ok((entries.iter().map(decode_stored::<K>).collect(), rev));
+        };
+        let (legacy_entries, _) = self.list_entries(&legacy_prefix, Some(rev)).await?;
+        if legacy_entries.is_empty() {
+            return Ok((entries.iter().map(decode_stored::<K>).collect(), rev));
+        }
+        let merged = merge_primary_and_legacy(&prefix, entries, &legacy_prefix, legacy_entries);
+        Ok((merged.values().map(decode_stored::<K>).collect(), rev))
     }
 
     /// Every stored object of `K` under `ns` (`""` = all namespaces) at
@@ -1102,11 +1145,13 @@ impl<S: KvStore> ApiPipeline<S> {
         dry_run: bool,
         plan: &SvcPlan,
     ) -> ApiResult<Option<K>> {
-        let key = K::DEF.key(&obj.meta().namespace, &obj.meta().name);
+        let ns = obj.meta().namespace.clone();
+        let key = K::DEF.key(&ns, &obj.meta().name);
         let name = obj.meta().name.clone();
+        let legacy = K::DEF.legacy_key(&ns, &name);
         if dry_run {
             if self
-                .fetch(&key)
+                .fetch_entry::<K>(&ns, &name)
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), &name, &e))?
                 .is_some()
@@ -1119,8 +1164,18 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let value = encode_stored(obj)?;
         let expect = ExpectRev::Absent;
+        let mut side = plan.ops.clone();
+        if let Some(legacy_key) = legacy {
+            // Atomically fence the legacy key as absent (deleting an absent key
+            // is a store no-op, while an existing legacy key triggers Conflict).
+            side.push(BatchOp {
+                key: Bytes::copy_from_slice(legacy_key.as_bytes()),
+                op: WriteOp::Delete,
+                expect: ExpectRev::Absent,
+            });
+        }
         match self
-            .write_with::<K>(&name, &key, expect, put_value::<K>(value), &plan.ops)
+            .write_with::<K>(&name, &key, expect, put_value::<K>(value), &side)
             .await?
         {
             Some(rev) => {
@@ -1192,11 +1247,11 @@ impl<S: KvStore> ApiPipeline<S> {
         let key = K::DEF.key(ns, name);
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
-            let entry = self
-                .fetch(&key)
+            let found = self
+                .fetch_entry::<K>(ns, name)
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
-            let Some(entry) = entry else {
+            let Some((entry_key, entry)) = found else {
                 if mode == UpdateMode::Main && K::DEF.create_on_update && want.is_none() {
                     // `rest.Update` create-on-update: the caller must also
                     // be authorized to `create` this object.
@@ -1266,7 +1321,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 Err(e) => return Err(e),
             };
             match self
-                .commit_update(name, &key, &entry, &old, &mut new, w, &plan)
+                .commit_update(ns, name, &key, &entry_key, &entry, &old, &mut new, w, &plan)
                 .await?
             {
                 Commit::Done(out) => return Ok((out, false)),
@@ -1382,10 +1437,12 @@ impl<S: KvStore> ApiPipeline<S> {
     /// deleting object went away), together with the Service reservation
     /// ops of `plan` in one atomic batch.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn commit_update<K: ApiKind>(
+    async fn commit_update<K: ApiKind>(
         &self,
+        ns: &str,
         name: &str,
         key: &str,
+        entry_key: &str,
         entry: &KvEntry,
         old: &K,
         new: &mut K,
@@ -1394,13 +1451,15 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Commit<K>> {
         let expect = ExpectRev::Exact(entry.mod_rev);
         if should_delete_during_update(new, old) {
-            if !w.dry_run
-                && self
-                    .write_with::<K>(name, key, expect, WriteOp::Delete, &plan.ops)
+            if !w.dry_run {
+                let side = delete_side_ops::<K>(ns, name, entry_key, &plan.ops);
+                if self
+                    .write_with::<K>(name, entry_key, expect, WriteOp::Delete, &side)
                     .await?
                     .is_none()
-            {
-                return self.diagnose::<K>(name, key, expect, new, plan).await;
+                {
+                    return self.diagnose::<K>(name, entry_key, expect, new, plan).await;
+                }
             }
             let mut out = new.clone();
             out.meta_mut().resource_version = rv_string(entry.mod_rev);
@@ -1408,18 +1467,42 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(Commit::Done(out));
         }
         let value = encode_stored(new)?;
-        let noop = self.cfg.elide_noop_updates && value == entry.value && plan.ops.is_empty();
+        let migrating = entry_key != key;
+        let noop = !migrating
+            && self.cfg.elide_noop_updates
+            && value == entry.value
+            && plan.ops.is_empty();
         if w.dry_run || noop {
             let mut out = if w.dry_run { new.clone() } else { old.clone() };
             out.meta_mut().resource_version = rv_string(entry.mod_rev);
             out.stamp_type_meta();
             return Ok(Commit::Done(out));
         }
-        let Some(rev) = self
-            .write_with::<K>(name, key, expect, put_value::<K>(value), &plan.ops)
-            .await?
-        else {
-            return self.diagnose::<K>(name, key, expect, new, plan).await;
+        let rev = if migrating {
+            // Atomically write to the unified primary key and delete the
+            // pre-upgrade legacy key in one conditional batch.
+            let mut side = Vec::with_capacity(plan.ops.len() + 1);
+            side.push(BatchOp {
+                key: Bytes::copy_from_slice(entry_key.as_bytes()),
+                op: WriteOp::Delete,
+                expect,
+            });
+            side.extend_from_slice(&plan.ops);
+            match self
+                .write_with::<K>(name, key, ExpectRev::Absent, put_value::<K>(value), &side)
+                .await?
+            {
+                Some(rev) => rev,
+                None => return Ok(Commit::Changed),
+            }
+        } else {
+            let Some(rev) = self
+                .write_with::<K>(name, key, expect, put_value::<K>(value), &plan.ops)
+                .await?
+            else {
+                return self.diagnose::<K>(name, key, expect, new, plan).await;
+            };
+            rev
         };
         let mut out = new.clone();
         out.meta_mut().resource_version = rv_string(rev);
@@ -1480,12 +1563,11 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         admit: bool,
     ) -> ApiResult<DeleteOutcome<K>> {
-        let key = K::DEF.key(ns, name);
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
         for _ in 0..MAX_RETRIES {
-            let entry = self
-                .fetch(&key)
+            let (key, entry) = self
+                .fetch_entry::<K>(ns, name)
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
                 .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
@@ -1511,7 +1593,8 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             let out = match obj.lifecycle_delete() {
                 LifecycleDelete::Generic => {
-                    self.delete_once(name, &key, &entry, obj, opts, w).await?
+                    self.delete_once(ns, name, &key, &entry, obj, opts, w)
+                        .await?
                 }
                 LifecycleDelete::Finalizing => {
                     let mut obj = obj;
@@ -1559,13 +1642,21 @@ impl<S: KvStore> ApiPipeline<S> {
                 path: "",
             },
         )?;
-        if !w.dry_run
-            && self
-                .write::<K>(name, key, ExpectRev::Exact(entry.mod_rev), WriteOp::Delete)
+        if !w.dry_run {
+            let side = delete_side_ops::<K>(ns, name, key, &[]);
+            if self
+                .write_with::<K>(
+                    name,
+                    key,
+                    ExpectRev::Exact(entry.mod_rev),
+                    WriteOp::Delete,
+                    &side,
+                )
                 .await?
                 .is_none()
-        {
-            return Ok(None);
+            {
+                return Ok(None);
+            }
         }
         let mut obj = K::default();
         let meta = obj.meta_mut();
@@ -1608,8 +1699,10 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(Some(DeleteOutcome::Pending(obj)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn delete_once<K: ApiKind>(
         &self,
+        ns: &str,
         name: &str,
         key: &str,
         entry: &KvEntry,
@@ -1669,14 +1762,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 Some(svc) => self.release_plan(svc).await?,
                 None => SvcPlan::default(),
             };
+            let side = delete_side_ops::<K>(ns, name, key, &plan.ops);
             let out = self
-                .write_with::<K>(
-                    name,
-                    key,
-                    ExpectRev::Exact(expect),
-                    WriteOp::Delete,
-                    &plan.ops,
-                )
+                .write_with::<K>(name, key, ExpectRev::Exact(expect), WriteOp::Delete, &side)
                 .await;
             match out {
                 Ok(Some(_)) => {}
@@ -1730,64 +1818,218 @@ impl<S: KvStore> ApiPipeline<S> {
         validate_list_params(p)?;
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
-        let (at, mut start_after) = self.list_start(p, &prefix).await?;
+        let (at, start_from) = self.list_start(p, &prefix).await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
-        let mut items: Vec<K> = Vec::new();
-        let mut pinned = at;
-        let mut cont: Option<String> = None;
-        loop {
-            let page_limit = if limit == 0 {
-                0
-            } else {
-                (limit - items.len()).max(1)
-            };
-            let page = self
-                .store
-                .list_page(
-                    prefix.as_bytes(),
-                    start_after.as_deref(),
-                    page_limit,
-                    pinned,
-                )
-                .await
-                .map_err(|e| list_store_error::<K>(&e))?;
-            pinned = Some(page.rev);
-            let mut last_key: Option<Bytes> = None;
-            let n = page.entries.len();
-            for (i, e) in page.entries.iter().enumerate() {
-                let mut obj = decode_stored::<K>(e)?;
-                last_key = Some(e.key.clone());
-                if sel.matches(&obj) {
-                    clear_type_meta(&mut obj);
-                    items.push(obj);
-                    if limit > 0 && items.len() >= limit {
-                        if i + 1 < n || page.continue_after.is_some() {
-                            cont = Some(rel_key(&e.key, &prefix));
-                        }
-                        break;
+        let is_continuation = start_from.is_some();
+        let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
+        let mut fresh_retries = 0u8;
+        let (pinned, cont, items) = 'fresh: loop {
+            let mut start_after = start_from.clone();
+            // The revision every read of this LIST is pinned at. A fresh
+            // (`at = None`) LIST over a kind with a legacy prefix pins the
+            // primary read at the legacy probe's snapshot revision even when
+            // the probe is empty, so a legacy-only object committed between
+            // the two reads is either in the snapshot or strictly after the
+            // returned `resourceVersion` (a watch resumed from it sees it).
+            let mut snapshot = at;
+            if let Some(legacy_prefix) = legacy_prefix.as_deref() {
+                let start_rel = start_after.as_deref().map(|b| rel_key(b, &prefix));
+                let legacy_start = start_rel
+                    .as_deref()
+                    .map(|r| format!("{legacy_prefix}{r}").into_bytes());
+                let probe = self
+                    .store
+                    .list_page(legacy_prefix.as_bytes(), legacy_start.as_deref(), limit, at)
+                    .await
+                    .map_err(|e| list_store_error::<K>(&e))?;
+                if !probe.entries.is_empty() {
+                    let rev = at.unwrap_or(probe.rev);
+                    let merged = self
+                        .list_merged_with_legacy::<K>(
+                            &prefix,
+                            legacy_prefix,
+                            rev,
+                            start_rel.as_deref(),
+                            probe,
+                            &sel,
+                            limit,
+                        )
+                        .await;
+                    match merged {
+                        Err(e) if e.reprobes(at, &mut fresh_retries) => continue 'fresh,
+                        other => return other.map_err(MergedListError::into_api::<K>),
                     }
                 }
+                snapshot = Some(at.unwrap_or(probe.rev));
             }
-            if cont.is_some()
-                || page.continue_after.is_none()
-                || (limit > 0 && items.len() >= limit)
-            {
-                break;
+            let mut items: Vec<K> = Vec::new();
+            let mut pinned = snapshot;
+            let mut cont: Option<String> = None;
+            let mut first_page = true;
+            loop {
+                let page_limit = if limit == 0 {
+                    0
+                } else {
+                    (limit - items.len()).max(1)
+                };
+                let page = match self
+                    .store
+                    .list_page(
+                        prefix.as_bytes(),
+                        start_after.as_deref(),
+                        page_limit,
+                        pinned,
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    // The probe revision was compacted between the two
+                    // reads of a fresh LIST: re-probe at a newer head.
+                    Err(StoreError::Compacted { .. })
+                        if first_page
+                            && at.is_none()
+                            && snapshot.is_some()
+                            && fresh_retries < FRESH_LIST_RETRIES =>
+                    {
+                        fresh_retries += 1;
+                        continue 'fresh;
+                    }
+                    Err(e) => return Err(list_store_error::<K>(&e)),
+                };
+                first_page = false;
+                pinned = Some(page.rev);
+                let mut last_key: Option<Bytes> = None;
+                let n = page.entries.len();
+                for (i, e) in page.entries.iter().enumerate() {
+                    let mut obj = decode_stored::<K>(e)?;
+                    last_key = Some(e.key.clone());
+                    if sel.matches(&obj) {
+                        clear_type_meta(&mut obj);
+                        items.push(obj);
+                        if limit > 0 && items.len() >= limit {
+                            if i + 1 < n || page.continue_after.is_some() {
+                                cont = Some(rel_key(&e.key, &prefix));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if cont.is_some()
+                    || page.continue_after.is_none()
+                    || (limit > 0 && items.len() >= limit)
+                {
+                    break;
+                }
+                start_after = page
+                    .continue_after
+                    .map(|b| b.to_vec())
+                    .or_else(|| last_key.map(|b| b.to_vec()));
             }
-            start_after = page
-                .continue_after
-                .map(|b| b.to_vec())
-                .or_else(|| last_key.map(|b| b.to_vec()));
-        }
+            break 'fresh (pinned, cont, items);
+        };
         let rev = pinned.unwrap_or_else(|| self.store.current_revision());
         let mut meta = ListMeta {
             resource_version: rv_string(rev),
             ..ListMeta::default()
         };
         if let Some(start) = cont {
-            if sel.is_everything() {
+            if sel.is_everything() && !(legacy_prefix.is_some() && is_continuation) {
                 meta.remaining_item_count = self.count_after(&prefix, &start, rev).await?;
             }
+            meta.continue_ = encode_continue(rev, &start);
+        }
+        Ok((meta, items))
+    }
+
+    /// Upgrade-safe bounded two-way sorted merge `LIST` across the unified
+    /// primary prefix and unexpired pre-upgrade entries under `legacy_prefix`
+    /// at a single pinned revision `rev` (primary keys always win over
+    /// shadowed legacy keys).
+    ///
+    /// Both prefixes seek directly from `start_after_rel` and fetch bounded
+    /// chunks (`limit` at a time, refilling only as shadowed duplicates or
+    /// selector misses consume entries), avoiding `O(N^2)` full-prefix rescans
+    /// under paginated traversal.
+    #[allow(clippy::too_many_arguments)]
+    async fn list_merged_with_legacy<K: ApiKind>(
+        &self,
+        prefix: &str,
+        legacy_prefix: &str,
+        rev: Revision,
+        start_after_rel: Option<&str>,
+        legacy_probe: ListPage,
+        sel: &Selectors,
+        limit: usize,
+    ) -> Result<(ListMeta, Vec<K>), MergedListError> {
+        let mut primary_cur = PrefixCursor::new(prefix, rev, start_after_rel);
+        let mut legacy_cur = PrefixCursor::from_page(legacy_prefix, rev, legacy_probe);
+        let mut items = Vec::new();
+        let mut cont: Option<String> = None;
+
+        loop {
+            let want = if limit == 0 {
+                0
+            } else {
+                (limit - items.len()).max(1)
+            };
+            primary_cur.ensure_buf::<S>(&self.store, want).await?;
+            legacy_cur.ensure_buf::<S>(&self.store, want).await?;
+
+            let next_entry = match (primary_cur.buf.front(), legacy_cur.buf.front()) {
+                (Some((pr, _)), Some((lr, _))) => match pr.cmp(lr) {
+                    core::cmp::Ordering::Less => primary_cur.buf.pop_front(),
+                    core::cmp::Ordering::Greater => legacy_cur.buf.pop_front(),
+                    core::cmp::Ordering::Equal => {
+                        // Primary key always shadows duplicate legacy key.
+                        let _ = legacy_cur.buf.pop_front();
+                        primary_cur.buf.pop_front()
+                    }
+                },
+                (Some(_), None) => primary_cur.buf.pop_front(),
+                (None, Some(_)) => legacy_cur.buf.pop_front(),
+                (None, None) => None,
+            };
+
+            let Some((rel, entry)) = next_entry else {
+                break;
+            };
+            let mut obj = decode_stored::<K>(&entry).map_err(MergedListError::Api)?;
+            if sel.matches(&obj) {
+                clear_type_meta(&mut obj);
+                items.push(obj);
+                if limit > 0 && items.len() >= limit {
+                    let has_more = !primary_cur.buf.is_empty()
+                        || !primary_cur.exhausted
+                        || !legacy_cur.buf.is_empty()
+                        || !legacy_cur.exhausted;
+                    if has_more {
+                        cont = Some(rel);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // If we are issuing a fresh continue token on page 1 and neither
+        // prefix individually exceeded `limit` (e.g. 1 primary + 1 legacy with
+        // `limit=1`), pin `rev` via a limit-1 read on their common prefix so
+        // store-side snapshot leases are created before page 2 resumes.
+        if start_after_rel.is_none()
+            && cont.is_some()
+            && !primary_cur.saw_more
+            && !legacy_cur.saw_more
+        {
+            let common = common_prefix(prefix, legacy_prefix);
+            self.store
+                .list_page(common.as_bytes(), None, 1, Some(rev))
+                .await?;
+        }
+
+        let mut meta = ListMeta {
+            resource_version: rv_string(rev),
+            ..ListMeta::default()
+        };
+        if let Some(start) = cont {
             meta.continue_ = encode_continue(rev, &start);
         }
         Ok((meta, items))
@@ -1910,6 +2152,10 @@ pub(crate) fn unconditional_update_invalid<K: ApiKind>(name: &str) -> ApiError {
 /// Upstream `410 Expired` message for a compacted `continue` token.
 pub const CONTINUE_EXPIRED: &str = "The provided continue parameter is too old to display a consistent list result. You can start a new list without the continue parameter, or use the continue token in this response to retrieve the remainder of the results. Continuing with the provided token results in an inconsistent list - objects that were created, modified, or deleted between the time the first chunk was returned and now may show up in the list.";
 
+/// Re-probes a fresh dual-prefix `LIST` whose probe revision was compacted
+/// before the primary read could be pinned at it.
+const FRESH_LIST_RETRIES: u8 = 3;
+
 fn list_store_error<K: ApiKind>(e: &StoreError) -> ApiError {
     match e {
         StoreError::Compacted {
@@ -1924,9 +2170,179 @@ fn list_store_error<K: ApiKind>(e: &StoreError) -> ApiError {
     }
 }
 
-fn rel_key(key: &[u8], prefix: &str) -> String {
+pub(crate) fn rel_key(key: &[u8], prefix: &str) -> String {
     let rel = key.strip_prefix(prefix.as_bytes()).unwrap_or(key);
     String::from_utf8_lossy(rel).into_owned()
+}
+
+/// Companion batch ops for deleting a key on a resource that may also have a
+/// pre-upgrade legacy prefix:
+/// - Deleting the primary key atomically deletes any shadowed legacy key in
+///   the same revision-checked batch (`ExpectRev::Any`, a store no-op when
+///   absent).
+/// - Deleting a legacy key fences the primary key as `ExpectRev::Absent` so a
+///   concurrently migrated/created primary key forces a CAS retry instead of
+///   deleting only the shadowed legacy entry.
+fn delete_side_ops<K: ApiKind>(ns: &str, name: &str, key: &str, extra: &[BatchOp]) -> Vec<BatchOp> {
+    let companion = K::DEF.legacy_key(ns, name).map(|legacy| {
+        if key == legacy {
+            let primary = K::DEF.key(ns, name);
+            BatchOp {
+                key: Bytes::copy_from_slice(primary.as_bytes()),
+                op: WriteOp::Delete,
+                expect: ExpectRev::Absent,
+            }
+        } else {
+            BatchOp {
+                key: Bytes::copy_from_slice(legacy.as_bytes()),
+                op: WriteOp::Delete,
+                expect: ExpectRev::Any,
+            }
+        }
+    });
+    let mut ops = Vec::with_capacity(extra.len() + usize::from(companion.is_some()));
+    if let Some(op) = companion {
+        ops.push(op);
+    }
+    ops.extend_from_slice(extra);
+    ops
+}
+
+/// Failure of [`ApiPipeline::list_merged_with_legacy`]: raw store errors stay
+/// typed so a fresh LIST can re-probe on [`StoreError::Compacted`].
+enum MergedListError {
+    Store(StoreError),
+    Api(ApiError),
+}
+
+impl MergedListError {
+    /// The probe revision of a fresh (`at = None`) LIST was compacted before
+    /// its merged reads finished: re-probe at a newer head exactly like an
+    /// empty probe (bounded by [`FRESH_LIST_RETRIES`], counted in `retries`).
+    fn reprobes(&self, at: Option<Revision>, retries: &mut u8) -> bool {
+        let retry = matches!(self, MergedListError::Store(StoreError::Compacted { .. }))
+            && at.is_none()
+            && *retries < FRESH_LIST_RETRIES;
+        *retries += u8::from(retry);
+        retry
+    }
+
+    fn into_api<K: ApiKind>(self) -> ApiError {
+        match self {
+            MergedListError::Store(e) => list_store_error::<K>(&e),
+            MergedListError::Api(e) => e,
+        }
+    }
+}
+
+impl From<StoreError> for MergedListError {
+    fn from(e: StoreError) -> Self {
+        MergedListError::Store(e)
+    }
+}
+
+struct PrefixCursor {
+    prefix: String,
+    rev: Revision,
+    start_after: Option<Vec<u8>>,
+    buf: VecDeque<(String, KvEntry)>,
+    exhausted: bool,
+    saw_more: bool,
+}
+
+impl PrefixCursor {
+    fn new(prefix: &str, rev: Revision, start_after_rel: Option<&str>) -> Self {
+        Self {
+            prefix: prefix.to_owned(),
+            rev,
+            start_after: start_after_rel.map(|r| format!("{prefix}{r}").into_bytes()),
+            buf: VecDeque::new(),
+            exhausted: false,
+            saw_more: false,
+        }
+    }
+
+    fn from_page(prefix: &str, rev: Revision, page: ListPage) -> Self {
+        let saw_more = page.continue_after.is_some();
+        let last_key = page.entries.last().map(|e| e.key.to_vec());
+        let buf = page
+            .entries
+            .into_iter()
+            .map(|e| (rel_key(&e.key, prefix), e))
+            .collect();
+        let (start_after, exhausted) = match page.continue_after {
+            Some(k) => (Some(k.to_vec()), false),
+            None => (last_key, true),
+        };
+        Self {
+            prefix: prefix.to_owned(),
+            rev,
+            start_after,
+            buf,
+            exhausted,
+            saw_more,
+        }
+    }
+
+    async fn ensure_buf<S: KvStore>(
+        &mut self,
+        store: &S,
+        batch_size: usize,
+    ) -> Result<(), StoreError> {
+        if !self.buf.is_empty() || self.exhausted {
+            return Ok(());
+        }
+        let page = store
+            .list_page(
+                self.prefix.as_bytes(),
+                self.start_after.as_deref(),
+                batch_size,
+                Some(self.rev),
+            )
+            .await?;
+        if page.continue_after.is_some() {
+            self.saw_more = true;
+        }
+        let last_key = page.entries.last().map(|e| e.key.to_vec());
+        for e in page.entries {
+            let rel = rel_key(&e.key, &self.prefix);
+            self.buf.push_back((rel, e));
+        }
+        match page.continue_after {
+            Some(k) => self.start_after = Some(k.to_vec()),
+            None => {
+                self.start_after = last_key;
+                self.exhausted = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut cut = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    a.get(..cut).unwrap_or("")
+}
+
+/// Merges primary and legacy prefix entries by relative key (`{ns}/{name}` or
+/// `{name}`), with primary entries always taking precedence over legacy ones.
+fn merge_primary_and_legacy(
+    prefix: &str,
+    primary: Vec<KvEntry>,
+    legacy_prefix: &str,
+    legacy: Vec<KvEntry>,
+) -> std::collections::BTreeMap<String, KvEntry> {
+    let mut merged = std::collections::BTreeMap::new();
+    for e in legacy {
+        merged.insert(rel_key(&e.key, legacy_prefix), e);
+    }
+    for e in primary {
+        merged.insert(rel_key(&e.key, prefix), e);
+    }
+    merged
 }
 
 /// Opaque `continue` token (`storage.EncodeContinue`).
