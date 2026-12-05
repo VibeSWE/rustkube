@@ -27,6 +27,15 @@ OPS_PER_WORKER="${LINCHECK_OPS_PER_WORKER:-20}"
 KEYS="${LINCHECK_KEYS:-4}"
 WATCHES="${LINCHECK_WATCHES:-2}"
 SEED="${LINCHECK_SEED:-1373}"
+# Stock kube-apiserver retries a UID-only Delete without bound and never
+# answers 409 for a precondition that still holds, so the model is told the
+# server has no retry budget (the RustKube default is 16).
+DELETE_RETRY_BUDGET="${LINCHECK_DELETE_RETRY_BUDGET:-0}"
+# Seconds of silence between the workload and the drain sentinel (exercises
+# watch availability across quiet periods), and the server-side timeout of
+# each watch request (the driver resumes a watch the server ends).
+QUIET_SECS="${LINCHECK_QUIET_SECS:-0}"
+WATCH_TIMEOUT_SECS="${LINCHECK_WATCH_TIMEOUT_SECS:-60}"
 
 cleanup() {
     local rc=$?
@@ -78,6 +87,9 @@ for fmt in json protobuf mixed; do
         --keys "$KEYS" \
         --watches "$WATCHES" \
         --seed "$SEED" \
+        --delete-retry-budget "$DELETE_RETRY_BUDGET" \
+        --quiet-before-drain-secs "$QUIET_SECS" \
+        --watch-timeout-secs "$WATCH_TIMEOUT_SECS" \
         --json-report "$REPORT_PATH"
     python3 - "$REPORT_PATH" "$fmt" <<'PY'
 import json, sys
@@ -86,6 +98,10 @@ with open(path) as f:
     r = json.load(f)
 assert "Linearizable" in r["porcupine"], f"{fmt}: porcupine not linearizable: {r['porcupine']}"
 assert "Ok" in r["watch_validation"], f"{fmt}: watch_validation not Ok: {r['watch_validation']}"
+assert r.get("cleanup_error") is None, f"{fmt}: cleanup failed: {r['cleanup_error']}"
+assert r.get("cleanup_unconfirmed") is None, f"{fmt}: cleanup unconfirmed: {r['cleanup_unconfirmed']}"
+for w in r["watch_runs"]:
+    assert w["end"] == "ReachedFence", f"{fmt}: watch did not reach the fence: {w}"
 wf = r["wire_formats"]
 if fmt == "json":
     assert wf["json"] > 0 and wf["protobuf"] == 0, f"unexpected wire formats for json: {wf}"
@@ -108,6 +124,7 @@ summary = {
         "cache_hits": r["porcupine"]["Linearizable"]["cache_hits"],
     },
     "watch_validation": r["watch_validation"]["Ok"],
+    "watch_runs": r["watch_runs"],
 }
 print(json.dumps(summary, indent=2))
 PY

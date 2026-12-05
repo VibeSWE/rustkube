@@ -20,10 +20,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rk_dst::k8s_driver::{DriverConfig, TargetConfig, WireMode, run_http_linearizability};
-use rk_dst::kv_model::{KvInput, KvOutput};
+use rk_dst::k8s_driver::{
+    DriverConfig, RunVerdict, TargetConfig, WireMode, run_http_linearizability,
+};
 use rk_dst::porcupine::{CheckConfig, CheckResult};
-use rk_dst::watch_validator::{WatchReport, WatchViolation};
 
 const USAGE: &str = "\
 rk-linearizability — Porcupine KVModel + WatchValidator HTTP/Protobuf harness
@@ -47,15 +47,32 @@ WORKLOAD & CHECKER OPTIONS:
   --watches <N>                 Concurrent watch streams (2+ includes WatchList) [default: 2]
   --seed <U64>                  Deterministic workload PRNG seed [default: 1]
   --max-steps <N>               Porcupine DFS step budget [default: 2000000]
-  --timeout-secs <N>            Porcupine checker timeout in seconds [default: 30]
+  --timeout-secs <N>            Checker timeout in seconds (watch validation, hint
+                                construction and search together) [default: 30]
+  --delete-retry-budget <N>     Lost read-then-CAS rounds after which the server answers
+                                409 to a DELETE whose preconditions hold; 0 for a server
+                                that retries without bound (stock kube-apiserver)
+                                [default: 16, the RustKube API server's budget]
+  --watch-timeout-secs <N>      Server-side timeoutSeconds of each watch request; an
+                                ended watch is resumed from its last resourceVersion
+                                [default: 60]
+  --watch-drain-timeout-secs <N> How long a watch may take to deliver the drain sentinel
+                                once it is written [default: 5]
+  --quiet-before-drain-secs <N> Idle time with all watches open before the drain
+                                sentinel is written [default: 0]
+  --ambiguous-create-wait-secs <N> How long cleanup waits for a create with an unknown
+                                outcome to be witnessed [default: 5]
   --no-cleanup                  Leave created ConfigMaps in place after verification
   --json-report <PATH>          Write full JSON report to PATH
   -h, --help                    Print this help message
 
 EXIT CODES:
   0   Linearizable and all watch invariants passed
-  1   Non-linearizable history or watch violation detected (counterexample printed)
-  2   Inconclusive (budget/timeout) or CLI/transport error
+  1   Violation proved: non-linearizable history or watch violation (counterexample printed)
+  2   Checker budget/timeout exhausted, cleanup failed or could not confirm a clean
+      server, or CLI/transport error
+  3   Inconclusive: nothing was proved wrong, but a watch stream's coverage was lost
+      solely to a driver deadline (see --watch-drain-timeout-secs)
 ";
 
 struct CliArgs {
@@ -63,6 +80,7 @@ struct CliArgs {
     json_report: Option<PathBuf>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<CliArgs>, String> {
     let mut iter = args.into_iter().skip(1);
     let mut url: Option<String> = None;
@@ -81,6 +99,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<CliArgs>
     let mut timeout_secs = 30u64;
     let mut cleanup = true;
     let mut json_report: Option<PathBuf> = None;
+    let mut delete_retry_budget: Option<usize> = None;
+    let mut watch_timeout_secs: Option<i64> = None;
+    let mut watch_drain_timeout_secs: Option<u64> = None;
+    let mut quiet_before_drain_secs: Option<u64> = None;
+    let mut ambiguous_create_wait_secs: Option<u64> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -113,6 +136,27 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<CliArgs>
             "--seed" => seed = parse_num(&mut iter, "--seed")?,
             "--max-steps" => max_steps = parse_num(&mut iter, "--max-steps")?,
             "--timeout-secs" => timeout_secs = parse_num(&mut iter, "--timeout-secs")?,
+            "--delete-retry-budget" => {
+                delete_retry_budget = Some(parse_num(&mut iter, "--delete-retry-budget")?);
+            }
+            "--watch-timeout-secs" => {
+                let secs: i64 = parse_num(&mut iter, "--watch-timeout-secs")?;
+                if secs <= 0 {
+                    return Err("--watch-timeout-secs must be positive".to_owned());
+                }
+                watch_timeout_secs = Some(secs);
+            }
+            "--watch-drain-timeout-secs" => {
+                watch_drain_timeout_secs =
+                    Some(parse_num(&mut iter, "--watch-drain-timeout-secs")?);
+            }
+            "--quiet-before-drain-secs" => {
+                quiet_before_drain_secs = Some(parse_num(&mut iter, "--quiet-before-drain-secs")?);
+            }
+            "--ambiguous-create-wait-secs" => {
+                ambiguous_create_wait_secs =
+                    Some(parse_num(&mut iter, "--ambiguous-create-wait-secs")?);
+            }
             "--no-cleanup" => cleanup = false,
             "--json-report" => {
                 json_report = Some(PathBuf::from(next_val(&mut iter, "--json-report")?));
@@ -151,6 +195,21 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<CliArgs>
         max_steps,
         ..CheckConfig::default()
     };
+    if let Some(budget) = delete_retry_budget {
+        cfg.delete_retry_budget = budget;
+    }
+    if let Some(secs) = watch_timeout_secs {
+        cfg.watch_timeout_seconds = secs;
+    }
+    if let Some(secs) = watch_drain_timeout_secs {
+        cfg.watch_drain_timeout = Duration::from_secs(secs);
+    }
+    if let Some(secs) = quiet_before_drain_secs {
+        cfg.quiet_before_drain = Duration::from_secs(secs);
+    }
+    if let Some(secs) = ambiguous_create_wait_secs {
+        cfg.ambiguous_create_wait = Duration::from_secs(secs);
+    }
 
     Ok(Some(CliArgs {
         config: cfg,
@@ -174,23 +233,27 @@ where
         .map_err(|e| format!("invalid value for {flag} ({raw:?}): {e}"))
 }
 
-/// Computes the CLI exit code with proven violations (exit 1) strictly taking
-/// precedence over inconclusive WGL `Unknown` and over a failed cleanup
-/// (both exit 2): a cleanup failure never hides or replaces a verdict.
-fn compute_exit_code(
-    porcupine: &CheckResult<KvInput, KvOutput>,
-    watch_validation: &Result<WatchReport, Vec<WatchViolation>>,
-    cleanup_failed: bool,
+/// Computes the CLI exit code.
+///
+/// A proved violation (exit 1) takes precedence over everything else: neither
+/// an exhausted checker budget nor a failed or unconfirmed cleanup (both exit
+/// 2) ever hides or replaces it. Exit 3 is reserved for a run in which
+/// nothing was proved wrong and the only thing missing is watch coverage that
+/// a driver deadline cut short.
+const fn compute_exit_code(
+    verdict: RunVerdict,
+    checker_budget_exhausted: bool,
+    cleanup_incomplete: bool,
 ) -> i32 {
-    if porcupine.is_illegal() || watch_validation.is_err() {
-        1
-    } else if matches!(porcupine, CheckResult::Unknown { .. }) || cleanup_failed {
-        2
-    } else {
-        0
+    match verdict {
+        RunVerdict::Violation => 1,
+        _ if checker_budget_exhausted || cleanup_incomplete => 2,
+        RunVerdict::Inconclusive => 3,
+        RunVerdict::Passed => 0,
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let parsed = match parse_args(std::env::args()) {
         Ok(Some(args)) => args,
@@ -295,24 +358,40 @@ fn main() {
             );
         }
         Err(violations) => {
+            let proved = report.proved_watch_violations().len();
             eprintln!(
-                "watch_validator: FAILED ({} violation(s)):",
-                violations.len()
+                "watch_validator: {} ({} violation(s), {} of them coverage lost to a driver deadline):",
+                if proved == 0 {
+                    "INCONCLUSIVE"
+                } else {
+                    "FAILED"
+                },
+                violations.len(),
+                violations.len() - proved
             );
             for v in violations {
                 eprintln!("  - {v}");
             }
         }
     }
+    for run in &report.watch_runs {
+        println!(
+            "watch#{}: segments={} end={:?}",
+            run.watch_id, run.segments, run.end
+        );
+    }
 
     if let Some(cleanup_err) = &report.cleanup_error {
         eprintln!("cleanup: FAILED — {cleanup_err}");
     }
+    if let Some(unconfirmed) = &report.cleanup_unconfirmed {
+        eprintln!("cleanup: UNCONFIRMED — {unconfirmed}");
+    }
 
     let exit_code = compute_exit_code(
-        &report.porcupine,
-        &report.watch_validation,
-        report.cleanup_error.is_some(),
+        report.verdict(),
+        matches!(report.porcupine, CheckResult::Unknown { .. }),
+        report.cleanup_error.is_some() || report.cleanup_unconfirmed.is_some(),
     );
     if exit_code != 0 {
         std::process::exit(exit_code);
@@ -371,44 +450,75 @@ mod tests {
     }
 
     #[test]
-    fn proven_watch_violation_takes_precedence_over_wgl_unknown() {
-        use rk_dst::porcupine::UnknownReason;
-        use rk_dst::watch_validator::WatchViolationKind;
+    fn cli_parses_r5_watch_and_retry_budget_flags() {
+        let args = parse_args(
+            [
+                "rk-linearizability",
+                "--url",
+                "http://127.0.0.1:6443",
+                "--delete-retry-budget",
+                "0",
+                "--watch-timeout-secs",
+                "20",
+                "--watch-drain-timeout-secs",
+                "9",
+                "--quiet-before-drain-secs",
+                "65",
+                "--ambiguous-create-wait-secs",
+                "2",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .expect("parsed");
+        assert_eq!(args.config.delete_retry_budget, 0);
+        assert_eq!(args.config.watch_timeout_seconds, 20);
+        assert_eq!(args.config.watch_drain_timeout, Duration::from_secs(9));
+        assert_eq!(args.config.quiet_before_drain, Duration::from_secs(65));
+        assert_eq!(args.config.ambiguous_create_wait, Duration::from_secs(2));
 
-        let ok_w = Ok(WatchReport {
-            streams_checked: 1,
-            total_events: 1,
-            bookmarks_observed: 0,
-            initial_events_end_observed: 0,
-            crud_mutations_verified: 1,
-        });
-        let err_w = Err(vec![WatchViolation {
-            kind: WatchViolationKind::MissedEvent,
-            watch_id: 0,
-            event_index: None,
-            key: Some("k1".to_owned()),
-            rv: Some(2),
-            message: "missed".to_owned(),
-        }]);
-        let lin = CheckResult::Linearizable {
-            linearization: vec![0],
-            steps: 1,
-            cache_hits: 0,
-        };
-        let unk = CheckResult::Unknown {
-            reason: UnknownReason::StepBudgetExceeded,
-            steps: 100,
-            cache_hits: 0,
-        };
+        let defaults =
+            parse_args(["rk-linearizability", "--url", "http://127.0.0.1:6443"].map(str::to_owned))
+                .unwrap()
+                .expect("parsed");
+        assert_eq!(
+            defaults.config.delete_retry_budget,
+            rk_dst::kv_model::DEFAULT_DELETE_RETRY_BUDGET
+        );
+        assert_eq!(defaults.config.watch_timeout_seconds, 60);
+        assert_eq!(defaults.config.quiet_before_drain, Duration::ZERO);
+        assert!(
+            parse_args(
+                [
+                    "rk-linearizability",
+                    "--url",
+                    "http://127.0.0.1:6443",
+                    "--watch-timeout-secs",
+                    "0",
+                ]
+                .map(str::to_owned),
+            )
+            .is_err()
+        );
+    }
 
-        assert_eq!(compute_exit_code(&lin, &ok_w, false), 0);
-        assert_eq!(compute_exit_code(&unk, &ok_w, false), 2);
-        assert_eq!(compute_exit_code(&lin, &err_w, false), 1);
-        assert_eq!(compute_exit_code(&unk, &err_w, false), 1);
-        // R4 finding 9: a cleanup failure is reported, but a proven
-        // violation still decides the exit code.
-        assert_eq!(compute_exit_code(&lin, &ok_w, true), 2);
-        assert_eq!(compute_exit_code(&lin, &err_w, true), 1);
-        assert_eq!(compute_exit_code(&unk, &err_w, true), 1);
+    #[test]
+    fn proven_violation_takes_precedence_and_deadline_coverage_loss_is_distinct() {
+        use RunVerdict::{Inconclusive, Passed, Violation};
+
+        assert_eq!(compute_exit_code(Passed, false, false), 0);
+        // A proved violation decides the exit code whatever else happened
+        // (R4 finding 9: a cleanup failure never hides it).
+        assert_eq!(compute_exit_code(Violation, false, false), 1);
+        assert_eq!(compute_exit_code(Violation, true, false), 1);
+        assert_eq!(compute_exit_code(Violation, false, true), 1);
+        assert_eq!(compute_exit_code(Violation, true, true), 1);
+        // An exhausted checker budget, or a cleanup that failed or could not
+        // confirm a clean server.
+        assert_eq!(compute_exit_code(Inconclusive, true, false), 2);
+        assert_eq!(compute_exit_code(Passed, false, true), 2);
+        assert_eq!(compute_exit_code(Inconclusive, false, true), 2);
+        // R5 finding 6: coverage lost solely to a driver deadline.
+        assert_eq!(compute_exit_code(Inconclusive, false, false), 3);
     }
 }

@@ -1485,6 +1485,7 @@ impl WatchValidator {
                     if let Some(reconstructed) = s.state_at_rv(s.max_rv) {
                         let mismatch = !Self::late_commits_explain_final_state(
                             s.max_rv,
+                            final_rv,
                             &reconstructed,
                             final_live,
                             final_list_return_ns,
@@ -1650,22 +1651,31 @@ impl WatchValidator {
     /// the final List's RV when no `Exact` snapshot at the fence is available.
     ///
     /// Keys the final List last saw written at or below `max_rv` must agree
-    /// exactly. Every other difference must be the effect of a mutation that
-    /// can still have committed after `max_rv`: one that is not already the
-    /// origin of an event on this stream (the 1-to-1 matching in
-    /// `matched_by_mut` is extended, re-routing earlier assignments where
-    /// possible, never shared), that was invoked before the final List
-    /// returned, and whose own precondition is satisfiable by the state the
-    /// stream ended on:
+    /// exactly. Every other key that differs must be connected to its final
+    /// state by a *feasible chain* of recorded mutations of that key, applied
+    /// in order to the version the stream ended on (see [`LateChainSearch`]):
     ///
-    /// * a key live at `max_rv` but absent from the final List needs an
-    ///   ambiguous Delete that is unconditional, preconditioned on exactly the
-    ///   surviving RV, or preconditioned on an RV above `max_rv`;
-    /// * a key the final List holds at an RV above `max_rv` needs a
-    ///   Create/Update carrying that value whose known RV (if any) is that RV;
-    ///   an Update must expect the surviving RV or an RV above `max_rv`.
+    /// * every link is a distinct mutation that is not the origin of an event
+    ///   on this stream (the 1-to-1 matching in `matched_by_mut` is extended,
+    ///   re-routing earlier assignments where possible, never shared) and
+    ///   that was invoked before the final List returned;
+    /// * every link's own precondition holds on the version the previous link
+    ///   left behind: a Create needs the key absent, an Update needs it live
+    ///   at exactly its expected RV, a Delete needs it live (at exactly its
+    ///   precondition RV, when it carries one);
+    /// * the links commit at strictly increasing RVs inside
+    ///   `(max_rv, final_rv]`, each at its known RV when it has one;
+    /// * the last link leaves exactly what the final List reports (the key
+    ///   absent, or its value at its RV).
+    ///
+    /// A precondition naming an RV nobody can have written (for instance a
+    /// Delete expecting an RV above the final List's) therefore explains
+    /// nothing, while `Update(expected = survivor)` followed by a Delete
+    /// expecting that Update's RV does.
+    #[allow(clippy::too_many_arguments)]
     fn late_commits_explain_final_state(
         max_rv: u64,
+        final_rv: u64,
         reconstructed: &BTreeMap<String, LiveEntry>,
         final_live: &BTreeMap<String, LiveEntry>,
         final_list_return_ns: Option<u64>,
@@ -1678,62 +1688,54 @@ impl WatchValidator {
                 return false;
             }
         }
+        let rv_cap = if final_rv > 0 { final_rv } else { u64::MAX };
         let invoked_in_time =
             |m: &CrudMutation| final_list_return_ns.is_none_or(|t| m.call_ns <= t);
-        let builds_on = |m: &CrudMutation, survivor: Option<&LiveEntry>| match m.expected_prev_rv {
-            None => true,
-            Some(p) => p > max_rv || survivor.is_some_and(|e| e.rv == p),
-        };
-        let mut needs: Vec<Vec<usize>> = Vec::new();
-        for (k, survivor) in reconstructed {
-            if final_live.contains_key(k) {
-                continue;
-            }
-            needs.push(
-                mutations
+        let changed_keys: BTreeSet<&String> = reconstructed
+            .keys()
+            .filter(|k| !final_live.contains_key(*k))
+            .chain(
+                final_live
                     .iter()
-                    .enumerate()
-                    .filter(|(_, m)| {
-                        m.kind == WatchEventKind::Deleted
-                            && m.key == *k
-                            && !m.definite
-                            && invoked_in_time(m)
-                            && builds_on(m, Some(survivor))
-                    })
-                    .map(|(m_idx, _)| m_idx)
-                    .collect(),
-            );
-        }
-        for (k, fin_entry) in final_live {
-            if fin_entry.rv <= max_rv {
-                continue;
-            }
-            let survivor = reconstructed.get(k);
-            needs.push(
-                mutations
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| {
-                        m.key == *k
-                            && m.value.as_deref() == Some(fin_entry.value.as_str())
-                            && m.exact_rv.is_none_or(|rv| rv == fin_entry.rv)
-                            && invoked_in_time(m)
-                            && match m.kind {
-                                WatchEventKind::Added => true,
-                                WatchEventKind::Modified => builds_on(m, survivor),
-                                WatchEventKind::Deleted
-                                | WatchEventKind::Bookmark
-                                | WatchEventKind::Error => false,
-                            }
-                    })
-                    .map(|(m_idx, _)| m_idx)
-                    .collect(),
-            );
-        }
-        for candidates in needs {
-            event_adj.push((usize::MAX, candidates));
-            let mut seen = vec![false; matched_by_mut.len()];
-            if !augment_match(event_adj.len() - 1, event_adj, matched_by_mut, &mut seen) {
+                    .filter(|(_, e)| e.rv > max_rv)
+                    .map(|(k, _)| k),
+            )
+            .collect();
+        for key in changed_keys {
+            // A Delete that returned success before the stream drained has
+            // its own DELETED event on the stream; only an ambiguous one can
+            // still commit afterwards.
+            let candidates: Vec<usize> = mutations
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.key == *key
+                        && invoked_in_time(m)
+                        && match m.kind {
+                            WatchEventKind::Added | WatchEventKind::Modified => true,
+                            WatchEventKind::Deleted => !m.definite,
+                            WatchEventKind::Bookmark | WatchEventKind::Error => false,
+                        }
+                })
+                .map(|(m_idx, _)| m_idx)
+                .collect();
+            let mut search = LateChainSearch {
+                mutations,
+                used: vec![false; candidates.len()],
+                candidates,
+                target: final_live.get(key),
+                rv_cap,
+                nodes_left: LATE_CHAIN_NODE_BUDGET,
+                chain: Vec::new(),
+                event_adj: &mut *event_adj,
+                matched_by_mut: &mut *matched_by_mut,
+            };
+            let survivor = reconstructed.get(key).map(|e| ChainHead {
+                value: e.value.as_str(),
+                rv: e.rv,
+                exact: true,
+            });
+            if !search.extend(survivor, max_rv) {
                 return false;
             }
         }
@@ -1894,6 +1896,170 @@ fn bm_floor_before(global_bm_floor: &[(u64, u64)], call_ns: u64) -> u64 {
     }
 }
 
+/// Search nodes one key's [`LateChainSearch`] may expand. The search is a
+/// depth-first enumeration of orderings of that key's late mutation
+/// candidates, pruned by preconditions and RV bounds, so real histories stay
+/// in the tens of nodes; a history that exhausts the budget is reported as a
+/// final-state mismatch (never accepted unverified).
+const LATE_CHAIN_NODE_BUDGET: usize = 1 << 16;
+
+/// Version of a key at the head of a candidate chain.
+#[derive(Clone, Copy)]
+struct ChainHead<'a> {
+    value: &'a str,
+    /// Its RV when `exact`, otherwise the smallest RV it can have.
+    rv: u64,
+    exact: bool,
+}
+
+/// Depth-first search for a feasible chain of late commits on one key, from
+/// the version a drained stream ended on to the version the final List
+/// reports (see `WatchValidator::late_commits_explain_final_state`).
+///
+/// Cost: at most [`LATE_CHAIN_NODE_BUDGET`] expansions per key; the depth is
+/// bounded by the number of candidates and by `final_rv - max_rv`, because
+/// every link consumes at least one RV of that range.
+struct LateChainSearch<'a> {
+    mutations: &'a [CrudMutation],
+    /// Indices into `mutations` that may be links for this key.
+    candidates: Vec<usize>,
+    used: Vec<bool>,
+    /// What the final List holds for the key (`None`: absent).
+    target: Option<&'a LiveEntry>,
+    /// Largest RV a link may commit at (the final List's RV).
+    rv_cap: u64,
+    nodes_left: usize,
+    chain: Vec<usize>,
+    event_adj: &'a mut Vec<(usize, Vec<usize>)>,
+    matched_by_mut: &'a mut [Option<usize>],
+}
+
+impl<'a> LateChainSearch<'a> {
+    /// `true` iff the chain built so far leaves exactly the final version.
+    fn reaches_target(&self, head: Option<ChainHead<'_>>) -> bool {
+        match (self.target, head) {
+            (None, None) => true,
+            (Some(fin), Some(h)) => {
+                h.value == fin.value
+                    && if h.exact {
+                        h.rv == fin.rv
+                    } else {
+                        h.rv <= fin.rv
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Reserves every link of the chain in the stream's event matching, so no
+    /// link is also the origin of an event the stream delivered. Leaves the
+    /// matching untouched when one of them cannot be freed.
+    fn claim(&mut self) -> bool {
+        let saved = self.matched_by_mut.to_vec();
+        let adj_len = self.event_adj.len();
+        for &m_idx in &self.chain {
+            self.event_adj.push((usize::MAX, vec![m_idx]));
+            let mut seen = vec![false; self.matched_by_mut.len()];
+            if !augment_match(
+                self.event_adj.len() - 1,
+                self.event_adj,
+                self.matched_by_mut,
+                &mut seen,
+            ) {
+                self.event_adj.truncate(adj_len);
+                self.matched_by_mut.copy_from_slice(&saved);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Extends the chain from `head` (`None`: the key is absent), whose
+    /// latest commit happened at an RV of at least `last_rv`.
+    fn extend(&mut self, head: Option<ChainHead<'a>>, last_rv: u64) -> bool {
+        if !self.chain.is_empty() && self.reaches_target(head) && self.claim() {
+            return true;
+        }
+        for slot in 0..self.candidates.len() {
+            if self.used.get(slot).copied().unwrap_or(true) {
+                continue;
+            }
+            if self.nodes_left == 0 {
+                return false;
+            }
+            self.nodes_left -= 1;
+            let mutations: &'a [CrudMutation] = self.mutations;
+            let Some(m) = self
+                .candidates
+                .get(slot)
+                .and_then(|&m_idx| mutations.get(m_idx))
+            else {
+                continue;
+            };
+            // The link's precondition against the version it builds on. An
+            // expected RV pins a predecessor whose RV was not known.
+            let mut floor = last_rv;
+            match (m.kind, head) {
+                (WatchEventKind::Added, None) => {}
+                (WatchEventKind::Modified | WatchEventKind::Deleted, Some(h)) => {
+                    if m.kind == WatchEventKind::Deleted
+                        && m.value.as_deref().is_some_and(|v| v != h.value)
+                    {
+                        continue;
+                    }
+                    if let Some(expected) = m.expected_prev_rv {
+                        if h.exact {
+                            if h.rv != expected {
+                                continue;
+                            }
+                        } else if expected < h.rv || expected > self.rv_cap {
+                            continue;
+                        } else {
+                            floor = floor.max(expected);
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            // The link's own commit RV: strictly above everything before it,
+            // at most the final List's RV.
+            let (rv, exact) = match m.exact_rv {
+                Some(known) => {
+                    if known <= floor || known > self.rv_cap {
+                        continue;
+                    }
+                    (known, true)
+                }
+                None => match floor.checked_add(1) {
+                    Some(lowest) if lowest <= self.rv_cap => (lowest, false),
+                    _ => continue,
+                },
+            };
+            let next_head = if m.kind == WatchEventKind::Deleted {
+                None
+            } else {
+                let Some(value) = m.value.as_deref() else {
+                    continue;
+                };
+                Some(ChainHead { value, rv, exact })
+            };
+            if let (Some(flag), Some(&m_idx)) = (self.used.get_mut(slot), self.candidates.get(slot))
+            {
+                *flag = true;
+                self.chain.push(m_idx);
+            }
+            if self.extend(next_head, rv) {
+                return true;
+            }
+            self.chain.pop();
+            if let Some(flag) = self.used.get_mut(slot) {
+                *flag = false;
+            }
+        }
+        false
+    }
+}
+
 fn augment_match(
     u: usize,
     adj: &[(usize, Vec<usize>)],
@@ -1924,6 +2090,7 @@ fn augment_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv_model::ListRvMode;
 
     fn sample_crud_ops() -> (
         Vec<Operation<KvInput, KvOutput>>,
@@ -2613,7 +2780,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn r3_p1_4_late_committing_create_after_sentinel_passes_watch_and_wgl() {
-        use crate::kv_model::{KvModel, ListRvMode};
+        use crate::kv_model::KvModel;
         use crate::porcupine::{CheckConfig, check_operations};
 
         let mut snap_at_2 = BTreeMap::new();
@@ -2762,6 +2929,16 @@ mod tests {
     fn r3_p1_4_without_exact_snapshot_only_an_ambiguous_delete_excuses_a_vanished_key() {
         // `ambiguous_delete`: `None` = no timed-out Delete at all, `Some(p)` =
         // a timed-out Delete of `k` carrying resourceVersion precondition `p`.
+        // Final quorum List at RV 6 no longer holds `k`.
+        let mut final_live = BTreeMap::new();
+        final_live.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 5,
+            },
+        );
+        let final_live = final_live;
         let history = |ambiguous_delete: Option<Option<u64>>| {
             let mut ops = vec![
                 Operation {
@@ -2827,6 +3004,21 @@ mod tests {
                     return_: 17,
                 });
             }
+            // The final List is part of the history, so the validator knows
+            // when the final observation was taken.
+            ops.push(Operation {
+                id: 5,
+                client_id: 2,
+                input: KvInput::List {
+                    mode: ListRvMode::Quorum,
+                },
+                call: 30,
+                output: KvOutput::ListOk {
+                    list_rv: 6,
+                    items: final_live.clone(),
+                },
+                return_: 31,
+            });
             ops
         };
         let data_event = |kind, key: &str, value: &str, rv, recv_ns| RecordedWatchEvent {
@@ -2854,15 +3046,6 @@ mod tests {
             completed_cleanly: true,
             required_fence_rv: Some(5),
         };
-        // Final quorum List at RV 6 no longer holds `k`.
-        let mut final_live = BTreeMap::new();
-        final_live.insert(
-            "drain".to_owned(),
-            LiveEntry {
-                value: "d".to_owned(),
-                rv: 5,
-            },
-        );
 
         let errs = WatchValidator::default()
             .validate_with_baseline(
@@ -2916,6 +3099,31 @@ mod tests {
             "expected FinalStateMismatch, got {errs:?}"
         );
 
+        // The excusing Delete must have been invoked before the final List
+        // returned: a request sent afterwards cannot have shaped it.
+        let mut too_late = history(Some(None));
+        for op in &mut too_late {
+            if op.id == 4 {
+                op.call = 40;
+                op.return_ = 41;
+            }
+        }
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                std::slice::from_ref(&watch),
+                &too_late,
+                1,
+                &BTreeMap::new(),
+                6,
+                &final_live,
+            )
+            .expect_err("a Delete invoked after the final List cannot excuse the vanished k@4");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs:?}"
+        );
+
         // The excusing Delete must also be unused: when the watch's own
         // DELETED(k)@3 can only have come from the timed-out Delete, that
         // request is spent and cannot remove `k@4` as well.
@@ -2956,7 +3164,24 @@ mod tests {
             output,
             return_,
         };
-        let history = |late_value: Option<&str>| {
+        let mut final_live = BTreeMap::new();
+        final_live.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 2,
+            },
+        );
+        final_live.insert(
+            "k".to_owned(),
+            LiveEntry {
+                value: "late".to_owned(),
+                rv: 3,
+            },
+        );
+        let final_live = final_live;
+        // `late`: value and invocation time of a timed-out Create of `k`.
+        let history = |late: Option<(&str, u64)>| {
             let mut ops = vec![op(
                 0,
                 KvInput::Create {
@@ -2967,20 +3192,33 @@ mod tests {
                 KvOutput::Created { rv: 2 },
                 11,
             )];
-            if let Some(value) = late_value {
+            if let Some((value, call)) = late {
                 ops.push(op(
                     1,
                     KvInput::Create {
                         key: "k".to_owned(),
                         value: value.to_owned(),
                     },
-                    5,
+                    call,
                     KvOutput::Unknown {
                         detail: "timeout".to_owned(),
                     },
-                    6,
+                    call + 1,
                 ));
             }
+            // The final List (returned at 21ns) is part of the history.
+            ops.push(op(
+                2,
+                KvInput::List {
+                    mode: ListRvMode::Quorum,
+                },
+                20,
+                KvOutput::ListOk {
+                    list_rv: 4,
+                    items: final_live.clone(),
+                },
+                21,
+            ));
             ops
         };
         let watch = WatchStreamRecord {
@@ -3002,21 +3240,6 @@ mod tests {
             completed_cleanly: true,
             required_fence_rv: Some(2),
         };
-        let mut final_live = BTreeMap::new();
-        final_live.insert(
-            "drain".to_owned(),
-            LiveEntry {
-                value: "d".to_owned(),
-                rv: 2,
-            },
-        );
-        final_live.insert(
-            "k".to_owned(),
-            LiveEntry {
-                value: "late".to_owned(),
-                rv: 3,
-            },
-        );
         let run = |ops: &[Operation<KvInput, KvOutput>]| {
             WatchValidator::default().validate_with_baseline(
                 std::slice::from_ref(&watch),
@@ -3028,12 +3251,18 @@ mod tests {
             )
         };
 
-        let ok = run(&history(Some("late")));
+        let ok = run(&history(Some(("late", 5))));
         assert!(
             ok.is_ok(),
             "a timed-out Create may commit after the sentinel: {ok:?}"
         );
-        for ops in [history(None), history(Some("other"))] {
+        // No writer, a writer of another value, or the right writer invoked
+        // only after the final List had already returned.
+        for ops in [
+            history(None),
+            history(Some(("other", 5))),
+            history(Some(("late", 30))),
+        ] {
             let errs = run(&ops).expect_err("k=late@3 has no possible writer");
             assert!(
                 errs.iter()
@@ -3041,6 +3270,202 @@ mod tests {
                 "expected FinalStateMismatch, got {errs:?}"
             );
         }
+    }
+
+    // R5 finding 4: without an Exact snapshot at the fence, a key that
+    // differs in the later final List needs a feasible CHAIN of late commits
+    // from the version the stream ended on to the final version, inside the
+    // final List's RV.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r5_p0_4_fallback_needs_a_feasible_chain_within_the_final_rv() {
+        let op = |id, input, call, output, return_| Operation {
+            id,
+            client_id: id,
+            input,
+            call,
+            output,
+            return_,
+        };
+        let unknown = || KvOutput::Unknown {
+            detail: "timeout".to_owned(),
+        };
+        let update = |expected_rv: u64, value: &str| KvInput::Update {
+            key: "k".to_owned(),
+            expected_rv,
+            value: value.to_owned(),
+        };
+        let delete = |precondition_rv: Option<u64>| KvInput::Delete {
+            key: "k".to_owned(),
+            precondition_rv,
+        };
+        let create = |value: &str| KvInput::Create {
+            key: "k".to_owned(),
+            value: value.to_owned(),
+        };
+        // The stream ends on the survivor `k=v@4` and the fence `drain@5`.
+        let watch = WatchStreamRecord {
+            watch_id: 0,
+            label: "drained-at-sentinel".to_owned(),
+            start_rv: 3,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(BTreeMap::new()),
+            events: vec![
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Added,
+                    key: Some("k".to_owned()),
+                    value: Some("v".to_owned()),
+                    rv: 4,
+                    initial_events_end: false,
+                    recv_ns: 15,
+                },
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Added,
+                    key: Some("drain".to_owned()),
+                    value: Some("d".to_owned()),
+                    rv: 5,
+                    initial_events_end: false,
+                    recv_ns: 19,
+                },
+            ],
+            completed_cleanly: true,
+            required_fence_rv: Some(5),
+        };
+        // `late`: timed-out requests on `k` (invoked at 16ns unless stated);
+        // `final_k`: what the final List at `final_rv` holds for `k`.
+        let verdict = |late: Vec<(KvInput, u64)>, final_rv: u64, final_k: Option<(&str, u64)>| {
+            let mut final_live = BTreeMap::new();
+            final_live.insert(
+                "drain".to_owned(),
+                LiveEntry {
+                    value: "d".to_owned(),
+                    rv: 5,
+                },
+            );
+            if let Some((value, rv)) = final_k {
+                final_live.insert(
+                    "k".to_owned(),
+                    LiveEntry {
+                        value: value.to_owned(),
+                        rv,
+                    },
+                );
+            }
+            let mut ops = vec![
+                op(0, create("v"), 14, KvOutput::Created { rv: 4 }, 15),
+                op(
+                    1,
+                    KvInput::Create {
+                        key: "drain".to_owned(),
+                        value: "d".to_owned(),
+                    },
+                    18,
+                    KvOutput::Created { rv: 5 },
+                    19,
+                ),
+            ];
+            for (i, (input, call)) in late.into_iter().enumerate() {
+                ops.push(op(2 + i, input, call, unknown(), call + 1));
+            }
+            ops.push(op(
+                100,
+                KvInput::List {
+                    mode: ListRvMode::Quorum,
+                },
+                30,
+                KvOutput::ListOk {
+                    list_rv: final_rv,
+                    items: final_live.clone(),
+                },
+                31,
+            ));
+            WatchValidator::default().validate_with_baseline(
+                std::slice::from_ref(&watch),
+                &ops,
+                3,
+                &BTreeMap::new(),
+                final_rv,
+                &final_live,
+            )
+        };
+        let assert_mismatch = |res: Result<WatchReport, Vec<WatchViolation>>, why: &str| {
+            let errs = res.expect_err(why);
+            assert!(
+                errs.iter()
+                    .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+                "{why}: expected FinalStateMismatch, got {errs:?}"
+            );
+        };
+
+        // Reviewer history: survivor k@4, fence 5, final List at 6 without k,
+        // and only an ambiguous Delete(k, expected = 7). Nobody can have
+        // written k@7 at or below the final RV 6.
+        assert_mismatch(
+            verdict(vec![(delete(Some(7)), 16)], 6, None),
+            "Delete(expected 7) cannot remove k@4 by a List at rv 6",
+        );
+        // ... not even with a later final List: no writer produced k@7.
+        assert_mismatch(
+            verdict(vec![(delete(Some(7)), 16)], 9, None),
+            "nobody wrote k@7",
+        );
+        assert_mismatch(
+            verdict(vec![(delete(Some(6)), 16)], 9, None),
+            "nobody wrote k@6",
+        );
+
+        // A real intervening update followed by its conditional Delete:
+        // Update(expected 4) commits at 6, Delete(expected 6) at 7.
+        let chain = || vec![(update(4, "w"), 16), (delete(Some(6)), 17)];
+        let ok = verdict(chain(), 7, None);
+        assert!(ok.is_ok(), "update@6 then delete@7 explains it: {ok:?}");
+        // The same chain needs two RVs above the fence; a final List at 6
+        // leaves room for one.
+        assert_mismatch(
+            verdict(chain(), 6, None),
+            "two late commits do not fit in (5, 6]",
+        );
+        // The Delete may also name a later RV the Update can have taken.
+        let ok = verdict(vec![(update(4, "w"), 16), (delete(Some(7)), 17)], 8, None);
+        assert!(ok.is_ok(), "update@7 then delete@8: {ok:?}");
+        assert_mismatch(
+            verdict(vec![(update(4, "w"), 16), (delete(Some(7)), 17)], 7, None),
+            "update@7 leaves no RV for the delete at or below 7",
+        );
+        // The Update itself must build on the survivor.
+        assert_mismatch(
+            verdict(vec![(update(3, "w"), 16), (delete(Some(6)), 17)], 7, None),
+            "Update(expected 3) cannot apply to k@4",
+        );
+        // Every link must have been invoked before the final List returned.
+        assert_mismatch(
+            verdict(vec![(update(4, "w"), 16), (delete(Some(6)), 40)], 7, None),
+            "the Delete was sent after the final List",
+        );
+
+        // A key that changed instead of vanishing follows the same rule.
+        let ok = verdict(vec![(update(4, "w"), 16)], 6, Some(("w", 6)));
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_mismatch(
+            verdict(vec![(create("n"), 16)], 6, Some(("n", 6))),
+            "a Create cannot replace the live k@4 without a Delete",
+        );
+        let ok = verdict(
+            vec![(delete(None), 16), (create("n"), 17)],
+            7,
+            Some(("n", 7)),
+        );
+        assert!(ok.is_ok(), "delete@6 then create@7: {ok:?}");
+        assert_mismatch(
+            verdict(
+                vec![(delete(None), 16), (create("n"), 17)],
+                7,
+                Some(("n", 6)),
+            ),
+            "the re-Create cannot sit at 6 when the Delete needs an RV first",
+        );
     }
 
     // R4 finding 6: a stream without a seeded initial state still knows the

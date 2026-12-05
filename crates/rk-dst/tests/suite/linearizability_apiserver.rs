@@ -41,14 +41,17 @@ use rk_apiserver::auth::{Authorizer, AuthzAttributes, Decision};
 use rk_apiserver::{ApiPipeline, ApiServer, ServerHandle};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_client_api::{
-    CollectionRef, CreateOptions, GetOptions, GroupVersionResource, ObjectRef, RequestContext,
-    RkClient, UpdateOptions,
+    CollectionRef, CreateOptions, DeleteOptions, GetOptions, GroupVersionResource, ObjectRef,
+    RequestContext, RkClient, UpdateOptions,
 };
 use rk_client_remote::{WirePreference, decode_kube_message, encode_kube_message};
 use rk_dst::k8s_driver::{
-    DriverConfig, DriverErrorKind, TargetConfig, WireMode, run_http_linearizability,
+    DriverConfig, DriverError, DriverErrorKind, RunVerdict, TargetConfig, WatchEnd, WireMode,
+    run_http_linearizability,
 };
-use rk_dst::kv_model::{GetRvMode, KvInput, KvModel, KvOutput, LiveEntry};
+use rk_dst::kv_model::{
+    DEFAULT_DELETE_RETRY_BUDGET, GetRvMode, KvInput, KvModel, KvOutput, LiveEntry,
+};
 use rk_dst::porcupine::{CheckConfig, CheckResult, Operation, check_operations};
 use rk_dst::watch_validator::{
     RecordedWatchEvent, WatchEventKind, WatchStreamRecord, WatchValidator, WatchViolationKind,
@@ -385,6 +388,73 @@ impl<S: KvStore> KvStore for SharedStore<S> {
     }
 }
 
+/// Text every fault injected by [`FaultInjectingStore`] puts into the error of
+/// the one request it hit (the API server passes a store's `Transient` reason
+/// through to the client). A failure is attributed to an injected fault only
+/// when the failing request's own error carries one of these.
+const INJECTED_FAULT_MARKERS: [&str; 2] =
+    ["injected transient_read", "injected write_not_committed"];
+
+fn injected_fault_in(error_text: &str) -> Option<&'static str> {
+    INJECTED_FAULT_MARKERS
+        .into_iter()
+        .find(|marker| error_text.contains(marker))
+}
+
+/// Decides whether a driver failure may be retried by the fault-injection
+/// test: `Ok(class)` iff the step that failed is one an injected fault can
+/// break AND the error of that very step names the injected fault. Faults
+/// that fired elsewhere in the attempt explain nothing.
+fn classify_driver_failure(e: &DriverError) -> Result<String, String> {
+    let injectable_step = matches!(
+        e.kind,
+        DriverErrorKind::PreflightRead
+            | DriverErrorKind::SeedWrite
+            | DriverErrorKind::BaselineRead
+            | DriverErrorKind::WatchStart
+            | DriverErrorKind::SentinelWrite
+            | DriverErrorKind::FinalRead
+    );
+    if !injectable_step {
+        return Err(format!(
+            "driver step {:?} cannot be broken by an injected fault: {e}",
+            e.kind
+        ));
+    }
+    let Some(marker) = injected_fault_in(&e.message) else {
+        return Err(format!(
+            "driver step {:?} failed for a reason no fault injected into it explains: {e}",
+            e.kind
+        ));
+    };
+    if let Some(cleanup_err) = &e.cleanup_error {
+        classify_cleanup_failure(cleanup_err)?;
+    }
+    Ok(format!("{marker} broke driver step {:?}", e.kind))
+}
+
+/// Same rule for a cleanup failure: every part of it must name the injected
+/// fault that hit that cleanup request.
+fn classify_cleanup_failure(cleanup_err: &str) -> Result<String, String> {
+    for part in cleanup_err.split("; ") {
+        if injected_fault_in(part).is_none() {
+            return Err(format!(
+                "cleanup failed for a reason no fault injected into it explains: {part}"
+            ));
+        }
+    }
+    Ok("injected fault broke cleanup (verdict passed)".to_owned())
+}
+
+/// `true` iff some `Create` of `key` ended in an ambiguous outcome whose own
+/// error names an injected fault.
+fn unresolved_create_is_injected(ops: &[Operation<KvInput, KvOutput>], key: &str) -> bool {
+    ops.iter().any(|op| {
+        matches!(&op.input, KvInput::Create { key: k, .. } if k == key)
+            && matches!(&op.output, KvOutput::Unknown { detail } if injected_fault_in(detail).is_some())
+    })
+}
+
 #[test]
 fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
     // Part A: Live HTTP rk-apiserver backed by FaultInjectingStore<MvccCacher>
@@ -419,6 +489,9 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
             cfg.key_count = 3;
             cfg.watches = 2;
             cfg.wire_mode = WireMode::Mixed;
+            // A create hit by `WriteNotCommitted` never commits; cleanup
+            // waits this long for it before reporting it unresolved.
+            cfg.ambiguous_create_wait = Duration::from_millis(100);
 
             let res = run_http_linearizability(&cfg).await;
             let committed_then_err = faulty.worker_committed_then_error_count() as u64;
@@ -427,6 +500,13 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                 transient_reads + faulty.trace_count("write_not_committed") + committed_then_err;
             server.shutdown().await;
 
+            let leftover = faulty
+                .inner
+                .list_page(b"/registry/configmaps/default/", None, 1000, None)
+                .await
+                .unwrap()
+                .entries
+                .len();
             let retry_class = match res {
                 Ok(r) => {
                     // EVERY completed attempt is a checker verdict on a
@@ -442,43 +522,44 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         "attempt {attempt}: watch validation failed under DST faults: {:?}",
                         r.watch_validation
                     );
-                    if let Some(cleanup_err) = &r.cleanup_error {
-                        // Cleanup reads go through the same fault-injecting
-                        // store; the verdict above was still checked.
+                    // Cleanup never leaves or reports an object it cannot
+                    // account for, and a create it could not resolve is one
+                    // whose own request was hit by an injected fault.
+                    if let Some(unconfirmed) = &r.cleanup_unconfirmed {
                         assert!(
-                            transient_reads > 0,
-                            "attempt {attempt}: cleanup failed although no read fault was injected: {cleanup_err}"
+                            unconfirmed.unowned_objects.is_empty(),
+                            "attempt {attempt}: cleanup found objects it cannot account for: {unconfirmed}"
                         );
-                        "injected read fault broke cleanup (verdict passed)".to_owned()
-                    } else if committed_then_err > 0 {
-                        accepted = Some((r, committed_then_err, total_faults, attempt));
-                        break;
+                        for key in &unconfirmed.unresolved_creates {
+                            assert!(
+                                unresolved_create_is_injected(&r.operations, key),
+                                "attempt {attempt}: create of {key:?} is unresolved although no fault was injected into it"
+                            );
+                        }
+                    }
+                    if let Some(cleanup_err) = &r.cleanup_error {
+                        // Cleanup requests go through the same fault-injecting
+                        // store; the verdict above was still checked.
+                        match classify_cleanup_failure(cleanup_err) {
+                            Ok(class) => class,
+                            Err(why) => panic!("attempt {attempt}: {why}"),
+                        }
                     } else {
+                        assert_eq!(
+                            leftover, 0,
+                            "attempt {attempt}: cleanup reported success but left objects behind"
+                        );
+                        if committed_then_err > 0 {
+                            accepted = Some((r, committed_then_err, total_faults, attempt));
+                            break;
+                        }
                         "passed without firing committed_then_error".to_owned()
                     }
                 }
-                Err(e) => {
-                    // The only driver failures an injected fault can cause:
-                    // a TransientRead hitting a request of one of the
-                    // driver's own setup/drain steps. Baseline corruption, a
-                    // worker rejection, a panic or a collision are never
-                    // retried.
-                    let injected_step = matches!(
-                        e.kind,
-                        DriverErrorKind::PreflightRead
-                            | DriverErrorKind::SeedWrite
-                            | DriverErrorKind::BaselineRead
-                            | DriverErrorKind::WatchStart
-                            | DriverErrorKind::SentinelWrite
-                            | DriverErrorKind::FinalRead
-                    );
-                    assert!(
-                        injected_step && transient_reads > 0,
-                        "attempt {attempt}: driver failed for a reason no injected fault explains ({:?}, transient_reads={transient_reads}): {e}",
-                        e.kind
-                    );
-                    format!("injected read fault broke driver step {:?}", e.kind)
-                }
+                Err(e) => match classify_driver_failure(&e) {
+                    Ok(class) => class,
+                    Err(why) => panic!("attempt {attempt}: {why}"),
+                },
             };
             // A skipped attempt is a driver-level outcome, never a checker
             // verdict; log it so a stress run shows how often and why
@@ -1687,6 +1768,8 @@ fn p1_1_isolated_nonces_collision_rejection_and_uid_guarded_cleanup() {
 struct FailFinalListStore {
     inner: MvccCacher,
     list_calls: AtomicUsize,
+    /// ConfigMap List calls (0-based) that fail.
+    failing_calls: std::ops::Range<usize>,
 }
 
 impl KvStore for FailFinalListStore {
@@ -1722,9 +1805,10 @@ impl KvStore for FailFinalListStore {
         let p = prefix.to_vec();
         let a = start_after.map(<[u8]>::to_vec);
         async move {
-            // Call 0: pre-flight collision list; Call 1: baseline list; Call 2: final list -> FAIL!
-            // Call 3+: cleanup list -> succeed so cleanup can verify and purge all owned objects.
-            if n == 2 && p.starts_with(b"/registry/configmaps/") {
+            // Call 0: pre-flight collision list; Call 1: baseline list;
+            // Calls 2..: the final list and its retries, then the cleanup
+            // lists, which must succeed so cleanup can purge all owned objects.
+            if self.failing_calls.contains(&n) && p.starts_with(b"/registry/configmaps/") {
                 return Err(StoreError::Transient("injected final list failure"));
             }
             self.inner.list_page(&p, a.as_deref(), limit, at).await
@@ -1753,15 +1837,17 @@ impl KvStore for FailFinalListStore {
 #[test]
 fn p1_2_cleanup_runs_even_when_final_list_fails() {
     rt().block_on(async {
+        // Every attempt of the final List (calls 2, 3 and 4) fails.
         let store = Arc::new(FailFinalListStore {
             inner: MvccCacher::new(),
             list_calls: AtomicUsize::new(0),
+            failing_calls: 2..5,
         });
         let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(&url));
-        cfg.workers = 0; // Only pre-flight (0), baseline (1), and final list (2) run!
+        cfg.workers = 0; // Only pre-flight (0), baseline (1), and final list (2..) run!
         cfg.ops_per_worker = 0;
         cfg.watches = 0;
         cfg.cleanup = true;
@@ -1785,6 +1871,27 @@ fn p1_2_cleanup_runs_even_when_final_list_fails() {
             remaining.entries.len()
         );
 
+        server.shutdown().await;
+
+        // R5 P2: ONE transient failure of the final List is retried instead
+        // of throwing the recorded history away.
+        let store = Arc::new(FailFinalListStore {
+            inner: MvccCacher::new(),
+            list_calls: AtomicUsize::new(0),
+            failing_calls: 2..3,
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.workers = 0;
+        cfg.ops_per_worker = 0;
+        cfg.watches = 0;
+        let report = run_http_linearizability(&cfg)
+            .await
+            .expect("a single transient final List failure must be retried");
+        assert!(report.passed(), "{report:?}");
         server.shutdown().await;
     });
 }
@@ -1888,6 +1995,12 @@ fn p1_3_early_eof_watch_fails_with_incomplete_coverage() {
             "early-EOF watch must still carry required_fence_rv = Some(sentinel_rv)"
         );
         assert!(!report.passed());
+        // R5 finding 6: the SERVER ended this stream (with an ERROR event),
+        // so the lost coverage is a proved violation and not the
+        // inconclusive outcome reserved for a driver deadline.
+        assert_eq!(report.watch_runs[0].end, WatchEnd::ServerError);
+        assert!(!report.coverage_lost_to_driver_deadline());
+        assert_eq!(report.verdict(), RunVerdict::Violation);
 
         server.shutdown().await;
     });
@@ -2184,6 +2297,12 @@ impl KvStore for RaceSeedCollisionStore {
                     "rk-lincheck-attempt".to_owned(),
                     "winner-attempt-token".to_owned(),
                 );
+                // The winner is an independent run: its Create carries its
+                // own nonce, it cannot know the loser's.
+                anns.insert(
+                    "rk-lincheck-create".to_owned(),
+                    "00000000000000000000000000000001".to_owned(),
+                );
                 if let Some(d) = cm.data.as_mut() {
                     d.insert("v".to_owned(), "winner-seed-value".to_owned());
                 }
@@ -2225,8 +2344,8 @@ fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
         // Case 0: the loser's seed CREATE gets a definite `AlreadyExists`
         //         (cleanup is skipped outright).
         // Case 1: the loser's seed CREATE fails ambiguously, so cleanup runs and
-        //         lists the winner's same-name, same-label seed; only the
-        //         per-attempt marker stops it from adopting the winner's UID.
+        //         lists the winner's same-name, same-label seed. Nothing proves
+        //         the loser created it, so it is left alone and reported.
         for (case, ambiguous) in [false, true].into_iter().enumerate() {
             let store = Arc::new(RaceSeedCollisionStore {
                 inner: MvccCacher::new(),
@@ -2245,10 +2364,26 @@ fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
             cfg.ops_per_worker = 2;
             cfg.watches = 0;
             cfg.cleanup = true;
+            cfg.ambiguous_create_wait = Duration::from_millis(300);
 
             let err = run_http_linearizability(&cfg)
                 .await
                 .expect_err("loser of a same-nonce seed collision MUST fail");
+            // R5 findings 1 + 9: after the ambiguous seed create, cleanup
+            // reports both what it could not resolve (its own create) and
+            // what it found but cannot call its own (the winner's seed).
+            match &err.cleanup_unconfirmed {
+                None => assert!(!ambiguous, "case {case}: {err}"),
+                Some(unconfirmed) => {
+                    assert!(ambiguous, "case {case}: {err}");
+                    assert_eq!(unconfirmed.unresolved_creates.len(), 1, "{unconfirmed}");
+                    assert!(unconfirmed.unresolved_creates[0].ends_with("seed"));
+                    assert_eq!(unconfirmed.unowned_objects.len(), 1, "{unconfirmed}");
+                    let unowned = &unconfirmed.unowned_objects[0];
+                    assert_eq!(unowned.uid, "winner-uid-9999");
+                    assert!(!unowned.carries_attempt_marker);
+                }
+            }
             let (err_kind, err) = (err.kind, err.to_string());
             assert!(
                 err.contains("did not commit cleanly"),
@@ -2613,6 +2748,10 @@ enum ForeignObject {
     /// Created at `<prefix>k0` right after a worker's Delete of the run's
     /// own `k0` commits (a same-named replacement).
     ReplacesFirstDeletedKey,
+    /// Like `ReplacesFirstDeletedKey`, but the replacement is re-created
+    /// from the deleted object's manifest: run label, attempt annotation,
+    /// create nonce and value are all preserved; only the UID is new.
+    ExactCopyReplacesFirstDeletedKey,
 }
 
 /// Programmable store for the R4 driver regressions.
@@ -2629,6 +2768,9 @@ struct R4Store {
     foreign: ForeignObject,
     /// `(store key, revision)` of the injected foreign object.
     foreign_at: Mutex<Option<(Vec<u8>, Revision)>>,
+    /// The object the latest committed Create of `k0` stored: the manifest an
+    /// exact copy is re-created from (create nonce included).
+    k0_created_as: Mutex<Option<Vec<u8>>>,
 }
 
 impl R4Store {
@@ -2641,6 +2783,7 @@ impl R4Store {
             fail_cleanup_deletes: false,
             foreign: ForeignObject::Never,
             foreign_at: Mutex::new(None),
+            k0_created_as: Mutex::new(None),
         }
     }
 
@@ -2648,6 +2791,10 @@ impl R4Store {
     /// but with its own UID, value and attempt marker and WITHOUT the run
     /// label (so it stays outside the run's scoped Lists and watches and is
     /// reachable only by name, as a worker request would reach it).
+    ///
+    /// For [`ForeignObject::ExactCopyReplacesFirstDeletedKey`] everything
+    /// but the UID is kept instead: the object is indistinguishable from the
+    /// run's own by any label or annotation.
     async fn inject_foreign(&self, key: Vec<u8>, template: &[u8]) {
         let (mut cm, fmt) = decode_stored_cm(template);
         let name = String::from_utf8_lossy(&key)
@@ -2657,14 +2804,16 @@ impl R4Store {
             .to_owned();
         cm.metadata.name = name;
         cm.metadata.uid = FOREIGN_UID.to_owned();
-        cm.metadata.labels = None;
-        cm.metadata
-            .annotations
-            .get_or_insert_with(BTreeMap::new)
-            .insert("rk-lincheck-attempt".to_owned(), FOREIGN_MARKER.to_owned());
-        cm.data
-            .get_or_insert_with(BTreeMap::new)
-            .insert("v".to_owned(), FOREIGN_VALUE.to_owned());
+        if self.foreign != ForeignObject::ExactCopyReplacesFirstDeletedKey {
+            cm.metadata.labels = None;
+            cm.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert("rk-lincheck-attempt".to_owned(), FOREIGN_MARKER.to_owned());
+            cm.data
+                .get_or_insert_with(BTreeMap::new)
+                .insert("v".to_owned(), FOREIGN_VALUE.to_owned());
+        }
         let out = self
             .inner
             .txn(TxnRequest::create(key.clone(), encode_stored_cm(&cm, fmt)))
@@ -2751,8 +2900,11 @@ impl KvStore for R4Store {
             is_configmap && req.key.ends_with(b"seed") && matches!(req.expect, ExpectRev::Absent);
         let inject_before =
             self.foreign == ForeignObject::AfterPreflight && not_yet_injected && seed_create;
-        let inject_after = self.foreign == ForeignObject::ReplacesFirstDeletedKey
-            && not_yet_injected
+        let inject_after = matches!(
+            self.foreign,
+            ForeignObject::ReplacesFirstDeletedKey
+                | ForeignObject::ExactCopyReplacesFirstDeletedKey
+        ) && not_yet_injected
             && is_configmap
             && !post_drain
             && is_delete
@@ -2778,17 +2930,41 @@ impl KvStore for R4Store {
                 }
             }
             let key = req.key.to_vec();
-            // The run's own object is the template of its replacement.
+            // The run's own object is the template of its replacement: as
+            // stored now, or (exact copy) as it was created.
             let template = if inject_after {
-                self.inner.get(&key, None).await?.0
+                let stored = self
+                    .inner
+                    .get(&key, None)
+                    .await?
+                    .0
+                    .map(|e| e.value.to_vec());
+                if self.foreign == ForeignObject::ExactCopyReplacesFirstDeletedKey {
+                    stored.and(self.k0_created_as.lock().unwrap().clone())
+                } else {
+                    stored
+                }
             } else {
                 None
             };
+            let created_as = match &req.op {
+                WriteOp::Put { value, .. }
+                    if is_configmap
+                        && key.ends_with(b"-k0")
+                        && matches!(req.expect, ExpectRev::Absent) =>
+                {
+                    Some(value.to_vec())
+                }
+                _ => None,
+            };
             let out = self.inner.txn(req).await?;
+            if let (Some(created_as), TxnOutcome::Committed { .. }) = (created_as, &out) {
+                *self.k0_created_as.lock().unwrap() = Some(created_as);
+            }
             if let (Some(template), TxnOutcome::Committed { .. }) = (template, &out) {
                 // Two worker Deletes can both reach this point; one injects.
                 if self.foreign_at.lock().unwrap().is_none() {
-                    self.inject_foreign(key, &template.value).await;
+                    self.inject_foreign(key, &template).await;
                 }
             }
             Ok(out)
@@ -2856,6 +3032,8 @@ fn r4_p0_1_workers_and_cleanup_never_touch_an_object_the_attempt_does_not_own() 
                 report.op_counts
             );
             assert_eq!(report.cleanup_error, None, "{foreign:?}");
+            // Outside the run's label scope: cleanup does not even see it.
+            assert_eq!(report.cleanup_unconfirmed, None, "{foreign:?}");
 
             let (foreign_key, foreign_rev) =
                 store.foreign_at.lock().unwrap().clone().unwrap_or_else(|| {
@@ -2988,6 +3166,8 @@ fn r4_p0_1_uid_guarded_deletes_keep_a_clean_run_linearizable() {
             };
             KvModel::with_initial(report.initial_rv, initial)
                 .with_incarnation_guards(guards)
+                .with_observation_floors(report.observation_floors.clone())
+                .with_delete_retry_budget(report.delete_retry_budget)
                 .with_history_hints(&report.operations, &report.watches)
         };
         let with_guards =
@@ -3005,8 +3185,8 @@ fn r4_p0_1_uid_guarded_deletes_keep_a_clean_run_linearizable() {
 }
 
 // R4 finding 7: the drain fence is announced as soon as the sentinel RV is
-// known. A stream that already delivered the sentinel must not be left on its
-// idle timer while a slow final List runs.
+// known. A stream that already delivered the sentinel stops there and is not
+// kept on any driver timer while a slow final List runs.
 #[test]
 fn r4_p1_7_slow_final_list_does_not_expire_a_fully_covered_watch() {
     rt().block_on(async {
@@ -3014,7 +3194,7 @@ fn r4_p1_7_slow_final_list_does_not_expire_a_fully_covered_watch() {
             post_drain_list_delay: Duration::from_millis(2000),
             ..R4Store::new()
         });
-        // No periodic bookmarks: only data events reset a stream's idle timer.
+        // No periodic bookmarks: after the sentinel the streams stay silent.
         let server = bind_apiserver_with_bookmarks(
             SharedStore(Arc::clone(&store)),
             Duration::from_secs(3600),
@@ -3026,14 +3206,14 @@ fn r4_p1_7_slow_final_list_does_not_expire_a_fully_covered_watch() {
         cfg.workers = 0;
         cfg.ops_per_worker = 0;
         cfg.watches = 2;
-        cfg.watch_idle_timeout = Duration::from_millis(750);
+        cfg.watch_drain_timeout = Duration::from_millis(750);
         cfg.cleanup = false;
 
         let started = Instant::now();
         let report = run_http_linearizability(&cfg).await.expect("driver");
         assert!(
             started.elapsed() >= Duration::from_millis(2000),
-            "the final List must have been delayed past the idle timeout"
+            "the final List must have been delayed past the drain timeout"
         );
         for w in &report.watches {
             assert!(
@@ -3041,6 +3221,10 @@ fn r4_p1_7_slow_final_list_does_not_expire_a_fully_covered_watch() {
                 "watch {} covered the sentinel and must complete cleanly",
                 w.label
             );
+        }
+        for run in &report.watch_runs {
+            assert_eq!(run.end, WatchEnd::ReachedFence, "{run:?}");
+            assert_eq!(run.segments, 1, "{run:?}");
         }
         assert!(
             report.watch_validation.is_ok(),
@@ -3082,7 +3266,7 @@ fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced
 
         // 20 store-level conflicts: the first DELETE burns the server's 16
         // internal retries and answers 409 with the object untouched.
-        let (report, remaining) = run(20).await;
+        let (report, remaining) = Box::pin(run(20)).await;
         assert_eq!(report.cleanup_error, None);
         assert!(report.passed());
         assert_eq!(
@@ -3091,7 +3275,7 @@ fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced
         );
 
         // Conflicts forever: cleanup gives up and says so; the verdict stays.
-        let (report, remaining) = run(usize::MAX).await;
+        let (report, remaining) = Box::pin(run(usize::MAX)).await;
         let cleanup_err = report
             .cleanup_error
             .as_deref()
@@ -3174,5 +3358,798 @@ fn r4_p1_9_cleanup_failure_never_discards_a_checker_failure() {
         assert_eq!(err.kind, DriverErrorKind::Collision);
         assert!(err.message.contains("pre-existing object collision"));
         server.shutdown().await;
+    });
+}
+
+// ============================================================================
+// 9. R5 Regression Tests (findings 1, 3, 6, 8, 9)
+// ============================================================================
+
+// R5 finding 1: another client re-creates one of the run's objects from its
+// manifest, keeping the run label, the attempt annotation and the create
+// nonce; the server gives the replacement a new UID. No marker distinguishes
+// it from the run's own object, so only the UID-based ownership rule keeps
+// workers and cleanup away from it.
+#[test]
+fn r5_p0_1_cleanup_never_adopts_a_replacement_that_copies_every_marker() {
+    rt().block_on(async {
+        let store = Arc::new(R4Store {
+            foreign: ForeignObject::ExactCopyReplacesFirstDeletedKey,
+            ..R4Store::new()
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let url = format!("http://{}", server.local_addr());
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+        cfg.seed = 7;
+        cfg.workers = 3;
+        cfg.ops_per_worker = 40;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.cleanup = true;
+
+        // The run is contaminated by design, so its verdict is not the
+        // subject here; it must complete without a driver error though.
+        let report = run_http_linearizability(&cfg)
+            .await
+            .unwrap_or_else(|e| panic!("driver error: {e}"));
+        let (foreign_key, foreign_rev) = store
+            .foreign_at
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the replacement was never injected");
+
+        // The replacement is still stored, at the revision it was created at.
+        let remaining = stored_configmaps(&store).await;
+        assert_eq!(
+            remaining.len(),
+            1,
+            "exactly the replacement must remain, got {} entries",
+            remaining.len()
+        );
+        let entry = &remaining[0];
+        assert_eq!(entry.key.as_ref(), foreign_key.as_slice());
+        assert_eq!(entry.mod_rev, foreign_rev, "the replacement was rewritten");
+        let (cm, _) = decode_stored_cm(&entry.value);
+        assert_eq!(cm.metadata.uid, FOREIGN_UID);
+        // It really does carry every marker of the run's own objects.
+        let annotations = cm.metadata.annotations.clone().unwrap_or_default();
+        assert!(annotations.contains_key("rk-lincheck-attempt"));
+        assert!(annotations.contains_key("rk-lincheck-create"));
+        assert_ne!(
+            annotations.get("rk-lincheck-attempt").map(String::as_str),
+            Some(FOREIGN_MARKER)
+        );
+        assert!(
+            cm.metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key("rk-lincheck-run"))
+        );
+
+        // Cleanup did its job on everything it owns and surfaced the object
+        // it could not prove to be its own instead of deleting it.
+        assert_eq!(report.cleanup_error, None);
+        let unconfirmed = report
+            .cleanup_unconfirmed
+            .as_ref()
+            .expect("the replacement must be reported");
+        assert!(unconfirmed.unresolved_creates.is_empty(), "{unconfirmed}");
+        assert_eq!(unconfirmed.unowned_objects.len(), 1, "{unconfirmed}");
+        let unowned = &unconfirmed.unowned_objects[0];
+        assert_eq!(unowned.uid, FOREIGN_UID);
+        assert_eq!(unowned.name, cm.metadata.name);
+        assert!(unowned.carries_attempt_marker);
+        assert!(!report.passed());
+
+        server.shutdown().await;
+    });
+}
+
+/// Watch cursor of [`R5Store`].
+struct R5Watch<W> {
+    inner: W,
+    withhold_drain_event: bool,
+    /// Drop the first ADDED event of a worker key on this stream.
+    drop_one_worker_added: bool,
+}
+
+impl<W: WatchCursor> WatchCursor for R5Watch<W> {
+    fn rev_has_more(&self) -> bool {
+        self.inner.rev_has_more()
+    }
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
+        loop {
+            let ev = match self.inner.poll_event(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(ev)) => ev,
+            };
+            if let WatchEvent::Added { entry } = &ev {
+                let is_drain = entry.key.ends_with(b"drain");
+                if self.withhold_drain_event && is_drain {
+                    continue;
+                }
+                if self.drop_one_worker_added && !is_drain && !entry.key.ends_with(b"seed") {
+                    self.drop_one_worker_added = false;
+                    continue;
+                }
+            }
+            return Poll::Ready(Ok(ev));
+        }
+    }
+}
+
+type DeleteRoundTicket = tokio::sync::oneshot::Sender<()>;
+
+/// Programmable store for the R5 driver regressions.
+struct R5Store {
+    inner: MvccCacher,
+    drain_seen: AtomicBool,
+    /// Finding 3: every Delete txn of a key ending in `contended` first hands
+    /// the test a ticket and waits until the test returns it.
+    delete_rounds: Mutex<Option<tokio::sync::mpsc::Sender<DeleteRoundTicket>>>,
+    /// Finding 6: never deliver the drain sentinel's ADDED event on a watch.
+    withhold_drain_event: bool,
+    /// Finding 6: every watch also drops its first worker-key ADDED event.
+    drop_one_worker_added: bool,
+    /// Finding 8: fail the next read of a worker key with the injected-fault
+    /// marker, once.
+    inject_one_get_fault: AtomicBool,
+    injected_get_faults: AtomicUsize,
+    /// Finding 8: fail every ConfigMap List after the drain sentinel with
+    /// this reason.
+    post_drain_list_error: Option<&'static str>,
+    /// Finding 9: answer the first worker Create of `k0` with an ambiguous
+    /// error WITHOUT committing it, and keep the request.
+    hold_first_k0_create: bool,
+    held_create: Mutex<Option<TxnRequest>>,
+    create_was_held: AtomicBool,
+    /// Finding 9: commit the held Create right after cleanup has deleted the
+    /// seed (the last of the run's proven objects).
+    commit_held_after_seed_delete: bool,
+}
+
+impl R5Store {
+    fn new() -> Self {
+        Self {
+            inner: MvccCacher::new(),
+            drain_seen: AtomicBool::new(false),
+            delete_rounds: Mutex::new(None),
+            withhold_drain_event: false,
+            drop_one_worker_added: false,
+            inject_one_get_fault: AtomicBool::new(false),
+            injected_get_faults: AtomicUsize::new(0),
+            post_drain_list_error: None,
+            hold_first_k0_create: false,
+            held_create: Mutex::new(None),
+            create_was_held: AtomicBool::new(false),
+            commit_held_after_seed_delete: false,
+        }
+    }
+
+    /// Commits the held Create now, as a request that reached the store late.
+    async fn commit_held(&self) -> Option<TxnOutcome> {
+        let held = self.held_create.lock().unwrap().take()?;
+        Some(self.inner.txn(held).await.expect("late commit"))
+    }
+
+    async fn stored(&self) -> Vec<KvEntry> {
+        self.inner
+            .list_page(b"/registry/configmaps/default/", None, 1000, None)
+            .await
+            .unwrap()
+            .entries
+    }
+}
+
+impl KvStore for R5Store {
+    type Watch = R5Watch<<MvccCacher as KvStore>::Watch>;
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let k = key.to_vec();
+        let is_worker_key = k.starts_with(b"/registry/configmaps/")
+            && !k.ends_with(b"seed")
+            && !k.ends_with(b"drain");
+        let inject = is_worker_key && self.inject_one_get_fault.swap(false, Ordering::SeqCst);
+        async move {
+            if inject {
+                self.injected_get_faults.fetch_add(1, Ordering::SeqCst);
+                return Err(StoreError::Transient("injected transient_read"));
+            }
+            self.inner.get(&k, at).await
+        }
+    }
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let fail = if self.drain_seen.load(Ordering::SeqCst)
+            && prefix.starts_with(b"/registry/configmaps/")
+        {
+            self.post_drain_list_error
+        } else {
+            None
+        };
+        let p = prefix.to_vec();
+        let a = start_after.map(<[u8]>::to_vec);
+        async move {
+            if let Some(reason) = fail {
+                return Err(StoreError::Transient(reason));
+            }
+            self.inner.list_page(&p, a.as_deref(), limit, at).await
+        }
+    }
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        let is_configmap = req.key.starts_with(b"/registry/configmaps/");
+        let is_create = matches!(req.expect, ExpectRev::Absent);
+        let is_delete = matches!(req.op, WriteOp::Delete);
+        if is_configmap && is_create && req.key.ends_with(b"drain") {
+            self.drain_seen.store(true, Ordering::SeqCst);
+        }
+        let post_drain = self.drain_seen.load(Ordering::SeqCst);
+        let round_tx = if is_configmap && is_delete && req.key.ends_with(b"contended") {
+            self.delete_rounds.lock().unwrap().clone()
+        } else {
+            None
+        };
+        let hold = self.hold_first_k0_create
+            && is_configmap
+            && is_create
+            && !post_drain
+            && req.key.ends_with(b"-k0")
+            && !self.create_was_held.swap(true, Ordering::SeqCst);
+        let commit_held_after = self.commit_held_after_seed_delete
+            && is_configmap
+            && is_delete
+            && post_drain
+            && req.key.ends_with(b"seed");
+        async move {
+            if let Some(round_tx) = round_tx {
+                let (ticket, returned) = tokio::sync::oneshot::channel();
+                if round_tx.send(ticket).await.is_ok() {
+                    drop(returned.await);
+                }
+            }
+            if hold {
+                *self.held_create.lock().unwrap() = Some(req);
+                return Err(StoreError::UncertainWrite);
+            }
+            let out = self.inner.txn(req).await?;
+            if commit_held_after && matches!(out, TxnOutcome::Committed { .. }) {
+                let late = self.commit_held().await;
+                assert!(
+                    matches!(late, Some(TxnOutcome::Committed { .. })),
+                    "the held Create must commit once the name is free: {late:?}"
+                );
+            }
+            Ok(out)
+        }
+    }
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.inner.batch_txn(req)
+    }
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        Ok(R5Watch {
+            inner: self.inner.subscribe(prefix, from_rev)?,
+            withhold_drain_event: self.withhold_drain_event,
+            drop_one_worker_added: self.drop_one_worker_added,
+        })
+    }
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        Ok(R5Watch {
+            inner: self.inner.watch_list(prefix)?,
+            withhold_drain_event: self.withhold_drain_event,
+            drop_one_worker_added: self.drop_one_worker_added,
+        })
+    }
+}
+
+// R5 finding 3: the RustKube API server answers 409 to a Delete whose UID
+// precondition still holds once its read-then-CAS loop has lost
+// `DEFAULT_DELETE_RETRY_BUDGET` rounds in a row. Here every round of a real
+// request loses to a real overlapping Update; the recorded history must be
+// accepted with the server's budget, and rejected for a server declared to
+// retry without bound.
+#[test]
+fn r5_p0_3_real_retry_exhaustion_409_is_accepted_only_with_its_overlapping_writes() {
+    rt().block_on(async {
+        let (round_tx, mut round_rx) = tokio::sync::mpsc::channel(1);
+        let store = Arc::new(R5Store {
+            delete_rounds: Mutex::new(Some(round_tx)),
+            ..R5Store::new()
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let client = TargetConfig::plain_url(format!("http://{}", server.local_addr()))
+            .build_client(WirePreference::JsonOnly)
+            .unwrap();
+        let ctx = RequestContext::default();
+        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "default");
+        let name = "r5-contended";
+        let target =
+            ObjectRef::namespaced(GroupVersionResource::core_v1("configmaps"), "default", name);
+        let epoch = Instant::now();
+        let now = || u64::try_from(epoch.elapsed().as_nanos()).unwrap();
+        let json = rk_client_api::ContentFormat::Json;
+        let mut ops: Vec<Operation<KvInput, KvOutput>> = Vec::new();
+        let mut record = |input: KvInput, call: u64, output: KvOutput, return_: u64| {
+            let id = ops.len();
+            ops.push(Operation {
+                id,
+                client_id: id,
+                input,
+                call,
+                output,
+                return_,
+            });
+            id
+        };
+
+        let call = now();
+        let created_raw = client
+            .create(
+                &ctx,
+                &col,
+                encode_kube_message(&make_cm(name, "v0", None), json).unwrap(),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+        let created: rk_api_core::ConfigMap = decode_kube_message(&created_raw.body).unwrap();
+        let uid = created.metadata.uid.clone();
+        let rv0: u64 = created.metadata.resource_version.parse().unwrap();
+        record(
+            KvInput::Create {
+                key: name.to_owned(),
+                value: "v0".to_owned(),
+            },
+            call,
+            KvOutput::Created { rv: rv0 },
+            now(),
+        );
+
+        // The Delete names only the UID it saw at `rv0`.
+        let delete_call = now();
+        let mut delete_task = {
+            let client = client.clone();
+            let ctx = ctx.clone();
+            let target = target.clone();
+            let uid = uid.clone();
+            tokio::spawn(async move {
+                let opts = DeleteOptions {
+                    preconditions: Some(Box::new(rk_api_meta::Preconditions {
+                        uid: Some(uid),
+                        ..rk_api_meta::Preconditions::default()
+                    })),
+                    ..DeleteOptions::default()
+                };
+                client.delete(&ctx, &target, &opts).await.map(|_| ())
+            })
+        };
+        // Each time the server is about to CAS the delete, a real Update of
+        // the same object commits first.
+        let mut rv = rv0;
+        let mut rounds = 0usize;
+        let delete_result = loop {
+            tokio::select! {
+                done = &mut delete_task => break done.expect("delete task"),
+                ticket = round_rx.recv() => {
+                    let ticket = ticket.expect("store alive");
+                    rounds += 1;
+                    let value = format!("v{rounds}");
+                    let call = now();
+                    let updated_raw = client
+                        .update(
+                            &ctx,
+                            &target,
+                            encode_kube_message(&make_cm(name, &value, Some(rv)), json).unwrap(),
+                            &UpdateOptions::default(),
+                        )
+                        .await
+                        .expect("overlapping update");
+                    let updated: rk_api_core::ConfigMap =
+                        decode_kube_message(&updated_raw.body).unwrap();
+                    assert_eq!(updated.metadata.uid, uid);
+                    let new_rv: u64 = updated.metadata.resource_version.parse().unwrap();
+                    record(
+                        KvInput::Update {
+                            key: name.to_owned(),
+                            expected_rv: rv,
+                            value,
+                        },
+                        call,
+                        KvOutput::Updated { rv: new_rv },
+                        now(),
+                    );
+                    rv = new_rv;
+                    ticket.send(()).expect("store waits for its ticket");
+                }
+            }
+        };
+        let delete_return = now();
+        let err = delete_result.expect_err("the server must give up with 409");
+        assert!(err.is_conflict(), "{err}");
+        // This pins the model's default to the server's actual retry budget.
+        assert_eq!(rounds, DEFAULT_DELETE_RETRY_BUDGET);
+        let delete_id = record(
+            KvInput::Delete {
+                key: name.to_owned(),
+                precondition_rv: None,
+            },
+            delete_call,
+            KvOutput::Conflict,
+            delete_return,
+        );
+
+        // The very same incarnation is still live: its UID precondition held
+        // throughout.
+        let call = now();
+        let got_raw = client
+            .get(&ctx, &target, &GetOptions::default())
+            .await
+            .unwrap();
+        let got: rk_api_core::ConfigMap = decode_kube_message(&got_raw.body).unwrap();
+        assert_eq!(got.metadata.uid, uid);
+        assert_eq!(got.metadata.resource_version, rv.to_string());
+        record(
+            KvInput::Get {
+                key: name.to_owned(),
+                mode: GetRvMode::Quorum,
+            },
+            call,
+            KvOutput::Found {
+                value: format!("v{rounds}"),
+                rv,
+            },
+            now(),
+        );
+        server.shutdown().await;
+
+        let check = |budget: Option<usize>| {
+            let mut model = KvModel::with_initial(rv0 - 1, BTreeMap::new())
+                .with_incarnation_guards([(delete_id, rv0)].into());
+            if let Some(budget) = budget {
+                model = model.with_delete_retry_budget(budget);
+            }
+            let model = model.with_history_hints(&ops, &[]);
+            check_operations(&model, &ops, &CheckConfig::default())
+        };
+        let res = check(None);
+        assert!(
+            res.is_linearizable(),
+            "a 409 after {rounds} lost CAS rounds is what this server does: {res:?}"
+        );
+        // A server that retries without bound (stock kube-apiserver) cannot
+        // produce this history.
+        let res = check(Some(0));
+        assert!(res.is_illegal(), "{res:?}");
+        // Nor can a server with a larger budget than the writes that overlap.
+        let res = check(Some(rounds + 1));
+        assert!(res.is_illegal(), "{res:?}");
+    });
+}
+
+// R5 finding 6: a healthy watch that goes quiet stays available. The server
+// ends each watch request at its `timeoutSeconds`; the driver resumes from
+// the last resourceVersion, and the stream still validates end to end.
+#[test]
+fn r5_p1_6_quiet_watch_is_resumed_across_server_timeouts_and_stays_covered() {
+    rt().block_on(async {
+        // No periodic bookmarks: during the quiet period the streams carry
+        // nothing at all.
+        let server =
+            bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.seed = 5;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 15;
+        cfg.key_count = 2;
+        cfg.watches = 2;
+        cfg.wire_mode = WireMode::Mixed;
+        cfg.watch_timeout_seconds = 1;
+        cfg.quiet_before_drain = Duration::from_millis(2500);
+        // The deadline for delivering the sentinel is far shorter than the
+        // quiet period: it must not start before the sentinel exists.
+        cfg.watch_drain_timeout = Duration::from_millis(1500);
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(
+            report.watch_validation.is_ok(),
+            "{:?}",
+            report.watch_validation
+        );
+        assert!(report.passed(), "{:?}", report.porcupine);
+        assert_eq!(report.verdict(), RunVerdict::Passed);
+        assert_eq!(report.watch_runs.len(), 2);
+        for run in &report.watch_runs {
+            assert_eq!(run.end, WatchEnd::ReachedFence, "{run:?}");
+            assert!(
+                run.segments >= 2,
+                "the server ended this watch at least once during the quiet period: {run:?}"
+            );
+        }
+        // Every stream delivered the sentinel, after the join(s).
+        for w in &report.watches {
+            assert!(w.completed_cleanly, "{}", w.label);
+            assert!(w.events.iter().any(|e| e.rv == report.sentinel_rv));
+        }
+        server.shutdown().await;
+    });
+}
+
+// R5 finding 6: a stream that is open and silent when the drain deadline
+// expires has lost coverage to the driver's own deadline. That is
+// inconclusive, not a violation; anything the stream itself proves wrong
+// stays a violation.
+#[test]
+fn r5_p1_6_coverage_lost_to_the_drain_deadline_is_inconclusive_not_a_violation() {
+    rt().block_on(async {
+        let run = |drop_one_worker_added: bool| async move {
+            let store = Arc::new(R5Store {
+                withhold_drain_event: true,
+                drop_one_worker_added,
+                ..R5Store::new()
+            });
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+                "http://{}",
+                server.local_addr()
+            )));
+            cfg.seed = 9;
+            cfg.workers = 1;
+            cfg.ops_per_worker = 20;
+            cfg.watches = 1;
+            cfg.watch_drain_timeout = Duration::from_millis(600);
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            server.shutdown().await;
+            report
+        };
+
+        // Silent stream: nothing distinguishes a withheld sentinel from a
+        // slow one.
+        let report = run(false).await;
+        assert!(report.porcupine.is_linearizable(), "{:?}", report.porcupine);
+        assert_eq!(report.watch_runs[0].end, WatchEnd::DriverDeadline);
+        let violations = report
+            .watch_validation
+            .as_ref()
+            .expect_err("the stream never covered the sentinel");
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.kind == WatchViolationKind::IncompleteCoverage),
+            "{violations:?}"
+        );
+        assert!(report.coverage_lost_to_driver_deadline());
+        assert!(report.proved_watch_violations().is_empty());
+        assert_eq!(report.verdict(), RunVerdict::Inconclusive);
+        assert!(!report.verdict_passed() && !report.passed());
+
+        // The same deadline, on a stream that ALSO skipped an event it then
+        // moved past: that omission is proved by the stream itself, and one
+        // proved violation decides the run whatever the deadline cost.
+        let report = run(true).await;
+        assert_eq!(report.watch_runs[0].end, WatchEnd::DriverDeadline);
+        assert!(report.coverage_lost_to_driver_deadline());
+        let proved = report.proved_watch_violations();
+        assert!(
+            proved
+                .iter()
+                .any(|v| v.kind == WatchViolationKind::MissedEvent),
+            "{:?}",
+            report.watch_validation
+        );
+        assert!(
+            proved
+                .iter()
+                .all(|v| v.kind != WatchViolationKind::IncompleteCoverage),
+            "{proved:?}"
+        );
+        assert_eq!(report.verdict(), RunVerdict::Violation);
+    });
+}
+
+// R5 finding 8: an injected fault explains a failure only when it hit the
+// request that failed. Here one read fault is injected into an unrelated
+// worker request, and later the final List (a step injected faults CAN
+// break) fails for a different reason.
+#[test]
+fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
+    rt().block_on(async {
+        let run = |final_list_error: &'static str| async move {
+            let store = Arc::new(R5Store {
+                inject_one_get_fault: AtomicBool::new(true),
+                post_drain_list_error: Some(final_list_error),
+                ..R5Store::new()
+            });
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+                "http://{}",
+                server.local_addr()
+            )));
+            cfg.seed = 21;
+            cfg.workers = 2;
+            cfg.ops_per_worker = 20;
+            cfg.key_count = 2;
+            cfg.watches = 1;
+            let err = run_http_linearizability(&cfg)
+                .await
+                .expect_err("the final List fails on every attempt");
+            server.shutdown().await;
+            (err, store.injected_get_faults.load(Ordering::SeqCst))
+        };
+
+        // The reviewer's case. An attempt-wide rule ("the step can be broken
+        // by a fault, and a read fault fired during the attempt") holds here
+        // and would retry; the failing request itself carries no fault.
+        let (err, injected_reads) = run("backend unavailable").await;
+        assert_eq!(err.kind, DriverErrorKind::FinalRead);
+        assert_eq!(injected_reads, 1, "the unrelated read fault must have fired");
+        assert!(err.message.contains("backend unavailable"), "{err}");
+        let why = classify_driver_failure(&err)
+            .expect_err("a failure nobody injected must not be retried");
+        assert!(
+            why.contains("no fault injected into it explains"),
+            "{why}"
+        );
+
+        // Control: the same step failing BECAUSE of an injected fault.
+        let (err, injected_reads) = run("injected transient_read").await;
+        assert_eq!(err.kind, DriverErrorKind::FinalRead);
+        assert_eq!(injected_reads, 1);
+        let class = classify_driver_failure(&err).expect("an injected failure is retried");
+        assert!(class.contains("injected transient_read"), "{class}");
+
+        // A step no injected fault can break is never retried, whatever its
+        // error text says.
+        let rejected = DriverError {
+            kind: DriverErrorKind::WorkerRejected,
+            message: "hard read rejection: injected transient_read".to_owned(),
+            cleanup_error: None,
+            cleanup_unconfirmed: None,
+        };
+        assert!(classify_driver_failure(&rejected).is_err());
+        // Cleanup failures follow the same per-request rule, part by part.
+        assert!(
+            classify_cleanup_failure("cleanup list failed: unavailable: injected transient_read")
+                .is_ok()
+        );
+        assert!(
+            classify_cleanup_failure(
+                "delete \"k\" (uid=u) answered 409 Conflict while that UID is still live: conflict"
+            )
+            .is_err()
+        );
+        assert!(
+            classify_cleanup_failure(
+                "cleanup list failed: injected transient_read; delete \"k\" (uid=u) failed: forbidden"
+            )
+            .is_err()
+        );
+        let mut with_cleanup = err.clone();
+        with_cleanup.cleanup_error = Some("delete \"k\" (uid=u) failed: forbidden".to_owned());
+        assert!(classify_driver_failure(&with_cleanup).is_err());
+    });
+}
+
+// R5 finding 9: a Create whose response was lost may commit after the final
+// List and after cleanup has looked. Cleanup tracks it: a commit inside its
+// bounded wait is witnessed, proven and removed; one that has not happened by
+// then is reported as unresolved instead of being passed off as a clean
+// server.
+#[test]
+fn r5_p1_9_ambiguous_create_committing_late_is_tracked_through_cleanup() {
+    rt().block_on(async {
+        for commits_during_cleanup in [true, false] {
+            let store = Arc::new(R5Store {
+                hold_first_k0_create: true,
+                commit_held_after_seed_delete: commits_during_cleanup,
+                ..R5Store::new()
+            });
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+                "http://{}",
+                server.local_addr()
+            )));
+            cfg.seed = 3;
+            cfg.workers = 2;
+            cfg.ops_per_worker = 20;
+            cfg.key_count = 1;
+            cfg.watches = 2;
+            cfg.ambiguous_create_wait = if commits_during_cleanup {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(300)
+            };
+
+            let started = Instant::now();
+            let report = run_http_linearizability(&cfg)
+                .await
+                .unwrap_or_else(|e| panic!("commits_during_cleanup={commits_during_cleanup}: {e}"));
+            assert!(
+                store.create_was_held.load(Ordering::SeqCst),
+                "the workload must issue a Create of k0"
+            );
+            // The checker verdict is computed before cleanup and kept.
+            assert!(
+                report.verdict_passed(),
+                "commits_during_cleanup={commits_during_cleanup}: {:?} / {:?}",
+                report.porcupine,
+                report.watch_validation
+            );
+            assert_eq!(report.cleanup_error, None);
+
+            if commits_during_cleanup {
+                // Witnessed on the watch cleanup opened, proven by its create
+                // nonce, deleted by UID; the wait ended as soon as it resolved.
+                assert_eq!(report.cleanup_unconfirmed, None);
+                assert!(report.passed());
+                assert!(store.held_create.lock().unwrap().is_none());
+                assert_eq!(
+                    store.stored().await.len(),
+                    0,
+                    "the late object must be removed"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(8),
+                    "cleanup must stop waiting once the create is resolved"
+                );
+            } else {
+                let unconfirmed = report
+                    .cleanup_unconfirmed
+                    .as_ref()
+                    .expect("an unresolved create must be reported");
+                assert_eq!(unconfirmed.unresolved_creates.len(), 1, "{unconfirmed}");
+                assert!(unconfirmed.unresolved_creates[0].ends_with("-k0"));
+                assert!(unconfirmed.unowned_objects.is_empty(), "{unconfirmed}");
+                assert!(
+                    !report.passed(),
+                    "an unconfirmed cleanup is not a clean pass"
+                );
+                // Nothing is stored yet; the request then commits, exactly
+                // the leftover the report warned about.
+                assert_eq!(store.stored().await.len(), 0);
+                let late = store.commit_held().await;
+                assert!(
+                    matches!(late, Some(TxnOutcome::Committed { .. })),
+                    "{late:?}"
+                );
+                let leftover = store.stored().await;
+                assert_eq!(leftover.len(), 1);
+                assert!(leftover[0].key.ends_with(b"-k0"));
+            }
+            server.shutdown().await;
+        }
     });
 }

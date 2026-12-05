@@ -441,6 +441,36 @@ pub fn check_operations<M: Model>(
     let mut total_steps = 0usize;
     let mut total_cache_hits = 0usize;
 
+    // A history without a single operation still has one witness, the empty
+    // one, and its final state is the initial state. The model's terminal
+    // obligations (and its inconclusive marker) apply to that witness exactly
+    // as they do to any other; no partition search would ever evaluate them.
+    if partitions
+        .iter()
+        .all(|indices| indices.iter().all(|&i| i >= ops.len()))
+    {
+        let initial = model.init();
+        if let Some(why) = model.final_state_rejection(&initial) {
+            return CheckResult::Illegal(Box::new(Counterexample {
+                partition_index: 0,
+                max_linearized_prefix: Vec::new(),
+                blocking_ops: Vec::new(),
+                summary: format!(
+                    "empty history: the initial state leaves an obligation unmet: {why}"
+                ),
+                steps: 0,
+                cache_hits: 0,
+            }));
+        }
+        if let Some(reason) = model.inconclusive_reason(&initial) {
+            return CheckResult::Unknown {
+                reason,
+                steps: 0,
+                cache_hits: 0,
+            };
+        }
+    }
+
     for (part_idx, indices) in partitions.into_iter().enumerate() {
         let valid_indices: Vec<usize> = indices.into_iter().filter(|&i| i < ops.len()).collect();
         let part_ops: Vec<&Operation<M::Input, M::Output>> =
@@ -1056,6 +1086,68 @@ mod tests {
                 assert_eq!(linearization, vec![20, 21, 10]);
             }
             other => panic!("expected Linearizable, got {other:?}"),
+        }
+    }
+
+    // R5 finding 5: the empty history has exactly one witness (the empty
+    // one), so a model's terminal obligation is evaluated on the initial
+    // state instead of being skipped along with the partition search.
+    #[test]
+    fn r5_p0_5_empty_history_still_evaluates_terminal_obligations() {
+        struct Obligated {
+            unmet: bool,
+            inconclusive: bool,
+        }
+        impl Model for Obligated {
+            type State = u64;
+            type Input = RegIn;
+            type Output = RegOut;
+
+            fn init(&self) -> u64 {
+                0
+            }
+
+            fn steps(&self, state: &u64, input: &RegIn, output: &RegOut, out: &mut Vec<u64>) {
+                RegisterModel.steps(state, input, output, out);
+            }
+
+            fn final_state_rejection(&self, _state: &u64) -> Option<String> {
+                self.unmet.then(|| "obligation".to_owned())
+            }
+
+            fn inconclusive_reason(&self, _state: &u64) -> Option<UnknownReason> {
+                self.inconclusive.then_some(UnknownReason::PreEpochHistory)
+            }
+        }
+        let check = |unmet, inconclusive| {
+            check_operations(
+                &Obligated {
+                    unmet,
+                    inconclusive,
+                },
+                &[],
+                &CheckConfig::default(),
+            )
+        };
+        match check(true, false) {
+            CheckResult::Illegal(ce) => {
+                assert!(ce.max_linearized_prefix.is_empty());
+                assert!(ce.summary.contains("obligation"), "{}", ce.summary);
+            }
+            other => panic!("expected Illegal for an unmet terminal obligation, got {other:?}"),
+        }
+        // A proved rejection outranks an inconclusive marker.
+        assert!(check(true, true).is_illegal());
+        assert!(matches!(
+            check(false, true),
+            CheckResult::Unknown {
+                reason: UnknownReason::PreEpochHistory,
+                ..
+            }
+        ));
+        match check(false, false) {
+            CheckResult::Linearizable { linearization, .. } => assert!(linearization.is_empty()),
+            other => panic!("the empty history with no obligation must pass, got {other:?}"),
         }
     }
 
