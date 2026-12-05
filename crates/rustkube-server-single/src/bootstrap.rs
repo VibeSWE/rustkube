@@ -24,12 +24,14 @@ use tokio::task::JoinSet;
 
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V4_CONTROLLER_MANAGER,
-    ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
-    ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, narrow_r1_service_account_rules, rbac_syncer_identity,
-    read_rbac_migration_marker, strip_node_scoped_resources, write_bootstrap_marker,
-    write_rbac_migration_marker,
+    MIGRATION_V5_CONTROLLER_MANAGER, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER,
+    ROLE_CONTROLLER_MANAGER_REST, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER,
+    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
+    controller_manager_cluster_role, controller_manager_cluster_role_binding,
+    controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
+    controller_manager_rest_cluster_role_binding, narrow_r1_service_account_rules,
+    rbac_syncer_identity, read_rbac_migration_marker, strip_node_scoped_resources,
+    write_bootstrap_marker, write_rbac_migration_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -495,7 +497,10 @@ pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions 
     }
 }
 
-/// One-time, idempotent `v4-controller-manager` RBAC migration.
+/// One-time, idempotent controller-manager RBAC migrations (`v4`, then the
+/// additive `v5`: [`MIGRATION_V5_CONTROLLER_MANAGER`] creates
+/// [`ROLE_CONTROLLER_MANAGER_REST`] and its binding if absent and never
+/// touches the main role).
 ///
 /// A cluster first bootstrapped by an older server (marker `"v2-complete"`)
 /// never ran the full Waves 2-3 again. Unless
@@ -534,20 +539,33 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
     let marker = read_rbac_migration_marker(store).await?;
-    if marker.as_deref() == Some(MIGRATION_V4_CONTROLLER_MANAGER) {
+    if marker.as_deref() == Some(MIGRATION_V5_CONTROLLER_MANAGER) {
         return Ok(());
     }
     if !created_by_full_bootstrap {
-        // Only a store that never recorded any migration was never granted.
-        let granted_before = marker.is_some();
-        migrate_controller_manager_role(client, ctx, !granted_before).await?;
-        if !granted_before {
-            let binding = controller_manager_cluster_role_binding();
-            let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
-            create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+        if marker.as_deref() != Some(MIGRATION_V4_CONTROLLER_MANAGER) {
+            // Only a store that never recorded any migration was never granted.
+            let granted_before = marker.is_some();
+            migrate_controller_manager_role(client, ctx, !granted_before).await?;
+            if !granted_before {
+                let binding = controller_manager_cluster_role_binding();
+                let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+                create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+            }
         }
+        // `v5`: the additive `rk-controllers-rest` grants. No store older
+        // than this marker was ever given them, so an absent object is
+        // never an administrator's deletion here; an existing one (an
+        // administrator's own object of that name, or a crash before the
+        // marker) is left exactly as it is.
+        let role = controller_manager_rest_cluster_role();
+        let label = format!("ClusterRole/{}", role.metadata.name);
+        create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
+        let binding = controller_manager_rest_cluster_role_binding();
+        let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+        create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
     }
-    write_rbac_migration_marker(store, MIGRATION_V4_CONTROLLER_MANAGER).await
+    write_rbac_migration_marker(store, MIGRATION_V5_CONTROLLER_MANAGER).await
 }
 
 /// What [`migrate_controller_manager_role`] did.
@@ -718,6 +736,7 @@ fn is_server_managed_cluster_role(name: &str) -> bool {
             | ROLE_RBAC_SYNCER
             | ROLE_BOOTSTRAP
             | ROLE_CONTROLLER_MANAGER
+            | ROLE_CONTROLLER_MANAGER_REST
     )
 }
 

@@ -7007,7 +7007,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     pre_upgrade_marker: &'static [u8],
 ) {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -7017,7 +7017,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     };
     let upgraded = (
         Some(MARKER_V3_COMPLETE.to_vec()),
-        Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
     );
 
     // 1. Fresh boot: full bootstrap creates both, records the migration and
@@ -7079,7 +7079,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
 async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
         controller_manager_cluster_role, controller_manager_cluster_role_r1,
     };
     let dir = TempDir::new().unwrap();
@@ -7147,7 +7147,7 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
             .unwrap();
         assert_eq!(
             m.map(|e| e.value.to_vec()),
-            Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+            Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
             "{what}"
         );
         h.shutdown().await.unwrap();
@@ -7171,7 +7171,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
-        MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
         controller_manager_cluster_role_r1,
     };
     #[derive(Clone, Copy, Debug)]
@@ -7293,7 +7293,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
                 .unwrap();
             assert_eq!(
                 m.map(|e| e.value.to_vec()),
-                Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+                Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
                 "{prior:?} after {boot}"
             );
             h.shutdown().await.unwrap();
@@ -7421,5 +7421,1085 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
     let err = get(remote).await.expect_err("stale slice must be deleted");
     assert!(err.is_not_found(), "{err}");
+    h.shutdown().await.unwrap();
+}
+
+/// Whether the additive `rk-controllers-rest` ClusterRole / binding exist.
+async fn rest_rbac_exists(remote: &RemoteClient) -> (bool, bool) {
+    use rustkube_server_single::authz::ROLE_CONTROLLER_MANAGER_REST;
+    let ctx = RequestContext::new(Identity::apiserver());
+    let cr = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &GetOptions::default(),
+        )
+        .await
+        .is_ok();
+    let crb = remote
+        .get_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &GetOptions::default(),
+        )
+        .await
+        .is_ok();
+    (cr, crb)
+}
+
+async fn delete_rest_rbac(remote: &RemoteClient) {
+    use rustkube_server_single::authz::ROLE_CONTROLLER_MANAGER_REST;
+    let ctx = RequestContext::new(Identity::apiserver());
+    remote
+        .delete_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// rk-controllers-rest: the additive controller-manager grants
+/// (`system:rk-controller-manager:controllers-rest`) are created by a fresh
+/// bootstrap, granted exactly once to a store that recorded the previous
+/// (`v4-controller-manager`) migration, never rewrite the main role, and
+/// are never recreated after an administrator deletes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        controller_manager_rest_cluster_role,
+    };
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let ctx = RequestContext::new(Identity::apiserver());
+
+    // 1. Fresh boot: both objects, the exact compiled rules, marker v5.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(rest_rbac_exists(&remote).await, (true, true));
+    let role = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            rustkube_server_single::authz::ROLE_CONTROLLER_MANAGER_REST,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(role.0.rules, controller_manager_rest_cluster_role().rules);
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec())
+    );
+
+    // 2. Rewind to a store of the previous release: no additive objects,
+    //    marker v4, and a main role an administrator narrowed.
+    delete_rest_rbac(&remote).await;
+    let mut main = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut narrowed = controller_manager_cluster_role().rules.unwrap();
+    narrowed.truncate(2);
+    main.0.rules = Some(narrowed.clone());
+    remote
+        .update_typed(&ctx, &main, &UpdateOptions::default())
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V4_CONTROLLER_MANAGER.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    // 3. Upgrade boot: granted once; the administrator's main role is kept.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(rest_rbac_exists(&remote).await, (true, true));
+    let main = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        main.0.rules,
+        Some(narrowed),
+        "main role must not be rewritten"
+    );
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec())
+    );
+
+    // 4. An administrator's deletion survives every later restart.
+    delete_rest_rbac(&remote).await;
+    h.shutdown().await.unwrap();
+    for _ in 0..2 {
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(rest_rbac_exists(&remote).await, (false, false));
+        h.shutdown().await.unwrap();
+    }
+}
+
+type JobObj = rk_controller_manager::Kube<rk_api_batch::Job>;
+type CronJobObj = rk_controller_manager::Kube<rk_api_batch::CronJob>;
+type PvObj = rk_controller_manager::Kube<rk_api_core::PersistentVolume>;
+
+async fn eventually<T, F, Fut>(what: &str, timeout: Duration, mut probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(v) = probe().await {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// rk-controllers-rest (data safety): in the shipped server a
+/// PersistentVolumeClaim carries `kubernetes.io/pvc-protection` from its
+/// first revision (admission), a claim used by a scheduled pod survives
+/// `delete` (it only gets a `deletionTimestamp`) until that pod is gone,
+/// and only then the protection controller releases it. A PersistentVolume
+/// gets `kubernetes.io/pv-protection` the same way and an unbound one is
+/// released on delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_pvc_in_use_survives_delete_until_its_pod_is_gone() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let node = cfg.node_name.clone();
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ns = || NamespaceScope::Namespaced("default".to_owned());
+    let storage = || {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "storage".to_owned(),
+            Quantity::new(1 << 30, Format::BinarySI),
+        );
+        m
+    };
+
+    let pvc = PvcObj(PersistentVolumeClaim {
+        type_meta: PersistentVolumeClaim::type_meta(),
+        metadata: ObjectMeta {
+            name: "data".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeClaimSpec {
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            resources: VolumeResourceRequirements {
+                requests: Some(storage()),
+                ..VolumeResourceRequirements::default()
+            },
+            ..PersistentVolumeClaimSpec::default()
+        },
+        ..PersistentVolumeClaim::default()
+    });
+    let created = remote
+        .create_typed(&ctx, &pvc, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        created.0.metadata.finalizers,
+        ["kubernetes.io/pvc-protection"],
+        "admission must add the finalizer on create"
+    );
+
+    // A pod bound to the node that mounts the claim.
+    let mut pod = sample_pod("default", "consumer");
+    pod.0.spec.node_name.clone_from(&node);
+    pod.0.spec.volumes = vec![Volume {
+        name: "data".to_owned(),
+        volume_source: VolumeSource {
+            persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: "data".to_owned(),
+                read_only: false,
+            })),
+            ..VolumeSource::default()
+        },
+    }];
+    remote
+        .create_typed(&ctx, &pod, &CreateOptions::default())
+        .await
+        .unwrap();
+    // Let the protection controller's pod informer see the consumer first.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    remote
+        .delete_typed::<PvcObj>(&ctx, ns(), "data", &DeleteOptions::default())
+        .await
+        .unwrap();
+    // In use: it stays, terminating, for as long as the pod exists.
+    for _ in 0..15 {
+        let cur = remote
+            .get_typed::<PvcObj>(&ctx, ns(), "data", &GetOptions::default())
+            .await
+            .expect("a PVC in use must survive delete");
+        assert!(cur.0.metadata.deletion_timestamp.is_some());
+        assert_eq!(cur.0.metadata.finalizers, ["kubernetes.io/pvc-protection"]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Pod gone (force delete) => the claim is released.
+    let force = DeleteOptions {
+        grace_period_seconds: Some(0),
+        ..DeleteOptions::default()
+    };
+    remote
+        .delete_typed::<PodObj>(&ctx, ns(), "consumer", &force)
+        .await
+        .unwrap();
+    eventually(
+        "PVC released after its pod is gone",
+        Duration::from_secs(20),
+        || async {
+            match remote
+                .get_typed::<PvcObj>(&ctx, ns(), "data", &GetOptions::default())
+                .await
+            {
+                Err(e) if e.is_not_found() => Some(()),
+                _ => None,
+            }
+        },
+    )
+    .await;
+
+    // PersistentVolume: finalizer from admission, released when unbound.
+    let mut pv = rk_api_core::PersistentVolume::default();
+    pv.metadata.name = "pv-a".to_owned();
+    pv.spec.capacity = Some(storage());
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.persistent_volume_source.host_path =
+        Some(Box::new(rk_api_core::HostPathVolumeSource {
+            path: "/tmp/pv-a".to_owned(),
+            type_: None,
+        }));
+    let created = remote
+        .create_typed(
+            &ctx,
+            &rk_controller_manager::Kube::new(pv),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        created.0.metadata.finalizers,
+        ["kubernetes.io/pv-protection"]
+    );
+    remote
+        .delete_typed::<PvObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "pv-a",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    eventually("unbound PV released", Duration::from_secs(20), || async {
+        match remote
+            .get_typed::<PvObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                "pv-a",
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Err(e) if e.is_not_found() => Some(()),
+            _ => None,
+        }
+    })
+    .await;
+    h.shutdown().await.unwrap();
+}
+
+/// rk-controllers-rest: the shipped server runs the Job and CronJob
+/// controllers under the controller-manager identity (RBAC from the
+/// additive role): a Job gets its pod and status, and a CronJob creates its
+/// first Job at the next schedule time and records it in its status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_cronjob_and_job_controllers_run_in_the_shipped_server() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ns = || NamespaceScope::Namespaced("default".to_owned());
+    let template = || {
+        let mut t = rk_api_core::PodTemplateSpec::default();
+        t.spec.restart_policy = "Never".to_owned();
+        t.spec.containers = Some(vec![Container {
+            name: "c".to_owned(),
+            image: "busybox:1.36".to_owned(),
+            ..Container::default()
+        }]);
+        t
+    };
+
+    let mut job = rk_api_batch::Job::default();
+    job.metadata.name = "one".to_owned();
+    job.metadata.namespace = "default".to_owned();
+    job.spec.template = template();
+    let created = remote
+        .create_typed(
+            &ctx,
+            &rk_controller_manager::Kube::new(job),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let uid = created.0.metadata.uid.clone();
+    assert_eq!(
+        created
+            .0
+            .spec
+            .selector
+            .as_ref()
+            .and_then(|s| s.match_labels.as_ref()),
+        Some(&BTreeMap::from([(
+            "batch.kubernetes.io/controller-uid".to_owned(),
+            uid
+        )])),
+        "the apiserver generates the Job selector"
+    );
+    eventually(
+        "Job controller starts the Job",
+        Duration::from_secs(20),
+        || async {
+            let j = remote
+                .get_typed::<JobObj>(&ctx, ns(), "one", &GetOptions::default())
+                .await
+                .ok()?;
+            j.0.status.start_time.is_some().then_some(())
+        },
+    )
+    .await;
+
+    let mut cj = rk_api_batch::CronJob::default();
+    cj.metadata.name = "tick".to_owned();
+    cj.metadata.namespace = "default".to_owned();
+    cj.spec.schedule = "* * * * *".to_owned();
+    cj.spec.job_template.spec.template = template();
+    remote
+        .create_typed(
+            &ctx,
+            &rk_controller_manager::Kube::new(cj),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let active = eventually(
+        "CronJob creates a Job at its next schedule time",
+        Duration::from_secs(80),
+        || async {
+            let cj = remote
+                .get_typed::<CronJobObj>(&ctx, ns(), "tick", &GetOptions::default())
+                .await
+                .ok()?;
+            cj.0.status.last_schedule_time?;
+            cj.0.status.active.first().cloned()
+        },
+    )
+    .await;
+    assert!(active.name.starts_with("tick-"), "{}", active.name);
+    let job = remote
+        .get_typed::<JobObj>(&ctx, ns(), &active.name, &GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(job.0.metadata.uid, active.uid);
+    let owner = &job.0.metadata.owner_references[0];
+    assert_eq!(
+        (owner.kind.as_str(), owner.name.as_str()),
+        ("CronJob", "tick")
+    );
+    assert_eq!(owner.controller, Some(true));
+    h.shutdown().await.unwrap();
+}
+
+type CsrObj = rk_controller_manager::Kube<rk_api_certificates::CertificateSigningRequest>;
+
+/// A PEM PKCS#10 request for `system:node:<node>` / `system:nodes`,
+/// optionally asking for the SANs `DNS:node-a, IP:10.0.0.5`.
+fn node_csr_pem(node: &str, with_sans: bool) -> Vec<u8> {
+    // Extension { 2.5.29.17, OCTET STRING { GeneralNames { [2] "node-a",
+    // [7] 10.0.0.5 } } }
+    const SAN: &[u8] = &[
+        0x30, 0x17, 0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x10, 0x30, 0x0e, 0x82, 0x06, b'n', b'o',
+        b'd', b'e', b'-', b'a', 0x87, 0x04, 10, 0, 0, 5,
+    ];
+    let extensions = if with_sans {
+        vec![SAN.to_vec()]
+    } else {
+        Vec::new()
+    };
+    rk_authn::generate_csr_with_extensions(
+        &format!("system:node:{node}"),
+        &["system:nodes".to_owned()],
+        &extensions,
+    )
+    .unwrap()
+    .csr_pem
+    .into_bytes()
+}
+
+fn csr_object(name: &str, signer: &str, usages: &[&str], request: Vec<u8>) -> CsrObj {
+    let mut csr = rk_api_certificates::CertificateSigningRequest::default();
+    csr.metadata.name = name.to_owned();
+    csr.spec.signer_name = signer.to_owned();
+    csr.spec.usages = usages.iter().map(|u| (*u).to_owned()).collect();
+    csr.spec.request = Some(request);
+    rk_controller_manager::Kube::new(csr)
+}
+
+/// rk-controllers-rest (exit criterion "CSR approval for kubelet serving
+/// certs"), in the shipped server without agent-join:
+///
+/// * an approved `kubernetes.io/kubelet-serving` request is signed by the
+///   cluster CA (upstream `csrsigning`);
+/// * an approved serving request that is not a valid kubelet serving CSR
+///   (no SAN) gets `Failed` and no certificate;
+/// * a `kube-apiserver-client-kubelet` request created by somebody who is
+///   neither the node itself nor a bootstrap token is left unapproved by
+///   the approver (upstream `csrapproving`: no recognizer matches);
+/// * `CertificateSubjectRestriction` refuses a `kube-apiserver-client`
+///   request for `system:masters` at create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_kubelet_serving_csr_is_signed_once_approved() {
+    use rk_api_certificates::CertificateSigningRequestCondition;
+    const SERVING: &str = "kubernetes.io/kubelet-serving";
+    const SERVING_USAGES: &[&str] = &["digital signature", "server auth"];
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let get = |name: &'static str| {
+        let (remote, ctx) = (remote.clone(), ctx.clone());
+        async move {
+            remote
+                .get_typed::<CsrObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+                .await
+                .unwrap()
+        }
+    };
+    let approve = |mut csr: CsrObj| {
+        let (remote, ctx) = (remote.clone(), ctx.clone());
+        async move {
+            csr.0
+                .status
+                .conditions
+                .push(CertificateSigningRequestCondition {
+                    type_: "Approved".to_owned(),
+                    status: "True".to_owned(),
+                    reason: "KubectlApprove".to_owned(),
+                    message: "This CSR was approved by kubectl certificate approve.".to_owned(),
+                    ..CertificateSigningRequestCondition::default()
+                });
+            let target = ObjectRef::cluster(CsrObj::gvr(), csr.0.metadata.name.clone());
+            remote
+                .update_subresource_typed(
+                    &ctx,
+                    &target,
+                    &Subresource::Custom("approval".to_owned()),
+                    &csr,
+                    &UpdateOptions::default(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Valid serving request: approved by the admin, signed by the signer.
+    let created = remote
+        .create_typed(
+            &ctx,
+            &csr_object(
+                "serving",
+                SERVING,
+                SERVING_USAGES,
+                node_csr_pem("node-a", true),
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        get("serving").await.0.status.conditions.is_empty(),
+        "serving requests are never auto-approved"
+    );
+    approve(created).await;
+    let pem = eventually(
+        "serving certificate issued",
+        Duration::from_secs(20),
+        || async { get("serving").await.0.status.certificate },
+    )
+    .await;
+    let cert = rk_authn::parse_certificate(
+        &rk_authn::decode_pem_all(core::str::from_utf8(&pem).unwrap(), "CERTIFICATE").unwrap()[0],
+    )
+    .unwrap();
+    assert_eq!(cert.subject_cn.as_deref(), Some("system:node:node-a"));
+
+    // 2. Approved but not a kubelet serving CSR (no SAN): Failed, unsigned.
+    let created = remote
+        .create_typed(
+            &ctx,
+            &csr_object(
+                "no-san",
+                SERVING,
+                SERVING_USAGES,
+                node_csr_pem("node-a", false),
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    approve(created).await;
+    let failed = eventually(
+        "invalid serving request fails",
+        Duration::from_secs(20),
+        || async {
+            let c = get("no-san").await;
+            c.0.status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "Failed")
+                .then_some(c)
+        },
+    )
+    .await;
+    assert!(failed.0.status.certificate.is_none());
+
+    // 3. A node client request by a non-node requester: never approved.
+    remote
+        .create_typed(
+            &ctx,
+            &csr_object(
+                "not-the-node",
+                "kubernetes.io/kube-apiserver-client-kubelet",
+                &["digital signature", "client auth"],
+                node_csr_pem("node-a", false),
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let pending = get("not-the-node").await;
+    assert!(
+        pending.0.status.conditions.is_empty(),
+        "{:?}",
+        pending.0.status
+    );
+    assert!(pending.0.status.certificate.is_none());
+
+    // 4. CertificateSubjectRestriction.
+    let masters = rk_authn::generate_csr("root", &["system:masters".to_owned()])
+        .unwrap()
+        .csr_pem
+        .into_bytes();
+    let err = remote
+        .create_typed(
+            &ctx,
+            &csr_object(
+                "masters",
+                "kubernetes.io/kube-apiserver-client",
+                &["digital signature", "client auth"],
+                masters,
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect_err("system:masters client CSR must be refused");
+    assert!(err.is_forbidden(), "{err}");
+    assert!(
+        err.to_string()
+            .contains("system:masters group is not allowed"),
+        "{err}"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// rk-controllers-rest (exit criterion: HPA scales on resource and external
+/// metrics): the HPA controller of the shipped server scales a Deployment
+/// up and down through the real `/scale` subresource — first on a CPU
+/// utilization target, then (after a spec update) on an external metric —
+/// and records `desiredReplicas`, `currentMetrics` and its conditions. The
+/// metrics APIs are fed through [`ServerConfig::hpa_metrics`]; everything
+/// else (the `autoscaling/v2` kind, RBAC of the controller identity,
+/// Deployment / ReplicaSet controllers, kubelet readiness) is the server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_hpa_scales_a_deployment_on_resource_and_external_metrics() {
+    use rk_api_autoscaling::autoscaling_v2 as v2;
+    use rk_controller_manager::Kube;
+    use rk_controller_manager::podautoscaler::metrics::{
+        MetricsFetch, MetricsFetchFuture, MetricsQuery,
+    };
+
+    #[derive(Default)]
+    struct Feed {
+        pods: Vec<String>,
+        cpu_milli: i64,
+        external_milli: i64,
+        queries: Vec<MetricsQuery>,
+    }
+    let feed = Arc::new(std::sync::Mutex::new(Feed::default()));
+    let fetch = {
+        let feed = Arc::clone(&feed);
+        MetricsFetch::new(move |q: MetricsQuery| {
+            let feed = Arc::clone(&feed);
+            let fut: MetricsFetchFuture = Box::pin(async move {
+                let mut feed = feed.lock().unwrap();
+                feed.queries.push(q.clone());
+                // Samples newer than any readiness transition: a pod inside
+                // its CPU initialisation period is not discounted.
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let ts = rk_api_meta::Time::from_unix_seconds(i64::try_from(secs).unwrap() + 120)
+                    .to_string();
+                match (q.group, q.path.as_str()) {
+                    ("metrics.k8s.io", "pods") => Ok(feed
+                        .pods
+                        .iter()
+                        .map(|name| {
+                            serde_json::json!({
+                                "metadata": {"name": name, "namespace": q.namespace},
+                                "timestamp": ts,
+                                "window": "30s",
+                                "containers": [{
+                                    "name": "c",
+                                    "usage": {"cpu": format!("{}m", feed.cpu_milli)},
+                                }],
+                            })
+                        })
+                        .collect()),
+                    ("external.metrics.k8s.io", "queue-depth") => Ok(vec![serde_json::json!({
+                        "metricName": "queue-depth",
+                        "timestamp": ts,
+                        "value": format!("{}m", feed.external_milli),
+                    })]),
+                    other => Err(format!("unexpected metrics query {other:?}")),
+                }
+            });
+            fut
+        })
+    };
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    cfg.hpa_metrics = Some(fetch);
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ns = || NamespaceScope::Namespaced("default".to_owned());
+
+    let labels = BTreeMap::from([("app".to_owned(), "web".to_owned())]);
+    let mut dep = rk_api_apps::Deployment::default();
+    dep.metadata.name = "web".to_owned();
+    dep.metadata.namespace = "default".to_owned();
+    dep.spec.replicas = Some(1);
+    dep.spec.selector = Some(Box::new(rk_api_meta::LabelSelector {
+        match_labels: Some(labels.clone()),
+        ..rk_api_meta::LabelSelector::default()
+    }));
+    dep.spec.template.metadata.labels = Some(labels);
+    let mut c = Container {
+        name: "c".to_owned(),
+        image: "busybox:1.36".to_owned(),
+        ..Container::default()
+    };
+    c.resources.requests = Some(BTreeMap::from([(
+        "cpu".to_owned(),
+        Quantity::new_milli(100, Format::DecimalSI),
+    )]));
+    dep.spec.template.spec.containers = Some(vec![c]);
+    remote
+        .create_typed(&ctx, &Kube::new(dep), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    // Keeps the feed's pod list equal to the Deployment's Ready pods and
+    // returns (spec.replicas, ready pods).
+    let observe = || async {
+        let pods = remote
+            .list_typed::<PodObj>(&ctx, ns(), &ListOptions::default())
+            .await
+            .unwrap();
+        let ready: Vec<String> = pods
+            .items
+            .iter()
+            .filter(|p| p.0.status.phase == "Running" && pod_is_ready(&p.0))
+            .filter(|p| p.0.metadata.deletion_timestamp.is_none())
+            .map(|p| p.0.metadata.name.clone())
+            .collect();
+        let n = ready.len();
+        feed.lock().unwrap().pods = ready;
+        let dep = remote
+            .get_typed::<Kube<rk_api_apps::Deployment>>(&ctx, ns(), "web", &GetOptions::default())
+            .await
+            .unwrap();
+        (dep.0.spec.replicas.unwrap_or(0), n)
+    };
+    let get_hpa = || async {
+        remote
+            .get_typed::<Kube<v2::HorizontalPodAutoscaler>>(
+                &ctx,
+                ns(),
+                "web",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap()
+            .0
+    };
+    let condition = |hpa: &v2::HorizontalPodAutoscaler, type_: &str| {
+        hpa.status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == type_)
+            .map(|c| (c.status.clone(), c.reason.clone()))
+    };
+    eventually(
+        "the first pod is Ready",
+        Duration::from_secs(30),
+        || async { (observe().await == (1, 1)).then_some(()) },
+    )
+    .await;
+
+    // --- resource metric: 200m used of a 100m request, 50% target -> 4.
+    feed.lock().unwrap().cpu_milli = 200;
+    let mut hpa = v2::HorizontalPodAutoscaler::default();
+    hpa.metadata.name = "web".to_owned();
+    hpa.metadata.namespace = "default".to_owned();
+    hpa.spec.scale_target_ref = v2::CrossVersionObjectReference {
+        api_version: "apps/v1".to_owned(),
+        kind: "Deployment".to_owned(),
+        name: "web".to_owned(),
+    };
+    hpa.spec.min_replicas = Some(1);
+    hpa.spec.max_replicas = 4;
+    hpa.spec.metrics = vec![v2::MetricSpec {
+        type_: "Resource".to_owned(),
+        resource: Some(Box::new(v2::ResourceMetricSource {
+            name: "cpu".to_owned(),
+            target: v2::MetricTarget {
+                type_: "Utilization".to_owned(),
+                average_utilization: Some(50),
+                ..v2::MetricTarget::default()
+            },
+        })),
+        ..v2::MetricSpec::default()
+    }];
+    // Scale down without the 5 minute stabilisation window.
+    hpa.spec.behavior = Some(Box::new(v2::HorizontalPodAutoscalerBehavior {
+        scale_up: None,
+        scale_down: Some(Box::new(v2::HPAScalingRules {
+            stabilization_window_seconds: Some(0),
+            ..v2::HPAScalingRules::default()
+        })),
+    }));
+    let created = remote
+        .create_typed(&ctx, &Kube::new(hpa), &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        created
+            .0
+            .spec
+            .behavior
+            .as_ref()
+            .unwrap()
+            .scale_up
+            .as_ref()
+            .unwrap()
+            .policies
+            .len(),
+        2,
+        "the apiserver defaults behavior.scaleUp"
+    );
+    eventually("HPA scales up on CPU", Duration::from_secs(40), || async {
+        (observe().await.0 == 4).then_some(())
+    })
+    .await;
+    let got = eventually(
+        "HPA status after the scale-up",
+        Duration::from_secs(20),
+        || async {
+            let hpa = get_hpa().await;
+            (hpa.status.desired_replicas == 4).then_some(hpa)
+        },
+    )
+    .await;
+    assert_eq!(
+        condition(&got, "ScalingActive"),
+        Some(("True".to_owned(), "ValidMetricFound".to_owned()))
+    );
+    assert_eq!(
+        condition(&got, "AbleToScale").map(|c| c.0),
+        Some("True".to_owned())
+    );
+    assert!(got.status.last_scale_time.is_some());
+    let metric = got.status.current_metrics.as_ref().unwrap()[0]
+        .resource
+        .clone()
+        .unwrap();
+    assert_eq!(metric.current.average_utilization, Some(200));
+    eventually("four Ready pods", Duration::from_secs(40), || async {
+        (observe().await == (4, 4)).then_some(())
+    })
+    .await;
+
+    // --- 10m used: 10% of the request -> back to minReplicas.
+    feed.lock().unwrap().cpu_milli = 10;
+    eventually(
+        "HPA scales down on CPU",
+        Duration::from_secs(60),
+        || async { (observe().await.0 == 1).then_some(()) },
+    )
+    .await;
+    eventually("one Ready pod", Duration::from_secs(40), || async {
+        (observe().await == (1, 1)).then_some(())
+    })
+    .await;
+
+    // --- external metric (AverageValue 10): 35 -> 4 replicas, 5 -> 1.
+    feed.lock().unwrap().external_milli = 35_000;
+    let mut hpa = get_hpa().await;
+    hpa.spec.metrics = vec![v2::MetricSpec {
+        type_: "External".to_owned(),
+        external: Some(Box::new(v2::ExternalMetricSource {
+            metric: v2::MetricIdentifier {
+                name: "queue-depth".to_owned(),
+                selector: None,
+            },
+            target: v2::MetricTarget {
+                type_: "AverageValue".to_owned(),
+                average_value: Some(Quantity::new_milli(10_000, Format::DecimalSI)),
+                ..v2::MetricTarget::default()
+            },
+        })),
+        ..v2::MetricSpec::default()
+    }];
+    remote
+        .update_typed(&ctx, &Kube::new(hpa), &UpdateOptions::default())
+        .await
+        .unwrap();
+    eventually(
+        "HPA scales up on the external metric",
+        Duration::from_secs(40),
+        || async { (observe().await.0 == 4).then_some(()) },
+    )
+    .await;
+    let got = eventually(
+        "HPA status for the external metric",
+        Duration::from_secs(20),
+        || async {
+            let hpa = get_hpa().await;
+            hpa.status
+                .current_metrics
+                .as_ref()
+                .is_some_and(|m| m.first().is_some_and(|m| m.type_ == "External"))
+                .then_some(hpa)
+        },
+    )
+    .await;
+    let external = got.status.current_metrics.as_ref().unwrap()[0]
+        .external
+        .clone()
+        .unwrap();
+    assert_eq!(external.metric.name, "queue-depth");
+    assert!(external.current.average_value.is_some());
+    feed.lock().unwrap().external_milli = 5_000;
+    eventually(
+        "HPA scales down on the external metric",
+        Duration::from_secs(60),
+        || async { (observe().await.0 == 1).then_some(()) },
+    )
+    .await;
+
+    // The controller queried exactly the two metrics APIs, in the HPA's
+    // namespace, with the Deployment's selector.
+    let queries = std::mem::take(&mut feed.lock().unwrap().queries);
+    assert!(queries.iter().any(|q| q.group == "metrics.k8s.io"
+        && q.namespace == "default"
+        && q.path == "pods"
+        && q.label_selector == "app=web"));
+    assert!(
+        queries
+            .iter()
+            .any(|q| q.group == "external.metrics.k8s.io" && q.path == "queue-depth")
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// rk-controllers-rest: the shipped server runs the ResourceQuota
+/// controller under the controller-manager identity (`update
+/// resourcequotas/status` from the additive role). A new quota gets
+/// `status.hard` and the namespace's current usage; creating and deleting
+/// counted objects moves `status.used` — pods and their requests, a legacy
+/// object count (`configmaps`), and a `count/<resource>.<group>` of a kind
+/// the controller has no cache for (`count/replicasets.apps`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_resourcequota_status_tracks_usage() {
+    use rk_controller_manager::Kube;
+    type QuotaObj = Kube<rk_api_core::ResourceQuota>;
+    type CmObj = Kube<rk_api_core::ConfigMap>;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ns = || NamespaceScope::Namespaced("default".to_owned());
+    let q = |s: &str| rk_api_meta::Quantity::parse(s).unwrap();
+
+    let mut quota = rk_api_core::ResourceQuota::default();
+    quota.metadata.name = "team".to_owned();
+    quota.metadata.namespace = "default".to_owned();
+    quota.spec.hard = Some(BTreeMap::from([
+        ("pods".to_owned(), q("10")),
+        ("requests.cpu".to_owned(), q("4")),
+        ("configmaps".to_owned(), q("20")),
+        ("count/replicasets.apps".to_owned(), q("5")),
+    ]));
+    remote
+        .create_typed(&ctx, &Kube::new(quota), &CreateOptions::default())
+        .await
+        .unwrap();
+    let used = || async {
+        let rq = remote
+            .get_typed::<QuotaObj>(&ctx, ns(), "team", &GetOptions::default())
+            .await
+            .ok()?;
+        (rq.0.status.hard == rq.0.spec.hard).then_some(())?;
+        let used = rq.0.status.used?;
+        let get = |name: &str| used.get(name).map(|v| v.as_str().to_owned());
+        Some((
+            get("pods")?,
+            get("requests.cpu")?,
+            get("configmaps")?,
+            get("count/replicasets.apps")?,
+        ))
+    };
+    let (pods, cpu, base_cms, rss) = eventually(
+        "the quota gets its first status",
+        Duration::from_secs(20),
+        used,
+    )
+    .await;
+    assert_eq!((pods.as_str(), cpu.as_str(), rss.as_str()), ("0", "0", "0"));
+    let base_cms: i64 = base_cms.parse().unwrap();
+
+    let mut cm = rk_api_core::ConfigMap::default();
+    cm.metadata.name = "counted".to_owned();
+    cm.metadata.namespace = "default".to_owned();
+    remote
+        .create_typed(&ctx, &Kube::new(cm), &CreateOptions::default())
+        .await
+        .unwrap();
+    let mut pod = rk_api_core::Pod::default();
+    pod.metadata.name = "counted".to_owned();
+    pod.metadata.namespace = "default".to_owned();
+    let mut c = Container {
+        name: "c".to_owned(),
+        image: "busybox:1.36".to_owned(),
+        ..Container::default()
+    };
+    c.resources.requests = Some(BTreeMap::from([("cpu".to_owned(), q("500m"))]));
+    pod.spec.containers = Some(vec![c.clone()]);
+    remote
+        .create_typed(&ctx, &Kube::new(pod), &CreateOptions::default())
+        .await
+        .unwrap();
+    let labels = BTreeMap::from([("app".to_owned(), "counted".to_owned())]);
+    let mut rs = rk_api_apps::ReplicaSet::default();
+    rs.metadata.name = "counted".to_owned();
+    rs.metadata.namespace = "default".to_owned();
+    rs.spec.replicas = Some(0);
+    rs.spec.selector = Some(Box::new(rk_api_meta::LabelSelector {
+        match_labels: Some(labels.clone()),
+        ..Default::default()
+    }));
+    rs.spec.template.metadata.labels = Some(labels);
+    rs.spec.template.spec.containers = Some(vec![c]);
+    remote
+        .create_typed(&ctx, &Kube::new(rs), &CreateOptions::default())
+        .await
+        .unwrap();
+    let want = (
+        "1".to_owned(),
+        "500m".to_owned(),
+        (base_cms + 1).to_string(),
+        "1".to_owned(),
+    );
+    eventually(
+        "status.used counts the new pod, config map and replica set",
+        Duration::from_secs(40),
+        || async { (used().await? == want).then_some(()) },
+    )
+    .await;
+
+    remote
+        .delete_typed::<CmObj>(&ctx, ns(), "counted", &DeleteOptions::default())
+        .await
+        .unwrap();
+    eventually(
+        "deleting the config map replenishes the quota",
+        Duration::from_secs(20),
+        || async { (used().await?.2 == base_cms.to_string()).then_some(()) },
+    )
+    .await;
     h.shutdown().await.unwrap();
 }

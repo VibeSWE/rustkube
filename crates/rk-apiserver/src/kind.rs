@@ -35,6 +35,9 @@ pub mod types {
     pub use rk_api_apiregistration::APIService;
     pub use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
     pub use rk_api_autoscaling::HorizontalPodAutoscaler;
+    /// `autoscaling/v2` `HorizontalPodAutoscaler` (the storage version).
+    pub use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler as HorizontalPodAutoscalerV2;
+    pub use rk_api_batch::{CronJob, Job};
     pub use rk_api_certificates::CertificateSigningRequest;
     pub use rk_api_coordination::Lease;
     pub use rk_api_core::{
@@ -125,6 +128,19 @@ pub trait ApiKind:
 
     /// `PrepareForCreate` beyond the generic metadata handling.
     fn prepare_for_create(&mut self) {}
+
+    /// The part of `PrepareForCreate` that needs the object's identity:
+    /// upstream `rest.BeforeCreate` assigns the UID and resolves
+    /// `generateName` *before* calling the strategy, and `batch/v1` Jobs
+    /// derive their selector and pod labels from both. Runs once with
+    /// `None` after the UID and name are set, and again with the name that
+    /// lost when a `generateName` collision forced a new one.
+    fn prepare_for_create_identified(&mut self, _renamed_from: Option<&str>) {}
+
+    /// `DefaultGarbageCollectionPolicy == OrphanDependents`: a DELETE
+    /// without a propagation policy orphans the dependents (`batch/v1`
+    /// Jobs, for compatibility with pre-GC clients).
+    const ORPHAN_DEPENDENTS_BY_DEFAULT: bool = false;
 
     /// The clock-dependent part of `PrepareForCreate` (run right after
     /// [`Self::prepare_for_create`] with the creation time), e.g. a local
@@ -2010,6 +2026,31 @@ api_kind!(PodDisruptionBudget, rk_api_policy::PodDisruptionBudgetList, PODDISRUP
     }
 });
 
+/// Decodes a stored HPA: the storage version is `autoscaling/v2`; entries
+/// written before v2 was served are `autoscaling/v1`.
+fn decode_stored_hpa_v2(
+    raw: &[u8],
+    opts: &rk_wire::DecodeOptions,
+) -> Result<HorizontalPodAutoscalerV2, WireError> {
+    match rk_wire::decode_protobuf::<HorizontalPodAutoscalerV2>(raw, opts) {
+        Ok(v2) => Ok(v2),
+        Err(primary_err) => rk_wire::decode_protobuf::<HorizontalPodAutoscaler>(raw, opts)
+            .map(|v1| crate::hpa::v1_to_v2(&v1))
+            .map_err(|_fallback_err| primary_err),
+    }
+}
+
+/// `apiequality.Semantic.DeepEqual` of two v2 HPA specs for the generation
+/// bump: quantities compare by value through their canonical form already
+/// (`Quantity` equality), so plain equality is the upstream comparison.
+fn hpa_v1_spec_eq(new: &HorizontalPodAutoscaler, old: &HorizontalPodAutoscaler) -> bool {
+    crate::hpa::v1_to_v2(new).spec == crate::hpa::v1_to_v2(old).spec
+}
+
+// `autoscaling/v1` is served by conversion (`pkg/apis/autoscaling/v1/
+// conversion.go`): validation and the generation bump run on the converted
+// `autoscaling/v2` object, exactly like upstream runs them on the internal
+// type, and the object is stored as `autoscaling/v2`.
 api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerList, HORIZONTALPODAUTOSCALERS {
     defaults!(rk_api_autoscaling::defaults::apply_defaults_horizontal_pod_autoscaler);
     fn table(
@@ -2019,10 +2060,291 @@ api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerLi
     ) -> Result<Table, WireError> {
         crate::table::horizontal_pod_autoscaler(items, list, opts)
     }
-    status_kind!(reset);
 
-    /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+        // Status lives partly in the round-trip annotations of a v1 object.
+        if let Some(a) = self.metadata.annotations.as_mut() {
+            for key in crate::hpa::STATUS_ANNOTATIONS {
+                a.remove(key);
+            }
+        }
+    }
+
+    /// `autoscalerStrategy.PrepareForUpdate`: the status is kept from the
+    /// stored object, including the part a v1 object carries in the
+    /// `current-metrics` / `conditions` round-trip annotations.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        let old_a = old.metadata.annotations.as_ref();
+        for key in crate::hpa::STATUS_ANNOTATIONS {
+            match old_a.and_then(|a| a.get(key)) {
+                Some(v) => {
+                    self.metadata
+                        .annotations
+                        .get_or_insert_with(Default::default)
+                        .insert(key.to_owned(), v.clone());
+                }
+                None => {
+                    if let Some(a) = self.metadata.annotations.as_mut() {
+                        a.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    /// `autoscalerStatusStrategy`: `spec` is reset. The annotations are
+    /// kept from the stored object as well: on a v1 object they carry spec
+    /// (`metrics`, `behavior`), which `/status` must not change. (Deviation:
+    /// a v1 `/status` write therefore cannot change the conditions and
+    /// current metrics carried in annotations; the v2 endpoint can.)
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> =
+        Some(&[&["spec"], &["metadata", "annotations"]]);
+
+    fn spec_eq(&self, old: &Self) -> bool {
+        hpa_v1_spec_eq(self, old)
+    }
+
+    fn validate(&self) -> ErrorList {
+        rk_api_autoscaling::validation::validate_horizontal_pod_autoscaler(
+            &crate::hpa::v1_to_v2(self),
+        )
+    }
+
+    fn validate_update(&self, old: &Self) -> ErrorList {
+        rk_api_autoscaling::validation::validate_horizontal_pod_autoscaler_update(
+            &crate::hpa::v1_to_v2(self),
+            &crate::hpa::v1_to_v2(old),
+        )
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_autoscaling::validation::validate_horizontal_pod_autoscaler_status_update(
+            &crate::hpa::v1_to_v2(self),
+            &crate::hpa::v1_to_v2(old),
+        )
+    }
+
+    fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let v2 = crate::hpa::v1_to_v2(self);
+        rk_wire::encode_protobuf(&v2, out)
+    }
+
+    fn decode_from_storage(
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+    ) -> Result<Self, WireError> {
+        match rk_wire::decode_protobuf::<HorizontalPodAutoscalerV2>(raw, opts) {
+            Ok(v2) => Ok(crate::hpa::v2_to_v1(&v2)),
+            Err(primary_err) => rk_wire::decode_protobuf::<Self>(raw, opts)
+                .map_err(|_fallback_err| primary_err),
+        }
+    }
+});
+
+api_kind!(
+    HorizontalPodAutoscalerV2,
+    rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscalerList,
+    HORIZONTALPODAUTOSCALERS_V2 {
+        defaults!(rk_api_autoscaling::defaults::v2::apply_defaults_horizontal_pod_autoscaler);
+        validators!(
+            rk_api_autoscaling::validation::validate_horizontal_pod_autoscaler,
+            rk_api_autoscaling::validation::validate_horizontal_pod_autoscaler_update
+        );
+        fn table(
+            items: &[Self],
+            list: Option<&ListMeta>,
+            opts: &TableOptions,
+        ) -> Result<Table, WireError> {
+            crate::table::horizontal_pod_autoscaler_v2(items, list, opts)
+        }
+        status_kind!(reset);
+        spec_eq!();
+
+        /// `Convert_v2_HorizontalPodAutoscaler_To_autoscaling_...`: the
+        /// reserved v1 round-trip annotations never enter through v2.
+        fn convert_incoming(&mut self) {
+            crate::hpa::drop_round_trip_annotations(&mut self.metadata.annotations);
+        }
+
+        /// `Convert_autoscaling_HorizontalPodAutoscaler_To_v2_...`: ... and
+        /// never leave through it.
+        fn normalize_stored(&mut self) {
+            crate::hpa::drop_round_trip_annotations(&mut self.metadata.annotations);
+        }
+
+        /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
+        const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+        fn validate_status_update(&self, old: &Self) -> ErrorList {
+            rk_api_autoscaling::validation::validate_horizontal_pod_autoscaler_status_update(
+                self, old,
+            )
+        }
+
+        fn decode_from_storage(
+            raw: &[u8],
+            opts: &rk_wire::DecodeOptions,
+        ) -> Result<Self, WireError> {
+            decode_stored_hpa_v2(raw, opts)
+        }
+    }
+);
+
+// ---------------------------------------------------------------------------
+// batch/v1
+// ---------------------------------------------------------------------------
+
+/// `job.DropDisabledFields` with `WorkloadWithJob` (alpha) off:
+/// `spec.scheduling` is dropped unless the stored object already uses it.
+fn drop_disabled_job_fields(spec: &mut rk_api_batch::JobSpec, old: Option<&rk_api_batch::JobSpec>) {
+    if old.is_none_or(|o| o.scheduling.is_none()) {
+        spec.scheduling = None;
+    }
+}
+
+/// `generateSelector` (`pkg/registry/batch/job/strategy.go`): the labels
+/// and selector that tie a Job's pods to it. Labels the user set are kept
+/// (a conflict is rejected by validation).
+fn generate_job_selector(job: &mut Job) {
+    use rk_api_batch::validation::{
+        CONTROLLER_UID_LABEL, JOB_NAME_LABEL, LEGACY_CONTROLLER_UID_LABEL, LEGACY_JOB_NAME_LABEL,
+    };
+    let (name, uid) = (job.metadata.name.clone(), job.metadata.uid.clone());
+    let labels = job
+        .spec
+        .template
+        .metadata
+        .labels
+        .get_or_insert_with(Default::default);
+    for key in [LEGACY_JOB_NAME_LABEL, JOB_NAME_LABEL] {
+        labels.entry(key.to_owned()).or_insert_with(|| name.clone());
+    }
+    for key in [LEGACY_CONTROLLER_UID_LABEL, CONTROLLER_UID_LABEL] {
+        labels.entry(key.to_owned()).or_insert_with(|| uid.clone());
+    }
+    job.spec
+        .selector
+        .get_or_insert_with(Default::default)
+        .match_labels
+        .get_or_insert_with(Default::default)
+        .entry(CONTROLLER_UID_LABEL.to_owned())
+        .or_insert(uid);
+}
+
+api_kind!(Job, rk_api_batch::JobList, JOBS {
+    defaults!(rk_api_batch::defaults::apply_defaults_job);
+    validators!(
+        rk_api_batch::validation::validate_job,
+        rk_api_batch::validation::validate_job_update
+    );
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::job(items, list, opts)
+    }
+    spec_eq!();
+
+    /// `jobStrategy.DefaultGarbageCollectionPolicy`: `batch/v1` Jobs orphan
+    /// their pods unless the DELETE names a propagation policy.
+    const ORPHAN_DEPENDENTS_BY_DEFAULT: bool = true;
+
+    /// `jobStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+        drop_disabled_job_fields(&mut self.spec, None);
+    }
+
+    /// `generateSelectorIfNeeded`, which needs the UID and the final name.
+    fn prepare_for_create_identified(&mut self, renamed_from: Option<&str>) {
+        use rk_api_batch::validation::{JOB_NAME_LABEL, LEGACY_JOB_NAME_LABEL};
+        if self.spec.manual_selector == Some(true) {
+            return;
+        }
+        match renamed_from {
+            None => generate_job_selector(self),
+            // A `generateName` collision picked a new name: upstream
+            // re-runs `BeforeCreate` on the original object, so the
+            // generated `job-name` labels follow the new name.
+            Some(previous) => {
+                let name = self.metadata.name.clone();
+                if let Some(labels) = self.spec.template.metadata.labels.as_mut() {
+                    for key in [LEGACY_JOB_NAME_LABEL, JOB_NAME_LABEL] {
+                        if let Some(v) = labels.get_mut(key) {
+                            if v == previous {
+                                v.clone_from(&name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        drop_disabled_job_fields(&mut self.spec, Some(&old.spec));
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_batch::validation::validate_job_status_update(self, old)
+    }
+
+    /// `JobToSelectableFields`.
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        (label == "status.successful").then(|| Cow::Owned(self.status.succeeded.to_string()))
+    }
+});
+
+api_kind!(CronJob, rk_api_batch::CronJobList, CRONJOBS {
+    defaults!(rk_api_batch::defaults::apply_defaults_cron_job);
+    validators!(
+        rk_api_batch::validation::validate_cron_job,
+        rk_api_batch::validation::validate_cron_job_update
+    );
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::cron_job(items, list, opts)
+    }
+    spec_eq!();
+
+    /// `cronJobStatusStrategy`: `spec` is reset; metadata stays writable.
+    /// Upstream runs no validation on a CronJob `/status` write beyond the
+    /// generic metadata update rules (the trait default).
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+        drop_disabled_job_fields(&mut self.spec.job_template.spec, None);
+    }
+
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        drop_disabled_job_fields(
+            &mut self.spec.job_template.spec,
+            Some(&old.spec.job_template.spec),
+        );
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
 });
 
 // ---------------------------------------------------------------------------

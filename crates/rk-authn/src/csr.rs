@@ -442,6 +442,40 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
         .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))
 }
 
+/// The subject `O` values (in request order) of a PEM request, for ANY key
+/// type: the structural part of [`verify_pkcs10_pem`] without the signature
+/// check (upstream `certificates.ParseCSR` as used by the
+/// `CertificateSubjectRestriction` admission plugin; the API server's
+/// validation has already verified the self-signature).
+///
+/// # Errors
+/// [`AuthError`] when the PEM or the `CertificationRequestInfo` is malformed.
+pub fn csr_subject_organizations_pem(pem: &[u8]) -> AuthResult<Vec<String>> {
+    let text = core::str::from_utf8(pem)
+        .map_err(|_err| AuthError::invalid_certificate("CSR PEM is not valid UTF-8"))?;
+    let blocks = der::decode_pem_all(text, CSR_PEM_LABEL)?;
+    let [der_bytes] = blocks.as_slice() else {
+        return Err(AuthError::invalid_certificate(
+            "expected exactly one CERTIFICATE REQUEST PEM block",
+        ));
+    };
+    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
+        return Err(AuthError::invalid_certificate(
+            "CSR DER is empty or exceeds size limit",
+        ));
+    }
+    let mut outer = DerReader::new(der_bytes);
+    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
+    let mut csr = DerReader::new(csr_body);
+    let cri_body = csr.expect_tag(TAG_SEQUENCE)?;
+    let mut cri = DerReader::new(cri_body);
+    if cri.expect_tag(TAG_INTEGER)? != [0] {
+        return Err(AuthError::invalid_certificate("unsupported CSR version"));
+    }
+    let subject = cri.expect_tag(TAG_SEQUENCE)?;
+    Ok(parse_subject(subject)?.1)
+}
+
 /// The remaining `AlgorithmIdentifier` parameters in `r`: absent, or (when
 /// `null_allowed`) exactly one `NULL`; anything else is refused.
 fn expect_alg_params(r: &mut DerReader<'_>, null_allowed: bool) -> AuthResult<()> {

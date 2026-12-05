@@ -67,6 +67,9 @@ rustix = { workspace = true, features = ["event", "fs"] }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }
+rk-api-apps.workspace = true
+rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
 rk-client-remote.workspace = true
 tempfile = "3.27"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }

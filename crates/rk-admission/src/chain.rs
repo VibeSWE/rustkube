@@ -26,8 +26,9 @@ use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject};
 use crate::plugins::{
-    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
-    service_account, storage_object_in_use_protection, taint_nodes_by_condition,
+    certificate_subject_restriction, default_toleration_seconds, limit_ranger, namespace_lifecycle,
+    node_restriction, priority, service_account, storage_object_in_use_protection,
+    taint_nodes_by_condition,
 };
 
 /// Identifiers for every built-in admission plugin and hook.
@@ -53,6 +54,9 @@ pub enum BuiltinPlugin {
     /// `StorageObjectInUseProtection` (PVC / PV protection finalizers on Create).
     /// Opt-in: not part of [`AdmissionConfig::all`].
     StorageObjectInUseProtection = 8,
+    /// `CertificateSubjectRestriction` (no `kube-apiserver-client` CSR for
+    /// `system:masters`). Default-on, like upstream.
+    CertificateSubjectRestriction = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
@@ -72,6 +76,7 @@ impl BuiltinPlugin {
             Self::DefaultTolerationSeconds => default_toleration_seconds::PLUGIN_NAME,
             Self::NodeRestriction => node_restriction::PLUGIN_NAME,
             Self::StorageObjectInUseProtection => storage_object_in_use_protection::PLUGIN_NAME,
+            Self::CertificateSubjectRestriction => certificate_subject_restriction::PLUGIN_NAME,
         }
     }
 
@@ -106,8 +111,9 @@ pub struct AdmissionConfig {
 
 const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
 
-/// The 8 Phase-1 plugins [`AdmissionConfig::all`] enables.
-const PHASE1_MASK: u16 = 0x00FF;
+/// The plugins [`AdmissionConfig::all`] enables: the 8 Phase-1 plugins
+/// (bits 0-7) and `CertificateSubjectRestriction` (bit 9).
+const PHASE1_MASK: u16 = 0x02FF;
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
@@ -327,6 +333,13 @@ impl AdmissionChain {
 
         if self.config.is_enabled(BuiltinPlugin::Priority) {
             priority::validate(attrs, obj, state)?;
+        }
+
+        if self
+            .config
+            .is_enabled(BuiltinPlugin::CertificateSubjectRestriction)
+        {
+            certificate_subject_restriction::validate(attrs, obj)?;
         }
 
         Ok(outcome)

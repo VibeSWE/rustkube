@@ -265,6 +265,11 @@ pub struct ServerConfig {
     /// `ReplicaSet`, `EndpointSlice`, `Namespace`, `ServiceAccount`,
     /// `RootCaPublisher`, `GarbageCollector`) in-process.
     pub enable_controllers: bool,
+    /// Transport the in-process HPA controller reads the metrics APIs
+    /// through (`None`: the in-process API client). An embedder whose
+    /// metrics come from an aggregated API server passes a fetch over the
+    /// server's HTTP surface.
+    pub hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
     /// Run `rk-proxy` (`inet rustkube_proxy` nftables Service proxy) in-process
     /// when using [`RuntimeMode::Rt`].
     pub enable_proxy: bool,
@@ -358,19 +363,34 @@ impl core::fmt::Debug for AgentJoin {
 }
 
 impl ServerConfig {
-    /// The in-process CSR approver / signer configuration of agent-join mode
-    /// (`None` without `--enable-agent-join`). The control plane's own
+    /// The in-process CSR approver / signer configuration: present in
+    /// agent-join mode and whenever the in-process controllers run
+    /// (`None` only with `--no-controllers` and without
+    /// `--enable-agent-join`). The control plane's own
     /// [`ServerConfig::node_name`] is RESERVED from the start, so a
     /// bootstrap token can never claim it, even before the local kubelet
     /// registers its `Node`.
+    ///
+    /// Without agent-join nothing is ever auto-approved for a bootstrap
+    /// token (there are none); the controller still signs every **approved**
+    /// `kubernetes.io/kubelet-serving` /
+    /// `kubernetes.io/kube-apiserver-client-kubelet` request that is valid
+    /// for its signer (upstream `csrsigning`), approves a node's own client
+    /// renewal (`selfnodeclient`), and garbage-collects old requests
+    /// (`csrcleaner`).
     #[must_use]
     pub fn csr_controller_config(&self) -> Option<rk_controller_manager::csr::CsrControllerConfig> {
-        let join = self.agent_join.as_ref()?;
+        let join = self.agent_join.as_ref();
+        if join.is_none() && !self.enable_controllers {
+            return None;
+        }
         Some(rk_controller_manager::csr::CsrControllerConfig {
-            max_duration: join.kubelet_cert_ttl,
-            // Enrollment closed (`--enable-agent-join` without tokens): only
-            // `selfnodeclient` renewals are approved.
-            approve_bootstrap: !join.bootstrap_tokens.is_empty(),
+            max_duration: join.map_or(rk_controller_manager::csr::DEFAULT_MAX_DURATION, |j| {
+                j.kubelet_cert_ttl
+            }),
+            // Enrollment closed (no agent-join, or `--enable-agent-join`
+            // without tokens): only `selfnodeclient` renewals are approved.
+            approve_bootstrap: join.is_some_and(|j| !j.bootstrap_tokens.is_empty()),
             reserved_node_names: vec![self.node_name.clone()],
             ..rk_controller_manager::csr::CsrControllerConfig::default()
         })
@@ -401,6 +421,7 @@ impl ServerConfig {
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             enable_controllers: true,
+            hpa_metrics: None,
             enable_proxy: true,
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),

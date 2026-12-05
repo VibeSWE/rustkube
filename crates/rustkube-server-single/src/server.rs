@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rk_admission::AdmissionChain;
+use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
 use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
@@ -35,7 +35,7 @@ use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, MARKER_UPGRADE_PENDING,
-    StartupRbac, build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
+    StartupRbac, build_authorizer_full, controller_manager_identity, load_rbac_for_startup,
     load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
 };
 use crate::bootstrap::bootstrap_cluster;
@@ -320,12 +320,13 @@ impl SingleNodeServer {
             external: rbac_authz,
             internal_bootstrap: bootstrap_authz,
             node_graph,
-        } = match build_authorizer_with(
+        } = match build_authorizer_full(
             store.clone(),
             config.node_name.clone(),
             Arc::clone(&rbac_syncer_healthy),
             Arc::clone(&bootstrap_reconciled),
             agent_join,
+            config.csr_controller_config().is_some(),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -355,7 +356,7 @@ impl SingleNodeServer {
             }
         };
         let pipeline = Arc::new(
-            new_pipeline(&store, audited_authz)
+            new_pipeline(&store, audited_authz, config.enable_controllers)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer)),
         );
@@ -373,6 +374,7 @@ impl SingleNodeServer {
         let bootstrap_pipeline = Arc::new(new_pipeline(
             &store,
             AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
+            config.enable_controllers,
         ));
         bootstrap_pipeline.mark_not_ready();
         let bootstrap_loopback =
@@ -501,8 +503,7 @@ impl SingleNodeServer {
             }
         };
         let csr_ca = match config
-            .agent_join
-            .as_ref()
+            .csr_controller_config()
             .map(|_| pki.signing_ca())
             .transpose()
         {
@@ -1412,14 +1413,28 @@ fn parse_bootstrap_tokens(
         .collect()
 }
 
+/// `storage_protection`: enable the `StorageObjectInUseProtection`
+/// admission plugin (upstream default-on), so every created
+/// PersistentVolumeClaim / PersistentVolume carries its
+/// `kubernetes.io/pvc-protection` / `kubernetes.io/pv-protection` finalizer
+/// from its first revision. It is on exactly when the in-process controller
+/// manager runs (`--no-controllers` turns both off): the PVC / PV
+/// protection controllers ([`crate::authz::REST_CONTROLLERS`]) are the only
+/// components that remove those finalizers, and without them every claim
+/// and volume delete would hang forever.
 fn new_pipeline(
     store: &RaftStore,
     authz: impl rk_apiserver::Authorizer + 'static,
+    storage_protection: bool,
 ) -> ApiPipeline<RaftStore> {
+    let admission = AdmissionConfig::all().with_plugin(
+        BuiltinPlugin::StorageObjectInUseProtection,
+        storage_protection,
+    );
     ApiPipeline::new(store.clone())
         .with_config(PipelineConfig {
             elide_noop_updates: true,
-            admission: Some(AdmissionChain::default()),
+            admission: Some(AdmissionChain::with_config(admission)),
         })
         .with_authorizer(authz)
 }
@@ -1434,13 +1449,18 @@ async fn shutdown_store(store: RaftStore) {
 pub(crate) fn start_core_controllers(
     loopback: &SingleNodeLoopback,
     root_ca_pem: &str,
+    hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
 ) -> Result<ManagerHandle, ServerError> {
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single
         // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
-        controllers: CORE_CONTROLLERS.to_vec(),
+        controllers: CORE_CONTROLLERS
+            .into_iter()
+            .chain(crate::authz::REST_CONTROLLERS)
+            .collect(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity()),
+        hpa_metrics,
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)

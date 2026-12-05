@@ -22,12 +22,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
-use rk_api_batch::Job;
+use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
-    PodIP, ReplicationController, Secret, Service, ServiceAccount,
+    PodIP, ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
@@ -138,7 +138,13 @@ obj_impl!(StatefulSet, status);
 obj_impl!(DaemonSet, status);
 obj_impl!(ControllerRevision,);
 obj_impl!(Job, status);
+obj_impl!(CronJob, status);
+obj_impl!(
+    rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler,
+    status
+);
 obj_impl!(ReplicationController, status);
+obj_impl!(ResourceQuota, status);
 obj_impl!(PodDisruptionBudget, status);
 obj_impl!(CertificateSigningRequest, status);
 
@@ -594,12 +600,20 @@ impl FakeServer {
             true,
         );
         reg("batch", "jobs", decode_box::<Job>, true);
+        reg("batch", "cronjobs", decode_box::<CronJob>, true);
+        reg(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            decode_box::<rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler>,
+            true,
+        );
         reg(
             "",
             "replicationcontrollers",
             decode_box::<ReplicationController>,
             true,
         );
+        reg("", "resourcequotas", decode_box::<ResourceQuota>, true);
         reg(
             "policy",
             "poddisruptionbudgets",

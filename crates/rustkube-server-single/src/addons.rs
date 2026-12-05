@@ -101,6 +101,7 @@ impl Addons {
             addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
                 loopback,
                 root_ca_pem,
+                config.hpa_metrics.clone(),
             )?));
         }
         #[cfg(target_os = "linux")]
