@@ -593,7 +593,7 @@
   title: Every real K3s built-in object round-trips through generated types
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-wire
   - rk-api-core
@@ -608,7 +608,8 @@
   dogfood: k3s-interop
   proposed_by:
   - fable
-  notes: Cheapest high-signal gate in the graph; catches codegen bugs before any server exists.
+  owner: neon-4 (wave-5)
+  notes: "Landed in 6cab455 (offline corpus runner + synthetic CI fixture suite; verified locally against captured K3s corpus: 65/65 built-in GVRs, 1,461/1,461 objects with 100% FieldValidation::Strict JSON round-trip, 100% byte-identical Protobuf, and 100% JSON<->Protobuf semantic equivalence; fixed multi-level json:,inline probing, 0-alloc PathStack/ResetForReuse in tests/alloc.rs, and uncapped strict_violations transactional list rollback in rk-wire; Astra 6.2 R6 APPROVED, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-client-remote
   kind: crate
   title: RkClient::Remote (HTTP/2 mTLS, kubeconfig, protobuf)
@@ -1613,7 +1614,7 @@
   title: kubectl port-forward and proxy
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-logs
   soft_after: []
@@ -1628,6 +1629,8 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-5)
+  notes: "Landed in 1dc3515 (48/48 checks across kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 normal + PYTHONOPTIMIZE=1; fixed directional SPDY RST_STREAM(CANCEL) + bounded 8 KiB AsyncRead backpressure in rk-kubelet-streaming, upstream single-port named vs unnamed Service proxy 503/200 semantics in rk-apiserver, 16-way concurrent stream rendezvous, and v1.38 SPDY fallback via create-only RBAC; Astra 6.2 R4 APPROVED, 540/540 MSRV 1.85.0, ci-tier1.sh green)."
 - id: test-kubectl-auth
   kind: test-gate
   title: kubectl auth can-i, auth whoami, create token, --as
@@ -1655,7 +1658,7 @@
   title: kubectl rollout, scale, autoscale-free wait flows, events, describe
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-watch
   - test-kubectl-patch-edit
@@ -1673,6 +1676,8 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-5)
+  notes: "Landed in 0e46224 (132/132 checks across kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 normal + PYTHONOPTIMIZE=1; Event v1/core storage cohabitation + WatchCursor::rev_has_more + O(1) first-offset checked-charge DeltaRing + controller Event emission; Astra 6.2 R7 APPROVED, MSRV 1.85.0, ci-tier1.sh green)."
 - id: test-client-go-core
   kind: test-gate
   title: client-go informers, SharedInformer resync, leader election, typed protobuf clients
