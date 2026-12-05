@@ -1788,7 +1788,7 @@
   title: Single-node durability under kill -9 and power loss
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-single
   - rustkube-server-single
