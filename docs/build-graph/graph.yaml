@@ -1345,7 +1345,8 @@
   title: Upgrade-aware proxy subresources (log, exec, attach, portforward, proxy)
   phase: 1
   track: '02'
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): kubectl logs and kubectl exec return NotFound; pods/log, pods/exec, pods/attach, pods/portforward, pods/proxy and nodes/proxy are not served."
   depends_on:
   - rk-apiserver-core
   - rk-stream
@@ -1571,7 +1572,8 @@
   title: kubectl logs (-f, --previous, --since, --tail, -c)
   phase: 1
   track: test
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05: depends on reopened rk-apiserver-node-proxy (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
   depends_on:
   - first-pod-single-node
   - rk-apiserver-node-proxy
@@ -1594,7 +1596,8 @@
   title: kubectl exec -it, attach, cp
   phase: 1
   track: test
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05: depends on reopened test-kubectl-logs (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
   depends_on:
   - test-kubectl-logs
   soft_after: []
@@ -1614,7 +1617,8 @@
   title: kubectl port-forward and proxy
   phase: 1
   track: test
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05: depends on reopened test-kubectl-logs (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
   depends_on:
   - test-kubectl-logs
   soft_after: []
@@ -1708,7 +1712,8 @@
   title: Core kubectl matrix green on v1.36/v1.37/v1.38
   phase: 1
   track: test
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05: depends on reopened test-kubectl-logs, test-kubectl-exec-attach-cp and test-kubectl-port-forward-proxy (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
   depends_on:
   - test-kubectl-discovery
   - test-kubectl-crud
@@ -1946,7 +1951,8 @@
   title: VAP/MAP, admission webhooks and conversion webhooks
   phase: 2
   track: '04'
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): admissionregistration.k8s.io/v1 is not in discovery and stored policies/webhooks are not enforced."
   depends_on:
   - rk-cel
   - rk-admission-builtin
@@ -1969,7 +1975,8 @@
   title: APIService aggregation layer
   phase: 2
   track: '02'
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): apiregistration.k8s.io/v1 is not in discovery."
   depends_on:
   - rk-apiserver-core
   - rk-apiserver-discovery-openapi
@@ -1992,7 +1999,8 @@
   title: API Priority and Fairness
   phase: 2
   track: '04'
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): flowcontrol.apiserver.k8s.io/v1 is not in discovery."
   depends_on:
   - rk-apiserver-core
   - rk-api-groups-rest
@@ -2219,7 +2227,8 @@
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
   phase: 2
   track: '06'
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): the DaemonSet and StatefulSet controllers are not started (DaemonSet DESIRED 0, StatefulSet 0/1 with no pod after 20 s)."
   depends_on:
   - rk-controllers-core
   - rk-api-groups-rest
@@ -2242,7 +2251,8 @@
   title: PV/PVC binder, attach-detach, rk-volume-binding scheduler plugin
   phase: 2
   track: 09
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): a matching PV and PVC both stay Pending; the binder is not started."
   depends_on:
   - rk-controller-runtime
   - rk-scheduler-core
@@ -2286,7 +2296,8 @@
   title: Built-in local.csi.rustkube.io with local-path compat shim
   phase: 2
   track: 09
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05: depends on reopened rk-controllers-storage (shipped-server definition of done)."
   depends_on:
   - rk-volume-manager
   - rk-controllers-storage
@@ -2331,7 +2342,8 @@
   title: Built-in metrics.k8s.io/v1beta1
   phase: 2
   track: '10'
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): metrics.k8s.io/v1beta1 is not in discovery and kubectl top reports 'Metrics API not available'."
   depends_on:
   - rk-apiserver-core
   - rk-kubelet-streaming
@@ -2375,7 +2387,8 @@
   title: kubectl top node/pod
   phase: 2
   track: test
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05: depends on reopened rk-metrics-api and kubectl-core-green (shipped-server definition of done)."
   depends_on:
   - rk-metrics-api
   - kubectl-core-green
@@ -2418,7 +2431,8 @@
   title: kubebuilder/controller-runtime operator and dynamic client
   phase: 2
   track: test
-  status: done
+  status: todo
+  reopened: "Reopened 2026-12-05: depends on reopened rk-admission-policy-webhooks (shipped-server definition of done)."
   depends_on:
   - rk-crd
   - rk-admission-policy-webhooks
