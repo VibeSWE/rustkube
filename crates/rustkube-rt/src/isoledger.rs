@@ -1,28 +1,37 @@
-//! R4 P1-1: the durable per-container **isolation ledger** — the
-//! `--isolation` mode each container was created under.
+//! R4 P1-1: the durable per-container **isolation ledger** — the strongest
+//! `--isolation` mode each container was created or started under.
 //!
 //! A spec alone cannot tell how strongly a container was confined: under
 //! `--isolation full` even an empty-rootfs, uid/gid 0, no-groups,
 //! `capabilities = 0` container drops every capability and joins its pod's
 //! namespaces, while `--isolation none` runs the very same spec as a plain,
 //! fully privileged host process. So the creating mode is persisted next to
-//! the journal and every start **and** exec refuses an active mode weaker
-//! than it ([`refuse_isolation_downgrade`]). A container with no ledger
-//! entry (a record journaled before the ledger existed, or one whose entry
-//! was lost) has an **unknown** mode and is refused under `--isolation
-//! none` until it is recreated.
+//! the journal, raised (R5 P1-4) to the active mode before a start under a
+//! stronger one, and every start **and** exec refuses an active mode weaker
+//! than it ([`refuse_isolation_downgrade`]). A container with no matching
+//! ledger entry (a record journaled before the ledger existed, a legacy
+//! `isolation.v1` entry, or one whose entry was lost) has an **unknown** mode
+//! and is refused under `--isolation none` until it is recreated.
 //!
 //! The ledger is a sidecar file so the journal / snapshot / API wire formats
 //! (and the exact `722d2ae` / `127db85` legacy record decoding) stay
 //! byte-for-byte unchanged.
 //!
-//! ## On-disk format (`<journal dir>/isolation.v1`, `0600`)
+//! ## On-disk format (`<journal dir>/isolation.v2`, `0600`)
 //!
-//! [`LEDGER_HEADER`], then one `<mode> <container id>\n` line per container
-//! (`mode` = [`Isolation::as_arg`]). It is rewritten whole (temp file +
-//! `renameat`, relative to the pinned journal directory fd) on every change.
-//! Like journal appends it is not `fsync`ed: anything lost (a torn or
-//! missing file, an unparsable line) only ever turns an entry into
+//! [`LEDGER_HEADER`], then one `<container id>\t<created_ns>\t<mode>\n`
+//! line per container (`mode` = [`Isolation::as_arg`]). R5 P1-5: an entry
+//! binds to one container *instance* — it applies only when `created_ns`
+//! equals the journaled record's `created_ns` (the `ContainerCreated` event
+//! timestamp), so an entry for an earlier container that reused the id never
+//! applies; only `\n`-terminated lines count, so a torn tail (`foo` cut from
+//! `foobar\t…`) is discarded instead of naming another container.
+//!
+//! It is rewritten whole on every change, relative to the pinned journal
+//! directory fd: R5 P1-6 `unlinkat` of the temp name, `O_CREAT | O_EXCL`
+//! (`0600`, so a hard link planted at the temp name is never written
+//! through), write, `fsync`, `renameat`, directory `fsync`. Anything lost (a
+//! torn or missing file, an unparsable line) only ever turns an entry into
 //! *unknown*, which is stricter, never weaker.
 
 use std::collections::BTreeMap;
@@ -30,7 +39,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use crate::api::ErrorCode;
 use crate::ids::ContainerId;
@@ -38,27 +47,39 @@ use crate::journal::State;
 use crate::launch::Isolation;
 use crate::supervise::{ApiErr, api_err};
 
-/// Ledger file name inside the journal directory.
-pub const LEDGER_FILE: &str = "isolation.v1";
+/// Ledger file name inside the journal directory (R5 P1-5: `v2` binds each
+/// entry to its container's `created_ns`; a legacy `isolation.v1` is never
+/// read, so its containers are *unknown*).
+pub const LEDGER_FILE: &str = "isolation.v2";
 /// Temp file the ledger is rewritten through.
-const LEDGER_TMP: &str = "isolation.v1.tmp";
+pub const LEDGER_TMP: &str = "isolation.v2.tmp";
 /// First line of the ledger file.
-pub const LEDGER_HEADER: &str = "rk-isolation-ledger v1\n";
-/// Read bound (a ledger line is at most ~70 bytes per container).
+pub const LEDGER_HEADER: &str = "rk-isolation-ledger v2\n";
+/// Read bound (a ledger line is at most ~100 bytes per container).
 const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The creating `--isolation` mode of every container (see module docs).
+/// One ledger entry: the container instance (`created_ns`) and its mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LedgerEntry {
+    /// `created_ns` of the journaled container record the entry belongs to.
+    pub created_ns: u64,
+    /// Strongest mode the container was created / started under.
+    pub mode: Isolation,
+}
+
+/// The isolation mode of every container (see module docs).
 #[derive(Debug)]
 pub struct IsolationLedger {
     dir: OwnedFd,
-    modes: BTreeMap<ContainerId, Isolation>,
+    modes: BTreeMap<ContainerId, LedgerEntry>,
 }
 
 impl IsolationLedger {
     /// Loads the ledger from the pinned journal directory `dir`, dropping
-    /// entries for containers `state` no longer holds. A missing, foreign
-    /// (not a private regular file of our euid) or malformed ledger yields no
-    /// entries — every container is then *unknown*, which only refuses more.
+    /// entries that do not match a container `state` holds with exactly the
+    /// same `created_ns`. A missing, foreign (not a private regular file of
+    /// our euid) or malformed ledger yields no entries — every container is
+    /// then *unknown*, which only refuses more.
     ///
     /// # Errors
     /// The directory fd cannot be duplicated.
@@ -66,29 +87,46 @@ impl IsolationLedger {
         let dir = dir.try_clone_to_owned()?;
         let mut modes = read_ledger(dir.as_fd()).unwrap_or_default();
         let before = modes.len();
-        modes.retain(|id, _| state.containers.contains_key(id));
+        modes.retain(|id, e| {
+            state
+                .containers
+                .get(id)
+                .is_some_and(|c| c.created_ns == e.created_ns)
+        });
         let ledger = Self { dir, modes };
         if ledger.modes.len() != before {
-            // Best effort: a stale entry is harmless (a create overwrites it).
+            // Best effort: a stale entry is harmless (it never matches).
             let _ = ledger.persist();
         }
         Ok(ledger)
     }
 
-    /// The mode `id` was created under; `None` = unknown (legacy).
+    /// The mode container `id` — the instance journaled at `created_ns` —
+    /// was created / last raised under; `None` = unknown (no entry, or one
+    /// for another instance of that id).
     #[must_use]
-    pub fn mode_of(&self, id: &ContainerId) -> Option<Isolation> {
-        self.modes.get(id).copied()
+    pub fn mode_of(&self, id: &ContainerId, created_ns: u64) -> Option<Isolation> {
+        self.modes
+            .get(id)
+            .filter(|e| e.created_ns == created_ns)
+            .map(|e| e.mode)
     }
 
-    /// Durably records that `id` is being created under `iso` (called
-    /// **before** its `ContainerCreated` is journaled, so a journaled
-    /// container never lacks the entry its creator wrote).
+    /// Durably records that `id`, journaled (or about to be journaled) with
+    /// `created_ns`, runs under `iso` — at create time **before** its
+    /// `ContainerCreated` is journaled, and (R5 P1-4) before a start under a
+    /// stronger mode than the recorded one.
     ///
     /// # Errors
     /// The ledger could not be rewritten (nothing changes in memory).
-    pub fn record(&mut self, id: ContainerId, iso: Isolation) -> io::Result<()> {
-        let prev = self.modes.insert(id, iso);
+    pub fn record(&mut self, id: ContainerId, created_ns: u64, iso: Isolation) -> io::Result<()> {
+        let prev = self.modes.insert(
+            id,
+            LedgerEntry {
+                created_ns,
+                mode: iso,
+            },
+        );
         self.persist().inspect_err(|_| {
             match prev {
                 Some(p) => self.modes.insert(id, p),
@@ -98,7 +136,7 @@ impl IsolationLedger {
     }
 
     /// Drops `id`'s entry (container removed). Best effort: a stale entry
-    /// on disk is pruned at the next load and overwritten by a re-create.
+    /// on disk is pruned at the next load and never matches a re-create.
     pub fn forget(&mut self, id: &ContainerId) {
         if self.modes.remove(id).is_some() {
             let _ = self.persist();
@@ -108,32 +146,49 @@ impl IsolationLedger {
     /// The serialized ledger.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut s = String::with_capacity(LEDGER_HEADER.len() + self.modes.len() * 72);
+        let mut s = String::with_capacity(LEDGER_HEADER.len() + self.modes.len() * 100);
         s.push_str(LEDGER_HEADER);
-        for (id, m) in &self.modes {
-            s.push_str(m.as_arg());
-            s.push(' ');
+        for (id, e) in &self.modes {
             s.push_str(id.as_str());
+            s.push('\t');
+            s.push_str(&e.created_ns.to_string());
+            s.push('\t');
+            s.push_str(e.mode.as_arg());
             s.push('\n');
         }
         s
     }
 
+    /// R5 P1-6: the `journal.rs` compaction pattern — never opens an
+    /// existing inode at the temp name (a planted hard link to another file
+    /// is unlinked, never truncated or written through).
     fn persist(&self) -> io::Result<()> {
+        let _ = rustix::fs::unlinkat(&self.dir, LEDGER_TMP, AtFlags::empty());
         let fd = rustix::fs::openat(
             &self.dir,
             LEDGER_TMP,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )?;
-        File::from(fd).write_all(self.encode().as_bytes())?;
-        rustix::fs::renameat(&self.dir, LEDGER_TMP, &self.dir, LEDGER_FILE)?;
+        let mut f = File::from(fd);
+        let res = f
+            .write_all(self.encode().as_bytes())
+            .and_then(|()| f.sync_all())
+            .and_then(|()| {
+                rustix::fs::renameat(&self.dir, LEDGER_TMP, &self.dir, LEDGER_FILE)
+                    .map_err(io::Error::from)
+            });
+        if let Err(e) = res {
+            let _ = rustix::fs::unlinkat(&self.dir, LEDGER_TMP, AtFlags::empty());
+            return Err(e);
+        }
+        let _ = rustix::fs::fsync(&self.dir);
         Ok(())
     }
 }
 
 /// Reads and parses the ledger; `None` when it is missing or untrusted.
-fn read_ledger(dir: BorrowedFd<'_>) -> Option<BTreeMap<ContainerId, Isolation>> {
+fn read_ledger(dir: BorrowedFd<'_>) -> Option<BTreeMap<ContainerId, LedgerEntry>> {
     let fd = rustix::fs::openat(
         dir,
         LEDGER_FILE,
@@ -157,19 +212,30 @@ fn read_ledger(dir: BorrowedFd<'_>) -> Option<BTreeMap<ContainerId, Isolation>> 
 }
 
 /// Parses a ledger body. A wrong header yields nothing; a malformed line is
-/// skipped (that container stays *unknown*).
+/// skipped (that container stays *unknown*); R5 P1-5: a trailing line that
+/// is not `\n`-terminated (a torn write) is discarded.
 #[must_use]
-pub fn parse_ledger(text: &str) -> BTreeMap<ContainerId, Isolation> {
+pub fn parse_ledger(text: &str) -> BTreeMap<ContainerId, LedgerEntry> {
     let mut modes = BTreeMap::new();
     let Some(body) = text.strip_prefix(LEDGER_HEADER) else {
         return modes;
     };
-    for line in body.split_terminator('\n') {
-        let Some((mode, id)) = line.split_once(' ') else {
+    for line in body.split_inclusive('\n') {
+        let Some(line) = line.strip_suffix('\n') else {
+            continue; // unterminated tail
+        };
+        let mut f = line.split('\t');
+        let (Some(id), Some(ns), Some(mode), None) = (f.next(), f.next(), f.next(), f.next())
+        else {
             continue;
         };
-        if let (Some(mode), Some(id)) = (Isolation::parse(mode), ContainerId::new(id)) {
-            modes.insert(id, mode);
+        let ns = (!ns.is_empty() && ns.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| ns.parse::<u64>().ok())
+            .flatten();
+        if let (Some(id), Some(created_ns), Some(mode)) =
+            (ContainerId::new(id), ns, Isolation::parse(mode))
+        {
+            modes.insert(id, LedgerEntry { created_ns, mode });
         }
     }
     modes
@@ -201,8 +267,8 @@ pub fn refuse_isolation_downgrade(
             ErrorCode::FailedPrecondition,
             format!(
                 "refusing to {what} container: its original isolation mode is unknown \
-                 (journaled before the isolation ledger) and this runtime runs \
-                 --isolation none; recreate it"
+                 (no isolation ledger entry for this container instance) and this runtime \
+                 runs --isolation none; recreate it"
             ),
         )),
     }
@@ -216,6 +282,31 @@ mod tests {
 
     fn cid(s: &str) -> ContainerId {
         ContainerId::new(s).unwrap()
+    }
+
+    fn e(created_ns: u64, mode: Isolation) -> LedgerEntry {
+        LedgerEntry { created_ns, mode }
+    }
+
+    fn rec(created_ns: u64) -> crate::journal::ContainerRec {
+        crate::journal::ContainerRec {
+            spec: crate::api::ContainerSpec::default(),
+            state: crate::api::ContainerState::Created,
+            pid: 0,
+            created_ns,
+            started_ns: 0,
+            exit: None,
+            log_incomplete: false,
+            as_of: 0,
+        }
+    }
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "rk-isoledger-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::now_ns()
+        ))
     }
 
     #[test]
@@ -235,64 +326,132 @@ mod tests {
 
     #[test]
     fn parse_is_strict_and_fails_toward_unknown() {
-        let m = parse_ledger("rk-isolation-ledger v1\nfull a\nnone b\nbogus c\nfull\nfull ../x\n");
-        assert_eq!(m.len(), 2);
-        assert_eq!(m.get(&cid("a")), Some(&Isolation::Full));
-        assert_eq!(m.get(&cid("b")), Some(&Isolation::None));
-        assert!(parse_ledger("rk-isolation-ledger v2\nfull a\n").is_empty());
+        let m = parse_ledger(
+            "rk-isolation-ledger v2\na\t1\tfull\nb\t22\tnone\nc\t3\tbogus\nd\t\tfull\n\
+             e\t-1\tnone\nf\t+5\tnone\ng\t4\tnone\textra\n../x\t5\tnone\nh 6 none\n",
+        );
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(m.get(&cid("a")), Some(&e(1, Isolation::Full)));
+        assert_eq!(m.get(&cid("b")), Some(&e(22, Isolation::None)));
+        // The legacy v1 format (no created_ns binding) is never read.
+        assert!(parse_ledger("rk-isolation-ledger v1\nnone a\n").is_empty());
         assert!(parse_ledger("").is_empty());
+    }
+
+    /// R5 P1-5 (b): a torn, unterminated tail (`foo` cut from
+    /// `foobar\t…\tnone\n`) is discarded and leaves `foo`'s own entry as it
+    /// was — it can never overwrite a shorter id's entry.
+    #[test]
+    fn unterminated_trailing_line_is_discarded() {
+        let full = "rk-isolation-ledger v2\nfoo\t7\tfull\nfoobar\t9\tnone\n";
+        let m = parse_ledger(full);
+        assert_eq!(m.get(&cid("foo")), Some(&e(7, Isolation::Full)));
+        for cut in ["foo", "foobar\t9", "foobar\t9\tnone", "foo\t7\tnone"] {
+            let torn = format!("rk-isolation-ledger v2\nfoo\t7\tfull\n{cut}");
+            let m = parse_ledger(&torn);
+            assert_eq!(m.len(), 1, "{cut:?}: {m:?}");
+            assert_eq!(m.get(&cid("foo")), Some(&e(7, Isolation::Full)), "{cut:?}");
+        }
+    }
+
+    /// R5 P1-5 (a): an entry applies only to the container instance with
+    /// the same `created_ns`; one left by an earlier container that reused
+    /// the id is unknown (refused under `none`) and pruned at load.
+    #[test]
+    fn mismatched_created_ns_is_unknown_and_refused_under_none() {
+        let dir = tmp("ns");
+        let pin = crate::journal::prepare_private_dir(&dir).unwrap();
+        let mut state = State::default();
+        let mut l = IsolationLedger::load_at(pin.as_fd(), &state).unwrap();
+        l.record(cid("c"), 100, Isolation::None).unwrap();
+        assert_eq!(l.mode_of(&cid("c"), 100), Some(Isolation::None));
+        assert_eq!(l.mode_of(&cid("c"), 101), None, "other instance");
+        assert!(
+            refuse_isolation_downgrade(l.mode_of(&cid("c"), 101), Isolation::None, "exec into")
+                .is_err()
+        );
+        // The journaled `c` is a NEWER instance (reused id): stale entry pruned.
+        state.containers.insert(cid("c"), rec(200));
+        let l = IsolationLedger::load_at(pin.as_fd(), &state).unwrap();
+        assert_eq!(l.mode_of(&cid("c"), 200), None);
+        assert_eq!(l.mode_of(&cid("c"), 100), None, "pruned");
+        let (code, _) =
+            refuse_isolation_downgrade(l.mode_of(&cid("c"), 200), Isolation::None, "launch")
+                .unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap(),
+            LEDGER_HEADER
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
     fn record_forget_reload_and_prune() {
-        let dir = std::env::temp_dir().join(format!(
-            "rk-isoledger-{}-{}",
-            std::process::id(),
-            crate::util::now_ns()
-        ));
+        let dir = tmp("rt");
         let pin = crate::journal::prepare_private_dir(&dir).unwrap();
         let mut state = State::default();
         let mut l = IsolationLedger::load_at(pin.as_fd(), &state).unwrap();
-        assert_eq!(l.mode_of(&cid("a")), None);
-        l.record(cid("a"), Isolation::Full).unwrap();
-        l.record(cid("b"), Isolation::None).unwrap();
-        l.record(cid("gone"), Isolation::None).unwrap();
+        assert_eq!(l.mode_of(&cid("a"), 1), None);
+        l.record(cid("a"), 1, Isolation::Full).unwrap();
+        l.record(cid("b"), 2, Isolation::None).unwrap();
+        l.record(cid("gone"), 3, Isolation::None).unwrap();
         let text = std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap();
-        assert_eq!(text, "rk-isolation-ledger v1\nfull a\nnone b\nnone gone\n");
+        assert_eq!(
+            text,
+            "rk-isolation-ledger v2\na\t1\tfull\nb\t2\tnone\ngone\t3\tnone\n"
+        );
         // Reload against a state holding `a` and `b` only: `gone` is pruned.
-        for id in ["a", "b"] {
-            state.containers.insert(
-                cid(id),
-                crate::journal::ContainerRec {
-                    spec: crate::api::ContainerSpec::default(),
-                    state: crate::api::ContainerState::Created,
-                    pid: 0,
-                    created_ns: 0,
-                    started_ns: 0,
-                    exit: None,
-                    log_incomplete: false,
-                    as_of: 0,
-                },
-            );
-        }
+        state.containers.insert(cid("a"), rec(1));
+        state.containers.insert(cid("b"), rec(2));
         let mut l = IsolationLedger::load_at(pin.as_fd(), &state).unwrap();
-        assert_eq!(l.mode_of(&cid("a")), Some(Isolation::Full));
-        assert_eq!(l.mode_of(&cid("b")), Some(Isolation::None));
-        assert_eq!(l.mode_of(&cid("gone")), None);
+        assert_eq!(l.mode_of(&cid("a"), 1), Some(Isolation::Full));
+        assert_eq!(l.mode_of(&cid("b"), 2), Some(Isolation::None));
+        assert_eq!(l.mode_of(&cid("gone"), 3), None);
         let text = std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap();
-        assert_eq!(text, "rk-isolation-ledger v1\nfull a\nnone b\n");
+        assert_eq!(text, "rk-isolation-ledger v2\na\t1\tfull\nb\t2\tnone\n");
         l.forget(&cid("a"));
         let l = IsolationLedger::load_at(pin.as_fd(), &state).unwrap();
-        assert_eq!(l.mode_of(&cid("a")), None, "forgotten -> unknown");
+        assert_eq!(l.mode_of(&cid("a"), 1), None, "forgotten -> unknown");
         // A group/world-writable ledger is untrusted: everything unknown.
-        std::fs::write(dir.join(LEDGER_FILE), "rk-isolation-ledger v1\nnone a\n").unwrap();
+        std::fs::write(
+            dir.join(LEDGER_FILE),
+            "rk-isolation-ledger v2\na\t1\tnone\n",
+        )
+        .unwrap();
         std::fs::set_permissions(
             dir.join(LEDGER_FILE),
             std::os::unix::fs::PermissionsExt::from_mode(0o622),
         )
         .unwrap();
         let l = IsolationLedger::load_at(pin.as_fd(), &state).unwrap();
-        assert_eq!(l.mode_of(&cid("a")), None);
+        assert_eq!(l.mode_of(&cid("a"), 1), None);
+        assert!(!dir.join(LEDGER_TMP).exists(), "no temp left behind");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// R5 P1-6: a hard link planted at the temp name (pointing at another
+    /// file) is unlinked, never truncated or written through; the linked
+    /// file keeps its exact contents and the ledger still lands.
+    #[test]
+    fn hard_link_at_temp_path_is_never_written_through() {
+        let dir = tmp("hl");
+        let pin = crate::journal::prepare_private_dir(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"precious contents\n").unwrap();
+        std::fs::hard_link(&victim, dir.join(LEDGER_TMP)).unwrap();
+        let mut l = IsolationLedger::load_at(pin.as_fd(), &State::default()).unwrap();
+        l.record(cid("a"), 1, Isolation::Full).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious contents\n");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(&victim).unwrap()),
+            1,
+            "the planted link was removed, not reused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap(),
+            "rk-isolation-ledger v2\na\t1\tfull\n"
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 }

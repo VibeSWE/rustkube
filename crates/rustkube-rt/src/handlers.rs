@@ -563,16 +563,18 @@ impl Rt {
             ));
         }
         // R4 P1-1: the creating isolation mode is durable BEFORE the
-        // container is journaled, so no journaled container lacks it.
+        // container is journaled, so no journaled container lacks it; R5
+        // P1-5: bound to this instance's `created_ns` (the event timestamp).
+        let created_ns = crate::util::now_ns();
         self.iso_ledger
-            .record(id, self.cfg.isolation)
+            .record(id, created_ns, self.cfg.isolation)
             .map_err(|e| {
                 api_err(
                     ErrorCode::Internal,
                     format!("persist isolation ledger: {e}"),
                 )
             })?;
-        self.append(EventKind::ContainerCreated(Box::new(spec)))
+        self.append_at(EventKind::ContainerCreated(Box::new(spec)), created_ns)
             .map_err(|e| journal_err(&e))?;
         Ok(())
     }
@@ -843,17 +845,21 @@ mod tests {
             ..ContainerSpec::default()
         })
         .unwrap();
-        assert_eq!(rt.iso_ledger.mode_of(&id), Some(Isolation::None));
+        let created_ns = rt.journal.state().containers[&id].created_ns;
+        assert_eq!(
+            rt.iso_ledger.mode_of(&id, created_ns),
+            Some(Isolation::None)
+        );
         let ledger = dir.join("journal").join(crate::isoledger::LEDGER_FILE);
         assert_eq!(
             std::fs::read_to_string(&ledger).unwrap(),
-            "rk-isolation-ledger v1\nnone c1\n"
+            format!("rk-isolation-ledger v2\nc1\t{created_ns}\tnone\n")
         );
         rt.remove_container(&id).unwrap();
-        assert_eq!(rt.iso_ledger.mode_of(&id), None);
+        assert_eq!(rt.iso_ledger.mode_of(&id, created_ns), None);
         assert_eq!(
             std::fs::read_to_string(&ledger).unwrap(),
-            "rk-isolation-ledger v1\n"
+            "rk-isolation-ledger v2\n"
         );
         drop(std::fs::remove_dir_all(&dir));
     }

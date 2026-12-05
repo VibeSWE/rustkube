@@ -1015,11 +1015,44 @@ impl Rt {
         id: &ContainerId,
         what: &str,
     ) -> Result<(), ApiErr> {
-        crate::isoledger::refuse_isolation_downgrade(
-            self.iso_ledger.mode_of(id),
-            self.cfg.isolation,
-            what,
-        )
+        crate::isoledger::refuse_isolation_downgrade(self.ledger_mode(id), self.cfg.isolation, what)
+    }
+
+    /// R5 P1-5: the ledger mode of the journaled instance of `id` (its
+    /// entry must carry that record's exact `created_ns`); `None` =
+    /// unknown.
+    pub(crate) fn ledger_mode(&self, id: &ContainerId) -> Option<Isolation> {
+        let created_ns = self.journal.state().containers.get(id)?.created_ns;
+        self.iso_ledger.mode_of(id, created_ns)
+    }
+
+    /// R5 P1-4: before launching `id` under an active `--isolation` mode
+    /// stronger than its ledger mode (e.g. created under `none`, started
+    /// under `full`), durably raises the ledger entry to the active mode, so
+    /// a later `--isolation none` runtime that adopts the RUNNING container
+    /// refuses to exec into it.
+    ///
+    /// # Errors
+    /// `Internal` when the ledger cannot be rewritten (nothing launched).
+    pub(crate) fn persist_active_isolation(&mut self, id: &ContainerId) -> Result<(), ApiErr> {
+        if self.cfg.isolation != Isolation::Full || self.ledger_mode(id) == Some(Isolation::Full) {
+            return Ok(());
+        }
+        let created_ns = self
+            .journal
+            .state()
+            .containers
+            .get(id)
+            .map(|c| c.created_ns)
+            .ok_or_else(|| api_err(ErrorCode::NotFound, "no such container"))?;
+        self.iso_ledger
+            .record(*id, created_ns, Isolation::Full)
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::Internal,
+                    format!("persist isolation ledger before launch: {e}"),
+                )
+            })
     }
 
     /// `StartContainer`: launch → `Store`/`StoreAck` → epoll adoption → journal
@@ -1060,6 +1093,9 @@ impl Rt {
                 "sandbox missing or stopped",
             ));
         }
+        // R5 P1-4: the ledger records the (stronger) mode this container is
+        // about to RUN under before any launcher exists.
+        self.persist_active_isolation(&id)?;
         // P1-1/P1-4: legacy path-only grants never launch, and every launch
         // with mounts gets a dup of the retained `--volume-root` pin.
         let vroot = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full {
@@ -1784,11 +1820,17 @@ mod tests {
             },
         )))
         .unwrap();
+        let created_ns = crate::util::now_ns();
         if let Some(iso) = created {
-            rt.iso_ledger.record(spec.id.unwrap(), iso).unwrap();
+            rt.iso_ledger
+                .record(spec.id.unwrap(), created_ns, iso)
+                .unwrap();
         }
-        rt.append(EventKind::ContainerCreated(Box::new(spec.clone())))
-            .unwrap();
+        rt.append_at(
+            EventKind::ContainerCreated(Box::new(spec.clone())),
+            created_ns,
+        )
+        .unwrap();
         drop(rt);
         let (mut rt, _peer2, dir2) = crate::rt::testkit::rt(&format!("{tag}-none"));
         assert_eq!(rt.cfg.isolation, Isolation::None);
@@ -1824,7 +1866,7 @@ mod tests {
         // The spec alone cannot tell: the field check passes under `none`.
         assert!(refuse_weaker_isolation(&spec, Isolation::None, "launch").is_ok());
         let (mut rt, dirs) = reopen_under_none("isoledger-full", &spec, Some(Isolation::Full));
-        assert_eq!(rt.iso_ledger.mode_of(&id), Some(Isolation::Full), "durable");
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full), "durable");
         let (code, msg) = rt.start_container(id).unwrap_err();
         assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
         assert!(
@@ -1862,7 +1904,7 @@ mod tests {
         let spec = plain_spec();
         let id = spec.id.unwrap();
         let (mut rt, dirs) = reopen_under_none("isoledger-legacy", &spec, None);
-        assert_eq!(rt.iso_ledger.mode_of(&id), None, "unknown");
+        assert_eq!(rt.ledger_mode(&id), None, "unknown");
         let (code, msg) = rt.start_container(id).unwrap_err();
         assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
         assert!(msg.contains("unknown") && msg.contains("recreate"), "{msg}");
@@ -1877,6 +1919,52 @@ mod tests {
         rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
         drop(rt);
         for d in dirs.into_iter().chain(more) {
+            drop(std::fs::remove_dir_all(d));
+        }
+    }
+
+    /// R5 P1-4: a container created under `--isolation none` and started
+    /// under `--isolation full` has its ledger entry raised to `full`
+    /// BEFORE anything is launched, so a later `--isolation none` runtime
+    /// (which would adopt the running container) refuses to exec into it.
+    #[test]
+    fn start_under_full_raises_ledger_before_launch() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        let (mut rt, dirs) = reopen_under_none("isoledger-raise", &spec, Some(Isolation::None));
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::None));
+        rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
+        // Start under `full`. Make every launch step after the ledger write
+        // fail (the `--cgroup-parent` is a regular file), so nothing runs.
+        rt.cfg.isolation = Isolation::Full;
+        std::fs::write(&rt.cfg.cgroup_parent, b"not a directory").unwrap();
+        let res = rt.start_container(id);
+        assert!(res.is_err(), "launch must fail in this fixture: {res:?}");
+        assert!(rt.live(&id).is_none(), "nothing launched");
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full), "raised first");
+        // Reopen the same journal + ledger under `--isolation none`.
+        let jdir = dirs.first().unwrap().join("journal");
+        drop(rt);
+        let (mut rt, _peer, more) = crate::rt::testkit::rt("isoledger-raise-none");
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        rt.journal = crate::journal::Journal::open(&jdir, crate::journal::JournalLimits::default())
+            .unwrap()
+            .0;
+        rt.iso_ledger =
+            crate::isoledger::IsolationLedger::load_at(rt.journal.dir_fd(), rt.journal.state())
+                .unwrap();
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full), "durable");
+        let (code, msg) = rt.refuse_isolation_downgrade(&id, "exec into").unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(
+            msg.contains("exec into") && msg.contains("--isolation full"),
+            "{msg}"
+        );
+        // `none` start never raises (or lowers) the entry.
+        rt.persist_active_isolation(&id).unwrap();
+        assert_eq!(rt.ledger_mode(&id), Some(Isolation::Full));
+        drop(rt);
+        for d in dirs.into_iter().chain([more]) {
             drop(std::fs::remove_dir_all(d));
         }
     }

@@ -1068,6 +1068,14 @@ async fn p1_startup_in_flight_event_not_dropped_and_p1_retry_backoff_and_p2_shut
         ) -> Result<rk_proxy_nft::TableInventory, NftError> {
             self.inner.list_table_objects(table)
         }
+
+        fn probe_table_owner(
+            &self,
+
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let mock = MockClient::with_format(ContentFormat::Protobuf);
@@ -2330,6 +2338,14 @@ async fn r5_p1_3_getgen_einval_aborts_controller_startup_immediately() {
         fn list_table_objects(&self, _table: &str) -> Result<TableInventory, NftError> {
             Ok(TableInventory::default())
         }
+
+        fn probe_table_owner(
+            &self,
+
+            _table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            Ok(rk_proxy_nft::TableOwnerProbe::Absent)
+        }
     }
 
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -2430,6 +2446,14 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
         }
+
+        fn probe_table_owner(
+            &self,
+
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let svc = build_service(
@@ -2464,16 +2488,7 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
         vec![ep_on_node("10.244.88.10", "node-1", true, true, false)],
     );
 
-    // Seed an existing Gen 0 table so the controller's initial sync_full allocates Gen 1
-    // and runs a dedicated post-cutover cleanup batch!
     let inner = Arc::new(FakeNftBackend::new());
-    {
-        let mut prior = ProxyNftApplier::new(Arc::clone(&inner)).expect("prior applier");
-        prior
-            .sync_full(&ProxyState::empty(ProxyConfig::for_node("node-1")))
-            .expect("seed Gen 0 table");
-    }
-
     let wrapped = Arc::new(FailCleanupThenWipeBackend {
         inner: Arc::clone(&inner),
         armed: AtomicBool::new(true),
@@ -2506,6 +2521,20 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
         .with_retry_backoff(Duration::from_millis(30), Duration::from_millis(100));
     let controller = ProxyController::new(cfg, Arc::clone(&wrapped)).expect("controller");
     let handle = controller.handle();
+
+    // Seed an existing Gen 0 table so the controller's initial sync_full allocates Gen 1
+    // and runs a dedicated post-cutover cleanup batch! R5 P1-2: the prior instance
+    // carries the controller's owner marker (a same-owner predecessor) — a table
+    // with any other marker would be refused.
+    {
+        let mut prior = ProxyNftApplier::new(Arc::clone(&inner))
+            .expect("prior applier")
+            .with_owner_marker(controller.applier().owner_marker().to_vec())
+            .expect("adopt marker");
+        prior
+            .sync_full(&ProxyState::empty(ProxyConfig::for_node("node-1")))
+            .expect("seed Gen 0 table");
+    }
 
     let shutdown = ShutdownController::new();
     let factory_bg = Arc::clone(&factory);

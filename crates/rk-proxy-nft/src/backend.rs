@@ -13,7 +13,9 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 
 use crate::conntrack::{ConntrackCleaner, NetlinkConntrackCleaner};
 pub use crate::error::CommitStats;
-use crate::error::{ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_ENOENT, NftError, NftErrorKind};
+use crate::error::{
+    ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_ENOENT, ERRNO_ERESTART, NftError, NftErrorKind,
+};
 use crate::transaction::{NftOp, NftTransaction};
 use crate::wire::{
     BaseChainHook, BatchAckOutcome, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, NFNL_MSG_BATCH_BEGIN,
@@ -74,14 +76,31 @@ pub trait NftBackend: Send + Sync {
     /// R4 P1-3: whether `inet <table>` exists and, if so, its
     /// `NFTA_TABLE_USERDATA` owner marker (`NFT_MSG_GETTABLE`).
     ///
-    /// The default (a backend that cannot tell) fails with
-    /// [`NftErrorKind::Unsupported`]: the applier then never creates the
-    /// table exclusively and never claims ownership of it.
-    fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+    /// R5 P1-2: required — every backend must answer it, because the
+    /// applier propagates a failed probe and never programs (or deletes) a
+    /// table whose ownership it could not read.
+    fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError>;
+
+    /// R5 P1-1: applies `txn` as ONE batch pinned to ruleset generation
+    /// `genid` (`NFNL_BATCH_GENID`) with **no** internal genid retry: when
+    /// the live generation is no longer `genid` the kernel rejects the
+    /// whole batch with `ERESTART` ([`NftError::is_genid_conflict`]) and
+    /// nothing is applied. Callers read `genid` *before* the checks that
+    /// justify `txn`, so any concurrent ruleset change after that read
+    /// rejects the batch.
+    ///
+    /// The default (a backend that cannot pin) fails closed with
+    /// [`NftErrorKind::Unsupported`] and applies nothing.
+    fn apply_transaction_at_genid(
+        &self,
+        txn: &NftTransaction,
+        genid: u32,
+    ) -> Result<CommitStats, NftError> {
+        let _ = (txn, genid);
         Err(NftError::new(
             NftErrorKind::Unsupported,
-            "probe_table_owner",
-            format!("backend cannot read the owner marker of inet {table}"),
+            "apply_transaction_at_genid",
+            "backend cannot pin a batch to a ruleset generation",
         ))
     }
 
@@ -114,6 +133,14 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
 
     fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
         (**self).probe_table_owner(table)
+    }
+
+    fn apply_transaction_at_genid(
+        &self,
+        txn: &NftTransaction,
+        genid: u32,
+    ) -> Result<CommitStats, NftError> {
+        (**self).apply_transaction_at_genid(txn, genid)
     }
 
     fn max_datagram_bytes(&self) -> usize {
@@ -612,6 +639,37 @@ impl NftBackend for NetlinkNftBackend {
         })
     }
 
+    fn apply_transaction_at_genid(
+        &self,
+        txn: &NftTransaction,
+        genid: u32,
+    ) -> Result<CommitStats, NftError> {
+        if txn.is_empty() {
+            return Ok(CommitStats::default());
+        }
+        // `nfnetlink` skips the generation check for `NFNL_BATCH_GENID == 0`
+        // (`nf_tables` never uses 0 as a live generation): refuse to send an
+        // unpinned batch.
+        if genid == 0 {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                "NetlinkNftBackend::apply_transaction_at_genid",
+                "ruleset generation 0 cannot pin a batch",
+            ));
+        }
+        let (elements_added, elements_removed) = txn.element_counts();
+        let sock = self.sock.lock().unwrap_or_else(PoisonError::into_inner);
+        let wire_bytes =
+            Self::commit_once_locked(&sock, txn, Some(genid), self.max_datagram_bytes, false)?;
+        Ok(CommitStats {
+            ops: txn.len(),
+            elements_added,
+            elements_removed,
+            wire_bytes,
+            retries: 0,
+        })
+    }
+
     fn get_genid(&self) -> Result<u32, NftError> {
         let sock = self.sock.lock().unwrap_or_else(PoisonError::into_inner);
         Self::get_genid_locked(&sock)
@@ -717,6 +775,16 @@ struct FakeNftInner {
     ambiguous_after_commit: usize,
     max_genid_retries: usize,
     max_datagram_bytes: usize,
+    /// R5: per upcoming [`NftBackend::probe_table_owner`] call (in order):
+    /// `Some(err)` fails it instead of probing, `None` probes normally.
+    probe_errors: VecDeque<Option<NftError>>,
+    /// R5: re-seeded `(name, userdata)` tables, one per subsequent
+    /// successful probe, applied right AFTER that probe read the state (a
+    /// concurrent out-of-band replacement between probe and commit).
+    after_probe_reseed: VecDeque<(String, Option<Vec<u8>>)>,
+    /// R5: number of [`NftBackend::apply_transaction_at_genid`] calls the
+    /// fake rejected with `ERESTART` (generation moved on).
+    pinned_conflicts: usize,
 }
 
 /// Deterministic in-memory transactional `nf_tables` verifier for testing.
@@ -749,6 +817,9 @@ impl FakeNftBackend {
                 ambiguous_after_commit: 0,
                 max_genid_retries: DEFAULT_MAX_GENID_RETRIES,
                 max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+                probe_errors: VecDeque::new(),
+                after_probe_reseed: VecDeque::new(),
+                pinned_conflicts: 0,
             }),
         }
     }
@@ -827,6 +898,42 @@ impl FakeNftBackend {
         guard.state.genid = guard.state.genid.wrapping_add(1);
     }
 
+    /// R5: the next [`NftBackend::probe_table_owner`] call fails with
+    /// `err` (queued in order; the state is not read).
+    pub fn inject_probe_error(&self, err: NftError) {
+        self.inject_probe_error_after(0, err);
+    }
+
+    /// R5: after `skip_calls` normal [`NftBackend::probe_table_owner`]
+    /// calls, the next one fails with `err`.
+    pub fn inject_probe_error_after(&self, skip_calls: usize, err: NftError) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..skip_calls {
+            guard.probe_errors.push_back(None);
+        }
+        guard.probe_errors.push_back(Some(err));
+    }
+
+    /// R5: right AFTER the next successful [`NftBackend::probe_table_owner`]
+    /// read the state, `inet <name>` is (re)created out of band as an empty
+    /// table carrying `userdata` (replacing any same-named table), bumping
+    /// the ruleset generation — a concurrent replacement racing the
+    /// caller's probe-then-commit.
+    pub fn reseed_table_after_next_probe(&self, name: &str, userdata: Option<Vec<u8>>) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .after_probe_reseed
+            .push_back((name.to_owned(), userdata));
+    }
+
+    /// R5: how many [`NftBackend::apply_transaction_at_genid`] calls were
+    /// rejected with `ERESTART` because the generation had moved on.
+    #[must_use]
+    pub fn pinned_genid_conflicts(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pinned_conflicts
+    }
+
     /// Returns a cloned snapshot of the current in-memory kernel table state.
     #[must_use]
     pub fn state_snapshot(&self) -> FakeNftState {
@@ -863,8 +970,16 @@ impl FakeNftBackend {
     }
 }
 
-impl NftBackend for FakeNftBackend {
-    fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
+impl FakeNftBackend {
+    /// Shared commit path: `pinned` is `Some(genid)` for
+    /// [`NftBackend::apply_transaction_at_genid`] (no retry, `ERESTART` on
+    /// a moved generation), `None` for the retrying
+    /// [`NftBackend::apply_transaction`].
+    fn commit_fake(
+        &self,
+        txn: &NftTransaction,
+        pinned: Option<u32>,
+    ) -> Result<CommitStats, NftError> {
         if txn.is_empty() {
             return Ok(CommitStats::default());
         }
@@ -874,13 +989,28 @@ impl NftBackend for FakeNftBackend {
 
         loop {
             if let Some(Some(injected)) = guard.injected_errors.pop_front() {
-                if injected.is_genid_conflict() && retries < guard.max_genid_retries {
+                if pinned.is_none()
+                    && injected.is_genid_conflict()
+                    && retries < guard.max_genid_retries
+                {
                     retries += 1;
                     continue;
                 }
                 return Err(injected);
             }
-
+            if let Some(genid) = pinned {
+                if genid != guard.state.genid {
+                    guard.pinned_conflicts += 1;
+                    return Err(NftError::kernel(
+                        ERRNO_ERESTART,
+                        "FakeNftBackend::apply_transaction_at_genid",
+                        format!(
+                            "batch pinned to genid {genid}, live genid {}",
+                            guard.state.genid
+                        ),
+                    ));
+                }
+            }
             // Always verify full wire encoding succeeds, stays within max_datagram_bytes,
             // and is framed as a complete `NFNL_MSG_BATCH_BEGIN..END` datagram!
             let finalized = txn.encode(Some(guard.state.genid))?;
@@ -935,6 +1065,20 @@ impl NftBackend for FakeNftBackend {
             });
         }
     }
+}
+
+impl NftBackend for FakeNftBackend {
+    fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
+        self.commit_fake(txn, None)
+    }
+
+    fn apply_transaction_at_genid(
+        &self,
+        txn: &NftTransaction,
+        genid: u32,
+    ) -> Result<CommitStats, NftError> {
+        self.commit_fake(txn, Some(genid))
+    }
 
     fn get_genid(&self) -> Result<u32, NftError> {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -964,14 +1108,29 @@ impl NftBackend for FakeNftBackend {
     }
 
     fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(guard
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Some(err)) = guard.probe_errors.pop_front() {
+            return Err(err);
+        }
+        let probe = guard
             .state
             .tables
             .get(&(NFPROTO_INET, table.to_owned()))
             .map_or(TableOwnerProbe::Absent, |t| TableOwnerProbe::Present {
                 userdata: t.userdata.clone(),
-            }))
+            });
+        if let Some((name, userdata)) = guard.after_probe_reseed.pop_front() {
+            guard.state.tables.insert(
+                (NFPROTO_INET, name),
+                FakeTableState {
+                    family: NFPROTO_INET,
+                    userdata,
+                    ..FakeTableState::default()
+                },
+            );
+            guard.state.genid = guard.state.genid.wrapping_add(1);
+        }
+        Ok(probe)
     }
 
     fn max_datagram_bytes(&self) -> usize {

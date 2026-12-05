@@ -15,7 +15,9 @@
 //! the table (R4 P1-3: an exclusive `NLM_F_EXCL` create carrying its
 //! per-instance `NFTA_TABLE_USERDATA` owner marker, verified against the
 //! live table after an ambiguous commit): no instance ever deletes a table
-//! it never established, even a same-named one it programmed rules into.
+//! it never established. R5: a same-named table it did not create is
+//! refused outright (never programmed), and the delete itself is pinned to
+//! the ruleset generation read before the owner probe.
 
 use rustix::fd::OwnedFd;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};

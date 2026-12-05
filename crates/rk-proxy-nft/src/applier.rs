@@ -1203,20 +1203,43 @@ pub struct ProxyNftApplier<B> {
     exposed_udp_routes: RetainedExposedUdpRouteMap,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
-    /// R4 P1-3: this applier itself created `inet <table>` — an
-    /// **exclusive** create (`NLM_F_EXCL`) carrying [`Self::owner_marker`]
-    /// committed, or, after an ambiguous receive, the live table was read
-    /// back and carries exactly that marker. Never set for a table that
-    /// already existed (a foreign same-named table, or one left by another
-    /// instance), however many batches this applier committed into it.
-    /// Cleared by [`Self::teardown`].
-    table_owned: bool,
+    /// R5 P1-3: whether this applier itself created `inet <table>` (see
+    /// [`TableOwnershipState`]). Never [`TableOwnershipState::Owned`] for a
+    /// table that already existed (a foreign same-named table, or one left
+    /// by another instance): such a table is refused, never programmed.
+    table_ownership: TableOwnershipState,
     /// R4 P1-3: unique per-instance `NFTA_TABLE_USERDATA` owner marker.
     owner_marker: Vec<u8>,
 }
 
 /// Prefix of every applier's owner marker ([`ProxyNftApplier::owner_marker`]).
 pub const OWNER_MARKER_PREFIX: &str = "rustkube-proxy/owner/v1/";
+
+/// R5 P1-3: what a [`ProxyNftApplier`] knows about its ownership of
+/// `inet <table>`.
+///
+/// (Named `…State` because [`crate::TableOwnership`] is already the
+/// per-`(netns, table)` lock token that [`ProxyNftApplier::teardown_owned`]
+/// requires.)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableOwnershipState {
+    /// This applier never created the live table (or it is gone / was
+    /// replaced): [`ProxyNftApplier::teardown_owned`] deletes nothing.
+    NotOwned,
+    /// This applier's exclusive, owner-marked create returned an ambiguous
+    /// result (lost ACK) AND the follow-up `NFT_MSG_GETTABLE` probe failed:
+    /// the table may be ours and serving rules. Teardown must re-probe and
+    /// reports `Err` (never a silent `Ok`) while ownership stays unknown.
+    PendingVerification,
+    /// This applier's exclusive create committed, or a live probe found
+    /// exactly [`ProxyNftApplier::owner_marker`] on the table.
+    Owned,
+}
+
+/// R5 P1-1: upper bound on ownership re-probes after the generation-pinned
+/// `DeleteTable` of [`ProxyNftApplier::teardown_owned`] lost a race
+/// (`ERESTART`) before the conflict is returned.
+const TEARDOWN_MAX_GENID_CONFLICTS: usize = 16;
 
 /// A fresh, process- and instance-unique owner marker:
 /// [`OWNER_MARKER_PREFIX`] + pid, wall-clock nanos, an in-process counter and
@@ -1299,7 +1322,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             exposed_udp_routes: BTreeMap::new(),
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
-            table_owned: false,
+            table_ownership: TableOwnershipState::NotOwned,
             owner_marker: new_owner_marker(),
         })
     }
@@ -1317,6 +1340,35 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             .node_port_addresses
             .clone_from(&config.node_port_addresses);
         Ok(applier)
+    }
+
+    /// R5 P1-2: adopts `marker` as this applier's owner marker in place of
+    /// its fresh per-instance one, so it may resume (program and later
+    /// delete) the table a predecessor carrying exactly that marker created
+    /// — e.g. a restart that persisted its marker, or a same-owner restore.
+    /// Any other pre-existing table stays refused. Two **live** appliers
+    /// must never share one marker. Only before the first sync.
+    ///
+    /// # Errors
+    /// [`NftErrorKind::InvalidInput`] unless `marker` starts with
+    /// [`OWNER_MARKER_PREFIX`] and fits `NFTA_TABLE_USERDATA`
+    /// (`<= NFT_USERDATA_MAXLEN` bytes), or when this applier already
+    /// synced or holds ownership.
+    pub fn with_owner_marker(mut self, marker: Vec<u8>) -> Result<Self, NftError> {
+        if !marker.starts_with(OWNER_MARKER_PREFIX.as_bytes())
+            || marker.len() > crate::wire::NFT_USERDATA_MAXLEN
+            || self.tracker.bootstrapped
+            || self.table_ownership != TableOwnershipState::NotOwned
+        {
+            return Err(NftError::new(
+                NftErrorKind::InvalidInput,
+                "with_owner_marker",
+                "owner marker must carry OWNER_MARKER_PREFIX, fit NFT_USERDATA_MAXLEN, \
+                 and be adopted before the first sync",
+            ));
+        }
+        self.owner_marker = marker;
+        Ok(self)
     }
 }
 
@@ -1478,17 +1530,23 @@ impl<B> ProxyNftApplier<B> {
         self.tracker.bootstrapped
     }
 
-    /// R4 P1-3: `true` once this applier itself **created** the table —
-    /// its exclusive, owner-marked create committed, or an ambiguous one was
-    /// verified against the live table's owner marker — until
+    /// R4 P1-3: `true` while this applier verifiably **created** the table
+    /// ([`TableOwnershipState::Owned`]) — its exclusive, owner-marked create
+    /// committed, or a live probe found exactly its marker — until
     /// [`Self::teardown`]; set from that first batch on, even if cutover
-    /// never happened. Programming batches committed into a table that
-    /// already existed never set it. [`Self::teardown_owned`] deletes the
-    /// table only when this is set.
+    /// never happened. [`TableOwnershipState::PendingVerification`] is not
+    /// (yet) ownership: see [`Self::table_ownership`].
     #[inline]
     #[must_use]
     pub fn owns_programmed_table(&self) -> bool {
-        self.table_owned
+        self.table_ownership == TableOwnershipState::Owned
+    }
+
+    /// R5 P1-3: the three-state ownership of `inet <table>`.
+    #[inline]
+    #[must_use]
+    pub fn table_ownership(&self) -> TableOwnershipState {
+        self.table_ownership
     }
 
     /// R4 P1-3: this instance's `NFTA_TABLE_USERDATA` owner marker.
@@ -1537,56 +1595,73 @@ impl<B> ProxyNftApplier<B> {
 }
 
 impl<B: NftBackend> ProxyNftApplier<B> {
-    /// `true` when the live table carries exactly this applier's marker.
-    fn live_table_has_our_marker(&self) -> bool {
-        matches!(
-            self.backend.probe_table_owner(&self.table),
-            Ok(TableOwnerProbe::Present { userdata: Some(u) }) if u == self.owner_marker
-        )
+    /// `true` when `userdata` is exactly this applier's owner marker.
+    fn is_our_marker(&self, userdata: Option<&[u8]>) -> bool {
+        userdata == Some(self.owner_marker.as_slice())
     }
 
-    /// R4 P1-3: decides how the next full sync creates the table. Returns
-    /// `true` (create it exclusively with our marker) only when a live
-    /// probe finds it **absent**. A present table is (re)confirmed as owned
-    /// only when it carries our exact marker (e.g. our earlier ambiguous
-    /// create did commit); any other table is programmed idempotently but
-    /// never owned. An owned table is re-probed on `rediscover` (first sync
-    /// / full resync: it may have been deleted or replaced out of band); a
-    /// failed probe changes nothing and never claims ownership.
-    fn plan_table_creation(&mut self, rediscover: bool) -> bool {
-        if self.table_owned && !rediscover {
-            return false;
-        }
-        match self.backend.probe_table_owner(&self.table) {
-            Ok(TableOwnerProbe::Absent) => {
-                self.table_owned = false;
-                true
+    /// R4 P1-3 / R5 P1-2: probes the live table before EVERY full sync and
+    /// decides how it may be programmed:
+    ///
+    /// * absent -> created **exclusively** (`NLM_F_CREATE | NLM_F_EXCL` +
+    ///   our `NFTA_TABLE_USERDATA` marker) — the only way this applier ever
+    ///   creates a table;
+    /// * present with exactly our marker -> owned; programmed in place with
+    ///   no table op at all (so a table deleted out of band in between can
+    ///   only fail the batch with `ENOENT`, never be re-created unmarked);
+    /// * present with a foreign or missing marker -> **refused**: an error,
+    ///   and nothing is queued (no base-chain flush, no stale chain/set
+    ///   cleanup, nothing written into a table this instance did not
+    ///   create);
+    /// * probe failure -> the error is propagated and nothing is queued;
+    ///   ownership is left unchanged (a
+    ///   [`TableOwnershipState::PendingVerification`] stays pending).
+    fn plan_table_creation(&mut self) -> Result<TableCreate, NftError> {
+        match self.backend.probe_table_owner(&self.table)? {
+            TableOwnerProbe::Absent => {
+                self.table_ownership = TableOwnershipState::NotOwned;
+                Ok(TableCreate::Exclusive(self.owner_marker.clone()))
             }
-            Ok(TableOwnerProbe::Present { userdata }) => {
-                self.table_owned = userdata.as_deref() == Some(self.owner_marker.as_slice());
-                false
+            TableOwnerProbe::Present { userdata } if self.is_our_marker(userdata.as_deref()) => {
+                self.table_ownership = TableOwnershipState::Owned;
+                Ok(TableCreate::Existing)
             }
-            Err(_) => false,
+            TableOwnerProbe::Present { userdata } => {
+                self.table_ownership = TableOwnershipState::NotOwned;
+                Err(err_foreign_table(&self.table, userdata.as_deref()))
+            }
         }
     }
 
-    /// R4 P1-3: ownership follows ONLY the batch carrying our exclusive
-    /// create: committed -> owned; ambiguous -> owned iff the live table
-    /// now carries our exact marker (a foreign same-named table that won
-    /// the race is never claimed); any other failure -> nothing committed.
+    /// R4 P1-3 / R5 P1-3: ownership follows ONLY the batch carrying our
+    /// exclusive create: committed -> owned; any non-ambiguous failure ->
+    /// nothing committed; ambiguous -> decided by an immediate
+    /// `NFT_MSG_GETTABLE` probe (our exact marker -> owned; absent or a
+    /// foreign table that won the race -> not owned) and, when that probe
+    /// fails too, [`TableOwnershipState::PendingVerification`] — the
+    /// table may be ours, so it is neither claimed nor forgotten.
     fn note_table_batch(&mut self, txn: &NftTransaction, res: &Result<CommitStats, NftError>) {
-        if self.table_owned
-            || !txn
-                .ops
-                .iter()
-                .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
+        if !txn
+            .ops
+            .iter()
+            .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
         {
             return;
         }
-        self.table_owned = match res {
-            Ok(_) => true,
-            Err(e) if e.is_ambiguous_commit() => self.live_table_has_our_marker(),
-            Err(_) => false,
+        self.table_ownership = match res {
+            Ok(_) => TableOwnershipState::Owned,
+            Err(e) if e.is_ambiguous_commit() => {
+                match self.backend.probe_table_owner(&self.table) {
+                    Ok(TableOwnerProbe::Present { userdata })
+                        if self.is_our_marker(userdata.as_deref()) =>
+                    {
+                        TableOwnershipState::Owned
+                    }
+                    Ok(_) => TableOwnershipState::NotOwned,
+                    Err(_) => TableOwnershipState::PendingVerification,
+                }
+            }
+            Err(_) => TableOwnershipState::NotOwned,
         };
     }
 
@@ -1626,6 +1701,13 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             let _ = self.backend.get_genid()?;
         }
 
+        // R5 P1-2: probe table ownership BEFORE anything else reads or
+        // writes the table. A probe error is propagated and a foreign (or
+        // unmarked) same-named table is refused — neither ever falls into
+        // the programming path below (which flushes base chains and deletes
+        // discovered chains/sets).
+        let create = self.plan_table_creation()?;
+
         // Inspect existing kernel table objects on first startup, full-resync recovery, or
         // when a prior cleanup ENOENT left active-generation verification pending so we allocate
         // a strictly disjoint generation & counter and schedule all stale chains/sets left by a
@@ -1650,14 +1732,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // Stage 1 (Prepare): idempotently ensure table & hooked base chains exist, then
         // build the entire new generation's sets, helper chains, per-service chains, and
         // dispatch chains WITHOUT touching the currently-serving generation!
-        // R4 P1-3: an absent table is created EXCLUSIVELY with our owner
-        // marker; an existing one is only ever programmed idempotently.
-        let rediscover = !self.tracker.bootstrapped || self.tracker.needs_full_resync;
-        let create = if self.plan_table_creation(rediscover) {
-            TableCreate::Exclusive(self.owner_marker.clone())
-        } else {
-            TableCreate::Idempotent
-        };
+        // R4 P1-3 / R5 P1-2: an absent table is created EXCLUSIVELY with
+        // our owner marker; our own existing table gets no table op.
         queue_generation_prepare_base(
             &mut staged.prepare,
             &self.table,
@@ -3614,17 +3690,34 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok(())
     }
 
-    /// Ownership-gated [`Self::teardown`]: issues `DeleteTable` **only** when
-    /// `ownership` is the held lock for exactly this applier's table **and**
-    /// this applier itself programmed the table — from its first committed
-    /// full-sync batch on, even if a later batch or the cutover failed
-    /// ([`Self::owns_programmed_table`]), and not yet torn down. Returns
-    /// `Ok(None)` — and touches nothing — for a table this instance never
-    /// wrote.
+    /// Ownership-gated, generation-pinned delete of `inet <table>` (R5
+    /// P1-1). Only with `ownership` — the held lock for exactly this
+    /// applier's table — and only while [`Self::table_ownership`] is
+    /// [`TableOwnershipState::Owned`] or
+    /// [`TableOwnershipState::PendingVerification`]; `NotOwned` touches
+    /// nothing and returns `Ok(None)`.
+    ///
+    /// Each attempt reads the ruleset generation **before** probing the
+    /// live owner marker, then:
+    ///
+    /// * probe error -> `Err` (nothing deleted, ownership unchanged: never
+    ///   a name-based delete of a table whose owner is unknown, never a
+    ///   silent `Ok` while our rules may still be live);
+    /// * absent -> ownership cleared, `Ok(None)`, no delete issued;
+    /// * foreign or missing marker (replaced out of band) -> ownership
+    ///   cleared, `Ok(None)`, no delete issued;
+    /// * our exact marker -> `DeleteTable` pinned to that pre-probe
+    ///   generation ([`NftBackend::apply_transaction_at_genid`]). A
+    ///   concurrent ruleset change after the generation read — e.g. our
+    ///   table replaced by a same-named foreign one during/after the probe
+    ///   — makes the kernel reject it with `ERESTART`, and the whole
+    ///   read-generation + probe step repeats (at most
+    ///   `TEARDOWN_MAX_GENID_CONFLICTS` times, then the conflict is
+    ///   returned).
     ///
     /// # Errors
     /// [`NftErrorKind::InvalidInput`] for an ownership token of another
-    /// table; otherwise as [`Self::teardown`].
+    /// table; the generation read, probe or delete error otherwise.
     pub fn teardown_owned(
         &mut self,
         ownership: &crate::ownership::TableOwnership,
@@ -3640,23 +3733,61 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 ),
             ));
         }
-        if !self.owns_programmed_table() {
+        if self.table_ownership == TableOwnershipState::NotOwned {
             return Ok(None);
         }
-        // R4 P1-3: never delete a live table that now carries another
-        // owner's marker (or none) — it was replaced out of band.
-        if matches!(
-            self.backend.probe_table_owner(&self.table),
-            Ok(TableOwnerProbe::Present { userdata }) if userdata.as_deref() != Some(self.owner_marker.as_slice())
-        ) {
-            self.table_owned = false;
-            return Ok(None);
+        let mut conflicts = 0usize;
+        loop {
+            // Generation FIRST: any replacement racing the probe below
+            // bumps it, so the pinned delete cannot hit a foreign table.
+            let genid = self.backend.get_genid()?;
+            let ours = match self.backend.probe_table_owner(&self.table)? {
+                TableOwnerProbe::Present { userdata } => self.is_our_marker(userdata.as_deref()),
+                TableOwnerProbe::Absent => false,
+            };
+            if !ours {
+                // Gone, or replaced out of band by a table that is not ours:
+                // nothing of ours left to delete.
+                self.forget_table();
+                return Ok(None);
+            }
+            match self.delete_table_at_genid(genid) {
+                Ok(stats) => return Ok(Some(stats)),
+                Err(err) if err.is_genid_conflict() && conflicts < TEARDOWN_MAX_GENID_CONFLICTS => {
+                    conflicts += 1;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        self.teardown().map(Some)
+    }
+
+    /// Commits `DeleteTable` pinned to `genid`; on success resets all
+    /// table state.
+    fn delete_table_at_genid(&mut self, genid: u32) -> Result<CommitStats, NftError> {
+        let mut txn = NftTransaction::new();
+        txn.push(NftOp::DeleteTable {
+            family: NFPROTO_INET,
+            name: self.table.clone(),
+        });
+        match self.backend.apply_transaction_at_genid(&txn, genid) {
+            Ok(stats) => {
+                self.forget_table();
+                Ok(stats)
+            }
+            Err(err) => {
+                if err.is_ambiguous_commit() {
+                    self.tracker.needs_full_resync = true;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Atomically deletes our owned `inet <table_name>` table, leaving foreign
     /// tables (e.g. Tailscale) completely untouched.
+    ///
+    /// This is the **unconditional**, name-based delete (no ownership or
+    /// marker check); production shutdown uses [`Self::teardown_owned`].
     pub fn teardown(&mut self) -> Result<CommitStats, NftError> {
         let mut txn = NftTransaction::new();
         txn.push(NftOp::DeleteTable {
@@ -3672,8 +3803,16 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 return Err(err);
             }
         };
+        self.forget_table();
+        Ok(stats)
+    }
+
+    /// Resets ownership and every piece of shadow state describing the
+    /// table (deleted by us, gone, or replaced by a foreign one): the next
+    /// full sync rediscovers from scratch.
+    fn forget_table(&mut self) {
         self.tracker.bootstrapped = false;
-        self.table_owned = false;
+        self.table_ownership = TableOwnershipState::NotOwned;
         self.tracker.needs_full_resync = false;
         self.tracker.next_sync_gen = 0;
         self.tracker.active_gen = None;
@@ -3684,8 +3823,25 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.tracker.hairpin_v6.clear();
         self.exposed_udp_routes.clear();
         self.pending_cleanup.clear();
-        Ok(stats)
     }
+}
+
+/// R5 P1-2: a same-named table this applier did not create.
+#[cold]
+#[inline(never)]
+fn err_foreign_table(table: &str, userdata: Option<&[u8]>) -> NftError {
+    let owner = match userdata {
+        None => "no owner marker".to_owned(),
+        Some(u) => format!("owner marker {:?}", String::from_utf8_lossy(u)),
+    };
+    NftError::new(
+        NftErrorKind::ForeignTable,
+        "refuse foreign nftables table",
+        format!(
+            "inet {table} already exists with {owner} (not created by this rk-proxy instance); \
+             refusing to program it — remove it (`nft delete table inet {table}`) if it is stale"
+        ),
+    )
 }
 
 fn canonical_cluster_cidrs(cidrs: &[IpCidr]) -> Vec<IpCidr> {
@@ -4839,10 +4995,12 @@ fn effective_node_port_addrs(config: &ProxyConfig) -> (BTreeSet<Ipv4Addr>, BTree
     (v4, v6)
 }
 
-/// How a full sync's first batch creates `inet <table>` (R4 P1-3).
+/// How a full sync's first batch treats `inet <table>` (R4 P1-3, R5 P1-2).
 enum TableCreate {
-    /// `NLM_F_CREATE` only: the table may already exist (owned or not).
-    Idempotent,
+    /// The table exists and carries our owner marker: no table op (never an
+    /// `NLM_F_CREATE`-only `NEWTABLE`, which would re-create a table deleted
+    /// in between WITHOUT a marker).
+    Existing,
     /// `NLM_F_CREATE | NLM_F_EXCL` with this owner marker.
     Exclusive(Vec<u8>),
 }
@@ -4855,20 +5013,17 @@ fn queue_generation_prepare_base(
     gen_names: &GenerationNames,
     create: TableCreate,
 ) -> Result<(), NftError> {
-    // Ensure the table (exclusively + owner-marked when it was absent, else
-    // idempotently) and 6 hooked base chains exist WITHOUT deleting the
-    // table or flushing existing live hook rules during `prepare`!
-    ops.push(match create {
-        TableCreate::Idempotent => NftOp::AddTable {
-            family: NFPROTO_INET,
-            name: table.to_owned(),
-        },
-        TableCreate::Exclusive(owner) => NftOp::CreateTableExclusive {
+    // Create the table exclusively + owner-marked when it was absent (our
+    // own existing table needs no table op) and ensure the 6 hooked base
+    // chains exist WITHOUT deleting the table or flushing existing live
+    // hook rules during `prepare`!
+    if let TableCreate::Exclusive(owner) = create {
+        ops.push(NftOp::CreateTableExclusive {
             family: NFPROTO_INET,
             name: table.to_owned(),
             owner,
-        },
-    });
+        });
+    }
 
     // Tailscale-disjoint base chains (`-150`, `-110`, `0`, `110`).
     let base_chains = [

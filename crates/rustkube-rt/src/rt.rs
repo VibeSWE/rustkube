@@ -978,7 +978,18 @@ impl Rt {
     /// # Errors
     /// The journal's validation or write error.
     pub(crate) fn append(&mut self, kind: EventKind) -> io::Result<crate::api::Event> {
-        self.journal.append(kind, now_ns()).inspect_err(|e| {
+        self.append_at(kind, now_ns())
+    }
+
+    /// [`Self::append`] with an explicit event timestamp (R5 P1-5: a
+    /// `ContainerCreated` journaled at the `created_ns` its isolation ledger
+    /// entry was bound to beforehand).
+    pub(crate) fn append_at(
+        &mut self,
+        kind: EventKind,
+        ts_ns: u64,
+    ) -> io::Result<crate::api::Event> {
+        self.journal.append(kind, ts_ns).inspect_err(|e| {
             emit!(
                 "RK rt journal_append_failed err={e} head_seq={} write_errors={}",
                 self.journal.head_seq(),

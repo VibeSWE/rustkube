@@ -25,6 +25,24 @@ use rk_proxy_nft::{
     parse_batch_ack, parse_genid_reply,
 };
 
+/// R5 P1-2: a restarted (or same-owner restoring) applier must adopt the
+/// owner marker of the live table it resumes — any other pre-existing table
+/// is refused as foreign.
+#[allow(clippy::panic)]
+fn adopt_live_marker<B: rk_proxy_nft::NftBackend>(
+    applier: ProxyNftApplier<B>,
+    live: &FakeNftBackend,
+) -> ProxyNftApplier<B> {
+    match rk_proxy_nft::NftBackend::probe_table_owner(live, applier.table_name())
+        .expect("probe live table")
+    {
+        rk_proxy_nft::TableOwnerProbe::Present { userdata: Some(m) } => applier
+            .with_owner_marker(m)
+            .expect("adopt live owner marker"),
+        other => panic!("no owner-marked live table to resume: {other:?}"),
+    }
+}
+
 fn build_nlmsg_error(seq: u32, errno: i32) -> Vec<u8> {
     let mut out = Vec::with_capacity(36);
     out.extend_from_slice(&36u32.to_ne_bytes());
@@ -2648,7 +2666,10 @@ fn r5_p1_9a_process_restart_allocates_disjoint_gen_and_cleans_stale_gen0_objects
         &[make_eps("svc-keep", &["10.244.1.10", "10.244.1.12"])],
     );
     let restart_start_idx = shared_backend.batch_count();
-    let mut proc2 = ProxyNftApplier::new(Arc::clone(&shared_backend)).expect("proc2");
+    let mut proc2 = adopt_live_marker(
+        ProxyNftApplier::new(Arc::clone(&shared_backend)).expect("proc2"),
+        &shared_backend,
+    );
     let rep = proc2
         .sync_full(&st_after)
         .expect("fresh restarted applier must pick disjoint gen 1 and clean up gen 0");
@@ -3520,6 +3541,12 @@ fn r6_p1_1_cleanup_enoent_after_external_table_wipe_triggers_full_resync() {
             fn max_datagram_bytes(&self) -> usize {
                 self.inner.max_datagram_bytes()
             }
+            fn probe_table_owner(
+                &self,
+                table: &str,
+            ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+                self.inner.probe_table_owner(table)
+            }
         }
         let inner = Arc::new(FakeNftBackend::new());
         // Call 0: gen0 bootstrap (merged single). Call 1: gen1 prepare. Call 2: gen1 cutover.
@@ -3591,8 +3618,10 @@ fn r6_p1_2_desync_fallback_runs_inventory_and_allocates_disjoint_gen2_over_live_
     // Simulate an external ruleset restore replacing Gen 0 with a live Gen 1 containing
     // a stale VIP (`10.96.82.99`) while `applier` still tracks Gen 0 (`next_sync_gen == 1`)!
     {
-        let mut external_restore =
-            ProxyNftApplier::new(Arc::clone(&shared_backend)).expect("external applier");
+        let mut external_restore = adopt_live_marker(
+            ProxyNftApplier::new(Arc::clone(&shared_backend)).expect("external applier"),
+            &shared_backend,
+        );
         external_restore
             .sync_full(&st_ext_gen1)
             .expect("external restore creates live Gen 1 and removes Gen 0");
@@ -3721,6 +3750,12 @@ fn r6_p2_3_partial_cutover_retains_udp_eviction_history_when_desired_reverts() {
         }
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
+        }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
         }
     }
 
@@ -3896,6 +3931,12 @@ fn r6_p2_4_re_enabling_affinity_with_pending_cleanup_allocates_disjoint_map_name
         }
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
+        }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
         }
     }
 
@@ -4357,6 +4398,12 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
         }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let inner_a = Arc::new(FakeNftBackend::new());
@@ -4460,6 +4507,12 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
         }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let inner_b = Arc::new(FakeNftBackend::new());
@@ -4557,8 +4610,10 @@ fn r7_p1_2_definite_full_sync_cutover_enoent_triggers_inventory_and_disjoint_gen
             if is_gen1_cutover && self.armed.swap(false, Ordering::SeqCst) {
                 // External restore inspects existing Gen 0 + prepared Gen 1, allocates live Gen 2,
                 // cuts over to Gen 2, and cleans up Gen 0 + Gen 1 (deleting `disp_nat_g1`).
-                let mut ext =
-                    ProxyNftApplier::new(Arc::clone(&self.inner)).expect("external applier");
+                let mut ext = adopt_live_marker(
+                    ProxyNftApplier::new(Arc::clone(&self.inner)).expect("external applier"),
+                    &self.inner,
+                );
                 ext.sync_full(&self.st_ext)
                     .expect("external restore installs live Gen 2");
                 assert_eq!(ext.active_generation(), Some(2));
@@ -4579,6 +4634,12 @@ fn r7_p1_2_definite_full_sync_cutover_enoent_triggers_inventory_and_disjoint_gen
         }
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
+        }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
         }
     }
 
@@ -4797,6 +4858,12 @@ fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_oth
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
         }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let cfg = ProxyConfig::for_node("node-a");
@@ -4993,6 +5060,12 @@ fn r7_p2_5_repeated_ambiguous_full_cutovers_deduplicate_retained_udp_routes() {
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
         }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let cfg = ProxyConfig::for_node("node-a");
@@ -5140,6 +5213,12 @@ fn r8_p1_1_config_change_sync_full_honors_verify_active_gen_and_discovers_gen2()
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
         }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let inner = Arc::new(FakeNftBackend::new());
@@ -5170,7 +5249,10 @@ fn r8_p1_1_config_change_sync_full_honors_verify_active_gen_and_discovers_gen2()
     assert!(applier.has_pending_cleanup());
 
     // External restore replaces Gen 1 with live Gen 2!
-    let mut ext = ProxyNftApplier::new(Arc::clone(&inner)).expect("external applier");
+    let mut ext = adopt_live_marker(
+        ProxyNftApplier::new(Arc::clone(&inner)).expect("external applier"),
+        &inner,
+    );
     ext.sync_full(&st_ext_gen2)
         .expect("external restore installs live Gen 2");
     assert_eq!(ext.active_generation(), Some(2));
@@ -5805,6 +5887,12 @@ fn r9_p1_1_first_verification_read_eagain_after_cleanup_batch_enoent_forces_inve
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
         }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let inner = Arc::new(FakeNftBackend::new());
@@ -5840,7 +5928,10 @@ fn r9_p1_1_first_verification_read_eagain_after_cleanup_batch_enoent_forces_inve
     );
 
     // External restore installs live Gen 2!
-    let mut ext = ProxyNftApplier::new(Arc::clone(&inner)).expect("external applier");
+    let mut ext = adopt_live_marker(
+        ProxyNftApplier::new(Arc::clone(&inner)).expect("external applier"),
+        &inner,
+    );
     ext.sync_full(&st_ext_gen2)
         .expect("external restore installs live Gen 2");
     assert_eq!(ext.active_generation(), Some(2));
@@ -8369,6 +8460,12 @@ fn r12_p2_3_atomic_vip_and_nodeport_delete_ambiguous_emits_zero_unshadowed_evict
         fn max_datagram_bytes(&self) -> usize {
             self.limit.load(std::sync::atomic::Ordering::SeqCst)
         }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
     }
 
     let limit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(65_536));
@@ -9367,6 +9464,12 @@ fn r14_p2_3_ambiguous_full_sync_and_diff_preserve_vip_shadowing_on_recovery() {
         }
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
+        }
+        fn probe_table_owner(
+            &self,
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
         }
     }
 
@@ -12181,8 +12284,8 @@ mod r4_p1_3_table_owner {
         CommitStats, FakeNftBackend, NFPROTO_INET, NFT_MSG_NEWTABLE, NFTA_TABLE_USERDATA,
         NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NftBackend, NftBatch, NftError, NftErrorKind,
         NftOp, NftTransaction, OWNER_MARKER_PREFIX, ProxyNftApplier, TableInventory,
-        TableOwnerProbe, TableOwnership, decode_batch_headers, nft_msg_type, nla_iter,
-        parse_table_dump_datagram,
+        TableOwnerProbe, TableOwnership, TableOwnershipState, decode_batch_headers, nft_msg_type,
+        nla_iter, parse_table_dump_datagram,
     };
 
     fn unique(tag: &str) -> String {
@@ -12400,8 +12503,8 @@ mod r4_p1_3_table_owner {
     }
 
     /// (b) The first batch is ambiguous and the live table carries NO
-    /// marker or ANOTHER instance's marker: never owned, never deleted —
-    /// neither by `teardown_owned` nor after later syncs programmed into it.
+    /// marker or ANOTHER instance's marker: never owned, never deleted, and
+    /// (R5 P1-2) every later full sync refuses it without writing a thing.
     #[test]
     fn ambiguous_first_batch_without_our_marker_is_never_owned_or_deleted() {
         for (tag, marker) in [
@@ -12423,9 +12526,18 @@ mod r4_p1_3_table_owner {
             let err = a.bootstrap().unwrap_err();
             assert!(err.is_ambiguous_commit(), "{err}");
             assert!(!a.owns_programmed_table(), "{tag}: foreign table claimed");
-            // A later full sync programs into the existing table idempotently
-            // (never `NLM_F_EXCL`) and still does not own it.
-            a.bootstrap().unwrap();
+            assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned, "{tag}");
+            let before = inner.state_snapshot();
+            let n = inner.batch_count();
+            let err = a.bootstrap().unwrap_err();
+            assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{tag}: {err}");
+            assert!(err.is_permanent(), "{tag}");
+            assert_eq!(inner.batch_count(), n, "{tag}: nothing written");
+            assert_eq!(
+                inner.state_snapshot(),
+                before,
+                "{tag}: foreign table untouched"
+            );
             assert!(!a.owns_programmed_table(), "{tag}");
             let own = TableOwnership::acquire(&t).unwrap();
             assert!(a.teardown_owned(&own).unwrap().is_none(), "{tag}");
@@ -12439,25 +12551,368 @@ mod r4_p1_3_table_owner {
         }
     }
 
-    /// A pre-existing foreign table (no marker) is programmed idempotently,
-    /// even across an ambiguous batch, and is never deleted by teardown.
+    /// A pre-existing foreign table (no marker) is refused (R5 P1-2) —
+    /// nothing is ever committed into it — and never deleted by teardown.
     #[test]
     fn preexisting_foreign_table_is_never_owned() {
         let t = unique("pre");
         let b = Arc::new(FakeNftBackend::new());
         b.seed_foreign_table(NFPROTO_INET, &t, None);
         let mut a = applier(Arc::clone(&b), &t);
-        b.ambiguous_after_next_commits(1);
-        assert!(a.bootstrap().unwrap_err().is_ambiguous_commit());
+        let err = a.bootstrap().unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{err}");
         assert!(!a.owns_programmed_table());
+        assert_eq!(b.batch_count(), 0, "no batch into a foreign table");
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_none());
+        assert_eq!(live(&b, &t), TableOwnerProbe::Present { userdata: None });
+    }
+}
+
+/// R5 P1-1..P1-3: generation-pinned, probe-gated `teardown_owned`; startup
+/// probe errors propagate; foreign tables are refused; ambiguous create +
+/// failed probe stays `PendingVerification`.
+#[allow(clippy::unwrap_used)]
+mod r5_table_owner {
+    use std::sync::Arc;
+
+    use rk_proxy_model::ProxyConfig;
+    use rk_proxy_nft::{
+        FakeNftBackend, NFPROTO_INET, NftBackend, NftError, NftErrorKind, NftOp,
+        OWNER_MARKER_PREFIX, ProxyNftApplier, TableOwnerProbe, TableOwnership, TableOwnershipState,
+    };
+
+    fn unique(tag: &str) -> String {
+        format!("rk_r5own_{tag}_{}", std::process::id())
+    }
+
+    fn applier(b: &Arc<FakeNftBackend>, table: &str) -> ProxyNftApplier<Arc<FakeNftBackend>> {
+        ProxyNftApplier::with_proxy_config(Arc::clone(b), table, &ProxyConfig::for_node("n1"))
+            .unwrap()
+    }
+
+    fn live(b: &FakeNftBackend, t: &str) -> TableOwnerProbe {
+        b.probe_table_owner(t).unwrap()
+    }
+
+    fn deletes(b: &FakeNftBackend) -> usize {
+        b.history()
+            .iter()
+            .filter(|r| {
+                r.transaction
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, NftOp::DeleteTable { .. }))
+            })
+            .count()
+    }
+
+    fn probe_err() -> NftError {
+        NftError::new(
+            NftErrorKind::Io,
+            "NFT_MSG_GETTABLE recv",
+            "simulated probe failure",
+        )
+    }
+
+    fn foreign() -> Vec<u8> {
+        format!("{OWNER_MARKER_PREFIX}someone-else").into_bytes()
+    }
+
+    /// P1-1 (a): an owner-probe error at teardown is returned as `Err` —
+    /// never a fall-through name-based delete — and ownership is kept, so
+    /// a retry with a working probe still deletes our table.
+    #[test]
+    fn teardown_probe_error_returns_err_and_issues_no_delete() {
+        let t = unique("td_err");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        a.bootstrap().unwrap();
+        assert_eq!(a.table_ownership(), TableOwnershipState::Owned);
+        let own = TableOwnership::acquire(&t).unwrap();
+        b.inject_probe_error(probe_err());
+        let err = a.teardown_owned(&own).unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
+        assert_eq!(deletes(&b), 0, "no delete without a successful probe");
+        assert_eq!(b.pinned_genid_conflicts(), 0);
+        assert!(matches!(live(&b, &t), TableOwnerProbe::Present { .. }));
+        assert_eq!(a.table_ownership(), TableOwnershipState::Owned);
+        assert!(a.teardown_owned(&own).unwrap().is_some());
+        assert_eq!(deletes(&b), 1);
+        assert_eq!(live(&b, &t), TableOwnerProbe::Absent);
+    }
+
+    /// P1-1 (b): a table found absent by the owner probe clears ownership
+    /// and returns `Ok(None)` without issuing any delete.
+    #[test]
+    fn teardown_probe_absent_returns_ok_and_issues_no_delete() {
+        let t = unique("td_abs");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        a.bootstrap().unwrap();
+        b.simulate_external_delete_table(NFPROTO_INET, &t);
+        let n = b.batch_count();
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_none());
+        assert_eq!(b.batch_count(), n, "no batch at all");
+        assert_eq!(deletes(&b), 0);
+        assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned);
+        assert!(!a.is_bootstrapped(), "shadow state reset");
+        assert!(a.teardown_owned(&own).unwrap().is_none(), "idempotent");
+    }
+
+    /// P1-1: a table replaced out of band by a foreign-marked one before
+    /// teardown is left alone: ownership cleared, `Ok(None)`, no delete.
+    #[test]
+    fn teardown_foreign_marker_returns_ok_and_issues_no_delete() {
+        let t = unique("td_for");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        a.bootstrap().unwrap();
+        b.seed_foreign_table(NFPROTO_INET, &t, Some(foreign()));
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_none());
+        assert_eq!(deletes(&b), 0);
+        assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned);
+        assert_eq!(
+            live(&b, &t),
+            TableOwnerProbe::Present {
+                userdata: Some(foreign())
+            }
+        );
+    }
+
+    /// P1-1 (c): the delete is pinned to the generation read BEFORE the
+    /// owner probe. A foreign same-named table replacing ours right after
+    /// the probe bumps the generation, so the pinned delete is rejected
+    /// (`ERESTART`); the re-probe sees the foreign marker and nothing is
+    /// deleted.
+    #[test]
+    fn teardown_genid_conflict_reprobes_and_skips_a_replaced_table() {
+        let t = unique("td_race");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        a.bootstrap().unwrap();
+        b.reseed_table_after_next_probe(&t, Some(foreign()));
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_none());
+        assert_eq!(b.pinned_genid_conflicts(), 1, "stale-genid delete rejected");
+        assert_eq!(deletes(&b), 0, "the foreign replacement is never deleted");
+        assert_eq!(
+            live(&b, &t),
+            TableOwnerProbe::Present {
+                userdata: Some(foreign())
+            }
+        );
+        assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned);
+    }
+
+    /// P1-1 (c'): an unrelated generation bump after the probe (our table
+    /// still carries our marker) only costs one re-probe; the second,
+    /// freshly pinned delete commits at the generation it read.
+    #[test]
+    fn teardown_genid_conflict_reprobes_and_deletes_our_table() {
+        let t = unique("td_bump");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        a.bootstrap().unwrap();
+        b.reseed_table_after_next_probe(&t, Some(a.owner_marker().to_vec()));
+        let own = TableOwnership::acquire(&t).unwrap();
+        let pre = b.get_genid().unwrap();
+        assert!(a.teardown_owned(&own).unwrap().is_some());
+        assert_eq!(b.pinned_genid_conflicts(), 1);
+        assert_eq!(deletes(&b), 1);
+        let rec = b.last_batch().unwrap();
+        assert_eq!(rec.genid, pre + 2, "pinned to the re-read generation pre+1");
+        assert_eq!(live(&b, &t), TableOwnerProbe::Absent);
+    }
+
+    /// P1-2 (a): a startup owner-probe error is propagated; no table is
+    /// created and no batch is sent.
+    #[test]
+    fn startup_probe_error_propagates_without_creating_a_table() {
+        let t = unique("st_err");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        b.inject_probe_error(probe_err());
+        let err = a.bootstrap().unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
+        assert_eq!(b.batch_count(), 0);
+        assert_eq!(live(&b, &t), TableOwnerProbe::Absent, "no table created");
+        assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned);
+        // A later, healthy startup creates it exclusively.
+        a.bootstrap().unwrap();
+        assert!(a.owns_programmed_table());
+    }
+
+    /// P1-2 (b): a fully programmed same-named table of ANOTHER instance
+    /// (foreign marker, base chains with live jump rules, dispatch chains,
+    /// sets) refuses startup and a later reconcile: no base-chain flush, no
+    /// chain/set deletion, no batch at all.
+    #[test]
+    fn foreign_table_refuses_startup_and_reconcile_without_touching_it() {
+        let t = unique("st_for");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut other = applier(&b, &t);
+        other.bootstrap().unwrap();
+        let before = b.state_snapshot();
+        let tbl = before.tables.get(&(NFPROTO_INET, t.clone())).unwrap();
+        assert!(
+            tbl.chains
+                .values()
+                .any(|c| c.hook.is_some() && !c.rules.is_empty())
+        );
+        assert!(!tbl.sets.is_empty());
+        let n = b.batch_count();
+
+        let mut a = applier(&b, &t);
+        let err = a.bootstrap().unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{err}");
+        assert!(err.is_permanent());
+        assert_eq!(b.batch_count(), n, "startup wrote nothing");
+        assert_eq!(b.state_snapshot(), before, "foreign table untouched");
+        assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned);
+
+        // Reconcile: our own owned table replaced by a foreign one between
+        // full syncs is refused the same way.
+        let t2 = unique("rc_for");
+        let mut mine = applier(&b, &t2);
+        mine.bootstrap().unwrap();
+        b.seed_foreign_table(NFPROTO_INET, &t2, Some(foreign()));
+        let before = b.state_snapshot();
+        let n = b.batch_count();
+        let err = mine.bootstrap().unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{err}");
+        assert_eq!(b.batch_count(), n, "reconcile wrote nothing");
+        assert_eq!(b.state_snapshot(), before);
+        assert!(!mine.owns_programmed_table());
+    }
+
+    /// P1-2: an owned table needs no table op on later full syncs, so a
+    /// table deleted out of band is re-created only exclusively + marked
+    /// (never by an `NLM_F_CREATE`-only `NEWTABLE`).
+    #[test]
+    fn table_is_only_ever_created_exclusively() {
+        let t = unique("excl_only");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        a.bootstrap().unwrap();
+        a.bootstrap().unwrap();
+        b.simulate_external_delete_table(NFPROTO_INET, &t);
+        a.bootstrap().unwrap();
         assert!(b.history().iter().all(|r| {
             !r.transaction
                 .ops
                 .iter()
-                .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
+                .any(|op| matches!(op, NftOp::AddTable { .. }))
         }));
+        let creates = b
+            .history()
+            .iter()
+            .filter(|r| {
+                r.transaction
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
+            })
+            .count();
+        assert_eq!(creates, 2, "initial + after the external delete");
+        assert_eq!(
+            live(&b, &t),
+            TableOwnerProbe::Present {
+                userdata: Some(a.owner_marker().to_vec())
+            }
+        );
+    }
+
+    /// P1-3: an ambiguous exclusive create whose follow-up probe also fails
+    /// leaves ownership `PendingVerification` (not `NotOwned`); teardown
+    /// re-probes: still failing -> `Err` (never a silent `Ok`), then our
+    /// marker -> deleted.
+    #[test]
+    fn ambiguous_create_with_failed_probe_is_pending_then_verified_at_teardown() {
+        let t = unique("pend");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        b.ambiguous_after_next_commits(1);
+        // Probe #1 (startup plan) succeeds; probe #2 (post-ambiguous) fails.
+        b.inject_probe_error_after(1, probe_err());
+        let err = a.bootstrap().unwrap_err();
+        assert!(err.is_ambiguous_commit(), "{err}");
+        assert_eq!(
+            a.table_ownership(),
+            TableOwnershipState::PendingVerification
+        );
+        assert!(!a.owns_programmed_table());
+        assert!(
+            matches!(live(&b, &t), TableOwnerProbe::Present { userdata: Some(ref u) } if u == a.owner_marker()),
+            "the create did commit"
+        );
+
+        let own = TableOwnership::acquire(&t).unwrap();
+        b.inject_probe_error(probe_err());
+        let err = a.teardown_owned(&own).unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
+        assert_eq!(deletes(&b), 0);
+        assert_eq!(
+            a.table_ownership(),
+            TableOwnershipState::PendingVerification,
+            "still unknown"
+        );
+
+        assert!(a.teardown_owned(&own).unwrap().is_some(), "marker verified");
+        assert_eq!(deletes(&b), 1);
+        assert_eq!(live(&b, &t), TableOwnerProbe::Absent);
+        assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned);
+    }
+
+    /// P1-3: `PendingVerification` whose table turns out foreign (another
+    /// instance won the create) is cleared at teardown without deleting.
+    #[test]
+    fn pending_verification_with_foreign_table_is_cleared_without_delete() {
+        let t = unique("pend_for");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut a = applier(&b, &t);
+        b.ambiguous_after_next_commits(1);
+        b.inject_probe_error_after(1, probe_err());
+        assert!(a.bootstrap().unwrap_err().is_ambiguous_commit());
+        assert_eq!(
+            a.table_ownership(),
+            TableOwnershipState::PendingVerification
+        );
+        b.seed_foreign_table(NFPROTO_INET, &t, Some(foreign()));
         let own = TableOwnership::acquire(&t).unwrap();
         assert!(a.teardown_owned(&own).unwrap().is_none());
-        assert_eq!(live(&b, &t), TableOwnerProbe::Present { userdata: None });
+        assert_eq!(deletes(&b), 0);
+        assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned);
+    }
+
+    /// `with_owner_marker` adopts only a well-formed marker, before the
+    /// first sync, and lets a successor resume exactly that table.
+    #[test]
+    fn adopted_marker_resumes_only_the_matching_table() {
+        let t = unique("adopt");
+        let b = Arc::new(FakeNftBackend::new());
+        let mut first = applier(&b, &t);
+        first.bootstrap().unwrap();
+        let marker = first.owner_marker().to_vec();
+        drop(first);
+        assert!(applier(&b, &t).with_owner_marker(b"x".to_vec()).is_err());
+        assert!(
+            applier(&b, &t)
+                .with_owner_marker([OWNER_MARKER_PREFIX.as_bytes(), &[b'a'; 300]].concat())
+                .is_err()
+        );
+        let mut synced = applier(&b, &unique("adopt2"));
+        synced.bootstrap().unwrap();
+        assert!(
+            synced.with_owner_marker(marker.clone()).is_err(),
+            "after sync"
+        );
+        let mut next = applier(&b, &t).with_owner_marker(marker).unwrap();
+        next.bootstrap().unwrap();
+        assert!(next.owns_programmed_table());
+        let own = TableOwnership::acquire(&t).unwrap();
+        assert!(next.teardown_owned(&own).unwrap().is_some());
     }
 }

@@ -232,9 +232,11 @@ pub(crate) fn finish_proxy_run<B: NftBackend>(
 pub(crate) enum TableTeardown {
     /// `DeleteTable` committed.
     Deleted,
-    /// The retained applier never programmed the table: nothing issued.
+    /// Nothing issued: the retained applier never created the table, or
+    /// its pre-delete owner probe found it gone (e.g. an operator `nft
+    /// delete table`) or replaced by a table without our owner marker.
     NotProgrammed,
-    /// Already gone (`ENOENT`, e.g. an operator `nft delete table`).
+    /// The pinned delete itself reported `ENOENT`.
     AlreadyAbsent,
     /// The run loop returned no applier: nothing issued.
     NoApplier,
@@ -513,7 +515,8 @@ mod tests {
     }
 
     /// An externally deleted table (e.g. an operator `nft delete table`)
-    /// is not an error on shutdown.
+    /// is not an error on shutdown, and (R5 P1-1) the owner probe sees it
+    /// absent, so no `DeleteTable` is even issued.
     #[test]
     fn teardown_tolerates_an_externally_deleted_table() {
         let t = unique("ext");
@@ -521,9 +524,11 @@ mod tests {
         let own = TableOwnership::acquire(&t).unwrap();
         let owned = applier(&b, &t);
         b.simulate_external_delete_table(NFPROTO_INET, &t);
+        let n = b.batch_count();
         assert_eq!(
             teardown_owned_table(Some(owned), &own).unwrap(),
-            TableTeardown::AlreadyAbsent
+            TableTeardown::NotProgrammed
         );
+        assert_eq!(b.batch_count(), n, "no delete issued for an absent table");
     }
 }
