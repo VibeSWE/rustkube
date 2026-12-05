@@ -22,7 +22,9 @@ use rk_proxy_model::{
     SessionAffinity, TailscaleConfig, TrafficClass, TrafficPolicy,
 };
 
-use crate::backend::{CommitStats, NetlinkNftBackend, NftBackend, TableInventory};
+use crate::backend::{
+    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, TableInventory,
+};
 use crate::conntrack::{
     ConntrackCleaner, LocalRouteTable, NetlinkConntrackCleaner, UdpAllowedSourceRanges,
     UdpConntrackEviction, UdpConntrackTuple, UdpDstPrefixMatcher, UdpExposureOrigins,
@@ -1236,6 +1238,30 @@ pub enum TableOwnershipState {
     Owned,
 }
 
+/// R6 P1-3: what [`ProxyNftApplier::teardown_owned_outcome`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedTeardown {
+    /// The generation-pinned `DeleteTable` committed.
+    Deleted(CommitStats),
+    /// Nothing issued: never owned, or the live probe found the table gone
+    /// or replaced by one without our owner marker.
+    NotOwned,
+    /// Ownership was verified, then the pinned `DeleteTable` itself
+    /// reported `ENOENT`.
+    AlreadyAbsent,
+}
+
+impl OwnedTeardown {
+    /// The commit stats of a [`Self::Deleted`] teardown.
+    #[must_use]
+    pub const fn into_stats(self) -> Option<CommitStats> {
+        match self {
+            Self::Deleted(stats) => Some(stats),
+            Self::NotOwned | Self::AlreadyAbsent => None,
+        }
+    }
+}
+
 /// R5 P1-1: upper bound on ownership re-probes after the generation-pinned
 /// `DeleteTable` of [`ProxyNftApplier::teardown_owned`] lost a race
 /// (`ERESTART`) before the conflict is returned.
@@ -1663,6 +1689,83 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             }
             Err(_) => TableOwnershipState::NotOwned,
         };
+    }
+
+    /// R6 P1-1: the ONLY way a batch reaches the kernel during a sync —
+    /// prepare, cutover, cleanup and incremental batches alike.
+    ///
+    /// A batch carrying our exclusive `NLM_F_CREATE | NLM_F_EXCL` create
+    /// guards itself (any same-named table makes the kernel reject the
+    /// whole batch with `EEXIST`), so it is committed as is. Every other
+    /// batch mutates an EXISTING table and is gated per attempt:
+    ///
+    /// 1. read the live ruleset generation (`!= 0`, else the batch could
+    ///    not be pinned and nothing is sent);
+    /// 2. probe the live owner marker: a probe error is propagated; a
+    ///    foreign or unmarked table is refused with
+    ///    [`NftErrorKind::ForeignTable`] (ownership cleared, full resync
+    ///    required, nothing sent); an absent table yields a kernel
+    ///    `ENOENT` desync (nothing sent, never re-created here — only a
+    ///    full sync creates it, exclusively);
+    /// 3. commit pinned to that pre-probe generation
+    ///    ([`NftBackend::apply_transaction_at_genid`]): a table replaced
+    ///    between the probe and the commit bumps the generation, so the
+    ///    kernel rejects the batch with `ERESTART` instead of writing into
+    ///    the replacement;
+    /// 4. on such a conflict, repeat 1–3 (at most
+    ///    [`DEFAULT_MAX_GENID_RETRIES`] times, then the conflict is
+    ///    returned).
+    fn apply_owned_batch(&mut self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
+        if txn.is_empty() {
+            return Ok(CommitStats::default());
+        }
+        if txn
+            .ops
+            .iter()
+            .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
+        {
+            return self.backend.apply_transaction(txn);
+        }
+        let mut conflicts = 0usize;
+        loop {
+            // Generation FIRST: any replacement racing the probe below bumps
+            // it, so the pinned commit cannot land in a foreign table.
+            let genid = self.backend.get_genid()?;
+            if genid == 0 {
+                return Err(NftError::new(
+                    NftErrorKind::Protocol,
+                    "pin batch to ruleset generation",
+                    "ruleset generation 0 cannot pin a batch",
+                ));
+            }
+            match self.backend.probe_table_owner(&self.table)? {
+                TableOwnerProbe::Present { userdata }
+                    if self.is_our_marker(userdata.as_deref()) => {}
+                TableOwnerProbe::Present { userdata } => {
+                    self.table_ownership = TableOwnershipState::NotOwned;
+                    self.tracker.needs_full_resync = true;
+                    return Err(err_foreign_table(&self.table, userdata.as_deref()));
+                }
+                TableOwnerProbe::Absent => {
+                    self.table_ownership = TableOwnershipState::NotOwned;
+                    return Err(NftError::kernel(
+                        ERRNO_ENOENT,
+                        "probe owned table before batch",
+                        format!("inet {} no longer exists; full resync required", self.table),
+                    ));
+                }
+            }
+            match self.backend.apply_transaction_at_genid(txn, genid) {
+                Ok(mut stats) => {
+                    stats.retries = stats.retries.saturating_add(conflicts);
+                    return Ok(stats);
+                }
+                Err(err) if err.is_genid_conflict() && conflicts < DEFAULT_MAX_GENID_RETRIES => {
+                    conflicts += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Bootstraps `inet <table_name>` with all base chains, generation-scoped dispatch
@@ -2279,7 +2382,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         next_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
-            let res = self.backend.apply_transaction(single);
+            let res = self.apply_owned_batch(single);
             self.note_table_batch(single, &res);
             match res {
                 Ok(stats) => return Ok((stats, true)),
@@ -2307,7 +2410,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // Stage 1: Prepare batches (old generation remains 100% live and serving!).
         for (idx, txn) in compiled.prepare.iter().enumerate() {
-            let res = self.backend.apply_transaction(txn);
+            let res = self.apply_owned_batch(txn);
             self.note_table_batch(txn, &res);
             match res {
                 Ok(stats) => accumulate_commit_stats(&mut total, stats),
@@ -2339,7 +2442,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // Stage 2: Atomic 1-datagram cutover swapping base hook jump rules.
         for (idx, txn) in compiled.cutover.iter().enumerate() {
-            let res = self.backend.apply_transaction(txn);
+            let res = self.apply_owned_batch(txn);
             self.note_table_batch(txn, &res);
             match res {
                 Ok(stats) => accumulate_commit_stats(&mut total, stats),
@@ -2451,7 +2554,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             let mut hit_enoent = false;
 
             for txn in &batches {
-                match self.backend.apply_transaction(txn) {
+                match self.apply_owned_batch(txn) {
                     Ok(stats) => {
                         accumulate_commit_stats(total, stats);
                         self.pending_cleanup.mark_ops_completed(&txn.ops);
@@ -2484,7 +2587,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     let single = NftTransaction {
                         ops: vec![op.clone()],
                     };
-                    match self.backend.apply_transaction(&single) {
+                    match self.apply_owned_batch(&single) {
                         Ok(stats) => {
                             accumulate_commit_stats(total, stats);
                             self.pending_cleanup.mark_ops_completed(&single.ops);
@@ -2528,7 +2631,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         cluster_cidrs: &[IpCidr],
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
-            return match self.backend.apply_transaction(single) {
+            return match self.apply_owned_batch(single) {
                 Ok(stats) => Ok((stats, true)),
                 Err(err) => {
                     if err.is_ambiguous_commit() {
@@ -2560,7 +2663,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let mut total = CommitStats::default();
 
         for (idx, txn) in compiled.prepare.iter().enumerate() {
-            match self.backend.apply_transaction(txn) {
+            match self.apply_owned_batch(txn) {
                 Ok(stats) => accumulate_commit_stats(&mut total, stats),
                 Err(err) => {
                     if idx > 0 || err.is_ambiguous_commit() {
@@ -2584,7 +2687,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
 
         for (idx, txn) in compiled.cutover.iter().enumerate() {
-            match self.backend.apply_transaction(txn) {
+            match self.apply_owned_batch(txn) {
                 Ok(stats) => accumulate_commit_stats(&mut total, stats),
                 Err(err) => {
                     enqueue_orphaned_prepare_objects(&compiled.prepare, &mut self.pending_cleanup);
@@ -3722,6 +3825,25 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         &mut self,
         ownership: &crate::ownership::TableOwnership,
     ) -> Result<Option<CommitStats>, NftError> {
+        self.teardown_owned_outcome(ownership)
+            .map(OwnedTeardown::into_stats)
+    }
+
+    /// [`Self::teardown_owned`] reporting exactly what happened
+    /// ([`OwnedTeardown`]).
+    ///
+    /// R6 P1-3: `ENOENT` counts as [`OwnedTeardown::AlreadyAbsent`] ONLY
+    /// when the generation-pinned `DeleteTable` itself reports it — i.e.
+    /// after the live probe verified our marker. An `ENOENT` (or any other
+    /// error) from the generation read or the owner probe is a real
+    /// teardown error and is returned as `Err`, ownership unchanged.
+    ///
+    /// # Errors
+    /// As [`Self::teardown_owned`].
+    pub fn teardown_owned_outcome(
+        &mut self,
+        ownership: &crate::ownership::TableOwnership,
+    ) -> Result<OwnedTeardown, NftError> {
         if ownership.table() != self.table {
             return Err(NftError::new(
                 NftErrorKind::InvalidInput,
@@ -3734,7 +3856,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             ));
         }
         if self.table_ownership == TableOwnershipState::NotOwned {
-            return Ok(None);
+            return Ok(OwnedTeardown::NotOwned);
         }
         let mut conflicts = 0usize;
         loop {
@@ -3749,12 +3871,23 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 // Gone, or replaced out of band by a table that is not ours:
                 // nothing of ours left to delete.
                 self.forget_table();
-                return Ok(None);
+                return Ok(OwnedTeardown::NotOwned);
             }
             match self.delete_table_at_genid(genid) {
-                Ok(stats) => return Ok(Some(stats)),
+                Ok(stats) => return Ok(OwnedTeardown::Deleted(stats)),
                 Err(err) if err.is_genid_conflict() && conflicts < TEARDOWN_MAX_GENID_CONFLICTS => {
                     conflicts += 1;
+                }
+                // Ownership was verified at `genid` and the delete is pinned
+                // to it: an `ENOENT` here means our table is already gone.
+                Err(err)
+                    if err.kind()
+                        == NftErrorKind::Kernel {
+                            errno: ERRNO_ENOENT,
+                        } =>
+                {
+                    self.forget_table();
+                    return Ok(OwnedTeardown::AlreadyAbsent);
                 }
                 Err(err) => return Err(err),
             }

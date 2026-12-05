@@ -781,7 +781,8 @@ struct FakeNftInner {
     /// R5: re-seeded `(name, userdata)` tables, one per subsequent
     /// successful probe, applied right AFTER that probe read the state (a
     /// concurrent out-of-band replacement between probe and commit).
-    after_probe_reseed: VecDeque<(String, Option<Vec<u8>>)>,
+    /// R6: `None` entries are probes that pass without a re-seed.
+    after_probe_reseed: VecDeque<Option<(String, Option<Vec<u8>>)>>,
     /// R5: number of [`NftBackend::apply_transaction_at_genid`] calls the
     /// fake rejected with `ERESTART` (generation moved on).
     pinned_conflicts: usize,
@@ -920,10 +921,21 @@ impl FakeNftBackend {
     /// the ruleset generation — a concurrent replacement racing the
     /// caller's probe-then-commit.
     pub fn reseed_table_after_next_probe(&self, name: &str, userdata: Option<Vec<u8>>) {
+        self.reseed_table_after_probes(1, name, userdata);
+    }
+
+    /// R6: like [`Self::reseed_table_after_next_probe`], but the re-seed
+    /// happens right after the `nth` (1-based) upcoming successful
+    /// [`NftBackend::probe_table_owner`] call — e.g. between a later
+    /// stage's pre-commit probe and its generation-pinned commit.
+    pub fn reseed_table_after_probes(&self, nth: usize, name: &str, userdata: Option<Vec<u8>>) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 1..nth {
+            guard.after_probe_reseed.push_back(None);
+        }
         guard
             .after_probe_reseed
-            .push_back((name.to_owned(), userdata));
+            .push_back(Some((name.to_owned(), userdata)));
     }
 
     /// R5: how many [`NftBackend::apply_transaction_at_genid`] calls were
@@ -1119,7 +1131,7 @@ impl NftBackend for FakeNftBackend {
             .map_or(TableOwnerProbe::Absent, |t| TableOwnerProbe::Present {
                 userdata: t.userdata.clone(),
             });
-        if let Some((name, userdata)) = guard.after_probe_reseed.pop_front() {
+        if let Some(Some((name, userdata))) = guard.after_probe_reseed.pop_front() {
             guard.state.tables.insert(
                 (NFPROTO_INET, name),
                 FakeTableState {

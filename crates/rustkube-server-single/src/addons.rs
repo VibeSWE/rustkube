@@ -15,15 +15,23 @@
 //! only through the applier the proxy run loop itself programmed the table
 //! with, and only under that ownership. A fresh applier is never constructed
 //! to delete a table this instance did not establish; foreign tables are
-//! never touched, and an already-absent table (`ENOENT`) counts as success.
+//! never touched. R6 P1-3: only an `ENOENT` from the generation-pinned
+//! `DeleteTable` itself (issued after the live owner probe verified our
+//! marker) counts as an already-absent table; an `ENOENT` from the
+//! generation read or the owner probe is a real teardown error.
 //! The run loop hands that applier back on every exit, error or not
 //! ([`rk_proxy::ProxyRunOutcome`]), and [`finish_proxy_run`] deletes the
 //! table **before** the run error is propagated.
+//!
+//! R6 P1-2: the proxy's table owner marker is a stable per-node marker
+//! persisted under `--data-dir` ([`crate::proxy_owner`]) before the table can
+//! be created, so a restart after a crash re-adopts the table its
+//! predecessor left behind instead of refusing it as foreign.
 
 use rk_controller_manager::ManagerHandle;
 use rk_informer::ShutdownSignal;
 use rk_proxy::rk_proxy_nft::{
-    ERRNO_ENOENT, NftBackend, NftError, NftErrorKind, ProxyNftApplier, TableOwnership,
+    NftBackend, NftError, OwnedTeardown, ProxyNftApplier, TableOwnership,
 };
 
 use crate::config::ServerConfig;
@@ -124,6 +132,9 @@ impl Addons {
             .map_err(|e| err_server(format!("rk-proxy table ownership: {e}")))?;
         let proxy = ProxyController::open_netlink(proxy_cfg, None)
             .map_err(|e| err_server(format!("start rk-proxy netlink backend: {e}")))?;
+        // R6 P1-2: under the ownership lock and before the first sync can
+        // create the table, adopt (or durably persist) the node's marker.
+        let proxy = crate::proxy_owner::adopt_persisted_owner_marker(proxy, &config.data_dir)?;
         let handle = proxy.handle();
         let stop = ShutdownController::new();
         let sig = stop.signal();
@@ -236,7 +247,8 @@ pub(crate) enum TableTeardown {
     /// its pre-delete owner probe found it gone (e.g. an operator `nft
     /// delete table`) or replaced by a table without our owner marker.
     NotProgrammed,
-    /// The pinned delete itself reported `ENOENT`.
+    /// Ownership was verified, then the generation-pinned delete itself
+    /// reported `ENOENT` (R6 P1-3: the only `ENOENT` that counts).
     AlreadyAbsent,
     /// The run loop returned no applier: nothing issued.
     NoApplier,
@@ -248,7 +260,9 @@ pub(crate) enum TableTeardown {
 /// here: without the programming applier nothing is deleted.
 ///
 /// # Errors
-/// The [`NftError`] of the delete (an absent table is success).
+/// The [`NftError`] of the generation read, owner probe or delete (R6 P1-3:
+/// a probe or generation-read `ENOENT` included; only the pinned delete's
+/// own `ENOENT` is [`TableTeardown::AlreadyAbsent`]).
 pub(crate) fn teardown_owned_table<B: NftBackend>(
     retained: Option<ProxyNftApplier<B>>,
     ownership: &TableOwnership,
@@ -256,19 +270,11 @@ pub(crate) fn teardown_owned_table<B: NftBackend>(
     let Some(mut applier) = retained else {
         return Ok(TableTeardown::NoApplier);
     };
-    match applier.teardown_owned(ownership) {
-        Ok(Some(_stats)) => Ok(TableTeardown::Deleted),
-        Ok(None) => Ok(TableTeardown::NotProgrammed),
-        Err(e)
-            if e.kind()
-                == NftErrorKind::Kernel {
-                    errno: ERRNO_ENOENT,
-                } =>
-        {
-            Ok(TableTeardown::AlreadyAbsent)
-        }
-        Err(e) => Err(e),
-    }
+    Ok(match applier.teardown_owned_outcome(ownership)? {
+        OwnedTeardown::Deleted(_stats) => TableTeardown::Deleted,
+        OwnedTeardown::NotOwned => TableTeardown::NotProgrammed,
+        OwnedTeardown::AlreadyAbsent => TableTeardown::AlreadyAbsent,
+    })
 }
 
 #[cfg(test)]
@@ -282,7 +288,8 @@ mod tests {
     use rk_api_meta::{IntOrString, ObjectMeta};
     use rk_proxy::rk_proxy_model::{LABEL_SERVICE_NAME, ProxyConfig, ProxyState};
     use rk_proxy::rk_proxy_nft::{
-        ERRNO_EPERM, FakeNftBackend, NftError, NftErrorKind, ProxyNftApplier, TableOwnership,
+        ERRNO_ENOENT, ERRNO_EPERM, FakeNftBackend, NftError, NftErrorKind, ProxyNftApplier,
+        TableOwnership,
     };
     use rk_proxy::{ProxyError, ProxyErrorKind, ProxyRunOutcome};
 
@@ -530,5 +537,51 @@ mod tests {
             TableTeardown::NotProgrammed
         );
         assert_eq!(b.batch_count(), n, "no delete issued for an absent table");
+    }
+
+    /// R6 P1-3: an `ENOENT` from the owner probe (not from the pinned
+    /// delete) is a real teardown error — never `AlreadyAbsent` — and
+    /// nothing is deleted.
+    #[test]
+    fn probe_enoent_fails_teardown() {
+        let t = unique("probe_enoent");
+        let b = Arc::new(FakeNftBackend::new());
+        let own = TableOwnership::acquire(&t).unwrap();
+        let a = applier(&b, &t);
+        b.inject_probe_error(NftError::kernel(
+            ERRNO_ENOENT,
+            "NFT_MSG_GETTABLE",
+            "simulated probe ENOENT",
+        ));
+        let n = b.batch_count();
+        let err = teardown_owned_table(Some(a), &own).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            NftErrorKind::Kernel {
+                errno: ERRNO_ENOENT
+            },
+            "{err}"
+        );
+        assert_eq!(b.batch_count(), n, "nothing deleted");
+        assert!(has_table(&b, &t), "owned table left in place");
+    }
+
+    /// R6 P1-3: the pinned `DeleteTable`'s own `ENOENT` (after the probe
+    /// verified our marker) is the one `AlreadyAbsent`.
+    #[test]
+    fn pinned_delete_enoent_is_already_absent() {
+        let t = unique("del_enoent");
+        let b = Arc::new(FakeNftBackend::new());
+        let own = TableOwnership::acquire(&t).unwrap();
+        let a = applier(&b, &t);
+        b.inject_error(NftError::kernel(
+            ERRNO_ENOENT,
+            "DELTABLE",
+            "simulated delete ENOENT",
+        ));
+        assert_eq!(
+            teardown_owned_table(Some(a), &own).unwrap(),
+            TableTeardown::AlreadyAbsent
+        );
     }
 }

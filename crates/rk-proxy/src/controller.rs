@@ -244,6 +244,34 @@ impl<B: NftBackend> ProxyController<B> {
             shutdown: ShutdownController::new(),
         })
     }
+
+    /// R6 P1-2: adopts a persisted per-node owner marker
+    /// ([`ProxyNftApplier::with_owner_marker`]) before the first sync, so a
+    /// restart after a crash resumes the `inet` table its predecessor left
+    /// in the kernel instead of refusing it as foreign. A table carrying any
+    /// other (or no) marker is still refused.
+    ///
+    /// # Errors
+    /// [`ProxyError`] when `marker` is malformed or the applier already
+    /// synced.
+    pub fn with_owner_marker(self, marker: Vec<u8>) -> Result<Self, ProxyError> {
+        let Self {
+            config,
+            applier,
+            stats,
+            synced_tx,
+            synced_rx,
+            shutdown,
+        } = self;
+        Ok(Self {
+            config,
+            applier: applier.with_owner_marker(marker)?,
+            stats,
+            synced_tx,
+            synced_rx,
+            shutdown,
+        })
+    }
 }
 
 impl<B> ProxyController<B> {

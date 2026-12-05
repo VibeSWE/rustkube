@@ -1058,6 +1058,15 @@ async fn p1_startup_in_flight_event_not_dropped_and_p1_retry_backoff_and_p2_shut
             self.inner.apply_transaction(txn)
         }
 
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -2321,6 +2330,15 @@ async fn r5_p1_3_getgen_einval_aborts_controller_startup_immediately() {
             ))
         }
 
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             // Feed a real kernel `NLMSG_ERROR(-EINVAL)` reply through `parse_genid_reply`.
             let seq = 42u32;
@@ -2435,6 +2453,15 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
             self.inner.apply_transaction(txn)
         }
 
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }

@@ -39,6 +39,8 @@ mod https;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod pki;
+#[cfg(target_os = "linux")]
+mod proxy_owner;
 pub mod server;
 
 pub use audit::{

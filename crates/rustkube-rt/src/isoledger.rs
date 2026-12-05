@@ -30,7 +30,8 @@
 //! It is rewritten whole on every change, relative to the pinned journal
 //! directory fd: R5 P1-6 `unlinkat` of the temp name, `O_CREAT | O_EXCL`
 //! (`0600`, so a hard link planted at the temp name is never written
-//! through), write, `fsync`, `renameat`, directory `fsync`. Anything lost (a
+//! through), write, `fsync`, `renameat`, directory `fsync` (R6 P1-4: a
+//! failed directory `fsync` fails the change). Anything lost (a
 //! torn or missing file, an unparsable line) only ever turns an entry into
 //! *unknown*, which is stricter, never weaker.
 
@@ -182,7 +183,10 @@ impl IsolationLedger {
             let _ = rustix::fs::unlinkat(&self.dir, LEDGER_TMP, AtFlags::empty());
             return Err(e);
         }
-        let _ = rustix::fs::fsync(&self.dir);
+        // R6 P1-4: the rename is durable only once the directory is synced;
+        // a failed directory `fsync` fails the record, so `start_container`
+        // (and create) stop before launching / journaling.
+        rustix::fs::fsync(&self.dir)?;
         Ok(())
     }
 }
@@ -452,6 +456,36 @@ mod tests {
             std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap(),
             "rk-isolation-ledger v2\na\t1\tfull\n"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// R6 P1-4: a failed directory `fsync` after the rename fails
+    /// `record` (and rolls the in-memory entry back), so a start never
+    /// launches on a ledger change that may not survive a crash. Fault
+    /// injection: an `O_PATH` directory fd still serves `openat` /
+    /// `renameat`, but `fsync` on it fails with `EBADF`.
+    #[test]
+    fn failed_directory_fsync_fails_record() {
+        let dir = tmp("dirsync");
+        let pin = crate::journal::prepare_private_dir(&dir).unwrap();
+        let path_fd = rustix::fs::open(
+            &dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let mut l = IsolationLedger::load_at(path_fd.as_fd(), &State::default()).unwrap();
+        let err = l.record(cid("a"), 1, Isolation::Full).unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::BADF.raw_os_error()),
+            "{err}"
+        );
+        assert_eq!(l.mode_of(&cid("a"), 1), None, "rolled back in memory");
+        // The same change through a regular directory fd succeeds.
+        let mut l = IsolationLedger::load_at(pin.as_fd(), &State::default()).unwrap();
+        l.record(cid("a"), 1, Isolation::Full).unwrap();
+        assert_eq!(l.mode_of(&cid("a"), 1), Some(Isolation::Full));
         drop(std::fs::remove_dir_all(&dir));
     }
 }

@@ -3532,6 +3532,15 @@ fn r6_p1_1_cleanup_enoent_after_external_table_wipe_triggers_full_resync() {
                 }
                 self.inner.apply_transaction(txn)
             }
+            /// R6 P1-1: pinned batches go through this backend's hooked
+            /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+            fn apply_transaction_at_genid(
+                &self,
+                txn: &rk_proxy_nft::NftTransaction,
+                _genid: u32,
+            ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+                self.apply_transaction(txn)
+            }
             fn get_genid(&self) -> Result<u32, NftError> {
                 self.inner.get_genid()
             }
@@ -3742,6 +3751,15 @@ fn r6_p2_3_partial_cutover_retains_udp_eviction_history_when_desired_reverts() {
             }
             self.inner.apply_transaction(txn)
         }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -3922,6 +3940,15 @@ fn r6_p2_4_re_enabling_affinity_with_pending_cleanup_allocates_disjoint_map_name
                 ));
             }
             Ok(res)
+        }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
         }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
@@ -4332,6 +4359,10 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
         inv_calls: AtomicUsize,
         single_retries_ok: AtomicUsize,
         single_retries_enoent: AtomicUsize,
+        /// R6 P1-1: owner probes that found the table absent (each batch is
+        /// probed before its pinned commit, so a single-op retry against the
+        /// wiped table is refused there with `ENOENT`, never sent).
+        absent_probes: AtomicUsize,
     }
     impl NftBackend for WipeAfterFirstInventoryBackend {
         fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
@@ -4380,6 +4411,15 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
             }
             res
         }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -4402,7 +4442,11 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
             &self,
             table: &str,
         ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
-            self.inner.probe_table_owner(table)
+            let probe = self.inner.probe_table_owner(table)?;
+            if probe == rk_proxy_nft::TableOwnerProbe::Absent {
+                self.absent_probes.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(probe)
         }
     }
 
@@ -4414,6 +4458,7 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
         inv_calls: AtomicUsize::new(0),
         single_retries_ok: AtomicUsize::new(0),
         single_retries_enoent: AtomicUsize::new(0),
+        absent_probes: AtomicUsize::new(0),
     });
     let mut applier_a = ProxyNftApplier::new(Arc::clone(&wrapped_a)).expect("applier_a");
     applier_a.sync_full(&st0).expect("gen0");
@@ -4432,9 +4477,17 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
         0,
         "every single-op retry must have failed with ENOENT (saw_ok == false)"
     );
+    // R6 P1-1: each single-op retry is owner-probed before its pinned
+    // commit; against the wiped table that probe yields the `ENOENT` (the
+    // batch is never sent), so the retries hit ENOENT at the probe.
     assert!(
-        wrapped_a.single_retries_enoent.load(Ordering::SeqCst) > 0,
+        wrapped_a.absent_probes.load(Ordering::SeqCst) > 0,
         "single-op retries must have executed and hit ENOENT"
+    );
+    assert_eq!(
+        wrapped_a.single_retries_enoent.load(Ordering::SeqCst),
+        0,
+        "nothing is sent into an absent table"
     );
     assert!(
         applier_a.needs_full_resync(),
@@ -4487,6 +4540,15 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
                     .expect("externally delete retired chain");
             }
             self.inner.apply_transaction(txn)
+        }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
         }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
@@ -4625,6 +4687,15 @@ fn r7_p1_2_definite_full_sync_cutover_enoent_triggers_inventory_and_disjoint_gen
                 ));
             }
             self.inner.apply_transaction(txn)
+        }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
         }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
@@ -4849,6 +4920,15 @@ fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_oth
             }
             self.inner.apply_transaction(txn)
         }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -5051,6 +5131,15 @@ fn r7_p2_5_repeated_ambiguous_full_cutovers_deduplicate_retained_udp_routes() {
             }
             self.inner.apply_transaction(txn)
         }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -5193,6 +5282,15 @@ fn r8_p1_1_config_change_sync_full_honors_verify_active_gen_and_discovers_gen2()
                     .expect("externally delete retired Gen 0 chain");
             }
             self.inner.apply_transaction(txn)
+        }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
         }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
@@ -5863,6 +5961,15 @@ fn r9_p1_1_first_verification_read_eagain_after_cleanup_batch_enoent_forces_inve
                     .expect("externally delete retired Gen 0 chain");
             }
             self.inner.apply_transaction(txn)
+        }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
         }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
@@ -8407,6 +8514,15 @@ fn r12_p2_3_atomic_vip_and_nodeport_delete_ambiguous_emits_zero_unshadowed_evict
         vip_delete_committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl NftBackend for SplitDatagramBackend {
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -9455,6 +9571,15 @@ fn r14_p2_3_ambiguous_full_sync_and_diff_preserve_vip_shadowing_on_recovery() {
                 ));
             }
             self.inner.apply_transaction(txn)
+        }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
         }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
@@ -12491,6 +12616,15 @@ mod r4_p1_3_table_owner {
             }
             self.inner.apply_transaction(txn)
         }
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -12914,5 +13048,235 @@ mod r5_table_owner {
         assert!(next.owns_programmed_table());
         let own = TableOwnership::acquire(&t).unwrap();
         assert!(next.teardown_owned(&own).unwrap().is_some());
+    }
+}
+
+/// R6 P1-1 (Astra R6): EVERY batch that mutates an existing table —
+/// full-sync prepare, cutover and cleanup, and incremental updates — is
+/// gated by a fresh owner probe and pinned to the generation read before
+/// it, so a table replaced by a foreign one at any point is refused with
+/// `ForeignTable` and never written into.
+#[allow(clippy::unwrap_used)]
+mod r6_owned_batches {
+    use std::sync::Arc;
+
+    use rk_proxy_model::{ProxyConfig, ProxyState, diff};
+    use rk_proxy_nft::{
+        ApplyKind, FakeBatchRecord, FakeNftBackend, NFPROTO_INET, NftErrorKind, NftOp,
+        OWNER_MARKER_PREFIX, ProxyNftApplier, TableOwnershipState,
+    };
+
+    const DGRAM: usize = 4096;
+
+    fn unique(tag: &str) -> String {
+        format!("rk_r6ob_{tag}_{}", std::process::id())
+    }
+
+    fn foreign() -> Vec<u8> {
+        format!("{OWNER_MARKER_PREFIX}someone-else").into_bytes()
+    }
+
+    fn state(n: usize, ep: u8) -> ProxyState {
+        let (mut svcs, mut slices) = (Vec::new(), Vec::new());
+        for i in 1..=n {
+            let name = format!("svc-{i}");
+            svcs.push(super::r6_make_svc(
+                &name,
+                &format!("10.96.7.{i}"),
+                "TCP",
+                80,
+                8080,
+                0,
+                "None",
+            ));
+            slices.push(super::r6_make_eps(
+                &name,
+                "TCP",
+                8080,
+                &[&format!("10.244.{ep}.{i}")],
+            ));
+        }
+        ProxyState::from_snapshots(&ProxyConfig::for_node("node-a"), &svcs, &slices)
+    }
+
+    fn setup(t: &str) -> (Arc<FakeNftBackend>, ProxyNftApplier<Arc<FakeNftBackend>>) {
+        let b = Arc::new(FakeNftBackend::new().with_max_datagram_bytes(DGRAM));
+        let mut a =
+            ProxyNftApplier::with_proxy_config(Arc::clone(&b), t, &ProxyConfig::for_node("node-a"))
+                .unwrap();
+        a.sync_full(&state(40, 1)).unwrap();
+        (b, a)
+    }
+
+    /// The live `t` is exactly the empty foreign table the race planted.
+    fn assert_foreign_untouched(b: &FakeNftBackend, t: &str, what: &str) {
+        let snap = b.state_snapshot();
+        let tbl = snap.tables.get(&(NFPROTO_INET, t.to_owned())).unwrap();
+        assert_eq!(tbl.userdata, Some(foreign()), "{what}");
+        assert!(
+            tbl.chains.is_empty() && tbl.sets.is_empty(),
+            "{what}: foreign table modified"
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Stage {
+        Prepare,
+        Cutover,
+        Cleanup,
+    }
+
+    /// Stages of one full sync's batches: everything before the (single)
+    /// base-chain cutover batch is prepare, everything after it cleanup.
+    fn stages_of(batches: &[FakeBatchRecord]) -> Vec<Stage> {
+        let is_cutover = |r: &FakeBatchRecord| {
+            r.transaction
+                .ops
+                .iter()
+                .any(|op| matches!(op, NftOp::FlushChain { chain, .. } if chain == "prerouting"))
+        };
+        let mut seen_cutover = false;
+        batches
+            .iter()
+            .map(|r| {
+                if is_cutover(r) {
+                    seen_cutover = true;
+                    Stage::Cutover
+                } else if seen_cutover {
+                    Stage::Cleanup
+                } else {
+                    Stage::Prepare
+                }
+            })
+            .collect()
+    }
+
+    /// (a) A foreign table replacing ours between `sync_full`'s probe and
+    /// ANY of its prepare / cutover / cleanup batches (right after that
+    /// batch's own pre-commit probe, so its pinned commit races the
+    /// replacement) is refused with `ForeignTable`; nothing is written
+    /// into it and no later batch is sent.
+    #[test]
+    fn full_sync_refuses_a_table_replaced_before_any_stage_batch() {
+        // Baseline: the batch sequence of the second full sync.
+        let t = unique("full");
+        let (b0, mut a0) = setup(&t);
+        let h0 = b0.history().len();
+        a0.sync_full(&state(40, 2)).unwrap();
+        let batches = b0.history().get(h0..).unwrap().to_vec();
+        let stages = stages_of(&batches);
+        assert_eq!(
+            stages.iter().filter(|s| **s == Stage::Cutover).count(),
+            1,
+            "{stages:?}"
+        );
+        for (r, s) in batches.iter().zip(&stages) {
+            if *s == Stage::Cleanup {
+                assert!(
+                    r.transaction.ops.iter().any(|op| matches!(
+                        op,
+                        NftOp::DeleteChain { .. } | NftOp::DeleteSet { .. }
+                    )),
+                    "post-cutover batch is a retirement batch"
+                );
+            }
+        }
+        for s in [Stage::Prepare, Stage::Cutover, Stage::Cleanup] {
+            assert!(
+                stages.contains(&s),
+                "baseline lacks a {s:?} batch: {stages:?}"
+            );
+        }
+        assert!(
+            stages.iter().filter(|s| **s == Stage::Prepare).count() > 1,
+            "multi-batch prepare expected: {stages:?}"
+        );
+
+        // Replacement right after the sync's own plan probe (probe #1).
+        {
+            let (b, mut a) = setup(&t);
+            let h = b.history().len();
+            b.reseed_table_after_next_probe(&t, Some(foreign()));
+            let err = a.sync_full(&state(40, 2)).unwrap_err();
+            assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{err}");
+            assert_eq!(b.history().len(), h, "no batch after the plan probe");
+            assert_foreign_untouched(&b, &t, "after plan probe");
+        }
+
+        // Replacement racing batch `j` (right after its probe, #j + 2).
+        for (j, stage) in stages.iter().enumerate() {
+            let what = format!("batch {j} ({stage:?})");
+            let (b, mut a) = setup(&t);
+            let h = b.history().len();
+            b.reseed_table_after_probes(j + 2, &t, Some(foreign()));
+            let err = a.sync_full(&state(40, 2)).unwrap_err();
+            assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{what}: {err}");
+            assert_eq!(
+                b.pinned_genid_conflicts(),
+                1,
+                "{what}: pinned commit rejected"
+            );
+            assert_eq!(
+                b.history().len(),
+                h + j,
+                "{what}: only earlier batches committed"
+            );
+            assert_foreign_untouched(&b, &t, &what);
+            assert_eq!(a.table_ownership(), TableOwnershipState::NotOwned, "{what}");
+            assert!(a.needs_full_resync(), "{what}");
+            // The next reconcile keeps refusing it.
+            let err = a.apply_diff(&diff(&state(40, 2), &state(40, 3)), &state(40, 3));
+            assert_eq!(
+                err.unwrap_err().kind(),
+                NftErrorKind::ForeignTable,
+                "{what}"
+            );
+            assert_foreign_untouched(&b, &t, &what);
+        }
+    }
+
+    /// (b) An incremental update against a table replaced by a foreign one
+    /// — between reconciles, or racing the update's own probe — returns
+    /// `ForeignTable` without modifying it; a table merely deleted out of
+    /// band is recovered by a full resync that re-creates it exclusively.
+    #[test]
+    fn incremental_update_refuses_a_replaced_table() {
+        let t = unique("incr");
+        let (s1, s2) = (state(40, 1), state(40, 2));
+        let d = diff(&s1, &s2);
+        assert!(!d.is_empty());
+
+        // Replaced between reconciles.
+        let (b, mut a) = setup(&t);
+        b.seed_foreign_table(NFPROTO_INET, &t, Some(foreign()));
+        let h = b.history().len();
+        let err = a.apply_diff(&d, &s2).unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{err}");
+        assert_eq!(b.history().len(), h, "nothing sent");
+        assert_foreign_untouched(&b, &t, "between reconciles");
+
+        // Replaced right after the update's own probe: the pinned batch is
+        // rejected, the re-probe refuses the replacement.
+        let (b, mut a) = setup(&t);
+        b.reseed_table_after_next_probe(&t, Some(foreign()));
+        let h = b.history().len();
+        let err = a.apply_diff(&d, &s2).unwrap_err();
+        assert_eq!(err.kind(), NftErrorKind::ForeignTable, "{err}");
+        assert_eq!(b.pinned_genid_conflicts(), 1);
+        assert_eq!(b.history().len(), h, "nothing committed");
+        assert_foreign_untouched(&b, &t, "racing the probe");
+
+        // Deleted (not replaced): clean exclusive re-create via full resync.
+        let (b, mut a) = setup(&t);
+        b.simulate_external_delete_table(NFPROTO_INET, &t);
+        let rep = a.apply_diff(&d, &s2).unwrap();
+        assert_eq!(rep.kind, ApplyKind::FullResyncFallback);
+        assert!(a.owns_programmed_table());
+        assert!(b.history().iter().rev().any(|r| {
+            r.transaction
+                .ops
+                .iter()
+                .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
+        }));
     }
 }
