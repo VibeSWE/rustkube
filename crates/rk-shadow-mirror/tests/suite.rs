@@ -7144,3 +7144,535 @@ async fn r8_p1_5_legacy_pvc_access_modes_change_converges_by_replacement() {
     assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
     proxy.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Astra R8 regression tests fixed in R9 (P1-1, P1-2, P1-4, P1-5; P1-3 is
+// white-box tested against real apiservers in `engine_r9_tests.rs` and P1-5's
+// full `validate_pod_update` matrix in `target.rs`)
+// ---------------------------------------------------------------------------
+
+// R9 P1-1 -------------------------------------------------------------------
+
+/// When a uid-pinned CRD `DELETE` returns `409 Conflict` (e.g., optimistic
+/// concurrency retry exhaustion) while the pinned CRD incarnation A STILL
+/// holds the name on target, `teardown_target_crd` must return a retryable
+/// `Err(...)` instead of `Ok(NotDeleted)`: `--once` must NOT succeed with
+/// orphan CRD A left behind, and retrying once the `409` clears must remove A.
+#[tokio::test]
+async fn r9_p1_1_crd_delete_409_while_pinned_uid_present_errors_and_retries() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_ns(&target, "default").await;
+
+    let stuck = simple_crd("r9p11.example.io", "stucks", "stuck", "Stuck");
+    let crd_name = "stucks.r9p11.example.io";
+    let stuck_gvr = GroupVersionResource::new("r9p11.example.io", "v1", "stucks");
+    let crd_a = target
+        .create_json(
+            crd_gvr_t(),
+            None,
+            &with_source_uid(build_crd_json(&stuck), "src-a-gone"),
+        )
+        .await;
+    let _ = wait_crd_established_on(&target, crd_name).await;
+    let _ = create_eventually(
+        &target,
+        stuck_gvr.clone(),
+        Some("default"),
+        &cr_body("r9p11.example.io", "Stuck", "a-inst", &json!({})),
+    )
+    .await;
+
+    // Inject persistent 409 Conflict on CRD DELETE while CRD A still holds the name.
+    tgt_proxy.add_write_fault(
+        Method::DELETE,
+        &format!("{CRD_LIST_PATH}/{crd_name}"),
+        usize::MAX,
+        status_json(
+            409,
+            "Conflict",
+            &format!("optimistic concurrency conflict deleting {crd_name}"),
+        ),
+        None,
+    );
+
+    let err = MirrorEngine::new(
+        ro_source(&proxy.url),
+        target_client(&tgt_proxy.url),
+        fast_cfg(),
+    )
+    .sync_once()
+    .await
+    .expect_err("unconfirmed 409 DELETE while pinned CRD A still exists must error, not succeed");
+    assert!(
+        tgt_proxy.write_fault_hits() >= 1,
+        "the 409 fault on CRD DELETE was hit"
+    );
+    assert!(
+        err.message().contains("still present"),
+        "expected retryable teardown error, got: {err}"
+    );
+    let still = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("CRD A still present while DELETE returns 409");
+    assert_eq!(uid_of(&still), uid_of(&crd_a));
+
+    // Once the transient 409 clears, retrying `--once` tears down A cleanly.
+    tgt_proxy.clear_write_faults();
+    let _ = MirrorEngine::new(
+        ro_source(&proxy.url),
+        target_client(&tgt_proxy.url),
+        fast_cfg(),
+    )
+    .sync_once()
+    .await
+    .expect("retry after 409 clears succeeds");
+    assert!(
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none(),
+        "orphan CRD A removed on retry"
+    );
+    assert!(
+        try_get(&target, stuck_gvr, Some("default"), "a-inst")
+            .await
+            .is_none()
+    );
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&tgt_proxy.url),
+        "after 409 CRD delete recovery",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R9 P1-2 -------------------------------------------------------------------
+
+/// `--once` deferred CRD repair after a source `404`:
+/// 1. `repair_crd_once` observes target CRD A (`GET` #1) and rechecks source (`404`);
+/// 2. target CRD A vanishes before `teardown_target_crd`'s `resolve_crd_pin`
+///    (`GET` #2 -> `PinState::Missing`), entering `forget_missing_crd`;
+/// 3. live replacement source CRD B (and instance `b-inst`) appears before
+///    `forget_missing_crd`'s fresh source `GET`;
+/// 4. `forget_missing_crd` propagates the observed source `Value` back into
+///    `repair_crd_once`, so `--once` mirrors B and `b-inst` instead of
+///    discarding B and exiting successfully.
+#[tokio::test]
+async fn r9_p1_2_forget_missing_crd_live_source_replacement_mirrors_in_once() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let repls = simple_crd("r9p12.example.io", "repls", "repl", "Repl");
+    let crd_name = "repls.r9p12.example.io";
+    let repl_gvr = GroupVersionResource::new("r9p12.example.io", "v1", "repls");
+    let crd_path = format!("{CRD_LIST_PATH}/{crd_name}");
+    let (crd_body, once) =
+        once_with_deferred_crd_repair(&source, &target, &proxy, &tgt_proxy, &repls, "p12-own")
+            .await;
+    let tgt_a = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD A");
+
+    // Delete source CRD A so the deferred repair starts with a source `404`.
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+
+    // Hook 1: right after `repair_crd_once` observes target CRD A (target GET #1),
+    // finalize target CRD A so `resolve_crd_pin` (target GET #2) sees `PinState::Missing`.
+    let tgt_admin = target.admin.clone();
+    let hook1: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            let _deleted = tgt_admin
+                .delete(
+                    &RequestContext::default(),
+                    &ObjectRef::cluster(crd_gvr_t(), crd_name),
+                    &DeleteOptions::default(),
+                )
+                .await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while admin_get(&tgt_admin, crd_gvr_t(), None, crd_name)
+                .await
+                .is_some()
+            {
+                assert!(Instant::now() < deadline, "target CRD A never vanished");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+    });
+    tgt_proxy.after_next(Method::GET, &crd_path, hook1);
+
+    // Hook 2: right after `resolve_crd_pin` gets `404` (`PinState::Missing`,
+    // target GET #2), create live replacement source CRD B + `b-inst` BEFORE
+    // `forget_missing_crd`'s fresh source GET runs.
+    let src_admin = source.admin.clone();
+    let src_b_uid = Arc::new(Mutex::new(None::<String>));
+    let src_b_uid_w = Arc::clone(&src_b_uid);
+    let crd_b_body = crd_body.clone();
+    let repl_gvr_h = repl_gvr.clone();
+    let hook2: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            let created = admin_create_eventually(&src_admin, crd_gvr_t(), None, &crd_b_body).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if admin_get(&src_admin, crd_gvr_t(), None, crd_name)
+                    .await
+                    .is_some_and(|c| crd_established(&c))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "source CRD B never established");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let _ = admin_create_eventually(
+                &src_admin,
+                repl_gvr_h,
+                Some("default"),
+                &cr_body("r9p12.example.io", "Repl", "b-inst", &json!({})),
+            )
+            .await;
+            *lock(&src_b_uid_w) = Some(uid_of(&created));
+        })
+    });
+    tgt_proxy.after_next(Method::GET, &crd_path, hook2);
+
+    assert_eq!(
+        tgt_proxy.pre_delay_done(),
+        0,
+        "hooks armed before deferred CRD repair ran"
+    );
+
+    let _ = once
+        .await
+        .expect("join --once")
+        .expect("--once mirrors replacement CRD B observed by forget_missing_crd");
+    assert_eq!(
+        tgt_proxy.hooks_fired(),
+        2,
+        "both target GET hooks fired (observed -> Missing -> source B)"
+    );
+    let src_b_uid = lock(&src_b_uid).clone().expect("source CRD B created");
+    let tgt_b = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("replacement CRD B must be mirrored on target, never discarded");
+    assert_ne!(uid_of(&tgt_b), uid_of(&tgt_a), "new target incarnation B");
+    assert_eq!(
+        source_uid_tag(&tgt_b).as_deref(),
+        Some(src_b_uid.as_str()),
+        "target CRD mirrors replacement source CRD B"
+    );
+    assert!(
+        try_get(&target, repl_gvr.clone(), Some("default"), "b-inst")
+            .await
+            .is_some(),
+        "replacement CRD B's instance b-inst must be mirrored before --once exits"
+    );
+    assert!(
+        try_get(&target, repl_gvr, Some("default"), "a-inst")
+            .await
+            .is_none(),
+        "old instance a-inst is gone"
+    );
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&tgt_proxy.url),
+        "after forget_missing_crd observed replacement source CRD B",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R9 P1-4 -------------------------------------------------------------------
+
+/// Against a real `rk-apiserver`: when a target Pod differs in an immutable
+/// field (legacy `422` path OR stale-incarnation replacement path) AND the
+/// desired Pod carries non-empty `spec.ephemeralContainers`, the mirror must
+/// NOT delete the existing target Pod (since Pod CREATE rejects
+/// `spec.ephemeralContainers`): the existing Pod is preserved intact and the
+/// apply reports `MirrorErrorKind::Incomplete`.
+#[tokio::test]
+async fn r9_p1_4_ephemeral_containers_pod_preserves_existing_target_pod() {
+    let target = TestCluster::start().await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&target, "default").await;
+    let pod_gvr = GroupVersionResource::core_v1("pods");
+    let pod_res = rk_shadow_mirror::DiscoveredResource {
+        gvr: pod_gvr.clone(),
+        kind: "Pod".to_owned(),
+        namespaced: true,
+        has_status: true,
+        has_finalize: false,
+    };
+    let tgt = target_client(&tgt_proxy.url);
+    let metrics = Arc::new(rk_shadow_mirror::MirrorMetrics::default());
+
+    let pod_body = |name: &str, restart_policy: &str, containers: Value| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {
+                "restartPolicy": restart_policy,
+                "containers": containers,
+            }
+        })
+    };
+
+    // Case 1: legacy (unannotated) target Pod hitting immutable-field 422 on UPDATE.
+    let legacy = target
+        .create_json(
+            pod_gvr.clone(),
+            Some("default"),
+            &pod_body(
+                "eph-legacy",
+                "Always",
+                json!([{"name": "c1", "image": "busybox:1.36"}]),
+            ),
+        )
+        .await;
+    assert_eq!(source_uid_tag(&legacy), None, "legacy target Pod");
+
+    // Verify directly that real rk-apiserver rejects the update as an
+    // immutable-field 422 (so without the R9 P1-4 guard, apply_object would
+    // delete `eph-legacy` and then fail CREATE on `spec.ephemeralContainers`).
+    let mut probe_update = legacy.clone();
+    set_nested(&mut probe_update, "spec", "restartPolicy", json!("Never"));
+    set_nested(
+        &mut probe_update,
+        "spec",
+        "ephemeralContainers",
+        json!([{"name": "dbg", "image": "busybox:1.36"}]),
+    );
+    let probe_err = target
+        .admin
+        .update(
+            &RequestContext::default(),
+            &obj_ref(pod_gvr.clone(), Some("default"), "eph-legacy"),
+            EncodedBody::new(
+                ContentFormat::Json,
+                serde_json::to_vec(&probe_update).expect("enc"),
+            ),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect_err("real rk-apiserver rejects immutable Pod update");
+    assert!(probe_err.is_invalid(), "{probe_err}");
+    assert!(
+        rk_shadow_mirror::is_immutable_field_rejection(&probe_err),
+        "real Pod 422 is classified as immutable: {probe_err}"
+    );
+
+    let mut desired_legacy = with_source_uid(
+        pod_body(
+            "eph-legacy",
+            "Never",
+            json!([{"name": "c1", "image": "busybox:1.36"}]),
+        ),
+        "src-eph-1",
+    );
+    set_nested(
+        &mut desired_legacy,
+        "spec",
+        "ephemeralContainers",
+        json!([{"name": "dbg", "image": "busybox:1.36"}]),
+    );
+
+    let err = tgt
+        .apply_object(&pod_res, &desired_legacy, true, &metrics)
+        .await
+        .expect_err("desired Pod with ephemeralContainers must not delete legacy target Pod");
+    assert_eq!(
+        err.kind(),
+        rk_shadow_mirror::MirrorErrorKind::Incomplete,
+        "{err}"
+    );
+    assert!(
+        target_deletes(&tgt_proxy, "/pods/eph-legacy").is_empty(),
+        "must never DELETE existing Pod: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+    let preserved = target
+        .get_json(pod_gvr.clone(), Some("default"), "eph-legacy")
+        .await
+        .expect("legacy target Pod must still exist intact");
+    assert_eq!(uid_of(&preserved), uid_of(&legacy));
+    assert_eq!(
+        preserved.pointer("/metadata/resourceVersion"),
+        legacy.pointer("/metadata/resourceVersion")
+    );
+
+    // Case 2: tracked (annotated) target Pod whose source UID changed (`needs_replacement`).
+    let tracked = target
+        .create_json(
+            pod_gvr.clone(),
+            Some("default"),
+            &with_source_uid(
+                pod_body(
+                    "eph-tracked",
+                    "Always",
+                    json!([{"name": "c1", "image": "busybox:1.36"}]),
+                ),
+                "src-old",
+            ),
+        )
+        .await;
+    let mut desired_tracked = with_source_uid(
+        pod_body(
+            "eph-tracked",
+            "Always",
+            json!([{"name": "c1", "image": "busybox:1.36"}]),
+        ),
+        "src-new",
+    );
+    set_nested(
+        &mut desired_tracked,
+        "spec",
+        "ephemeralContainers",
+        json!([{"name": "dbg", "image": "busybox:1.36"}]),
+    );
+    let err2 = tgt
+        .apply_object(&pod_res, &desired_tracked, true, &metrics)
+        .await
+        .expect_err("tracked replacement with ephemeralContainers must preserve target Pod");
+    assert_eq!(
+        err2.kind(),
+        rk_shadow_mirror::MirrorErrorKind::Incomplete,
+        "{err2}"
+    );
+    assert!(
+        target_deletes(&tgt_proxy, "/pods/eph-tracked").is_empty(),
+        "must never DELETE tracked Pod: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+    let preserved2 = target
+        .get_json(pod_gvr, Some("default"), "eph-tracked")
+        .await
+        .expect("tracked target Pod must still exist intact");
+    assert_eq!(uid_of(&preserved2), uid_of(&tracked));
+    tgt_proxy.shutdown().await;
+}
+
+// R9 P1-5 -------------------------------------------------------------------
+
+/// Against a real `rk-apiserver`: a legacy (unannotated) target Pod with 1
+/// container differs from a source Pod with 2 containers. The real server
+/// rejects the update with `"pod updates may not add or remove containers"`,
+/// which is classified in `IMMUTABLE_FIELD_DIAGNOSTICS`, so `--once` converges
+/// cleanly by delete + recreate instead of looping on `422`.
+#[tokio::test]
+async fn r9_p1_5_legacy_pod_container_count_change_converges_by_replacement() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let _ = create_ns(&target, "default").await;
+    let pod_gvr = GroupVersionResource::core_v1("pods");
+    let pod_with = |containers: Value| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"containers": containers}
+        })
+    };
+
+    let src_pod = source
+        .create_json(
+            pod_gvr.clone(),
+            Some("default"),
+            &pod_with(json!([
+                {"name": "c1", "image": "busybox:1.36"},
+                {"name": "c2", "image": "busybox:1.36"},
+            ])),
+        )
+        .await;
+    let legacy = target
+        .create_json(
+            pod_gvr.clone(),
+            Some("default"),
+            &pod_with(json!([{"name": "c1", "image": "busybox:1.36"}])),
+        )
+        .await;
+    assert_eq!(source_uid_tag(&legacy), None, "legacy target Pod");
+
+    // Verify directly that real rk-apiserver rejects 1 -> 2 containers with
+    // `"pod updates may not add or remove containers"` and it is classified.
+    let mut grown = legacy.clone();
+    set_nested(
+        &mut grown,
+        "spec",
+        "containers",
+        json!([
+            {"name": "c1", "image": "busybox:1.36"},
+            {"name": "c2", "image": "busybox:1.36"},
+        ]),
+    );
+    let err = target
+        .admin
+        .update(
+            &RequestContext::default(),
+            &obj_ref(pod_gvr.clone(), Some("default"), "web"),
+            EncodedBody::new(
+                ContentFormat::Json,
+                serde_json::to_vec(&grown).expect("enc"),
+            ),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect_err("Pod updates may not add containers");
+    assert!(err.is_invalid(), "{err}");
+    assert!(
+        err.to_string()
+            .contains("pod updates may not add or remove containers"),
+        "expected container-count diagnostic, got: {err}"
+    );
+    assert!(
+        rk_shadow_mirror::is_immutable_field_rejection(&err),
+        "container-count 422 must be classified as immutable: {err}"
+    );
+
+    let _ = MirrorEngine::new(
+        ro_source(&proxy.url),
+        target_client(&target.url),
+        fast_cfg(),
+    )
+    .sync_once()
+    .await
+    .expect("--once converges legacy 1-container Pod to 2-container source Pod");
+
+    let now = target
+        .get_json(pod_gvr, Some("default"), "web")
+        .await
+        .expect("target Pod web");
+    assert_ne!(
+        uid_of(&now),
+        uid_of(&legacy),
+        "legacy Pod replaced (delete + recreate)"
+    );
+    let names: Vec<&str> = now
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .expect("containers array")
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names, vec!["c1", "c2"]);
+    assert_eq!(source_uid_tag(&now), Some(uid_of(&src_pod)));
+    assert_verify_equal(
+        &ro_source(&proxy.url),
+        &target_client(&target.url),
+        "after legacy Pod container-count replacement",
+    )
+    .await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+}

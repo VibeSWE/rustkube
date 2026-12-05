@@ -330,10 +330,12 @@ async fn r6_p1_3_missing_teardown_joins_watcher_before_eviction() {
     for with_source_replacement in [false, true] {
         let source = Cluster::start().await;
         let target = Cluster::start().await;
-        if with_source_replacement {
+        let src_replacement = if with_source_replacement {
             let _ = create(&source.admin, crd_gvr(), None, &widget_crd(None)).await;
-            let _ = wait_established(&source.admin, CRD_NAME).await;
-        }
+            Some(wait_established(&source.admin, CRD_NAME).await)
+        } else {
+            None
+        };
         let (ctx, _root) = test_ctx(&source, &target);
         let widgets = widget_res();
         let gr = group_resource(&widgets);
@@ -362,8 +364,14 @@ async fn r6_p1_3_missing_teardown_joins_watcher_before_eviction() {
         )
         .await
         .expect("missing teardown");
-        assert_eq!(torn, TornDown::NotDeleted);
         let label = format!("source replacement: {with_source_replacement}");
+        match (&src_replacement, &torn) {
+            (Some(src), TornDown::SourcePresent(observed)) => {
+                assert_eq!(object_uid(observed), object_uid(src), "{label}");
+            }
+            (None, TornDown::NotDeleted) => {}
+            _ => panic!("{label}: unexpected outcome {torn:?}"),
+        }
         assert!(
             ctx.watchers.current(&gr).is_none(),
             "{label}: the collection watcher must be stopped"

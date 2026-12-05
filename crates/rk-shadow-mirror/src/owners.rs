@@ -229,6 +229,13 @@ impl OwnerTracker {
         self.state().kinds.remove(&key);
     }
 
+    /// Removes any mirrored kind served by `(group, resource)` `gr` (R9 P1-3).
+    pub fn remove_collection_kind(&self, gr: &GroupResource) {
+        self.state()
+            .kinds
+            .retain(|_, res| res.gvr.group != gr.0 || res.gvr.resource != gr.1);
+    }
+
     /// Resource serving `(group, kind)`, if mirrored.
     #[must_use]
     pub fn lookup_kind(&self, group: &str, kind: &str) -> Option<DiscoveredResource> {
