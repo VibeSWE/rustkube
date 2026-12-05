@@ -198,6 +198,7 @@ run_step "kubectl-port-forward-proxy syntax check" env PYTHONPYCACHEPREFIX="$py_
 run_step "kubectl-port-forward-proxy run.sh syntax check" bash -n tools/kubectl-port-forward-proxy/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
+run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release

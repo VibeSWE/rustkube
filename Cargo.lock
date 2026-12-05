@@ -2229,6 +2229,7 @@ dependencies = [
  "rk-api-scheduling",
  "rk-api-storage",
  "rk-api-storagemigration",
+ "serde_json",
 ]
 
 [[package]]

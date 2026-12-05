@@ -19,6 +19,7 @@ rk-api-rbac = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+serde_json = { workspace = true }
 # All remaining built-in Kubernetes v1.37.3 API group crates (dev-only;
 # `dep-lint` ignores dev-dependencies) for full-corpus JSON + Protobuf
 # round-trip, `Message::GVK`, and K3s/v1.37 discovery verification.
