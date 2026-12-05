@@ -1181,6 +1181,8 @@ struct RtState {
     /// `spawn_blocking` job, and outlives a dropped caller future.
     remove_sandbox_delay: BTreeMap<String, Duration>,
     unhealthy: bool,
+    /// `list_sandboxes` never answers (see [`FakeRuntime::set_wedged`]).
+    wedged: bool,
     events: Option<mpsc::Sender<RuntimeEvent>>,
     /// Pods with a leaked container rootfs (no sandbox record).
     leaked: BTreeSet<String>,
@@ -1307,6 +1309,7 @@ impl FakeRuntime {
                     fail_remove_sandbox: 0,
                     remove_sandbox_delay: BTreeMap::new(),
                     unhealthy: false,
+                    wedged: false,
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
@@ -1425,6 +1428,12 @@ impl FakeRuntime {
     /// `false` makes `list_sandboxes` fail (runtime health check).
     pub fn set_healthy(&self, healthy: bool) {
         lock(&self.inner.state).unhealthy = !healthy;
+    }
+
+    /// `true` makes `list_sandboxes` hang forever (a WEDGED runtime: alive,
+    /// but its API never answers).
+    pub fn set_wedged(&self, wedged: bool) {
+        lock(&self.inner.state).wedged = wedged;
     }
 
     /// Simulates an out-of-band sandbox loss (e.g. runtime restart): the
@@ -1647,23 +1656,31 @@ impl PodRuntime for FakeRuntime {
 
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
         let st = lock(&self.inner.state);
-        if st.unhealthy {
-            drop(st);
-            return ready(Err(rt_err("runtime is down")));
-        }
-        let out = st
-            .sandboxes
-            .values()
-            .map(|(cfg, ready_, created)| SandboxInfo {
-                pod_uid: cfg.pod_uid.clone(),
-                name: cfg.name.clone(),
-                namespace: cfg.namespace.clone(),
-                ready: *ready_,
-                created_ns: *created,
-            })
-            .collect();
+        let out = if st.wedged {
+            None
+        } else if st.unhealthy {
+            Some(Err(rt_err("runtime is down")))
+        } else {
+            Some(Ok(st
+                .sandboxes
+                .values()
+                .map(|(cfg, ready_, created)| SandboxInfo {
+                    pod_uid: cfg.pod_uid.clone(),
+                    name: cfg.name.clone(),
+                    namespace: cfg.namespace.clone(),
+                    ready: *ready_,
+                    created_ns: *created,
+                })
+                .collect()))
+        };
         drop(st);
-        ready(Ok(out))
+        async move {
+            match out {
+                Some(r) => r,
+                // Wedged: never answers.
+                None => core::future::pending().await,
+            }
+        }
     }
 
     fn create_container(&self, cfg: &ContainerConfig) -> impl Future<Output = Result<()>> + Send {
@@ -1877,6 +1894,73 @@ impl PodRuntime for FakeRuntime {
             pod_uids: self.leaked_rootfs(),
             unreadable_markers,
         }))
+    }
+
+    /// The on-host inventory of a dead runtime: every sandbox still held.
+    fn list_offline_pod_uids(&self) -> impl Future<Output = Result<Vec<String>>> + Send {
+        ready(Ok(self.sandbox_uids()))
+    }
+
+    /// Kills the pod's running containers without the runtime (like a
+    /// `cgroup.kill` of its pod cgroup).
+    fn kill_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        drop(hold);
+        let running: Vec<String> = {
+            let mut st = lock(&self.inner.state);
+            RtInner::op(&mut st, format!("kill_pod_offline {pod_uid}"));
+            st.containers
+                .values()
+                .filter(|c| c.info.pod_uid == pod_uid && c.info.is_running())
+                .map(|c| c.info.id.clone())
+                .collect()
+        };
+        for id in running {
+            self.inner.exit(&id, 137, 9);
+        }
+        ready(Ok(()))
+    }
+
+    /// Releases the pod's sandbox state (netns pins, rootfs, pod cgroup)
+    /// without the runtime.
+    fn release_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        drop(hold);
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("release_pod_offline {pod_uid}"));
+        if st
+            .containers
+            .values()
+            .any(|c| c.info.pod_uid == pod_uid && c.info.is_running())
+        {
+            drop(st);
+            return ready(Err(rt_err(format!(
+                "pod {pod_uid} still has running processes"
+            ))));
+        }
+        st.sandboxes.remove(pod_uid);
+        st.leaked.remove(pod_uid);
+        let ids: Vec<String> = st
+            .containers
+            .values()
+            .filter(|c| c.info.pod_uid == pod_uid)
+            .map(|c| c.info.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut c) = st.containers.remove(&id) {
+                if let Some(t) = c.exit_task.take() {
+                    t.abort();
+                }
+            }
+        }
+        drop(st);
+        ready(Ok(()))
     }
 
     /// Each call replaces the previous subscriber (a restarted kubelet re-subscribes).

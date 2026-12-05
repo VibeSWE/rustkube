@@ -216,10 +216,11 @@ impl RtConfig {
         Ok(())
     }
 
-    /// API socket path.
+    /// API socket path (always `<run_dir>/`[`SOCKET_NAME`]: it is bound
+    /// through the pinned run-dir fd, see [`run`]).
     #[must_use]
     pub fn socket_path(&self) -> PathBuf {
-        self.run_dir.join("rt.sock")
+        self.run_dir.join(SOCKET_NAME)
     }
 }
 
@@ -268,6 +269,45 @@ pub struct Rt {
     pub(crate) reexec: bool,
 }
 
+/// Name of the API socket inside the run dir.
+pub const SOCKET_NAME: &str = "rt.sock";
+/// Name of the journal directory inside the run dir.
+pub const JOURNAL_DIR: &str = "journal";
+/// Sandbox ns-pin parent directory inside the run dir (see [`crate::ids::sandbox_dir`]).
+pub const SANDBOXES_DIR: &str = "sandboxes";
+
+/// Pins the run dir ([`crate::journal::prepare_private_dir`]: created `0700`
+/// when missing, else it must already be OUR private `0700` directory — an
+/// existing one is never chmod-ed) and opens the journal STRICTLY through
+/// that pinned fd: `journal/` is created / validated with
+/// [`crate::journal::prepare_private_dir_at`] relative to it and opened,
+/// repaired and compacted with [`Journal::open_at`] — the run dir's pathname
+/// is never walked again. The returned run-dir fd is kept for the socket
+/// bind ([`Rt::bind_api`]).
+///
+/// # Errors
+/// A refused run dir / journal dir, or the journal open failure.
+fn open_run_dir(
+    run_dir: &Path,
+    limits: JournalLimits,
+) -> io::Result<(OwnedFd, Journal, crate::journal::LoadReport)> {
+    open_run_dir_with(run_dir, limits, &mut || {})
+}
+
+/// [`open_run_dir`] with a hook run right after the run dir was pinned
+/// (tests replace the directory at its path there).
+fn open_run_dir_with(
+    run_dir: &Path,
+    limits: JournalLimits,
+    after_pin: &mut dyn FnMut(),
+) -> io::Result<(OwnedFd, Journal, crate::journal::LoadReport)> {
+    let run_dir_fd = crate::journal::prepare_private_dir(run_dir)?;
+    after_pin();
+    let journal_dir_fd = crate::journal::prepare_private_dir_at(&run_dir_fd, JOURNAL_DIR)?;
+    let (journal, report) = Journal::open_at(journal_dir_fd, limits)?;
+    Ok((run_dir_fd, journal, report))
+}
+
 /// Runs rt until the anchor connection closes.
 ///
 /// # Errors
@@ -281,8 +321,13 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
         cfg.generation,
         cfg.isolation.as_arg()
     );
+    // The run dir first: created 0700 when missing, else it must already be
+    // OUR private 0700 directory — an existing one is never chmod-ed (and
+    // nothing, not even `journal/`, is created inside a refused one). Its
+    // pinned fd lives until `run` returns: the journal and the API socket
+    // are reached through it only.
+    let (run_dir_fd, journal, report) = open_run_dir(&cfg.run_dir, cfg.journal)?;
     let support = probe_support(cfg.force_fallback)?;
-    let (journal, report) = Journal::open(&cfg.run_dir.join("journal"), cfg.journal)?;
     emit!(
         "RK rt journal_loaded records={} events={} truncated_bytes={} head_seq={} sandboxes={} containers={}",
         report.records,
@@ -301,8 +346,8 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
             rt.cfg.cgroup_parent.display()
         );
     }
-    rt.recover()?;
-    rt.bind_api()?;
+    rt.recover(run_dir_fd.as_fd())?;
+    rt.bind_api(&run_dir_fd)?;
     emit!(
         "RK rt ready gen={} pid={pid} containers={} head_seq={} socket={} took_ms={}",
         rt.cfg.generation,
@@ -481,8 +526,12 @@ impl Rt {
         }
     }
 
+    /// Startup recovery. Every run-dir entry it touches (`sandboxes/`) is
+    /// reached through the PINNED `run_dir_fd` (see [`open_run_dir`]), never
+    /// by re-walking `cfg.run_dir`: a replacement put at that path after the
+    /// pin is never swept.
     #[allow(clippy::too_many_lines)]
-    fn recover(&mut self) -> io::Result<()> {
+    fn recover(&mut self, run_dir_fd: BorrowedFd<'_>) -> io::Result<()> {
         let t0 = Instant::now();
         self.anchor_send_sync(&Msg::bare(Op::Hello), &[], ANCHOR_TIMEOUT)?;
         let mut entries = Vec::new();
@@ -587,7 +636,7 @@ impl Rt {
             );
             self.append(EventKind::ContainerExited { id: *id, exit })?;
         }
-        let orphan_sandboxes = self.sweep_orphan_sandboxes();
+        let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
         // Crash-window exits resolve now (bounded by the pending deadline).
         let pending: Vec<usize> = (0..self.slots.len()).collect();
@@ -619,21 +668,40 @@ impl Rt {
     /// Removes `<run_dir>/sandboxes/<pod>` directories (unpinning their namespaces)
     /// and pod cgroups that the journal does not know: leftovers of a crash inside
     /// `CreateSandbox` between pinning and journaling. Returns how many were swept.
-    fn sweep_orphan_sandboxes(&mut self) -> u32 {
-        let dir = self.cfg.run_dir.join("sandboxes");
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+    ///
+    /// Strictly fd-relative to the PINNED run dir: `sandboxes/` is opened with
+    /// `openat(run_dir_fd, O_DIRECTORY | O_NOFOLLOW)` (`ENOENT`: nothing to
+    /// sweep), each orphan with `openat(sandboxes_fd, <pod>, ..)`, its pins are
+    /// detached through that pod fd ([`crate::launch::unpin_sandbox_at`]) and
+    /// it is removed with `unlinkat(sandboxes_fd, <pod>, AT_REMOVEDIR)` —
+    /// `cfg.run_dir` is never walked again.
+    fn sweep_orphan_sandboxes(&mut self, run_dir_fd: BorrowedFd<'_>) -> u32 {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sandboxes = match rustix::fs::openat(run_dir_fd, SANDBOXES_DIR, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return 0,
+            Err(e) => {
+                emit!("RK rt orphan_sandbox_sweep_skipped error=\"{e}\"");
+                return 0;
+            }
+        };
+        let Ok(rd) = rustix::fs::Dir::read_from(&sandboxes) else {
             return 0;
         };
+        let orphans: Vec<PodUid> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().ok().and_then(PodUid::new))
+            .filter(|pod| !self.journal.state().sandboxes.contains_key(pod))
+            .collect();
         let mut n = 0;
-        for e in rd.flatten() {
-            let Some(pod) = e.file_name().to_str().and_then(PodUid::new) else {
-                continue;
+        for pod in orphans {
+            let unpinned = match rustix::fs::openat(&sandboxes, pod.as_str(), flags, Mode::empty())
+            {
+                Ok(pod_fd) => crate::launch::unpin_sandbox_at(pod_fd.as_fd()),
+                Err(_) => continue,
             };
-            if self.journal.state().sandboxes.contains_key(&pod) {
-                continue;
-            }
-            let unpinned = crate::launch::unpin_sandbox(&e.path());
-            let _ = std::fs::remove_dir(e.path());
+            let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
             if self.cfg.isolation == Isolation::Full {
                 if let Ok(cg) = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod) {
                     self.remove_pod_cgroup(pod.clone(), cg);
@@ -856,9 +924,17 @@ impl Rt {
         }
     }
 
-    fn bind_api(&mut self) -> io::Result<()> {
-        crate::journal::prepare_private_dir(&self.cfg.run_dir)?;
-        let l = transport::listen(&self.cfg.socket_path())?;
+    /// Binds the API socket `<run_dir>/`[`SOCKET_NAME`] through the run
+    /// dir's PINNED, validated fd (see [`open_run_dir`]): lock, stale probe,
+    /// unlink, bind and chmod all happen relative to `run_dir_fd`
+    /// ([`transport::listen_at`]) — a directory renamed / replaced at the
+    /// run dir's path is never touched.
+    fn bind_api(&mut self, run_dir_fd: &OwnedFd) -> io::Result<()> {
+        let l = transport::listen_at(
+            run_dir_fd,
+            std::ffi::OsStr::new(SOCKET_NAME),
+            &self.cfg.socket_path(),
+        )?;
         epoll::add(
             &self.epoll,
             &l,
@@ -1302,5 +1378,182 @@ mod tests {
         assert_eq!(c.socket_path(), PathBuf::from("/run/rk/rt.sock"));
         assert!(RtConfig::parse(vec!["--anchor".into(), "a".into()], 1).is_err());
         assert!(RtConfig::parse(vec!["--bogus".into(), "x".into()], 1).is_err());
+    }
+
+    /// R3 P1-1: an EXISTING `--run-dir` that is not a private `0700`
+    /// directory (here `0755`) is refused at startup without changing its
+    /// mode, and nothing is created inside it.
+    #[test]
+    fn run_refuses_an_existing_0755_run_dir_without_chmod() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("rk-rt-run-0755-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = RtConfig::parse(
+            ["--anchor", "rk-test-none", "--run-dir"]
+                .into_iter()
+                .map(OsString::from)
+                .chain([dir.clone().into_os_string()])
+                .collect(),
+            1,
+        )
+        .unwrap();
+        let e = run(cfg).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("0755"), "{e}");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            0o755,
+            "an existing run dir is never chmod-ed"
+        );
+        assert!(!dir.join("journal").exists(), "nothing created inside");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R5 P1-5 / P1-6: startup reaches `journal/` (created, opened and
+    /// repaired) AND binds the API socket strictly through the PINNED run-dir
+    /// fd. The run dir is renamed away right after it was pinned and a
+    /// private replacement — holding a stale socket at `rt.sock` — is put
+    /// at its path: the journal and the live socket land inside the ORIGINAL
+    /// (pinned) directory, and the replacement is never touched.
+    #[test]
+    fn startup_journal_and_socket_stay_inside_the_pinned_run_dir() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+        let base = std::env::temp_dir().join(format!(
+            "rk-rt-pinned-run-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let run = base.join("run");
+        let original = base.join("run-original");
+        let mut stale_ino = None;
+        let (run_fd, journal, _) = open_run_dir_with(&run, JournalLimits::default(), &mut || {
+            std::fs::rename(&run, &original).unwrap();
+            std::fs::create_dir(&run).unwrap();
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let stale = transport::seqpacket(false).unwrap();
+            let sock = run.join(SOCKET_NAME);
+            rustix::net::bind(&stale, &SocketAddrUnix::new(sock.as_path()).unwrap()).unwrap();
+            drop(stale);
+            stale_ino = Some(std::fs::symlink_metadata(&sock).unwrap().ino());
+        })
+        .unwrap();
+        let stale_ino = stale_ino.expect("the run dir was replaced right after pinning");
+        assert!(
+            original
+                .join(JOURNAL_DIR)
+                .join(crate::journal::JOURNAL_FILE)
+                .is_file(),
+            "the journal lives in the pinned run dir"
+        );
+        assert!(
+            !run.join(JOURNAL_DIR).exists(),
+            "nothing is created in the replacement"
+        );
+        drop(journal);
+
+        let (mut rt, _peer, tdir) = testkit::rt("pinned-bind");
+        rt.cfg.run_dir = run.clone();
+        rt.bind_api(&run_fd).unwrap();
+        let ours = original.join(SOCKET_NAME);
+        assert!(
+            std::fs::symlink_metadata(&ours)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the API socket is bound inside the pinned run dir"
+        );
+        drop(transport::connect_timeout(&ours, Duration::from_secs(1)).unwrap());
+        assert_eq!(
+            std::fs::symlink_metadata(run.join(SOCKET_NAME))
+                .unwrap()
+                .ino(),
+            stale_ino,
+            "the replacement's stale socket is never unlinked or rebound"
+        );
+        assert!(
+            transport::connect_timeout(&run.join(SOCKET_NAME), Duration::from_secs(1)).is_err()
+        );
+        for bad in ["../x", "a/b", "", "."] {
+            assert_eq!(
+                crate::journal::prepare_private_dir_at(&run_fd, bad)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&tdir);
+    }
+
+    /// R6 P1-5/P1-6: startup `recover()` sweeps orphan sandboxes strictly
+    /// through the PINNED run-dir fd. The run dir is pinned, then renamed
+    /// aside and a replacement — holding a live-looking sandbox pin entry
+    /// under the SAME pod name as the original's orphan, plus another one —
+    /// is put at `cfg.run_dir`: recovery removes ONLY the original's orphan
+    /// and never touches (or deletes) anything in the replacement.
+    #[test]
+    fn recover_sweeps_orphan_sandboxes_only_inside_the_pinned_run_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!(
+            "rk-rt-pinned-recover-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let run = base.join("run");
+        let original = base.join("run-original");
+        let pin_entry = |root: &Path, pod: &str| {
+            let d = root.join(SANDBOXES_DIR).join(pod);
+            std::fs::create_dir_all(&d).unwrap();
+            for (ns, _) in crate::launch::SANDBOX_NAMESPACES {
+                std::fs::write(d.join(ns), b"").unwrap();
+            }
+            d
+        };
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        pin_entry(&run, "orphan-pod");
+        let run_fd = crate::journal::prepare_private_dir(&run).unwrap();
+        // Replaced after the pin.
+        std::fs::rename(&run, &original).unwrap();
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy_same = pin_entry(&run, "orphan-pod");
+        let decoy_live = pin_entry(&run, "live-pod");
+
+        let (mut rt, peer, tdir) = testkit::rt("pinned-recover");
+        rt.cfg.run_dir = run.clone();
+        // The anchor replays nothing: just `End`.
+        wire::send(&peer, &Msg::bare(Op::End), &[]).unwrap();
+        rt.recover(run_fd.as_fd()).unwrap();
+
+        let orphan_in_original = original.join(SANDBOXES_DIR).join("orphan-pod");
+        assert!(
+            !orphan_in_original.exists(),
+            "the pinned run dir's orphan was swept"
+        );
+        assert!(
+            original.join(SANDBOXES_DIR).is_dir(),
+            "only the orphan goes"
+        );
+        for d in [&decoy_same, &decoy_live] {
+            assert!(d.is_dir(), "replacement entry {} kept", d.display());
+            for (ns, _) in crate::launch::SANDBOX_NAMESPACES {
+                assert!(d.join(ns).is_file(), "replacement pin {ns} untouched");
+            }
+        }
+
+        // No `sandboxes/` at all in the pinned dir: nothing to sweep.
+        std::fs::remove_dir(original.join(SANDBOXES_DIR)).unwrap();
+        assert_eq!(rt.sweep_orphan_sandboxes(run_fd.as_fd()), 0);
+        assert!(decoy_same.is_dir() && decoy_live.is_dir());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&tdir);
     }
 }

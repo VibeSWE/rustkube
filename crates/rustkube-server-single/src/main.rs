@@ -13,9 +13,13 @@
 
 use std::io::{self, Write as _};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rk_informer::ShutdownController;
 use rustkube_server_single::cli::{Command, USAGE, parse_args};
+#[cfg(unix)]
+use rustkube_server_single::managed_rt::{ManagedRuntime, READY_TIMEOUT};
 use rustkube_server_single::{ErrorKind, SingleNodeServer};
 
 fn write_stdout(msg: &str) {
@@ -45,6 +49,228 @@ async fn wait_for_signal(mut sigterm: Option<tokio::signal::unix::Signal>) {
 #[cfg(not(unix))]
 async fn wait_for_signal() {
     let _ignored = tokio::signal::ctrl_c().await;
+}
+
+/// `--spawn-runtime`: spawns the server-owned `rustkube-anchor` + `rustkube-rt`
+/// and waits for OUR rt to serve `rt.sock` (cancellable by SIGINT/SIGTERM).
+/// `Ok(None)` when the runtime is supervised externally.
+#[cfg(unix)]
+async fn start_managed_runtime(
+    cfg: &rustkube_server_single::ServerConfig,
+    shutdown_ctl: &ShutdownController,
+) -> Result<Option<ManagedRuntime>, ExitCode> {
+    let Some(m) = cfg.managed_runtime.as_ref() else {
+        return Ok(None);
+    };
+    let mut rt = ManagedRuntime::spawn(cfg, m).map_err(|e| {
+        write_stderr(&format!("error: start managed runtime: {e}\n"));
+        ExitCode::FAILURE
+    })?;
+    let mut sig = shutdown_ctl.signal();
+    let ready = tokio::select! {
+        () = sig.cancelled() => Err(None),
+        r = rt.wait_ready(READY_TIMEOUT) => r.map_err(Some),
+    };
+    if let Err(e) = ready {
+        let status = stop_managed_runtime(rt).await;
+        match e {
+            Some(e) => write_stderr(&format!(
+                "error: managed runtime not ready: {e} (anchor: {status})\n"
+            )),
+            None => write_stderr("startup cancelled while starting runtime\n"),
+        }
+        return Err(ExitCode::FAILURE);
+    }
+    write_stdout(&format!(
+        "rustkube-server-single runtime ready: rustkube-anchor pid={} rustkube-rt pid={} cgroup={}\n",
+        rt.anchor_pid(),
+        rt.rt_pid()
+            .map_or_else(|| "?".to_owned(), |p| p.to_string()),
+        rt.owned_cgroup().display(),
+    ));
+    Ok(Some(rt))
+}
+
+/// Stops the managed runtime; returns a status line (errors included).
+#[cfg(unix)]
+async fn stop_managed_runtime(rt: ManagedRuntime) -> String {
+    match rt.shutdown().await {
+        Ok(s) => s,
+        Err(e) => {
+            write_stderr(&format!("error: {e}\n"));
+            format!("FAILED: {e}")
+        }
+    }
+}
+
+/// Continuous anchor supervision: if `rustkube-anchor` exits at ANY point
+/// (rest of startup or serving), flags the failure and triggers the
+/// coordinated shutdown (the server then exits non-zero).
+#[cfg(unix)]
+fn supervise_anchor(
+    rt: Option<&ManagedRuntime>,
+    shutdown_ctl: &ShutdownController,
+    failed: &Arc<AtomicBool>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+    let Some(rt) = rt else {
+        return Ok(None);
+    };
+    let watch = rt.exit_watch().map_err(|e| e.to_string())?;
+    let ctl = shutdown_ctl.clone();
+    let failed = Arc::clone(failed);
+    let pid = rt.anchor_pid();
+    Ok(Some(tokio::spawn(async move {
+        watch.exited().await;
+        failed.store(true, Ordering::SeqCst);
+        write_stderr(&format!(
+            "error: rustkube-anchor (pid {pid}) exited unexpectedly; shutting down\n"
+        ));
+        ctl.shutdown();
+    })))
+}
+
+/// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
+/// failure) and returns the process exit code.
+#[allow(clippy::too_many_lines)]
+async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> ExitCode {
+    // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
+    // the startup ShutdownController so early termination cancels startup
+    // cleanly, drains partial components, and closes RaftStore.
+    let shutdown_ctl = ShutdownController::new();
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal_ctl = shutdown_ctl.clone();
+    let signal_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        wait_for_signal(sigterm).await;
+        #[cfg(not(unix))]
+        wait_for_signal().await;
+        signal_ctl.shutdown();
+    });
+
+    // `--spawn-runtime`: bring up the server-owned anchor + rt first.
+    #[cfg(unix)]
+    let mut managed_rt = match start_managed_runtime(&cfg, &shutdown_ctl).await {
+        Ok(rt) => rt,
+        Err(code) => {
+            signal_task.abort();
+            return code;
+        }
+    };
+    // rt's pod cgroups live in the owned subtree: the kubelet can stop a
+    // pod's processes through it if the runtime dies with live pods.
+    // The kubelet gets a PINNED fd of the verified subtree root (the path is
+    // for diagnostics only): offline teardown never re-resolves the path, so
+    // a tree that replaced it there is never killed.
+    #[cfg(unix)]
+    {
+        let pinned = managed_rt.as_ref().map(|rt| {
+            rt.owned_cgroup_fd()
+                .map(|fd| (rt.owned_cgroup().to_path_buf(), fd))
+        });
+        match pinned {
+            None => {}
+            Some(Ok((path, fd))) => {
+                cfg.rt_pod_cgroup_parent = Some(path);
+                cfg.rt_pod_cgroup_root = Some(rustkube_kubelet_rt::PinnedDir::new(fd));
+            }
+            Some(Err(e)) => {
+                signal_task.abort();
+                write_stderr(&format!("error: pin managed runtime cgroup: {e}\n"));
+                if let Some(rt) = managed_rt.take() {
+                    let _status = stop_managed_runtime(rt).await;
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let runtime_failed = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let anchor_watch = match supervise_anchor(managed_rt.as_ref(), &shutdown_ctl, &runtime_failed) {
+        Ok(w) => w,
+        Err(e) => {
+            signal_task.abort();
+            write_stderr(&format!("error: supervise managed runtime: {e}\n"));
+            if let Some(rt) = managed_rt.take() {
+                let _status = stop_managed_runtime(rt).await;
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let handle = match SingleNodeServer::start_with_shutdown(*cfg, shutdown_ctl.signal()).await {
+        Ok(h) => h,
+        Err(e) => {
+            signal_task.abort();
+            #[cfg(unix)]
+            if let Some(w) = anchor_watch {
+                w.abort();
+            }
+            #[cfg(unix)]
+            if let Some(rt) = managed_rt.take() {
+                let _status = stop_managed_runtime(rt).await;
+            }
+            if runtime_failed.load(Ordering::SeqCst) {
+                write_stderr(&format!(
+                    "error: startup aborted: managed runtime died ({e})\n"
+                ));
+            } else if e.kind() == ErrorKind::Cancelled {
+                write_stderr(&format!("startup cancelled: {e}\n"));
+            } else {
+                write_stderr(&format!("error: start single-node server: {e}\n"));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = if handle.is_ready() {
+        "ready"
+    } else {
+        "DEGRADED (corrupt persisted RBAC; /readyz 503 until a system:masters repair)"
+    };
+    write_stdout(&format!(
+        "rustkube-server-single {state} in {}ms: api={} node={} kubeconfig={}\n",
+        handle.boot_duration().as_millis(),
+        handle.server_url(),
+        handle.node_name(),
+        handle.kubeconfig_path().display(),
+    ));
+    let mut run_sig = shutdown_ctl.signal();
+    run_sig.cancelled().await;
+    signal_task.abort();
+    // Stop watching BEFORE the orderly stop (an anchor exit from
+    // here on is ours, not a failure).
+    #[cfg(unix)]
+    if let Some(w) = anchor_watch {
+        w.abort();
+        let _joined = w.await;
+    }
+    // With an owned runtime, the server's shutdown also tears
+    // every pod sandbox down (CNI DEL, netns, overlay) while rt
+    // and CNI are still up; Pod objects stay in the API.
+    let res = handle.shutdown().await;
+    let mut failed = runtime_failed.load(Ordering::SeqCst);
+    #[cfg(unix)]
+    if let Some(rt) = managed_rt.take() {
+        match rt.shutdown().await {
+            Ok(status) => write_stdout(&format!(
+                "rustkube-server-single runtime stopped: rustkube-anchor {status}\n"
+            )),
+            Err(e) => {
+                write_stderr(&format!("error: stop managed runtime: {e}\n"));
+                failed = true;
+            }
+        }
+    }
+    if let Err(e) = res {
+        write_stderr(&format!("error: shutdown failed: {e}\n"));
+        return ExitCode::FAILURE;
+    }
+    if failed {
+        write_stderr("rustkube-server-single stopped after a managed runtime failure\n");
+        return ExitCode::FAILURE;
+    }
+    write_stdout("rustkube-server-single stopped\n");
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -85,61 +311,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            rt.block_on(async move {
-                // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
-                // the startup ShutdownController so early termination cancels startup
-                // cleanly, drains partial components, and closes RaftStore.
-                let shutdown_ctl = ShutdownController::new();
-                #[cfg(unix)]
-                let sigterm =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-                let signal_ctl = shutdown_ctl.clone();
-                let signal_task = tokio::spawn(async move {
-                    #[cfg(unix)]
-                    wait_for_signal(sigterm).await;
-                    #[cfg(not(unix))]
-                    wait_for_signal().await;
-                    signal_ctl.shutdown();
-                });
-
-                let handle = match SingleNodeServer::start_with_shutdown(
-                    *cfg,
-                    shutdown_ctl.signal(),
-                )
-                .await
-                {
-                    Ok(h) => h,
-                    Err(e) => {
-                        signal_task.abort();
-                        if e.kind() == ErrorKind::Cancelled {
-                            write_stderr(&format!("startup cancelled: {e}\n"));
-                        } else {
-                            write_stderr(&format!("error: start single-node server: {e}\n"));
-                        }
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let state = if handle.is_ready() {
-                    "ready"
-                } else {
-                    "DEGRADED (corrupt persisted RBAC; /readyz 503 until a system:masters repair)"
-                };
-                write_stdout(&format!(
-                    "rustkube-server-single {state} in {}ms: api={} node={} kubeconfig={}\n",
-                    handle.boot_duration().as_millis(),
-                    handle.server_url(),
-                    handle.node_name(),
-                    handle.kubeconfig_path().display(),
-                ));
-                let mut run_sig = shutdown_ctl.signal();
-                run_sig.cancelled().await;
-                signal_task.abort();
-                if let Err(e) = handle.shutdown().await {
-                    write_stderr(&format!("error: shutdown failed: {e}\n"));
-                    return ExitCode::FAILURE;
-                }
-                ExitCode::SUCCESS
-            })
+            rt.block_on(run_single_node(cfg))
         }
     }
 }

@@ -467,6 +467,47 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn list_leaked_pod_uids(&self) -> impl Future<Output = Result<LeakedRootfsInventory>> + Send {
         core::future::ready(Ok(LeakedRootfsInventory::default()))
     }
+    /// Offline inventory, used only when the runtime itself is unreachable
+    /// (a node-owned runtime died): pod UIDs that still own on-host sandbox
+    /// state the runtime would normally release — e.g. pinned sandbox
+    /// namespaces under `<run_dir>/sandboxes/<uid>`. Never contacts the
+    /// runtime. Default: none.
+    fn list_offline_pod_uids(&self) -> impl Future<Output = Result<Vec<String>>> + Send {
+        core::future::ready(Ok(Vec::new()))
+    }
+    /// Offline teardown step 1 (runtime unreachable): stops every process
+    /// of `pod_uid` WITHOUT the runtime (e.g. `cgroup.kill` of its pod
+    /// cgroup) and waits — bounded — until none is left. Idempotent.
+    /// Default: [`ErrorKind::Unsupported`].
+    fn kill_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        drop(hold);
+        let e = err(
+            ErrorKind::Unsupported,
+            format!("runtime unreachable: no offline kill for pod {pod_uid}"),
+        );
+        core::future::ready(Err(e))
+    }
+    /// Offline teardown step 2 (after [`Self::kill_pod_offline`] and the
+    /// CNI `DEL`): releases `pod_uid`'s on-host sandbox state WITHOUT the
+    /// runtime — unpins its namespaces, unmounts its rootfs overlays and
+    /// removes its (empty) pod cgroup. Idempotent.
+    /// Default: [`ErrorKind::Unsupported`].
+    fn release_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        drop(hold);
+        let e = err(
+            ErrorKind::Unsupported,
+            format!("runtime unreachable: no offline release for pod {pod_uid}"),
+        );
+        core::future::ready(Err(e))
+    }
     /// Takes the (single) lifecycle event receiver. `None` once taken or when
     /// the runtime has no event stream (the kubelet then relies on resyncs).
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>>;

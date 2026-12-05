@@ -51,8 +51,8 @@
 )]
 
 use std::collections::HashMap;
-use std::io;
-use std::os::fd::OwnedFd;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,6 +87,227 @@ struct RootfsScan {
     unreadable: usize,
 }
 
+/// Bound on waiting for a killed pod cgroup to drain (offline teardown).
+pub const OFFLINE_KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Removes a (process-free) cgroup directory tree bottom-up; `NotFound` is
+/// success.
+fn remove_cgroup_tree(dir: &Path) -> io::Result<()> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in rd {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_cgroup_tree(&entry.path())?;
+        }
+    }
+    match std::fs::remove_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A directory fd pinned (opened and identity-verified) by its owner and
+/// shared with the adapter — e.g. the server's owned cgroup subtree root,
+/// handed over as an fd so offline teardown never re-resolves its
+/// pathname. Equality is identity of the shared handle.
+#[derive(Clone, Debug)]
+pub struct PinnedDir(Arc<OwnedFd>);
+
+impl PinnedDir {
+    /// Wraps an already-verified directory fd.
+    #[must_use]
+    pub fn new(fd: OwnedFd) -> Self {
+        Self(Arc::new(fd))
+    }
+
+    /// The pinned fd.
+    #[must_use]
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl PartialEq for PinnedDir {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PinnedDir {}
+
+/// Maximum nesting below a pod cgroup that offline removal descends into.
+const POD_CGROUP_MAX_DEPTH: usize = 16;
+
+fn pinned_dir_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// `pod-<uid>`: a single path component (never `/`, `.` or `..`).
+fn pod_cgroup_name(uid: &PodUid) -> Result<String> {
+    let name = format!("pod-{}", uid.as_str());
+    if name.contains('/') || name.contains('\0') || name.contains("..") {
+        return Err(err(
+            ErrorKind::Invalid,
+            "pod cgroup",
+            &format!("{name:?} is not a single path component"),
+        ));
+    }
+    Ok(name)
+}
+
+/// `openat(parent, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`; `None`
+/// when absent.
+fn open_dir_at(parent: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>> {
+    match rustix::fs::openat(parent, name, pinned_dir_flags(), rustix::fs::Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Names of the subdirectories of the pinned `dir` (`.` / `..` skipped).
+fn subdir_names(dir: &OwnedFd) -> io::Result<Vec<String>> {
+    use rustix::fs::{AtFlags, FileType};
+    let mut subdirs = Vec::new();
+    for ent in rustix::fs::Dir::read_from(dir)? {
+        let ent = ent?;
+        let n = ent.file_name();
+        if n.to_bytes() == b"." || n.to_bytes() == b".." {
+            continue;
+        }
+        let is_dir = match ent.file_type() {
+            FileType::Directory => true,
+            FileType::Unknown => rustix::fs::statat(dir, n, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory),
+            _ => false,
+        };
+        if is_dir {
+            if let Ok(n) = n.to_str() {
+                subdirs.push(n.to_owned());
+            }
+        }
+    }
+    Ok(subdirs)
+}
+
+/// Removes the cgroup directory tree `name` of the pinned `parent`
+/// bottom-up — every directory opened `O_DIRECTORY | O_NOFOLLOW` relative to
+/// its pinned parent and removed with `unlinkat(parent, name, REMOVEDIR)`;
+/// no pathname is ever resolved. `ENOENT` is success.
+fn remove_cgroup_tree_at(parent: BorrowedFd<'_>, name: &str, depth: usize) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    if depth > POD_CGROUP_MAX_DEPTH {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let Some(dir) = open_dir_at(parent, name)? else {
+        return Ok(());
+    };
+    let subdirs = subdir_names(&dir)?;
+    for sub in &subdirs {
+        remove_cgroup_tree_at(dir.as_fd(), sub, depth + 1)?;
+    }
+    match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `true` once the directory behind the pinned `fd` has been removed
+/// (`rmdir`ed), wherever its name went: `st_nlink == 0` (tmpfs, ext4, ...)
+/// or `getdents` refused with `ENOENT` — the VFS marks an `rmdir`ed inode
+/// dead on every filesystem, including cgroupfs / kernfs, which keeps
+/// reporting `st_nlink == 2` for a removed directory.
+fn pinned_dir_is_removed(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    if rustix::fs::fstat(fd)?.st_nlink == 0 {
+        return Ok(true);
+    }
+    let mut dir = match rustix::fs::Dir::read_from(fd) {
+        Ok(d) => d,
+        Err(rustix::io::Errno::NOENT) => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
+    match dir.read() {
+        Some(Err(rustix::io::Errno::NOENT)) => Ok(true),
+        Some(Err(e)) => Err(e.into()),
+        Some(Ok(_)) | None => Ok(false),
+    }
+}
+
+/// A point inside [`release_pod_cgroup_at`] where tests swap the entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseStage {
+    /// Right after `pod-<uid>` was pinned (`openat`).
+    Pinned,
+    /// After the name re-check, right before `unlinkat`.
+    BeforeUnlink,
+}
+
+/// Removes the pod cgroup `name` of the pinned `root` and PROVES that the
+/// pinned pod directory itself is gone — never treating the removal of
+/// whatever the name resolves to as completion:
+///
+/// 1. pin `pod-<uid>` with `openat(root, name, O_DIRECTORY | O_NOFOLLOW |
+///    O_CLOEXEC)` (`ENOENT` = already released: `Ok`);
+/// 2. remove its descendants relative to THAT fd;
+/// 3. re-check that `name` still names the pinned `(st_dev, st_ino)` and
+///    that the pinned inode is still live — a pod cgroup moved away or
+///    replaced at its name is an error, and nothing is unlinked;
+/// 4. `unlinkat(root, name, REMOVEDIR)` (`Ok` or `ENOENT`);
+/// 5. require the PINNED inode to be removed (`st_nlink == 0` /
+///    `getdents` `ENOENT`): if it is still alive, the name was swapped and
+///    a replacement was removed instead — an error, never completion.
+fn release_pod_cgroup_at(
+    root: BorrowedFd<'_>,
+    name: &str,
+    on_stage: &mut dyn FnMut(ReleaseStage),
+) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    let Some(pod) = open_dir_at(root, name)? else {
+        return Ok(());
+    };
+    on_stage(ReleaseStage::Pinned);
+    let st = rustix::fs::fstat(&pod)?;
+    let refused = |what: &str| {
+        io::Error::other(format!(
+            "pod cgroup {name}: {what}; refusing to treat it as released"
+        ))
+    };
+    let subdirs = subdir_names(&pod)?;
+    for sub in &subdirs {
+        remove_cgroup_tree_at(pod.as_fd(), sub, 1)?;
+    }
+    match rustix::fs::statat(root, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(now) if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) => {}
+        Ok(_) => return Err(refused("replaced at its name while being released")),
+        // Removed concurrently (the pinned inode itself is gone): released.
+        Err(rustix::io::Errno::NOENT) if pinned_dir_is_removed(pod.as_fd())? => return Ok(()),
+        Err(rustix::io::Errno::NOENT) => {
+            return Err(refused("moved away (name gone, pinned directory alive)"));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if rustix::fs::fstat(&pod)?.st_nlink == 0 {
+        return Err(refused("pinned directory unlinked under us"));
+    }
+    on_stage(ReleaseStage::BeforeUnlink);
+    match rustix::fs::unlinkat(root, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if pinned_dir_is_removed(pod.as_fd())? {
+        Ok(())
+    } else {
+        Err(refused(
+            "the pinned directory is still alive after unlinkat (its name was swapped)",
+        ))
+    }
+}
+
 /// Default receive timeout of a pooled request connection.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Extra receive slack on top of the grace period for deferred stop replies.
@@ -118,6 +339,19 @@ pub struct RtRuntimeConfig {
     pub state_dir: PathBuf,
     /// Capacity of the runtime event channel.
     pub event_buffer: usize,
+    /// `rustkube-rt`'s `--cgroup-parent` (pod cgroups are
+    /// `<parent>/pod-<uid>`): lets the offline teardown
+    /// ([`PodRuntime::kill_pod_offline`]) stop a pod's processes after the
+    /// runtime itself died. `None` = unknown (offline kill unsupported).
+    /// With [`Self::pod_cgroup_root`] set it is used for diagnostics only.
+    pub pod_cgroup_parent: Option<PathBuf>,
+    /// The PINNED fd of [`Self::pod_cgroup_parent`] (the server's verified
+    /// owned subtree root). When set, offline teardown opens `pod-<uid>`
+    /// with `openat(root_fd, "pod-<uid>", O_DIRECTORY | O_NOFOLLOW)` and its
+    /// `cgroup.kill` / `cgroup.events` relative to THAT fd — never through
+    /// the pathname, so a tree that replaced the root at its path is never
+    /// killed or removed.
+    pub pod_cgroup_root: Option<PinnedDir>,
 }
 
 impl Default for RtRuntimeConfig {
@@ -128,6 +362,8 @@ impl Default for RtRuntimeConfig {
             run_dir,
             state_dir: PathBuf::from("/var/lib/rustkube/kubelet-rt"),
             event_buffer: 1024,
+            pod_cgroup_parent: None,
+            pod_cgroup_root: None,
         }
     }
 }
@@ -730,6 +966,224 @@ impl Inner {
         self.release_pod_rootfs(uid, &ids)
     }
 
+    /// Pod UIDs with a sandbox directory (pinned namespaces) under
+    /// `<run_dir>/sandboxes`, read WITHOUT the runtime.
+    fn offline_sandbox_uids(&self) -> Result<Vec<String>> {
+        let dir = self.cfg.run_dir.join("sandboxes");
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(rt_err("list sandbox dirs", &e)),
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| rt_err("list sandbox dirs", &e))?;
+            if let Ok(name) = entry.file_name().into_string() {
+                if PodUid::new(&name).is_some() {
+                    out.push(name);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// `<pod_cgroup_parent>/pod-<uid>`, if the parent is configured.
+    fn offline_pod_cgroup(&self, uid: &PodUid) -> Result<PathBuf> {
+        let Some(parent) = &self.cfg.pod_cgroup_parent else {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "offline pod kill",
+                "the runtime's cgroup parent is unknown",
+            ));
+        };
+        rustkube_rt::ids::pod_cgroup(parent, uid)
+            .map_err(|e| err(ErrorKind::Invalid, "pod cgroup", e))
+    }
+
+    /// `cgroup.kill` of the pod cgroup, then waits (bounded by
+    /// [`OFFLINE_KILL_WAIT`]) for `cgroup.events: populated 0`.
+    fn kill_pod_offline(&self, uid: &PodUid) -> Result<()> {
+        if let Some(root) = &self.cfg.pod_cgroup_root {
+            return self.kill_pod_offline_pinned(root, uid);
+        }
+        let cg = self.offline_pod_cgroup(uid)?;
+        match std::fs::symlink_metadata(&cg) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(rt_err("stat pod cgroup", &e)),
+            Ok(m) if !m.is_dir() => {
+                return Err(err(
+                    ErrorKind::Runtime,
+                    "offline pod kill",
+                    &format!("{} is not a directory", cg.display()),
+                ));
+            }
+            Ok(_) => {}
+        }
+        if cg.join("cgroup.kill").exists() {
+            match rustkube_rt::cgroup::kill_all(&cg) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(rt_err("cgroup.kill pod cgroup", &e)),
+            }
+        }
+        let deadline = Instant::now() + OFFLINE_KILL_WAIT;
+        loop {
+            match rustkube_rt::cgroup::read_cgroup_events(&cg) {
+                Ok(ev) if !ev.populated => return Ok(()),
+                Ok(_) => {}
+                // Gone, or not a cgroupfs directory (no interface files).
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(rt_err("read pod cgroup.events", &e)),
+            }
+            if Instant::now() >= deadline {
+                return Err(err(
+                    ErrorKind::Runtime,
+                    "offline pod kill",
+                    &format!(
+                        "{} still populated after {}ms",
+                        cg.display(),
+                        OFFLINE_KILL_WAIT.as_millis()
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// [`Self::kill_pod_offline`] through the pinned cgroup root:
+    /// `pod-<uid>` is opened with `openat(root_fd, O_DIRECTORY | O_NOFOLLOW |
+    /// O_CLOEXEC)`, its `cgroup.kill` with `openat(pod_fd, O_WRONLY |
+    /// O_NOFOLLOW | O_CLOEXEC)` and `cgroup.events` relative to the same
+    /// `pod_fd` — no pathname is ever resolved.
+    fn kill_pod_offline_pinned(&self, root: &PinnedDir, uid: &PodUid) -> Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        let name = pod_cgroup_name(uid)?;
+        let shown = self.cfg.pod_cgroup_parent.as_ref().map_or_else(
+            || format!("<pinned cgroup root>/{name}"),
+            |p| p.join(&name).display().to_string(),
+        );
+        let pod = match open_dir_at(root.fd(), &name) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(rt_err(&format!("open pod cgroup {shown}"), &e)),
+        };
+        match rustix::fs::openat(
+            &pod,
+            "cgroup.kill",
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(kill) => match std::fs::File::from(kill).write_all(b"1") {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(rt_err(&format!("cgroup.kill {shown}"), &e)),
+            },
+            // Not a cgroupfs directory (or already removed).
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                return Err(rt_err(&format!("open {shown}/cgroup.kill"), &e.into()));
+            }
+        }
+        let deadline = Instant::now() + OFFLINE_KILL_WAIT;
+        loop {
+            let events = match rustix::fs::openat(
+                &pod,
+                "cgroup.events",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(f) => f,
+                // Gone, or not a cgroupfs directory (no interface files).
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(e) => {
+                    return Err(rt_err(&format!("open {shown}/cgroup.events"), &e.into()));
+                }
+            };
+            let mut raw = String::new();
+            match std::fs::File::from(events)
+                .take(4096)
+                .read_to_string(&mut raw)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(rt_err(&format!("read {shown}/cgroup.events"), &e)),
+            }
+            match rustkube_rt::cgroup::parse_cgroup_events(&raw) {
+                Some(ev) if !ev.populated => return Ok(()),
+                Some(_) => {}
+                None => {
+                    return Err(err(
+                        ErrorKind::Runtime,
+                        "offline pod kill",
+                        &format!("{shown}/cgroup.events is malformed"),
+                    ));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(err(
+                    ErrorKind::Runtime,
+                    "offline pod kill",
+                    &format!(
+                        "{shown} still populated after {}ms",
+                        OFFLINE_KILL_WAIT.as_millis()
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Unpins the sandbox namespaces, releases every rootfs of the pod and
+    /// removes its (killed, empty) pod cgroup — all without the runtime.
+    /// Every step is attempted; the first error wins.
+    fn release_pod_offline(&self, uid: &PodUid) -> Result<()> {
+        let mut first: Option<Error> = None;
+        match rustkube_rt::ids::sandbox_dir(&self.cfg.run_dir, uid) {
+            Ok(dir) => {
+                rustkube_rt::launch::unpin_sandbox(&dir);
+                match std::fs::remove_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        first.get_or_insert(rt_err("remove sandbox dir (netns pin)", &e));
+                    }
+                }
+            }
+            Err(e) => {
+                first.get_or_insert(err(ErrorKind::Invalid, "sandbox dir", e));
+            }
+        }
+        if let Err(e) = self.release_pod_rootfs(uid, &[]) {
+            first.get_or_insert(e);
+        }
+        if let Some(root) = &self.cfg.pod_cgroup_root {
+            // Relative to the PINNED root fd only: never the pathname.
+            match pod_cgroup_name(uid) {
+                Ok(name) => {
+                    if let Err(e) = release_pod_cgroup_at(root.fd(), &name, &mut |_| {}) {
+                        first.get_or_insert(rt_err("remove pod cgroup", &e));
+                    }
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        } else if self.cfg.pod_cgroup_parent.is_some() {
+            match self.offline_pod_cgroup(uid) {
+                Ok(cg) => {
+                    if let Err(e) = remove_cgroup_tree(&cg) {
+                        first.get_or_insert(rt_err("remove pod cgroup", &e));
+                    }
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
         let mut session = self
             .call(REQUEST_TIMEOUT, |c| c.exec(id, cmd, false))
@@ -989,6 +1443,26 @@ impl PodRuntime for RtPodRuntime {
     /// released by [`PodRuntime::remove_sandbox`].
     async fn list_leaked_pod_uids(&self) -> Result<LeakedRootfsInventory> {
         self.blocking(Inner::rootfs_owner_uids).await
+    }
+
+    /// Pinned sandbox directories under `<run_dir>/sandboxes` (on-host
+    /// inventory of a dead runtime).
+    async fn list_offline_pod_uids(&self) -> Result<Vec<String>> {
+        self.blocking(Inner::offline_sandbox_uids).await
+    }
+
+    /// `cgroup.kill` of `<pod_cgroup_parent>/pod-<uid>` + bounded drain wait.
+    async fn kill_pod_offline(&self, pod: &str, hold: TeardownHold) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking_held(hold, move |i| i.kill_pod_offline(&uid))
+            .await
+    }
+
+    /// Netns unpin + rootfs overlay release + pod cgroup removal.
+    async fn release_pod_offline(&self, pod: &str, hold: TeardownHold) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking_held(hold, move |i| i.release_pod_offline(&uid))
+            .await
     }
 
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
@@ -1292,6 +1766,169 @@ mod tests {
                 .pod_uids
                 .is_empty()
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// P1-6 (first-pod R2): with `rustkube-rt` dead (no socket), a live
+    /// pod's on-host state is found and released WITHOUT the runtime:
+    /// sandbox dir (netns pins) listed + removed, rootfs released, pod
+    /// cgroup tree removed; other pods are untouched; idempotent.
+    #[tokio::test]
+    async fn offline_teardown_releases_a_pod_without_the_runtime() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-off-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cg = dir.join("cg");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("run/rt.sock"),
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            pod_cgroup_parent: Some(cg.clone()),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(rt.list_sandboxes().await.is_err(), "runtime is down");
+        assert!(rt.list_offline_pod_uids().await.expect("inv").is_empty());
+        for p in ["p1", "p2"] {
+            std::fs::create_dir_all(dir.join("run/sandboxes").join(p)).expect("sandbox");
+            std::fs::create_dir_all(cg.join(format!("pod-{p}/ctr-a"))).expect("cgroup");
+            let id = ContainerId::new(&format!("{p}-c")).expect("id");
+            rt.inner
+                .track_rootfs(&id, &PodUid::new(p).expect("uid"))
+                .expect("track");
+        }
+        assert_eq!(rt.list_offline_pod_uids().await.expect("inv"), ["p1", "p2"]);
+        let hold = || -> TeardownHold { Arc::new(()) };
+        rt.kill_pod_offline("p1", hold()).await.expect("kill");
+        rt.release_pod_offline("p1", hold()).await.expect("release");
+        assert!(!dir.join("run/sandboxes/p1").exists(), "netns pin dir gone");
+        assert!(!cg.join("pod-p1").exists(), "pod cgroup removed");
+        assert_eq!(
+            rt.list_leaked_pod_uids().await.expect("inv").pod_uids,
+            ["p2"],
+            "p1 rootfs released, p2 untouched"
+        );
+        assert!(cg.join("pod-p2/ctr-a").is_dir(), "other pod untouched");
+        assert_eq!(rt.list_offline_pod_uids().await.expect("inv"), ["p2"]);
+        // Idempotent.
+        rt.kill_pod_offline("p1", hold()).await.expect("kill again");
+        rt.release_pod_offline("p1", hold())
+            .await
+            .expect("release again");
+        // Without a known cgroup parent the offline kill is refused.
+        let blind = RtPodRuntime::new(RtRuntimeConfig {
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(blind.kill_pod_offline("p2", hold()).await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R4 P0-1 (first-pod R5): with the runtime dead and the cgroup root
+    /// REPLACED at its path by a foreign tree that also holds
+    /// `pod-<uid>/cgroup.kill`, offline teardown works ONLY through the
+    /// pinned original root fd: the foreign `cgroup.kill` is never written
+    /// and the foreign `pod-<uid>` is never removed, while the pinned pod
+    /// cgroup is killed and removed.
+    #[tokio::test]
+    async fn offline_teardown_uses_the_pinned_cgroup_root_never_its_path() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-pin-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cg = dir.join("cg");
+        std::fs::create_dir_all(cg.join("pod-p1/ctr-a")).expect("cgroup");
+        std::fs::write(cg.join("pod-p1/cgroup.kill"), b"").expect("kill file");
+        let root =
+            rustix::fs::open(&cg, pinned_dir_flags(), rustix::fs::Mode::empty()).expect("pin root");
+        // The root is replaced at its path by a foreign tree.
+        let moved = dir.join("cg-original");
+        std::fs::rename(&cg, &moved).expect("rename");
+        std::fs::create_dir_all(cg.join("pod-p1/ctr-foreign")).expect("foreign");
+        std::fs::write(cg.join("pod-p1/cgroup.kill"), b"").expect("foreign kill");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("run/rt.sock"),
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            pod_cgroup_parent: Some(cg.clone()),
+            pod_cgroup_root: Some(PinnedDir::new(root)),
+            ..RtRuntimeConfig::default()
+        });
+        let hold = || -> TeardownHold { Arc::new(()) };
+        rt.kill_pod_offline("p1", hold()).await.expect("kill");
+        assert_eq!(
+            std::fs::read(cg.join("pod-p1/cgroup.kill")).expect("read"),
+            b"",
+            "the foreign cgroup.kill is never written"
+        );
+        assert_eq!(
+            std::fs::read(moved.join("pod-p1/cgroup.kill")).expect("read"),
+            b"1",
+            "the pinned pod cgroup is killed"
+        );
+        // On cgroupfs interface files vanish with the directory; emulate.
+        std::fs::remove_file(moved.join("pod-p1/cgroup.kill")).expect("rm");
+        rt.release_pod_offline("p1", hold()).await.expect("release");
+        assert!(!moved.join("pod-p1").exists(), "pinned pod cgroup removed");
+        assert!(
+            cg.join("pod-p1/ctr-foreign").is_dir(),
+            "the foreign pod cgroup is never removed"
+        );
+        assert_eq!(
+            std::fs::read(cg.join("pod-p1/cgroup.kill")).expect("read"),
+            b""
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R5 P1-3: offline pod-cgroup release pins `pod-<uid>` and proves the
+    /// PINNED directory removed. When `pod-<uid>` is renamed aside and an
+    /// empty replacement is put at its name — right before `unlinkat` (so
+    /// the replacement is what gets removed) or right after pinning (caught
+    /// by the name re-check) — the still-alive pinned directory makes the
+    /// release fail instead of reporting completion.
+    #[test]
+    fn offline_pod_release_refuses_a_swapped_pod_cgroup_name() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-swap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cg = dir.join("cg");
+        let root = |cg: &Path| {
+            rustix::fs::open(cg, pinned_dir_flags(), rustix::fs::Mode::empty()).unwrap()
+        };
+        for stage in [ReleaseStage::BeforeUnlink, ReleaseStage::Pinned] {
+            std::fs::remove_dir_all(&cg).ok();
+            std::fs::create_dir_all(cg.join("pod-p1/ctr-a")).expect("cgroup");
+            let root_fd = root(&cg);
+            let mut swapped = false;
+            let e = release_pod_cgroup_at(root_fd.as_fd(), "pod-p1", &mut |s| {
+                if s == stage {
+                    swapped = true;
+                    std::fs::rename(cg.join("pod-p1"), cg.join("pod-p1-aside")).expect("aside");
+                    std::fs::create_dir(cg.join("pod-p1")).expect("replacement");
+                }
+            })
+            .expect_err("a still-alive pinned pod cgroup is never reported released");
+            assert!(swapped, "{stage:?} reached");
+            assert!(e.to_string().contains("refusing"), "{stage:?}: {e}");
+            assert!(
+                cg.join("pod-p1-aside").is_dir(),
+                "{stage:?}: the pinned pod cgroup still exists"
+            );
+            assert!(
+                !cg.join("pod-p1-aside/ctr-a").exists(),
+                "{stage:?}: its descendants were removed through the pinned fd"
+            );
+            if stage == ReleaseStage::Pinned {
+                assert!(
+                    cg.join("pod-p1").is_dir(),
+                    "the replacement is never unlinked once the name check fails"
+                );
+            }
+        }
+        // Unswapped: removed and confirmed; already gone: Ok.
+        std::fs::remove_dir_all(&cg).ok();
+        std::fs::create_dir_all(cg.join("pod-p2/ctr-a")).expect("cgroup");
+        let root_fd = root(&cg);
+        release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("release");
+        assert!(!cg.join("pod-p2").exists());
+        release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("idempotent");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -6,7 +6,7 @@
 //! The kubelet only talks to the API through [`rk_client_api::RkClient`], so
 //! the same code serves K3s (`Remote`) and RustKube (`Loopback`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -24,7 +24,7 @@ use crate::events::{EventRecorder, EventTarget, EventType, reason};
 use crate::lease::LeaseController;
 use crate::lifecycle::Backoff;
 use crate::node::{NodeHealth, NodeStatusOutcome, NodeStatusReporter, register_node};
-use crate::pod_worker::{cleanup_orphan, run_worker};
+use crate::pod_worker::{cleanup_orphan, run_worker, teardown_pod_offline, teardown_pod_runtime};
 use crate::probes::{ProbeEvent, ProbeManager};
 use crate::runtime::{PodNetwork, PodRuntime, RuntimeEvent, RuntimeEventKind};
 use crate::status::StatusManager;
@@ -32,6 +32,29 @@ use crate::volumes::VolumeManager;
 
 /// Probe-result queue depth.
 const PROBE_QUEUE: usize = 1024;
+
+/// Bound on a runtime reachability check (`list_sandboxes`) during the
+/// shutdown teardown: a WEDGED runtime (alive, but its listener stalled /
+/// never answering) is treated as unreachable past it, so the teardown
+/// promptly continues OFFLINE and the caller can go on to stop (and, if
+/// needed, `SIGKILL`) the runtime.
+pub const SHUTDOWN_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `list_sandboxes`, bounded by [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`] (a timeout
+/// is an error, i.e. "runtime unreachable").
+async fn list_sandboxes_bounded<R: PodRuntime>(rt: &R) -> Result<Vec<crate::runtime::SandboxInfo>> {
+    tokio::time::timeout(SHUTDOWN_RUNTIME_PROBE_TIMEOUT, rt.list_sandboxes())
+        .await
+        .unwrap_or_else(|_| {
+            Err(err(
+                ErrorKind::Runtime,
+                format!(
+                    "runtime did not answer list_sandboxes within {}ms (wedged)",
+                    SHUTDOWN_RUNTIME_PROBE_TIMEOUT.as_millis()
+                ),
+            ))
+        })
+}
 
 /// Counters exposed for tests / metrics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -410,6 +433,193 @@ impl<E: KubeletEnv> Kubelet<E> {
             let _joined = t.await.is_err();
         }
     }
+
+    /// Node-owned-runtime shutdown: after [`Self::shutdown`] (every pod worker
+    /// is joined, so nothing can recreate a sandbox), tears down **every**
+    /// pod the runtime still holds — running containers stopped, CNI `DEL`,
+    /// sandbox stopped and removed (netns unpinned, rootfs overlay unmounted,
+    /// pod cgroup removed) — while the runtime and CNI plugins are still up.
+    ///
+    /// Pod objects are never touched (the API keeps them, so a restarted
+    /// kubelet recreates their sandboxes) and volumes stay in place for the
+    /// restart to reuse. Used when the kubelet's process also owns the
+    /// runtime and is about to stop it: `kill`ing the runtime instead would
+    /// bypass CNI `DEL` and leak veths, IPAM leases, netns pins and mounts.
+    ///
+    /// **Runtime unreachable** (e.g. its supervisor was killed with live
+    /// pods and the runtime exited with it — or it is wedged and does not
+    /// answer `list_sandboxes` within [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`]):
+    /// the inventory never bails out.
+    /// Every pod known from the kubelet's in-memory state (pod cache, pod
+    /// workers) and the on-host inventory (leaked rootfs markers, pinned
+    /// sandbox namespaces) is torn down OFFLINE instead
+    /// (`teardown_pod_offline`): processes stopped through the pod cgroup,
+    /// CNI `DEL` through the still-pinned netns, netns unpinned, overlays
+    /// unmounted, pod cgroup removed. A pod whose online teardown fails
+    /// because the runtime died mid-way is retried offline as well.
+    ///
+    /// Every pod is attempted; returns how many were torn down.
+    ///
+    /// # Errors
+    /// Called before [`Self::shutdown`], an inventory could not be taken,
+    /// rootfs leftovers with unreadable owner markers remain, or any
+    /// teardown failed (the first error, after trying all of them).
+    pub async fn teardown_all_pods_for_shutdown(&self) -> Result<usize> {
+        if !*self.shutdown_tx.borrow() {
+            return Err(err(
+                ErrorKind::Invalid,
+                "teardown_all_pods_for_shutdown requires a stopped kubelet (call shutdown first)",
+            ));
+        }
+        let sh = &self.shared;
+        let _serial = sh.sweep_lock.lock().await;
+        let rt = &sh.deps.runtime;
+        let mut first_err: Option<Error> = None;
+        let mut uids: BTreeSet<String> = BTreeSet::new();
+        let mut offline = match list_sandboxes_bounded(rt.as_ref()).await {
+            Ok(list) => {
+                uids.extend(list.into_iter().map(|s| s.pod_uid));
+                false
+            }
+            Err(_) => true,
+        };
+        match rt.list_leaked_pod_uids().await {
+            Ok(inv) => {
+                uids.extend(inv.pod_uids);
+                if inv.unreadable_markers > 0 {
+                    first_err = Some(unreadable_markers_err(inv.unreadable_markers));
+                }
+            }
+            Err(e) => first_err = Some(e),
+        }
+        if offline {
+            self.extend_offline_inventory(&mut uids, &mut first_err)
+                .await;
+        }
+        let started_offline = offline;
+        let mut done = 0usize;
+        for uid in &uids {
+            match self.teardown_one_for_shutdown(uid, &mut offline).await {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if offline && !started_offline {
+            // The runtime died mid-teardown: also release the pods only the
+            // offline inventory knows.
+            let mut late = BTreeSet::new();
+            self.extend_offline_inventory(&mut late, &mut first_err)
+                .await;
+            for uid in late.difference(&uids) {
+                match self.teardown_one_for_shutdown(uid, &mut offline).await {
+                    Ok(()) => done += 1,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        // Nothing may be reported clean while owner-unknown rootfs remain.
+        if first_err.is_none() {
+            first_err = self.leftover_rootfs_error().await;
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(done),
+        }
+    }
+
+    /// Claims `uid` and tears its runtime state down — offline when the
+    /// runtime is (or turns out to be, mid-way) unreachable, which then
+    /// flips `offline` for the remaining pods.
+    async fn teardown_one_for_shutdown(&self, uid: &str, offline: &mut bool) -> Result<()> {
+        let sh = &self.shared;
+        if !lock(&sh.reaping).insert(uid.to_owned()) {
+            return Err(err(
+                ErrorKind::Runtime,
+                format!("pod {uid} is already being torn down"),
+            ));
+        }
+        let claim = Arc::new(ReapClaimGuard {
+            sh: Arc::clone(sh),
+            uid: uid.to_owned(),
+        });
+        if *offline {
+            return teardown_pod_offline(sh, uid, claim).await;
+        }
+        let res = teardown_pod_runtime(sh, uid, Arc::clone(&claim)).await;
+        if res.is_err()
+            && list_sandboxes_bounded(sh.deps.runtime.as_ref())
+                .await
+                .is_err()
+        {
+            // The runtime died mid-teardown: finish this pod (and every
+            // remaining one) offline.
+            *offline = true;
+            return teardown_pod_offline(sh, uid, claim).await;
+        }
+        res
+    }
+
+    /// `Some` while container rootfs leftovers remain after a shutdown
+    /// teardown (unreadable owner markers included).
+    async fn leftover_rootfs_error(&self) -> Option<Error> {
+        match self.shared.deps.runtime.list_leaked_pod_uids().await {
+            Ok(inv) if inv.unreadable_markers > 0 => {
+                Some(unreadable_markers_err(inv.unreadable_markers))
+            }
+            Ok(inv) if !inv.pod_uids.is_empty() => Some(err(
+                ErrorKind::Runtime,
+                format!(
+                    "rootfs of pods {:?} still present after teardown",
+                    inv.pod_uids
+                ),
+            )),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+
+    /// Adds every pod UID known WITHOUT the runtime: the pod cache, the pod
+    /// workers' registry and the runtime's offline (on-host) inventory.
+    async fn extend_offline_inventory(
+        &self,
+        uids: &mut BTreeSet<String>,
+        first_err: &mut Option<Error>,
+    ) {
+        let sh = &self.shared;
+        uids.extend(
+            self.informer
+                .lister()
+                .list_all()
+                .iter()
+                .map(|p| p.metadata.uid.clone())
+                .filter(|u| !u.is_empty()),
+        );
+        uids.extend(lock(&sh.senders).keys().cloned());
+        uids.extend(sh.registry.stages().into_keys());
+        match sh.deps.runtime.list_offline_pod_uids().await {
+            Ok(v) => uids.extend(v),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+        match sh.deps.runtime.list_leaked_pod_uids().await {
+            Ok(inv) => uids.extend(inv.pod_uids),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+}
+
+fn unreadable_markers_err(n: usize) -> Error {
+    err(
+        ErrorKind::Runtime,
+        format!("{n} container rootfs leftover(s) with an unreadable owner marker remain"),
+    )
 }
 
 /// Outcome of the final re-check of one orphan candidate.

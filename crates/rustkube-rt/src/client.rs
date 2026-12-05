@@ -102,12 +102,28 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects to `<run_dir>/rt.sock` (10 s default receive timeout).
+    /// Connects to `<run_dir>/rt.sock` within [`transport::CONNECT_TIMEOUT`]
+    /// (10 s default receive timeout, 10 s send timeout).
     ///
     /// # Errors
-    /// `connect` failure.
+    /// `connect` failure (`TimedOut` for a stalled listener).
     pub fn connect(path: &Path) -> io::Result<Self> {
-        let fd = transport::connect(path)?;
+        Self::connect_timeout(path, transport::CONNECT_TIMEOUT)
+    }
+
+    /// Connects to `<run_dir>/rt.sock`, NEVER blocking past `timeout` — a
+    /// stalled `rt` whose listen backlog is full fails with `TimedOut`
+    /// instead of hanging the caller (see [`transport::connect_timeout`]).
+    ///
+    /// # Errors
+    /// `connect` failure (`TimedOut` past `timeout`).
+    pub fn connect_timeout(path: &Path, timeout: Duration) -> io::Result<Self> {
+        let fd = transport::connect_timeout(path, timeout)?;
+        rustix::net::sockopt::set_socket_timeout(
+            &fd,
+            rustix::net::sockopt::Timeout::Send,
+            Some(Duration::from_secs(10)),
+        )?;
         let c = Self {
             fd,
             next_id: 1,

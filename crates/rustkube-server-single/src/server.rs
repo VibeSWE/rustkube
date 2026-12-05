@@ -115,6 +115,23 @@ impl KubeletInstance {
         }
     }
 
+    /// [`Self::shutdown`], then — when this process owns the node runtime
+    /// (`--spawn-runtime`, about to stop it) — tears every pod's runtime
+    /// state down through the still-running runtime and CNI plugins
+    /// ([`Kubelet::teardown_all_pods_for_shutdown`]; Pod objects are kept).
+    async fn stop(&self, owns_runtime: bool) -> Result<(), ServerError> {
+        self.shutdown().await;
+        if !owns_runtime {
+            return Ok(());
+        }
+        let res = match self {
+            Self::Rt(k) => k.teardown_all_pods_for_shutdown().await,
+            Self::Fake(k, _) => k.teardown_all_pods_for_shutdown().await,
+        };
+        res.map(|_n| ())
+            .map_err(|e| err_kubelet(format!("tear down pods of the owned runtime: {e}")))
+    }
+
     fn fake_handles(&self) -> Option<&FakeKubeletHandles> {
         match self {
             Self::Rt(_) => None,
@@ -177,6 +194,9 @@ pub struct ServerHandle {
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
     kubelet: Arc<KubeletInstance>,
+    /// `--spawn-runtime`: the node runtime is stopped right after this
+    /// server, so shutdown tears every pod's sandbox down first.
+    owns_runtime: bool,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
     /// Degraded-boot background bringup (cancel + task returning its spawned tasks).
@@ -259,6 +279,7 @@ impl SingleNodeServer {
             return Err(err_cancelled("startup cancelled before initialization"));
         }
         config.validate()?;
+        let owns_runtime = config.managed_runtime.is_some();
 
         // 1–2. Acquire `.init.lock`, create 0700 dirs durably, load/bootstrap PKI, and open storage.
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
@@ -579,6 +600,7 @@ impl SingleNodeServer {
                 api_https,
                 metrics_https,
                 kubelet,
+                owns_runtime,
                 bg_shutdown,
                 bg_tasks,
                 bringup: Some((bringup_ctl, bringup)),
@@ -644,7 +666,7 @@ impl SingleNodeServer {
             res = Box::pin(kubelet.start()) => res,
         };
         if let Err(e) = kubelet_start_res {
-            kubelet.shutdown().await;
+            let _stopped = kubelet.stop(owns_runtime).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
@@ -661,7 +683,7 @@ impl SingleNodeServer {
         ))
         .await
         {
-            kubelet.shutdown().await;
+            let _stopped = kubelet.stop(owns_runtime).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
@@ -688,6 +710,7 @@ impl SingleNodeServer {
             api_https,
             metrics_https,
             kubelet: Arc::new(kubelet),
+            owns_runtime,
             bg_shutdown,
             bg_tasks,
             bringup: None,
@@ -825,8 +848,10 @@ impl ServerHandle {
             }
         }
 
-        // 1. Stop kubelet (drains workers & lease/status loops).
-        self.kubelet.shutdown().await;
+        // 1. Stop kubelet (drains workers & lease/status loops); with an
+        //    owned runtime, also tear every sandbox down (CNI DEL, netns
+        //    unpin, overlay unmount) while rt and the CNI plugins still run.
+        let teardown = self.kubelet.stop(self.owns_runtime).await;
 
         // 2. Stop scheduler and in-process controllers.
         self.bg_shutdown.shutdown();
@@ -842,7 +867,7 @@ impl ServerHandle {
 
         // 4. Flush and close RaftStore (releases exclusive WAL flock).
         shutdown_store(self.store).await;
-        Ok(())
+        teardown
     }
 }
 
@@ -1288,15 +1313,23 @@ fn build_kubelet(
                 run_dir,
                 state_dir: config.data_dir.join("kubelet-rt"),
                 event_buffer: 1024,
+                pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
+                pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
             };
             let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
+            let registry = RegistryConfig {
+                insecure_registries: config.insecure_registries.clone(),
+                ..RegistryConfig::default()
+            };
             let images = Arc::new(
-                OciImageService::new(config.data_dir.join("images"), RegistryConfig::default())
+                OciImageService::new(config.data_dir.join("images"), registry)
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
             // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
             let volumes = Arc::new(build_rt_volume_manager(config));
             let cni_cfg = CniRuntimeConfig {
+                conf_dir: config.cni.conf_dir.clone(),
+                bin_dirs: config.cni.bin_dirs.clone(),
                 state_dir: config.data_dir.join("cni"),
                 ..CniRuntimeConfig::default()
             };

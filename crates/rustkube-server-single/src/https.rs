@@ -280,6 +280,24 @@ async fn stopped(stop: &mut watch::Receiver<Option<Instant>>) -> Instant {
     }
 }
 
+/// Every value of a list-valued header joined with `", "` (`""` when absent).
+fn header_list(req: &Request<Incoming>, name: &http::header::HeaderName) -> String {
+    let mut out = String::new();
+    for v in req.headers().get_all(name) {
+        let Ok(v) = v.to_str() else {
+            continue;
+        };
+        if v.trim().is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(v);
+    }
+    out
+}
+
 fn header(req: &Request<Incoming>, name: http::header::HeaderName) -> &str {
     req.headers()
         .get(name)
@@ -304,11 +322,22 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&v).ok()
 }
 
+/// Converts a pipeline response with the same wire semantics as
+/// `rk-apiserver`'s own HTTPS server: the pipeline's extra headers (`ETag`,
+/// `Vary`, `Cache-Control`, **`Content-Encoding`**, `Location`, `Expires`)
+/// are forwarded, and `304 Not Modified` carries no body and no
+/// `Content-Type` (`HEAD` bodies are dropped once, in [`handle`]).
 fn full(r: RestResponse) -> Response<ResBody> {
-    let mut resp = Response::new(ResBody::Full(Some(Bytes::from(r.body))));
+    let not_modified = r.code == 304;
+    let body = if not_modified {
+        ResBody::Full(None)
+    } else {
+        ResBody::Full(Some(Bytes::from(r.body)))
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let h = resp.headers_mut();
-    if !r.content_type.is_empty() {
+    if !r.content_type.is_empty() && !not_modified {
         h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
     }
     for (name, value) in &r.headers {
@@ -319,9 +348,28 @@ fn full(r: RestResponse) -> Response<ResBody> {
             h.append(n, v);
         }
     }
-    for w in &r.warnings {
+    for w in r.warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
         if let Some(v) = warning_value(w) {
             h.append(http::header::WARNING, v);
+        }
+    }
+    resp
+}
+
+/// `HEAD`: drops a complete body, keeping the `GET` representation's
+/// `Content-Length` (no HTTP/2 DATA frame is ever sent).
+fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
+    let status = resp.status();
+    // A bodiless response (`304`, or a `HEAD` watch whose `GET` would be an
+    // unbounded stream) gets no `Content-Length`.
+    let len = match resp.body_mut() {
+        ResBody::Full(body) => body.take().map(|b| b.len()),
+        ResBody::Stream(_) => None,
+    };
+    if let Some(len) = len {
+        if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
+            resp.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(len));
         }
     }
     resp
@@ -523,11 +571,11 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let accept = header(&req, http::header::ACCEPT).to_owned();
+    let accept = header_list(&req, &http::header::ACCEPT);
     let content_type = header(&req, CONTENT_TYPE).to_owned();
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
-    let if_none_match = header(&req, http::header::IF_NONE_MATCH).to_owned();
-    let accept_encoding = header(&req, http::header::ACCEPT_ENCODING).to_owned();
+    let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
+    let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
 
     // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
     if !shared.rbac_authoritative.load(Ordering::Acquire) {
@@ -680,8 +728,8 @@ where
         content_type: &content_type,
         body: &body,
         identity: &identity,
-        raw_items: false,
         user_agent: &user_agent,
+        raw_items: false,
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
@@ -709,6 +757,19 @@ where
                 identity: Some(identity),
                 status_code: code,
                 reason,
+            }
+        }
+        // `HEAD` never streams (matches `rk-apiserver`): the watch is dropped
+        // (cancelling it) and only its headers are sent — no `pump` task, no
+        // HTTP/2 DATA frame.
+        RestReply::Watch(w) if method == Method::Head => {
+            let ct = w.content_type;
+            drop(w);
+            HandleOutcome {
+                response: watch_headers(ct, ResBody::Full(None)),
+                identity: Some(identity),
+                status_code: 200,
+                reason: String::new(),
             }
         }
         RestReply::Watch(w) => HandleOutcome {
@@ -747,6 +808,7 @@ where
     S::Watch: 'static,
 {
     let started = StdInstant::now();
+    let is_head = req.method() == http::Method::HEAD;
     let method = Method::parse(req.method().as_str());
     let target = req
         .uri()
@@ -809,14 +871,24 @@ where
         }
     };
     shared.audit.record_completion(completion);
-    outcome.response
+    if is_head {
+        strip_head_body(outcome.response)
+    } else {
+        outcome.response
+    }
 }
 
 fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
     tokio::spawn(pump(w, tx, BOOKMARK_INTERVAL, shared.stop.clone()));
-    let mut resp = Response::new(ResBody::Stream(rx));
+    watch_headers(ct, ResBody::Stream(rx))
+}
+
+/// A `200` watch response carrying `body` (the event stream, or nothing
+/// for `HEAD`).
+fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
+    let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
     resp.headers_mut().insert(
