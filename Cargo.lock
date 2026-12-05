@@ -2144,6 +2144,7 @@ dependencies = [
  "rk-api-scheduling",
  "rk-api-storage",
  "rk-apiserver",
+ "rk-authz",
  "rk-cel",
  "rk-client-api",
  "rk-dyndoc",

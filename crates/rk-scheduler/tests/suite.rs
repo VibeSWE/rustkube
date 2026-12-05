@@ -7263,7 +7263,7 @@ mod preemption_dra_integration {
         let mk_node_alloc = |node_name: &str, dev: &str, ts_sec: i64| AllocationResult {
             devices: DeviceAllocationResult {
                 results: vec![DeviceRequestAllocationResult {
-                    request: "r".to_owned(),
+                    request: "gpu".to_owned(),
                     driver: "gpu.example.com".to_owned(),
                     pool: node_name.to_owned(),
                     device: dev.to_owned(),
@@ -8247,11 +8247,65 @@ mod preemption_dra_integration {
         assert_eq!(stats.bound, 1);
     }
 
+    /// The upstream bootstrap RBAC policy (`rk_authz::bootstrap`) as the
+    /// loopback apiserver's authorizer.
+    struct BootstrapRbac(rk_authz::RbacSnapshot);
+
+    impl rk_apiserver::Authorizer for BootstrapRbac {
+        fn authorize(&self, a: &rk_apiserver::AuthzAttributes<'_>) -> rk_apiserver::Decision {
+            let target = if a.resource_request {
+                rk_authz::Target::Resource(rk_authz::ResourceAttrs {
+                    group: a.api_group,
+                    resource: a.resource,
+                    subresource: a.subresource,
+                    name: a.name,
+                })
+            } else {
+                rk_authz::Target::NonResource { path: a.path }
+            };
+            let req = rk_authz::AuthzRequest {
+                user: rk_authz::user_info(a.identity),
+                verb: a.verb,
+                namespace: a.namespace,
+                target,
+            };
+            if self.0.authorize(&req) == rk_authz::Decision::Allow {
+                rk_apiserver::Decision::Allow
+            } else {
+                rk_apiserver::Decision::Deny(String::new())
+            }
+        }
+    }
+
+    /// [`api_client`] authorizing every request with the bootstrap RBAC
+    /// policy instead of `AlwaysAllow`.
+    fn rbac_api_client() -> rk_apiserver::LoopbackClient<rk_mvcc_cacher::MvccCacher> {
+        use rk_authz::bootstrap;
+        let rbac = BootstrapRbac(rk_authz::compile_snapshot(
+            &bootstrap::cluster_roles(),
+            &bootstrap::cluster_role_bindings(),
+            &bootstrap::roles(),
+            &bootstrap::role_bindings(),
+        ));
+        let pipe = Arc::new(
+            rk_apiserver::ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new())
+                .with_dynamic_resources()
+                .with_authorizer(rbac),
+        );
+        rk_apiserver::LoopbackClient::new(pipe)
+    }
+
     /// P1-7: Full end-to-end `Scheduler::run` against loopback
     /// `ApiPipeline::with_dynamic_resources()` creating `DeviceClass`,
     /// `ResourceSlice`, `ResourceClaimTemplate`, `ResourceClaim`, and `Pod`
     /// from scratch, asserting clean bind and persisted claim status with zero
     /// 404s!
+    ///
+    /// R4 P1-11: the apiserver authorizes with the bootstrap RBAC policy and
+    /// the scheduler runs with its normal `system:kube-scheduler` identity
+    /// (only the fixtures are created by an admin). As upstream, that role
+    /// grants nothing on `resourceclaimtemplates`, so the scheduler must
+    /// start, allocate and bind without a template informer.
     #[tokio::test]
     async fn apiserver_r3_full_scheduler_run_with_dynamic_resources_e2e() {
         use rk_api_resource::{
@@ -8261,8 +8315,19 @@ mod preemption_dra_integration {
         use rk_scheduler::ResourceClaimTemplateObject;
         use rk_scheduler_core::DELETE_PROTECTION_FINALIZER;
 
-        let client = api_client();
+        let client = rbac_api_client();
         let ctx = admin_ctx();
+        let scheduler_ctx = RequestContext::new(Identity::kube_scheduler());
+        // The role under test is upstream's: no access to templates.
+        let denied = client
+            .list_typed::<ResourceClaimTemplateObject>(
+                &scheduler_ctx,
+                NamespaceScope::Cluster,
+                &ListOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.is_forbidden(), "{denied:?}");
         create_ns(&client, &ctx, "ns").await;
 
         client
@@ -8350,9 +8415,11 @@ mod preemption_dra_integration {
             dra: Some(DraOptions::default()),
             ..SchedulerOptions::default()
         };
+        // No `with_context`: every scheduler request (informer LIST / WATCH,
+        // claim finalizer and `/status` writes, binding, events) is made as
+        // `system:kube-scheduler`.
         let sched = Scheduler::new(client.clone(), opts)
             .unwrap()
-            .with_context(ctx.clone())
             .with_observer(obs_tx);
         let ctrl = ShutdownController::new();
         let sig = ctrl.signal();

@@ -497,3 +497,83 @@ fn snapshot_and_generation_are_published_together() {
     }
     assert_eq!(store.generation(), 200);
 }
+
+/// `rk-scheduler-preemption-dra` R4 P1-11: the bootstrap
+/// `system:kube-scheduler` role covers exactly the `resource.k8s.io` access
+/// upstream v1.37 grants (`bootstrappolicy/policy.go`, `kubeSchedulerRules`):
+/// it reads `DeviceClass`, `ResourceSlice` and `ResourceClaim`, writes claims
+/// and their `status` / `binding`, and has **no** access to
+/// `ResourceClaimTemplate` (only the controller manager and the kubelet read
+/// templates), so the scheduler must not need a template informer.
+#[test]
+fn r4_p1_11_scheduler_role_dra_access_matches_upstream_without_templates() {
+    use rk_authz::bootstrap;
+    const GROUP: &str = "resource.k8s.io";
+    let snap = rk_authz::compile_snapshot(
+        &bootstrap::cluster_roles(),
+        &bootstrap::cluster_role_bindings(),
+        &bootstrap::roles(),
+        &bootstrap::role_bindings(),
+    );
+    let sched = ("system:kube-scheduler", &[AUTH][..]);
+    let can = |verb: &str, resource: &str, subresource: &str| {
+        let mut attrs = ResourceAttrs::new(GROUP, resource);
+        if !subresource.is_empty() {
+            attrs = attrs.subresource(subresource);
+        }
+        allowed(&snap, sched, verb, "", attrs) && allowed(&snap, sched, verb, "ns", attrs)
+    };
+    let granted: &[(&str, &str, &[&str])] = &[
+        ("deviceclasses", "", &["get", "list", "watch"]),
+        ("resourceslices", "", &["get", "list", "watch"]),
+        ("devicetaintrules", "", &["get", "list", "watch"]),
+        (
+            "resourceclaims",
+            "",
+            &[
+                "get", "list", "watch", "update", "patch", "create", "delete",
+            ],
+        ),
+        (
+            "resourceclaims",
+            "status",
+            &["get", "list", "watch", "update", "patch"],
+        ),
+        ("resourceclaims", "binding", &["update", "patch"]),
+    ];
+    for (resource, subresource, verbs) in granted {
+        for verb in *verbs {
+            assert!(
+                can(verb, resource, subresource),
+                "{verb} {resource}/{subresource}"
+            );
+        }
+    }
+    let all = [
+        "get",
+        "list",
+        "watch",
+        "create",
+        "update",
+        "patch",
+        "delete",
+        "deletecollection",
+    ];
+    let denied: &[(&str, &str, &[&str])] = &[
+        ("resourceclaimtemplates", "", &all),
+        ("deviceclasses", "", &all[3..]),
+        ("resourceslices", "", &all[3..]),
+        ("devicetaintrules", "", &all[3..]),
+        ("resourceclaims", "", &all[7..]),
+        ("resourceclaims", "status", &["create", "delete"]),
+        ("resourceclaims", "binding", &["get", "list", "watch"]),
+    ];
+    for (resource, subresource, verbs) in denied {
+        for verb in *verbs {
+            assert!(
+                !can(verb, resource, subresource),
+                "{verb} {resource}/{subresource} must be denied"
+            );
+        }
+    }
+}

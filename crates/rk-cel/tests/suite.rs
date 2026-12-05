@@ -6869,3 +6869,150 @@ fn semver_library_and_runtime_typed_extra_var() {
     .unwrap();
     assert!(cmp_only.eval_with_context(&ctx, &mut scratch).is_err());
 }
+
+/// R4 P1-9: an object schema flagged `with_default_empty_map` models the
+/// Kubernetes DRA `device.attributes` / `device.capacity` mapper, whose
+/// `Find` returns an empty map with `found = true` for an absent domain.
+/// CEL's presence qualifier (`has(m.key)`) uses that `Find` result, so the
+/// presence test is `true`; the `in` operator uses `Contains` on the wrapped
+/// map and keeps reporting real membership.
+#[test]
+fn r4_p1_9_default_empty_map_presence_test_follows_find_not_membership() {
+    let domain_map = |value: CelType| CelType::map(CelType::string(), value);
+    let env = CompileEnv::new(CelType::Dyn).without_old_self().with_var(
+        "device",
+        CelType::object(
+            ObjectSchema::new()
+                .with_field(
+                    "attributes",
+                    domain_map(CelType::map(CelType::string(), CelType::Dyn)),
+                )
+                .with_field(
+                    "capacity",
+                    domain_map(CelType::map(CelType::string(), CelType::Quantity)),
+                )
+                .with_field(
+                    "plain",
+                    domain_map(CelType::map(CelType::string(), CelType::Dyn)),
+                ),
+        ),
+    );
+    let dev = DynDoc::parse_str(
+        r#"{"attributes":{"published":{"model":"H100"}},
+            "capacity":{"published":{"memory":"80Gi"}},
+            "plain":{"published":{"model":"H100"}}}"#,
+    )
+    .unwrap();
+    let runtime = CelType::object(
+        ObjectSchema::new()
+            .with_field(
+                "attributes",
+                CelType::object(
+                    ObjectSchema::new()
+                        .with_field(
+                            "published",
+                            CelType::object(
+                                ObjectSchema::new().with_field("model", CelType::string()),
+                            ),
+                        )
+                        .with_default_empty_map(true),
+                ),
+            )
+            .with_field(
+                "capacity",
+                CelType::object(
+                    ObjectSchema::new()
+                        .with_additional_properties(CelType::map(
+                            CelType::string(),
+                            CelType::Quantity,
+                        ))
+                        .with_default_empty_map(true),
+                ),
+            )
+            // Same shape WITHOUT the flag: ordinary CEL map semantics.
+            .with_field(
+                "plain",
+                CelType::object(
+                    ObjectSchema::new()
+                        .with_additional_properties(CelType::map(CelType::string(), CelType::Dyn)),
+                ),
+            ),
+    );
+    let null = DynDoc::parse_str("null").unwrap();
+    let vars = [ExtraVar {
+        name: "device",
+        value: dev.root_ref(),
+        schema: Some(&runtime),
+    }];
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&vars);
+    let mut scratch = EvalScratch::new();
+    let mut run = |expr: &str| -> Result<EvalValue, rk_cel::CelError> {
+        let prog = CompiledProgram::compile(expr, &env).expect(expr);
+        scratch.reset();
+        prog.eval_with_context(&ctx, &mut scratch).map(|o| o.value)
+    };
+    for (expr, want) in [
+        // Presence follows the mapper's `Find` (default applied) ...
+        ("has(device.attributes.unpublished)", true),
+        ("has(device.capacity.unpublished)", true),
+        ("has(device.attributes.published)", true),
+        ("has(device.capacity.published)", true),
+        // ... while `in` keeps testing actual membership, in the same expression too.
+        (r#""unpublished" in device.attributes"#, false),
+        (r#""unpublished" in device.capacity"#, false),
+        (r#""published" in device.attributes"#, true),
+        (r#""published" in device.capacity"#, true),
+        (
+            r#"has(device.attributes.unpublished) && !("unpublished" in device.attributes)"#,
+            true,
+        ),
+        (
+            r#"has(device.capacity.unpublished) && !("unpublished" in device.capacity)"#,
+            true,
+        ),
+        // The defaulted domain is an EMPTY map: nothing is present inside it.
+        ("has(device.attributes.unpublished.model)", false),
+        ("has(device.capacity.unpublished.memory)", false),
+        ("has(device.attributes.published.model)", true),
+        ("size(device.attributes.unpublished) == 0", true),
+        // Optional selection agrees with the presence test.
+        ("device.attributes.?unpublished.hasValue()", true),
+        // A map without the default keeps ordinary presence semantics.
+        ("has(device.plain.unpublished)", false),
+        ("has(device.plain.published)", true),
+        (r#""unpublished" in device.plain"#, false),
+    ] {
+        assert_eq!(run(expr).expect(expr), EvalValue::Bool(want), "{expr}");
+    }
+    // A missing key INSIDE a defaulted domain is still a runtime error.
+    assert!(run(r#"device.attributes.unpublished.model == "x""#).is_err());
+    assert!(run(r#"device.plain.unpublished.model == "x""#).is_err());
+}
+
+/// `rk-scheduler-preemption-dra` R4 (non-blocking): a numeric pre-release
+/// identifier above `u64::MAX` is not a semantic version, as `blang/semver`
+/// (`NewPRVersion` → `strconv.ParseUint(s, 10, 64)`), which backs upstream's
+/// CEL `isSemver` / `semver`. Alphanumeric and build identifiers are never
+/// read as numbers.
+#[test]
+fn r4_semver_numeric_prerelease_identifier_must_fit_u64() {
+    for (expr, want) in [
+        ("isSemver('1.0.0-18446744073709551615')", true),
+        ("isSemver('1.0.0-18446744073709551616')", false),
+        ("isSemver('1.0.0-rc.99999999999999999999')", false),
+        ("isSemver('v1-99999999999999999999', true)", false),
+        ("isSemver('1.0.0-99999999999999999999a')", true),
+        ("isSemver('1.0.0+99999999999999999999')", true),
+    ] {
+        assert_eq!(eval_bool_dyn(expr, "{}"), want, "{expr}");
+    }
+    let env = CompileEnv::new(CelType::Dyn).without_old_self();
+    let bad = CompiledProgram::compile("semver('1.0.0-18446744073709551616').major() == 1", &env)
+        .unwrap();
+    let doc = DynDoc::parse_str("{}").unwrap();
+    let mut scratch = EvalScratch::new();
+    assert!(
+        bad.eval_with_context(&EvalContext::new(doc.root_ref(), None), &mut scratch)
+            .is_err()
+    );
+}
