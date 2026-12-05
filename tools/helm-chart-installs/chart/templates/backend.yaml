@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-backend
+  labels:
+    {{- include "rk-two-tier.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  replicas: {{ .Values.replicas.backend }}
+  selector:
+    matchLabels:
+      {{- include "rk-two-tier.selector" (dict "root" . "tier" "backend") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rk-two-tier.selector" (dict "root" . "tier" "backend") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "rk-two-tier.configChecksum" . }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-app
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: backend
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          # Serves the ConfigMap payload at /<token>/message, after a start-up delay.
+          args:
+            - |
+              set -eu
+              mkdir -p "/srv/www/${TOKEN}"
+              cp /config/message "/srv/www/${TOKEN}/message"
+              sleep "${STARTUP_DELAY_SECONDS}"
+              if [ "${SERVE}" != "true" ]; then
+                echo "backend: serve=false, never listening"
+                while true; do sleep 3600; done
+              fi
+              echo "backend: listening on :${PORT}"
+              exec httpd -f -p "${PORT}" -h /srv/www
+          env:
+            - name: PORT
+              value: {{ .Values.backend.port | quote }}
+            - name: STARTUP_DELAY_SECONDS
+              value: {{ .Values.backend.startupDelaySeconds | quote }}
+            - name: SERVE
+              value: {{ .Values.backend.serve | quote }}
+            - name: TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-token
+                  key: token
+          ports:
+            - name: http
+              containerPort: {{ .Values.backend.port }}
+              protocol: TCP
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - wget -q -T 2 -O /dev/null "http://127.0.0.1:${PORT}/${TOKEN}/message"
+            initialDelaySeconds: {{ .Values.probe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probe.periodSeconds }}
+            timeoutSeconds: {{ .Values.probe.timeoutSeconds }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: www
+              mountPath: /srv/www
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-config
+        - name: www
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-backend
+  labels:
+    {{- include "rk-two-tier.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "rk-two-tier.selector" (dict "root" . "tier" "backend") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.backend.port }}
+      targetPort: http
+      protocol: TCP

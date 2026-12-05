@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-frontend
+  labels:
+    {{- include "rk-two-tier.labels" . | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  replicas: {{ .Values.replicas.frontend }}
+  selector:
+    matchLabels:
+      {{- include "rk-two-tier.selector" (dict "root" . "tier" "frontend") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rk-two-tier.selector" (dict "root" . "tier" "frontend") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "rk-two-tier.configChecksum" . }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-app
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: frontend
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          # Serves whatever its readiness probe last fetched from the backend.
+          args:
+            - |
+              set -eu
+              echo "frontend: listening on :${PORT}, backend ${BACKEND_URL}"
+              exec httpd -f -p "${PORT}" -h /srv/www
+          env:
+            - name: PORT
+              value: {{ .Values.frontend.port | quote }}
+            - name: TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-token
+                  key: token
+            - name: BACKEND_URL
+              value: "http://{{ include "rk-two-tier.backendHost" . }}:{{ .Values.backend.port }}"
+          ports:
+            - name: http
+              containerPort: {{ .Values.frontend.port }}
+              protocol: TCP
+          # Ready only while the backend answers through its Service DNS name
+          # (cluster DNS + ClusterIP + endpoints); the fetched payload is then
+          # published at /backend-message.
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - >-
+                  wget -q -T 2 -O /srv/www/.fetch "${BACKEND_URL}/${TOKEN}/message"
+                  && mv /srv/www/.fetch /srv/www/backend-message
+            initialDelaySeconds: {{ .Values.probe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probe.periodSeconds }}
+            timeoutSeconds: {{ .Values.probe.timeoutSeconds }}
+          volumeMounts:
+            - name: www
+              mountPath: /srv/www
+      volumes:
+        - name: www
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-frontend
+  labels:
+    {{- include "rk-two-tier.labels" . | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "rk-two-tier.selector" (dict "root" . "tier" "frontend") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.frontend.port }}
+      targetPort: http
+      protocol: TCP
