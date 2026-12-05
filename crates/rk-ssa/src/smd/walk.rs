@@ -145,6 +145,16 @@ impl<'a> ToSet<'a> {
         }
     }
 
+    /// A strict validating walker that skips building a [`FieldSet`]
+    /// (used when only schema/key-uniqueness validation of a live object is
+    /// needed).
+    pub(crate) fn validate_only(reg: &'a Registry) -> Self {
+        Self {
+            track: false,
+            ..Self::new(reg)
+        }
+    }
+
     /// A walker of a trusted (stored) value: atomic children are not
     /// re-validated.
     fn trusted(reg: &'a Registry) -> Self {

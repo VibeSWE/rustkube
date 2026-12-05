@@ -3,11 +3,9 @@
 //! `sigs.k8s.io/structured-merge-diff/v6/merge.Updater`, composed exactly
 //! like `NewDefaultFieldManager`:
 //!
-//! `VersionCheck → ManagedFieldsUpdater → CapManagers(10) →
-//! SkipNonApplied → BuildManagerInfo → StripMeta → StructuredMerge`.
-//!
-//! The client-side-apply `last-applied-configuration` interop managers
-//! (`LastAppliedManager` / `LastAppliedUpdater`) are not modelled.
+//! `VersionCheck → LastAppliedUpdater → LastAppliedManager →
+//! SkipNonApplied → CapManagers(10) → BuildManagerInfo →
+//! ManagedFieldsUpdater → StripMeta → StructuredMerge`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +33,13 @@ pub const ANCIENT_CHANGES: &str = "ancient-changes";
 /// The `Update` manager that takes ownership of every populated field of an
 /// object without managed fields on its first apply (`skipNonApplied`).
 pub const BEFORE_FIRST_APPLY: &str = "before-first-apply";
+/// `corev1.LastAppliedConfigAnnotation`: the client-side apply annotation
+/// bridged during CSA -> SSA migration by `LastAppliedManager` /
+/// `LastAppliedUpdater`.
+pub const LAST_APPLIED_CONFIG_ANNOTATION: &str = "kubectl.kubernetes.io/last-applied-configuration";
+/// Default field manager of `kubectl apply --server-side` for which
+/// `LastAppliedManager` and `LastAppliedUpdater` bridge CSA -> SSA migration.
+pub const KUBECTL_FIELD_MANAGER: &str = "kubectl";
 
 /// Server-side apply / field-tracking failure: an 8-byte pointer to the
 /// exact upstream `metav1.Status`.
@@ -452,7 +457,7 @@ fn update_owners(
     managed: &mut Managed,
     me: &ManagerId,
     force: bool,
-) -> Result<Comparison, SsaError> {
+) -> Result<Comparison, Vec<(ManagerId, Path)>> {
     let mut cmp = compare(t.reg(), t.ty(), live, new);
     cmp.added = t.scope.filter(&cmp.added);
     cmp.modified = t.scope.filter(&cmp.modified);
@@ -473,7 +478,7 @@ fn update_owners(
             .iter()
             .flat_map(|(id, s)| s.paths().into_iter().map(move |p| (id.clone(), p)))
             .collect();
-        return Err(conflict_error(&flat));
+        return Err(flat);
     }
     for (id, c) in &conflicts {
         if let Some(o) = managed.get_mut(id) {
@@ -634,14 +639,11 @@ pub fn apply(
     ) {
         return Err(bad_request("metadata.managedFields must be nil"));
     }
-    let mut managed = decode(live_managed)
+    let initial_managed = decode(live_managed)
         .map_err(|e| internal(format!("failed to decode managed fields: {e}")))?;
     let mut live = live.clone();
     strip_managed_fields(&mut live);
     let (reg, ty) = (t.reg(), t.ty());
-    if managed.is_empty() && has_uid(&live) {
-        before_first_apply(t, &live, &mut managed);
-    }
     let mut walker = ToSet::new(reg);
     walker.walk(ty, config, &mut Vec::new());
     if !walker.errs.is_empty() {
@@ -665,14 +667,67 @@ pub fn apply(
             gvk_string(api_version, kind)
         )));
     }
+    // `LastAppliedManager`: if `kubectl` SSA hits conflicts that are all
+    // accounted for by an unchanged `last-applied-configuration` annotation,
+    // retry with `force = true`; if only some conflicts are accounted for,
+    // surface only the remaining (out-of-band) conflicts.
+    let mut applied = match apply_inner(t, &live, &initial_managed, config, &walker.set, force) {
+        Ok(ok) => ok,
+        Err(conflicts) => {
+            if t.manager == KUBECTL_FIELD_MANAGER {
+                if let Some(allowed) = allowed_conflicts_from_last_applied(t, &live) {
+                    let remaining: Vec<(ManagerId, Path)> = conflicts
+                        .iter()
+                        .filter(|(_, p)| !allowed.has(&p.0))
+                        .cloned()
+                        .collect();
+                    if remaining.is_empty() {
+                        apply_inner(t, &live, &initial_managed, config, &walker.set, true)
+                            .map_err(|c| conflict_error(&c))?
+                    } else {
+                        return Err(conflict_error(&remaining));
+                    }
+                } else {
+                    return Err(conflict_error(&conflicts));
+                }
+            } else {
+                return Err(conflict_error(&conflicts));
+            }
+        }
+    };
+    // `LastAppliedUpdater`: keep `last-applied-configuration` in sync when
+    // `kubectl` SSA writes to an object that already carries the annotation.
+    if t.manager == KUBECTL_FIELD_MANAGER && has_last_applied(&applied.object) {
+        update_last_applied(&mut applied.object, config);
+        applied.changed = !equals(&live, &applied.object);
+    }
+    Ok(applied)
+}
+
+/// Core `SkipNonApplied → StructuredMerge → ManagedFieldsUpdater → StripMeta`
+/// apply step; returns raw `(ManagerId, Path)` conflicts so
+/// `LastAppliedManager` can filter or auto-force CSA-owned fields.
+fn apply_inner(
+    t: &Target<'_>,
+    live: &Value,
+    initial_managed: &Managed,
+    config: &Value,
+    config_set: &FieldSet,
+    force: bool,
+) -> Result<Applied, Vec<(ManagerId, Path)>> {
+    let mut managed = initial_managed.clone();
+    if managed.is_empty() && has_uid(live) {
+        before_first_apply(t, live, &mut managed);
+    }
+    let (reg, ty) = (t.reg(), t.ty());
     let me = ManagerId::new(t.manager, OPERATION_APPLY, t.api_version, t.subresource);
-    let merged = merge(reg, ty, Some(&live), Some(config)).unwrap_or_default();
+    let merged = merge(reg, ty, Some(live), Some(config)).unwrap_or_default();
     let last = managed.get(&me).cloned();
     let time = last.as_ref().and_then(|o| o.time);
     managed.insert(
         me.clone(),
         Owned {
-            set: t.scope.filter(&walker.set),
+            set: t.scope.filter(config_set),
             api_version: t.api_version.to_owned(),
             time,
         },
@@ -681,8 +736,8 @@ pub fn apply(
         Some(l) => prune(t, merged, &managed, &l.set),
         None => merged,
     };
-    update_owners(t, &live, &merged, &mut managed, &me, force)?;
-    let changed = !equals(&live, &merged);
+    update_owners(t, live, &merged, &mut managed, &me, force)?;
+    let changed = !equals(live, &merged);
     if let Some(o) = managed.get_mut(&me) {
         if changed {
             o.time = Some(t.now);
@@ -693,10 +748,336 @@ pub fn apply(
         }
     }
     Ok(Applied {
-        object: if changed { merged } else { live },
+        object: if changed { merged } else { live.clone() },
         changed,
         managed_fields: encode(&managed),
     })
+}
+
+/// `lastAppliedManager.allowedConflictsFromLastApplied`: returns the set of
+/// fields recorded in `live`'s `last-applied-configuration` annotation whose
+/// current values in `live` still match that annotation (unchanged out-of-band).
+fn allowed_conflicts_from_last_applied(t: &Target<'_>, live: &Value) -> Option<FieldSet> {
+    let raw = last_applied_annotation(live)?;
+    let parsed = Value::from_json(raw.as_bytes(), rk_dyndoc::ParseLimits::default()).ok()?;
+    if !matches!(parsed, Value::Map(_)) {
+        return None;
+    }
+    let la_api_version = parsed.get("apiVersion").and_then(Value::as_str)?;
+    let la_kind = parsed.get("kind").and_then(Value::as_str)?;
+    if la_api_version != t.api_version || la_kind != t.kind {
+        return None;
+    }
+    let (reg, ty) = (t.reg(), t.ty());
+    // Upstream `lastappliedmanager.go:112`: strictly convert/validate `live`
+    // against the target schema (including associative-list key uniqueness)
+    // before granting any migration exception; fail closed if invalid.
+    let mut live_walker = ToSet::validate_only(reg);
+    live_walker.walk(ty, live, &mut Vec::new());
+    if !live_walker.errs.is_empty() {
+        return None;
+    }
+    let mut walker = ToSet::new(reg);
+    walker.walk(ty, &parsed, &mut Vec::new());
+    if !walker.errs.is_empty() {
+        return None;
+    }
+    let cmp = compare(reg, ty, &parsed, live);
+    Some(
+        walker
+            .set
+            .difference(&cmp.modified)
+            .difference(&cmp.added)
+            .difference(&cmp.removed),
+    )
+}
+
+/// Non-empty `metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]`.
+fn last_applied_annotation(obj: &Value) -> Option<&str> {
+    obj.get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(LAST_APPLIED_CONFIG_ANNOTATION))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// `lastAppliedUpdater.hasLastApplied`.
+fn has_last_applied(obj: &Value) -> bool {
+    last_applied_annotation(obj).is_some()
+}
+
+/// Bounded streaming JSON encoder for `last-applied-configuration` that
+/// aborts early as soon as the output would exceed `limit` bytes without
+/// cloning or materializing oversized configurations.
+struct BoundedJsonBuf {
+    buf: Vec<u8>,
+    scratch: Vec<u8>,
+    limit: usize,
+}
+
+const MAX_LAST_APPLIED_DEPTH: usize = 512;
+const LAST_APPLIED_STR_CHUNK: usize = 4096;
+
+impl BoundedJsonBuf {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(256).saturating_add(1)),
+            scratch: Vec::new(),
+            limit,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.buf.len())
+    }
+
+    fn push_byte(&mut self, b: u8) -> Result<(), ()> {
+        if self.buf.len() >= self.limit {
+            return Err(());
+        }
+        self.buf.push(b);
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        if bytes.len() > self.remaining() {
+            return Err(());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_json_str(&mut self, s: &str) -> Result<(), ()> {
+        // Escaped JSON string is always at least `s.len() + 2` bytes.
+        if s.len().saturating_add(2) > self.remaining() {
+            return Err(());
+        }
+        self.push_byte(b'"')?;
+        let mut rest = s;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(LAST_APPLIED_STR_CHUNK);
+            while end > 0 && !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let (Some(chunk), Some(tail)) = (rest.get(..end), rest.get(end..)) else {
+                return Err(());
+            };
+            if chunk.is_empty() {
+                return Err(());
+            }
+            self.scratch.clear();
+            rk_api_meta::write_json_string(chunk, &mut self.scratch);
+            let Some(inner) = self.scratch.get(1..self.scratch.len().saturating_sub(1)) else {
+                return Err(());
+            };
+            if inner.len() > self.remaining() {
+                return Err(());
+            }
+            self.buf.extend_from_slice(inner);
+            rest = tail;
+        }
+        self.push_byte(b'"')
+    }
+
+    fn write_value(&mut self, v: &Value, depth: usize) -> Result<(), ()> {
+        if depth > MAX_LAST_APPLIED_DEPTH {
+            return Err(());
+        }
+        match v {
+            Value::Null => self.write_bytes(b"null"),
+            Value::Bool(true) => self.write_bytes(b"true"),
+            Value::Bool(false) => self.write_bytes(b"false"),
+            Value::Int(i) => {
+                use std::io::Write as _;
+                self.scratch.clear();
+                write!(&mut self.scratch, "{i}").map_err(|_| ())?;
+                if self.scratch.len() > self.remaining() {
+                    return Err(());
+                }
+                self.buf.extend_from_slice(&self.scratch);
+                Ok(())
+            }
+            Value::Float(f) => {
+                self.scratch.clear();
+                rk_api_meta::write_json_float(*f, &mut self.scratch);
+                if self.scratch.len() > self.remaining() {
+                    return Err(());
+                }
+                self.buf.extend_from_slice(&self.scratch);
+                Ok(())
+            }
+            Value::Str(s) => self.write_json_str(s),
+            Value::List(l) => {
+                self.push_byte(b'[')?;
+                for (i, elem) in l.iter().enumerate() {
+                    if i > 0 {
+                        self.push_byte(b',')?;
+                    }
+                    self.write_value(elem, depth + 1)?;
+                }
+                self.push_byte(b']')
+            }
+            Value::Map(m) => {
+                self.push_byte(b'{')?;
+                for (i, (k, val)) in m.iter().enumerate() {
+                    if i > 0 {
+                        self.push_byte(b',')?;
+                    }
+                    self.write_json_str(k)?;
+                    self.push_byte(b':')?;
+                    self.write_value(val, depth + 1)?;
+                }
+                self.push_byte(b'}')
+            }
+        }
+    }
+
+    fn write_annotations_map(
+        &mut self,
+        anns: &BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Result<(), ()> {
+        self.push_byte(b'{')?;
+        let mut first = true;
+        for (k, v) in anns {
+            if k.as_str() == LAST_APPLIED_CONFIG_ANNOTATION {
+                continue;
+            }
+            if !core::mem::replace(&mut first, false) {
+                self.push_byte(b',')?;
+            }
+            self.write_json_str(k)?;
+            self.push_byte(b':')?;
+            // Upstream `unstructured/helpers.go`: `null` annotation map values
+            // serialize as `""`.
+            if v.is_null() {
+                self.write_bytes(b"\"\"")?;
+            } else {
+                self.write_value(v, depth + 1)?;
+            }
+        }
+        self.push_byte(b'}')
+    }
+
+    fn write_metadata_map(
+        &mut self,
+        meta: &BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Result<(), ()> {
+        self.push_byte(b'{')?;
+        let mut first = true;
+        for (k, v) in meta {
+            if k.as_str() == "annotations" {
+                match v {
+                    Value::Null => continue,
+                    Value::Map(anns) => {
+                        if !core::mem::replace(&mut first, false) {
+                            self.push_byte(b',')?;
+                        }
+                        self.write_json_str(k)?;
+                        self.push_byte(b':')?;
+                        self.write_annotations_map(anns, depth + 1)?;
+                    }
+                    other => {
+                        if !core::mem::replace(&mut first, false) {
+                            self.push_byte(b',')?;
+                        }
+                        self.write_json_str(k)?;
+                        self.push_byte(b':')?;
+                        self.write_value(other, depth + 1)?;
+                    }
+                }
+                continue;
+            }
+            if !core::mem::replace(&mut first, false) {
+                self.push_byte(b',')?;
+            }
+            self.write_json_str(k)?;
+            self.push_byte(b':')?;
+            self.write_value(v, depth + 1)?;
+        }
+        self.push_byte(b'}')
+    }
+
+    fn write_root(&mut self, config: &Value) -> Result<(), ()> {
+        let Value::Map(root) = config else {
+            return self.write_value(config, 0);
+        };
+        self.push_byte(b'{')?;
+        for (i, (k, v)) in root.iter().enumerate() {
+            if i > 0 {
+                self.push_byte(b',')?;
+            }
+            self.write_json_str(k)?;
+            self.push_byte(b':')?;
+            if k.as_str() == "metadata" {
+                if let Value::Map(meta) = v {
+                    self.write_metadata_map(meta, 1)?;
+                    continue;
+                }
+            }
+            self.write_value(v, 1)?;
+        }
+        self.push_byte(b'}')
+    }
+}
+
+/// Encodes `config` for `last-applied-configuration` (compact JSON with nested
+/// `last-applied-configuration` stripped, `null` annotation values normalized
+/// to `""`, plus trailing `\n` matching upstream `unstructured/helpers.go`)
+/// iff the JSON payload fits within `max_json_bytes` (so the returned string
+/// is at most `max_json_bytes + 1` bytes).
+pub(super) fn encode_last_applied_bounded(config: &Value, max_json_bytes: usize) -> Option<String> {
+    let mut writer = BoundedJsonBuf::new(max_json_bytes);
+    writer.write_root(config).ok()?;
+    writer.buf.push(b'\n');
+    String::from_utf8(writer.buf).ok()
+}
+
+/// `internal.SetLastApplied`: updates `last-applied-configuration` on `obj`
+/// using a bounded streaming encoder capped to the remaining
+/// `TOTAL_ANNOTATION_SIZE_LIMIT` (`256 KiB`) budget; drops the annotation if
+/// total annotation size (including the trailing `\n`) would exceed the limit.
+fn update_last_applied(obj: &mut Value, config: &Value) {
+    let Some(anns_map) = obj
+        .as_map_mut()
+        .and_then(|m| m.get_mut("metadata"))
+        .and_then(Value::as_map_mut)
+        .and_then(|m| m.get_mut("annotations"))
+        .and_then(Value::as_map_mut)
+    else {
+        return;
+    };
+    // Match upstream `unstructured/helpers.go`: `null` annotation map values
+    // become `""` when reading/writing annotations and computing total size.
+    let mut other_bytes = 0_usize;
+    for (k, v) in anns_map.iter_mut() {
+        if v.is_null() {
+            *v = Value::Str(String::new());
+        }
+        if k.as_str() != LAST_APPLIED_CONFIG_ANNOTATION {
+            other_bytes = other_bytes
+                .saturating_add(k.len())
+                .saturating_add(v.as_str().map_or(0, str::len));
+        }
+    }
+    let overhead = other_bytes
+        .saturating_add(LAST_APPLIED_CONFIG_ANNOTATION.len())
+        .saturating_add(1); // trailing '\n'
+    let Some(json_budget) =
+        rk_api_meta::validation::TOTAL_ANNOTATION_SIZE_LIMIT.checked_sub(overhead)
+    else {
+        anns_map.remove(LAST_APPLIED_CONFIG_ANNOTATION);
+        return;
+    };
+    if let Some(encoded) = encode_last_applied_bounded(config, json_budget) {
+        anns_map.insert(
+            LAST_APPLIED_CONFIG_ANNOTATION.to_owned(),
+            Value::Str(encoded),
+        );
+    } else {
+        anns_map.remove(LAST_APPLIED_CONFIG_ANNOTATION);
+    }
 }
 
 /// `true` when the object exists (`hasUID`).
