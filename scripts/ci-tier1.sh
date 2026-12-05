@@ -200,6 +200,10 @@ run_step "kubectl-rollout-scale-events syntax check" env PYTHONPYCACHEPREFIX="$p
 run_step "kubectl-rollout-scale-events run.sh syntax check" bash -n tools/kubectl-rollout-scale-events/run.sh
 run_step "kubectl-exec-attach-cp syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-exec-attach-cp/test_exec_attach_cp.py
 run_step "kubectl-exec-attach-cp run.sh syntax check" bash -n tools/kubectl-exec-attach-cp/run.sh
+run_step "kubectl-core-green unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-core-green/test_core_green.py
+run_step "kubectl-core-green unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-core-green/test_core_green.py
+run_step "kubectl-core-green run_core_green.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-core-green/run_core_green.py
+run_step "kubectl-core-green run.sh syntax check" bash -n tools/kubectl-core-green/run.sh
 run_step "kubectl-crd syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-crd/test_crd.py
 run_step "kubectl-crd run.sh syntax check" bash -n tools/kubectl-crd/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
