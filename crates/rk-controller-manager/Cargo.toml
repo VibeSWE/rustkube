@@ -26,6 +26,9 @@ rk-controller-runtime.workspace = true
 rk-informer.workspace = true
 rk-volume-binding.workspace = true
 rk-wire.workspace = true
+# Node-identity claim recovery records (`issuedRecoveries` JSON map).
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]

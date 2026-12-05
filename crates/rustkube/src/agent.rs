@@ -937,6 +937,16 @@ pub async fn request_node_client_certificate<C: RkClient>(
 /// rejection cleanup), so two overlapping agent starts / rotations sharing
 /// a data dir never both generate a key and overwrite each other's pending
 /// enrollment. Released when dropped (the descriptor is closed).
+///
+/// Enrollment holds it as an `Arc<EnrollLock>` and moves a clone INTO
+/// every blocking closure that reads, writes, installs or removes
+/// enrollment files ([`locked_blocking`]): cancelling (dropping) the async
+/// enrollment future therefore never releases the `flock` while such a
+/// file operation is still running on the blocking pool.
+///
+/// Every acquisition also `fsync`s `pki` and its ancestor chain
+/// ([`fsync_dir_chain`]), even when they already existed, before anything
+/// is submitted.
 #[derive(Debug)]
 pub struct EnrollLock {
     _fd: rustix::fd::OwnedFd,
@@ -945,11 +955,21 @@ pub struct EnrollLock {
 impl EnrollLock {
     /// Blocks until the lock of `data_dir` is held. The lock file is opened
     /// `O_NOFOLLOW` (never through a symlink) relative to the
-    /// `O_NOFOLLOW`-opened `pki` directory and created `0600`.
+    /// `O_NOFOLLOW`-opened `pki` directory and created `0600`. Once held,
+    /// `pki`, `<data-dir>`, its parent and the rest of the ancestor chain
+    /// are `fsync`ed ([`fsync_dir_chain`]).
     ///
     /// # Errors
     /// Filesystem failures.
     pub fn acquire(data_dir: &Path) -> Result<Self, AgentError> {
+        Self::acquire_with(data_dir, &mut fsync_dir)
+    }
+
+    /// [`Self::acquire`] making directories durable with `sync`.
+    fn acquire_with(
+        data_dir: &Path,
+        sync: &mut dyn FnMut(&Path) -> Result<(), AgentError>,
+    ) -> Result<Self, AgentError> {
         use rustix::fs::{FlockOperation, Mode, OFlags};
 
         let (dir, pki_dir) = open_pki_dir(data_dir)?;
@@ -971,14 +991,35 @@ impl EnrollLock {
                 pki_dir.display()
             ))
         })?;
+        // An earlier process may have crashed after `mkdir(pki)` (or of
+        // `<data-dir>`) but before `fsync`ing its parent: "already exists"
+        // proves nothing about durability, so sync the chain every time.
+        fsync_dir_chain(&pki_dir, sync)?;
         Ok(Self { _fd: fd })
     }
 }
 
 /// [`EnrollLock::acquire`] off the async workers.
-async fn enroll_lock(data_dir: &Path) -> Result<EnrollLock, AgentError> {
+async fn enroll_lock(data_dir: &Path) -> Result<Arc<EnrollLock>, AgentError> {
     let dir = data_dir.to_path_buf();
-    blocking(move || EnrollLock::acquire(&dir)).await
+    blocking(move || EnrollLock::acquire(&dir).map(Arc::new)).await
+}
+
+/// [`blocking`] under `lock`: an `Arc` clone of the lock moves INTO the
+/// blocking closure and is dropped only after `f` returned, so the kernel
+/// `flock` stays held until the file operation finished even when the
+/// awaiting enrollment future is dropped (cancelled) meanwhile.
+async fn locked_blocking<T: Send + 'static>(
+    lock: &Arc<EnrollLock>,
+    f: impl FnOnce() -> Result<T, AgentError> + Send + 'static,
+) -> Result<T, AgentError> {
+    let held = Arc::clone(lock);
+    blocking(move || {
+        let out = f();
+        drop(held);
+        out
+    })
+    .await
 }
 
 /// First half of [`enroll_client_certificate`]: under the [`EnrollLock`],
@@ -995,27 +1036,32 @@ pub async fn submit_enrollment<C: RkClient>(
     node: &str,
     expiration: Option<Duration>,
 ) -> Result<PendingEnrollment, AgentError> {
-    let _lock = enroll_lock(data_dir).await?;
-    Box::pin(submit_enrollment_locked(client, data_dir, node, expiration)).await
+    let lock = enroll_lock(data_dir).await?;
+    Box::pin(submit_enrollment_locked(
+        client, &lock, data_dir, node, expiration,
+    ))
+    .await
 }
 
-/// [`submit_enrollment`] with the [`EnrollLock`] already held.
+/// [`submit_enrollment`] with the [`EnrollLock`] already held (`lock`,
+/// moved into every blocking file operation, see [`locked_blocking`]).
 async fn submit_enrollment_locked<C: RkClient>(
     client: &C,
+    lock: &Arc<EnrollLock>,
     data_dir: &Path,
     node: &str,
     expiration: Option<Duration>,
 ) -> Result<PendingEnrollment, AgentError> {
     let resumed = {
         let (dir, n) = (data_dir.to_path_buf(), node.to_owned());
-        blocking(move || load_pending_enrollment(&dir, &n)).await?
+        locked_blocking(lock, move || load_pending_enrollment(&dir, &n)).await?
     };
     let pending = match resumed {
         Some(p) => p,
         None => {
             let p = PendingEnrollment::generate(node)?;
             let (dir, text) = (data_dir.to_path_buf(), p.encode());
-            blocking(move || save_pending_enrollment(&dir, &text)).await?;
+            locked_blocking(lock, move || save_pending_enrollment(&dir, &text)).await?;
             p
         }
     };
@@ -1024,7 +1070,7 @@ async fn submit_enrollment_locked<C: RkClient>(
         Err(EnrollFailure::Retry(e)) => Err(e),
         Err(EnrollFailure::Rejected(e)) => {
             let dir = data_dir.to_path_buf();
-            blocking(move || clear_pending_enrollment(&dir)).await?;
+            locked_blocking(lock, move || clear_pending_enrollment(&dir)).await?;
             Err(e)
         }
     }
@@ -1048,8 +1094,8 @@ pub async fn enroll_client_certificate<C: RkClient>(
     node: &str,
     expiration: Option<Duration>,
 ) -> Result<CertInfo, AgentError> {
-    let _lock = enroll_lock(data_dir).await?;
-    Box::pin(enroll_locked(client, data_dir, node, expiration)).await
+    let lock = enroll_lock(data_dir).await?;
+    Box::pin(enroll_locked(client, &lock, data_dir, node, expiration)).await
 }
 
 /// Bootstrap enrollment (no usable certificate at startup): under the
@@ -1066,37 +1112,42 @@ pub async fn bootstrap_client_certificate<C: RkClient>(
     node: &str,
     expiration: Option<Duration>,
 ) -> Result<CertInfo, AgentError> {
-    let _lock = enroll_lock(data_dir).await?;
+    let lock = enroll_lock(data_dir).await?;
     let installed = {
         let (dir, n) = (data_dir.to_path_buf(), node.to_owned());
-        blocking(move || load_existing_cert(&dir, &n)).await?
+        locked_blocking(&lock, move || load_existing_cert(&dir, &n)).await?
     };
     if let Some(info) = installed {
         return Ok(info);
     }
-    Box::pin(enroll_locked(client, data_dir, node, expiration)).await
+    Box::pin(enroll_locked(client, &lock, data_dir, node, expiration)).await
 }
 
-/// [`enroll_client_certificate`] with the [`EnrollLock`] already held.
+/// [`enroll_client_certificate`] with the [`EnrollLock`] already held
+/// (`lock`, moved into every blocking file operation).
 async fn enroll_locked<C: RkClient>(
     client: &C,
+    lock: &Arc<EnrollLock>,
     data_dir: &Path,
     node: &str,
     expiration: Option<Duration>,
 ) -> Result<CertInfo, AgentError> {
-    let pending = Box::pin(submit_enrollment_locked(client, data_dir, node, expiration)).await?;
+    let pending = Box::pin(submit_enrollment_locked(
+        client, lock, data_dir, node, expiration,
+    ))
+    .await?;
     let issued = match await_issued(client, &pending, node).await {
         Ok(issued) => issued,
         Err(EnrollFailure::Retry(e)) => return Err(e),
         Err(EnrollFailure::Rejected(e)) => {
             let dir = data_dir.to_path_buf();
-            blocking(move || clear_pending_enrollment(&dir)).await?;
+            locked_blocking(lock, move || clear_pending_enrollment(&dir)).await?;
             return Err(e);
         }
     };
     let info = issued.info.clone();
     let dir = data_dir.to_path_buf();
-    blocking(move || {
+    locked_blocking(lock, move || {
         install_client_cert(&dir, &issued.cert_pem, &issued.key_pem)?;
         clear_pending_enrollment(&dir)
     })
@@ -1586,6 +1637,42 @@ fn create_dir_all_fsync(path: &Path, mode: rustix::fs::Mode) -> Result<Vec<PathB
     create_dir_all_with(path, mode, &mut fsync_dir)
 }
 
+/// `true` when `dir` lives on a read-only mount (nothing to make durable).
+fn on_read_only_mount(dir: &Path) -> bool {
+    rustix::fs::statvfs(dir)
+        .is_ok_and(|st| st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+}
+
+/// Makes `pki_dir` (`<data-dir>/pki`) and its ancestor chain durable with
+/// `sync` UNCONDITIONALLY — also directories that already existed, since a
+/// process that crashed after `mkdir` but before `fsync`ing the parent
+/// leaves an entry that "exists" but is not durable. The chain is resolved
+/// to real (canonical) directories and walked upwards: `pki`, `<data-dir>`
+/// and `<data-dir>`'s parent must sync (unless on a read-only mount);
+/// above them the walk is best-effort and stops at `/`, at a read-only
+/// mount, or at the first directory that cannot be synced. Returns the
+/// directories synced, innermost first.
+fn fsync_dir_chain(
+    pki_dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> Result<(), AgentError>,
+) -> Result<Vec<PathBuf>, AgentError> {
+    let real = std::fs::canonicalize(pki_dir)
+        .map_err(|e| agent_err(format!("resolve {}: {e}", pki_dir.display())))?;
+    let mut synced = Vec::new();
+    for (depth, dir) in real.ancestors().enumerate() {
+        if on_read_only_mount(dir) {
+            break;
+        }
+        match sync(dir) {
+            Ok(()) => synced.push(dir.to_path_buf()),
+            // pki, <data-dir>, <data-dir>'s parent: mandatory.
+            Err(e) if depth < 3 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(synced)
+}
+
 /// Creates `<data-dir>/pki` (`0700`; it, `<data-dir>` and any other newly
 /// created ancestor are `fsync`ed together with their parent directories,
 /// see [`create_dir_all_fsync`]) and opens it `O_NOFOLLOW | O_DIRECTORY`,
@@ -1899,9 +1986,10 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     // A renewal submitted before a crash / lost response (with a still
     // valid certificate) is resumed over mTLS by the rotator.
     let resume_pending = {
-        let _lock = enroll_lock(&cfg.data_dir).await?;
+        let lock = enroll_lock(&cfg.data_dir).await?;
         let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
-        blocking(move || load_pending_enrollment(&dir, &node))
+        // (A malformed pending file is removed: a file mutation under the lock.)
+        locked_blocking(&lock, move || load_pending_enrollment(&dir, &node))
             .await?
             .is_some()
     };
@@ -2074,6 +2162,131 @@ mod tests {
         let fresh = base.join("fresh-data");
         let (_fd, got) = open_pki_dir(&fresh).expect("open_pki_dir");
         assert_eq!(got, fresh.join("pki"));
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    /// A fresh per-test directory under the system temp dir.
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base =
+            std::env::temp_dir().join(format!("rk-agent-{tag}-{}-{nanos:x}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("scratch");
+        base
+    }
+
+    /// R5 P1-5: EVERY enrollment lock acquisition `fsync`s `pki`,
+    /// `<data-dir>` and `<data-dir>`'s parent (and further ancestors) even
+    /// when they ALREADY existed (an earlier process may have crashed after
+    /// `mkdir` but before syncing the parent).
+    #[test]
+    fn lock_acquisition_fsyncs_existing_pki_and_its_ancestor_chain() {
+        let base = scratch("chain");
+        let data = base.join("data");
+        let pki = data.join("pki");
+        std::fs::create_dir_all(&pki).expect("pre-existing pki");
+        let mut synced: Vec<PathBuf> = Vec::new();
+        let lock = EnrollLock::acquire_with(&data, &mut |p| {
+            synced.push(p.to_path_buf());
+            fsync_dir(p)
+        })
+        .expect("acquire");
+        let real = |p: &Path| std::fs::canonicalize(p).expect("canonicalize");
+        for dir in [real(&pki), real(&data), real(&base)] {
+            assert!(
+                synced.contains(&dir),
+                "{} not fsynced: {synced:?}",
+                dir.display()
+            );
+        }
+        // Innermost first: pki, then <data-dir>, then its parent.
+        assert_eq!(
+            synced.get(..3),
+            Some(&[real(&pki), real(&data), real(&base)][..])
+        );
+        // A second acquisition (everything exists) syncs the chain again.
+        drop(lock);
+        synced.clear();
+        let _again = EnrollLock::acquire_with(&data, &mut |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .expect("again");
+        assert!(synced.contains(&real(&pki)) && synced.contains(&real(&base)));
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    /// `true` when another open file description can take the enrollment
+    /// lock of `data` right now (non-blocking `flock`).
+    fn lock_free(data: &Path) -> bool {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+        let fd = rustix::fs::open(
+            data.join("pki").join(ENROLL_LOCK_FILE),
+            OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open lock file");
+        match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::WOULDBLOCK) => false,
+            Err(e) => panic!("flock: {e}"),
+        }
+    }
+
+    /// R5 P1-4: dropping (cancelling) an enrollment future while one of its
+    /// blocking file operations is in flight does NOT release the `flock`:
+    /// the closure owns an `Arc` of the lock until it finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_enrollment_keeps_the_flock_until_its_file_op_finishes() {
+        let base = scratch("cancel");
+        let data = base.join("data");
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let dir = data.clone();
+        let enrollment = tokio::spawn(async move {
+            let lock = enroll_lock(&dir).await?;
+            // Stands in for an in-flight pending-enrollment write.
+            locked_blocking(&lock, move || {
+                let _sent = started_tx.send(());
+                let _released = release_rx.recv();
+                let _sent = done_tx.send(());
+                Ok(())
+            })
+            .await
+        });
+        let started =
+            tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("join");
+        assert!(started.is_ok(), "blocking file op never started");
+        enrollment.abort();
+        let cancelled = enrollment.await.expect_err("aborted");
+        assert!(cancelled.is_cancelled());
+        // The async future is gone; the file op is still running: the lock
+        // must still be held.
+        assert!(
+            !lock_free(&data),
+            "flock released while the blocking file op is in flight"
+        );
+        release_tx.send(()).expect("release");
+        let finished =
+            tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("join");
+        assert!(finished.is_ok());
+        // Released once the closure returned: a blocking acquire succeeds.
+        let d = data.clone();
+        let reacquired = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || EnrollLock::acquire(&d)),
+        )
+        .await
+        .expect("lock released after the file op")
+        .expect("join");
+        assert!(reacquired.is_ok());
+        drop(reacquired);
         drop(std::fs::remove_dir_all(&base));
     }
 

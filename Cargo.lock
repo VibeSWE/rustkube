@@ -1814,6 +1814,8 @@ dependencies = [
  "rk-ssa",
  "rk-volume-binding",
  "rk-wire",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

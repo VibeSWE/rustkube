@@ -50,9 +50,11 @@ use rk_client_api::{
 };
 use rk_client_remote::{RemoteClient, RemoteClientConfig};
 use rk_controller_manager::csr::{
-    CLAIM_KEY_CSR_UID, CLAIM_KEY_EXPIRES_AT, CLAIM_KEY_NODE, CLAIM_LABEL, CLAIM_NAMESPACE,
-    ClaimOutcome, CsrControllerConfig, NodeClaim, REASON_NODE_IDENTITY_CLAIMED, REASON_RECOVERED,
-    acquire_claim, claim_name, collect_csr_at, gc_due, reconcile_csr_at, request_sha256,
+    CLAIM_KEY_CERT_FINGERPRINTS, CLAIM_KEY_CSR_UID, CLAIM_KEY_EXPIRES_AT,
+    CLAIM_KEY_FINGERPRINTS_TRACKED, CLAIM_KEY_ISSUED_RECOVERIES, CLAIM_KEY_NODE, CLAIM_LABEL,
+    CLAIM_NAMESPACE, ClaimOutcome, CsrControllerConfig, NodeClaim, REASON_NODE_IDENTITY_CLAIMED,
+    REASON_RECOVERED, acquire_claim, claim_name, collect_csr_at, gc_due, reconcile_csr_at,
+    request_sha256,
 };
 use rk_controller_manager::resource::Kube;
 use rk_proxy::rk_proxy_model::Protocol;
@@ -1365,7 +1367,7 @@ async fn interrupted_enrollment_resumes_the_exact_pending_csr_after_restart() {
     // and its recorded issuance are unchanged.
     let claim = claim_of(&admin, "node-g").await.unwrap();
     assert_eq!(claim.csr_uid, first_uid);
-    assert_eq!(claim.issued_cert_pem, pem);
+    assert_eq!(recovery_pem(&claim, &again), Some(pem.clone()));
     assert_eq!(condition(&again, "Approved"), Some(REASON_RECOVERED));
     eventually("node-g Ready", WAIT, || node_ready(&admin, "node-g")).await;
     assert!(g.shutdown().await.is_none());
@@ -1456,6 +1458,14 @@ async fn claim_of(admin: &RemoteClient, node: &str) -> Option<NodeClaim> {
         .await
         .ok()?;
     NodeClaim::from_config_map(&cm.0)
+}
+
+/// The recovery record `claim` holds for `csr`'s exact PKCS#10 request.
+fn recovery_pem(claim: &NodeClaim, csr: &CertificateSigningRequest) -> Option<String> {
+    claim
+        .issued_recoveries
+        .get(&request_sha256(csr)?)
+        .map(|r| r.cert_pem.clone())
 }
 
 fn cert_not_after(c: &CertificateSigningRequest) -> i64 {
@@ -2076,11 +2086,7 @@ async fn old_owner_certificate_cannot_self_renew_in_a_new_ownership_generation()
     let claim1 = claim_of(&admin, "node-f").await.unwrap();
     assert_eq!(claim1.owner_generation, 1);
     assert!(claim1.has_fingerprint(&cert_sha256(&cert1)));
-    assert_eq!(claim1.issued_cert_pem, cert1);
-    assert_eq!(
-        Some(claim1.issued_request_sha256.clone()),
-        request_sha256(&w1_boot.0)
-    );
+    assert_eq!(recovery_pem(&claim1, &w1_boot.0), Some(cert1.clone()));
     let w1 = cert_client(&url, &ca, &dir.join("w1.pem"), &cert1, &g1.key_pem);
 
     // Within generation 1 the owner renews as itself; the API server
@@ -2193,7 +2199,10 @@ async fn old_owner_certificate_cannot_self_renew_in_a_new_ownership_generation()
     let claim3 = claim_of(&admin, "node-f").await.unwrap();
     assert_eq!(claim3.owner_generation, 2);
     assert!(claim3.has_fingerprint(&cert_sha256(&renewed2)));
-    assert_eq!(claim3.issued_cert_pem, renewed2);
+    assert_eq!(
+        recovery_pem(&claim3, &csr_named(&admin, "w2-renew").await),
+        Some(renewed2)
+    );
     server.shutdown().await.unwrap();
 }
 
@@ -2239,7 +2248,7 @@ async fn renewal_issued_while_down_is_recovered_after_gc_and_old_cert_expiry() {
     assert!(stamped_sha256(&renewal).is_some());
     assert!(a.shutdown().await.is_none());
     let claim = claim_of(&admin, "node-v").await.unwrap();
-    assert_eq!(claim.issued_cert_pem, renewed);
+    assert_eq!(recovery_pem(&claim, &renewal), Some(renewed.clone()));
     assert!(claim.has_fingerprint(&cert_sha256(&renewed)));
 
     // While down: the renewal CSR is garbage-collected and the installed
@@ -2545,6 +2554,308 @@ async fn gc_never_treats_a_malformed_claim_as_covering_an_issued_cert() {
     assert!(backfilled.has_fingerprint(&cert_sha256(
         &String::from_utf8(legacy.status.certificate.clone().unwrap()).unwrap()
     )));
+    server.shutdown().await.unwrap();
+}
+
+// --- Astra 6.2 R5 P1 regressions ------------------------------------------
+
+/// Rewrites the claim of `node` into its R4 (pre-fingerprint) shape: no
+/// `certFingerprints`, no tracking marker, no recovery records.
+async fn downgrade_claim_to_r4(admin: &RemoteClient, node: &str) {
+    let mut cm = get::<Kube<ConfigMap>>(admin, Some(CLAIM_NAMESPACE), &claim_name(node).unwrap())
+        .await
+        .unwrap();
+    let data = cm.0.data.as_mut().unwrap();
+    for key in [
+        CLAIM_KEY_CERT_FINGERPRINTS,
+        CLAIM_KEY_FINGERPRINTS_TRACKED,
+        CLAIM_KEY_ISSUED_RECOVERIES,
+    ] {
+        data.remove(key);
+    }
+    admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+}
+
+/// R5 P1-1: a claim persisted by R4 (no `certFingerprints`) whose issuing
+/// CSR was already garbage-collected is migrated by the LIVE node's first
+/// self-renewal: the server-stamped fingerprint of its authenticating
+/// certificate is pinned into the current generation (resourceVersion
+/// preconditioned) and the renewal is issued. A later takeover resets the
+/// fingerprints, so the old certificate can never renew (or migrate) again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_r4_claim_is_migrated_by_the_live_nodes_self_renewal() {
+    let (dir, server, admin) = Box::pin(start_claims_server("claims-r4-migrate")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(3600),
+        ..CsrControllerConfig::default()
+    };
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let url = server.server_url().to_owned();
+
+    // R4 era: node-l bootstrapped, its CSR then garbage-collected; the
+    // claim carries no fingerprints at all.
+    let (_, g1) = Box::pin(create_csr_as(
+        &admin,
+        &as_bootstrapper(),
+        "l-boot",
+        "node-l",
+    ))
+    .await;
+    assert!(reconcile(&admin, &signer, &cfg, "l-boot", unix_now()).await);
+    let cert1 = issued_pem(&admin, "l-boot").await.unwrap();
+    delete_csr(&admin, "l-boot").await;
+    downgrade_claim_to_r4(&admin, "node-l").await;
+    let legacy_cm = get::<Kube<ConfigMap>>(
+        &admin,
+        Some(CLAIM_NAMESPACE),
+        &claim_name("node-l").unwrap(),
+    )
+    .await
+    .unwrap();
+    let legacy = claim_of(&admin, "node-l").await.unwrap();
+    assert!(legacy.is_legacy() && !legacy.has_fingerprint(&cert_sha256(&cert1)));
+
+    // The live node renews with its (R4-issued) certificate.
+    let w1 = cert_client(&url, &ca, &dir.join("l1.pem"), &cert1, &g1.key_pem);
+    Box::pin(create_csr_as(&w1, &ctx(), "l-renew", "node-l")).await;
+    let renew = csr_named(&admin, "l-renew").await;
+    assert_eq!(stamped_sha256(&renew), Some(cert_sha256(&cert1)));
+    assert!(reconcile(&admin, &signer, &cfg, "l-renew", unix_now()).await);
+    let renew = csr_named(&admin, "l-renew").await;
+    assert!(
+        condition(&renew, "Denied").is_none() && condition(&renew, "Failed").is_none(),
+        "{:?}",
+        renew.status.conditions
+    );
+    let renewed = issued_pem(&admin, "l-renew").await.unwrap();
+    let migrated_cm = get::<Kube<ConfigMap>>(
+        &admin,
+        Some(CLAIM_NAMESPACE),
+        &claim_name("node-l").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        migrated_cm.0.metadata.resource_version,
+        legacy_cm.0.metadata.resource_version
+    );
+    let migrated = NodeClaim::from_config_map(&migrated_cm.0).unwrap();
+    assert!(!migrated.is_legacy() && migrated.fingerprints_tracked);
+    assert!(migrated.has_fingerprint(&cert_sha256(&cert1)), "pinned");
+    assert!(migrated.has_fingerprint(&cert_sha256(&renewed)));
+    assert_eq!(
+        (migrated.owner_generation, migrated.csr_uid.as_str()),
+        (legacy.owner_generation, legacy.csr_uid.as_str())
+    );
+
+    // Takeover after expiry: the new generation starts with fresh
+    // fingerprints; the old certificate is rejected (never re-migrated).
+    delete_csr(&admin, "l-renew").await;
+    let mut cm = migrated_cm;
+    cm.0.data.as_mut().unwrap().insert(
+        CLAIM_KEY_EXPIRES_AT.to_owned(),
+        (unix_now() - 1).to_string(),
+    );
+    admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+    Box::pin(create_csr_as(
+        &admin,
+        &as_bootstrapper(),
+        "l2-boot",
+        "node-l",
+    ))
+    .await;
+    assert!(reconcile(&admin, &signer, &cfg, "l2-boot", unix_now()).await);
+    let cert2 = issued_pem(&admin, "l2-boot").await.unwrap();
+    let taken = claim_of(&admin, "node-l").await.unwrap();
+    assert_eq!(taken.owner_generation, legacy.owner_generation + 1);
+    assert!(taken.has_fingerprint(&cert_sha256(&cert2)));
+    for old in [&cert1, &renewed] {
+        assert!(!taken.has_fingerprint(&cert_sha256(old)), "reset");
+    }
+    Box::pin(create_csr_as(&w1, &ctx(), "l-old", "node-l")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "l-old", unix_now()).await);
+    assert_denied_claimed(&csr_named(&admin, "l-old").await, "Denied");
+    assert_eq!(claim_of(&admin, "node-l").await.unwrap(), taken);
+    server.shutdown().await.unwrap();
+}
+
+/// R5 P1-2: recovery records are keyed by request digest. The agent's
+/// renewal was issued, then it went down before installing it; an
+/// operator meanwhile approved ANOTHER certificate for the same node; the
+/// renewal CSR was garbage-collected and the old certificate expired. On
+/// restart the agent re-creates its EXACT persisted renewal request and
+/// still recovers its EXACT renewed certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_is_recovered_after_a_later_operator_issuance_for_the_node() {
+    let dir = test_dir("recover-multi");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let cfg = agent_config(&url, &ca, "node-w", &dir, "10.244.10.0/24", 0.7);
+    let a = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    eventually("node-w Ready", WAIT, || node_ready(&admin, "node-w")).await;
+
+    // Renewal persisted + submitted over mTLS and issued; the agent goes
+    // down before installing it.
+    let pending = Box::pin(submit_enrollment(
+        a.client(),
+        &cfg.data_dir,
+        "node-w",
+        cfg.cert_expiration,
+    ))
+    .await
+    .unwrap();
+    let renewed = eventually("renewal issued", WAIT, || {
+        issued_pem(&admin, &pending.csr_name)
+    })
+    .await;
+    let renewal = csr_named(&admin, &pending.csr_name).await;
+    assert!(a.shutdown().await.is_none());
+
+    // An operator approves another certificate for node-w meanwhile.
+    let (operator_pem, _) = Box::pin(operator_issued(&admin, "op-node-w", "node-w")).await;
+    let operator_csr = csr_named(&admin, "op-node-w").await;
+    let claim = claim_of(&admin, "node-w").await.unwrap();
+    assert_eq!(recovery_pem(&claim, &operator_csr), Some(operator_pem));
+    assert_eq!(
+        recovery_pem(&claim, &renewal),
+        Some(renewed.clone()),
+        "the later issuance must not displace the renewal's record"
+    );
+
+    // While down: both CSRs garbage-collected, the old certificate expired.
+    delete_csr(&admin, &pending.csr_name).await;
+    delete_csr(&admin, "op-node-w").await;
+    let old = generate_node_client_csr("node-w").unwrap();
+    let past = FixedClock::new(unix_now() - 7200);
+    let expired = rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &past)
+        .unwrap()
+        .sign_public_key(
+            &LeafCertSpec::client("system:node:node-w", vec!["system:nodes".to_owned()])
+                .with_validity_secs(600),
+            &old.public_key,
+            &past,
+        )
+        .unwrap();
+    write_client_cert(&cfg.client_cert_path(), &expired.cert_pem, &old.key_pem).unwrap();
+
+    // Restart: the EXACT persisted renewal request recovers its cert.
+    let r = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    let again = csr_named(&admin, &pending.csr_name).await;
+    assert_eq!(condition(&again, "Approved"), Some(REASON_RECOVERED));
+    assert_eq!(
+        again.status.certificate.as_deref(),
+        Some(renewed.as_bytes())
+    );
+    assert_eq!(
+        r.rotation().current().unwrap().serial_hex,
+        inspect_client_cert(&renewed, "node-w").unwrap().serial_hex
+    );
+    let on_disk = std::fs::read_to_string(cfg.client_cert_path()).unwrap();
+    assert!(on_disk.starts_with(renewed.trim_end()) && on_disk.contains(pending.key_pem.trim()));
+    eventually("node-w Ready", WAIT, || node_ready(&admin, "node-w")).await;
+    assert!(r.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}
+
+/// R5 P1-3: a well-formed claim `ConfigMap` naming ANOTHER node never
+/// covers an issued certificate: backfill is stale (the claim is neither
+/// rewritten to this node nor extended) and GC refuses to delete the
+/// still-valid issued request until a claim of the right node covers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_never_backfills_a_claim_naming_another_node() {
+    let (_dir, server, admin) = Box::pin(start_claims_server("gc-wrong-node")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(4 * 3600),
+        ..CsrControllerConfig::default()
+    };
+    let legacy = Box::pin(legacy_issued_csr(
+        &admin,
+        &signer,
+        "wn-gc",
+        "node-wn",
+        2 * 3600,
+    ))
+    .await;
+    let claim = claim_name("node-wn").unwrap();
+    let foreign = NodeClaim {
+        node: "node-other".to_owned(),
+        csr_uid: "someone-else".to_owned(),
+        expires_at: unix_now() + 60,
+        claimed_at: 1,
+        owner_generation: 1,
+        owner_public_key: "ab".repeat(32),
+        cert_fingerprints: Vec::new(),
+        fingerprints_tracked: true,
+        issued_recoveries: BTreeMap::new(),
+    };
+    let written = Box::pin(admin.create_typed(
+        &ctx(),
+        &Kube::new(foreign.to_config_map(&claim)),
+        &CreateOptions::default(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(claim_of(&admin, "node-wn").await, Some(foreign.clone()));
+
+    let not_after = cert_not_after(&legacy);
+    let gc_at = legacy.metadata.creation_timestamp.unix_seconds() + 3600;
+    assert!(gc_at < not_after && gc_due(&legacy, gc_at, &cfg));
+    assert!(!gc(&admin, &cfg, &legacy, gc_at).await);
+    assert_eq!(
+        csr_named(&admin, "wn-gc").await.metadata.uid,
+        legacy.metadata.uid
+    );
+    let after = get::<Kube<ConfigMap>>(&admin, Some(CLAIM_NAMESPACE), &claim)
+        .await
+        .unwrap();
+    assert_eq!(after.0.data, written.0.data, "never rewritten / extended");
+    assert_eq!(
+        after
+            .0
+            .data
+            .as_ref()
+            .unwrap()
+            .get(CLAIM_KEY_NODE)
+            .map(String::as_str),
+        Some("node-other")
+    );
+
+    // Once the foreign claim is removed, GC backfills the right node's
+    // claim and only then deletes.
+    admin
+        .delete(
+            &ctx(),
+            &ObjectRef::new(
+                Kube::<ConfigMap>::gvr(),
+                NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+                &claim,
+            ),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let current = csr_named(&admin, "wn-gc").await;
+    assert!(gc(&admin, &cfg, &current, gc_at).await);
+    let backfilled = claim_of(&admin, "node-wn").await.unwrap();
+    assert_eq!(backfilled.node, "node-wn");
+    assert!(backfilled.expires_at >= not_after);
     server.shutdown().await.unwrap();
 }
 
