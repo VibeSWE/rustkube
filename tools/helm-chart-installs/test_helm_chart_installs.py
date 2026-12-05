@@ -97,6 +97,10 @@ MODE_FAKE = "fake-runtime"
 RUN_DIR_PREFIX = "rk-helm-run-"
 NODE_NAME = "rk-helm-node"
 INSTALL_TIMEOUT_S = 180
+# Real mode: pods get source NAT for off-node traffic (see `Cluster` bring-up).
+POD_EGRESS_MASQUERADE = True
+# Bytes of `kubectl get events` kept in the report when `helm install --wait` fails.
+EVENTS_TAIL_BYTES = 6000
 WAIT_FAIL_TIMEOUT_S = 20
 SETTLE_TIMEOUT_S = 90.0
 REMOTE_CACHE_DIR = "/var/cache/rustkube-helm-chart-installs"
@@ -1220,6 +1224,11 @@ class Lifecycle:
             "at_return": at_return,
             "samples": sampler.samples,
         }
+        if not cmd_ok(cmd):
+            # Keep what explains a failed wait (probe failures, image pulls) in the report.
+            events = self.kubectl("install-failure-events", "get", "events", "--sort-by=.lastTimestamp")
+            self.ev["install"]["events_on_failure"] = (events.get("stdout") or "")[-EVENTS_TAIL_BYTES:]
+            log("events after the failed install:\n" + self.ev["install"]["events_on_failure"])
         self.must(cmd, "helm install --wait")
         self.cross_pod("install", at_return, self.chart["message"])
 
@@ -1518,7 +1527,12 @@ class RealCluster(Cluster):
             self.ip_fwd_path.write_text("1\n", encoding="utf-8")
             self.prev_ip_fwd = prev
         cni_bin_dir = cds.ensure_cni_plugins(self.run_dir, pathlib.Path(self.args.cni_bin_dir) if self.args.cni_bin_dir else None)
-        cni_conf_dir, _ = cds.write_cni_config(self.run_dir)
+        # Pods need off-node egress here: the frontend resolves the backend's
+        # full Service name, which the resolver first expands with the node's
+        # own search domains; CoreDNS must be able to forward those to the
+        # upstream resolver and get NXDOMAIN back, or every lookup stalls past
+        # the readiness probe's timeout.
+        cni_conf_dir, _ = cds.write_cni_config(self.run_dir, ip_masq=POD_EGRESS_MASQUERADE)
         host_ipv4 = cds.detect_host_ipv4()
         # Pods reach the API server through the `kubernetes` Service: listen on every address.
         self.spawn("0.0.0.0", [

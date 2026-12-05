@@ -831,6 +831,21 @@ class TestCliAndStaging(unittest.TestCase):
         self.assertTrue(all(m.isfile() and m.uid == 0 and not (m.mode & 0o077) for m in members.values()))
         self.assertFalse([n for n in members if n.startswith("/") or ".." in n or "__pycache__" in n])
 
+    def test_real_cluster_gives_pods_off_node_egress(self) -> None:
+        # The CoreDNS gate keeps its default (no source NAT); this gate opts in.
+        import tempfile
+
+        self.assertTrue(mod.POD_EGRESS_MASQUERADE)
+        for want in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                conf_dir, _ = mod.cds.write_cni_config(pathlib.Path(tmp), ip_masq=want)
+                conf = json.loads((conf_dir / "10-rk-coredns.conflist").read_text(encoding="utf-8"))
+            self.assertIs(conf["plugins"][0]["ipMasq"], want)
+        with tempfile.TemporaryDirectory() as tmp:
+            conf_dir, _ = mod.cds.write_cni_config(pathlib.Path(tmp))
+            conf = json.loads((conf_dir / "10-rk-coredns.conflist").read_text(encoding="utf-8"))
+        self.assertIs(conf["plugins"][0]["ipMasq"], False)
+
     def test_remote_command(self) -> None:
         argv = mod.remote_argv(self.args("--ssh-host", "example-node", "--work-dir", "/tmp/w", "--helm", "4"), "/tmp/w/" + mod.RUN_DIR_PREFIX + "stage-x")
         self.assertEqual(argv[:4], ["sudo", "python3", "/tmp/w/rk-helm-run-stage-x/tools/helm-chart-installs/test_helm_chart_installs.py", "--node-local"])
