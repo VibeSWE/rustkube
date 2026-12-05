@@ -50,6 +50,7 @@ struct CertFileWatch {
     cert_path: PathBuf,
     key_path: PathBuf,
     reload_interval: Duration,
+    private: bool,
 }
 
 struct ActivePool {
@@ -165,10 +166,12 @@ impl RemoteClient {
                 cert_path,
                 key_path,
                 reload_interval,
+                private,
             }) => Some(CertFileWatch {
                 cert_path: cert_path.clone(),
                 key_path: key_path.clone(),
                 reload_interval: *reload_interval,
+                private: *private,
             }),
             _ => None,
         };
@@ -275,7 +278,7 @@ impl RemoteClient {
 
         // Perform async file reads strictly outside the sync RwLock.
         let (cert_raw, key_raw) =
-            read_client_cert_files_async(&watch.cert_path, &watch.key_path).await?;
+            read_client_cert_files_async(&watch.cert_path, &watch.key_path, watch.private).await?;
         let candidate_fp = CertFingerprint::new(cert_raw.clone(), key_raw.clone());
         if existing_fp.as_ref() == Some(&candidate_fp) {
             let mut guard = self

@@ -15,7 +15,7 @@
 //! to the pre-created [`FAKE_NODE`].
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_batch::Job;
+use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
@@ -139,6 +140,7 @@ obj_impl!(ControllerRevision,);
 obj_impl!(Job, status);
 obj_impl!(ReplicationController, status);
 obj_impl!(PodDisruptionBudget, status);
+obj_impl!(CertificateSigningRequest, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -498,6 +500,8 @@ pub(crate) struct FakeServer {
     paused_get_responses: Arc<Mutex<Vec<PausedGetResponse>>>,
     /// `(kind key, name)` of every GET served.
     get_log: Arc<Mutex<Vec<(String, String)>>>,
+    /// Caller usernames of every LIST / WATCH served (informer identity).
+    pub(crate) reader_users: Arc<Mutex<BTreeSet<String>>>,
     /// One-shot `(kind key, name)`: the DELETE is applied, then answered
     /// `500` (response lost).
     lost_deletes: Arc<Mutex<Vec<(String, String)>>>,
@@ -602,6 +606,12 @@ impl FakeServer {
             decode_box::<PodDisruptionBudget>,
             true,
         );
+        reg(
+            "certificates.k8s.io",
+            "certificatesigningrequests",
+            decode_box::<CertificateSigningRequest>,
+            false,
+        );
         // Track 09 storage kinds (+ what the scheduler writes / watches).
         reg(
             "",
@@ -677,6 +687,7 @@ impl FakeServer {
             named_create_faults: Arc::default(),
             paused_get_responses: Arc::default(),
             get_log: Arc::default(),
+            reader_users: Arc::default(),
             lost_deletes: Arc::default(),
             node_reports: Arc::default(),
             named_delete_faults: Arc::default(),
@@ -2105,6 +2116,11 @@ impl FakeServer {
                 m.take_status(incoming.as_ref());
                 m
             }
+            Some(Subresource::Custom(s)) if s == "approval" => {
+                let mut m = old.clone_box();
+                m.take_status(incoming.as_ref());
+                m
+            }
             Some(Subresource::Finalize) => {
                 let mut m = old.clone_box();
                 let fins = incoming
@@ -2625,10 +2641,14 @@ impl RkClient for FakeServer {
 
     async fn list(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &ListOptions,
     ) -> Result<ListResult<RawObject>, ClientError> {
+        self.reader_users
+            .lock()
+            .unwrap()
+            .insert(ctx.caller_identity().username.clone());
         let key = Self::kind_key(&collection.gvr);
         let paused = {
             let mut p = self.paused_lists.lock().unwrap();
@@ -2709,10 +2729,14 @@ impl RkClient for FakeServer {
 
     async fn watch(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &WatchOptions,
     ) -> Result<Self::Watch, ClientError> {
+        self.reader_users
+            .lock()
+            .unwrap()
+            .insert(ctx.caller_identity().username.clone());
         self.do_watch(collection, opts)
     }
 

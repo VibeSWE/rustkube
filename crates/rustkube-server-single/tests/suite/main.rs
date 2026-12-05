@@ -45,11 +45,11 @@ use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
     BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPhaseGate, BootstrapPlan,
     CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_UPGRADE_PENDING,
-    MARKER_V2_COMPLETE, RBAC_AWAITING_BOOTSTRAP_DENY_REASON, RBAC_UNHEALTHY_DENY_REASON,
-    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
-    encode_legacy_bootstrap_marker, load_rbac_from_store_consistent, load_rbac_snapshot_from_store,
-    node_controller_identity, parse_bootstrap_marker, rbac_syncer_identity,
-    serviceaccount_controller_identity,
+    MARKER_V2_COMPLETE, MARKER_V3_COMPLETE, RBAC_AWAITING_BOOTSTRAP_DENY_REASON,
+    RBAC_UNHEALTHY_DENY_REASON, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
+    bootstrap_identity, encode_legacy_bootstrap_marker, load_rbac_from_store_consistent,
+    load_rbac_snapshot_from_store, node_controller_identity, parse_bootstrap_marker,
+    r1_service_account_rules, rbac_syncer_identity, serviceaccount_controller_identity,
 };
 use rustkube_server_single::controllers::RbacSnapshotSource;
 use rustkube_server_single::pki::create_dir_all_durable_with_sync;
@@ -2669,8 +2669,8 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     let marker_entry = marker_entry.expect("server-private internal bootstrap marker must exist");
     assert_eq!(
         marker_entry.value.as_ref(),
-        MARKER_V2_COMPLETE,
-        "completed (interrupted-first-boot recovery) bootstrap must commit `v2-complete`"
+        MARKER_V3_COMPLETE,
+        "completed (interrupted-first-boot recovery) bootstrap must commit `v3-complete`"
     );
     // Must NOT store the bootstrap marker as a normal kube-system ConfigMap.
     let cm_err = remote1
@@ -2965,7 +2965,7 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .unwrap();
     assert_eq!(
         marker4_entry.map(|e| e.value.to_vec()),
-        Some(MARKER_V2_COMPLETE.to_vec())
+        Some(MARKER_V3_COMPLETE.to_vec())
     );
     handle4.shutdown().await.unwrap();
 }
@@ -2978,8 +2978,21 @@ fn r4_p1_1_bootstrap_marker_and_plan_contract() {
         BootstrapMarker::InProgress
     );
     assert_eq!(
-        parse_bootstrap_marker(MARKER_V2_COMPLETE),
+        parse_bootstrap_marker(MARKER_V3_COMPLETE),
         BootstrapMarker::Complete
+    );
+    assert_eq!(
+        parse_bootstrap_marker(MARKER_V2_COMPLETE),
+        BootstrapMarker::CompleteV2
+    );
+    assert_eq!(
+        parse_bootstrap_marker(&encode_legacy_bootstrap_marker(2)),
+        BootstrapMarker::CompleteV2,
+        "legacy `bootstrap-version=2` still needs the v3 migration"
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::CompleteV2), 40),
+        BootstrapPlan::MigrateV3
     );
     assert_eq!(
         parse_bootstrap_marker(&encode_legacy_bootstrap_marker(CURRENT_BOOTSTRAP_VERSION)),
@@ -3654,7 +3667,11 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
             assert!(
                 !matches!(
                     base,
-                    "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+                    "secrets"
+                        | "configmaps"
+                        | "persistentvolumeclaims"
+                        | "persistentvolumes"
+                        | "serviceaccounts"
                 ),
                 "ClusterRole/system:node must not retain {r:?}"
             );
@@ -3729,6 +3746,62 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
     }
 
     let node_ctx = RequestContext::new(Identity::node("pvc-node").unwrap());
+
+    // ServiceAccounts are graph-scoped for the local node too (Astra 6.2 R1
+    // P1-6): only the ServiceAccount its own Pod runs as is readable.
+    remote
+        .create_typed(
+            &admin_ctx,
+            &SaObj(ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "unreferenced-sa".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lb.get_typed::<SaObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unreferenced-sa",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "the local node must not read a ServiceAccount none of its Pods uses"
+    );
+    let consumer_sa = remote
+        .get_typed::<PodObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "pvc-consumer",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .spec
+        .service_account_name;
+    assert_eq!(
+        consumer_sa, "default",
+        "ServiceAccount admission defaults it"
+    );
+    lb.get_typed::<SaObj>(
+        &node_ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "default",
+        &GetOptions::default(),
+    )
+    .await
+    .unwrap();
+
     let unref_ref = ObjectRef::new(
         PvcObj::gvr(),
         NamespaceScope::Namespaced("default".to_owned()),
@@ -4849,7 +4922,155 @@ async fn r5_p1_1_pre_marker_narrows_persisted_system_node_without_restoring_revo
         .get(KEY_BOOTSTRAP_MARKER, None)
         .await
         .unwrap();
-    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V2_COMPLETE);
+    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V3_COMPLETE);
+    handle2.shutdown().await.unwrap();
+}
+
+/// [agent-join R2 P1-4] A store whose bootstrap completed under R1
+/// (`v2-complete`) still carries the R1 default `ClusterRole/system:node`
+/// rules granting `get` on EVERY ServiceAccount. Booting it runs the
+/// versioned v3 migration: exactly those rules are removed in place
+/// (an unrelated admin edit survives), `v3-complete` is committed, and the
+/// node's `GET` of an unrelated ServiceAccount is `403`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_join_r2_p1_4_v3_migration_narrows_r1_system_node_service_accounts() {
+    let dir = TempDir::new().unwrap();
+    let node = "mig-node";
+    let handle1 = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    remote1
+        .create_typed(
+            &admin_ctx,
+            &SaObj(ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "unrelated".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let node_cert = handle1
+        .pki()
+        .issue_client_cert(
+            &format!("system:node:{node}"),
+            vec!["system:nodes".to_owned(), "system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let ca = handle1.pki().ca_cert_pem().to_owned();
+    let creds = (node_cert.cert_pem.clone(), node_cert.key_pem.to_string());
+    let sa_path = "/api/v1/namespaces/default/serviceaccounts/unrelated";
+    let (code, body) = raw_https_get(
+        handle1.local_addr(),
+        sa_path,
+        &ca,
+        Some((&creds.0, &creds.1)),
+    )
+    .await;
+    assert_eq!(code, 403, "a fresh v3 store never grants it: {body}");
+
+    // Recreate the R1 state: the R1 default ServiceAccount rules plus an
+    // unrelated admin edit, under the R1 `v2-complete` marker.
+    let admin_edit = rk_api_rbac::PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["widgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    let mut node_cr = remote1
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let rules = node_cr.0.rules.get_or_insert_with(Vec::new);
+    rules.extend(r1_service_account_rules());
+    rules.push(admin_edit.clone());
+    let r1_rules = rules.clone();
+    remote1
+        .update_typed(&admin_ctx, &node_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+    let addr1 = handle1.local_addr();
+    wait_until("R1 system:node grants the unrelated SA", || {
+        let (ca, creds) = (ca.clone(), creds.clone());
+        async move {
+            raw_https_get(addr1, sa_path, &ca, Some((&creds.0, &creds.1)))
+                .await
+                .0
+                == 200
+        }
+    })
+    .await;
+    handle1
+        .store()
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_MARKER,
+            MARKER_V2_COMPLETE.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        load_rbac_from_store_consistent(handle1.store())
+            .await
+            .unwrap()
+            .1,
+        BootstrapPlan::MigrateV3
+    );
+    handle1.shutdown().await.unwrap();
+
+    let handle2 = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    let (code, body) = raw_https_get(
+        handle2.local_addr(),
+        sa_path,
+        &ca,
+        Some((&creds.0, &creds.1)),
+    )
+    .await;
+    assert_eq!(
+        code, 403,
+        "migrated store must deny the unrelated SA: {body}"
+    );
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let migrated = remote2
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .rules
+        .unwrap_or_default();
+    for r1 in r1_service_account_rules() {
+        assert!(!migrated.contains(&r1), "R1 rule {r1:?} must be removed");
+    }
+    assert!(migrated.contains(&admin_edit), "unrelated admin edit kept");
+    let expected: Vec<_> = r1_rules
+        .into_iter()
+        .filter(|r| !r1_service_account_rules().contains(r))
+        .collect();
+    assert_eq!(migrated, expected, "only the R1 rules are removed");
+    let (marker, _) = handle2
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V3_COMPLETE);
     handle2.shutdown().await.unwrap();
 }
 
@@ -5819,7 +6040,7 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
             async move {
                 matches!(
                     store.get(KEY_BOOTSTRAP_MARKER, None).await,
-                    Ok((Some(e), _)) if e.value.as_ref() == MARKER_V2_COMPLETE
+                    Ok((Some(e), _)) if e.value.as_ref() == MARKER_V3_COMPLETE
                 )
             }
         },
@@ -6049,8 +6270,8 @@ async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_c
     let marker = store.get(KEY_BOOTSTRAP_MARKER, None).await.unwrap().0;
     assert_eq!(
         marker.map(|e| e.value.to_vec()),
-        Some(MARKER_V2_COMPLETE.to_vec()),
-        "UpgradePreMarker bootstrap converges to v2-complete"
+        Some(MARKER_V3_COMPLETE.to_vec()),
+        "UpgradePreMarker bootstrap converges to v3-complete"
     );
     let (cache, _) = load_rbac_from_store_consistent(&store).await.unwrap();
     let mut rbac_after = Vec::new();
@@ -6688,4 +6909,517 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
         weak_pipeline.upgrade().is_none(),
         "external ApiPipeline must be completely dropped after SingleNodeServer shutdown"
     );
+}
+
+/// coredns-stock R1 P1-4: a cluster bootstrapped by an older server
+/// (`v2-complete`, no `system:rk-controller-manager` RBAC, no migration
+/// marker) receives the controller-manager ClusterRole + ClusterRoleBinding
+/// exactly once on upgrade (`MigrateV3` plan, which also commits
+/// `v3-complete`); an admin who later deletes them keeps that decision
+/// across restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
+    Box::pin(controller_manager_rbac_is_granted_once_on_upgrade_from(
+        MARKER_V2_COMPLETE,
+    ))
+    .await;
+}
+
+/// Same guarantee for a store bootstrapped by the agent-join release:
+/// already `v3-complete` (`Steady` plan), but still without the
+/// controller-manager RBAC and its migration marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_v3_complete_store_gets_controller_manager_rbac_once() {
+    Box::pin(controller_manager_rbac_is_granted_once_on_upgrade_from(
+        MARKER_V3_COMPLETE,
+    ))
+    .await;
+}
+
+/// Whether the controller-manager ClusterRole / ClusterRoleBinding exist.
+async fn controller_manager_rbac_exists(remote: &RemoteClient) -> (bool, bool) {
+    use rustkube_server_single::authz::ROLE_CONTROLLER_MANAGER;
+    let ctx = RequestContext::new(Identity::apiserver());
+    let cr = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .is_ok();
+    let crb = remote
+        .get_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .is_ok();
+    (cr, crb)
+}
+
+/// Deletes the controller-manager ClusterRoleBinding and ClusterRole.
+async fn delete_controller_manager_rbac(remote: &RemoteClient) {
+    use rustkube_server_single::authz::ROLE_CONTROLLER_MANAGER;
+    let ctx = RequestContext::new(Identity::apiserver());
+    remote
+        .delete_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The raw value stored at `key`, if any.
+async fn stored_value(store: &RaftStore, key: &[u8]) -> Option<Vec<u8>> {
+    let (entry, _) = store.get(key, None).await.unwrap();
+    entry.map(|e| e.value.to_vec())
+}
+
+/// The stored `(bootstrap marker, RBAC migration marker)` pair.
+async fn bootstrap_and_migration_markers(store: &RaftStore) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    use rustkube_server_single::authz::KEY_RBAC_MIGRATION_MARKER;
+    (
+        stored_value(store, KEY_BOOTSTRAP_MARKER).await,
+        stored_value(store, KEY_RBAC_MIGRATION_MARKER).await,
+    )
+}
+
+/// Boots fresh, rewinds the store to a pre-upgrade one carrying
+/// `pre_upgrade_marker` (no controller-manager RBAC, no migration marker),
+/// then checks the grant happens exactly once across restarts.
+async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
+    pre_upgrade_marker: &'static [u8],
+) {
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+    };
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let upgraded = (
+        Some(MARKER_V3_COMPLETE.to_vec()),
+        Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+    );
+
+    // 1. Fresh boot: full bootstrap creates both, records the migration and
+    //    commits the current bootstrap marker.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(controller_manager_rbac_exists(&remote).await, (true, true));
+    assert_eq!(bootstrap_and_migration_markers(h.store()).await, upgraded);
+
+    // 2. Turn it into a pre-upgrade store: no controller-manager RBAC, no
+    //    migration marker, and the older release's bootstrap marker.
+    delete_controller_manager_rbac(&remote).await;
+    h.store()
+        .txn(TxnRequest::delete(KEY_RBAC_MIGRATION_MARKER, None))
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_MARKER,
+            pre_upgrade_marker.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    // 3. Upgrade boot (`MigrateV3` or `Steady` plan): granted once, both
+    //    markers committed.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(
+        controller_manager_rbac_exists(&remote).await,
+        (true, true),
+        "upgrade of an older store must grant the controller-manager RBAC"
+    );
+    assert_eq!(bootstrap_and_migration_markers(h.store()).await, upgraded);
+
+    // 4. Admin revokes both; the next restarts never recreate them.
+    delete_controller_manager_rbac(&remote).await;
+    h.shutdown().await.unwrap();
+    for _ in 0..2 {
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(
+            controller_manager_rbac_exists(&remote).await,
+            (false, false),
+            "admin-revoked controller-manager RBAC must never be recreated"
+        );
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// coredns-stock R2 P1-5: a store bootstrapped by the first coredns-stock
+/// release carries the **exact** R1 `system:rk-controller-manager` role
+/// (broad create grants, no namespace-cleanup grants) and no migration
+/// marker. The upgrade replaces its rules in place (resourceVersion-guarded)
+/// before the marker is written; a role an administrator customised is
+/// preserved untouched (and the marker is still written).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
+    use rk_api_rbac::PolicyRule;
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        controller_manager_cluster_role, controller_manager_cluster_role_r1,
+    };
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let get_role = |remote: RemoteClient| async move {
+        remote
+            .get_typed::<CrObj>(
+                &RequestContext::new(Identity::apiserver()),
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap()
+    };
+    let r1 = controller_manager_cluster_role_r1();
+    let current = controller_manager_cluster_role();
+    assert_ne!(r1.rules, current.rules, "R1 and current rules must differ");
+    let mut custom_rules = r1.rules.clone().unwrap();
+    custom_rules.push(PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["widgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    });
+
+    for (rules, want, what) in [
+        (r1.rules.clone(), current.rules.clone(), "exact R1 role"),
+        (
+            Some(custom_rules.clone()),
+            Some(custom_rules.clone()),
+            "customised role",
+        ),
+    ] {
+        // Make the store look like an R1 (`127db85`) cluster.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let mut role = get_role(remote.clone()).await;
+        role.0.rules = rules;
+        remote
+            .update_typed(&admin_ctx, &role, &UpdateOptions::default())
+            .await
+            .unwrap();
+        h.store()
+            .txn(TxnRequest::delete(KEY_RBAC_MIGRATION_MARKER, None))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        // Upgrade boot.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let role = get_role(remote.clone()).await;
+        assert_eq!(role.0.rules, want, "{what}");
+        let (m, _) = h
+            .store()
+            .get(KEY_RBAC_MIGRATION_MARKER, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            m.map(|e| e.value.to_vec()),
+            Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+            "{what}"
+        );
+        h.shutdown().await.unwrap();
+
+        // Once migrated, restarts never touch it again.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(get_role(remote).await.0.rules, want, "{what} after restart");
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// coredns-stock R3 P1-4: a store that already passed through `12500f7`
+/// carries the `v3-controller-manager` marker — written *without* the R1
+/// role upgrade. The fresh `v4-controller-manager` repair still upgrades an
+/// exact R1 role in place (resourceVersion-guarded), while a role the admin
+/// deleted (with its binding) or customised is preserved; restarts after
+/// the v4 marker never touch it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
+    use rk_api_rbac::PolicyRule;
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
+        MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        controller_manager_cluster_role_r1,
+    };
+    #[derive(Clone, Copy, Debug)]
+    enum Prior {
+        ExactR1,
+        Custom,
+        Deleted,
+    }
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let r1 = controller_manager_cluster_role_r1();
+    let current = controller_manager_cluster_role();
+    let mut custom_rules = r1.rules.clone().unwrap();
+    custom_rules.push(PolicyRule {
+        verbs: Some(vec!["list".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["gadgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    });
+    for prior in [Prior::ExactR1, Prior::Custom, Prior::Deleted] {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        let get = |remote: RemoteClient| async move {
+            let ctx = RequestContext::new(Identity::apiserver());
+            let cr = remote
+                .get_typed::<CrObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER,
+                    &GetOptions::default(),
+                )
+                .await
+                .ok();
+            let crb = remote
+                .get_typed::<CrbObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_ok();
+            (cr.map(|r| r.0.rules), crb)
+        };
+        // Make the store look like R1 -> `12500f7`: `v3` marker + the role
+        // in the prior state.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        match prior {
+            Prior::ExactR1 | Prior::Custom => {
+                let mut role = remote
+                    .get_typed::<CrObj>(
+                        &admin_ctx,
+                        NamespaceScope::Cluster,
+                        ROLE_CONTROLLER_MANAGER,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                role.0.rules = if matches!(prior, Prior::ExactR1) {
+                    r1.rules.clone()
+                } else {
+                    Some(custom_rules.clone())
+                };
+                remote
+                    .update_typed(&admin_ctx, &role, &UpdateOptions::default())
+                    .await
+                    .unwrap();
+            }
+            Prior::Deleted => {
+                remote
+                    .delete_typed::<CrbObj>(
+                        &admin_ctx,
+                        NamespaceScope::Cluster,
+                        ROLE_CONTROLLER_MANAGER,
+                        &DeleteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                remote
+                    .delete_typed::<CrObj>(
+                        &admin_ctx,
+                        NamespaceScope::Cluster,
+                        ROLE_CONTROLLER_MANAGER,
+                        &DeleteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V3_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        let want = match prior {
+            Prior::ExactR1 => (Some(current.rules.clone()), true),
+            Prior::Custom => (Some(Some(custom_rules.clone())), true),
+            Prior::Deleted => (None, false),
+        };
+        // Upgrade boot, then a restart: same outcome, v4 marker recorded.
+        for boot in ["upgrade", "restart"] {
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            let (rules, crb) = get(remote).await;
+            assert_eq!((rules, crb), want, "{prior:?} after {boot}");
+            let (m, _) = h
+                .store()
+                .get(KEY_RBAC_MIGRATION_MARKER, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                m.map(|e| e.value.to_vec()),
+                Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+                "{prior:?} after {boot}"
+            );
+            h.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// coredns-stock R1 P1-6: with the in-process controller manager running,
+/// exactly one controller (the server's own) creates `default`
+/// ServiceAccounts, so every new namespace consistently gets the configured
+/// `automountServiceAccountToken: false` opt-out — never a racing default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p1_6_single_default_sa_owner_applies_automount_policy() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    cfg.automount_default_sa_token = false;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let names: Vec<String> = (0..12).map(|i| format!("sa-owner-{i}")).collect();
+    for n in &names {
+        let ns = NsObj(Namespace {
+            type_meta: Namespace::type_meta(),
+            metadata: ObjectMeta {
+                name: n.clone(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        });
+        remote
+            .create_typed(&ctx, &ns, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let mut uids = BTreeMap::new();
+    for n in &names {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sa = loop {
+            if let Ok(sa) = remote
+                .get_typed::<SaObj>(
+                    &ctx,
+                    NamespaceScope::Namespaced(n.clone()),
+                    "default",
+                    &GetOptions::default(),
+                )
+                .await
+            {
+                break sa;
+            }
+            assert!(Instant::now() < deadline, "{n}: default SA never created");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            sa.0.automount_service_account_token,
+            Some(false),
+            "{n}: default SA must carry the configured automount opt-out"
+        );
+        uids.insert(n.clone(), sa.0.metadata.uid.clone());
+    }
+    // No second creator: the objects stay exactly as created.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    for n in &names {
+        let sa = remote
+            .get_typed::<SaObj>(
+                &ctx,
+                NamespaceScope::Namespaced(n.clone()),
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sa.0.automount_service_account_token, Some(false), "{n}");
+        assert_eq!(uids.get(n), Some(&sa.0.metadata.uid), "{n}: recreated");
+    }
+    handle.shutdown().await.unwrap();
+}
+
+/// R1 P2: `EndpointSlice/default/kubernetes` advertises `--node-ip` only while
+/// the apiserver listener is reachable on it, and a loopback-only restart
+/// deletes the stale apiserver-managed slice instead of keeping it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
+    use rk_proxy::EndpointSliceResource;
+    let dir = TempDir::new().unwrap();
+    let cfg = |wildcard: bool| {
+        let mut c = durable_cfg(dir.path(), "slice-node");
+        c.node_ip = "192.0.2.10".parse().unwrap();
+        if wildcard {
+            c.bind_addr = "0.0.0.0:0".parse().unwrap();
+        }
+        c
+    };
+    let ctx = RequestContext::new(Identity::apiserver());
+    let get = |remote: RemoteClient| {
+        let ctx = ctx.clone();
+        async move {
+            remote
+                .get_typed::<EndpointSliceResource>(
+                    &ctx,
+                    NamespaceScope::Namespaced("default".to_owned()),
+                    "kubernetes",
+                    &GetOptions::default(),
+                )
+                .await
+        }
+    };
+
+    // Wildcard listener: reachable on the node IP -> advertised.
+    let h = SingleNodeServer::start(cfg(true)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let slice = get(remote).await.expect("slice published").0;
+    let addrs: Vec<String> = slice
+        .endpoints
+        .iter()
+        .flatten()
+        .flat_map(|e| e.addresses.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(addrs, ["192.0.2.10"]);
+    h.shutdown().await.unwrap();
+
+    // Loopback-only restart: the node IP is NOT reachable -> stale slice deleted.
+    let h = SingleNodeServer::start(cfg(false)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let err = get(remote).await.expect_err("stale slice must be deleted");
+    assert!(err.is_not_found(), "{err}");
+    h.shutdown().await.unwrap();
 }

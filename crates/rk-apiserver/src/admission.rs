@@ -24,7 +24,7 @@ use rk_admission::{
     ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
 };
 use rk_api_authentication::TokenRequest;
-use rk_api_core::{LimitRange, Namespace, Pod, ServiceAccount};
+use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
 use rk_api_meta::ObjectMeta;
 use rk_api_scheduling::PriorityClass;
 use rk_client_api::Identity;
@@ -99,6 +99,9 @@ pub(crate) struct Snapshot {
     namespace: Option<(String, NamespaceState)>,
     service_account: Option<(String, String, ServiceAccountInfo)>,
     pod: Option<(String, String, Pod)>,
+    /// The `Node` a Pod's `kind: Node` owner reference names (mirror Pods:
+    /// `NodeRestriction` verifies the owner UID against it).
+    node: Option<Box<Node>>,
     limit_ranges: Vec<LimitRange>,
     priority_classes: Option<Vec<PriorityClassInfo>>,
 }
@@ -164,6 +167,13 @@ impl ClusterStateLookup for Snapshot {
             .filter(|(ns, n, _)| ns == namespace && n == name)
             .map(|(_, _, p)| p.clone())
     }
+
+    fn get_node(&self, name: &str) -> Option<Node> {
+        self.node
+            .as_ref()
+            .filter(|n| n.metadata.name == name)
+            .map(|n| (**n).clone())
+    }
 }
 
 fn subresource(sub: &str) -> Option<Subresource> {
@@ -213,6 +223,18 @@ impl<S: KvStore> ApiPipeline<S> {
         let Some(pod) = pod else {
             return Ok(snap);
         };
+        if let Some(owner) = pod
+            .metadata
+            .owner_references
+            .iter()
+            .find(|o| o.kind == "Node" && !o.name.is_empty())
+        {
+            // Boxed: keeps every Pod write future (which awaits this
+            // snapshot) small for the rare mirror-Pod lookup.
+            snap.node = Box::pin(self.lookup::<Node>("", &owner.name))
+                .await?
+                .map(Box::new);
+        }
         let sa = if pod.spec.service_account_name.is_empty() {
             "default"
         } else {

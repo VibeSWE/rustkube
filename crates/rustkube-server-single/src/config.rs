@@ -20,6 +20,10 @@ pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
 pub const DEFAULT_POD_CIDR: &str = "10.244.0.0/16";
 /// Default `--node-name`.
 pub const DEFAULT_NODE_NAME: &str = "rustkube-node";
+/// Default `--cluster-domain` (upstream kubelet `--cluster-domain`).
+pub const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
+/// Default `--resolv-conf` (upstream kubelet `--resolv-conf`).
+pub const DEFAULT_RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Default `--data-dir`.
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/rustkube";
 /// Default `rustkube-rt` API socket (`--runtime-socket`), aligned with
@@ -59,7 +63,14 @@ impl Ipv4Cidr {
     /// ClusterIP for a service CIDR.
     #[must_use]
     pub fn first_host(self) -> Ipv4Addr {
-        Ipv4Addr::from(u32::from(self.addr).wrapping_add(1))
+        self.nth_host(1)
+    }
+
+    /// `offset`-th host address (`network + offset`), e.g. `+10` for `kube-dns`
+    /// (`10.96.0.10` in `10.96.0.0/12`).
+    #[must_use]
+    pub fn nth_host(self, offset: u32) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr).wrapping_add(offset))
     }
 
     /// `true` if `other` lies entirely inside `self`.
@@ -243,6 +254,20 @@ pub struct ServerConfig {
     pub service_cidr: Ipv4Cidr,
     /// Pod network range assigned to the node (`spec.podCIDR`).
     pub pod_cidr: Ipv4Cidr,
+    /// Cluster DNS IP (`kube-dns` Service ClusterIP) injected into `ClusterFirst`
+    /// pods' `/etc/resolv.conf` (default: `service_cidr + 10`, e.g. `10.96.0.10`).
+    pub cluster_dns: Option<IpAddr>,
+    /// Cluster DNS domain suffix (default: `"cluster.local"`).
+    pub cluster_domain: String,
+    /// Node upstream `resolv.conf` path for `dnsPolicy: Default` pods.
+    pub resolv_conf: PathBuf,
+    /// Run the Phase-1 `rk-controller-manager` core controllers (`Deployment`,
+    /// `ReplicaSet`, `EndpointSlice`, `Namespace`, `ServiceAccount`,
+    /// `RootCaPublisher`, `GarbageCollector`) in-process.
+    pub enable_controllers: bool,
+    /// Run `rk-proxy` (`inet rustkube_proxy` nftables Service proxy) in-process
+    /// when using [`RuntimeMode::Rt`].
+    pub enable_proxy: bool,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
     /// Optional JSON-lines audit log file (in addition to the in-memory ring).
@@ -279,9 +304,78 @@ pub struct ServerConfig {
     /// state lives under `<data-dir>/csi-local`, CSI targets under
     /// `<data-dir>/kubelet/csi`.
     pub local_csi: bool,
+    /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
+    pub agent_join: Option<AgentJoin>,
+}
+
+/// Default lifetime of kubelet client certificates issued to joined agents.
+pub const DEFAULT_KUBELET_CERT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Default age of a joined worker's `kube-node-lease` Lease after which it
+/// is tainted `node.kubernetes.io/unreachable:NoSchedule` (upstream
+/// `nodeLeaseDurationSeconds`).
+pub const DEFAULT_NODE_LEASE_GRACE: Duration = Duration::from_secs(40);
+
+/// Remote `rustkube agent` join settings: kubelet TLS bootstrap tokens
+/// (`<id>.<secret>`, group `system:bootstrappers`), the in-process
+/// `certificates.k8s.io/v1` approver + signer, the multi-node Node
+/// authorizer, Lease-age readiness of joined workers, and an unpinned
+/// scheduler.
+///
+/// `bootstrap_tokens` may be EMPTY (`--enable-agent-join`): enrollment is
+/// then closed, yet every already joined node keeps renewing its client
+/// certificate as itself (`selfnodeclient`) and stays confined by the Node
+/// authorizer.
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgentJoin {
+    /// Accepted bootstrap tokens (secret: never printed by `Debug`).
+    pub bootstrap_tokens: Vec<String>,
+    /// Upper bound of issued kubelet certificate lifetimes (a CSR's
+    /// `expirationSeconds` may only shorten it, never below 10 minutes).
+    pub kubelet_cert_ttl: Duration,
+    /// A joined worker whose Lease is older than this is tainted
+    /// `unreachable:NoSchedule` (no new Pods) until it renews again.
+    pub node_lease_grace: Duration,
+}
+
+impl Default for AgentJoin {
+    fn default() -> Self {
+        Self {
+            bootstrap_tokens: Vec::new(),
+            kubelet_cert_ttl: DEFAULT_KUBELET_CERT_TTL,
+            node_lease_grace: DEFAULT_NODE_LEASE_GRACE,
+        }
+    }
+}
+
+impl core::fmt::Debug for AgentJoin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AgentJoin")
+            .field("bootstrap_tokens", &self.bootstrap_tokens.len())
+            .field("kubelet_cert_ttl", &self.kubelet_cert_ttl)
+            .field("node_lease_grace", &self.node_lease_grace)
+            .finish()
+    }
 }
 
 impl ServerConfig {
+    /// The in-process CSR approver / signer configuration of agent-join mode
+    /// (`None` without `--enable-agent-join`). The control plane's own
+    /// [`ServerConfig::node_name`] is RESERVED from the start, so a
+    /// bootstrap token can never claim it, even before the local kubelet
+    /// registers its `Node`.
+    #[must_use]
+    pub fn csr_controller_config(&self) -> Option<rk_controller_manager::csr::CsrControllerConfig> {
+        let join = self.agent_join.as_ref()?;
+        Some(rk_controller_manager::csr::CsrControllerConfig {
+            max_duration: join.kubelet_cert_ttl,
+            // Enrollment closed (`--enable-agent-join` without tokens): only
+            // `selfnodeclient` renewals are approved.
+            approve_bootstrap: !join.bootstrap_tokens.is_empty(),
+            reserved_node_names: vec![self.node_name.clone()],
+            ..rk_controller_manager::csr::CsrControllerConfig::default()
+        })
+    }
+
     /// Defaults rooted at `data_dir`: durable store, `rustkube-rt` runtime.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
@@ -303,6 +397,11 @@ impl ServerConfig {
                 addr: Ipv4Addr::new(10, 244, 0, 0),
                 prefix: 16,
             },
+            cluster_dns: None,
+            cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
+            resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
+            enable_controllers: true,
+            enable_proxy: true,
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
             },
@@ -316,6 +415,7 @@ impl ServerConfig {
             rt_pod_cgroup_parent: None,
             rt_pod_cgroup_root: None,
             local_csi: true,
+            agent_join: None,
         }
     }
 
@@ -328,6 +428,8 @@ impl ServerConfig {
         c.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         c.metrics_bind_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         c.runtime = RuntimeMode::Fake;
+        c.enable_controllers = false;
+        c.enable_proxy = false;
         c.wal = WalTuning {
             segment_bytes: 4 << 20,
             slots: 4,
@@ -381,6 +483,36 @@ impl ServerConfig {
         self.service_cidr.first_host()
     }
 
+    /// The `kube-dns` ClusterIP injected into `ClusterFirst` pods'
+    /// `/etc/resolv.conf` (`--cluster-dns`, or `service_cidr + 10` = `10.96.0.10`).
+    #[must_use]
+    pub fn cluster_dns_ip(&self) -> IpAddr {
+        self.cluster_dns
+            .unwrap_or_else(|| IpAddr::V4(self.service_cidr.nth_host(10)))
+    }
+
+    /// Non-loopback IPv4 endpoint address published in `EndpointSlice/default/kubernetes`,
+    /// only if the apiserver listener is actually reachable on it:
+    /// `--node-ip` when the listener binds the wildcard address, otherwise the
+    /// (specific) bind address itself. Returns `None` when the server is
+    /// loopback-only (`EndpointSlice` validation forbids `127.0.0.0/8`) — a
+    /// `--node-ip` the listener does not accept on is never advertised.
+    #[must_use]
+    pub fn kubernetes_endpoint_ip(&self) -> Option<Ipv4Addr> {
+        let usable = |ip: IpAddr| match ip {
+            IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_link_local() => {
+                Some(v4)
+            }
+            _ => None,
+        };
+        let bind = self.bind_addr.ip();
+        if bind.is_unspecified() {
+            usable(self.node_ip)
+        } else {
+            usable(bind)
+        }
+    }
+
     /// Rejects configurations that can never work.
     ///
     /// # Errors
@@ -402,6 +534,13 @@ impl ServerConfig {
         }
         if self.startup_timeout.is_zero() {
             return Err(err_config("startup_timeout must be > 0"));
+        }
+        // Rendered verbatim into every pod's `/etc/resolv.conf` search line.
+        if !rk_kubelet::dns::is_valid_dns_domain(&self.cluster_domain) {
+            return Err(err_config(format!(
+                "--cluster-domain {:?} is not a valid DNS domain",
+                self.cluster_domain
+            )));
         }
         if self.service_cidr.prefix >= 31 {
             return Err(err_config("--service-cidr must hold at least two hosts"));
@@ -428,6 +567,14 @@ impl ServerConfig {
             return Err(err_config(format!(
                 "--insecure-registry {bad:?} must be a bare host[:port]"
             )));
+        }
+        if let Some(join) = &self.agent_join {
+            if join.node_lease_grace < Duration::from_secs(1) {
+                return Err(err_config("agent join node lease grace must be >= 1s"));
+            }
+            if join.kubelet_cert_ttl < Duration::from_secs(600) {
+                return Err(err_config("--kubelet-cert-ttl-secs must be >= 600"));
+            }
         }
         if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
             return Err(err_config(
@@ -485,6 +632,53 @@ mod tests {
         // allocator is fixed to 10.96.0.0/12.
         c.service_cidr = "10.100.0.0/16".parse().unwrap();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn kubernetes_endpoint_ip_requires_a_reachable_listener() {
+        let mut c = ServerConfig::new("/d");
+        c.node_ip = "192.0.2.10".parse().unwrap();
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        c.bind_addr = "[::]:6443".parse().unwrap();
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        // Loopback-only listener: the node IP is NOT reachable.
+        c.bind_addr = "127.0.0.1:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        // Specific listener address: advertise exactly that.
+        c.bind_addr = "198.51.100.7:6443".parse().unwrap();
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(198, 51, 100, 7))
+        );
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        c.node_ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+    }
+
+    #[test]
+    fn validate_rejects_bad_cluster_domain() {
+        let mut c = ServerConfig::for_tests("/tmp/x");
+        for ok in ["cluster.local", "k8s.example.", "corp_x.internal"] {
+            c.cluster_domain = ok.into();
+            assert!(c.validate().is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "cluster.local\nnameserver 6.6.6.6",
+            "a b",
+            "-x.local",
+            "a..b",
+        ] {
+            c.cluster_domain = bad.into();
+            assert!(c.validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

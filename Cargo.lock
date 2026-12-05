@@ -1397,10 +1397,12 @@ dependencies = [
  "rk-api-authentication",
  "rk-api-authorization",
  "rk-api-autoscaling",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",
  "rk-api-policy",
+ "rk-authn",
  "rk-cel",
  "rk-client-api",
  "rk-dyndoc",
@@ -1721,6 +1723,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rk-api-authorization",
+ "rk-api-core",
  "rk-api-meta",
  "rk-api-rbac",
  "rk-authz-eval",
@@ -1774,6 +1777,7 @@ dependencies = [
  "rk-authn",
  "rk-client-api",
  "rk-wire",
+ "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
  "tempfile",
@@ -1802,12 +1806,14 @@ dependencies = [
  "rk-api-apps",
  "rk-api-autoscaling",
  "rk-api-batch",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-meta",
  "rk-api-policy",
  "rk-api-storage",
+ "rk-authn",
  "rk-client-api",
  "rk-controller-runtime",
  "rk-informer",
@@ -1815,6 +1821,8 @@ dependencies = [
  "rk-ssa",
  "rk-volume-binding",
  "rk-wire",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -2367,10 +2375,29 @@ dependencies = [
 name = "rustkube"
 version = "0.0.1"
 dependencies = [
+ "rk-api-certificates",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-meta",
+ "rk-authn",
+ "rk-client-api",
+ "rk-client-remote",
+ "rk-cni",
+ "rk-controller-manager",
+ "rk-informer",
+ "rk-kubelet",
+ "rk-proxy",
  "rk-raft-store",
  "rk-raft-store-snapshot",
  "rk-store-api",
  "rk-wal",
+ "rustix 1.1.6",
+ "rustkube-kubelet-rt",
+ "rustkube-oci",
+ "rustkube-server-single",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2386,6 +2413,7 @@ name = "rustkube-kubelet-rt"
 version = "0.0.1"
 dependencies = [
  "rk-kubelet",
+ "rk-mount",
  "rustix 1.1.6",
  "rustkube-oci",
  "rustkube-rt",
@@ -2421,6 +2449,7 @@ name = "rustkube-rt"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-mount",
  "rustix 1.1.6",
  "rustkube-anchor",
 ]
@@ -2437,8 +2466,10 @@ dependencies = [
  "hyper-util",
  "ring",
  "rk-admission",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
+ "rk-api-discovery",
  "rk-api-meta",
  "rk-api-rbac",
  "rk-apiserver",
@@ -2447,11 +2478,13 @@ dependencies = [
  "rk-client-api",
  "rk-client-remote",
  "rk-cni",
+ "rk-controller-manager",
  "rk-csi-local",
  "rk-csi-node",
  "rk-informer",
  "rk-kubelet",
  "rk-metrics",
+ "rk-proxy",
  "rk-raft-store",
  "rk-scheduler",
  "rk-store-api",

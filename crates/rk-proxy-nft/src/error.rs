@@ -87,6 +87,10 @@ pub enum NftErrorKind {
     },
     /// Applier method called before `bootstrap` / `sync_full`.
     NotBootstrapped,
+    /// R5 P1-2: a same-named `inet` table exists that this applier did not
+    /// create (foreign or missing owner marker); it is refused, never
+    /// programmed. Permanent: an operator must remove the stale table.
+    ForeignTable,
 }
 
 #[derive(Debug)]
@@ -202,7 +206,7 @@ impl NftError {
     }
 
     /// Returns `true` when this error is permanent and cannot succeed on retry
-    /// (`PermissionDenied`, `Unsupported`, `InvalidInput`, or kernel `EPERM` / `EACCES` /
+    /// (`PermissionDenied`, `Unsupported`, `InvalidInput`, `ForeignTable`, or kernel `EPERM` / `EACCES` /
     /// `EAFNOSUPPORT` / `EPROTONOSUPPORT` / `EOPNOTSUPP`).
     #[inline]
     #[must_use]
@@ -212,6 +216,7 @@ impl NftError {
             NftErrorKind::InvalidInput
                 | NftErrorKind::PermissionDenied
                 | NftErrorKind::Unsupported
+                | NftErrorKind::ForeignTable
                 | NftErrorKind::Kernel {
                     errno: ERRNO_EPERM
                         | ERRNO_EACCES

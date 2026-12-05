@@ -535,14 +535,27 @@ async fn builtin_metrics_api_over_https() {
     let res = rl["resources"].as_array().unwrap();
     let find = |n: &str| res.iter().find(|r| r["name"] == n).unwrap().clone();
     let (nodes, pods) = (find("nodes"), find("pods"));
+    // `singularName` is empty like metrics-server's (`GetSingularName()
+    // == ""`), so clients derive `nodemetrics` / `podmetrics` from the kind
+    // (`kubectl get podmetrics`; `tools/kubectl-top` regression).
     assert_eq!(
         (&nodes["kind"], &nodes["namespaced"], &nodes["singularName"]),
-        (&json!("NodeMetrics"), &json!(false), &json!("node"))
+        (&json!("NodeMetrics"), &json!(false), &json!(""))
     );
     assert_eq!(nodes["verbs"], json!(["get", "list"]));
     assert_eq!(
-        (&pods["kind"], &pods["namespaced"], &pods["verbs"]),
-        (&json!("PodMetrics"), &json!(true), &json!(["get", "list"]))
+        (
+            &pods["kind"],
+            &pods["namespaced"],
+            &pods["verbs"],
+            &pods["singularName"]
+        ),
+        (
+            &json!("PodMetrics"),
+            &json!(true),
+            &json!(["get", "list"]),
+            &json!("")
+        )
     );
     let (code, _, agg) = srv
         .call_h(
@@ -560,7 +573,7 @@ async fn builtin_metrics_api_over_https() {
         .unwrap_or_else(|| panic!("{agg}"));
     let v = &m["versions"][0];
     assert_eq!(v["version"], "v1beta1");
-    let scopes: Vec<(String, String, String)> = v["resources"]
+    let scopes: Vec<(String, String, String, String)> = v["resources"]
         .as_array()
         .unwrap()
         .iter()
@@ -569,14 +582,25 @@ async fn builtin_metrics_api_over_https() {
                 r["resource"].as_str().unwrap().to_owned(),
                 r["scope"].as_str().unwrap().to_owned(),
                 r["responseKind"]["kind"].as_str().unwrap().to_owned(),
+                r["singularResource"].as_str().unwrap().to_owned(),
             )
         })
         .collect();
     assert_eq!(
         scopes,
         [
-            ("nodes".into(), "Cluster".into(), "NodeMetrics".into()),
-            ("pods".into(), "Namespaced".into(), "PodMetrics".into())
+            (
+                "nodes".into(),
+                "Cluster".into(),
+                "NodeMetrics".into(),
+                String::new()
+            ),
+            (
+                "pods".into(),
+                "Namespaced".into(),
+                "PodMetrics".into(),
+                String::new()
+            )
         ]
     );
 

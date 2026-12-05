@@ -32,7 +32,8 @@ use crate::error::ApiError;
 use crate::httpcache::Artifact;
 use crate::openapi::{OpenApiBundle, OpenApiDocs, tables};
 use crate::registry::{
-    self, ResourceDef, ResourceId, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE, SUB_SCALE, SUB_STATUS,
+    self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE,
+    SUB_SCALE, SUB_STATUS,
 };
 
 /// One served subresource (`pods/status`, `deployments/scale`).
@@ -338,6 +339,9 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
         (d.group, d.version, d.kind)
     };
     let mut subresources = Vec::new();
+    if d.has(SUB_APPROVAL) {
+        subresources.push(sub("approval", "", "", d.kind, &["get", "patch", "update"]));
+    }
     if d.has(SUB_BINDING) {
         subresources.push(sub("binding", "", "", "Binding", &["create"]));
     }
@@ -1025,6 +1029,7 @@ mod tests {
                 "apps",
                 "events.k8s.io",
                 "autoscaling",
+                "certificates.k8s.io",
                 "networking.k8s.io",
                 "policy",
                 "rbac.authorization.k8s.io",

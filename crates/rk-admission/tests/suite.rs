@@ -1753,6 +1753,81 @@ fn node_restriction_token_request_lease_pvc_csinode_resourceslice_csr() {
 }
 
 #[test]
+fn node_restriction_csr_cn_must_match_caller_node() {
+    use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSpec};
+    let chain = AdmissionChain::new();
+    let state = FakeClusterState::with_defaults();
+    let node1_id = Identity::node("node-1").expect("valid node identity");
+    let gvr = GroupVersionResource::new("certificates.k8s.io", "v1", "certificatesigningrequests");
+    let csr = |cn_node: &str, signer: &str| {
+        let g = rk_authn::generate_node_client_csr(cn_node).expect("csr");
+        AdmissionObject::CertificateSigningRequest(Box::new(CertificateSigningRequest {
+            metadata: ObjectMeta {
+                name: format!("csr-{cn_node}"),
+                ..ObjectMeta::default()
+            },
+            spec: CertificateSigningRequestSpec {
+                request: Some(g.csr_pem.into_bytes()),
+                signer_name: signer.to_owned(),
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        }))
+    };
+    let attrs = |name: &str| {
+        AdmissionAttributes::new(gvr.clone(), AdmissionOperation::Create, node1_id.clone())
+            .with_name(name)
+    };
+    let client = rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+    chain
+        .admit(
+            &attrs("csr-node-1"),
+            &mut csr("node-1", client),
+            None,
+            &state,
+        )
+        .expect("node may request its own client certificate");
+    chain
+        .admit(
+            &attrs("csr-node-1"),
+            &mut csr("node-1", rk_authn::SIGNER_KUBELET_SERVING),
+            None,
+            &state,
+        )
+        .expect("node may request its own serving certificate");
+    let err = chain
+        .admit(
+            &attrs("csr-node-2"),
+            &mut csr("node-2", client),
+            None,
+            &state,
+        )
+        .expect_err("forged CN for another node must be forbidden");
+    assert!(err.is_forbidden(), "{err:?}");
+    assert!(err.to_string().contains("CN=system:node:node-1"), "{err}");
+    // A non-kubelet signer is left to the signer's own validation.
+    chain
+        .admit(
+            &attrs("csr-node-2"),
+            &mut csr("node-2", "example.com/custom"),
+            None,
+            &state,
+        )
+        .expect("other signers are not restricted by NodeRestriction");
+    // Garbage request for a kubelet signer: forbidden.
+    let mut bad = csr("node-1", client);
+    if let AdmissionObject::CertificateSigningRequest(c) = &mut bad {
+        c.spec.request = Some(b"garbage".to_vec());
+    }
+    assert!(
+        chain
+            .admit(&attrs("csr-node-1"), &mut bad, None, &state)
+            .expect_err("unparsable request")
+            .is_forbidden()
+    );
+}
+
+#[test]
 fn node_restriction_pod_mirror_create_update_status_delete_eviction_binding() {
     let chain = AdmissionChain::new();
     let mut state = FakeClusterState::with_defaults();

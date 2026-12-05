@@ -27,10 +27,11 @@ use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use rk_apiserver::TlsConfig;
 use rk_authn::{
-    AdminKubeconfig, AuthenticatorChain, BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle,
-    Clock as _, ClusterCa, LeafCertSpec, ServiceAccountTokenAuthenticator, SigningKey,
-    SigningKeyRing, SystemClock, X509Authenticator, decode_pem_all, decode_pem_single_secret,
-    parse_certificate, write_public_file_atomic, write_secret_file_atomic,
+    AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
+    CaBootstrapConfig, CaBundle, Clock as _, ClusterCa, LeafCertSpec,
+    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, SystemClock, X509Authenticator,
+    decode_pem_all, decode_pem_single_secret, parse_certificate, write_public_file_atomic,
+    write_secret_file_atomic,
 };
 use rk_client_api::GROUP_SYSTEM_MASTERS;
 use rk_informer::ShutdownSignal;
@@ -488,16 +489,41 @@ impl ClusterPki {
         &self,
         sa_auth: Arc<ServiceAccountTokenAuthenticator>,
     ) -> Result<AuthenticatorChain, ServerError> {
+        self.authenticator_chain_with_tokens(sa_auth, Vec::new())
+    }
+
+    /// [`Self::authenticator_chain_with_sa`] additionally accepting the
+    /// `<id>.<secret>` kubelet TLS-bootstrap `tokens` (group
+    /// `system:bootstrappers`; agent-join mode).
+    ///
+    /// # Errors
+    /// [`ServerError`] on an invalid CA bundle or malformed bootstrap token.
+    pub fn authenticator_chain_with_tokens(
+        &self,
+        sa_auth: Arc<ServiceAccountTokenAuthenticator>,
+        tokens: Vec<BootstrapToken>,
+    ) -> Result<AuthenticatorChain, ServerError> {
         let ca_bundle = CaBundle::from_single_der(self.ca.cert_der())
             .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?;
         let x509 = Arc::new(X509Authenticator::new(ca_bundle));
-        let bootstrap = Arc::new(BootstrapTokenAuthenticator::default());
+        let bootstrap = Arc::new(BootstrapTokenAuthenticator::new(tokens));
 
         Ok(AuthenticatorChain::new()
             .with_x509(x509)
             .with_service_account(sa_auth)
             .with_bootstrap(bootstrap)
             .with_allow_anonymous(false))
+    }
+
+    /// An independent handle on the cluster CA (for the in-process kubelet
+    /// CSR signer).
+    ///
+    /// # Errors
+    /// [`ServerError`] if the CA material fails to reload.
+    pub fn signing_ca(&self) -> Result<Arc<ClusterCa>, ServerError> {
+        ClusterCa::from_pem(self.ca.cert_pem(), self.ca.key_pem())
+            .map(Arc::new)
+            .map_err(|e| err_pki(format!("reload cluster CA: {e}")))
     }
 
     /// Renders an [`AdminKubeconfig`] pointing at `server_url` with embedded CA

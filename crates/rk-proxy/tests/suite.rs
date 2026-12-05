@@ -1058,6 +1058,15 @@ async fn p1_startup_in_flight_event_not_dropped_and_p1_retry_backoff_and_p2_shut
             self.inner.apply_transaction(txn)
         }
 
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -1067,6 +1076,14 @@ async fn p1_startup_in_flight_event_not_dropped_and_p1_retry_backoff_and_p2_shut
             table: &str,
         ) -> Result<rk_proxy_nft::TableInventory, NftError> {
             self.inner.list_table_objects(table)
+        }
+
+        fn probe_table_owner(
+            &self,
+
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
         }
     }
 
@@ -1839,7 +1856,9 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
     let shutdown = ShutdownController::new();
     let factory_bg = Arc::clone(&factory);
     let stop_sig = shutdown.signal();
-    let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+    // R3 P1-6: `run_retaining` hands the applier back even though the
+    // final flush fails.
+    let task = tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
 
     assert!(
         tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
@@ -1879,14 +1898,24 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
     drop(svc_watch_tx);
     drop(eps_watch_tx);
 
-    let run_res = tokio::time::timeout(Duration::from_secs(5), task)
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .expect("shutdown timeout")
         .expect("join");
-    let err = run_res
-        .err()
-        .expect("final shutdown flush error MUST propagate as Err");
+    let err = outcome
+        .result
+        .expect_err("final shutdown flush error MUST propagate as Err");
     assert_eq!(err.kind(), ProxyErrorKind::Dataplane);
+    let mut applier = outcome
+        .applier
+        .expect("R3 P1-6: failed final flush must still return the applier");
+    assert!(applier.owns_programmed_table());
+    let own = rk_proxy_nft::TableOwnership::acquire(applier.table_name()).expect("ownership");
+    applier
+        .teardown_owned(&own)
+        .expect("teardown")
+        .expect("owned table deleted");
+    assert!(backend.state_snapshot().tables.is_empty());
 }
 
 #[tokio::test]
@@ -2104,18 +2133,22 @@ async fn r4_p1_3_permanent_startup_error_eperm_aborts_immediately_while_transien
         let shutdown = ShutdownController::new();
         let factory_bg = Arc::clone(&factory);
         let stop_sig = shutdown.signal();
-        let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+        let task =
+            tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
 
         let synced = tokio::time::timeout(Duration::from_secs(2), handle.wait_synced())
             .await
             .expect("wait_synced must NOT hang on permanent startup error");
         assert!(!synced, "wait_synced must return false when startup aborts");
 
-        let run_res = tokio::time::timeout(Duration::from_secs(2), task)
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("run() must abort immediately on EPERM")
             .expect("join");
-        let err = run_res.err().expect("EPERM must return Err");
+        // R3 P1-6: the permanent-error exit hands the applier back too.
+        let applier = outcome.applier.expect("applier retained on EPERM");
+        assert!(!applier.owns_programmed_table(), "nothing committed");
+        let err = outcome.result.expect_err("EPERM must return Err");
         assert_eq!(err.kind(), ProxyErrorKind::Dataplane);
         assert_eq!(handle.stats().sync_errors, 1);
 
@@ -2297,6 +2330,15 @@ async fn r5_p1_3_getgen_einval_aborts_controller_startup_immediately() {
             ))
         }
 
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             // Feed a real kernel `NLMSG_ERROR(-EINVAL)` reply through `parse_genid_reply`.
             let seq = 42u32;
@@ -2313,6 +2355,14 @@ async fn r5_p1_3_getgen_einval_aborts_controller_startup_immediately() {
 
         fn list_table_objects(&self, _table: &str) -> Result<TableInventory, NftError> {
             Ok(TableInventory::default())
+        }
+
+        fn probe_table_owner(
+            &self,
+
+            _table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            Ok(rk_proxy_nft::TableOwnerProbe::Absent)
         }
     }
 
@@ -2403,6 +2453,15 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
             self.inner.apply_transaction(txn)
         }
 
+        /// R6 P1-1: pinned batches go through this backend's hooked
+        /// `apply_transaction` (pinning itself is exercised on `FakeNftBackend`).
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &rk_proxy_nft::NftTransaction,
+            _genid: u32,
+        ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+            self.apply_transaction(txn)
+        }
         fn get_genid(&self) -> Result<u32, NftError> {
             self.inner.get_genid()
         }
@@ -2413,6 +2472,14 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
 
         fn max_datagram_bytes(&self) -> usize {
             self.inner.max_datagram_bytes()
+        }
+
+        fn probe_table_owner(
+            &self,
+
+            table: &str,
+        ) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
         }
     }
 
@@ -2448,16 +2515,7 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
         vec![ep_on_node("10.244.88.10", "node-1", true, true, false)],
     );
 
-    // Seed an existing Gen 0 table so the controller's initial sync_full allocates Gen 1
-    // and runs a dedicated post-cutover cleanup batch!
     let inner = Arc::new(FakeNftBackend::new());
-    {
-        let mut prior = ProxyNftApplier::new(Arc::clone(&inner)).expect("prior applier");
-        prior
-            .sync_full(&ProxyState::empty(ProxyConfig::for_node("node-1")))
-            .expect("seed Gen 0 table");
-    }
-
     let wrapped = Arc::new(FailCleanupThenWipeBackend {
         inner: Arc::clone(&inner),
         armed: AtomicBool::new(true),
@@ -2490,6 +2548,20 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
         .with_retry_backoff(Duration::from_millis(30), Duration::from_millis(100));
     let controller = ProxyController::new(cfg, Arc::clone(&wrapped)).expect("controller");
     let handle = controller.handle();
+
+    // Seed an existing Gen 0 table so the controller's initial sync_full allocates Gen 1
+    // and runs a dedicated post-cutover cleanup batch! R5 P1-2: the prior instance
+    // carries the controller's owner marker (a same-owner predecessor) — a table
+    // with any other marker would be refused.
+    {
+        let mut prior = ProxyNftApplier::new(Arc::clone(&inner))
+            .expect("prior applier")
+            .with_owner_marker(controller.applier().owner_marker().to_vec())
+            .expect("adopt marker");
+        prior
+            .sync_full(&ProxyState::empty(ProxyConfig::for_node("node-1")))
+            .expect("seed Gen 0 table");
+    }
 
     let shutdown = ShutdownController::new();
     let factory_bg = Arc::clone(&factory);
@@ -2549,4 +2621,67 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
         .expect("shutdown timeout")
         .expect("join")
         .expect("clean controller exit");
+}
+
+/// R7 P1-2: a restarted controller that adopted the persisted owner marker
+/// of a crash-surviving table and is stopped while still waiting for
+/// informer cache sync (no `sync_full` ever ran) hands back an applier whose
+/// `teardown_owned_outcome` probes the kernel under the ownership lock and
+/// deletes that survivor — never reports it "not owned" and leaks it.
+#[tokio::test]
+async fn r7_p1_2_adopted_marker_cancelled_before_cache_sync_still_tears_down_survivor() {
+    use rk_proxy_nft::{OwnedTeardown, TableOwnerProbe, TableOwnership, TableOwnershipState};
+
+    let table = format!("rk_r7p12_{}", std::process::id());
+    let backend = Arc::new(FakeNftBackend::new());
+    let mut cfg = ProxyControllerConfig::for_node("node-1").without_health_check_server();
+    cfg.table_name.clone_from(&table);
+
+    // Crashed predecessor: programmed the table, never tore it down.
+    let marker = {
+        let mut crashed = ProxyNftApplier::with_proxy_config(
+            Arc::clone(&backend),
+            table.as_str(),
+            &ProxyConfig::for_node("node-1"),
+        )
+        .expect("crashed applier");
+        crashed
+            .sync_full(&ProxyState::empty(ProxyConfig::for_node("node-1")))
+            .expect("program table");
+        crashed.owner_marker().to_vec()
+    };
+
+    // Restart: adopt the persisted marker, then stop before cache sync
+    // (the watch streams never deliver, the shutdown is already requested).
+    let controller = ProxyController::new(cfg, Arc::clone(&backend))
+        .expect("controller")
+        .with_owner_marker(marker.clone())
+        .expect("adopt persisted marker");
+    let client = RoutingMockClient::new(MockClient::with_format(ContentFormat::Protobuf));
+    let factory = SharedInformerFactory::new(client);
+    let shutdown = ShutdownController::new();
+    shutdown.shutdown();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        Box::pin(controller.run_retaining(&factory, shutdown.signal())),
+    )
+    .await
+    .expect("cancelled run returns promptly");
+    let mut applier = outcome.applier.expect("applier handed back");
+    assert!(!applier.is_bootstrapped(), "stopped before the first sync");
+    assert_eq!(
+        applier.table_ownership(),
+        TableOwnershipState::PendingVerification
+    );
+
+    let own = TableOwnership::acquire(&table).expect("ownership lock");
+    assert!(matches!(
+        applier.teardown_owned_outcome(&own).expect("teardown"),
+        OwnedTeardown::Deleted(_)
+    ));
+    assert_eq!(
+        rk_proxy_nft::NftBackend::probe_table_owner(&*backend, &table).expect("probe"),
+        TableOwnerProbe::Absent,
+        "crash survivor deleted"
+    );
 }

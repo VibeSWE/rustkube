@@ -49,9 +49,9 @@ use rk_api_meta::{DeleteOptions, ObjectMeta, Preconditions, Quantity, Time};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
-    ApiPipeline, ApiResult, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator,
-    ClientIdentity, Decision, KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, ListParams,
-    LoopbackClient, NodeProxy, NodeProxyConfig, ObservedImpersonation, ObservedRequest,
+    AggregationConfig, ApiPipeline, ApiResult, ApiServer, Authorizer, AuthzAttributes,
+    ChainAuthenticator, ClientIdentity, Decision, KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig,
+    ListParams, LoopbackClient, NodeProxy, NodeProxyConfig, ObservedImpersonation, ObservedRequest,
     ObservedUpgrade, PipelineConfig, ResourceInfo, TlsConfig, UpdateMode, VersionInfo, WatchItem,
     WatchParams, WebhookOptions, WriteOpts,
 };
@@ -337,6 +337,9 @@ struct Args {
     watch_queue_capacity: usize,
     ring_max_events: usize,
     ring_max_bytes: usize,
+    enable_metrics_api: bool,
+    metrics_fixture: Option<PathBuf>,
+    enable_aggregation: bool,
 }
 
 fn parse_port_mapping(spec: &str) -> Result<(u16, u16), String> {
@@ -356,6 +359,8 @@ fn parse_port_mapping(spec: &str) -> Result<(u16, u16), String> {
     Ok((pod_port, host_port))
 }
 
+// A flat flag match: splitting it would only scatter the flag table.
+#[allow(clippy::too_many_lines)]
 fn parse_args() -> Result<Args, String> {
     let mut kubeconfig: Option<PathBuf> = None;
     let mut readonly_kubeconfig: Option<PathBuf> = None;
@@ -377,6 +382,9 @@ fn parse_args() -> Result<Args, String> {
     let mut watch_queue_capacity: usize = 16_384;
     let mut ring_max_events: usize = 65_536;
     let mut ring_max_bytes: usize = 16 << 20;
+    let mut enable_metrics_api = false;
+    let mut metrics_fixture: Option<PathBuf> = None;
+    let mut enable_aggregation = false;
 
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -449,6 +457,12 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("invalid --ring-max-bytes: {e}"))?;
             }
+            "--enable-metrics-api" => enable_metrics_api = true,
+            "--metrics-fixture" => {
+                enable_metrics_api = true;
+                metrics_fixture = Some(PathBuf::from(next_val("--metrics-fixture", &mut it)?));
+            }
+            "--enable-aggregation" => enable_aggregation = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -477,6 +491,9 @@ fn parse_args() -> Result<Args, String> {
         watch_queue_capacity,
         ring_max_events,
         ring_max_bytes,
+        enable_metrics_api,
+        metrics_fixture,
+        enable_aggregation,
     })
 }
 
@@ -3961,6 +3978,245 @@ async fn run_admin_loop(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Built-in `metrics.k8s.io/v1beta1` (`--enable-metrics-api`,
+// `--metrics-fixture`; `tools/kubectl-top`)
+// ---------------------------------------------------------------------------
+
+/// Largest fixture CPU rate (64 cores): keeps every cumulative counter the
+/// fixture renders within f64's exact-integer range for the harness's
+/// lifetime, so the engine's `Δcpu / Δt` rate is exactly the fixture rate.
+const FIXTURE_MAX_MILLICORES: u64 = 64_000;
+/// Largest fixture working set (`2^53` bytes, exactly representable).
+const FIXTURE_MAX_MEMORY: u64 = 1 << 53;
+/// Offset added to the elapsed time so the first counters are non-zero.
+const FIXTURE_COUNTER_BASE_MS: u64 = 60_000;
+
+/// A constant CPU rate and working set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FixtureUsage {
+    cpu_millicores: u64,
+    memory_bytes: u64,
+}
+
+/// One container series of a fixture node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FixtureContainer {
+    namespace: String,
+    pod: String,
+    container: String,
+    usage: FixtureUsage,
+}
+
+/// One node's fixture `/metrics/resource`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FixtureNode {
+    name: String,
+    usage: FixtureUsage,
+    containers: Vec<FixtureContainer>,
+}
+
+fn fixture_str(v: &serde_json::Value, key: &str, ctx: &str) -> Result<String, String> {
+    match v.get(key).and_then(serde_json::Value::as_str) {
+        Some(s) if !s.is_empty() && !s.contains(['"', '\\', '\n', '{', '}', ',']) => {
+            Ok(s.to_owned())
+        }
+        _ => Err(format!(
+            "metrics fixture {ctx}: missing or invalid string {key:?}"
+        )),
+    }
+}
+
+fn fixture_usage(v: &serde_json::Value, ctx: &str) -> Result<FixtureUsage, String> {
+    let num = |key: &str, max: u64| -> Result<u64, String> {
+        v.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n <= max)
+            .ok_or_else(|| format!("metrics fixture {ctx}: {key:?} must be an integer <= {max}"))
+    };
+    Ok(FixtureUsage {
+        cpu_millicores: num("cpu_millicores", FIXTURE_MAX_MILLICORES)?,
+        memory_bytes: num("memory_bytes", FIXTURE_MAX_MEMORY)?,
+    })
+}
+
+/// Parses `{"nodes": [{"name", "cpu_millicores", "memory_bytes", "pods":
+/// [{"namespace", "name", "containers": [{"name", "cpu_millicores",
+/// "memory_bytes"}]}]}]}`.
+fn parse_metrics_fixture(raw: &[u8]) -> Result<Vec<FixtureNode>, String> {
+    let doc: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| format!("metrics fixture: invalid JSON: {e}"))?;
+    let nodes = doc
+        .get("nodes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("metrics fixture: missing \"nodes\" array")?;
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut seen = HashSet::new();
+    for n in nodes {
+        let name = fixture_str(n, "name", "node")?;
+        if !seen.insert(name.clone()) {
+            return Err(format!("metrics fixture: duplicate node {name:?}"));
+        }
+        let usage = fixture_usage(n, &format!("node {name}"))?;
+        let mut containers = Vec::new();
+        let pods = n.get("pods").and_then(serde_json::Value::as_array);
+        for p in pods.into_iter().flatten() {
+            let namespace = fixture_str(p, "namespace", &format!("node {name} pod"))?;
+            let pod = fixture_str(p, "name", &format!("node {name} pod"))?;
+            let ctx = format!("pod {namespace}/{pod}");
+            let cs = p
+                .get("containers")
+                .and_then(serde_json::Value::as_array)
+                .filter(|cs| !cs.is_empty())
+                .ok_or_else(|| format!("metrics fixture {ctx}: missing \"containers\""))?;
+            for c in cs {
+                let container = fixture_str(c, "name", &ctx)?;
+                let usage = fixture_usage(c, &format!("{ctx} container {container}"))?;
+                containers.push(FixtureContainer {
+                    namespace: namespace.clone(),
+                    pod: pod.clone(),
+                    container,
+                    usage,
+                });
+            }
+        }
+        out.push(FixtureNode {
+            name,
+            usage,
+            containers,
+        });
+    }
+    Ok(out)
+}
+
+/// `ns` nanoseconds as exact decimal seconds (`S.nnnnnnnnn`).
+fn fixture_seconds(ns: u64) -> String {
+    format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000)
+}
+
+/// The kubelet `/metrics/resource` exposition of `node` at `now_ms`
+/// (`elapsed_ms` after the harness started), every sample carrying the
+/// kubelet's millisecond timestamp. A rate of `m` millicores is a counter of
+/// `m × 1000 ns` per elapsed millisecond, so the engine's
+/// `Δcpu_ns × 10⁹ / Δt_ns` is exactly `m × 10⁶` nanocores.
+fn render_fixture_exposition(
+    node: &FixtureNode,
+    start_s: u64,
+    now_ms: u64,
+    elapsed_ms: u64,
+) -> String {
+    let ms = elapsed_ms.saturating_add(FIXTURE_COUNTER_BASE_MS);
+    let cpu = |u: &FixtureUsage| {
+        fixture_seconds(u.cpu_millicores.saturating_mul(1_000).saturating_mul(ms))
+    };
+    let mut lines = vec![
+        "# TYPE node_cpu_usage_seconds_total counter".to_owned(),
+        format!("node_cpu_usage_seconds_total {} {now_ms}", cpu(&node.usage)),
+        "# TYPE node_memory_working_set_bytes gauge".to_owned(),
+        format!(
+            "node_memory_working_set_bytes {} {now_ms}",
+            node.usage.memory_bytes
+        ),
+    ];
+    for c in &node.containers {
+        let labels = format!(
+            "container=\"{}\",namespace=\"{}\",pod=\"{}\"",
+            c.container, c.namespace, c.pod
+        );
+        lines.push(format!(
+            "container_cpu_usage_seconds_total{{{labels}}} {} {now_ms}",
+            cpu(&c.usage)
+        ));
+        lines.push(format!(
+            "container_memory_working_set_bytes{{{labels}}} {} {now_ms}",
+            c.usage.memory_bytes
+        ));
+        lines.push(format!(
+            "container_start_time_seconds{{{labels}}} {start_s} {now_ms}"
+        ));
+    }
+    lines.push("scrape_error 0\n".to_owned());
+    lines.join("\n")
+}
+
+fn unix_ms(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A [`rk_metrics_api::MetricsApi`] (default sampling policy, system clock)
+/// with one in-process [`rk_metrics_api::TextSource`] per fixture node.
+fn fixture_metrics_api(nodes: Vec<FixtureNode>) -> rk_metrics_api::MetricsApi {
+    let start = SystemTime::now();
+    let start_ms = unix_ms(start);
+    let start_s = start_ms / 1_000;
+    let sources: Vec<Arc<dyn rk_metrics_api::MetricsSource>> = nodes
+        .into_iter()
+        .map(|node| {
+            let name = node.name.clone();
+            let src: Arc<dyn rk_metrics_api::MetricsSource> =
+                Arc::new(rk_metrics_api::TextSource::new(name, move || {
+                    let now_ms = unix_ms(SystemTime::now());
+                    render_fixture_exposition(
+                        &node,
+                        start_s,
+                        now_ms,
+                        now_ms.saturating_sub(start_ms),
+                    )
+                }));
+            src
+        })
+        .collect();
+    let api = rk_metrics_api::MetricsApi::new(rk_metrics_api::MetricsConfig::default());
+    api.set_sources(sources);
+    api
+}
+
+/// The opt-in aggregation layer (`--enable-aggregation`) and built-in
+/// `metrics.k8s.io/v1beta1` (`--enable-metrics-api` / `--metrics-fixture`).
+fn with_optional_apis(
+    mut raw_pipeline: ApiPipeline<MvccCacher>,
+    args: &Args,
+    client_ca_pem: &str,
+) -> Result<ApiPipeline<MvccCacher>, String> {
+    if args.enable_aggregation {
+        // A long resync: the automanaged `onstart` `APIService`s are
+        // registered once below, and no periodic status write ever races
+        // a read-only sweep's revision check (`tools/kubectl-top`).
+        raw_pipeline = raw_pipeline.with_aggregation(
+            AggregationConfig::generate(client_ca_pem)
+                .map_err(|e| format!("aggregation config: {e}"))?
+                .with_resync_interval(Duration::from_secs(3600)),
+        );
+    }
+    if args.enable_metrics_api {
+        let fixture = match &args.metrics_fixture {
+            Some(path) => {
+                let raw = std::fs::read(path)
+                    .map_err(|e| format!("read --metrics-fixture {}: {e}", path.display()))?;
+                parse_metrics_fixture(&raw)?
+            }
+            None => Vec::new(),
+        };
+        raw_pipeline = raw_pipeline.with_metrics_api(Arc::new(fixture_metrics_api(fixture)));
+    }
+    Ok(raw_pipeline)
+}
+
+/// Registers the automanaged `onstart` local `APIService`s (e.g.
+/// `v1beta1.metrics.k8s.io`) before `READY`.
+async fn register_onstart_api_services(
+    pipeline: &ApiPipeline<MvccCacher>,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled {
+        Box::pin(pipeline.reconcile_aggregation())
+            .await
+            .map_err(|e| format!("register onstart APIServices: {e}"))?;
+    }
+    Ok(())
+}
+
 fn crds_enabled(args: &Args) -> bool {
     args.enable_crds || std::env::var_os("RK_HARNESS_CRDS").is_some_and(|v| v == "1")
 }
@@ -4066,6 +4322,7 @@ async fn run_harness(
     } else {
         (None, None)
     };
+    raw_pipeline = with_optional_apis(raw_pipeline, &args, &material.ca_pem)?;
     let pipeline = Arc::new(raw_pipeline);
     if args.enable_webhooks && enable_crds {
         pipeline
@@ -4085,6 +4342,11 @@ async fn run_harness(
             .await
             .map_err(|e| format!("refresh RBAC snapshot: {e}"))?;
     }
+    Box::pin(register_onstart_api_services(
+        &pipeline,
+        args.enable_aggregation,
+    ))
+    .await?;
 
     let (sim_shutdown_tx, sim_task, controller_handle, crd_sync_tx, crd_sync_task) =
         start_sim_and_controllers(&args, enable_crds, &pipeline).await?;
@@ -6325,5 +6587,114 @@ mod tests {
             "writer threads leaked after stdin pipe setup failure"
         );
         mgr.shutdown();
+    }
+
+    const TOP_FIXTURE: &str = r#"{"nodes": [
+        {"name": "n1", "cpu_millicores": 1250, "memory_bytes": 3221225472, "pods": [
+            {"namespace": "ns", "name": "web", "containers": [
+                {"name": "app", "cpu_millicores": 400, "memory_bytes": 209715200},
+                {"name": "sidecar", "cpu_millicores": 15, "memory_bytes": 314572800}
+            ]}
+        ]},
+        {"name": "n2", "cpu_millicores": 64000, "memory_bytes": 1}
+    ]}"#;
+
+    #[test]
+    fn metrics_fixture_parses_and_rejects_invalid_documents() {
+        let nodes = parse_metrics_fixture(TOP_FIXTURE.as_bytes()).expect("fixture");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].containers.len(), 2);
+        assert_eq!(nodes[0].containers[1].container, "sidecar");
+        assert!(nodes[1].containers.is_empty());
+        for bad in [
+            r#"{}"#,
+            r#"{"nodes": [{"name": "n", "cpu_millicores": 64001, "memory_bytes": 1}]}"#,
+            r#"{"nodes": [{"name": "n", "cpu_millicores": -1, "memory_bytes": 1}]}"#,
+            r#"{"nodes": [{"name": "n", "cpu_millicores": 1}]}"#,
+            r#"{"nodes": [{"name": "a\"b", "cpu_millicores": 1, "memory_bytes": 1}]}"#,
+            r#"{"nodes": [{"name": "n", "cpu_millicores": 1, "memory_bytes": 1},
+                          {"name": "n", "cpu_millicores": 1, "memory_bytes": 1}]}"#,
+            r#"{"nodes": [{"name": "n", "cpu_millicores": 1, "memory_bytes": 1,
+                           "pods": [{"namespace": "ns", "name": "p", "containers": []}]}]}"#,
+        ] {
+            assert!(parse_metrics_fixture(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    /// The rendered exposition parses through the engine's own parser and
+    /// its counters advance by exactly `m × 1000 ns` per millisecond, even
+    /// at the largest rate after two hours (f64-exact).
+    #[test]
+    fn metrics_fixture_exposition_yields_exact_rates() {
+        let nodes = parse_metrics_fixture(TOP_FIXTURE.as_bytes()).expect("fixture");
+        let limits = rk_metrics_api::ParseLimits::default();
+        for (e1, e2) in [(0_u64, 1_000_u64), (7_200_000, 7_201_003)] {
+            let t0 = 1_700_000_000_000_u64;
+            for node in &nodes {
+                let a = rk_metrics_api::parse_resource_metrics(
+                    render_fixture_exposition(node, 1_700_000_000, t0 + e1, e1).as_bytes(),
+                    &limits,
+                )
+                .expect("parse a");
+                let b = rk_metrics_api::parse_resource_metrics(
+                    render_fixture_exposition(node, 1_700_000_000, t0 + e2, e2).as_bytes(),
+                    &limits,
+                )
+                .expect("parse b");
+                let dt_ns = (e2 - e1) * 1_000_000;
+                assert_eq!(b.node.cpu_ts_ns, Some((t0 + e2) * 1_000_000));
+                let d = b.node.cpu_ns.unwrap() - a.node.cpu_ns.unwrap();
+                assert_eq!(
+                    u128::from(d) * 1_000_000_000 / u128::from(dt_ns),
+                    u128::from(node.usage.cpu_millicores) * 1_000_000,
+                    "{}",
+                    node.name
+                );
+                assert_eq!(b.node.memory_bytes, Some(node.usage.memory_bytes));
+                assert_eq!(b.containers.len(), node.containers.len());
+                for c in &node.containers {
+                    let key = rk_metrics_api::prom::ContainerKey {
+                        namespace: c.namespace.clone(),
+                        pod: c.pod.clone(),
+                        container: c.container.clone(),
+                    };
+                    let (pa, pb) = (&a.containers[&key], &b.containers[&key]);
+                    let d = pb.usage.cpu_ns.unwrap() - pa.usage.cpu_ns.unwrap();
+                    assert_eq!(
+                        u128::from(d) * 1_000_000_000 / u128::from(dt_ns),
+                        u128::from(c.usage.cpu_millicores) * 1_000_000
+                    );
+                    assert_eq!(pb.usage.memory_bytes, Some(c.usage.memory_bytes));
+                    assert_eq!(pa.start_ns, pb.start_ns, "no restart between scrapes");
+                }
+            }
+        }
+    }
+
+    /// End to end through the real engine (system clock, cold-start
+    /// second sample): exact node, pod and container rates.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metrics_fixture_engine_serves_exact_usage() {
+        let api =
+            fixture_metrics_api(parse_metrics_fixture(TOP_FIXTURE.as_bytes()).expect("fixture"));
+        api.ensure_fresh_for(rk_metrics_api::Want::NodeList).await;
+        let n1 = api.node("n1").expect("n1 usage");
+        assert_eq!(
+            (n1.usage.cpu_nanocores, n1.usage.memory_bytes),
+            (1_250_000_000, 3_221_225_472)
+        );
+        let n2 = api.node("n2").expect("n2 usage");
+        assert_eq!(
+            (n2.usage.cpu_nanocores, n2.usage.memory_bytes),
+            (64_000_000_000, 1)
+        );
+        let pod = api.pod("ns", "web").expect("pod usage");
+        assert_eq!(pod.totals(), (415_000_000, 524_288_000));
+        let per: Vec<_> = pod
+            .containers
+            .iter()
+            .map(|c| (c.name.as_str(), c.usage.cpu_nanocores))
+            .collect();
+        assert_eq!(per, [("app", 400_000_000), ("sidecar", 15_000_000)]);
     }
 }

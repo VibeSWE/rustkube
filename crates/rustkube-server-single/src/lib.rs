@@ -27,6 +27,7 @@
     )
 )]
 
+mod addons;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;
@@ -38,18 +39,21 @@ pub mod error;
 mod https;
 #[cfg(unix)]
 pub mod managed_rt;
+pub mod node_graph;
 pub mod pki;
+#[cfg(target_os = "linux")]
+mod proxy_owner;
 pub mod server;
 
 pub use audit::{
     AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer, AuditingLoopback,
 };
 pub use config::{
-    APISERVER_SERVICE_RANGE, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
-    DEFAULT_CNI_CONF_DIR, DEFAULT_DATA_DIR, DEFAULT_METRICS_BIND_ADDR, DEFAULT_NODE_NAME,
-    DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET, DEFAULT_SERVICE_CIDR,
-    DEFAULT_STARTUP_TIMEOUT, Ipv4Cidr, ManagedRuntime, RuntimeMode, ServerConfig, StorageMode,
-    WalSync, WalTuning,
+    APISERVER_SERVICE_RANGE, AgentJoin, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
+    DEFAULT_CNI_CONF_DIR, DEFAULT_DATA_DIR, DEFAULT_KUBELET_CERT_TTL, DEFAULT_METRICS_BIND_ADDR,
+    DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET,
+    DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, Ipv4Cidr, ManagedRuntime, RuntimeMode,
+    ServerConfig, StorageMode, WalSync, WalTuning,
 };
 pub use error::{ErrorKind, ServerError};
 pub use pki::ClusterPki;

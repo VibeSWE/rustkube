@@ -598,9 +598,25 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     w.u8(c.state as u8);
     w.i32(c.pid);
     w.opt(c.exit.as_ref(), api::enc_exit);
-    api::enc_container_spec(w, &c.spec);
-    // Trailing and optional on decode: R1 records end right before it.
-    w.bool(c.log_incomplete);
+    // Base spec fields only: the mount table trails `log_incomplete`, so
+    // records written before either existed still decode (EOF ⇒ default).
+    api::enc_container_spec_base(w, &c.spec);
+    // P1-5: the most compact layout a released rt wrote for this record
+    // (see `dec_container_snapshot_tail`), so compacting a recovered record
+    // never grows it past what it was on disk.
+    if api::is_legacy_mount_table(&c.spec.mounts) {
+        // `127db85`: the untagged legacy table *before* `log_incomplete`.
+        api::enc_mounts_legacy(w, &c.spec.mounts);
+        w.bool(c.log_incomplete);
+    } else if !c.spec.mounts.is_empty() {
+        // `12500f7`+: `log_incomplete`, then the tagged table.
+        w.bool(c.log_incomplete);
+        api::enc_mounts(w, &c.spec.mounts);
+    } else if c.log_incomplete {
+        // `722d2ae`: the flag only.
+        w.bool(true);
+    }
+    // R1: nothing after the base fields (`log_incomplete = false`).
 }
 
 fn enc_snapshot_header(w: &mut Writer<'_>, h: &SnapshotHeader) {
@@ -691,6 +707,15 @@ fn too_large(what: &'static str) -> io::Error {
 
 #[cold]
 #[inline(never)]
+fn replay_err(seq: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("replayed event {seq} does not re-encode exactly into one API frame"),
+    )
+}
+
+#[cold]
+#[inline(never)]
 fn snapshot_err(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -706,6 +731,53 @@ fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
             format!("compacted snapshot incomplete: {seen}/{announced} object records"),
         )),
         _ => Ok(()),
+    }
+}
+
+/// Decodes what follows the base spec fields of a container snapshot record,
+/// in every layout a released rt wrote (P1-4 upgrade compatibility):
+///
+/// * R1: nothing (`log_incomplete = false`, no mounts);
+/// * `722d2ae`: the `log_incomplete` byte only;
+/// * `12500f7`+ (current): `log_incomplete`, then the tagged mount table;
+/// * `127db85`: the **untagged** `u32` mount count + legacy entries
+///   ([`api::dec_mounts_legacy`]) **before** `log_incomplete`.
+///
+/// Each candidate must consume the whole tail exactly; the current layout is
+/// tried first. A current tail read as `127db85` would need a mount count of
+/// `flag + 256 + ...` entries the record cannot hold, so the two never both
+/// match.
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_container_snapshot_tail(
+    tail: &[u8],
+) -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+        let Some((&flag, table)) = tail.split_first() else {
+            return Ok((false, Vec::new()));
+        };
+        let flag = Reader::new(&[flag]).bool()?;
+        let mut r = Reader::new(table);
+        let mounts = if table.is_empty() {
+            Vec::new()
+        } else {
+            api::dec_mounts(&mut r)?
+        };
+        r.finish()?;
+        Ok((flag, mounts))
+    };
+    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+        let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
+        let flag = Reader::new(&[flag]).bool()?;
+        let mut r = Reader::new(table);
+        let mounts = api::dec_mounts_legacy(&mut r)?;
+        r.finish()?;
+        Ok((flag, mounts))
+    };
+    match current(tail) {
+        Ok(v) => Ok(v),
+        Err(e) => legacy(tail).map_err(|_| e),
     }
 }
 
@@ -744,12 +816,12 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             };
             let pid = r.i32()?;
             let exit = r.opt(api::dec_exit)?;
-            let spec = api::dec_container_spec(&mut r)?;
+            let mut spec = api::dec_container_spec_base(&mut r)?;
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
-            // R1 records end here (no flag): `false`. Current records carry it.
-            let log_incomplete = if r.remaining() == 0 { false } else { r.bool()? };
+            let (log_incomplete, mounts) = dec_container_snapshot_tail(r.take_rest())?;
+            spec.mounts = mounts;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -850,7 +922,7 @@ impl Journal {
                     }
                 }
             }
-            j.load_record(rec);
+            j.load_record(rec)?;
         }
         check_snapshot_complete(snap)?;
         let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
@@ -863,12 +935,12 @@ impl Journal {
         Ok((j, report))
     }
 
-    fn load_record(&mut self, rec: Record) {
+    fn load_record(&mut self, rec: Record) -> io::Result<()> {
         match rec {
             Record::Event(ev) => {
                 self.next_seq = self.next_seq.max(ev.seq.saturating_add(1));
                 self.state.apply(&ev);
-                self.push_ring(&ev);
+                self.push_ring(&ev)?;
             }
             Record::Sandbox(s) => {
                 self.next_seq = self.next_seq.max(s.as_of.saturating_add(1));
@@ -884,12 +956,23 @@ impl Journal {
                 self.next_seq = self.next_seq.max(h.head_seq.saturating_add(1));
             }
         }
+        Ok(())
     }
 
-    fn push_ring(&mut self, ev: &Event) {
+    /// Publishes a replayed event to the replay ring. P1-5: an event that
+    /// does not re-encode **exactly** into one API frame is never pushed
+    /// clamped or silently dropped (subscribers would see a corrupt or
+    /// missing event): replay fails closed with `InvalidData`, like an
+    /// undecodable record. (Legacy records re-encode in their own compact
+    /// layout, so every event any rt appended — always frame-checked —
+    /// fits again.)
+    fn push_ring(&mut self, ev: &Event) -> io::Result<()> {
         let mut buf = Vec::new();
-        let _ = api::encode_frame(&mut buf, &Frame::Event(ev.clone()));
+        if !api::encode_frame(&mut buf, &Frame::Event(ev.clone())) {
+            return Err(replay_err(ev.seq));
+        }
         self.push_frame(ev.seq, buf);
+        Ok(())
     }
 
     fn push_frame(&mut self, seq: u64, buf: Vec<u8>) {
@@ -1059,6 +1142,13 @@ impl Journal {
         Ok(out)
     }
 
+    /// The pinned journal directory (R4 P1-1: the isolation ledger lives
+    /// next to the journal, reached through this fd only).
+    #[must_use]
+    pub fn dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.dir_fd)
+    }
+
     /// Rebuilt durable state.
     #[must_use]
     pub fn state(&self) -> &State {
@@ -1139,6 +1229,451 @@ mod tests {
 
     fn pod(s: &str) -> PodUid {
         PodUid::new(s).unwrap()
+    }
+
+    #[test]
+    fn pre_mount_event_and_snapshot_records_decode() {
+        use crate::api::pre_mount_fixtures as fx;
+        let rec = decode_record(&fx::unhex(fx::EVENT_CREATED)).unwrap();
+        let Record::Event(ev) = rec else {
+            panic!("not an event");
+        };
+        assert_eq!(ev.seq, 7);
+        assert_eq!(ev.kind, EventKind::ContainerCreated(Box::new(fx::spec())));
+
+        let rec = decode_record(&fx::unhex(fx::SNAPSHOT_CONTAINER)).unwrap();
+        let Record::Container(c) = rec else {
+            panic!("not a container snapshot");
+        };
+        assert_eq!(c.spec, fx::spec());
+        assert!(c.log_incomplete);
+        assert_eq!(c.state, ContainerState::Exited);
+        assert_eq!(c.pid, 4242);
+        assert_eq!(c.as_of, 9);
+        assert_eq!(c.exit.map(|e| e.signal), Some(15));
+
+        // R1 snapshot (no `log_incomplete`, no mounts): the same record minus
+        // its final byte.
+        let mut r1 = fx::unhex(fx::SNAPSHOT_CONTAINER);
+        r1.pop();
+        let Record::Container(c) = decode_record(&r1).unwrap() else {
+            panic!("not a container snapshot");
+        };
+        assert!(!c.log_incomplete);
+        assert!(c.spec.mounts.is_empty());
+
+        // A current record with mounts round-trips through the new layout.
+        let mut cur = *c;
+        cur.log_incomplete = true;
+        cur.spec.mounts = vec![crate::api::MountSpec {
+            source_root: "/v/pods/p/volumes/x".into(),
+            sub_path: "a/b".into(),
+            container_path: "/mnt".into(),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+        }];
+        let mut buf = Vec::new();
+        assert!(encode_record(
+            &mut buf,
+            &Record::Container(Box::new(cur.clone()))
+        ));
+        assert_eq!(
+            decode_record(&buf).unwrap(),
+            Record::Container(Box::new(cur))
+        );
+    }
+
+    /// P1-4: exact `127db85` event and snapshot records (untagged `u32` mount
+    /// count — also for zero mounts — and, in snapshots, *before*
+    /// `log_incomplete`) decode with the container inventory intact.
+    #[test]
+    fn v127_event_and_snapshot_records_decode() {
+        use crate::api::pre_mount_fixtures as fx;
+        for (ev_hex, snap_hex, mounts) in [
+            (fx::V127_EVENT_EMPTY, fx::V127_SNAPSHOT_EMPTY, Vec::new()),
+            (
+                fx::V127_EVENT_ONE,
+                fx::V127_SNAPSHOT_ONE,
+                vec![fx::v127_mount()],
+            ),
+        ] {
+            let mut want = fx::spec();
+            want.mounts = mounts;
+            let Record::Event(ev) = decode_record(&fx::unhex(ev_hex)).unwrap() else {
+                panic!("not an event");
+            };
+            assert_eq!(ev.seq, 7);
+            assert_eq!(ev.kind, EventKind::ContainerCreated(Box::new(want.clone())));
+            let Record::Container(c) = decode_record(&fx::unhex(snap_hex)).unwrap() else {
+                panic!("not a container snapshot");
+            };
+            assert_eq!(c.spec, want);
+            assert!(c.log_incomplete, "flag after the legacy table");
+            assert_eq!(c.state, ContainerState::Exited);
+            assert_eq!(
+                (c.pid, c.as_of, c.created_ns, c.started_ns),
+                (4242, 9, 11, 22)
+            );
+            assert_eq!(c.exit.map(|e| (e.code, e.signal)), Some((143, 15)));
+            assert!(
+                c.spec
+                    .mounts
+                    .iter()
+                    .all(crate::api::MountSpec::is_legacy_unpinned)
+            );
+            // Re-encoded in the current layout, the record round-trips.
+            let mut buf = Vec::new();
+            assert!(encode_record(&mut buf, &Record::Container(c.clone())));
+            assert_eq!(decode_record(&buf).unwrap(), Record::Container(c));
+        }
+        // `log_incomplete = false` in the legacy position.
+        let mut off = fx::unhex(fx::V127_SNAPSHOT_EMPTY);
+        *off.last_mut().unwrap() = 0;
+        let Record::Container(c) = decode_record(&off).unwrap() else {
+            panic!("not a container snapshot");
+        };
+        assert!(!c.log_incomplete);
+        // A non-canonical flag or a torn legacy table is refused.
+        *off.last_mut().unwrap() = 2;
+        assert!(decode_record(&off).is_err());
+        let one = fx::unhex(fx::V127_SNAPSHOT_ONE);
+        assert!(decode_record(&one[..one.len() - 3]).is_err());
+    }
+
+    /// Hand-built `127db85` event record body (`REC_EVENT`, seq, ts,
+    /// `ContainerCreated`, base fields, **untagged** count + legacy entries),
+    /// independent of the encoders under test; proven exact against the
+    /// generated fixtures in [`v127_max_size_records_replay_and_compact`].
+    fn v127_event_body(seq: u64, ts: u64, spec: &ContainerSpec) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut w = Writer::new(&mut out);
+        w.u8(REC_EVENT);
+        w.u64(seq);
+        w.u64(ts);
+        w.u8(4);
+        api::enc_container_spec_base(&mut w, spec);
+        w.u32(u32::try_from(spec.mounts.len()).unwrap());
+        for m in &spec.mounts {
+            w.str(&m.source_root);
+            w.str(&m.container_path);
+            w.bool(m.read_only);
+        }
+        out
+    }
+
+    /// Hand-built `127db85` container snapshot body (legacy table **before**
+    /// `log_incomplete`).
+    fn v127_snapshot_body(c: &ContainerRec) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut w = Writer::new(&mut out);
+        w.u8(REC_CONTAINER);
+        w.u64(c.as_of);
+        w.u64(c.created_ns);
+        w.u64(c.started_ns);
+        w.u8(c.state as u8);
+        w.i32(c.pid);
+        w.opt(c.exit.as_ref(), api::enc_exit);
+        api::enc_container_spec_base(&mut w, &c.spec);
+        w.u32(u32::try_from(c.spec.mounts.len()).unwrap());
+        for m in &c.spec.mounts {
+            w.str(&m.source_root);
+            w.str(&m.container_path);
+            w.bool(m.read_only);
+        }
+        w.bool(c.log_incomplete);
+        out
+    }
+
+    /// Pads `s` by exactly `pad` encoded bytes, spread over eight `PADn=`
+    /// env entries (each string is capped at `codec::MAX_STR`).
+    fn pad_env(s: &mut ContainerSpec, pad: usize) {
+        const K: usize = 8;
+        for i in 0..K {
+            let n = pad / K + usize::from(i < pad % K);
+            s.env.push(format!("PAD{i}={}", "x".repeat(n)));
+        }
+    }
+
+    /// Writes a compacted journal: snapshot header (1 sandbox, 1 container),
+    /// sandbox `p1`, then the given raw record bodies.
+    fn write_v127_compacted(dir: &Path, bodies: &[Vec<u8>]) {
+        drop(Journal::open(dir, JournalLimits::default()).unwrap());
+        let sandbox = SandboxRec {
+            spec: crate::api::SandboxSpec {
+                pod_uid: pod("p1"),
+                name: "p1".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+            },
+            stopped: false,
+            created_ns: 5,
+            as_of: 8,
+        };
+        let mut all = Vec::new();
+        for r in [
+            Record::SnapshotHeader(SnapshotHeader {
+                version: SNAPSHOT_VERSION,
+                head_seq: 9,
+                sandboxes: 1,
+                containers: 1,
+            }),
+            Record::Sandbox(Box::new(sandbox)),
+        ] {
+            let mut body = Vec::new();
+            assert!(encode_record(&mut body, &r));
+            all.push(body);
+        }
+        all.extend(bodies.iter().cloned());
+        let (mut file, mut rec) = (Vec::new(), Vec::new());
+        for b in &all {
+            frame_record(&mut rec, b);
+            file.extend_from_slice(&rec);
+        }
+        std::fs::write(dir.join(JOURNAL_FILE), &file).unwrap();
+    }
+
+    /// `n` path-only `127db85` grants.
+    fn v127_mounts(n: usize) -> Vec<crate::api::MountSpec> {
+        (0..n)
+            .map(|i| crate::api::MountSpec {
+                source_root: format!(
+                    "/var/lib/rk/kubelet/pods/p/volumes/kubernetes.io~configmap/v{i}"
+                ),
+                container_path: format!("/etc/v{i}"),
+                read_only: i % 2 == 0,
+                ..crate::api::MountSpec::default()
+            })
+            .collect()
+    }
+
+    /// P1-5: the hand builders reproduce the generated `127db85` fixtures,
+    /// and the current encoders re-emit those exact bytes (zero-mount legacy
+    /// records never grow).
+    #[test]
+    fn v127_records_reencode_byte_identically() {
+        use crate::api::pre_mount_fixtures as fx;
+        // The hand builders reproduce the generated `127db85` fixtures.
+        let Record::Event(ev) = decode_record(&fx::unhex(fx::V127_EVENT_ONE)).unwrap() else {
+            panic!("not an event");
+        };
+        let EventKind::ContainerCreated(spec) = &ev.kind else {
+            panic!("not ContainerCreated");
+        };
+        assert_eq!(
+            v127_event_body(ev.seq, ev.ts_ns, spec),
+            fx::unhex(fx::V127_EVENT_ONE)
+        );
+        let Record::Container(snap) = decode_record(&fx::unhex(fx::V127_SNAPSHOT_ONE)).unwrap()
+        else {
+            panic!("not a snapshot");
+        };
+        assert_eq!(v127_snapshot_body(&snap), fx::unhex(fx::V127_SNAPSHOT_ONE));
+        // ... and the current encoders re-emit those exact bytes (P1-5).
+        for (hex, rec) in [
+            (fx::V127_EVENT_ONE, Record::Event(ev.clone())),
+            (fx::V127_SNAPSHOT_ONE, Record::Container(snap.clone())),
+        ] {
+            let mut buf = Vec::new();
+            assert!(encode_record(&mut buf, &rec));
+            assert_eq!(buf, fx::unhex(hex));
+        }
+        // Zero-mount legacy records never grow either.
+        for hex in [fx::V127_EVENT_EMPTY, fx::V127_SNAPSHOT_EMPTY] {
+            let rec = decode_record(&fx::unhex(hex)).unwrap();
+            let mut buf = Vec::new();
+            assert!(encode_record(&mut buf, &rec));
+            assert!(buf.len() <= fx::unhex(hex).len());
+            assert_eq!(decode_record(&buf).unwrap(), rec);
+        }
+    }
+
+    /// P1-5: maximum-size `127db85` records — a container whose snapshot is
+    /// exactly [`MAX_RECORD`] (the bound `127db85`'s own `container_fits`
+    /// enforced) with 40 path-only mounts (a tagged re-encode would add
+    /// `1 + 6 * 40` bytes and overflow), plus the `ContainerCreated` ring
+    /// event of an equally large container — replay into the ring, compact
+    /// and re-open; both are re-encoded **byte-identically**.
+    #[test]
+    fn v127_max_size_records_replay_and_compact() {
+        use crate::api::pre_mount_fixtures as fx;
+        const N: usize = 40;
+        let pad_spec = |id: &str, pad: usize| {
+            let mut s = fx::spec();
+            s.id = Some(cid(id));
+            s.pod_uid = Some(pod("p1"));
+            pad_env(&mut s, pad);
+            s.mounts = v127_mounts(N);
+            s
+        };
+        // `127db85`'s own create-time bound (`container_fits`): the worst-case
+        // snapshot (Exited + exit info + `log_incomplete`) fills one record
+        // exactly; that is the largest container it could ever journal.
+        let mk_snap = |pad: usize| ContainerRec {
+            spec: pad_spec("c1", pad),
+            state: ContainerState::Exited,
+            pid: 4242,
+            created_ns: 11,
+            started_ns: 22,
+            exit: Some(ExitInfo {
+                code: 143,
+                signal: 15,
+                reason: api::ExitReason::Error,
+                via: api::ExitVia::PidfdInfoExit,
+                oom_kills: 0,
+                finished_ns: 33,
+            }),
+            log_incomplete: true,
+            as_of: 9,
+        };
+        let snap_pad = MAX_RECORD - v127_snapshot_body(&mk_snap(0)).len();
+        let snap = mk_snap(snap_pad);
+        let snap_body = v127_snapshot_body(&snap);
+        assert_eq!(snap_body.len(), MAX_RECORD, "record exactly full");
+        assert!(
+            snap_body.len() + 1 + 6 * N > MAX_RECORD,
+            "a tagged re-encode would overflow"
+        );
+        // Its `ContainerCreated` event (same size class, other id).
+        let ev_spec = pad_spec("c2", snap_pad);
+        let ev_body = v127_event_body(10, 77, &ev_spec);
+        let ev = Event {
+            seq: 10,
+            ts_ns: 77,
+            kind: EventKind::ContainerCreated(Box::new(ev_spec.clone())),
+        };
+        let mut frame = Vec::new();
+        assert!(api::encode_frame(&mut frame, &Frame::Event(ev)));
+        // The API frame carries exactly the legacy event bytes (P1-5).
+        assert!(frame.ends_with(ev_body.get(1..).unwrap()));
+
+        // A compacted `127db85` journal: header, sandbox, the max snapshot,
+        // then the max ring event.
+        let dir = tmpdir("v127max");
+        write_v127_compacted(&dir, &[snap_body.clone(), ev_body.clone()]);
+        let (mut j, report) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!((report.records, report.events), (4, 1));
+        let want_c1 = snap.clone();
+        assert_eq!(j.state().containers.get(&cid("c1")), Some(&want_c1));
+        assert_eq!(
+            j.state().containers.get(&cid("c2")).map(|c| &c.spec),
+            Some(&ev_spec)
+        );
+        assert_eq!(j.ring.len(), 1, "the max event reached the replay ring");
+        assert_eq!(&*j.ring.front().unwrap().frame, frame.as_slice());
+        j.compact().unwrap();
+        let state = j.state().clone();
+        drop(j);
+        let data = std::fs::read(dir.join(JOURNAL_FILE)).unwrap();
+        let (bodies, valid) = scan_records(&data);
+        assert_eq!(valid, data.len());
+        assert!(
+            bodies.contains(&snap_body.as_slice()),
+            "snapshot byte-identical"
+        );
+        assert!(
+            bodies.contains(&ev_body.as_slice()),
+            "ring event byte-identical"
+        );
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(j.state(), &state);
+        assert!(j.state().containers.values().all(|c| {
+            c.spec
+                .mounts
+                .iter()
+                .all(crate::api::MountSpec::is_legacy_unpinned)
+        }));
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1-5: a replayed event that cannot re-encode exactly into one API
+    /// frame (record fits [`MAX_RECORD`], frame would not) fails the open —
+    /// never a clamped or silently dropped ring entry.
+    #[test]
+    fn unframeable_replayed_event_fails_closed() {
+        let dir = tmpdir("unframeable");
+        drop(Journal::open(&dir, JournalLimits::default()).unwrap());
+        let mk = |pad: usize| {
+            let mut s = cspec("big");
+            pad_env(&mut s, pad);
+            Event {
+                seq: 1,
+                ts_ns: 2,
+                kind: EventKind::ContainerCreated(Box::new(s)),
+            }
+        };
+        let mut body = Vec::new();
+        assert!(encode_record(&mut body, &Record::Event(mk(0))));
+        let pad = MAX_RECORD - body.len();
+        assert!(encode_record(&mut body, &Record::Event(mk(pad))));
+        assert_eq!(body.len(), MAX_RECORD);
+        assert!(!api::encode_frame(&mut Vec::new(), &Frame::Event(mk(pad))));
+        let mut rec = Vec::new();
+        frame_record(&mut rec, &body);
+        std::fs::write(dir.join(JOURNAL_FILE), &rec).unwrap();
+        let e = Journal::open(&dir, JournalLimits::default()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("replayed event 1"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1-4: a journal holding exact `127db85` records replays (inventory
+    /// preserved, the legacy mount kept unpinned).
+    #[test]
+    fn v127_journal_file_opens_and_replays() {
+        use crate::api::pre_mount_fixtures as fx;
+        let dir = tmpdir("v127");
+        drop(Journal::open(&dir, JournalLimits::default()).unwrap());
+        let mut file = Vec::new();
+        frame_record(&mut file, &fx::unhex(fx::V127_EVENT_ONE));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .unwrap();
+        f.write_all(&file).unwrap();
+        drop(f);
+        let (j, report) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(report.events, 1);
+        let ctr = j
+            .state()
+            .containers
+            .values()
+            .next()
+            .expect("inventory kept");
+        assert_eq!(ctr.spec.mounts, vec![fx::v127_mount()]);
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_mount_journal_file_opens_and_replays() {
+        use crate::api::pre_mount_fixtures as fx;
+        // A journal written by the pre-upgrade rt: one framed ContainerCreated
+        // event, re-framed exactly as `append` frames records.
+        let dir = tmpdir("premount");
+        let body = fx::unhex(fx::EVENT_CREATED);
+        let mut file = Vec::new();
+        frame_record(&mut file, &body);
+        drop(Journal::open(&dir, JournalLimits::default()).unwrap());
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .unwrap();
+        f.write_all(&file).unwrap();
+        drop(f);
+        let (j, report) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(report.events, 1);
+        let ctr = j
+            .state()
+            .containers
+            .values()
+            .next()
+            .expect("container rebuilt from a pre-upgrade journal");
+        assert_eq!(ctr.spec, fx::spec());
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn cid(s: &str) -> ContainerId {
@@ -1582,7 +2117,8 @@ mod tests {
             w.u8(c.state as u8);
             w.i32(c.pid);
             w.opt(c.exit.as_ref(), api::enc_exit);
-            api::enc_container_spec(&mut w, &c.spec);
+            // R1 predates both the trailing flag and the mount table.
+            api::enc_container_spec_base(&mut w, &c.spec);
             out
         }
         let rec = ContainerRec {
@@ -1611,7 +2147,10 @@ mod tests {
                 &mut cur,
                 &Record::Container(Box::new(c.clone()))
             ));
-            assert_eq!(cur.len(), body.len() + 1);
+            // P1-5: the most compact released layout — R1 (nothing) for
+            // `false`, `722d2ae` (the flag only) for `true`; never larger.
+            assert_eq!(cur.len(), body.len() + usize::from(flag));
+            assert!(cur.starts_with(&body));
             assert_eq!(decode_record(&cur).unwrap(), Record::Container(Box::new(c)));
         }
         // Trailing garbage after the flag is still rejected.

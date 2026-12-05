@@ -182,15 +182,33 @@ pub struct Stack {
     pub kill_list: Vec<OwnedFd>,
 }
 
+fn bin_override(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 fn rt_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rustkube-rt"))
+    if let Some(p) = bin_override("RUSTKUBE_RT_BIN") {
+        return p;
+    }
+    let compiled = PathBuf::from(env!("CARGO_BIN_EXE_rustkube-rt"));
+    if compiled.exists() {
+        return compiled;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("rustkube-rt");
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+    compiled
 }
 
 impl Stack {
     pub fn start(tag: &str, o: Opts) -> Self {
-        let dir = std::env::temp_dir().join(format!("rk-rt-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        // P0 (R4): exclusive `0700` dir; never `remove_dir_all` at startup.
+        let dir = private_tempdir(tag);
         let run_dir = dir.join("run");
         let log_root = dir.join("logs");
         let cgroup = o.cgroup.then(|| {
@@ -200,8 +218,15 @@ impl Stack {
             ))
         });
         let name = format!("rk-test-anchor-{tag}-{}", std::process::id());
-        let real_anchor = rt_bin().with_file_name("rustkube-anchor");
-        let (mut cmd, anchor_bin) = if real_anchor.exists() {
+        let rt = rt_bin();
+        let launch = bin_override("RUSTKUBE_LAUNCH_BIN")
+            .unwrap_or_else(|| rt.with_file_name("rustkube-launch"));
+        let explicit_anchor = bin_override("RUSTKUBE_ANCHOR_BIN");
+        let real_anchor = explicit_anchor
+            .clone()
+            .unwrap_or_else(|| rt.with_file_name("rustkube-anchor"));
+        let use_real_anchor = explicit_anchor.is_some() || real_anchor.exists();
+        let (mut cmd, anchor_bin) = if use_real_anchor {
             (
                 Command::new(&real_anchor),
                 "rustkube-anchor(release bin)".to_owned(),
@@ -212,13 +237,13 @@ impl Stack {
             (c, "test-binary(role=anchor)".to_owned())
         };
         let mut rt_args: Vec<OsString> = vec![
-            rt_bin().into(),
+            rt.into(),
             "--anchor".into(),
             name.clone().into(),
             "--run-dir".into(),
             run_dir.clone().into(),
             "--launch".into(),
-            rt_bin().with_file_name("rustkube-launch").into(),
+            launch.into(),
             "--isolation".into(),
             o.isolation.into(),
             "--log-root".into(),
@@ -241,7 +266,7 @@ impl Stack {
         .env_remove("RK_TEST_ROLE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-        if real_anchor.exists() {
+        if use_real_anchor {
             cmd.env_remove("RK_TEST_ROLE");
         } else {
             cmd.env("RK_TEST_ROLE", "anchor");
@@ -431,6 +456,181 @@ fn umount_tree(dir: &Path) {
     }
 }
 
+/// P0-1: RAII owner of every mount a test case makes on the **host** mount
+/// namespace (rootfs binds of host `/usr`, `/etc`, ...). Each mount is
+/// pushed the moment it succeeds, so `Drop` — on every exit, including an
+/// assertion panic unwinding through the case — lazily detaches all of
+/// them in reverse order. Declare it **after** the [`Stack`] it lives
+/// under: locals drop in reverse order, so the guard always runs before
+/// [`Stack`]'s `Drop` (which in turn refuses to delete a tree that still
+/// has a mount beneath it, see [`remove_tree_unless_mounted`]).
+#[derive(Debug, Default)]
+pub struct MountGuard {
+    mounts: Vec<PathBuf>,
+}
+
+impl MountGuard {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind-mounts `src` on `dst` **read-only**: `MS_BIND`, tracked at once,
+    /// then `MS_REMOUNT | MS_BIND | MS_RDONLY` (inherited per-mount flags
+    /// kept), verified with `fstatvfs` `ST_RDONLY`. A test can never write
+    /// through to the host tree, and a missed unmount cannot let a
+    /// recursive delete reach host files.
+    ///
+    /// # Errors
+    /// Any mount step; the bind (if made) stays tracked and is detached by
+    /// `Drop`.
+    pub fn bind_ro(&mut self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        rustix::mount::mount_bind(src, dst)?;
+        self.mounts.push(dst.to_owned());
+        let pinned = rustix::fs::open(
+            dst,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let flags = rk_mount::inherited_mount_flags(&pinned).map_err(std::io::Error::other)?
+            | rustix::mount::MountFlags::BIND
+            | rustix::mount::MountFlags::RDONLY;
+        rustix::mount::mount_remount(
+            format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pinned)),
+            flags,
+            "",
+        )?;
+        let vfs = rustix::fs::fstatvfs(&pinned)?;
+        if !vfs.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+            return Err(std::io::Error::other(format!(
+                "{} is still writable after the read-only remount",
+                dst.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mounts a fresh `tmpfs` (no `nodev`) on `dst` and tracks it.
+    ///
+    /// # Errors
+    /// `mount(2)`.
+    pub fn tmpfs(&mut self, dst: &Path) -> std::io::Result<()> {
+        rustix::mount::mount(
+            "tmpfs",
+            dst,
+            "tmpfs",
+            rustix::mount::MountFlags::NOSUID,
+            c"mode=755,size=4m",
+        )?;
+        self.mounts.push(dst.to_owned());
+        Ok(())
+    }
+
+    /// Mount points still tracked (most recent last).
+    #[must_use]
+    pub fn tracked(&self) -> &[PathBuf] {
+        &self.mounts
+    }
+
+    /// Detaches every tracked mount, most recent first.
+    pub fn release(&mut self) {
+        while let Some(m) = self.mounts.pop() {
+            if let Err(e) = rustix::mount::unmount(&m, rustix::mount::UnmountFlags::DETACH) {
+                eprintln!("RK e2e MountGuard: umount {} failed: {e}", m.display());
+            }
+        }
+    }
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Creates a fresh private scratch directory exclusively (`mkdir` with mode
+/// `0700` fails on any pre-existing path, like `mkdtemp`), then checks it is
+/// a real directory owned by us with exactly `0700`.
+///
+/// P0 (R4): every test scratch tree comes from here. A predictable name plus a
+/// startup `remove_dir_all` would recurse through a stale mount left by an
+/// interrupted run; an exclusive fresh name never meets one, so test startup
+/// never deletes anything.
+pub fn private_tempdir(tag: &str) -> PathBuf {
+    use std::io::Read;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let mut seed = [0u8; 8];
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut seed)
+        .unwrap();
+    let seed = u64::from_le_bytes(seed);
+    for attempt in 0u64..64 {
+        let p = std::env::temp_dir().join(format!(
+            "rk-rt-{tag}-{:016x}",
+            seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => {
+                let m = fs::symlink_metadata(&p).unwrap();
+                assert!(m.is_dir(), "{p:?} is not a directory");
+                assert_eq!(m.uid(), rustix::process::geteuid().as_raw());
+                assert_eq!(m.mode() & 0o7777, 0o700, "{p:?}");
+                return p;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("mkdir {p:?}: {e}"),
+        }
+    }
+    panic!("no unique private tempdir for {tag}");
+}
+
+/// Mount points (field 5 of `/proc/self/mountinfo`, unescaped) at or
+/// beneath `dir` (component-wise: `/a/bc` is not beneath `/a/b`).
+#[must_use]
+pub fn mounts_beneath(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
+    mountinfo
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(rustkube_rt::launch::unescape_mountinfo)
+        .filter(|p| p.starts_with(dir))
+        .collect()
+}
+
+/// P0-1: `remove_dir_all(dir)` only when **no** mount point exists at or
+/// beneath it (`std::fs::remove_dir_all` descends into mounted
+/// directories, so a leftover bind of a host tree would be wiped through
+/// it). An unreadable `mountinfo` refuses too. Returns the blocking mount
+/// points instead of deleting anything.
+///
+/// # Errors
+/// The live mount points beneath `dir` (nothing was removed).
+pub fn remove_tree_unless_mounted(dir: &Path) -> Result<(), Vec<PathBuf>> {
+    remove_tree_unless_mounted_with(dir, || fs::read_to_string("/proc/self/mountinfo"))
+}
+
+/// [`remove_tree_unless_mounted`] with an injectable `mountinfo` source.
+///
+/// # Errors
+/// As [`remove_tree_unless_mounted`].
+pub fn remove_tree_unless_mounted_with(
+    dir: &Path,
+    mountinfo: impl FnOnce() -> std::io::Result<String>,
+) -> Result<(), Vec<PathBuf>> {
+    let Ok(canon) = fs::canonicalize(dir) else {
+        return Ok(()); // already gone
+    };
+    let live = match mountinfo() {
+        Ok(mi) => mounts_beneath(&mi, &canon),
+        Err(_) => vec![PathBuf::from("<unreadable /proc/self/mountinfo>")],
+    };
+    if !live.is_empty() {
+        return Err(live);
+    }
+    let _ = fs::remove_dir_all(&canon);
+    Ok(())
+}
+
 fn rm_cgroup_tree(p: &Path) {
     if let Ok(rd) = fs::read_dir(p) {
         for e in rd.flatten() {
@@ -462,7 +662,17 @@ impl Drop for Stack {
             rm_cgroup_tree(cg);
         }
         if std::env::var_os("RK_TEST_KEEP").is_none() {
-            let _ = fs::remove_dir_all(&self.dir);
+            // P0-1: never recurse through a mount (e.g. a rootfs bind of a
+            // host tree whose guard did not run): refuse and say so.
+            if let Err(live) = remove_tree_unless_mounted(&self.dir) {
+                eprintln!(
+                    "RK e2e teardown REFUSED remove_dir_all({}): mounts remain beneath it: {live:?}",
+                    self.dir.display()
+                );
+                if !std::thread::panicking() {
+                    panic!("mounts remain beneath {}: {live:?}", self.dir.display());
+                }
+            }
         }
     }
 }

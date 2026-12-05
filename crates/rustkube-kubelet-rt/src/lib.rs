@@ -30,10 +30,11 @@
 //! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
 //!   with [`ErrorKind::Unsupported`] (the kubelet reports
 //!   `FailedCreatePodSandBox` and backs off).
-//! * `ContainerSpec` has no mount table: containers with volume mounts are
-//!   always rejected with [`ErrorKind::Unsupported`] (fail closed: a
-//!   container never starts without the volumes — and read-only guarantees —
-//!   its pod spec requires).
+//! * Bind mounts (`ContainerConfig::mounts`) are verified fd-only through
+//!   [`rk_kubelet::runtime::Mount::open_source`] and forwarded as the
+//!   [`MountSpec`] confinement contract (`source_root`, relative `sub_path`
+//!   and pinned root identity), which the launcher re-resolves strictly
+//!   descriptor-relative (see [`mount_spec`]).
 //! * `shareProcessNamespace` is forwarded and rejected by `rustkube-rt` itself.
 //! * On kernels without `PIDFD_INFO_EXIT` (`< 6.15`) an exec's exit status is
 //!   not published and `exec_sync` reports `timed_out`.
@@ -66,8 +67,8 @@ use rk_kubelet::runtime::{
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
-    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, SandboxSpec, SandboxState,
-    SandboxStatus,
+    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
+    SandboxState, SandboxStatus,
 };
 use rustkube_rt::client::Client;
 use rustkube_rt::ids::{ContainerId, PodUid};
@@ -465,19 +466,71 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     })
 }
 
+/// Maps one kubelet bind mount onto `rustkube-rt`'s [`MountSpec`]
+/// confinement contract — never a joined host pathname:
+///
+/// * the source is first verified fd-only through
+///   [`rk_kubelet::runtime::Mount::open_source`] (fail fast: unpinned roots,
+///   escaping or symlinked `subPath`s);
+/// * the runtime receives `source_root` (the volume root path), the relative
+///   `sub_path`, the symlink policy and the pinned root's `(st_dev, st_ino)`;
+///   the launcher re-opens the root beneath its `--volume-root` fd with
+///   `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, checks that identity, opens
+///   `sub_path` beneath it under the same policy and binds from the pinned
+///   fd (`open_tree` + `move_mount`). A sibling container racing a symlink
+///   into a shared writable volume can therefore never redirect the bind
+///   outside `source_root`, also for launches pending across an rt restart.
+///
+/// # Errors
+/// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping
+/// mounts, [`ErrorKind::Invalid`] for non-UTF-8 paths.
+pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
+    let verified = m.open_source()?;
+    drop(verified);
+    let root = m.root.as_ref().ok_or_else(|| {
+        err(
+            ErrorKind::Volume,
+            "mount volume root is not pinned",
+            &m.container_path,
+        )
+    })?;
+    let st = rustix::fs::fstat(root).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            "fstat pinned mount volume root",
+            &e.to_string(),
+        )
+    })?;
+    let source_root = m.host_path.to_str().ok_or_else(|| {
+        err(
+            ErrorKind::Invalid,
+            "mount host path is not UTF-8",
+            &m.host_path.to_string_lossy(),
+        )
+    })?;
+    Ok(MountSpec {
+        source_root: source_root.to_owned(),
+        sub_path: m.sub_path.clone(),
+        container_path: m.container_path.clone(),
+        read_only: m.read_only,
+        subpath_symlinks_beneath: m.atomic_writer,
+        root_identity: Some((st.st_dev, st.st_ino)),
+    })
+}
+
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
+/// Every bind mount becomes a [`MountSpec`] confinement contract through
+/// [`mount_spec`].
+///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for volume mounts (never silently dropped),
-/// [`ErrorKind::Invalid`] for unusable ids.
+/// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
+/// [`ErrorKind::Invalid`] for unusable ids or non-UTF-8 mount paths.
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
-    if !cfg.mounts.is_empty() {
-        return Err(err(
-            ErrorKind::Unsupported,
-            "volume mounts",
-            "the rustkube-rt Phase-1 ContainerSpec has no mount table",
-        ));
+    let mut mounts = Vec::with_capacity(cfg.mounts.len());
+    for m in &cfg.mounts {
+        mounts.push(mount_spec(m)?);
     }
     let s = &cfg.security;
     let capabilities = if s.privileged {
@@ -504,6 +557,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_quota_us: cfg.resources.cpu_quota_us,
         cpu_period_us: cfg.resources.cpu_period_us,
         log_path: cfg.log_path.clone(),
+        mounts,
     })
 }
 
@@ -610,6 +664,57 @@ fn connect_err(socket: &Path, e: &io::Error) -> io::Error {
         io::ErrorKind::NotConnected,
         format!("connect {}: {e}", socket.display()),
     )
+}
+
+/// P0-2: per-mount flags of the writable container rootfs overlay. A
+/// non-privileged container keeps containerd's default `CAP_MKNOD`
+/// ([`rk_kubelet::lifecycle::DEFAULT_CAPS`]), so the image root must be
+/// `nodev`: a node created on it can never be opened. (`nosuid` is not
+/// forced: image set-id binaries are part of the OCI contract.) The
+/// launcher independently re-applies and verifies `MS_NODEV` on the
+/// container's own copy of this mount at every launch.
+pub const ROOTFS_OVERLAY_FLAGS: rustkube_oci::MountFlags = rustkube_oci::MountFlags::NODEV;
+
+/// `MS_REMOUNT | MS_BIND` flags that add `MS_NODEV` to a mount whose
+/// current per-mount flags are `inherited` ([`rk_mount::inherited_mount_flags`]
+/// of the pinned fd), never clearing an existing restriction (`ro`,
+/// `nosuid`, `noexec`, `nosymfollow`, the atime policy).
+#[must_use]
+pub fn nodev_remount_flags(inherited: rustkube_oci::MountFlags) -> rustkube_oci::MountFlags {
+    inherited | rustkube_oci::MountFlags::BIND | rustkube_oci::MountFlags::NODEV
+}
+
+/// Makes the mounted rootfs at `merged` `nodev` (remounting it through a
+/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV`. R4 P1-2: the
+/// remount flags come from the pinned fd via [`rk_mount::inherited_mount_flags`]
+/// so `MS_NOSYMFOLLOW` (and every other restriction) is kept.
+fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+    let io_err = |what: &str, e: rustix::io::Errno| rt_err(what, &io::Error::from(e));
+    let fd = rustix::fs::open(
+        merged,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io_err("open rootfs", e))?;
+    let inherited = rk_mount::inherited_mount_flags(&fd)
+        .map_err(|e| rt_err("fstatvfs rootfs", &io::Error::other(e)))?;
+    if !inherited.contains(rustkube_oci::MountFlags::NODEV) {
+        let target = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
+        rustix::mount::mount_remount(target.as_str(), nodev_remount_flags(inherited), "")
+            .map_err(|e| io_err("remount rootfs nodev", e))?;
+    }
+    let now = rustix::fs::fstatvfs(&fd)
+        .map_err(|e| io_err("fstatvfs rootfs", e))?
+        .f_flag;
+    if !now.contains(StatVfsMountFlags::NODEV) {
+        return Err(err(
+            ErrorKind::Runtime,
+            "prepare rootfs",
+            "container rootfs overlay is not ST_NODEV",
+        ));
+    }
+    Ok(())
 }
 
 fn is_mount_point(p: &Path) -> bool {
@@ -893,11 +998,22 @@ impl Inner {
         for d in [&upper, &work, &merged] {
             std::fs::create_dir_all(d).map_err(|e| rt_err("create rootfs dir", &e))?;
         }
-        if !is_mount_point(&merged) {
-            let mounted = rustkube_oci::mount_overlayfs(layers, &upper, &work, &merged)
-                .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
+        if is_mount_point(&merged) {
+            // P0-2: a reused overlay (e.g. mounted by an older kubelet with
+            // empty flags) is tightened in place before every create.
+            ensure_rootfs_nodev(&merged)?;
+        } else {
+            let mounted = rustkube_oci::mount_overlayfs_with_options(
+                layers,
+                &upper,
+                &work,
+                &merged,
+                rustkube_oci::OverlayMountOptions::with_flags(ROOTFS_OVERLAY_FLAGS),
+            )
+            .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
             // Ownership passes to the container lifetime (released on remove).
             let _merged = mounted.disarm();
+            ensure_rootfs_nodev(&merged)?;
         }
         merged.into_os_string().into_string().map_err(|p| {
             err(
@@ -1496,6 +1612,41 @@ mod tests {
 
     use super::*;
 
+    /// P0-2: the writable rootfs overlay is mounted `nodev`, and a reused
+    /// overlay is remounted adding `MS_NODEV` while every existing
+    /// restriction (and the atime policy) is kept.
+    #[test]
+    fn rootfs_overlay_is_nodev_and_remount_never_widens() {
+        use rustix::fs::StatVfsMountFlags as S;
+        use rustkube_oci::MountFlags as M;
+        assert!(ROOTFS_OVERLAY_FLAGS.contains(M::NODEV));
+        let nodev = |have: S| nodev_remount_flags(rk_mount::mount_flags_from_statvfs(have));
+        let f = nodev(S::empty());
+        assert_eq!(f, M::BIND | M::NODEV | M::STRICTATIME);
+        let f = nodev(S::RDONLY | S::NOSUID | S::NOEXEC | S::RELATIME);
+        assert_eq!(
+            f,
+            M::BIND | M::NODEV | M::RDONLY | M::NOSUID | M::NOEXEC | M::RELATIME
+        );
+        assert!(nodev(S::NOATIME).contains(M::NOATIME | M::NODEV));
+        assert!(!nodev(S::NOATIME).contains(M::STRICTATIME));
+    }
+
+    /// R4 P1-2: the reused-overlay `nodev` remount keeps `MS_NOSYMFOLLOW`
+    /// (`ST_NOSYMFOLLOW` on the pinned fd) instead of clearing it.
+    #[test]
+    fn rootfs_nodev_remount_preserves_nosymfollow() {
+        use rustix::fs::StatVfsMountFlags as S;
+        use rustkube_oci::MountFlags as M;
+        let have = rk_mount::ST_NOSYMFOLLOW | S::NOSUID | S::RELATIME;
+        let f = nodev_remount_flags(rk_mount::mount_flags_from_statvfs(have));
+        assert!(
+            f.contains(M::NOSYMFOLLOW | M::NOSUID | M::NODEV | M::BIND),
+            "{f:?}"
+        );
+        assert!(!f.contains(M::RDONLY));
+    }
+
     fn container_cfg() -> ContainerConfig {
         let uid = "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11";
         ContainerConfig {
@@ -1552,9 +1703,10 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: true,
+            atomic_writer: false,
         });
-        let e = container_spec(&cfg).expect_err("mounts");
-        assert_eq!(e.kind(), ErrorKind::Unsupported, "mounts fail closed");
+        let e = container_spec(&cfg).expect_err("unpinned mount");
+        assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
 
         cfg.mounts.clear();
         cfg.id = "../escape".to_owned();

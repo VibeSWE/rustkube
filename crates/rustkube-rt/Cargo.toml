@@ -19,6 +19,9 @@ path = "src/bin/rustkube-launch.rs"
 # SQLite/flate2/reqwest/clap, zero allocator crates.
 [dependencies]
 rustkube-anchor.workspace = true
+# fd-only mount boundary (openat2 RESOLVE_BENEATH/IN_ROOT, open_tree + move_mount):
+# rustix-only and `#![forbid(unsafe_code)]`.
+rk-mount.workspace = true
 rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdio"] }
 
 [dev-dependencies]

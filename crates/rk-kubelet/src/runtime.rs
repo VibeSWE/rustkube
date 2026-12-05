@@ -157,13 +157,22 @@ pub struct Mount {
     /// Read-only bind (always `true` for Secret / ConfigMap / downwardAPI /
     /// projected volumes, whatever `volumeMounts[].readOnly` says).
     pub read_only: bool,
+    /// The volume is a kubelet-owned atomic-writer volume (Secret /
+    /// ConfigMap / downwardAPI / projected): its `..data` symlinks are written
+    /// only by the kubelet, so `subPath` may follow symlinks that stay beneath
+    /// the root (`RESOLVE_BENEATH`). Every other volume — anything a
+    /// container can write — resolves `subPath` with `RESOLVE_NO_SYMLINKS`.
+    pub atomic_writer: bool,
 }
 
 impl Mount {
     /// Resolves the bind source fd-only: `subPath` is opened beneath the
-    /// pinned volume root with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`
-    /// (symlinks, `..` and mount-crossing escapes fail), yielding an `O_PATH`
-    /// fd the runtime binds via `open_tree` / `/proc/self/fd`.
+    /// pinned volume root with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+    /// RESOLVE_NO_MAGICLINKS` (any symlink, `..` or escape fails; only
+    /// [`Self::atomic_writer`] volumes drop `RESOLVE_NO_SYMLINKS`, still
+    /// failing escapes with `EXDEV`), yielding an `O_PATH` fd the runtime
+    /// binds via `open_tree` / `/proc/self/fd`. The out-of-process runtime
+    /// re-applies exactly this policy at launch time.
     ///
     /// An empty `subPath` binds the pinned root itself (a duplicate of the
     /// pinned fd, never a `"."` lookup), so whole-file volumes such as
@@ -187,14 +196,17 @@ impl Mount {
                 )
             });
         }
-        rk_mount::resolve_subpath_beneath(root, &self.sub_path)
-            .map(rk_mount::Resolved::into_fd)
-            .map_err(|e| {
-                err(
-                    ErrorKind::Config,
-                    format!("subPath {:?}: {e}", self.sub_path),
-                )
-            })
+        let resolved = if self.atomic_writer {
+            rk_mount::resolve_subpath_beneath(root, &self.sub_path)
+        } else {
+            rk_mount::resolve_subpath_beneath_strict(root, &self.sub_path)
+        };
+        resolved.map(rk_mount::Resolved::into_fd).map_err(|e| {
+            err(
+                ErrorKind::Config,
+                format!("subPath {:?}: {e}", self.sub_path),
+            )
+        })
     }
 }
 

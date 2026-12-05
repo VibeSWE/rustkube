@@ -37,11 +37,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use common::{Opts, Stack, count_comm, fd_count, wait_exit, wait_until};
+use common::{MountGuard, Opts, Stack, count_comm, fd_count, wait_exit, wait_until};
 use rustkube_rt::api::{ContainerState, Event, EventKind, ExitReason, ExitVia};
 use rustkube_rt::client::Client;
 use rustkube_rt::crilog::parse_cri_line;
-use rustkube_rt::ids::ContainerId;
+use rustkube_rt::ids::{ContainerId, PodUid};
 use rustkube_rt::util::MemStat;
 
 fn stack(tag: &str, extra: &[&str]) -> Stack {
@@ -198,20 +198,44 @@ fn ec2_exit_codes_oom_cleanup() {
     );
 }
 
-/// Minimal rootfs: host `/usr` (+ merged-usr symlinks or binds) for `pivot_root`.
-fn make_rootfs(dir: &Path) -> PathBuf {
+/// A test rootfs whose host binds are owned by a [`MountGuard`] (P0-1):
+/// every bind of a host tree is **read-only** and is detached when this value
+/// drops — on success *and* on an assertion panic — before the enclosing
+/// [`Stack`] (declared earlier, dropped later) tries to delete its `dir`.
+struct Rootfs {
+    path: PathBuf,
+    mounts: MountGuard,
+}
+
+impl std::ops::Deref for Rootfs {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Minimal rootfs: host `/usr` (+ merged-usr symlinks or binds) for `pivot_root`,
+/// plus a writable, dev-capable `tmpfs` at `/rwsub` (a submount the read-only
+/// root and the launcher's `nodev` pass must both cover).
+fn make_rootfs(dir: &Path) -> Rootfs {
     make_rootfs_with(dir, "rootfs", None)
 }
 
 /// As [`make_rootfs`]; with `preload`, `/etc` is a private directory whose
 /// `ld.so.preload` names that (nonexistent) object, so every dynamically linked program
 /// started *inside the container's mount namespace* prints one `ld.so` error.
-fn make_rootfs_with(dir: &Path, name: &str, preload: Option<&str>) -> PathBuf {
-    let root = dir.join(name);
-    std::fs::create_dir_all(&root).unwrap();
+fn make_rootfs_with(dir: &Path, name: &str, preload: Option<&str>) -> Rootfs {
+    let path = dir.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    // The guard exists before the first mount: a failure part-way through
+    // still detaches every bind already made.
+    let mut root = Rootfs {
+        path,
+        mounts: MountGuard::new(),
+    };
     for d in ["usr", "bin", "sbin", "lib", "lib64", "etc"] {
         let host = Path::new("/").join(d);
-        let target = root.join(d);
+        let target = root.path.join(d);
         if d == "etc" {
             if let Some(obj) = preload {
                 std::fs::create_dir_all(&target).unwrap();
@@ -223,9 +247,12 @@ fn make_rootfs_with(dir: &Path, name: &str, preload: Option<&str>) -> PathBuf {
             std::os::unix::fs::symlink(link, &target).unwrap();
         } else if host.is_dir() {
             std::fs::create_dir_all(&target).unwrap();
-            rustix::mount::mount_bind(&host, &target).unwrap();
+            root.mounts.bind_ro(&host, &target).unwrap();
         }
     }
+    let rw = root.path.join("rwsub");
+    std::fs::create_dir_all(&rw).unwrap();
+    root.mounts.tmpfs(&rw).unwrap();
     root
 }
 
@@ -235,14 +262,10 @@ fn read_all(fd: std::os::fd::OwnedFd) -> String {
     s
 }
 
-/// rootfs + pivot_root + read-only root + uid/caps/no_new_privs + sandbox hostname,
-/// exec over pipes and a pty.
-fn unmount_rootfs(root: &Path) {
-    for d in ["usr", "bin", "sbin", "lib", "lib64", "etc"] {
-        let _ = rustix::mount::unmount(root.join(d), rustix::mount::UnmountFlags::DETACH);
-    }
-}
-
+/// rootfs + pivot_root + read-only root + uid/caps/no_new_privs + sandbox hostname
+/// and loopback (`lo` UP: `127.0.0.1` is in the netns' local FIB; the rootfs has no `/sys`),
+/// exec over pipes and a pty; the container root (and every submount) is
+/// `nodev` (P0-2).
 fn ec2_rootfs_identity_exec() {
     let mut s = stack("rootfs", &[]);
     let mut c = s.client();
@@ -254,7 +277,7 @@ fn ec2_rootfs_identity_exec() {
         &mut c,
         &pod,
         "ro",
-        "echo pid=$$ uid=$(id -u) host=$(cat /proc/sys/kernel/hostname); test -e /proc/1/status && echo proc-ok; touch /x 2>/dev/null && echo rw || echo ro; \
+        "echo pid=$$ uid=$(id -u) host=$(cat /proc/sys/kernel/hostname) lo_up=$(grep -q -- '-- 127\\.0\\.0\\.1$' /proc/net/fib_trie && echo 1 || echo 0); test -e /proc/1/status && echo proc-ok; touch /x 2>/dev/null && echo rw || echo ro; \
          grep CapEff /proc/self/status; grep NoNewPrivs /proc/self/status; exit 0",
         |sp| {
             sp.rootfs = root.to_string_lossy().into_owned();
@@ -275,7 +298,7 @@ fn ec2_rootfs_identity_exec() {
     println!("RK e2e rootfs exit={} log:\n{text}", e.code);
     assert_eq!(e.code, 0);
     for want in [
-        "pid=1 uid=65534 host=rootfs-host",
+        "pid=1 uid=65534 host=rootfs-host lo_up=1",
         "proc-ok",
         " ro\n",
         "CapEff:\t0000000000000000",
@@ -284,13 +307,15 @@ fn ec2_rootfs_identity_exec() {
         assert!(text.contains(want), "missing {want:?}");
     }
 
-    // Read-only covers submounts: uid 0 with full caps still cannot write the `/usr`
-    // bind (only the recursive read-only remount stops it).
+    // Read-only covers submounts: uid 0 with full caps still cannot write the
+    // writable `/rwsub` tmpfs (only the recursive read-only remount stops it); the
+    // host `/usr` bind is read-only on the host side already (P0-1).
     let rw = s.run_sh(
         &mut c,
         &pod,
         "subro",
         "touch /usr/.rk-ro-probe 2>/dev/null && echo usr-rw || echo usr-ro; \
+         touch /rwsub/.rk-ro-probe 2>/dev/null && echo sub-rw || echo sub-ro; \
          touch /tmp-not-there 2>/dev/null && echo root-rw || echo root-ro",
         |sp| {
             sp.rootfs = root.to_string_lossy().into_owned();
@@ -299,13 +324,21 @@ fn ec2_rootfs_identity_exec() {
         },
     );
     exit_of(&wait_exit(&mut ev, rw, Duration::from_secs(10)));
-    let _ = std::fs::remove_file("/usr/.rk-ro-probe");
+    // P1-4 (R4): never unlink anything on the host; the read-only bind must
+    // have refused the probe in the first place.
+    assert!(
+        !Path::new("/usr/.rk-ro-probe").exists(),
+        "host /usr written"
+    );
     Stack::wait_log(&mut c, rw, "root-");
     let text = std::fs::read_to_string(c.container_status(rw).unwrap().log_path).unwrap();
     assert!(
-        text.contains(" usr-ro\n") && text.contains(" root-ro\n"),
+        text.contains(" usr-ro\n") && text.contains(" sub-ro\n") && text.contains(" root-ro\n"),
         "{text}"
     );
+
+    check_rootfs_nodev(&mut s, &mut c, &mut ev, &pod, &root);
+    check_symlinked_proc_refused(&s, &mut c, &pod);
 
     let long = s.run_sh(&mut c, &pod, "long", "while :; do sleep 0.2; done", |_| {});
     let mut x = c
@@ -339,8 +372,402 @@ fn ec2_rootfs_identity_exec() {
     assert_eq!(count_comm("rustkube-launch"), 0);
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
-    unmount_rootfs(&root);
+    drop(root);
     println!("RK e2e rootfs_exec ok");
+}
+
+/// P0-2: a writable root (and its writable submount) is `nodev` on every
+/// launch: uid 0 holding `CAP_MKNOD` creates a node but can never open it,
+/// and `/` reports `nodev` in the container's own mountinfo.
+fn check_rootfs_nodev(s: &mut Stack, c: &mut Client, ev: &mut Client, pod: &PodUid, root: &Path) {
+    let nd = s.run_sh(
+        c,
+        pod,
+        "nodev",
+        "for d in / /rwsub/; do n=${d}rk-nulldev; \
+           mknod $n c 1 3 2>/dev/null || echo MKNOD_FAILED:$d; \
+           (echo probe > $n) 2>/dev/null && echo DEV_OPENED:$d || echo dev-blocked:$d; rm -f $n; done; \
+         for m in / /rwsub; do echo \"MI:$m:$(awk -v m=$m '$5==m {print $6}' /proc/self/mountinfo)\"; done; \
+         echo nodev-done",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            // CAP_DAC_OVERRIDE | CAP_MKNOD (containerd keeps CAP_MKNOD by default).
+            sp.capabilities = (1 << 1) | (1 << 27);
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    exit_of(&wait_exit(ev, nd, Duration::from_secs(10)));
+    Stack::wait_log(c, nd, "nodev-done");
+    let text = std::fs::read_to_string(c.container_status(nd).unwrap().log_path).unwrap();
+    println!("RK e2e rootfs nodev log:\n{text}");
+    assert!(!text.contains("DEV_OPENED"), "{text}");
+    assert!(
+        !text.contains("MKNOD_FAILED"),
+        "CAP_MKNOD must create the node: {text}"
+    );
+    for (m, d) in [("/", "/"), ("/rwsub", "/rwsub/")] {
+        assert!(text.contains(&format!("dev-blocked:{d}\n")), "{d}: {text}");
+        let line = text
+            .lines()
+            .find(|l| l.contains(&format!("MI:{m}:")))
+            .unwrap_or_else(|| panic!("{m}: {text}"));
+        let nodev = line
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .split(',')
+            .any(|o| o == "nodev");
+        assert!(nodev, "{m} lacks nodev: {line}");
+    }
+    assert!(!root.join("rk-nulldev").exists());
+}
+
+/// P1-1: an image whose `/proc` is a symlink is refused before anything is
+/// mounted through it (nothing lands on the link's target).
+fn check_symlinked_proc_refused(s: &Stack, c: &mut Client, pod: &PodUid) {
+    let evil = make_rootfs_with(&s.dir, "evilproc", None);
+    std::fs::create_dir_all(evil.join("fakeproc")).unwrap();
+    std::os::unix::fs::symlink("/fakeproc", evil.join("proc")).unwrap();
+    let ep = ContainerId::new("evilproc").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(ep),
+        pod_uid: Some(pod.clone()),
+        name: "evilproc".into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: evil.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let err = c.start_container(ep).unwrap_err().to_string();
+    println!("RK e2e rootfs symlinked /proc refused: {err}");
+    assert!(
+        err.contains("rootfs /proc") && err.contains("RESOLVE_NO_SYMLINKS"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(evil.join("fakeproc")).unwrap().count(),
+        0,
+        "nothing mounted or created through the symlink"
+    );
+    drop(evil);
+}
+
+/// A pinned `MountSpec` for `src` (identity taken from the live directory).
+fn vol_mount(src: &Path, sub: &str, dst: &str, ro: bool) -> rustkube_rt::api::MountSpec {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(src).unwrap();
+    rustkube_rt::api::MountSpec {
+        source_root: src.to_string_lossy().into_owned(),
+        sub_path: sub.into(),
+        container_path: dst.into(),
+        read_only: ro,
+        subpath_symlinks_beneath: false,
+        root_identity: Some((m.dev(), m.ino())),
+    }
+}
+
+/// Assertions over the `volume_bind_mounts` probe script output.
+fn check_volume_log(text: &str, readonly: bool) {
+    assert!(
+        !text.contains("WRITABLE:"),
+        "readonly_rootfs={readonly}: {text}"
+    );
+    for p in [
+        "/dev/shm/ro-vol/Corefile",
+        "/dev/ro-cfg/Corefile",
+        "/opt/cfg/Corefile",
+    ] {
+        assert!(text.contains(&format!("read-ok:{p}")), "{p}: {text}");
+        assert!(text.contains(&format!("ro:{p}")), "{p}: {text}");
+    }
+    assert!(text.contains("rw-data-ok"), "{text}");
+    // P0: effective per-mount flags of every pod-volume bind.
+    for m in ["/data", "/opt/cfg", "/a", "/a/b"] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(&format!("MI:{m}:")))
+            .unwrap_or_else(|| panic!("{m}: {text}"));
+        let opts: Vec<&str> = line.rsplit(':').next().unwrap().split(',').collect();
+        assert!(
+            opts.contains(&"nodev") && opts.contains(&"nosuid"),
+            "{m} lacks nodev/nosuid: {line}"
+        );
+    }
+    assert!(!text.contains("DEV_OPENED"), "{text}");
+    // P1-3: the nested bind landed inside `/a`, never on the old target.
+    assert!(text.contains("nested-ok"), "{text}");
+    assert!(!text.contains("NESTED_ON_X"), "{text}");
+    // P1-2: a read-only root is really read-only.
+    if readonly {
+        assert!(text.contains("root-ro"), "{text}");
+    }
+}
+
+/// Launch-time and create-time refusals of `volume_bind_mounts`.
+fn check_volume_rejections(
+    c: &mut Client,
+    pod: &PodUid,
+    root: &Path,
+    rw_vol: &Path,
+    host_secret: &Path,
+) {
+    // A sub_path through a symlink planted in the shared writable volume:
+    // creation succeeds (it is only a contract), the launch fails closed and
+    // rt surfaces the launcher's own error (P1-7), not a bare EOF.
+    let esc = ContainerId::new("vesc").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(esc),
+        pod_uid: Some(pod.clone()),
+        name: "vesc".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "cat /leak/token".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        mounts: vec![vol_mount(rw_vol, "escape", "/leak", true)],
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let err = c.start_container(esc).unwrap_err().to_string();
+    println!("RK e2e volume_bind_mounts escape refused: {err}");
+    assert!(
+        err.contains("RESOLVE_NO_SYMLINKS") && err.contains("mount source"),
+        "{err}"
+    );
+    assert!(!err.contains("without handoff"), "{err}");
+    // A symlink alias into procfs is refused at launch (P1-2).
+    let alias = ContainerId::new("vproc").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(alias),
+        pod_uid: Some(pod.clone()),
+        name: "vproc".into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        mounts: vec![vol_mount(rw_vol, "", "/lnk/sys", false)],
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let err = c.start_container(alias).unwrap_err().to_string();
+    println!("RK e2e volume_bind_mounts procfs alias refused: {err}");
+    assert!(err.contains("/proc"), "{err}");
+    // `/proc` destinations and sources outside --volume-root: refused at create.
+    for (src, dst) in [
+        (rw_vol, "/proc/self/mountinfo"),
+        (rw_vol, "/proc"),
+        (host_secret, "/leak"),
+    ] {
+        let bad = c.create_container(rustkube_rt::api::ContainerSpec {
+            id: ContainerId::new("vout"),
+            pod_uid: Some(pod.clone()),
+            name: "vout".into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            mounts: vec![vol_mount(src, "", dst, true)],
+            ..rustkube_rt::api::ContainerSpec::default()
+        });
+        assert!(bad.is_err(), "{src:?} -> {dst} accepted");
+    }
+}
+
+/// P0 / P1-1 / P1-2 / P1-3 / P1-7: real bind mounts through the `MountSpec`
+/// confinement contract.
+///
+/// * Every pod-volume bind is `nodev,nosuid` (checked in the container's own
+///   mountinfo; a device node created on a volume cannot be opened).
+/// * Read-only binds under `/dev` (`/dev/shm/ro-vol`, `/dev/ro-cfg`) stay
+///   read-only with **and** without `readOnlyRootFilesystem`; a read-write
+///   volume stays writable under a read-only root, and the root itself is
+///   really read-only.
+/// * `/a/b` (a symlink to `/x` in the image) and `/a`, requested in reverse
+///   order: `/a` is attached first and `/a/b` lands inside it, never on `/x`.
+/// * A `sub_path` symlink planted in a shared writable volume is rejected at
+///   launch time, and rt reports the launcher's actual setup error.
+/// * `/proc` destinations are refused at create, and a symlink alias into
+///   procfs is refused at launch.
+fn volume_bind_mounts() {
+    let scratch = common::private_tempdir("vols");
+    let vroot = scratch.join("pods");
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("vols", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("x")).unwrap();
+    std::os::unix::fs::symlink("/x", root.join("a/b")).unwrap();
+    std::os::unix::fs::symlink("/proc", root.join("lnk")).unwrap();
+    let ro_vol = vroot.join("u1/volumes/kubernetes.io~configmap/cfg");
+    let rw_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/data");
+    let a_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/a");
+    let b_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/b");
+    // P1-3: the host-only secret lives inside the exclusively created `0700`
+    // scratch dir (outside `vroot`, so confinement must reject it), private
+    // `0700`/`0600`, created without following any pre-existing entry.
+    let host_secret = scratch.join("host-secret");
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        // `create_new` is `O_CREAT | O_EXCL`: never follows a planted link.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&host_secret)
+            .unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(host_secret.join("token"))
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"host-only\n").unwrap();
+    }
+    for d in [&ro_vol, &rw_vol, &a_vol, &b_vol] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    std::fs::create_dir_all(a_vol.join("b")).unwrap();
+    std::fs::write(b_vol.join("marker-b"), b"b\n").unwrap();
+    std::fs::write(ro_vol.join("Corefile"), b".:53 {}\n").unwrap();
+    std::os::unix::fs::symlink(&host_secret, rw_vol.join("escape")).unwrap();
+    let mount = vol_mount;
+    let pod = Stack::sandbox(&mut c, "pv", "vols-host");
+    let script = "for p in /dev/shm/ro-vol/Corefile /dev/ro-cfg/Corefile /opt/cfg/Corefile; do \
+        test -r $p && echo read-ok:$p; echo x >> $p 2>/dev/null && echo WRITABLE:$p || echo ro:$p; done; \
+        echo hi > /data/rw-probe && echo rw-data-ok; \
+        for m in /data /opt/cfg /a /a/b; do echo \"MI:$m:$(grep \" $m \" /proc/self/mountinfo | cut -d' ' -f6)\"; done; \
+        mknod /data/nulldev c 1 3 2>/dev/null; \
+        if [ -c /data/nulldev ]; then (echo probe > /data/nulldev) 2>/dev/null && echo DEV_OPENED || echo dev-blocked; \
+        else echo mknod-denied; fi; rm -f /data/nulldev; \
+        test -f /a/b/marker-b && echo nested-ok || echo NESTED_MISSING; \
+        test -f /x/marker-b && echo NESTED_ON_X; \
+        (echo x > /rootprobe) 2>/dev/null && echo ROOT_WRITABLE || echo root-ro; \
+        echo script-done; exit 0";
+    for (tag, readonly) in [("vro", true), ("vrw", false)] {
+        let id = s.run_sh(&mut c, &pod, tag, script, |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.readonly_rootfs = readonly;
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+            sp.mounts = vec![
+                mount(&ro_vol, "", "/dev/shm/ro-vol", true),
+                mount(&ro_vol, "", "/dev/ro-cfg", true),
+                mount(&ro_vol, "", "/opt/cfg", true),
+                mount(&rw_vol, "", "/data", false),
+                // Reverse order on purpose: the child first.
+                mount(&b_vol, "", "/a/b", false),
+                mount(&a_vol, "", "/a", false),
+            ];
+        });
+        let e = exit_of(&wait_exit(&mut ev, id, Duration::from_secs(10)));
+        Stack::wait_log(&mut c, id, "script-done");
+        let text = std::fs::read_to_string(c.container_status(id).unwrap().log_path).unwrap();
+        println!(
+            "RK e2e volume_bind_mounts readonly_rootfs={readonly} exit={} log:\n{text}",
+            e.code
+        );
+        assert_eq!(e.code, 0);
+        check_volume_log(&text, readonly);
+        assert!(!root.join("x/marker-b").exists());
+        let _ = std::fs::remove_file(root.join("rootprobe"));
+        assert_eq!(
+            std::fs::read_to_string(ro_vol.join("Corefile")).unwrap(),
+            ".:53 {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rw_vol.join("rw-probe")).unwrap(),
+            "hi\n"
+        );
+    }
+
+    check_volume_rejections(&mut c, &pod, &root, &rw_vol, &host_secret);
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e volume_bind_mounts ok");
+}
+
+fn is_mount_point(p: &Path) -> bool {
+    let canon = std::fs::canonicalize(p).unwrap();
+    let mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    common::mounts_beneath(&mi, &canon).contains(&canon)
+}
+
+/// P0-1 (privileged, real mounts): the [`MountGuard`] binds host trees
+/// read-only and detaches them when a test case panics; teardown refuses to
+/// `remove_dir_all` a tree that still has a mount beneath it — both the
+/// helper and a real [`Stack`]'s `Drop` — and the data under the mount
+/// survives.
+fn teardown_mount_guards() {
+    let dir = common::private_tempdir("guard");
+    // (a) Read-only bind, detached by the guard while unwinding. P1-4 (R4):
+    // the bind source is a private fixture inside the `0700` scratch dir (no
+    // host tree is ever touched), and the bind + tracking + `EROFS` checks run
+    // OUTSIDE `catch_unwind`, so a failure there is a real failure; only the
+    // already-verified guard moves into the intentional panic.
+    let fixture = dir.join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
+    std::fs::write(fixture.join("keep"), b"keep").unwrap();
+    let target = dir.join("ro-bind");
+    std::fs::create_dir(&target).unwrap();
+    let mut g = MountGuard::new();
+    g.bind_ro(&fixture, &target).unwrap();
+    assert_eq!(g.tracked(), std::slice::from_ref(&target));
+    assert!(is_mount_point(&target));
+    assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"keep");
+    let e = std::fs::write(target.join(".rk-guard-probe"), b"x").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(30), "EROFS through the bind: {e}");
+    let unwound = std::panic::catch_unwind(move || {
+        let _g = g;
+        panic!("simulated assertion failure inside a test case");
+    });
+    assert!(unwound.is_err());
+    assert!(
+        !is_mount_point(&target),
+        "guard detached the bind on unwind"
+    );
+    assert!(!fixture.join(".rk-guard-probe").exists());
+    assert_eq!(std::fs::read(fixture.join("keep")).unwrap(), b"keep");
+
+    // (b) The helper refuses while a mount remains beneath the tree.
+    let tree = dir.join("stack");
+    let sub = tree.join("rootfs/rwsub");
+    std::fs::create_dir_all(&sub).unwrap();
+    rustix::mount::mount(
+        "tmpfs",
+        &sub,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        c"size=1m",
+    )
+    .unwrap();
+    std::fs::write(sub.join("sentinel"), b"keep").unwrap();
+    let live = common::remove_tree_unless_mounted(&tree).unwrap_err();
+    assert_eq!(live, [std::fs::canonicalize(&sub).unwrap()]);
+    assert_eq!(std::fs::read(sub.join("sentinel")).unwrap(), b"keep");
+    rustix::mount::unmount(&sub, rustix::mount::UnmountFlags::DETACH).unwrap();
+    common::remove_tree_unless_mounted(&tree).unwrap();
+    assert!(!tree.exists());
+
+    // (c) A real `Stack`'s `Drop` refuses too (and fails the case loudly).
+    let s = stack("guard", &[]);
+    let sdir = s.dir.clone();
+    let pinned = sdir.join("pinned");
+    std::fs::create_dir(&pinned).unwrap();
+    rustix::mount::mount(
+        "tmpfs",
+        &pinned,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        c"size=1m",
+    )
+    .unwrap();
+    std::fs::write(pinned.join("sentinel"), b"keep").unwrap();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(s)));
+    assert!(refused.is_err(), "Stack::drop must refuse remove_dir_all");
+    assert_eq!(std::fs::read(pinned.join("sentinel")).unwrap(), b"keep");
+    rustix::mount::unmount(&pinned, rustix::mount::UnmountFlags::DETACH).unwrap();
+    common::remove_tree_unless_mounted(&sdir).unwrap();
+    common::remove_tree_unless_mounted(&dir).unwrap();
+    println!("RK e2e teardown_mount_guards ok");
 }
 
 /// Sets a sysctl for the scope of a test case; restores the old value on drop.
@@ -456,7 +883,7 @@ fn exec_mount_ns_confinement() {
     assert_eq!(count_comm("rustkube-launch"), 0);
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
-    unmount_rootfs(&root);
+    drop(root);
     println!("RK e2e exec_ns ok");
 }
 
@@ -842,8 +1269,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     common::run_cases(&[
+        ("teardown_mount_guards", teardown_mount_guards),
         ("ec2_exit_codes_oom_cleanup", ec2_exit_codes_oom_cleanup),
         ("ec2_rootfs_identity_exec", ec2_rootfs_identity_exec),
+        ("volume_bind_mounts", volume_bind_mounts),
         ("ec1_crash_recovery", ec1_crash_recovery),
         ("ec3_journal_replay", ec3_journal_replay),
         ("cri_rotation", cri_rotation),

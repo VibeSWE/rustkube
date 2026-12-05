@@ -55,6 +55,8 @@ pub const NLM_F_ACK: u16 = 0x0004;
 pub const NLM_F_DUMP_INTR: u16 = 0x0010;
 /// Replace existing element/object (`NLM_F_REPLACE`).
 pub const NLM_F_REPLACE: u16 = 0x0100;
+/// Fail if the object already exists (`NLM_F_EXCL`, on `NEW*` requests).
+pub const NLM_F_EXCL: u16 = 0x0200;
 /// Create if missing (`NLM_F_CREATE`).
 pub const NLM_F_CREATE: u16 = 0x0400;
 /// Append rule to chain (`NLM_F_APPEND`).
@@ -148,6 +150,12 @@ const NFTA_GEN_ID: u16 = 1;
 
 // Table attributes.
 const NFTA_TABLE_NAME: u16 = 1;
+/// `NFTA_TABLE_USERDATA` (`enum nft_table_attributes`: `UNSPEC, NAME, FLAGS,
+/// USE, HANDLE, PAD, USERDATA, OWNER`): opaque bytes stored with the table at
+/// creation and returned verbatim by `NFT_MSG_GETTABLE`.
+pub const NFTA_TABLE_USERDATA: u16 = 6;
+/// Kernel cap on `NFTA_TABLE_USERDATA` (`NFT_USERDATA_MAXLEN`).
+pub const NFT_USERDATA_MAXLEN: usize = 256;
 
 // Chain & hook attributes.
 const NFTA_CHAIN_TABLE: u16 = 1;
@@ -1092,6 +1100,37 @@ impl NftBatch {
         Ok(self)
     }
 
+    /// R4 P1-3: queues an **exclusive** `NFT_MSG_NEWTABLE`
+    /// (`NLM_F_CREATE | NLM_F_EXCL`: the whole batch aborts with `EEXIST`
+    /// if any same-named table already exists) carrying `owner` as
+    /// `NFTA_TABLE_USERDATA`, the marker [`parse_table_dump_datagram`] later
+    /// verifies.
+    pub fn create_table_exclusive(
+        &mut self,
+        family: u8,
+        name: &str,
+        owner: &[u8],
+    ) -> Result<&mut Self, NftError> {
+        validate_nft_name("table", name)?;
+        if owner.is_empty() || owner.len() > NFT_USERDATA_MAXLEN {
+            return Err(NftError::new(
+                NftErrorKind::InvalidInput,
+                "NftBatch::create_table_exclusive",
+                format!("owner marker must be 1..={NFT_USERDATA_MAXLEN} bytes"),
+            ));
+        }
+        let start = self.begin_msg(
+            NFT_MSG_NEWTABLE,
+            NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
+            family,
+            format!("NEWTABLE(excl) {name}"),
+        );
+        push_nla_str(&mut self.buf, NFTA_TABLE_NAME, name)?;
+        push_nla(&mut self.buf, NFTA_TABLE_USERDATA, owner)?;
+        finalize_nlmsg_at(&mut self.buf, start)?;
+        Ok(self)
+    }
+
     /// Queues `NFT_MSG_DELTABLE`.
     pub fn delete_table(&mut self, family: u8, name: &str) -> Result<&mut Self, NftError> {
         validate_nft_name("table", name)?;
@@ -1576,6 +1615,126 @@ pub fn encode_getchain_dump_request(family: u8, table: &str) -> Result<(Vec<u8>,
     push_nla_str(&mut buf, NFTA_CHAIN_TABLE, table)?;
     finalize_nlmsg_at(&mut buf, start)?;
     Ok((buf, seq))
+}
+
+/// R4 P1-3: encodes an `NFT_MSG_GETTABLE` (`NLM_F_REQUEST | NLM_F_DUMP`)
+/// request listing every table of `family` (with its `NFTA_TABLE_USERDATA`).
+pub fn encode_gettable_dump_request(family: u8) -> Result<(Vec<u8>, u32), NftError> {
+    let seq = next_seq();
+    let mut buf = Vec::with_capacity(32);
+    let start = push_nlmsghdr(
+        &mut buf,
+        nft_msg_type(NFT_MSG_GETTABLE),
+        NLM_F_REQUEST | NLM_F_DUMP,
+        seq,
+    );
+    push_nfgenmsg(&mut buf, family, 0);
+    finalize_nlmsg_at(&mut buf, start)?;
+    Ok((buf, seq))
+}
+
+/// What a `NFT_MSG_GETTABLE` dump says about one table.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum TableOwnerProbe {
+    /// No such table.
+    #[default]
+    Absent,
+    /// The table exists; `userdata` is its `NFTA_TABLE_USERDATA` (`None`
+    /// when it carries none — e.g. created by `nft` or another tool).
+    Present {
+        /// Raw `NFTA_TABLE_USERDATA` bytes.
+        userdata: Option<Vec<u8>>,
+    },
+}
+
+/// R4 P1-3: parses one `NFT_MSG_GETTABLE` dump datagram, recording
+/// `expected_table`'s presence and `NFTA_TABLE_USERDATA` into `out`; returns
+/// `Ok(true)` on `NLMSG_DONE`. Enforces `NLM_F_DUMP_INTR` (`EAGAIN`) and a
+/// negative `NLMSG_DONE` status like the chain / set dumps.
+pub fn parse_table_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    expected_table: &str,
+    out: &mut TableOwnerProbe,
+) -> Result<bool, NftError> {
+    const CTX: &str = "NFT_MSG_GETTABLE reply";
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let Some(rest) = buf.get(offset..) else {
+            break;
+        };
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+            rest.first_chunk::<NLMSG_HDRLEN>()
+        else {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "truncated nlmsghdr",
+            ));
+        };
+        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "malformed nlmsg length",
+            ));
+        }
+        let msg_type = u16::from_ne_bytes([t0, t1]);
+        let msg_flags = u16::from_ne_bytes([f0, f1]);
+        let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
+        if msg_seq == seq {
+            if msg_flags & NLM_F_DUMP_INTR != 0 {
+                return Err(NftError::kernel(
+                    ERRNO_EAGAIN,
+                    CTX,
+                    "netlink dump interrupted (NLM_F_DUMP_INTR)",
+                ));
+            }
+            let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
+            if msg_type == NLMSG_DONE {
+                check_dump_done_status(payload, CTX)?;
+                return Ok(true);
+            }
+            if msg_type == NLMSG_ERROR {
+                let errno = parse_nlmsg_error_code(payload, CTX)?;
+                if errno != 0 {
+                    let pos = errno.saturating_abs();
+                    let io_err = std::io::Error::from_raw_os_error(pos);
+                    return Err(NftError::kernel(
+                        pos,
+                        CTX,
+                        format!("kernel error {errno}: {io_err}"),
+                    ));
+                }
+            } else if msg_type == nft_msg_type(NFT_MSG_NEWTABLE) {
+                let Some(attrs) = payload.get(4..) else {
+                    return Err(NftError::new(
+                        NftErrorKind::Protocol,
+                        CTX,
+                        "truncated nfgenmsg",
+                    ));
+                };
+                let mut name: Option<&[u8]> = None;
+                let mut userdata: Option<&[u8]> = None;
+                for item in nla_iter(attrs) {
+                    let (kind, val) = item?;
+                    match kind & NLA_TYPE_MASK {
+                        NFTA_TABLE_NAME => name = Some(val.strip_suffix(&[0]).unwrap_or(val)),
+                        NFTA_TABLE_USERDATA => userdata = Some(val),
+                        _ => {}
+                    }
+                }
+                if name == Some(expected_table.as_bytes()) {
+                    *out = TableOwnerProbe::Present {
+                        userdata: userdata.map(<[u8]>::to_vec),
+                    };
+                }
+            }
+        }
+        offset = offset.saturating_add(align4(nl_len));
+    }
+    Ok(false)
 }
 
 /// Encodes an `NFT_MSG_GETSET` (`NLM_F_REQUEST | NLM_F_DUMP`) request listing all
