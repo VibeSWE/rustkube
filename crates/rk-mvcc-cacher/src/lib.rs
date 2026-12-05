@@ -48,7 +48,7 @@ use crate::btree::{Tree, prefix_end};
 use crate::index::SecondaryIndex;
 pub use crate::index::{IndexSpec, LabelExtractor};
 pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing};
-pub use crate::watch::{MvccWatch, WatchOptions};
+pub use crate::watch::{MvccWatch, WatchOptions, WatchProbe};
 
 /// Largest `version` a key may ever hold (`1..=MAX_KEY_VERSION`).
 ///

@@ -1170,14 +1170,22 @@ async fn sample_apiserver_through_the_aggregator() {
     let created = ext.seen().into_iter().find(|s| s.method == "POST").unwrap();
     assert_eq!(created.user.as_deref(), Some("alice"));
     assert_eq!(created.groups, ["dev", "system:authenticated"]);
-    // Only the authenticated extras (the x509 credential id, key escaped);
+    // Only the server-stamped x509 authenticated extras (key escaped);
     // the spoofed `X-Remote-Extra-Scopes` is gone.
-    assert_eq!(created.extra.len(), 1, "{:?}", created.extra);
+    assert_eq!(created.extra.len(), 3, "{:?}", created.extra);
     assert_eq!(
         created.extra[0].0,
         "authentication.kubernetes.io%2fcredential-id"
     );
     assert!(created.extra[0].1.starts_with("X509SHA256="));
+    assert_eq!(
+        created.extra[1].0,
+        "authentication.rustkube.io%2fclient-cert-pubkey-sha256"
+    );
+    assert_eq!(
+        created.extra[2].0,
+        "authentication.rustkube.io%2fclient-cert-sha256"
+    );
     assert!(!created.authorization && !created.impersonate);
     assert_eq!(created.version, http::Version::HTTP_2);
     assert_eq!(created.client_cn, "front-proxy-client");

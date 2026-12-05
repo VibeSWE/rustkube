@@ -1,0 +1,1010 @@
+//! Astra R8 P1-1 regression: [`pin_installed_certificate`] binds its
+//! `ownerGeneration` and `resourceVersion` checks to ONE fetched snapshot.
+
+use std::future::Future;
+
+use rk_api_certificates::{
+    CertificateSigningRequest, CertificateSigningRequestCondition, CertificateSigningRequestSpec,
+};
+use rk_api_meta::Time;
+use rk_authn::csr::usages;
+use rk_authn::{
+    CaBootstrapConfig, ClusterCa, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256,
+    LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, generate_node_client_csr,
+    public_key_sha256_hex, sha256_hex,
+};
+use rk_client_api::{
+    ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
+    DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, ListOptions,
+    ListResult, PatchBody, PatchOptions, RawObject, RequestContext, WatchOptions,
+};
+use rk_controller_manager::csr::{
+    CLAIM_NAMESPACE, CertFingerprint, ClaimIssuer, CsrControllerConfig, CsrObj, ExtendOutcome,
+    IssuedRecord, MAX_CLAIM_FINGERPRINTS, NodeClaim, PinError, PinRequest,
+    REASON_NODE_IDENTITY_CLAIMED, claim_name, extend_claim, is_approved, pin_installed_certificate,
+    reconcile_csr_at, request_sha256,
+};
+
+use super::*;
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+/// The pin's GET reads the claim at generation 3 (`rv_read`) and is held;
+/// meanwhile a takeover advances the claim to generation 4 at `rv_next`,
+/// which is exactly the `resourceVersion` the caller supplied. The
+/// generation check passes against the stale snapshot and the caller's
+/// revision matches the store, so pinning must still refuse (`Conflict`):
+/// the fetched revision differs from the caller's. Generation 4 is never
+/// overwritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pin_rejects_a_snapshot_whose_revision_differs_from_the_callers() {
+    let server = FakeServer::new();
+    make_ns(&server, CLAIM_NAMESPACE).await;
+    let ctx = RequestContext::default();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let key = rk_authn::generate_node_client_csr("node-p").unwrap();
+    let spec = LeafCertSpec::client("system:node:node-p", vec!["system:nodes".to_owned()])
+        .with_validity_secs(3600);
+    let cert = ca
+        .sign_public_key(&spec, &key.public_key, &SystemClock)
+        .unwrap()
+        .cert_pem;
+    let now = unix_now();
+    let name = claim_name("node-p").unwrap();
+    let gen3 = NodeClaim {
+        node: "node-p".to_owned(),
+        csr_uid: "uid-3".to_owned(),
+        expires_at: now + 3600,
+        claimed_at: now - 60,
+        owner_generation: 3,
+        owner_public_key: String::new(),
+        cert_fingerprints: Vec::new(),
+        fingerprints_tracked: false,
+        legacy_owner_migration_pending: true,
+        issued_recoveries: BTreeMap::new(),
+    };
+    let created = server
+        .create_typed(
+            &ctx,
+            &Kube(gen3.to_config_map(&name)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let rv_read = created.0.metadata.resource_version.clone();
+    let rv_next = (rv_read.parse::<u64>().unwrap() + 1).to_string();
+    let gen4 = NodeClaim {
+        csr_uid: "uid-4".to_owned(),
+        owner_generation: 4,
+        ..gen3.clone()
+    };
+    let (read, deliver) = server.pause_get_response("", "configmaps", &name);
+    let req = PinRequest {
+        node: "node-p",
+        certificate: cert.as_bytes(),
+        cluster_ca_pem: Some(ca.cert_pem()),
+        expected_owner_generation: 3,
+        expected_resource_version: &rv_next,
+    };
+    let takeover = async {
+        read.notified().await;
+        let mut cm = Kube(gen4.to_config_map(&name));
+        cm.0.metadata = created.0.metadata.clone();
+        let taken = server
+            .update_typed(&ctx, &cm, &UpdateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(taken.0.metadata.resource_version, rv_next);
+        deliver.notify_one();
+    };
+    let (r, ()) = tokio::join!(
+        Box::pin(pin_installed_certificate(&server, &ctx, &req, now)),
+        takeover
+    );
+    assert_eq!(
+        r,
+        Err(PinError::Conflict {
+            expected: rv_next.clone()
+        })
+    );
+    let stored: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &name,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored.0.metadata.resource_version, rv_next, "no write");
+    assert_eq!(NodeClaim::from_config_map(&stored.0), Some(gen4));
+}
+
+/// Astra R9 P1-1: backfill on a full claim (`MAX_CLAIM_FINGERPRINTS` live
+/// entries) extends `expiresAt` and updates an already-present fingerprint in
+/// place, prunes expired entries before deciding whether a free slot exists,
+/// and NEVER evicts any live fingerprint (such as a shorter-lived pinned cert).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_at_capacity_never_evicts_live_fingerprints() {
+    let server = FakeServer::new();
+    make_ns(&server, CLAIM_NAMESPACE).await;
+    let ctx = RequestContext::default();
+    let now = 10_000_i64;
+    let name = claim_name("node-bf-unit").unwrap();
+    let pinned_fp = format!("{:064x}", 0xaa_u64);
+    let evicted_fp = format!("{:064x}", 0xbb_u64);
+    let mut full = NodeClaim {
+        node: "node-bf-unit".to_owned(),
+        csr_uid: "uid-1".to_owned(),
+        expires_at: now + 5_000,
+        claimed_at: now - 500,
+        owner_generation: 1,
+        owner_public_key: String::new(),
+        cert_fingerprints: std::iter::once(CertFingerprint {
+            sha256: pinned_fp.clone(),
+            not_after: now + 100, // expires earliest!
+        })
+        .chain((1..MAX_CLAIM_FINGERPRINTS).map(|i| CertFingerprint {
+            sha256: format!("{i:064x}"),
+            not_after: now + 1_000 + i64::try_from(i).unwrap(),
+        }))
+        .collect(),
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    server
+        .create_typed(
+            &ctx,
+            &Kube(full.to_config_map(&name)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Backfill for a missing evicted CSR with a later expiry: extends
+    // `expires_at` but MUST NOT evict the shorter-lived pinned fingerprint.
+    let issuer = ClaimIssuer::Backfill {
+        csr_uid: "evicted-csr",
+        key_hex: "",
+        created: now - 100,
+    };
+    let evicted_rec = IssuedRecord {
+        fingerprint: CertFingerprint {
+            sha256: evicted_fp.clone(),
+            not_after: now + 9_000,
+        },
+        issued: None,
+    };
+    let out = Box::pin(extend_claim(
+        &server,
+        &ctx,
+        "node-bf-unit",
+        issuer,
+        Some(&evicted_rec),
+        now + 9_000,
+        now,
+    ))
+    .await;
+    assert_eq!(out, ExtendOutcome::Covered);
+    let stored: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &name,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let after = NodeClaim::from_config_map(&stored.0).unwrap();
+    assert_eq!(after.expires_at, now + 9_000);
+    assert_eq!(after.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+    assert!(
+        after.has_fingerprint(&pinned_fp),
+        "backfill must never evict an existing live fingerprint"
+    );
+    assert!(!after.has_fingerprint(&evicted_fp));
+
+    // 2. Backfill for an already-present fingerprint updates its expiry in
+    // place without evicting any live fingerprint.
+    let existing_fp = format!("{:064x}", 1_usize);
+    let update_rec = IssuedRecord {
+        fingerprint: CertFingerprint {
+            sha256: existing_fp.clone(),
+            not_after: now + 9_500,
+        },
+        issued: None,
+    };
+    assert_eq!(
+        Box::pin(extend_claim(
+            &server,
+            &ctx,
+            "node-bf-unit",
+            issuer,
+            Some(&update_rec),
+            now + 9_500,
+            now,
+        ))
+        .await,
+        ExtendOutcome::Covered
+    );
+    let stored2: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &name,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let after2 = NodeClaim::from_config_map(&stored2.0).unwrap();
+    assert!(after2.has_fingerprint(&pinned_fp));
+    assert_eq!(after2.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+    assert_eq!(
+        after2
+            .cert_fingerprints
+            .iter()
+            .find(|f| f.sha256 == existing_fp)
+            .map(|f| f.not_after),
+        Some(now + 9_500)
+    );
+
+    // 3. Once one existing fingerprint is expired at `now`, backfill prunes it
+    // and inserts the missing fingerprint into the freed slot.
+    full = after2;
+    if let Some(last) = full.cert_fingerprints.last_mut() {
+        last.not_after = now - 1;
+    }
+    let mut cm = Kube(full.to_config_map(&name));
+    cm.0.metadata = stored2.0.metadata.clone();
+    server
+        .update_typed(&ctx, &cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        Box::pin(extend_claim(
+            &server,
+            &ctx,
+            "node-bf-unit",
+            issuer,
+            Some(&evicted_rec),
+            now + 9_000,
+            now,
+        ))
+        .await,
+        ExtendOutcome::Covered
+    );
+    let stored3: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &name,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let after3 = NodeClaim::from_config_map(&stored3.0).unwrap();
+    assert_eq!(after3.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+    assert!(after3.has_fingerprint(&pinned_fp));
+    assert!(after3.has_fingerprint(&evicted_fp));
+}
+
+/// Astra R9 P1-2: self-renewal issuance on a full claim where `presented`
+/// expires earliest protects BOTH `presented` and the replacement fingerprint
+/// from eviction (evicting the earliest-expiring OTHER entry instead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_renewal_extend_claim_at_capacity_keeps_both_presented_and_replacement() {
+    let server = FakeServer::new();
+    make_ns(&server, CLAIM_NAMESPACE).await;
+    let ctx = RequestContext::default();
+    let now = 10_000_i64;
+    let name = claim_name("node-sr-unit").unwrap();
+    let presented_fp = format!("{:064x}", 0xcc_u64);
+    let replacement_fp = format!("{:064x}", 0xdd_u64);
+    let full = NodeClaim {
+        node: "node-sr-unit".to_owned(),
+        csr_uid: "uid-1".to_owned(),
+        expires_at: now + 5_000,
+        claimed_at: now - 500,
+        owner_generation: 1,
+        owner_public_key: String::new(),
+        cert_fingerprints: std::iter::once(CertFingerprint {
+            sha256: presented_fp.clone(),
+            not_after: now + 100, // expires earliest!
+        })
+        .chain((1..MAX_CLAIM_FINGERPRINTS).map(|i| CertFingerprint {
+            sha256: format!("{i:064x}"),
+            not_after: now + 1_000 + i64::try_from(i).unwrap(),
+        }))
+        .collect(),
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    server
+        .create_typed(
+            &ctx,
+            &Kube(full.to_config_map(&name)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let issuer = ClaimIssuer::SelfRenewal {
+        csr_uid: "renew-1",
+        key_hex: "",
+        created: now - 10,
+        presented: &presented_fp,
+        presented_key: "",
+    };
+    let rec = IssuedRecord {
+        fingerprint: CertFingerprint {
+            sha256: replacement_fp.clone(),
+            not_after: now + 3_600,
+        },
+        issued: Some(("pem".to_owned(), format!("{:064x}", 0xee_u64))),
+    };
+    assert_eq!(
+        Box::pin(extend_claim(
+            &server,
+            &ctx,
+            "node-sr-unit",
+            issuer,
+            Some(&rec),
+            now + 3_600,
+            now,
+        ))
+        .await,
+        ExtendOutcome::Covered
+    );
+    let stored: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &name,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let after = NodeClaim::from_config_map(&stored.0).unwrap();
+    assert_eq!(after.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+    assert!(
+        after.has_fingerprint(&presented_fp),
+        "presented cert must stay in claim alongside replacement"
+    );
+    assert!(
+        after.has_fingerprint(&replacement_fp),
+        "replacement cert must stay in claim"
+    );
+    assert!(
+        !after.has_fingerprint(&format!("{:064x}", 1_usize)),
+        "earliest-expiring OTHER entry must be evicted"
+    );
+}
+
+/// Thin [`RkClient`] wrapper that fails CSR `/status` updates (simulating a
+/// crash after writing the replacement certificate into the claim and before
+/// publishing `status.certificate`).
+struct FailCsrStatus<C> {
+    inner: C,
+}
+
+impl<C: RkClient> RkClient for FailCsrStatus<C> {
+    type Watch = C::Watch;
+    type TypedWatch<T: rk_client_api::ResourceObject> = C::TypedWatch<T>;
+
+    fn preferred_format(&self) -> ContentFormat {
+        self.inner.preferred_format()
+    }
+
+    fn get(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.get(ctx, target, opts)
+    }
+
+    fn list(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        self.inner.list(ctx, collection, opts)
+    }
+
+    fn create(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.create(ctx, collection, body, opts)
+    }
+
+    fn update(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.update(ctx, target, body, opts)
+    }
+
+    fn patch(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.patch(ctx, target, patch, opts)
+    }
+
+    fn delete(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send {
+        self.inner.delete(ctx, target, opts)
+    }
+
+    fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
+        self.inner.delete_collection(ctx, collection, opts)
+    }
+
+    fn watch(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.inner.watch(ctx, collection, opts)
+    }
+
+    fn get_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.get_subresource(ctx, target, subresource, opts)
+    }
+
+    fn update_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let fail = *subresource == Subresource::Status
+            && target.gvr.resource == "certificatesigningrequests";
+        async move {
+            if fail {
+                return Err(ClientError::transport(
+                    "simulated crash before CSR status publication",
+                ));
+            }
+            self.inner
+                .update_subresource(ctx, target, subresource, body, opts)
+                .await
+        }
+    }
+
+    fn patch_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .patch_subresource(ctx, target, subresource, patch, opts)
+    }
+
+    fn create_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .create_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn watch_typed<T: rk_client_api::ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        self.inner.watch_typed(ctx, namespace, opts)
+    }
+}
+
+fn cert_sha256(pem: &str) -> String {
+    let der = rk_authn::decode_pem_all(pem, "CERTIFICATE")
+        .unwrap()
+        .remove(0);
+    sha256_hex(&der)
+}
+
+fn self_renewal_csr(
+    name: &str,
+    node: &str,
+    csr_pem: String,
+    presented_fp: &str,
+    presented_key_fp: &str,
+    created: i64,
+    pre_approved: bool,
+) -> CertificateSigningRequest {
+    let mut extra = BTreeMap::new();
+    extra.insert(
+        EXTRA_CLIENT_CERT_SHA256.to_owned(),
+        Some(vec![presented_fp.to_owned()]),
+    );
+    extra.insert(
+        EXTRA_CLIENT_CERT_PUBKEY_SHA256.to_owned(),
+        Some(vec![presented_key_fp.to_owned()]),
+    );
+    let mut csr = CertificateSigningRequest {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            creation_timestamp: Time::from_unix_seconds(created),
+            ..ObjectMeta::default()
+        },
+        spec: CertificateSigningRequestSpec {
+            request: Some(csr_pem.into_bytes()),
+            signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+            usages: vec![
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+            username: format!("system:node:{node}"),
+            groups: vec!["system:nodes".to_owned()],
+            extra: Some(extra),
+            expiration_seconds: Some(7200),
+            ..CertificateSigningRequestSpec::default()
+        },
+        ..CertificateSigningRequest::default()
+    };
+    if pre_approved {
+        csr.status
+            .conditions
+            .push(CertificateSigningRequestCondition {
+                type_: "Approved".to_owned(),
+                status: "True".to_owned(),
+                reason: "AutoApproved".to_owned(),
+                message: "pre-approved for restart test".to_owned(),
+                ..CertificateSigningRequestCondition::default()
+            });
+    }
+    csr
+}
+
+/// Astra R10 P1: when an approved self-renewal is processed AFTER the old
+/// authenticating certificate expired, Pass 1 records the replacement cert &
+/// recovery entry and `record_with` prunes the expired `presented` fingerprint.
+/// If CSR status publication fails/restarts, Pass 2 must recover and publish
+/// the EXACT PEM already recorded for that request (never marking the CSR
+/// `Failed`), while a mismatched request, an unapproved replay, or a takeover
+/// (new `ownerGeneration`) must NEVER recover another request/generation's PEM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_self_renewal_after_presented_expiry_recovers_exact_pem_and_rejects_mismatch_or_takeover()
+ {
+    let server = FakeServer::new();
+    make_ns(&server, CLAIM_NAMESPACE).await;
+    let ctx = RequestContext::default();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(7200),
+        ..CsrControllerConfig::default()
+    };
+    let now = unix_now();
+
+    // Old client certificate valid at submission time (`now`), expiring at
+    // `old_not_after = now + 600`.
+    let old_key = generate_node_client_csr("node-sr-exp").unwrap();
+    let old_issued = ca
+        .sign_public_key(
+            &LeafCertSpec::client("system:node:node-sr-exp", vec!["system:nodes".to_owned()])
+                .with_validity_secs(600),
+            &old_key.public_key,
+            &SystemClock,
+        )
+        .unwrap();
+    let presented_fp = cert_sha256(&old_issued.cert_pem);
+    let presented_key_fp = public_key_sha256_hex(&old_key.public_key);
+    let after_old_expiry = old_issued.not_after_unix + 60;
+
+    let cname = claim_name("node-sr-exp").unwrap();
+    let initial_claim = NodeClaim {
+        node: "node-sr-exp".to_owned(),
+        csr_uid: "uid-boot-1".to_owned(),
+        expires_at: old_issued.not_after_unix,
+        claimed_at: now - 100,
+        owner_generation: 1,
+        owner_public_key: String::new(),
+        cert_fingerprints: vec![CertFingerprint {
+            sha256: presented_fp.clone(),
+            not_after: old_issued.not_after_unix,
+        }],
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    server
+        .create_typed(
+            &ctx,
+            &Kube(initial_claim.to_config_map(&cname)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // Node submits self-renewal CSR `c-renew` while `old_issued` is valid.
+    let renew_req = generate_node_client_csr("node-sr-exp").unwrap();
+    let csr = self_renewal_csr(
+        "c-renew",
+        "node-sr-exp",
+        renew_req.csr_pem.clone(),
+        &presented_fp,
+        &presented_key_fp,
+        now,
+        false,
+    );
+    server
+        .create_typed(&ctx, &Kube(csr), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    // Pass 1: controller processes `c-renew` AFTER `old_issued` expired, writes
+    // the replacement cert & recovery entry into the claim (which prunes the
+    // expired `presented_fp`), and crashes right before CSR status publication.
+    let crashing = FailCsrStatus {
+        inner: server.clone(),
+    };
+    assert!(
+        !Box::pin(reconcile_csr_at(
+            &crashing,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-renew",
+            after_old_expiry,
+        ))
+        .await
+    );
+    let mid_csr: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-renew",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(is_approved(&mid_csr.0) && mid_csr.0.status.certificate.is_none());
+    assert!(
+        !mid_csr
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Failed"),
+        "{:?}",
+        mid_csr.0.status.conditions
+    );
+    let mid_cm: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &cname,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mid_claim = NodeClaim::from_config_map(&mid_cm.0).unwrap();
+    assert!(
+        !mid_claim.has_fingerprint(&presented_fp),
+        "expired presented fingerprint must have been pruned during Pass 1"
+    );
+    let req_digest = request_sha256(&mid_csr.0).unwrap();
+    let expected_pem = mid_claim
+        .issued_recoveries
+        .get(&req_digest)
+        .expect("replacement PEM persisted in claim before status crash")
+        .cert_pem
+        .clone();
+    assert!(mid_claim.has_fingerprint(&cert_sha256(&expected_pem)));
+
+    // Pass 2 (restart): recovers and publishes the EXACT PEM written in Pass 1.
+    assert!(
+        Box::pin(reconcile_csr_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-renew",
+            after_old_expiry + 10,
+        ))
+        .await
+    );
+    let done: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-renew",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !done
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Failed" || c.type_ == "Denied"),
+        "{:?}",
+        done.0.status.conditions
+    );
+    assert_eq!(
+        done.0.status.certificate.as_deref(),
+        Some(expected_pem.as_bytes()),
+        "retry must publish the EXACT PEM written into the claim during Pass 1"
+    );
+
+    // Negative 1: an already-approved self-renewal with a DIFFERENT PKCS#10
+    // request (whose `presented` was pruned) MUST NOT recover `c-renew`'s PEM.
+    let other_req = generate_node_client_csr("node-sr-exp").unwrap();
+    let other_csr = self_renewal_csr(
+        "c-other",
+        "node-sr-exp",
+        other_req.csr_pem,
+        &presented_fp,
+        &presented_key_fp,
+        now,
+        true,
+    );
+    server
+        .create_typed(&ctx, &Kube(other_csr), &CreateOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        Box::pin(reconcile_csr_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-other",
+            after_old_expiry + 15,
+        ))
+        .await
+    );
+    let other_done: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-other",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(other_done.0.status.certificate.is_none());
+    assert!(
+        other_done
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Failed" && c.reason == REASON_NODE_IDENTITY_CLAIMED),
+        "mismatched request must fail instead of recovering another CSR's PEM: {:?}",
+        other_done.0.status.conditions
+    );
+
+    // Negative 2: an UNAPPROVED self-renewal (even with the SAME request bytes
+    // and a stale `presented`) must be Denied, never auto-approved via recovery.
+    let stale_fp = format!("{:064x}", 0xdead_u64);
+    let replay_csr = self_renewal_csr(
+        "c-unapproved-replay",
+        "node-sr-exp",
+        renew_req.csr_pem,
+        &stale_fp,
+        &presented_key_fp,
+        now,
+        false,
+    );
+    server
+        .create_typed(&ctx, &Kube(replay_csr), &CreateOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        Box::pin(reconcile_csr_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-unapproved-replay",
+            after_old_expiry + 20,
+        ))
+        .await
+    );
+    let replay_done: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-unapproved-replay",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(replay_done.0.status.certificate.is_none());
+    assert!(
+        replay_done
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Denied" && c.reason == REASON_NODE_IDENTITY_CLAIMED),
+        "unapproved self-renewal replay must be Denied: {:?}",
+        replay_done.0.status.conditions
+    );
+
+    // Negative 3: takeover (new `ownerGeneration`) clears recovery entries and
+    // fingerprints, so an interrupted gen-1 approved self-renewal CANNOT recover
+    // gen-1's PEM after takeover even before gen-1's replacement cert expires.
+    let t_node = "node-sr-takeover";
+    let t_cname = claim_name(t_node).unwrap();
+    let t_old_key = generate_node_client_csr(t_node).unwrap();
+    let t_old = ca
+        .sign_public_key(
+            &LeafCertSpec::client(
+                format!("system:node:{t_node}"),
+                vec!["system:nodes".to_owned()],
+            )
+            .with_validity_secs(600),
+            &t_old_key.public_key,
+            &SystemClock,
+        )
+        .unwrap();
+    let t_fp = cert_sha256(&t_old.cert_pem);
+    let t_key_fp = public_key_sha256_hex(&t_old_key.public_key);
+    let t_after_expiry = t_old.not_after_unix + 60;
+    let gen1 = NodeClaim {
+        node: t_node.to_owned(),
+        csr_uid: "uid-boot-gen1".to_owned(),
+        expires_at: t_old.not_after_unix,
+        claimed_at: now - 100,
+        owner_generation: 1,
+        owner_public_key: String::new(),
+        cert_fingerprints: vec![CertFingerprint {
+            sha256: t_fp.clone(),
+            not_after: t_old.not_after_unix,
+        }],
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    server
+        .create_typed(
+            &ctx,
+            &Kube(gen1.to_config_map(&t_cname)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let t_req = generate_node_client_csr(t_node).unwrap();
+    let t_csr = self_renewal_csr(
+        "c-takeover-renew",
+        t_node,
+        t_req.csr_pem,
+        &t_fp,
+        &t_key_fp,
+        now,
+        false,
+    );
+    server
+        .create_typed(&ctx, &Kube(t_csr), &CreateOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        !Box::pin(reconcile_csr_at(
+            &crashing,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-takeover-renew",
+            t_after_expiry,
+        ))
+        .await
+    );
+    let t_mid_cm: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &t_cname,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let t_mid_claim = NodeClaim::from_config_map(&t_mid_cm.0).unwrap();
+    assert!(!t_mid_claim.issued_recoveries.is_empty());
+
+    // Advance claim to generation 2 (takeover clears recoveries + fingerprints).
+    let gen2 = NodeClaim {
+        node: t_node.to_owned(),
+        csr_uid: "uid-boot-gen2".to_owned(),
+        expires_at: now + 20_000,
+        claimed_at: t_after_expiry + 5,
+        owner_generation: 2,
+        owner_public_key: String::new(),
+        cert_fingerprints: Vec::new(),
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    let mut gen2_cm = Kube(gen2.to_config_map(&t_cname));
+    gen2_cm.0.metadata = t_mid_cm.0.metadata.clone();
+    server
+        .update_typed(&ctx, &gen2_cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    // Retry gen-1's approved CSR after takeover: MUST fail, NOT recover gen-1 PEM.
+    assert!(
+        Box::pin(reconcile_csr_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-takeover-renew",
+            t_after_expiry + 10,
+        ))
+        .await
+    );
+    let t_done: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-takeover-renew",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(t_done.0.status.certificate.is_none());
+    assert!(
+        t_done
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Failed" && c.reason == REASON_NODE_IDENTITY_CLAIMED),
+        "takeover generation must block old generation recovery: {:?}",
+        t_done.0.status.conditions
+    );
+}

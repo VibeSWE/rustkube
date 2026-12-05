@@ -8,7 +8,12 @@
 //! rustkube ctl snapshot verify  <FILE> [-o json]
 //! rustkube ctl snapshot status  <FILE> [-o json]
 //! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
+//! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
 //! ```
+//!
+//! `agent` joins this host as a remote worker node (see [`agent`]): kubelet TLS
+//! bootstrap through a `certificates.k8s.io/v1` CSR, an mTLS kubelet, and live
+//! client-certificate rotation.
 //!
 //! `server` `execve`s `rustkube-server-single` from the same directory (see [`server`]).
 //!
@@ -39,6 +44,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
+pub mod agent;
 pub mod json;
 pub mod server;
 pub mod snapshot;
@@ -53,6 +59,7 @@ usage: rustkube <command> …
 commands:
   ctl snapshot save|restore|verify|status   portable, checksummed store snapshots
   server --single-node [OPTIONS]            run the single-node server (rustkube-server-single)
+  agent [OPTIONS]                           join a control plane as a worker node
 
 run `rustkube ctl snapshot --help` for details.
 ";
@@ -104,6 +111,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
                 USAGE,
             ),
         },
+        Some((cmd, rest)) if cmd == "agent" => agent::run(rest, out, err),
         Some((h, _)) if h == "-h" || h == "--help" || h == "help" => help(out, USAGE),
         Some((v, _)) if v == "--version" || v == "version" => {
             help(out, concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\n"))

@@ -964,6 +964,30 @@ fn parse_eku(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> {
     Ok(())
 }
 
+/// [`decode_directory_string`] for sibling modules (CSR subject parsing).
+pub(crate) fn decode_directory_string_pub(tag: u8, bytes: &[u8]) -> AuthResult<String> {
+    decode_directory_string(tag, bytes)
+}
+
+/// Parses a SAN extension value into DNS / IP entries; returns `true` when
+/// any other `GeneralName` type (e-mail, URI, directory name, …) is present.
+pub(crate) fn parse_san_pub(
+    val: &[u8],
+    dns_names: &mut Vec<String>,
+    ip_addresses: &mut Vec<IpAddr>,
+) -> AuthResult<bool> {
+    parse_san(val, dns_names, ip_addresses)?;
+    let mut r = DerReader::new(val);
+    let seq = r.expect_tag(TAG_SEQUENCE)?;
+    let mut sr = DerReader::new(seq);
+    let mut other = false;
+    while !sr.is_empty() {
+        let (tag, _body) = sr.read_tlv()?;
+        other |= tag != TAG_CTX_IMPLICIT_2 && tag != TAG_CTX_IMPLICIT_7;
+    }
+    Ok(other)
+}
+
 fn parse_san(
     val: &[u8],
     dns_names: &mut Vec<String>,

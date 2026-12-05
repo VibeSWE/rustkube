@@ -45,11 +45,11 @@ use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
     BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPhaseGate, BootstrapPlan,
     CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_UPGRADE_PENDING,
-    MARKER_V2_COMPLETE, RBAC_AWAITING_BOOTSTRAP_DENY_REASON, RBAC_UNHEALTHY_DENY_REASON,
-    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
-    encode_legacy_bootstrap_marker, load_rbac_from_store_consistent, load_rbac_snapshot_from_store,
-    node_controller_identity, parse_bootstrap_marker, rbac_syncer_identity,
-    serviceaccount_controller_identity,
+    MARKER_V2_COMPLETE, MARKER_V3_COMPLETE, RBAC_AWAITING_BOOTSTRAP_DENY_REASON,
+    RBAC_UNHEALTHY_DENY_REASON, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
+    bootstrap_identity, encode_legacy_bootstrap_marker, load_rbac_from_store_consistent,
+    load_rbac_snapshot_from_store, node_controller_identity, parse_bootstrap_marker,
+    r1_service_account_rules, rbac_syncer_identity, serviceaccount_controller_identity,
 };
 use rustkube_server_single::controllers::RbacSnapshotSource;
 use rustkube_server_single::pki::create_dir_all_durable_with_sync;
@@ -2669,8 +2669,8 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     let marker_entry = marker_entry.expect("server-private internal bootstrap marker must exist");
     assert_eq!(
         marker_entry.value.as_ref(),
-        MARKER_V2_COMPLETE,
-        "completed (interrupted-first-boot recovery) bootstrap must commit `v2-complete`"
+        MARKER_V3_COMPLETE,
+        "completed (interrupted-first-boot recovery) bootstrap must commit `v3-complete`"
     );
     // Must NOT store the bootstrap marker as a normal kube-system ConfigMap.
     let cm_err = remote1
@@ -2965,7 +2965,7 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .unwrap();
     assert_eq!(
         marker4_entry.map(|e| e.value.to_vec()),
-        Some(MARKER_V2_COMPLETE.to_vec())
+        Some(MARKER_V3_COMPLETE.to_vec())
     );
     handle4.shutdown().await.unwrap();
 }
@@ -2978,8 +2978,21 @@ fn r4_p1_1_bootstrap_marker_and_plan_contract() {
         BootstrapMarker::InProgress
     );
     assert_eq!(
-        parse_bootstrap_marker(MARKER_V2_COMPLETE),
+        parse_bootstrap_marker(MARKER_V3_COMPLETE),
         BootstrapMarker::Complete
+    );
+    assert_eq!(
+        parse_bootstrap_marker(MARKER_V2_COMPLETE),
+        BootstrapMarker::CompleteV2
+    );
+    assert_eq!(
+        parse_bootstrap_marker(&encode_legacy_bootstrap_marker(2)),
+        BootstrapMarker::CompleteV2,
+        "legacy `bootstrap-version=2` still needs the v3 migration"
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::CompleteV2), 40),
+        BootstrapPlan::MigrateV3
     );
     assert_eq!(
         parse_bootstrap_marker(&encode_legacy_bootstrap_marker(CURRENT_BOOTSTRAP_VERSION)),
@@ -3654,7 +3667,11 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
             assert!(
                 !matches!(
                     base,
-                    "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+                    "secrets"
+                        | "configmaps"
+                        | "persistentvolumeclaims"
+                        | "persistentvolumes"
+                        | "serviceaccounts"
                 ),
                 "ClusterRole/system:node must not retain {r:?}"
             );
@@ -3729,6 +3746,62 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
     }
 
     let node_ctx = RequestContext::new(Identity::node("pvc-node").unwrap());
+
+    // ServiceAccounts are graph-scoped for the local node too (Astra 6.2 R1
+    // P1-6): only the ServiceAccount its own Pod runs as is readable.
+    remote
+        .create_typed(
+            &admin_ctx,
+            &SaObj(ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "unreferenced-sa".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lb.get_typed::<SaObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unreferenced-sa",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "the local node must not read a ServiceAccount none of its Pods uses"
+    );
+    let consumer_sa = remote
+        .get_typed::<PodObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "pvc-consumer",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .spec
+        .service_account_name;
+    assert_eq!(
+        consumer_sa, "default",
+        "ServiceAccount admission defaults it"
+    );
+    lb.get_typed::<SaObj>(
+        &node_ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "default",
+        &GetOptions::default(),
+    )
+    .await
+    .unwrap();
+
     let unref_ref = ObjectRef::new(
         PvcObj::gvr(),
         NamespaceScope::Namespaced("default".to_owned()),
@@ -4849,7 +4922,155 @@ async fn r5_p1_1_pre_marker_narrows_persisted_system_node_without_restoring_revo
         .get(KEY_BOOTSTRAP_MARKER, None)
         .await
         .unwrap();
-    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V2_COMPLETE);
+    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V3_COMPLETE);
+    handle2.shutdown().await.unwrap();
+}
+
+/// [agent-join R2 P1-4] A store whose bootstrap completed under R1
+/// (`v2-complete`) still carries the R1 default `ClusterRole/system:node`
+/// rules granting `get` on EVERY ServiceAccount. Booting it runs the
+/// versioned v3 migration: exactly those rules are removed in place
+/// (an unrelated admin edit survives), `v3-complete` is committed, and the
+/// node's `GET` of an unrelated ServiceAccount is `403`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_join_r2_p1_4_v3_migration_narrows_r1_system_node_service_accounts() {
+    let dir = TempDir::new().unwrap();
+    let node = "mig-node";
+    let handle1 = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    remote1
+        .create_typed(
+            &admin_ctx,
+            &SaObj(ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "unrelated".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let node_cert = handle1
+        .pki()
+        .issue_client_cert(
+            &format!("system:node:{node}"),
+            vec!["system:nodes".to_owned(), "system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let ca = handle1.pki().ca_cert_pem().to_owned();
+    let creds = (node_cert.cert_pem.clone(), node_cert.key_pem.to_string());
+    let sa_path = "/api/v1/namespaces/default/serviceaccounts/unrelated";
+    let (code, body) = raw_https_get(
+        handle1.local_addr(),
+        sa_path,
+        &ca,
+        Some((&creds.0, &creds.1)),
+    )
+    .await;
+    assert_eq!(code, 403, "a fresh v3 store never grants it: {body}");
+
+    // Recreate the R1 state: the R1 default ServiceAccount rules plus an
+    // unrelated admin edit, under the R1 `v2-complete` marker.
+    let admin_edit = rk_api_rbac::PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["widgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    let mut node_cr = remote1
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let rules = node_cr.0.rules.get_or_insert_with(Vec::new);
+    rules.extend(r1_service_account_rules());
+    rules.push(admin_edit.clone());
+    let r1_rules = rules.clone();
+    remote1
+        .update_typed(&admin_ctx, &node_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+    let addr1 = handle1.local_addr();
+    wait_until("R1 system:node grants the unrelated SA", || {
+        let (ca, creds) = (ca.clone(), creds.clone());
+        async move {
+            raw_https_get(addr1, sa_path, &ca, Some((&creds.0, &creds.1)))
+                .await
+                .0
+                == 200
+        }
+    })
+    .await;
+    handle1
+        .store()
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_MARKER,
+            MARKER_V2_COMPLETE.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        load_rbac_from_store_consistent(handle1.store())
+            .await
+            .unwrap()
+            .1,
+        BootstrapPlan::MigrateV3
+    );
+    handle1.shutdown().await.unwrap();
+
+    let handle2 = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    let (code, body) = raw_https_get(
+        handle2.local_addr(),
+        sa_path,
+        &ca,
+        Some((&creds.0, &creds.1)),
+    )
+    .await;
+    assert_eq!(
+        code, 403,
+        "migrated store must deny the unrelated SA: {body}"
+    );
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let migrated = remote2
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .rules
+        .unwrap_or_default();
+    for r1 in r1_service_account_rules() {
+        assert!(!migrated.contains(&r1), "R1 rule {r1:?} must be removed");
+    }
+    assert!(migrated.contains(&admin_edit), "unrelated admin edit kept");
+    let expected: Vec<_> = r1_rules
+        .into_iter()
+        .filter(|r| !r1_service_account_rules().contains(r))
+        .collect();
+    assert_eq!(migrated, expected, "only the R1 rules are removed");
+    let (marker, _) = handle2
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V3_COMPLETE);
     handle2.shutdown().await.unwrap();
 }
 
@@ -5819,7 +6040,7 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
             async move {
                 matches!(
                     store.get(KEY_BOOTSTRAP_MARKER, None).await,
-                    Ok((Some(e), _)) if e.value.as_ref() == MARKER_V2_COMPLETE
+                    Ok((Some(e), _)) if e.value.as_ref() == MARKER_V3_COMPLETE
                 )
             }
         },
@@ -6049,8 +6270,8 @@ async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_c
     let marker = store.get(KEY_BOOTSTRAP_MARKER, None).await.unwrap().0;
     assert_eq!(
         marker.map(|e| e.value.to_vec()),
-        Some(MARKER_V2_COMPLETE.to_vec()),
-        "UpgradePreMarker bootstrap converges to v2-complete"
+        Some(MARKER_V3_COMPLETE.to_vec()),
+        "UpgradePreMarker bootstrap converges to v3-complete"
     );
     let (cache, _) = load_rbac_from_store_consistent(&store).await.unwrap();
     let mut rbac_after = Vec::new();

@@ -626,6 +626,90 @@ where
     }
 }
 
+/// Identity of the standalone EndpointSlice controller
+/// ([`run_endpointslice_controller`]; upstream's
+/// `system:controller:endpointslice-controller`).
+pub const ENDPOINTSLICE_CONTROLLER_USER: &str = "system:controller:endpointslice-controller";
+
+/// The standalone EndpointSlice controller's request identity.
+#[must_use]
+pub fn endpointslice_controller_identity() -> rk_client_api::Identity {
+    let mut id = rk_client_api::Identity::new(ENDPOINTSLICE_CONTROLLER_USER);
+    id.groups = vec!["system:authenticated".to_owned()];
+    id
+}
+
+/// Runs ONLY the EndpointSlice controller as `request` until `shutdown`:
+/// informers for exactly the four kinds it reads (Services, Pods, Nodes,
+/// EndpointSlices) and an unfenced live write sink, so the identity needs
+/// nothing beyond upstream's `system:controller:endpointslice-controller`
+/// role (unlike [`crate::ControllerManager`], which always caches Secrets,
+/// ConfigMaps, … for its other controllers). `ready_tx` reports whether
+/// the initial cache sync succeeded.
+pub async fn run_endpointslice_controller<C>(
+    client: C,
+    request: rk_client_api::RequestContext,
+    workers: usize,
+    ready_tx: Option<tokio::sync::oneshot::Sender<bool>>,
+    mut shutdown: rk_informer::ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let factory = rk_informer::SharedInformerFactory::with_default_config(
+        client.clone(),
+        rk_informer::InformerConfig::new().with_request_context(request.clone()),
+    );
+    let built = (|| -> Result<_, ControllerError> {
+        let (svcs, pods, nodes, slices) = (
+            factory.informer::<SvcObj>()?,
+            factory.informer::<PodObj>()?,
+            factory.informer::<NodeObj>()?,
+            factory.informer::<SliceObj>()?,
+        );
+        let ctx = ControllerContext::new(
+            client.clone(),
+            rk_controller_runtime::LiveWriteSink::new(client.clone()),
+            request,
+            rk_controller_runtime::RuntimeClock::System,
+        );
+        EndpointSliceController::new(
+            ctx,
+            &svcs,
+            &pods,
+            &nodes,
+            &slices,
+            DEFAULT_MAX_ENDPOINTS_PER_SLICE,
+        )
+        .into_controller(
+            ControllerConfig::new("endpointslice").with_max_concurrent_reconciles(workers.max(1)),
+            &svcs,
+            &pods,
+            &nodes,
+            &slices,
+        )
+    })();
+    let started = built
+        .ok()
+        .and_then(|ctrl| factory.start().ok().map(|h| (ctrl, h)));
+    let Some((ctrl, handle)) = started else {
+        if let Some(tx) = ready_tx {
+            let _sent = tx.send(false);
+        }
+        return;
+    };
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => false,
+        res = handle.wait_for_cache_sync() => res.is_ok(),
+    };
+    if let Some(tx) = ready_tx {
+        let _sent = tx.send(synced);
+    }
+    if synced {
+        let _stats = ctrl.run(shutdown).await;
+    }
+    handle.shutdown_and_join().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

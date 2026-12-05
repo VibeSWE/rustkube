@@ -251,6 +251,7 @@ fn legacy_discovery_documents_match_upstream() {
             "apps",
             "events.k8s.io",
             "autoscaling",
+            "certificates.k8s.io",
             "networking.k8s.io",
             "policy",
             "rbac.authorization.k8s.io",

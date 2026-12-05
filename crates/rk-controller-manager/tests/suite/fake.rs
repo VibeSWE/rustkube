@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_batch::Job;
+use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
@@ -139,6 +140,7 @@ obj_impl!(ControllerRevision,);
 obj_impl!(Job, status);
 obj_impl!(ReplicationController, status);
 obj_impl!(PodDisruptionBudget, status);
+obj_impl!(CertificateSigningRequest, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -601,6 +603,12 @@ impl FakeServer {
             "poddisruptionbudgets",
             decode_box::<PodDisruptionBudget>,
             true,
+        );
+        reg(
+            "certificates.k8s.io",
+            "certificatesigningrequests",
+            decode_box::<CertificateSigningRequest>,
+            false,
         );
         // Track 09 storage kinds (+ what the scheduler writes / watches).
         reg(
@@ -2101,6 +2109,11 @@ impl FakeServer {
                 incoming
             }
             Some(Subresource::Status) => {
+                let mut m = old.clone_box();
+                m.take_status(incoming.as_ref());
+                m
+            }
+            Some(Subresource::Custom(s)) if s == "approval" => {
                 let mut m = old.clone_box();
                 m.take_status(incoming.as_ref());
                 m

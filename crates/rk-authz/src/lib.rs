@@ -25,6 +25,9 @@
 //!   `LocalSubjectAccessReview` / `SelfSubjectRulesReview` evaluators.
 //! * [`selectors`]: access-review field / label selector validation and
 //!   parsing (`status.evaluationError` on parse failures).
+//! * [`node`]: upstream Node authorizer over a materialized, incrementally
+//!   maintained [`NodeGraph`] (node -> bound pods -> Secrets / ConfigMaps /
+//!   PVCs -> PVs -> CSI secrets / ServiceAccounts) plus `NodeRules()`.
 //! * [`escalation`]: `escalate` / `bind` prevention for `Role` /
 //!   `ClusterRole` / `RoleBinding` / `ClusterRoleBinding` writes: request-URL
 //!   name / namespace scoping, `escalate` / `bind` asked of the configured
@@ -49,12 +52,17 @@ pub mod aggregation;
 pub mod bootstrap;
 pub mod compile;
 pub mod escalation;
+pub mod node;
 pub mod sar;
 pub mod selectors;
 
 pub use compile::{
     RbacObjectCache, SnapshotStore, compile_snapshot, policy_rule_from_rule, rule_from_policy_rule,
     try_compile_snapshot,
+};
+pub use node::{
+    GraphObject, MIRROR_POD_ANNOTATION, NODE_LEASE_NAMESPACE, NodeAuthorizer, NodeGraph, NodeScope,
+    is_mirror_pod, node_rules, pod_refs,
 };
 pub use rk_authz_eval::{
     AuthzRequest, Decision, RbacSnapshot, ResourceAttrs, Rule, Target, UserInfo,

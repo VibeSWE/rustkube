@@ -33,20 +33,25 @@ use tokio::task::JoinHandle;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, MARKER_UPGRADE_PENDING, StartupRbac,
-    build_authorizer, load_rbac_for_startup, load_rbac_snapshot_from_store,
+    build_authorizer_with, load_rbac_for_startup, load_rbac_snapshot_from_store,
     node_controller_identity, write_bootstrap_marker,
 };
 use crate::bootstrap::bootstrap_cluster;
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, node_has_not_ready_taint, node_is_ready,
-    run_default_sa_controller, run_node_controller_with_ready, run_rbac_syncer_with_source,
+    run_default_sa_controller, run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{
     ServerError, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
 };
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
+use crate::node_graph::run_node_graph_feeder;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
+use rk_controller_manager::csr::run_csr_controller;
+use rk_controller_manager::endpointslice::{
+    endpointslice_controller_identity, run_endpointslice_controller,
+};
 
 /// In-process `RkClient` Loopback transport type used by all single-node
 /// components (`bootstrap`, controllers, `rk-scheduler`, `rk-kubelet`),
@@ -300,16 +305,19 @@ impl SingleNodeServer {
         //    bootstrap has not yet reconciled + published server-managed RBAC).
         let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
         let bootstrap_reconciled = Arc::new(AtomicBool::new(false));
+        let agent_join = config.agent_join.is_some();
         let AuthorizerSet {
             snapshot_store,
             bootstrap_gate,
             external: rbac_authz,
             internal_bootstrap: bootstrap_authz,
-        } = match build_authorizer(
+            node_graph,
+        } = match build_authorizer_with(
             store.clone(),
             config.node_name.clone(),
             Arc::clone(&rbac_syncer_healthy),
             Arc::clone(&bootstrap_reconciled),
+            agent_join,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -477,7 +485,26 @@ impl SingleNodeServer {
             return Err(e);
         }
 
-        let authn_chain = match pki.authenticator_chain_with_sa(sa_issuer) {
+        let bootstrap_tokens = match parse_bootstrap_tokens(&config) {
+            Ok(t) => t,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
+        let csr_ca = match config
+            .agent_join
+            .as_ref()
+            .map(|_| pki.signing_ca())
+            .transpose()
+        {
+            Ok(ca) => ca,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
+        let authn_chain = match pki.authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens) {
             Ok(c) => c,
             Err(e) => {
                 shutdown_store(store).await;
@@ -540,8 +567,11 @@ impl SingleNodeServer {
         // `allowed_node` pins the ONLY admissible binding candidate to the active
         // `local_node_name`, so an abandoned former Node can never receive a
         // binding regardless of a Pod's tolerations or `nodeSelector`.
+        // Agent-join mode: joined `rustkube agent` Nodes are binding candidates
+        // too (the node controller still cordons nothing but abandoned names
+        // in single-node mode).
         let sched_opts = SchedulerOptions {
-            allowed_node: Some(config.node_name.clone()),
+            allowed_node: (!agent_join).then(|| config.node_name.clone()),
             ..SchedulerOptions::default()
         };
         let scheduler = match Scheduler::new(loopback.clone(), sched_opts) {
@@ -564,6 +594,37 @@ impl SingleNodeServer {
             Some(rbac_ready_tx),
             bg_shutdown.signal(),
         ))];
+        bg_tasks.push(tokio::spawn(run_node_graph_feeder(
+            store.clone(),
+            node_graph,
+            bg_shutdown.signal(),
+        )));
+        // The reserved control-plane node name is part of the controller's
+        // config from its very first reconcile, so a bootstrap CSR for it is
+        // Denied even if it was created before the local Node registers.
+        if let (Some(ca), Some(csr_cfg)) = (csr_ca, config.csr_controller_config()) {
+            bg_tasks.push(tokio::spawn(run_csr_controller(
+                loopback.clone(),
+                ca,
+                csr_cfg,
+                None,
+                bg_shutdown.signal(),
+            )));
+        }
+        // Agent-join mode: joined workers' `rk-proxy` programs Services from
+        // EndpointSlices, maintained by the in-process EndpointSlice
+        // controller under its own least-privilege identity
+        // (`system:controller:endpointslice-controller`, see
+        // `AgentJoinAuthorizer`).
+        if config.agent_join.is_some() {
+            bg_tasks.push(tokio::spawn(run_endpointslice_controller(
+                loopback.clone(),
+                RequestContext::new(endpointslice_controller_identity()),
+                ENDPOINTSLICE_WORKERS,
+                None,
+                bg_shutdown.signal(),
+            )));
+        }
 
         // Degraded (corrupt RBAC at boot): HTTPS is already serving; return the
         // not-ready handle NOW and finish bringup in the background once the
@@ -1001,10 +1062,11 @@ fn spawn_node_controller(
     node_init_tx: oneshot::Sender<bool>,
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()> {
-    tokio::spawn(run_node_controller_with_ready(
+    tokio::spawn(run_node_controller_with_join(
         loopback.clone(),
         config.node_name.clone(),
         config.pod_cidr,
+        config.agent_join.as_ref().map(|j| j.node_lease_grace),
         Some(node_init_tx),
         bg_signal.clone(),
     ))
@@ -1036,6 +1098,9 @@ fn spawn_controllers(
         spawn_sa_controller(config, loopback, bg_signal),
     ]
 }
+
+/// Concurrent EndpointSlice syncs of agent-join mode.
+const ENDPOINTSLICE_WORKERS: usize = 2;
 
 /// Initial backoff between failed degraded-bringup attempts.
 const DEGRADED_RETRY_INITIAL: Duration = Duration::from_millis(50);
@@ -1262,6 +1327,22 @@ async fn degraded_bringup(
         }
     }
     tasks
+}
+
+/// Parses the configured kubelet TLS-bootstrap tokens.
+fn parse_bootstrap_tokens(
+    config: &ServerConfig,
+) -> Result<Vec<rk_authn::BootstrapToken>, ServerError> {
+    let Some(join) = &config.agent_join else {
+        return Ok(Vec::new());
+    };
+    join.bootstrap_tokens
+        .iter()
+        .map(|t| {
+            rk_authn::BootstrapToken::parse(t)
+                .map_err(|e| crate::error::err_config(format!("invalid bootstrap token: {e}")))
+        })
+        .collect()
 }
 
 fn new_pipeline(

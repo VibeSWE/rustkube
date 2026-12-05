@@ -139,6 +139,9 @@ pub enum UpdateMode {
     Status,
     /// `namespaces/{name}/finalize` (status preserved, `spec.finalizers` writable).
     Finalize,
+    /// `certificatesigningrequests/{name}/approval` (only the approval
+    /// conditions of `status.conditions` are writable).
+    Approval,
     /// `/scale`: the main strategy; admission already ran on the `Scale`
     /// objects (sub-resource `scale`), so the kind admission is skipped.
     Scale,
@@ -152,6 +155,7 @@ impl UpdateMode {
             Self::Main => "",
             Self::Status => "status",
             Self::Finalize => "finalize",
+            Self::Approval => "approval",
             Self::Scale => "scale",
         }
     }
@@ -1064,6 +1068,7 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<K> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
+        obj.stamp_requester(w.identity);
         let requested = obj.service().is_some().then(|| obj.clone());
         let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
         let (mut renames, mut reallocs) = (0, 0);
@@ -1407,6 +1412,9 @@ impl<S: KvStore> ApiPipeline<S> {
             new.meta_mut().managed_fields = m;
             keep_managed_timestamps(&mut new, old);
         }
+        if let Some((verb, signer)) = new.signer_permission(old, mode) {
+            self.authorize_signer(verb, signer, w.identity)?;
+        }
         // A `/status` (or `/finalize`) write that removes the last
         // finalizer of a deleting Service deletes it too: its spec is the
         // stored one (reset by the strategy), so every reservation it still
@@ -1422,6 +1430,34 @@ impl<S: KvStore> ApiPipeline<S> {
             self.admit_validate::<K>(&a, &new, Some(old), w).await?;
         }
         Ok((new, plan))
+    }
+
+    /// Upstream `certificates.IsAuthorizedForSignerName`: `verb` on
+    /// `certificates.k8s.io` `signers/<signer>`, else on the domain wildcard
+    /// `signers/<domain>/*`; `403` otherwise.
+    fn authorize_signer(&self, verb: &str, signer: &str, identity: &Identity) -> ApiResult<()> {
+        let attrs = |name: &'_ str| -> bool {
+            self.authz.authorize(&AuthzAttributes {
+                identity,
+                verb,
+                resource_request: true,
+                api_group: "certificates.k8s.io",
+                resource: "signers",
+                subresource: "",
+                namespace: "",
+                name,
+                path: "",
+            }) == crate::auth::Decision::Allow
+        };
+        if attrs(signer) {
+            return Ok(());
+        }
+        if let Some((domain, _)) = signer.split_once('/') {
+            if attrs(&format!("{domain}/*")) {
+                return Ok(());
+            }
+        }
+        Err(signer_forbidden(verb, signer))
     }
 
     /// Create-on-update authorization (verb `create` on the target).
@@ -2459,6 +2495,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
             n
         }
         UpdateMode::Status => status_base(old, new),
+        UpdateMode::Approval => approval_base(old, new),
         UpdateMode::Finalize => {
             let mut n = new;
             n.meta_mut().generation = old.meta().generation;
@@ -2471,11 +2508,33 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
         UpdateMode::Main | UpdateMode::Scale => new.validate_update(old),
         UpdateMode::Status => new.validate_status_update(old),
         UpdateMode::Finalize => new.validate_finalize_update(old),
+        UpdateMode::Approval => new.validate_approval_update(old),
     };
     if !errs.is_empty() {
         return Err(invalid::<K>(&new.meta().name, &errs));
     }
     Ok(new)
+}
+
+#[cold]
+#[inline(never)]
+fn signer_forbidden(verb: &str, signer: &str) -> ApiError {
+    let action = if verb == "approve" { "approve" } else { "sign" };
+    ApiError::forbidden(
+        crate::error::gr("certificates.k8s.io", "certificatesigningrequests"),
+        "",
+        &format!("user not permitted to {action} requests with signerName {signer:?}"),
+    )
+}
+
+/// The object an `/approval` write stores: `old` with the request's
+/// approval conditions (upstream `csrApprovalStrategy.PrepareForUpdate`).
+fn approval_base<K: ApiKind>(old: &K, mut new: K) -> K {
+    let rv = core::mem::take(&mut new.meta_mut().resource_version);
+    let mut base = old.clone();
+    base.adopt_approval(&new);
+    base.meta_mut().resource_version = rv;
+    base
 }
 
 /// The object a `/status` write stores: `old` with the request's status

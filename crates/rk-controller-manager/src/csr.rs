@@ -1,0 +1,3423 @@
+//! `certificates.k8s.io/v1` CSR **approver + signer** for kubelet TLS
+//! bootstrap and client-certificate rotation (upstream
+//! `pkg/controller/certificates/{approver,signer}` with the kubeadm
+//! `node-autoapprove-*` policy built in).
+//!
+//! # Approval ([`approval_decision`])
+//!
+//! Only `kubernetes.io/kube-apiserver-client-kubelet` requests that pass
+//! upstream `IsKubeletClientCSR` (`O=[system:nodes]`,
+//! `CN=system:node:<name>`, no SANs, client-auth usages, a verified
+//! self-signature) are auto-approved, and only when the **requester** (the
+//! `spec.username` / `spec.groups` the API server stamped from the
+//! authenticated caller, never from the request body) is either
+//!
+//! * the node itself — `spec.username == CN` and in `system:nodes`
+//!   (`selfnodeclient`, certificate rotation), or
+//! * a bootstrap-token identity in `system:bootstrappers` (`nodeclient`,
+//!   TLS bootstrap; disabled with [`CsrControllerConfig::approve_bootstrap`])
+//!   — but ONLY for a node name nobody holds yet. The request is **Denied**
+//!   (`NodeIdentityAlreadyClaimed`) when the name is reserved
+//!   ([`CsrControllerConfig::reserved_node_names`], e.g. the control
+//!   plane's own node, even before its `Node` registers), a `Node` of that
+//!   name exists, another CSR already obtained a certificate for
+//!   `system:node:<name>`, or a **durable node-identity claim** of another
+//!   CSR is still live (see below). A stolen or second bootstrap token can
+//!   therefore never mint credentials for (hijack) a node. Existing nodes
+//!   renew strictly as themselves (`selfnodeclient`), which needs no
+//!   bootstrap token at all.
+//!
+//! # Node-identity claims ([`acquire_claim`])
+//!
+//! BEFORE a bootstrap request is approved, the controller atomically
+//! `create`s a claim `ConfigMap` `kube-system/rk-node-claim-<node>`
+//! ([`claim_name`], collision-free: node names are DNS subdomains) holding
+//! the exact `nodeName`, the claiming CSR's `metadata.uid` and `expiresAt`.
+//! `AlreadyExists` means someone else got there first: a claim of the SAME
+//! CSR uid is an idempotent retry (e.g. issuance was interrupted after
+//! approval); a claim of another CSR denies this request until it expires.
+//! An approved bootstrap request re-checks its claim before it is signed
+//! (a lost claim fails it), and the claim's `expiresAt` is raised to the
+//! issued certificate's `notAfter` BEFORE the certificate is published, so
+//! the claim outlives the 1 h CSR garbage collection for the full
+//! credential validity. Only an expired claim (with no `Node` of that name)
+//! is taken over, with a `resourceVersion` precondition.
+//!
+//! Every claim records its **ownership period**: `claimedAt` (when the
+//! current owner first claimed the name or took over an expired claim) and
+//! `ownerGeneration` (`+1` per takeover), plus the owner's public key. A
+//! self-renewal never moves them. A later request for the SAME verified
+//! key is the same owner (an agent re-submitting its persisted pending
+//! enrollment after its CSR was garbage-collected).
+//!
+//! Every claim also records the certificates issued in its CURRENT
+//! ownership generation (`certFingerprints`: SHA-256 of each issued DER,
+//! reset whenever `ownerGeneration` advances). A self-renewal is approved
+//! and issued only when the client certificate that AUTHENTICATED its
+//! creation — stamped server-side by X.509 authentication into the
+//! requester's `extra[`[`rk_authn::EXTRA_CLIENT_CERT_SHA256`]`]` and copied
+//! onto `spec.extra` — is one of them ([`presented_cert_sha256`]); a
+//! request authenticated with an earlier owner's certificate is stale
+//! however late it was created. A claim written before fingerprints were
+//! tracked (no [`CLAIM_KEY_FINGERPRINTS_TRACKED`] marker) is
+//! [`CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING`] until its live owner
+//! migrates: the first self-renewal authenticated by a certificate whose
+//! server-stamped key digest
+//! (`extra[`[`rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256`]`]`) matches the
+//! claim's `ownerPublicKey` pins that certificate's server-stamped
+//! fingerprint into the CURRENT generation under a `resourceVersion`
+//! precondition ([`NodeClaim::is_legacy`]). The pending flag survives
+//! unrelated (operator / backfill) issuances and is cleared only by that
+//! migration, an `ownerGeneration` advance or an operator pin (below); a
+//! claim persisted without the flag is pending even when it is tracked. A
+//! certificate of any other key pair (e.g. an earlier owner's) never
+//! migrates automatically.
+//!
+//! A legacy node whose ROTATED key no longer matches `ownerPublicKey` (an
+//! R4 self-renewal generated a fresh key and its CSR was garbage-collected)
+//! is recovered by an operator ([`pin_installed_certificate`]): the
+//! certificate installed on the node (PEM / DER, subject
+//! `system:node:<node>` in `system:nodes`, client auth, currently valid,
+//! optionally chain-verified against the cluster CA) is pinned into the
+//! claim of its CURRENT owner under a compare-and-swap on BOTH the
+//! `ownerGeneration` and the `resourceVersion` the operator read, ending
+//! the pending migration.
+//!
+//! Every issuance also persists a recovery record keyed by the SHA-256 of
+//! its PKCS#10 request (exact certificate PEM + `notAfter`,
+//! [`CLAIM_KEY_ISSUED_RECOVERIES`], at most [`MAX_CLAIM_RECOVERIES`]
+//! unexpired ones, cleared with the generation) before publication
+//! ([`recoverable_certificate`]): a bootstrap request re-submitting one of
+//! those EXACT requests (an agent recovering a renewal that was issued
+//! while it was down, even if an operator issued another certificate for
+//! the node since) gets that same certificate back.
+//!
+//! **Every** issued `kube-apiserver-client-kubelet` certificate —
+//! bootstrap, self-renewal or operator-approved manual request — is
+//! covered by the claim of the node named in the ISSUED certificate before
+//! `status.certificate` is published ([`extend_claim`], [`ClaimIssuer`]),
+//! with the claim's current owner re-verified under a `resourceVersion`
+//! precondition: a self-renewal created BEFORE the claim's `claimedAt`
+//! (queued while the old claim expired and another worker took the name
+//! over) is `Denied` (or `Failed` once approved), never issued to its old
+//! requester. Already issued requests (also R2 ones issued without a claim)
+//! get their claim backfilled while `now < notAfter + CLAIM_SLACK`
+//! ([`backfill_issued_claim`]), and garbage collection deletes an issued
+//! request only after a WELL-FORMED claim covering it is confirmed
+//! persisted (a malformed claim never covers anything), with the inspected
+//! snapshot's `uid` + `resourceVersion` as delete preconditions
+//! ([`collect_csr_at`]).
+//!
+//! A node asking for **another** node's name is never approved (and is
+//! already refused by `NodeRestriction` admission at create time).
+//!
+//! # Garbage collection ([`gc_due`])
+//!
+//! Upstream `csrcleaner`: approved / issued, denied and failed requests are
+//! deleted [`CsrControllerConfig::completed_ttl`] (1 h) after creation,
+//! still-pending ones after [`CsrControllerConfig::pending_ttl`] (24 h), so
+//! rotations never accumulate requests without bound.
+//! Serving (`kubelet-serving`) and third-party requests are left pending.
+//!
+//! # Signing ([`sign_request`])
+//!
+//! Every approved, un-failed, not-yet-issued request for
+//! `kube-apiserver-client-kubelet` or `kubelet-serving` is re-validated and
+//! signed by the cluster CA for `min(spec.expirationSeconds, max)` with a
+//! time-ordered serial ([`rk_authn::ClusterCa::sign_public_key`]); an
+//! invalid approved request gets a `Failed` condition instead.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestCondition};
+use rk_api_core::{ConfigMap, Node};
+use rk_api_meta::Time;
+use rk_authn::csr::{NODE_CN_PREFIX, NODES_GROUP};
+use rk_authn::{
+    ClusterCa, LeafCertSpec, LeafKeyUsage, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+    SIGNER_KUBELET_SERVING, SystemClock,
+};
+use rk_client_api::{
+    CreateOptions, DeleteOptions, GetOptions, Identity, ListOptions, NamespaceScope, ObjectRef,
+    Preconditions, RequestContext, RkClient, Subresource, UpdateOptions,
+};
+use rk_informer::{
+    InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
+    SubscriptionConfig,
+};
+
+use crate::resource::Kube;
+
+/// Identity of the in-process approver / signer.
+pub const CSR_CONTROLLER_USER: &str = "system:controller:certificate-controller";
+/// Bootstrap-token group allowed to request node client certificates.
+pub const GROUP_BOOTSTRAPPERS: &str = "system:bootstrappers";
+/// Upstream maximum signing duration default (`--cluster-signing-duration`, 1y).
+pub const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+/// Minimum `expirationSeconds` the API accepts (10 minutes).
+pub const MIN_DURATION: Duration = Duration::from_secs(600);
+
+/// Typed client wrapper of a CSR.
+pub type CsrObj = Kube<CertificateSigningRequest>;
+
+/// Upstream `csrcleaner` `approvedExpiration` / `deniedExpiration`.
+pub const DEFAULT_COMPLETED_TTL: Duration = Duration::from_secs(3600);
+/// Upstream `csrcleaner` `pendingExpiration`.
+pub const DEFAULT_PENDING_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Upstream `csrcleaner` polling interval.
+pub const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(60);
+/// `Denied` reason for a bootstrap request naming an already-claimed node.
+pub const REASON_NODE_IDENTITY_CLAIMED: &str = "NodeIdentityAlreadyClaimed";
+/// Namespace of the durable node-identity claims.
+pub const CLAIM_NAMESPACE: &str = "kube-system";
+/// Name prefix of a node-identity claim `ConfigMap` ([`claim_name`]).
+pub const CLAIM_NAME_PREFIX: &str = "rk-node-claim-";
+/// Label marking a node-identity claim `ConfigMap`.
+pub const CLAIM_LABEL: &str = "rustkube.io/node-identity-claim";
+/// Claim data key: the exact claimed node name.
+pub const CLAIM_KEY_NODE: &str = "nodeName";
+/// Claim data key: `metadata.uid` of the claiming CSR.
+pub const CLAIM_KEY_CSR_UID: &str = "csrUid";
+/// Claim data key: unix seconds after which the claim may be taken over
+/// (raised to the issued certificate's `notAfter`).
+pub const CLAIM_KEY_EXPIRES_AT: &str = "expiresAt";
+/// Claim data key: unix seconds at which the current ownership period
+/// began (moved only by a new bootstrap / operator owner or a takeover of
+/// an expired claim, never by a self-renewal).
+pub const CLAIM_KEY_CLAIMED_AT: &str = "claimedAt";
+/// Claim data key: ownership epoch (`1` for the first owner, `+1` per
+/// takeover).
+pub const CLAIM_KEY_OWNER_GENERATION: &str = "ownerGeneration";
+/// Claim data key: hex public key of the owning request.
+pub const CLAIM_KEY_OWNER_PUBLIC_KEY: &str = "ownerPublicKey";
+/// Claim data key: the client certificates issued in the CURRENT ownership
+/// generation, as comma-separated `<sha256-hex>:<notAfter>` entries (reset
+/// whenever `ownerGeneration` advances; appended on every issuance).
+pub const CLAIM_KEY_CERT_FINGERPRINTS: &str = "certFingerprints";
+/// Claim data key (`"true"`): the claim tracks [`CLAIM_KEY_CERT_FINGERPRINTS`]
+/// for its CURRENT ownership generation. Written for every new generation
+/// (fresh claim, takeover) and whenever a fingerprint is recorded; a claim
+/// without it predates fingerprint tracking (its legacy owner migration is
+/// governed by [`CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING`], see
+/// [`NodeClaim::is_legacy`]).
+pub const CLAIM_KEY_FINGERPRINTS_TRACKED: &str = "certFingerprintsTracked";
+/// Claim data key (`"true"` / `"false"`): the claim's legacy owner (its
+/// `ownerPublicKey`) has NOT yet migrated its pre-tracking certificate into
+/// the current generation ([`NodeClaim::legacy_owner_migration_pending`]).
+/// Absent on a claim written before it existed: then PENDING, whatever
+/// [`CLAIM_KEY_FINGERPRINTS_TRACKED`] says (a tracked claim of that era may
+/// have recorded only unrelated operator / backfill certificates, never the
+/// owner's). Only an explicit `"false"` — written by fresh claims,
+/// takeovers, a completed migration or [`pin_installed_certificate`] —
+/// marks it complete. Written explicitly on every claim write, so recording
+/// an unrelated certificate (which sets the tracking marker) never ends a
+/// pending migration.
+pub const CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING: &str = "legacyOwnerMigrationPending";
+/// Claim data key: recovery records of the CURRENT ownership generation, a
+/// JSON object `{"<request sha256>": {"certPem": "...", "notAfter": <unix>}}`
+/// keyed by [`request_sha256`] (persisted BEFORE the certificate is
+/// published on `status.certificate`; see [`RecoveryEntry`]).
+pub const CLAIM_KEY_ISSUED_RECOVERIES: &str = "issuedRecoveries";
+/// Legacy (R4) claim data key: the exact PEM of the most recently issued
+/// certificate. Read (migrated into [`CLAIM_KEY_ISSUED_RECOVERIES`]), never
+/// written.
+pub const CLAIM_KEY_ISSUED_CERT_PEM: &str = "issuedCertPem";
+/// Legacy (R4) claim data key: SHA-256 (hex) of the PKCS#10 DER of the
+/// request the [`CLAIM_KEY_ISSUED_CERT_PEM`] certificate was issued for.
+pub const CLAIM_KEY_ISSUED_REQUEST_SHA256: &str = "issuedRequestSha256";
+/// Most certificate fingerprints a claim keeps (expired ones are pruned
+/// first; beyond this the earliest-expiring are dropped).
+pub const MAX_CLAIM_FINGERPRINTS: usize = 64;
+/// Most recovery records a claim keeps (expired ones are pruned first;
+/// beyond this the earliest-expiring are dropped).
+pub const MAX_CLAIM_RECOVERIES: usize = 16;
+/// `Approved` reason of a bootstrap request that re-publishes the
+/// still-valid certificate already issued for its exact PKCS#10 request.
+pub const REASON_RECOVERED: &str = "AutoApprovedRecoveredCertificate";
+/// Extra lifetime of a fresh claim beyond the requested certificate
+/// validity (covers signing latency until `expiresAt` is set to the exact
+/// `notAfter`).
+pub const CLAIM_SLACK: Duration = Duration::from_secs(300);
+
+/// Approver / signer configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsrControllerConfig {
+    /// Upper bound of every issued certificate's lifetime.
+    pub max_duration: Duration,
+    /// Auto-approve `system:bootstrappers` node client requests.
+    pub approve_bootstrap: bool,
+    /// Delete approved / issued / denied / failed requests this long after
+    /// creation.
+    pub completed_ttl: Duration,
+    /// Delete still-pending requests this long after creation.
+    pub pending_ttl: Duration,
+    /// Garbage-collection sweep interval.
+    pub gc_interval: Duration,
+    /// Node names a bootstrap token may NEVER claim (e.g. the control
+    /// plane's own node), whether or not their `Node` exists yet.
+    pub reserved_node_names: Vec<String>,
+}
+
+impl Default for CsrControllerConfig {
+    fn default() -> Self {
+        Self {
+            max_duration: DEFAULT_MAX_DURATION,
+            approve_bootstrap: true,
+            completed_ttl: DEFAULT_COMPLETED_TTL,
+            pending_ttl: DEFAULT_PENDING_TTL,
+            gc_interval: DEFAULT_GC_INTERVAL,
+            reserved_node_names: Vec::new(),
+        }
+    }
+}
+
+/// `true` when `csr`, created at unix `created`, is due for deletion at unix
+/// `now` (see the module docs).
+#[must_use]
+pub fn gc_due(csr: &CertificateSigningRequest, now: i64, cfg: &CsrControllerConfig) -> bool {
+    let created = csr.metadata.creation_timestamp.unix_seconds();
+    let ttl = if is_finished(csr) || has_condition(csr, "Approved") {
+        cfg.completed_ttl
+    } else {
+        cfg.pending_ttl
+    };
+    let ttl = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+    now.saturating_sub(created) >= ttl
+}
+
+/// Which auto-approval policy a request matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalPath {
+    /// `selfnodeclient`: the node renews its own identity.
+    SelfNode,
+    /// `nodeclient`: a bootstrap token requests a (new) node identity.
+    Bootstrap,
+}
+
+fn has_condition(csr: &CertificateSigningRequest, type_: &str) -> bool {
+    csr.status
+        .conditions
+        .iter()
+        .any(|c| c.type_ == type_ && c.status == "True")
+}
+
+/// `true` once approved (and not denied).
+#[must_use]
+pub fn is_approved(csr: &CertificateSigningRequest) -> bool {
+    has_condition(csr, "Approved") && !has_condition(csr, "Denied")
+}
+
+/// `true` when the request needs no further work (denied, failed, or issued).
+#[must_use]
+pub fn is_finished(csr: &CertificateSigningRequest) -> bool {
+    has_condition(csr, "Denied")
+        || has_condition(csr, "Failed")
+        || csr
+            .status
+            .certificate
+            .as_ref()
+            .is_some_and(|c| !c.is_empty())
+}
+
+/// The requester class of a valid kubelet client request (regardless of
+/// its approval state or [`CsrControllerConfig::approve_bootstrap`]) and
+/// the node name it requests.
+#[must_use]
+pub fn requester_path(csr: &CertificateSigningRequest) -> Option<(ApprovalPath, String)> {
+    if csr.spec.signer_name != SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
+        return None;
+    }
+    let parsed = rk_authn::parse_csr_pem(csr.spec.request.as_deref()?).ok()?;
+    let node = rk_authn::validate_kubelet_client_csr(&parsed, &csr.spec.usages).ok()?;
+    let in_group = |g: &str| csr.spec.groups.iter().any(|x| x == g);
+    let self_request = csr
+        .spec
+        .username
+        .strip_prefix(NODE_CN_PREFIX)
+        .is_some_and(|n| n == node)
+        && in_group(NODES_GROUP);
+    if self_request {
+        return Some((ApprovalPath::SelfNode, node.to_owned()));
+    }
+    if in_group(GROUP_BOOTSTRAPPERS) {
+        return Some((ApprovalPath::Bootstrap, node.to_owned()));
+    }
+    None
+}
+
+/// The auto-approval policy `csr` matches and the node name it requests
+/// (`None`: leave it pending). A [`ApprovalPath::Bootstrap`] match must
+/// still pass the node-identity checks (reserved names, existing `Node`,
+/// [`acquire_claim`]) before it is approved.
+#[must_use]
+pub fn approval_path(
+    csr: &CertificateSigningRequest,
+    cfg: &CsrControllerConfig,
+) -> Option<(ApprovalPath, String)> {
+    if is_finished(csr) || is_approved(csr) {
+        return None;
+    }
+    match requester_path(csr)? {
+        (ApprovalPath::Bootstrap, _) if !cfg.approve_bootstrap => None,
+        found => Some(found),
+    }
+}
+
+/// The claim `ConfigMap` name of `node` (`None` when `node` is not a DNS
+/// subdomain or the name would exceed 253 bytes: such a name is never
+/// claimable). Injective, hence collision-free.
+#[must_use]
+pub fn claim_name(node: &str) -> Option<String> {
+    if node.is_empty() || !rk_api_meta::validation::is_dns1123_subdomain(node).is_empty() {
+        return None;
+    }
+    let name = format!("{CLAIM_NAME_PREFIX}{node}");
+    (name.len() <= 253).then_some(name)
+}
+
+/// A parsed durable node-identity claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeClaim {
+    /// Exact claimed node name.
+    pub node: String,
+    /// `metadata.uid` of the claiming CSR.
+    pub csr_uid: String,
+    /// Unix seconds after which the claim may be taken over.
+    pub expires_at: i64,
+    /// Unix seconds at which the CURRENT ownership period began: set when a
+    /// bootstrap / operator owner first claims the name or takes over an
+    /// expired claim, never moved by a self-renewal (`0`: an R2 claim
+    /// recorded before epochs existed).
+    pub claimed_at: i64,
+    /// Ownership epoch: `1` for the first owner, `+1` on every takeover
+    /// (`0`: an R2 claim recorded before epochs existed).
+    pub owner_generation: u64,
+    /// Lowercase hex of the owning request's uncompressed public key (empty
+    /// when unknown). A later request proving possession of the SAME key (a
+    /// verified PKCS#10 self-signature) is the same owner, e.g. an agent
+    /// re-submitting its persisted pending enrollment after the original
+    /// CSR was garbage-collected.
+    pub owner_public_key: String,
+    /// Client certificates issued in the CURRENT ownership generation
+    /// (empty after every generation change). A self-renewal is only
+    /// approved / issued when the certificate that authenticated its
+    /// creation (server-stamped `spec.extra`
+    /// [`rk_authn::EXTRA_CLIENT_CERT_SHA256`]) is one of them.
+    pub cert_fingerprints: Vec<CertFingerprint>,
+    /// [`CLAIM_KEY_FINGERPRINTS_TRACKED`]: this claim tracks the
+    /// fingerprints of its current generation (`false`: written before
+    /// fingerprints existed).
+    pub fingerprints_tracked: bool,
+    /// [`CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING`]: the owner of a claim
+    /// written before fingerprints were tracked has not yet pinned its
+    /// certificate into the current generation (see [`Self::is_legacy`]).
+    /// Preserved across unrelated (operator / backfill) issuances; cleared
+    /// ONLY by that owner's verified migration or an `ownerGeneration`
+    /// advance (fresh claim, takeover).
+    pub legacy_owner_migration_pending: bool,
+    /// Recovery records of the CURRENT ownership generation keyed by the
+    /// [`request_sha256`] of the request each certificate was issued for
+    /// (cleared whenever `ownerGeneration` advances).
+    pub issued_recoveries: BTreeMap<String, RecoveryEntry>,
+}
+
+/// One recovery record of a claim ([`CLAIM_KEY_ISSUED_RECOVERIES`]): the
+/// exact certificate issued for one PKCS#10 request.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecoveryEntry {
+    /// Exact issued certificate PEM.
+    pub cert_pem: String,
+    /// The certificate's `notAfter` (unix seconds).
+    pub not_after: i64,
+}
+
+/// One certificate issued in a claim's ownership generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertFingerprint {
+    /// Lowercase hex SHA-256 of the certificate DER.
+    pub sha256: String,
+    /// The certificate's `notAfter` (unix seconds).
+    pub not_after: i64,
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses [`CLAIM_KEY_CERT_FINGERPRINTS`] (`None`: malformed).
+fn parse_fingerprints(v: &str) -> Option<Vec<CertFingerprint>> {
+    v.split(',')
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let (sha256, not_after) = e.split_once(':')?;
+            if !is_sha256_hex(sha256) {
+                return None;
+            }
+            Some(CertFingerprint {
+                sha256: sha256.to_owned(),
+                not_after: not_after.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// A certificate being issued (or already issued) under a claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedRecord {
+    /// Fingerprint + `notAfter` of the certificate.
+    pub fingerprint: CertFingerprint,
+    /// `Some((pem, request_sha256))`: also record a recovery entry for
+    /// `request_sha256` (a fresh issuance; never set by a backfill).
+    pub issued: Option<(String, String)>,
+}
+
+impl IssuedRecord {
+    /// The record of a fresh issuance of `pem` for `csr` (`None` when the
+    /// PEM or request is unparseable).
+    #[must_use]
+    pub fn issuance(csr: &CertificateSigningRequest, pem: &str) -> Option<Self> {
+        let mut rec = Self::backfill(pem)?;
+        rec.issued = Some((pem.to_owned(), request_sha256(csr)?));
+        Some(rec)
+    }
+
+    /// The record of an already issued certificate `pem` (fingerprint only).
+    #[must_use]
+    pub fn backfill(pem: &str) -> Option<Self> {
+        let der = rk_authn::decode_pem_all(pem, "CERTIFICATE").ok()?;
+        let der = der.first()?;
+        let cert = rk_authn::parse_certificate(der).ok()?;
+        Some(Self {
+            fingerprint: CertFingerprint {
+                sha256: rk_authn::sha256_hex(der),
+                not_after: cert.not_after_unix,
+            },
+            issued: None,
+        })
+    }
+}
+
+/// SHA-256 (hex) of the PKCS#10 DER of `csr.spec.request` (independent of
+/// PEM line wrapping / trailing whitespace).
+#[must_use]
+pub fn request_sha256(csr: &CertificateSigningRequest) -> Option<String> {
+    let text = core::str::from_utf8(csr.spec.request.as_deref()?).ok()?;
+    let der = rk_authn::decode_pem_all(text, rk_authn::csr::CSR_PEM_LABEL).ok()?;
+    Some(rk_authn::sha256_hex(der.first()?))
+}
+
+/// The server-stamped [`rk_authn::public_key_sha256_hex`] of the key of the
+/// client certificate that authenticated `csr`'s creation (`spec.extra`
+/// [`rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256`], exactly one value), if any.
+#[must_use]
+pub fn presented_cert_pubkey_sha256(csr: &CertificateSigningRequest) -> Option<&str> {
+    match csr
+        .spec
+        .extra
+        .as_ref()?
+        .get(rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256)?
+        .as_deref()?
+    {
+        [one] if is_sha256_hex(one) => Some(one.as_str()),
+        _ => None,
+    }
+}
+
+/// The server-stamped fingerprint of the client certificate that
+/// authenticated `csr`'s creation (`spec.extra`
+/// [`rk_authn::EXTRA_CLIENT_CERT_SHA256`], exactly one value), if any.
+#[must_use]
+pub fn presented_cert_sha256(csr: &CertificateSigningRequest) -> Option<&str> {
+    match csr
+        .spec
+        .extra
+        .as_ref()?
+        .get(rk_authn::EXTRA_CLIENT_CERT_SHA256)?
+        .as_deref()?
+    {
+        [one] if is_sha256_hex(one) => Some(one.as_str()),
+        _ => None,
+    }
+}
+
+impl NodeClaim {
+    /// Parses a claim `ConfigMap` (`None`: not a well-formed claim). The
+    /// epoch keys are optional (R2 claims predate them); a legacy (R4)
+    /// `issuedCertPem` + `issuedRequestSha256` pair is read as one recovery
+    /// record.
+    #[must_use]
+    pub fn from_config_map(cm: &ConfigMap) -> Option<Self> {
+        let data = cm.data.as_ref()?;
+        let optional = |key: &str| data.get(key).map(String::as_str);
+        let mut issued_recoveries: BTreeMap<String, RecoveryEntry> =
+            match optional(CLAIM_KEY_ISSUED_RECOVERIES) {
+                Some(v) => serde_json::from_str(v).ok()?,
+                None => BTreeMap::new(),
+            };
+        if !issued_recoveries.keys().all(|k| is_sha256_hex(k)) {
+            return None;
+        }
+        if let (Some(pem), Some(request)) = (
+            optional(CLAIM_KEY_ISSUED_CERT_PEM),
+            optional(CLAIM_KEY_ISSUED_REQUEST_SHA256),
+        ) {
+            if let Some(rec) = IssuedRecord::backfill(pem).filter(|_| is_sha256_hex(request)) {
+                issued_recoveries
+                    .entry(request.to_owned())
+                    .or_insert_with(|| RecoveryEntry {
+                        cert_pem: pem.to_owned(),
+                        not_after: rec.fingerprint.not_after,
+                    });
+            }
+        }
+        let fingerprints_tracked = match optional(CLAIM_KEY_FINGERPRINTS_TRACKED) {
+            Some("true") => true,
+            Some(_) => return None,
+            None => false,
+        };
+        Some(Self {
+            node: data.get(CLAIM_KEY_NODE)?.clone(),
+            csr_uid: data.get(CLAIM_KEY_CSR_UID)?.clone(),
+            expires_at: data.get(CLAIM_KEY_EXPIRES_AT)?.parse().ok()?,
+            claimed_at: match optional(CLAIM_KEY_CLAIMED_AT) {
+                Some(v) => v.parse().ok()?,
+                None => 0,
+            },
+            owner_generation: match optional(CLAIM_KEY_OWNER_GENERATION) {
+                Some(v) => v.parse().ok()?,
+                None => 0,
+            },
+            owner_public_key: optional(CLAIM_KEY_OWNER_PUBLIC_KEY)
+                .unwrap_or_default()
+                .to_owned(),
+            cert_fingerprints: parse_fingerprints(
+                optional(CLAIM_KEY_CERT_FINGERPRINTS).unwrap_or_default(),
+            )?,
+            fingerprints_tracked,
+            legacy_owner_migration_pending: match optional(CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING)
+            {
+                // Absent: written before the flag existed (R2-R6), so
+                // pending. Even a tracked R6 claim may only have recorded
+                // UNRELATED (operator / backfill) certificates, never its
+                // owner's; only an explicit `"false"` ends the one-time
+                // migration.
+                Some("true") | None => true,
+                Some("false") => false,
+                Some(_) => return None,
+            },
+            issued_recoveries,
+        })
+    }
+
+    /// `true` while the legacy owner migration is pending
+    /// ([`Self::legacy_owner_migration_pending`]): the claim was persisted
+    /// before fingerprints were tracked, so its live owner's certificate was
+    /// never recorded. The first self-renewal of `system:node:<node>`
+    /// (created at/after `claimedAt`, claim unexpired) authenticated by a
+    /// certificate whose server-stamped KEY digest matches `ownerPublicKey`
+    /// ([`Self::owner_key_matches`]) pins that certificate's fingerprint
+    /// into the current generation ([`ClaimIssuer::SelfRenewal`]) and
+    /// clears the flag. Unrelated issuances recorded meanwhile (operator,
+    /// backfill) never clear it; a fresh claim or takeover starts a
+    /// generation that is not pending, and a certificate of any other key
+    /// pair (an earlier owner's) never migrates.
+    #[must_use]
+    pub const fn is_legacy(&self) -> bool {
+        self.legacy_owner_migration_pending
+    }
+
+    /// `true` when `presented_key` (a server-stamped
+    /// [`rk_authn::EXTRA_CLIENT_CERT_PUBKEY_SHA256`]) is the digest of this
+    /// claim's `ownerPublicKey` bytes (never for an empty / malformed
+    /// `ownerPublicKey`).
+    #[must_use]
+    pub fn owner_key_matches(&self, presented_key: &str) -> bool {
+        is_sha256_hex(presented_key)
+            && unhex(&self.owner_public_key)
+                .filter(|k| !k.is_empty())
+                .is_some_and(|k| rk_authn::public_key_sha256_hex(&k) == presented_key)
+    }
+
+    fn write_into(&self, cm: &mut ConfigMap) {
+        cm.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(CLAIM_LABEL.to_owned(), "true".to_owned());
+        let mut data = BTreeMap::from([
+            (CLAIM_KEY_NODE.to_owned(), self.node.clone()),
+            (CLAIM_KEY_CSR_UID.to_owned(), self.csr_uid.clone()),
+            (CLAIM_KEY_EXPIRES_AT.to_owned(), self.expires_at.to_string()),
+            (CLAIM_KEY_CLAIMED_AT.to_owned(), self.claimed_at.to_string()),
+            (
+                CLAIM_KEY_OWNER_GENERATION.to_owned(),
+                self.owner_generation.to_string(),
+            ),
+        ]);
+        if !self.owner_public_key.is_empty() {
+            data.insert(
+                CLAIM_KEY_OWNER_PUBLIC_KEY.to_owned(),
+                self.owner_public_key.clone(),
+            );
+        }
+        if !self.cert_fingerprints.is_empty() {
+            let encoded = self
+                .cert_fingerprints
+                .iter()
+                .map(|f| format!("{}:{}", f.sha256, f.not_after))
+                .collect::<Vec<_>>()
+                .join(",");
+            data.insert(CLAIM_KEY_CERT_FINGERPRINTS.to_owned(), encoded);
+        }
+        if self.fingerprints_tracked {
+            data.insert(CLAIM_KEY_FINGERPRINTS_TRACKED.to_owned(), "true".to_owned());
+        }
+        data.insert(
+            CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING.to_owned(),
+            self.legacy_owner_migration_pending.to_string(),
+        );
+        if !self.issued_recoveries.is_empty() {
+            if let Ok(json) = serde_json::to_string(&self.issued_recoveries) {
+                data.insert(CLAIM_KEY_ISSUED_RECOVERIES.to_owned(), json);
+            }
+        }
+        cm.data = Some(data);
+    }
+
+    /// `true` when a certificate with fingerprint `sha256` was issued in
+    /// this claim's CURRENT ownership generation.
+    #[must_use]
+    pub fn has_fingerprint(&self, sha256: &str) -> bool {
+        !sha256.is_empty() && self.cert_fingerprints.iter().any(|f| f.sha256 == sha256)
+    }
+
+    /// Records `rec` in the current generation: prunes fingerprints expired
+    /// at `now`, appends `rec`'s (once, unless already expired), bounds the list to
+    /// [`MAX_CLAIM_FINGERPRINTS`] (earliest-expiring OTHER entry dropped
+    /// first: `rec`'s is always kept) and, for a fresh issuance, adds a
+    /// recovery record for its request digest (expired records pruned, at
+    /// most [`MAX_CLAIM_RECOVERIES`] kept, earliest-expiring other record
+    /// dropped first).
+    fn record(&mut self, rec: &IssuedRecord, now: i64) {
+        self.record_with(rec, now, &[], true);
+    }
+
+    /// Records `rec` according to `issuer`'s eviction policy: backfill never
+    /// evicts live fingerprints (only inserts when a slot is free after
+    /// pruning expired entries, or updates an existing entry's expiry in
+    /// place), and a self-renewal protects BOTH its authenticating `presented`
+    /// fingerprint and the replacement `rec` from eviction.
+    fn record_for(&mut self, issuer: &ClaimIssuer<'_>, rec: &IssuedRecord, now: i64) {
+        let allow_evict = issuer.may_evict_fingerprints();
+        match issuer.protected_fingerprint() {
+            Some(fp) => self.record_with(rec, now, &[fp], allow_evict),
+            None => self.record_with(rec, now, &[], allow_evict),
+        }
+    }
+
+    fn record_with(&mut self, rec: &IssuedRecord, now: i64, protected: &[&str], allow_evict: bool) {
+        let kept = rec.fingerprint.sha256.as_str();
+        self.cert_fingerprints.retain(|f| f.not_after >= now);
+        if rec.fingerprint.not_after >= now {
+            if let Some(existing) = self.cert_fingerprints.iter_mut().find(|f| f.sha256 == kept) {
+                existing.not_after = existing.not_after.max(rec.fingerprint.not_after);
+            } else if allow_evict || self.cert_fingerprints.len() < MAX_CLAIM_FINGERPRINTS {
+                self.cert_fingerprints.push(rec.fingerprint.clone());
+            }
+        }
+        // Never evict `rec` itself (it may expire first) or any caller-
+        // protected fingerprint (e.g. a self-renewal's authenticating
+        // `presented` certificate): both stay usable across restarts.
+        if allow_evict {
+            while self.cert_fingerprints.len() > MAX_CLAIM_FINGERPRINTS {
+                let Some(oldest) = self
+                    .cert_fingerprints
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.sha256 != kept && !protected.contains(&f.sha256.as_str()))
+                    .min_by_key(|(_, f)| f.not_after)
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                self.cert_fingerprints.remove(oldest);
+            }
+        }
+        if !self.cert_fingerprints.is_empty() {
+            self.fingerprints_tracked = true;
+        }
+        if let Some((pem, request)) = &rec.issued {
+            self.issued_recoveries.insert(
+                request.clone(),
+                RecoveryEntry {
+                    cert_pem: pem.clone(),
+                    not_after: rec.fingerprint.not_after,
+                },
+            );
+        }
+        self.issued_recoveries.retain(|_, r| r.not_after > now);
+        let fresh = rec.issued.as_ref().map(|(_, request)| request);
+        while self.issued_recoveries.len() > MAX_CLAIM_RECOVERIES {
+            let Some(oldest) = self
+                .issued_recoveries
+                .iter()
+                .filter(|(k, _)| Some(*k) != fresh)
+                .min_by_key(|(_, r)| r.not_after)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.issued_recoveries.remove(&oldest);
+        }
+    }
+
+    /// The claim `ConfigMap` `kube-system/<name>`.
+    #[must_use]
+    pub fn to_config_map(&self, name: &str) -> ConfigMap {
+        let mut cm = ConfigMap {
+            metadata: rk_api_meta::ObjectMeta {
+                name: name.to_owned(),
+                namespace: CLAIM_NAMESPACE.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            ..ConfigMap::default()
+        };
+        self.write_into(&mut cm);
+        cm
+    }
+
+    /// `true` when the request `csr_uid` (with public key `key_hex`, empty
+    /// when unknown) is this claim's owner.
+    fn owned_by(&self, csr_uid: &str, key_hex: &str) -> bool {
+        (!csr_uid.is_empty() && self.csr_uid == csr_uid)
+            || (!key_hex.is_empty() && self.owner_public_key == key_hex)
+    }
+}
+
+/// Lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ok = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// Bytes of lowercase hex `s` (`None`: odd length or a non-hex digit).
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    bytes
+        .chunks_exact(2)
+        .map(|p| match *p {
+            [hi, lo] => Some((digit(hi)? << 4) | digit(lo)?),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Hex of the (self-signature verified) public key of `csr`'s PKCS#10
+/// request (empty when unparseable).
+#[must_use]
+pub fn request_public_key_hex(csr: &CertificateSigningRequest) -> String {
+    csr.spec
+        .request
+        .as_deref()
+        .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+        .map_or_else(String::new, |p| hex(&p.public_key))
+}
+
+/// Result of [`acquire_claim`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// The claim is held by the requesting CSR (freshly created, an
+    /// idempotent retry, or an expired claim taken over).
+    Ours,
+    /// A live claim of another CSR (or a malformed claim) holds the name.
+    Theirs(NodeClaim),
+}
+
+fn claim_scope() -> NamespaceScope {
+    NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned())
+}
+
+/// Atomically claims `node` for the CSR `csr_uid` until at least
+/// `expires_at` (see the module docs): `create` first; on `AlreadyExists`
+/// the existing claim decides (same uid: extend if needed, `Ours`; another
+/// uid: `Theirs` until it expires at/after `now`, then taken over with a
+/// `resourceVersion` precondition). `None` on a transient API error.
+pub async fn acquire_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    csr_uid: &str,
+    expires_at: i64,
+    now: i64,
+) -> Option<ClaimOutcome> {
+    acquire_claim_with_key(client, ctx, node, csr_uid, "", expires_at, now).await
+}
+
+/// [`acquire_claim`] for a request whose public key is `key_hex` (see
+/// [`request_public_key_hex`]): a claim recorded for the SAME key is the
+/// same owner (its `csrUid` moves to `csr_uid`, keeping `claimedAt` and
+/// `ownerGeneration`). A fresh claim starts ownership period
+/// `ownerGeneration = 1` at `claimedAt = now`; a takeover of an expired
+/// claim starts the next period (`ownerGeneration + 1`, `claimedAt = now`).
+pub async fn acquire_claim_with_key<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    csr_uid: &str,
+    key_hex: &str,
+    expires_at: i64,
+    now: i64,
+) -> Option<ClaimOutcome> {
+    let name = claim_name(node)?;
+    let fresh = NodeClaim {
+        node: node.to_owned(),
+        csr_uid: csr_uid.to_owned(),
+        expires_at,
+        claimed_at: now,
+        owner_generation: 1,
+        owner_public_key: key_hex.to_owned(),
+        cert_fingerprints: Vec::new(),
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    for _ in 0..8 {
+        match client
+            .create_typed(
+                ctx,
+                &Kube::new(fresh.to_config_map(&name)),
+                &CreateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => return Some(ClaimOutcome::Ours),
+            Err(e) if e.is_already_exists() => {}
+            Err(_) => return None,
+        }
+        let mut cm = match client
+            .get_typed::<Kube<ConfigMap>>(ctx, claim_scope(), &name, &GetOptions::default())
+            .await
+        {
+            Ok(cm) => cm,
+            Err(e) if e.is_not_found() => continue,
+            Err(_) => return None,
+        };
+        let next = match NodeClaim::from_config_map(&cm.0) {
+            // Idempotent retry of the same owner (same request, or the
+            // same key re-submitted under a new request).
+            Some(c) if c.node == node && c.owned_by(csr_uid, key_hex) => {
+                if c.expires_at >= expires_at && c.csr_uid == csr_uid {
+                    return Some(ClaimOutcome::Ours);
+                }
+                NodeClaim {
+                    csr_uid: csr_uid.to_owned(),
+                    expires_at: c.expires_at.max(expires_at),
+                    owner_public_key: if key_hex.is_empty() {
+                        c.owner_public_key.clone()
+                    } else {
+                        key_hex.to_owned()
+                    },
+                    ..c
+                }
+            }
+            Some(c) if c.expires_at >= now || c.node != node => {
+                return Some(ClaimOutcome::Theirs(c));
+            }
+            // Malformed: fail closed (an operator must repair or delete it).
+            None => {
+                return Some(ClaimOutcome::Theirs(NodeClaim {
+                    node: node.to_owned(),
+                    csr_uid: String::new(),
+                    expires_at: i64::MAX,
+                    claimed_at: 0,
+                    owner_generation: 0,
+                    owner_public_key: String::new(),
+                    cert_fingerprints: Vec::new(),
+                    fingerprints_tracked: true,
+                    legacy_owner_migration_pending: false,
+                    issued_recoveries: BTreeMap::new(),
+                }));
+            }
+            // Expired claim of another request: take it over, starting a
+            // NEW (tracked) ownership period (no certificate of the old
+            // period may renew in it: `fresh` carries no fingerprints and no
+            // recovery records).
+            Some(old) => NodeClaim {
+                owner_generation: old.owner_generation.saturating_add(1),
+                ..fresh.clone()
+            },
+        };
+        next.write_into(&mut cm.0);
+        // `update_typed` carries the GET's resourceVersion (precondition).
+        match client
+            .update_typed(ctx, &cm, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Some(ClaimOutcome::Ours),
+            Err(e) if e.is_conflict() || e.is_not_found() => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Who publishes a kubelet client certificate under a node-identity claim
+/// ([`extend_claim`]): decides whether the CURRENT claim owner may still
+/// receive it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimIssuer<'a> {
+    /// A bootstrap request: it must own the claim (same CSR uid or the same
+    /// verified public key).
+    Bootstrap {
+        /// CSR `metadata.uid`.
+        csr_uid: &'a str,
+        /// [`request_public_key_hex`] of the request.
+        key_hex: &'a str,
+    },
+    /// A self-renewal (`selfnodeclient`) created at unix `created` by a
+    /// caller authenticated with the client certificate of fingerprint
+    /// `presented` ([`presented_cert_sha256`], server-stamped; empty when
+    /// absent). It is only issued while that certificate was issued in the
+    /// claim's CURRENT ownership generation (and that generation began at
+    /// or before `created`): a request authenticated with a certificate of
+    /// an earlier owner is stale however late it was created. Against an
+    /// unexpired LEGACY claim ([`NodeClaim::is_legacy`]) the presented
+    /// fingerprint is migrated into the current generation instead — ONLY
+    /// when `presented_key` matches the claim's `ownerPublicKey`.
+    SelfRenewal {
+        /// CSR `metadata.uid`.
+        csr_uid: &'a str,
+        /// [`request_public_key_hex`] of the request.
+        key_hex: &'a str,
+        /// CSR `creationTimestamp` (unix seconds).
+        created: i64,
+        /// Fingerprint of the authenticating client certificate.
+        presented: &'a str,
+        /// Key digest of the authenticating client certificate
+        /// ([`presented_cert_pubkey_sha256`], server-stamped; empty when
+        /// absent).
+        presented_key: &'a str,
+    },
+    /// An operator-approved (manual) request: an absent or expired claim
+    /// becomes this request's (new ownership period at `now`); a live claim
+    /// of another owner keeps its owner and is only extended (the operator
+    /// vouched for the certificate, and the name stays blocked for new
+    /// bootstrap requests until every issued credential expired).
+    Operator {
+        /// CSR `metadata.uid`.
+        csr_uid: &'a str,
+        /// [`request_public_key_hex`] of the request.
+        key_hex: &'a str,
+    },
+    /// Backfill for an ALREADY issued certificate (R2 CSRs issued before
+    /// claims covered every issuance) created at unix `created`: only ever
+    /// raises `expiresAt` of an existing claim OF THE SAME `nodeName` (a
+    /// claim naming another node is stale, never rewritten), or creates one
+    /// whose period began at `created`.
+    Backfill {
+        /// CSR `metadata.uid`.
+        csr_uid: &'a str,
+        /// [`request_public_key_hex`] of the request.
+        key_hex: &'a str,
+        /// CSR `creationTimestamp` (unix seconds).
+        created: i64,
+    },
+}
+
+impl ClaimIssuer<'_> {
+    const fn owner(&self) -> (&str, &str) {
+        match *self {
+            Self::Bootstrap { csr_uid, key_hex }
+            | Self::SelfRenewal {
+                csr_uid, key_hex, ..
+            }
+            | Self::Operator { csr_uid, key_hex }
+            | Self::Backfill {
+                csr_uid, key_hex, ..
+            } => (csr_uid, key_hex),
+        }
+    }
+
+    /// The claim this issuer creates when none exists (`Err`: this issuer
+    /// may never create one — a self-renewal must prove a certificate of
+    /// an EXISTING ownership generation).
+    fn fresh(&self, node: &str, not_after: i64, now: i64) -> Result<NodeClaim, String> {
+        let (csr_uid, key_hex) = self.owner();
+        let claimed_at = match *self {
+            Self::SelfRenewal { .. } => {
+                return Err(format!(
+                    "self-renewal for {node:?} has no node-identity claim recording the \
+                     certificate that authenticated it"
+                ));
+            }
+            // The issued certificate's lineage began no later than its request.
+            Self::Backfill { created, .. } => created.min(now),
+            Self::Bootstrap { .. } | Self::Operator { .. } => now,
+        };
+        Ok(NodeClaim {
+            node: node.to_owned(),
+            csr_uid: csr_uid.to_owned(),
+            expires_at: not_after,
+            claimed_at,
+            owner_generation: 1,
+            owner_public_key: key_hex.to_owned(),
+            cert_fingerprints: Vec::new(),
+            fingerprints_tracked: true,
+            legacy_owner_migration_pending: false,
+            issued_recoveries: BTreeMap::new(),
+        })
+    }
+
+    /// `true` when a certificate issued for this issuer belongs to `held`'s
+    /// CURRENT ownership generation (its fingerprint is recorded there). A
+    /// backfill only records certificates requested within that period.
+    fn records_into(&self, held: &NodeClaim) -> bool {
+        match *self {
+            Self::Backfill { created, .. } => created >= held.claimed_at,
+            Self::Bootstrap { .. } | Self::SelfRenewal { .. } | Self::Operator { .. } => true,
+        }
+    }
+
+    /// Extra fingerprint that recording under this issuer must never evict:
+    /// a self-renewal keeps its authenticating `presented` certificate
+    /// alongside the replacement so a restart before CSR status publication
+    /// still passes re-verification.
+    const fn protected_fingerprint(&self) -> Option<&str> {
+        match *self {
+            Self::SelfRenewal { presented, .. } if !presented.is_empty() => Some(presented),
+            Self::Bootstrap { .. }
+            | Self::SelfRenewal { .. }
+            | Self::Operator { .. }
+            | Self::Backfill { .. } => None,
+        }
+    }
+
+    /// `true` when recording under this issuer may evict an existing live
+    /// fingerprint at [`MAX_CLAIM_FINGERPRINTS`]. Backfill never evicts live
+    /// fingerprints (e.g. a shorter-lived pinned certificate).
+    const fn may_evict_fingerprints(&self) -> bool {
+        !matches!(self, Self::Backfill { .. })
+    }
+
+    /// The claim to write over `held` (`Err`: this issuer's request is
+    /// stale and must not be issued; `Ok(None)`: `held` already covers it).
+    fn next(
+        &self,
+        held: Option<NodeClaim>,
+        node: &str,
+        not_after: i64,
+        now: i64,
+    ) -> Result<Option<NodeClaim>, String> {
+        let (csr_uid, key_hex) = self.owner();
+        // A malformed claim covers nothing (also not for a backfill: GC
+        // must keep the issued request until a well-formed claim covers it).
+        let Some(held) = held else {
+            return Err(format!(
+                "the node-identity claim of {node:?} is malformed; an operator must repair or \
+                 delete it"
+            ));
+        };
+        let extend = |c: NodeClaim| {
+            (c.expires_at < not_after || c.node != node).then(|| NodeClaim {
+                node: node.to_owned(),
+                expires_at: c.expires_at.max(not_after),
+                ..c
+            })
+        };
+        match *self {
+            Self::Bootstrap { .. } => {
+                if held.node == node && held.owned_by(csr_uid, key_hex) {
+                    Ok(extend(held))
+                } else {
+                    Err(format!(
+                        "node identity {node:?} is now claimed by another request (csr uid {:?}, \
+                         ownership generation {})",
+                        held.csr_uid, held.owner_generation
+                    ))
+                }
+            }
+            Self::SelfRenewal {
+                created,
+                presented,
+                presented_key,
+                ..
+            } => {
+                // Legacy migration: a claim persisted before fingerprints
+                // were tracked never recorded its live owner's certificate;
+                // the first authenticated self-renewal of that owner — its
+                // certificate's server-stamped KEY digest matches
+                // `ownerPublicKey`, so no other key pair (e.g. an earlier
+                // owner's, after an interrupted takeover) can pin itself —
+                // pins the server-stamped fingerprint into the CURRENT
+                // generation (written under the read's resourceVersion).
+                let migrate = held.node == node
+                    && held.is_legacy()
+                    && is_sha256_hex(presented)
+                    && held.owner_key_matches(presented_key)
+                    && held.expires_at >= now
+                    && held.claimed_at <= created;
+                if held.node != node || !(held.has_fingerprint(presented) || migrate) {
+                    Err(format!(
+                        "stale self-renewal: node identity {node:?} is in ownership generation {} \
+                         (csr uid {:?}), and the client certificate that created this request \
+                         (sha256 {presented:?}) was not issued in that generation",
+                        held.owner_generation, held.csr_uid
+                    ))
+                } else if held.claimed_at > created {
+                    Err(format!(
+                        "stale self-renewal: node identity {node:?} was claimed by a new owner at \
+                         unix {} (ownership generation {}, csr uid {:?}) after this request was \
+                         created at unix {created}",
+                        held.claimed_at, held.owner_generation, held.csr_uid
+                    ))
+                } else if migrate {
+                    let mut pinned = held;
+                    pinned.fingerprints_tracked = true;
+                    pinned.legacy_owner_migration_pending = false;
+                    if !pinned.has_fingerprint(presented) {
+                        pinned.cert_fingerprints.push(CertFingerprint {
+                            sha256: presented.to_owned(),
+                            not_after: pinned.expires_at,
+                        });
+                    }
+                    Ok(Some(extend(pinned.clone()).unwrap_or(pinned)))
+                } else {
+                    Ok(extend(held))
+                }
+            }
+            Self::Operator { .. } => {
+                if held.expires_at < now && !held.owned_by(csr_uid, key_hex) {
+                    Ok(Some(NodeClaim {
+                        owner_generation: held.owner_generation.saturating_add(1),
+                        ..self.fresh(node, not_after, now)?
+                    }))
+                } else {
+                    Ok(extend(held))
+                }
+            }
+            // A claim naming ANOTHER node never covers this certificate
+            // (and is never rewritten to name this one): GC keeps the
+            // issued request.
+            Self::Backfill { .. } if held.node != node => Err(format!(
+                "the node-identity claim of {node:?} names another node {:?}; an operator must \
+                 repair or delete it",
+                held.node
+            )),
+            Self::Backfill { .. } => Ok(extend(held)),
+        }
+    }
+}
+
+/// Result of [`extend_claim`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtendOutcome {
+    /// The claim now covers the certificate (or already did), verified
+    /// against the claim's CURRENT owner / ownership period.
+    Covered,
+    /// The certificate must NOT be published: the claim belongs to another
+    /// owner (or ownership period) than the request.
+    Stale(String),
+    /// A transient API error (the caller retries).
+    Transient,
+}
+
+/// Makes the claim of `node` cover a certificate valid until `not_after`
+/// for `issuer`, BEFORE that certificate is published: the claim is read,
+/// its CURRENT owner / ownership period is verified for `issuer` (see
+/// [`ClaimIssuer`]), `record` (the certificate's fingerprint, and for a
+/// fresh issuance its exact PEM + request digest) is recorded in the
+/// current ownership generation, and any change is written with the read's
+/// `resourceVersion` as precondition, so an owner change between the check
+/// and the write is re-verified rather than overwritten. A claim that
+/// already covers `not_after` and records `record` needs no write.
+pub async fn extend_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    issuer: ClaimIssuer<'_>,
+    record: Option<&IssuedRecord>,
+    not_after: i64,
+    now: i64,
+) -> ExtendOutcome {
+    let Some(name) = claim_name(node) else {
+        return ExtendOutcome::Stale(format!(
+            "node name {node:?} is not a claimable DNS subdomain"
+        ));
+    };
+    for _ in 0..8 {
+        let mut cm = match client
+            .get_typed::<Kube<ConfigMap>>(ctx, claim_scope(), &name, &GetOptions::default())
+            .await
+        {
+            Ok(cm) => cm,
+            Err(e) if e.is_not_found() => {
+                let mut fresh = match issuer.fresh(node, not_after, now) {
+                    Ok(fresh) => fresh,
+                    Err(why) => return ExtendOutcome::Stale(why),
+                };
+                if let Some(rec) = record.filter(|_| issuer.records_into(&fresh)) {
+                    fresh.record_for(&issuer, rec, now);
+                }
+                match client
+                    .create_typed(
+                        ctx,
+                        &Kube::new(fresh.to_config_map(&name)),
+                        &CreateOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(_) => return ExtendOutcome::Covered,
+                    Err(e) if e.is_already_exists() => continue,
+                    Err(_) => return ExtendOutcome::Transient,
+                }
+            }
+            Err(_) => return ExtendOutcome::Transient,
+        };
+        let held = NodeClaim::from_config_map(&cm.0);
+        let next = match issuer.next(held.clone(), node, not_after, now) {
+            Err(why) => return ExtendOutcome::Stale(why),
+            Ok(next) => next,
+        };
+        let Some(held) = held else {
+            return ExtendOutcome::Stale(format!(
+                "the node-identity claim of {node:?} is malformed"
+            ));
+        };
+        let mut next = next.unwrap_or_else(|| held.clone());
+        if let Some(rec) = record.filter(|_| issuer.records_into(&next)) {
+            next.record_for(&issuer, rec, now);
+        }
+        if next == held {
+            return ExtendOutcome::Covered;
+        }
+        next.write_into(&mut cm.0);
+        // `update_typed` carries the GET's resourceVersion (precondition).
+        match client
+            .update_typed(ctx, &cm, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return ExtendOutcome::Covered,
+            Err(e) if e.is_conflict() || e.is_not_found() => {}
+            Err(_) => return ExtendOutcome::Transient,
+        }
+    }
+    ExtendOutcome::Transient
+}
+
+/// Why [`pin_installed_certificate`] refused to pin (nothing was written).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinError {
+    /// The input is not an X.509 certificate (PEM or DER), or not a
+    /// kubelet CLIENT leaf (a CA, or no `clientAuth` extended key usage).
+    MalformedCertificate(String),
+    /// The certificate's subject is not `CN=system:node:<node>` in
+    /// `O=system:nodes`.
+    WrongSubject {
+        /// The required subject CN.
+        expected: String,
+        /// The certificate's subject CN (empty when absent).
+        found: String,
+    },
+    /// The certificate is expired (or not yet valid) at `now`.
+    NotValid {
+        /// The certificate's `notBefore` (unix seconds).
+        not_before: i64,
+        /// The certificate's `notAfter` (unix seconds).
+        not_after: i64,
+        /// The instant it was checked at (unix seconds).
+        now: i64,
+    },
+    /// The certificate does not chain to the supplied cluster CA.
+    Untrusted(String),
+    /// The node has no node-identity claim.
+    ClaimNotFound,
+    /// The claim is malformed or names another node.
+    ClaimMalformed(String),
+    /// The claim's `ownerGeneration` is not the expected one (a takeover
+    /// happened since the operator inspected it).
+    StaleOwnerGeneration {
+        /// The generation the operator pinned against.
+        expected: u64,
+        /// The claim's current generation.
+        actual: u64,
+    },
+    /// The claim's `resourceVersion` is not the expected one (it was
+    /// modified since the operator read it), or none was given.
+    Conflict {
+        /// The `resourceVersion` the operator pinned against.
+        expected: String,
+    },
+    /// Any other API error (retry after re-reading the claim).
+    Api(String),
+}
+
+impl core::fmt::Display for PinError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MalformedCertificate(why) => write!(f, "malformed certificate: {why}"),
+            Self::WrongSubject { expected, found } => write!(
+                f,
+                "certificate subject CN {found:?} is not {expected:?} in O={NODES_GROUP}"
+            ),
+            Self::NotValid {
+                not_before,
+                not_after,
+                now,
+            } => write!(
+                f,
+                "certificate is not valid at unix {now} (notBefore {not_before}, notAfter \
+                 {not_after})"
+            ),
+            Self::Untrusted(why) => write!(f, "certificate is not issued by the cluster CA: {why}"),
+            Self::ClaimNotFound => f.write_str("the node has no node-identity claim"),
+            Self::ClaimMalformed(why) => write!(f, "the node-identity claim is malformed: {why}"),
+            Self::StaleOwnerGeneration { expected, actual } => write!(
+                f,
+                "stale ownerGeneration: expected {expected}, the claim is in generation {actual}"
+            ),
+            Self::Conflict { expected } => write!(
+                f,
+                "the node-identity claim changed since resourceVersion {expected:?} was read \
+                 (or none was given); re-read it and retry"
+            ),
+            Self::Api(why) => write!(f, "API error: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for PinError {}
+
+/// Verifies `cert` — the client certificate INSTALLED on node `node` (a
+/// PEM file, e.g. the kubelet client cert + key file, whose first
+/// `CERTIFICATE` block is the leaf and the rest intermediates; or one DER
+/// certificate) — and returns its fingerprint + `notAfter`. Requires
+/// subject `CN=system:node:<node>` in `O=system:nodes`, a non-CA
+/// `clientAuth` leaf, validity at `now`, and — when `cluster_ca_pem` is
+/// given — a verified chain to that CA (exactly the API server's X.509
+/// client authentication).
+pub fn verify_installed_certificate(
+    cert: &[u8],
+    node: &str,
+    cluster_ca_pem: Option<&str>,
+    now: i64,
+) -> Result<CertFingerprint, PinError> {
+    let malformed = |e: &dyn core::fmt::Display| PinError::MalformedCertificate(e.to_string());
+    let ders = match core::str::from_utf8(cert) {
+        Ok(text) if text.contains("-----BEGIN") => {
+            rk_authn::decode_pem_all(text, "CERTIFICATE").map_err(|e| malformed(&e))?
+        }
+        _ => vec![cert.to_vec()],
+    };
+    let Some((leaf, intermediates)) = ders.split_first() else {
+        return Err(malformed(&"no CERTIFICATE block"));
+    };
+    let parsed = rk_authn::parse_certificate(leaf).map_err(|e| malformed(&e))?;
+    if parsed.is_ca() || !parsed.has_eku_extension() || !parsed.has_client_auth_eku() {
+        return Err(malformed(&"not a client-auth leaf certificate"));
+    }
+    let expected = format!("{NODE_CN_PREFIX}{node}");
+    let found = parsed.subject_cn.clone().unwrap_or_default();
+    if found != expected || !parsed.subject_orgs.iter().any(|o| o == NODES_GROUP) {
+        return Err(PinError::WrongSubject { expected, found });
+    }
+    if now < parsed.not_before_unix || now >= parsed.not_after_unix {
+        return Err(PinError::NotValid {
+            not_before: parsed.not_before_unix,
+            not_after: parsed.not_after_unix,
+            now,
+        });
+    }
+    if let Some(ca) = cluster_ca_pem {
+        let bundle =
+            rk_authn::CaBundle::from_pem(ca).map_err(|e| PinError::Untrusted(e.to_string()))?;
+        let inter: Vec<&[u8]> = intermediates.iter().map(Vec::as_slice).collect();
+        rk_authn::X509Authenticator::new(bundle)
+            .authenticate_der(leaf, &inter, &rk_authn::FixedClock::new(now))
+            .map_err(|e| PinError::Untrusted(e.to_string()))?;
+    }
+    Ok(CertFingerprint {
+        sha256: rk_authn::sha256_hex(leaf),
+        not_after: parsed.not_after_unix,
+    })
+}
+
+impl NodeClaim {
+    /// This claim with the verified installed certificate `installed`
+    /// ([`verify_installed_certificate`]) pinned into its CURRENT ownership
+    /// generation, which must be `expected_owner_generation`: fingerprint
+    /// recorded (expired ones pruned at `now`), tracked, legacy owner
+    /// migration ended, `expiresAt` raised to cover the certificate. Owner,
+    /// `claimedAt`, `ownerPublicKey` and generation are kept.
+    pub fn pin_installed(
+        &self,
+        node: &str,
+        installed: &CertFingerprint,
+        expected_owner_generation: u64,
+        now: i64,
+    ) -> Result<Self, PinError> {
+        if self.node != node {
+            return Err(PinError::ClaimMalformed(format!(
+                "the claim of {node:?} names another node {:?}",
+                self.node
+            )));
+        }
+        if self.owner_generation != expected_owner_generation {
+            return Err(PinError::StaleOwnerGeneration {
+                expected: expected_owner_generation,
+                actual: self.owner_generation,
+            });
+        }
+        let mut pinned = self.clone();
+        pinned.record(
+            &IssuedRecord {
+                fingerprint: installed.clone(),
+                issued: None,
+            },
+            now,
+        );
+        pinned.fingerprints_tracked = true;
+        pinned.legacy_owner_migration_pending = false;
+        pinned.expires_at = pinned.expires_at.max(installed.not_after);
+        Ok(pinned)
+    }
+}
+
+/// What [`pin_installed_certificate`] pins, and the compare-and-swap it is
+/// guarded by.
+#[derive(Clone, Copy, Debug)]
+pub struct PinRequest<'a> {
+    /// The node whose claim is pinned.
+    pub node: &'a str,
+    /// The certificate installed on the node (see
+    /// [`verify_installed_certificate`]).
+    pub certificate: &'a [u8],
+    /// The cluster CA PEM to verify the certificate's chain against.
+    pub cluster_ca_pem: Option<&'a str>,
+    /// The claim's `ownerGeneration` as the operator inspected it.
+    pub expected_owner_generation: u64,
+    /// The claim's `metadata.resourceVersion` as the operator read it
+    /// (required: never an unconditional write).
+    pub expected_resource_version: &'a str,
+}
+
+/// Result of a successful [`pin_installed_certificate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinOutcome {
+    /// The claim as persisted.
+    pub claim: NodeClaim,
+    /// The pinned certificate.
+    pub fingerprint: CertFingerprint,
+    /// The claim's new `resourceVersion`.
+    pub resource_version: String,
+}
+
+/// Operator / upgrade path for a legacy node whose key ROTATED (an R4
+/// self-renewal generated a fresh key while the claim kept the bootstrap
+/// `ownerPublicKey`, and the renewal CSR was since garbage-collected): the
+/// automatic legacy migration rightly refuses its certificate (key
+/// mismatch), so an operator pins the certificate installed on the node
+/// into its claim ([`NodeClaim::pin_installed`]) after verifying it
+/// ([`verify_installed_certificate`]). The write is a compare-and-swap on
+/// BOTH `expected_owner_generation` and `expected_resource_version` (sent
+/// as the update's `resourceVersion` precondition): a takeover or any other
+/// modification since the operator read the claim fails with
+/// [`PinError::StaleOwnerGeneration`] / [`PinError::Conflict`] instead of
+/// being overwritten. Afterwards the node renews as itself.
+pub async fn pin_installed_certificate<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    req: &PinRequest<'_>,
+    now: i64,
+) -> Result<PinOutcome, PinError> {
+    let fingerprint =
+        verify_installed_certificate(req.certificate, req.node, req.cluster_ca_pem, now)?;
+    if req.expected_resource_version.is_empty() {
+        return Err(PinError::Conflict {
+            expected: String::new(),
+        });
+    }
+    let Some(name) = claim_name(req.node) else {
+        return Err(PinError::ClaimNotFound);
+    };
+    let mut cm = match client
+        .get_typed::<Kube<ConfigMap>>(ctx, claim_scope(), &name, &GetOptions::default())
+        .await
+    {
+        Ok(cm) => cm,
+        Err(e) if e.is_not_found() => return Err(PinError::ClaimNotFound),
+        Err(e) => return Err(PinError::Api(e.to_string())),
+    };
+    let Some(held) = NodeClaim::from_config_map(&cm.0) else {
+        return Err(PinError::ClaimMalformed(
+            "an operator must repair or delete it".to_owned(),
+        ));
+    };
+    // The generation is checked against THIS snapshot, so it must be the
+    // exact revision the operator inspected; the write then keeps the
+    // fetched resourceVersion as its precondition.
+    if cm.0.metadata.resource_version != req.expected_resource_version {
+        return Err(PinError::Conflict {
+            expected: req.expected_resource_version.to_owned(),
+        });
+    }
+    let pinned = held.pin_installed(req.node, &fingerprint, req.expected_owner_generation, now)?;
+    pinned.write_into(&mut cm.0);
+    match client
+        .update_typed(ctx, &cm, &UpdateOptions::default())
+        .await
+    {
+        Ok(updated) => Ok(PinOutcome {
+            claim: pinned,
+            fingerprint,
+            resource_version: updated.0.metadata.resource_version,
+        }),
+        Err(e) if e.is_conflict() => Err(PinError::Conflict {
+            expected: req.expected_resource_version.to_owned(),
+        }),
+        Err(e) if e.is_not_found() => Err(PinError::ClaimNotFound),
+        Err(e) => Err(PinError::Api(e.to_string())),
+    }
+}
+
+/// The node name (`system:node:<name>` subject) and `notAfter` (unix
+/// seconds) of an issued kubelet client certificate PEM (its first block).
+#[must_use]
+pub fn issued_node_identity(pem: &[u8]) -> Option<(String, i64)> {
+    let text = core::str::from_utf8(pem).ok()?;
+    let ders = rk_authn::decode_pem_all(text, "CERTIFICATE").ok()?;
+    let cert = rk_authn::parse_certificate(ders.first()?).ok()?;
+    let node = cert.subject_cn.as_deref()?.strip_prefix(NODE_CN_PREFIX)?;
+    (!node.is_empty()).then(|| (node.to_owned(), cert.not_after_unix))
+}
+
+/// Ensures an ALREADY issued kubelet client certificate of `csr` is
+/// covered by a durable, WELL-FORMED claim while it may still be valid
+/// (`now < notAfter + CLAIM_SLACK`, see [`ClaimIssuer::Backfill`]): R2
+/// requests issued before every issuance was claimed get their claim
+/// backfilled before CSR garbage collection may delete them.
+/// [`ExtendOutcome::Covered`] when covered (or nothing to cover);
+/// [`ExtendOutcome::Stale`] when no well-formed claim covers it (e.g. a
+/// malformed claim `ConfigMap`, which is never treated as covering);
+/// [`ExtendOutcome::Transient`] on a transient API error.
+pub async fn backfill_issued_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    csr: &CertificateSigningRequest,
+    now: i64,
+) -> ExtendOutcome {
+    if csr.spec.signer_name != SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
+        return ExtendOutcome::Covered;
+    }
+    let Some(pem) = csr.status.certificate.as_deref().filter(|c| !c.is_empty()) else {
+        return ExtendOutcome::Covered;
+    };
+    let Some((node, not_after)) = issued_node_identity(pem) else {
+        return ExtendOutcome::Covered;
+    };
+    let slack = i64::try_from(CLAIM_SLACK.as_secs()).unwrap_or(i64::MAX);
+    if now >= not_after.saturating_add(slack) || claim_name(&node).is_none() {
+        return ExtendOutcome::Covered;
+    }
+    let key_hex = request_public_key_hex(csr);
+    let issuer = ClaimIssuer::Backfill {
+        csr_uid: &csr.metadata.uid,
+        key_hex: &key_hex,
+        created: csr.metadata.creation_timestamp.unix_seconds(),
+    };
+    let record = core::str::from_utf8(pem)
+        .ok()
+        .and_then(IssuedRecord::backfill);
+    extend_claim(client, ctx, &node, issuer, record.as_ref(), not_after, now).await
+}
+
+/// The `DeleteOptions` of a GC delete of `csr`: `uid` + `resourceVersion`
+/// preconditions taken from the inspected snapshot (`None` when the
+/// snapshot lacks either, which is never deleted).
+#[must_use]
+pub fn gc_delete_options(csr: &CertificateSigningRequest) -> Option<DeleteOptions> {
+    let (uid, rv) = (&csr.metadata.uid, &csr.metadata.resource_version);
+    (!uid.is_empty() && !rv.is_empty()).then(|| DeleteOptions {
+        preconditions: Some(Box::new(Preconditions {
+            uid: Some(uid.clone()),
+            resource_version: Some(rv.clone()),
+        })),
+        ..DeleteOptions::default()
+    })
+}
+
+/// CSR garbage collection of one request ([`gc_due`] at unix `now`): an
+/// issued kubelet client request is deleted only AFTER a well-formed
+/// claim covering its certificate is confirmed persisted
+/// ([`backfill_issued_claim`] is [`ExtendOutcome::Covered`]), so deleting
+/// it never makes a still-valid identity claimable. The delete carries the
+/// inspected snapshot's `uid` + `resourceVersion` as preconditions
+/// ([`gc_delete_options`]): a request modified or re-created since is left
+/// alone (`409 Conflict`) and re-evaluated on the next sweep. `true` when
+/// deleted.
+pub async fn collect_csr_at<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &CsrControllerConfig,
+    csr: &CertificateSigningRequest,
+    now: i64,
+) -> bool {
+    if !gc_due(csr, now, cfg) {
+        return false;
+    }
+    let Some(opts) = gc_delete_options(csr) else {
+        return false;
+    };
+    if backfill_issued_claim(client, ctx, csr, now).await != ExtendOutcome::Covered {
+        return false;
+    }
+    // A conflict (or any error) skips the delete: re-evaluated next sweep.
+    client
+        .delete_typed::<CsrObj>(ctx, NamespaceScope::Cluster, &csr.metadata.name, &opts)
+        .await
+        .is_ok()
+}
+
+/// The auto-approval verdict for `csr` ignoring node-identity claims:
+/// `Some((reason, message))` to approve, `None` to leave it pending.
+#[must_use]
+pub fn approval_decision(
+    csr: &CertificateSigningRequest,
+    cfg: &CsrControllerConfig,
+) -> Option<(&'static str, &'static str)> {
+    approval_path(csr, cfg).map(|(path, _)| match path {
+        ApprovalPath::SelfNode => (
+            "AutoApproved",
+            "Auto approving self kubelet client certificate after SubjectAccessReview.",
+        ),
+        ApprovalPath::Bootstrap => (
+            "AutoApproved",
+            "Auto approving kubelet client certificate after SubjectAccessReview.",
+        ),
+    })
+}
+
+/// `true` when `other` (a CSR other than `name`) carries an issued kubelet
+/// client certificate for `system:node:<node>`.
+fn issued_for_node(other: &CertificateSigningRequest, name: &str, node: &str) -> bool {
+    other.metadata.name != name
+        && other.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+        && other
+            .status
+            .certificate
+            .as_ref()
+            .is_some_and(|c| !c.is_empty())
+        && other
+            .spec
+            .request
+            .as_deref()
+            .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+            .and_then(|p| p.subject_cn)
+            .is_some_and(|cn| cn.strip_prefix(NODE_CN_PREFIX) == Some(node))
+}
+
+/// `Some(true)` when the identity `system:node:<node>` is already held: a
+/// `Node` named `node` exists, or another CSR (not `name`) was already
+/// issued a kubelet client certificate for it. `None` when the Node or CSR
+/// read fails for any reason other than "not found" (the caller retries).
+pub async fn node_identity_claimed<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    name: &str,
+) -> Option<bool> {
+    match client
+        .get_typed::<Kube<Node>>(ctx, NamespaceScope::Cluster, node, &GetOptions::default())
+        .await
+    {
+        Ok(_) => return Some(true),
+        Err(e) if e.is_not_found() => {}
+        Err(_) => return None,
+    }
+    let csrs = client
+        .list_typed::<CsrObj>(ctx, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .ok()?;
+    Some(csrs.items.iter().any(|c| issued_for_node(&c.0, name, node)))
+}
+
+/// Validates and signs an approved `csr`: the issued certificate, a
+/// reason the request is invalid for its signer (the caller records a
+/// `Failed` condition), or [`SignOutcome::NotOurs`] for foreign signers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignOutcome {
+    /// PEM certificate to store in `status.certificate`.
+    Issued {
+        /// PEM certificate.
+        pem: String,
+        /// Certificate `notAfter` (unix seconds).
+        not_after_unix: i64,
+    },
+    /// The approved request is invalid for its signer.
+    Failed(String),
+    /// Not a signer this controller serves.
+    NotOurs,
+}
+
+/// The lifetime a certificate issued for `csr` gets:
+/// `min(spec.expirationSeconds, max)` clamped to at least [`MIN_DURATION`].
+#[must_use]
+pub fn issued_validity(csr: &CertificateSigningRequest, cfg: &CsrControllerConfig) -> Duration {
+    let requested = csr
+        .spec
+        .expiration_seconds
+        .and_then(|s| u64::try_from(s).ok())
+        .map_or(cfg.max_duration, Duration::from_secs);
+    requested.clamp(MIN_DURATION, cfg.max_duration.max(MIN_DURATION))
+}
+
+/// Signs `csr` with `ca` (see the module docs).
+#[must_use]
+pub fn sign_request(
+    ca: &ClusterCa,
+    csr: &CertificateSigningRequest,
+    cfg: &CsrControllerConfig,
+) -> SignOutcome {
+    let signer = csr.spec.signer_name.as_str();
+    if signer != SIGNER_KUBE_APISERVER_CLIENT_KUBELET && signer != SIGNER_KUBELET_SERVING {
+        return SignOutcome::NotOurs;
+    }
+    let Some(request) = csr.spec.request.as_deref() else {
+        return SignOutcome::Failed("spec.request is empty".to_owned());
+    };
+    let parsed = match rk_authn::parse_csr_pem(request) {
+        Ok(p) => p,
+        Err(e) => return SignOutcome::Failed(format!("invalid certificate request: {e}")),
+    };
+    let validity = issued_validity(csr, cfg);
+    let spec = if signer == SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
+        match rk_authn::validate_kubelet_client_csr(&parsed, &csr.spec.usages) {
+            Ok(node) => LeafCertSpec::client(
+                format!("{NODE_CN_PREFIX}{node}"),
+                vec![NODES_GROUP.to_owned()],
+            ),
+            Err(e) => return SignOutcome::Failed(e),
+        }
+    } else {
+        match rk_authn::validate_kubelet_serving_csr(&parsed, &csr.spec.usages) {
+            Ok(node) => {
+                let mut spec = LeafCertSpec::server(
+                    format!("{NODE_CN_PREFIX}{node}"),
+                    parsed.dns_names.clone(),
+                    parsed.ip_addresses.clone(),
+                );
+                spec.organizations = vec![NODES_GROUP.to_owned()];
+                spec.with_usages(LeafKeyUsage::ServerAuth)
+            }
+            Err(e) => return SignOutcome::Failed(e),
+        }
+    }
+    .with_validity_secs(validity.as_secs());
+    match ca.sign_public_key(&spec, &parsed.public_key, &SystemClock) {
+        Ok(issued) => SignOutcome::Issued {
+            pem: issued.cert_pem,
+            not_after_unix: issued.not_after_unix,
+        },
+        Err(e) => SignOutcome::Failed(format!("signing failed: {e}")),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn condition(type_: &str, reason: &str, message: &str) -> CertificateSigningRequestCondition {
+    let now = Time::from_unix_seconds(unix_now());
+    CertificateSigningRequestCondition {
+        type_: type_.to_owned(),
+        status: "True".to_owned(),
+        reason: reason.to_owned(),
+        message: message.to_owned(),
+        last_update_time: now,
+        last_transition_time: now,
+    }
+}
+
+/// The controller's request identity.
+#[must_use]
+pub fn csr_controller_identity() -> Identity {
+    let mut id = Identity::new(CSR_CONTROLLER_USER);
+    id.groups = vec!["system:authenticated".to_owned()];
+    id
+}
+
+/// Bootstrap verdict for `node`: `Ok(())` when the requesting CSR holds
+/// (or just acquired) the node-identity claim, `Err(message)` to deny /
+/// fail it. `None` on a transient API error (the caller retries).
+async fn bootstrap_identity_verdict<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &CsrControllerConfig,
+    csr: &CertificateSigningRequest,
+    node: &str,
+    now: i64,
+) -> Option<Result<(), String>> {
+    if cfg.reserved_node_names.iter().any(|r| r == node) {
+        return Some(Err(format!(
+            "node name {node:?} is reserved (the control plane's own node) and can never \
+             be claimed with a bootstrap token"
+        )));
+    }
+    if claim_name(node).is_none() {
+        return Some(Err(format!(
+            "node name {node:?} is not a claimable DNS subdomain"
+        )));
+    }
+    if node_identity_claimed(client, ctx, node, &csr.metadata.name).await? {
+        return Some(Err(
+            "a bootstrap token may not request the identity of an existing node; \
+             the node must renew with its own client certificate"
+                .to_owned(),
+        ));
+    }
+    let validity =
+        i64::try_from((issued_validity(csr, cfg) + CLAIM_SLACK).as_secs()).unwrap_or(i64::MAX);
+    let expires_at = now.saturating_add(validity);
+    let key_hex = request_public_key_hex(csr);
+    match acquire_claim_with_key(
+        client,
+        ctx,
+        node,
+        &csr.metadata.uid,
+        &key_hex,
+        expires_at,
+        now,
+    )
+    .await?
+    {
+        ClaimOutcome::Ours => Some(Ok(())),
+        ClaimOutcome::Theirs(c) => Some(Err(format!(
+            "node identity {node:?} is claimed by another request (csr uid {:?}) until \
+             unix {}",
+            c.csr_uid, c.expires_at
+        ))),
+    }
+}
+
+/// Self-renewal (`selfnodeclient`) verdict for `node`: `Err(message)`
+/// unless the client certificate that authenticated `csr`'s creation
+/// (server-stamped [`presented_cert_sha256`]) was issued in the claim's
+/// CURRENT ownership generation (and that generation began no later than
+/// the request), so a renewal by an earlier owner — however late it was
+/// created — is never approved / issued. No claim, or a malformed one,
+/// fails closed. A LEGACY claim ([`NodeClaim::is_legacy`]) is migrated
+/// first: the presented fingerprint is pinned into its current generation
+/// with the read's `resourceVersion` as precondition (a conflict is
+/// transient and re-evaluated). `None` on a transient API error.
+async fn self_renewal_verdict<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    csr: &CertificateSigningRequest,
+    node: &str,
+    now: i64,
+) -> Option<Result<(), String>> {
+    let Some(name) = claim_name(node) else {
+        return Some(Err(format!(
+            "node name {node:?} is not a claimable DNS subdomain"
+        )));
+    };
+    let mut cm = match client
+        .get_typed::<Kube<ConfigMap>>(ctx, claim_scope(), &name, &GetOptions::default())
+        .await
+    {
+        Ok(cm) => cm,
+        Err(e) if e.is_not_found() => {
+            return Some(Err(format!(
+                "self-renewal for {node:?} has no node-identity claim recording the certificate \
+                 that authenticated it"
+            )));
+        }
+        Err(_) => return None,
+    };
+    let key_hex = request_public_key_hex(csr);
+    let issuer = ClaimIssuer::SelfRenewal {
+        csr_uid: &csr.metadata.uid,
+        key_hex: &key_hex,
+        created: csr.metadata.creation_timestamp.unix_seconds(),
+        presented: presented_cert_sha256(csr).unwrap_or_default(),
+        presented_key: presented_cert_pubkey_sha256(csr).unwrap_or_default(),
+    };
+    // `not_after = i64::MIN`: only the owner / epoch check matters here; a
+    // returned claim is a legacy migration to persist.
+    match issuer.next(NodeClaim::from_config_map(&cm.0), node, i64::MIN, now) {
+        Err(why) => Some(Err(why)),
+        Ok(None) => Some(Ok(())),
+        Ok(Some(pinned)) => {
+            pinned.write_into(&mut cm.0);
+            // `update_typed` carries the GET's resourceVersion (precondition).
+            client
+                .update_typed(ctx, &cm, &UpdateOptions::default())
+                .await
+                .ok()
+                .map(|_| Ok(()))
+        }
+    }
+}
+
+/// The node-identity verdict of an auto-approvable request on `path`
+/// ([`bootstrap_identity_verdict`] / [`self_renewal_verdict`]).
+async fn identity_verdict<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &CsrControllerConfig,
+    csr: &CertificateSigningRequest,
+    path: ApprovalPath,
+    node: &str,
+    now: i64,
+) -> Option<Result<(), String>> {
+    match path {
+        ApprovalPath::Bootstrap => {
+            bootstrap_identity_verdict(client, ctx, cfg, csr, node, now).await
+        }
+        ApprovalPath::SelfNode => self_renewal_verdict(client, ctx, csr, node, now).await,
+    }
+}
+
+/// Covers the freshly signed kubelet client certificate `pem` of `csr`
+/// with the claim of the node its subject names ([`extend_claim`], owner
+/// verified for the requester class) and records it there (fingerprint in
+/// the current ownership generation, exact PEM + request digest) BEFORE it
+/// is published: `Some(None)` when covered (or not a kubelet client
+/// certificate), `Some(Some(why))` when the certificate must not be
+/// published, `None` on a transient API error.
+async fn claim_for_issuance<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    csr: &CertificateSigningRequest,
+    requester: Option<&(ApprovalPath, String)>,
+    pem: &str,
+    now: i64,
+) -> Option<Option<String>> {
+    if csr.spec.signer_name != SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
+        return Some(None);
+    }
+    let Some((node, not_after)) = issued_node_identity(pem.as_bytes()) else {
+        return Some(Some(
+            "issued certificate has no system:node subject".to_owned(),
+        ));
+    };
+    let Some(record) = IssuedRecord::issuance(csr, pem) else {
+        return Some(Some(
+            "issued certificate or request is unparseable".to_owned(),
+        ));
+    };
+    let key_hex = request_public_key_hex(csr);
+    let (csr_uid, created) = (
+        csr.metadata.uid.as_str(),
+        csr.metadata.creation_timestamp.unix_seconds(),
+    );
+    let issuer = match requester {
+        Some((ApprovalPath::Bootstrap, _)) => ClaimIssuer::Bootstrap {
+            csr_uid,
+            key_hex: &key_hex,
+        },
+        Some((ApprovalPath::SelfNode, _)) => ClaimIssuer::SelfRenewal {
+            csr_uid,
+            key_hex: &key_hex,
+            created,
+            presented: presented_cert_sha256(csr).unwrap_or_default(),
+            presented_key: presented_cert_pubkey_sha256(csr).unwrap_or_default(),
+        },
+        None => ClaimIssuer::Operator {
+            csr_uid,
+            key_hex: &key_hex,
+        },
+    };
+    match extend_claim(client, ctx, &node, issuer, Some(&record), not_after, now).await {
+        ExtendOutcome::Covered => Some(None),
+        ExtendOutcome::Stale(why) => Some(Some(why)),
+        ExtendOutcome::Transient => None,
+    }
+}
+
+/// The certificate ALREADY issued for `csr`'s exact PKCS#10 request, when
+/// the current claim of `node` holds a recovery record for that request's
+/// digest ([`CLAIM_KEY_ISSUED_RECOVERIES`], any of them — a later
+/// operator-approved issuance for the node never displaces it) and it is
+/// still valid at `now`: an
+/// agent that crashed after its (renewal or bootstrap) request was issued,
+/// whose request was then garbage-collected and whose old certificate
+/// expired, re-creates the exact pending request with its bootstrap
+/// credentials and gets back that EXACT certificate (never a fresh one,
+/// never a longer validity; the certificate is useless without the
+/// request's private key). `Some(None)`: nothing to recover; `None`: a
+/// transient API error.
+pub async fn recoverable_certificate<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    csr: &CertificateSigningRequest,
+    node: &str,
+    now: i64,
+) -> Option<Option<String>> {
+    let Some(name) = claim_name(node) else {
+        return Some(None);
+    };
+    let cm = match client
+        .get_typed::<Kube<ConfigMap>>(ctx, claim_scope(), &name, &GetOptions::default())
+        .await
+    {
+        Ok(cm) => cm,
+        Err(e) if e.is_not_found() => return Some(None),
+        Err(_) => return None,
+    };
+    let Some(claim) = NodeClaim::from_config_map(&cm.0) else {
+        return Some(None);
+    };
+    let Some(request) = request_sha256(csr) else {
+        return Some(None);
+    };
+    let Some(entry) = claim.issued_recoveries.get(&request) else {
+        return Some(None);
+    };
+    if claim.node != node {
+        return Some(None);
+    }
+    let pem = entry.cert_pem.as_str();
+    let still_valid = (|| {
+        let der = rk_authn::decode_pem_all(pem, "CERTIFICATE").ok()?;
+        let der = der.first()?;
+        let cert = rk_authn::parse_certificate(der).ok()?;
+        let parsed = rk_authn::parse_csr_pem(csr.spec.request.as_deref()?).ok()?;
+        let subject_ok = cert.subject_cn.as_deref()?.strip_prefix(NODE_CN_PREFIX) == Some(node);
+        Some(
+            subject_ok
+                && cert.subject_public_key == parsed.public_key
+                && now < cert.not_after_unix
+                && entry.not_after == cert.not_after_unix
+                && claim.expires_at >= cert.not_after_unix
+                && claim.has_fingerprint(&rk_authn::sha256_hex(der)),
+        )
+    })()
+    .unwrap_or(false);
+    Some(still_valid.then(|| pem.to_owned()))
+}
+
+/// Outcome of one [`reconcile_csr_at`] step.
+enum Step {
+    /// Return this result.
+    Return(bool),
+    /// Conflict: re-read the request and retry.
+    Retry,
+    /// Continue with approval / signing.
+    Proceed,
+}
+
+/// A bootstrap request (pending or approved), or an already-approved
+/// self-renewal, for the EXACT request whose certificate was already
+/// issued (recorded on the current claim, [`recoverable_certificate`])
+/// gets that certificate back — approved (if not yet) and published —
+/// even when the `Node` exists or the self-renewal's authenticating
+/// certificate has since expired and been pruned from the claim.
+async fn recover_step<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &CsrControllerConfig,
+    target: &ObjectRef,
+    csr: &mut CsrObj,
+    requester: Option<&(ApprovalPath, String)>,
+    now: i64,
+) -> Step {
+    let approved = is_approved(&csr.0);
+    let candidate = if approved {
+        requester.cloned()
+    } else {
+        approval_path(&csr.0, cfg)
+    };
+    let node = match candidate {
+        Some((ApprovalPath::Bootstrap, node)) if !cfg.reserved_node_names.contains(&node) => node,
+        Some((ApprovalPath::SelfNode, node)) if approved => node,
+        _ => return Step::Proceed,
+    };
+    let Some(recovered) = recoverable_certificate(client, ctx, &csr.0, &node, now).await else {
+        return Step::Return(false);
+    };
+    let Some(pem) = recovered else {
+        return Step::Proceed;
+    };
+    if !approved {
+        csr.0.status.conditions.push(condition(
+            "Approved",
+            REASON_RECOVERED,
+            "Auto approving kubelet client certificate: re-publishing the still-valid \
+             certificate already issued for this exact request.",
+        ));
+        match client
+            .update_subresource_typed(
+                ctx,
+                target,
+                &Subresource::Custom("approval".to_owned()),
+                &*csr,
+                &UpdateOptions::default(),
+            )
+            .await
+        {
+            Ok(updated) => *csr = updated,
+            Err(e) if e.is_conflict() => return Step::Retry,
+            Err(_) => return Step::Return(false),
+        }
+    }
+    csr.0.status.certificate = Some(pem.into_bytes());
+    match client
+        .update_status(ctx, &*csr, &UpdateOptions::default())
+        .await
+    {
+        Ok(_) => Step::Return(true),
+        Err(e) if e.is_conflict() => Step::Retry,
+        Err(_) => Step::Return(false),
+    }
+}
+
+/// One reconcile pass over `name`: approve (if policy allows), then sign.
+/// Returns `false` on a transient API error (the caller retries on the
+/// next event / resync).
+pub async fn reconcile_csr<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ca: &ClusterCa,
+    cfg: &CsrControllerConfig,
+    name: &str,
+) -> bool {
+    reconcile_csr_at(client, ctx, ca, cfg, name, unix_now()).await
+}
+
+/// [`reconcile_csr`] with an explicit unix `now` for claim expiry.
+pub async fn reconcile_csr_at<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ca: &ClusterCa,
+    cfg: &CsrControllerConfig,
+    name: &str,
+    now: i64,
+) -> bool {
+    for _ in 0..5 {
+        let mut csr = match client
+            .get_typed::<CsrObj>(ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+            .await
+        {
+            Ok(c) => c,
+            Err(e) if e.is_not_found() => return true,
+            Err(_) => return false,
+        };
+        if is_finished(&csr.0) {
+            // An issued kubelet client certificate (also one issued before
+            // every issuance was claimed) keeps a durable claim while valid
+            // (a claim that cannot cover it is retried by GC, not here).
+            return backfill_issued_claim(client, ctx, &csr.0, now).await
+                != ExtendOutcome::Transient;
+        }
+        let target = ObjectRef::new(
+            <CsrObj as rk_client_api::ResourceObject>::gvr(),
+            NamespaceScope::Cluster,
+            name,
+        );
+        let requester = requester_path(&csr.0);
+        match recover_step(client, ctx, cfg, &target, &mut csr, requester.as_ref(), now).await {
+            Step::Return(done) => return done,
+            Step::Retry => continue,
+            Step::Proceed => {}
+        }
+        if !is_approved(&csr.0) {
+            let Some((path, node)) = approval_path(&csr.0, cfg) else {
+                return true;
+            };
+            // The claim is durably created BEFORE the approval is written.
+            let Some(verdict) = identity_verdict(client, ctx, cfg, &csr.0, path, &node, now).await
+            else {
+                return false;
+            };
+            let denied = verdict.is_err();
+            csr.0.status.conditions.push(match verdict {
+                Err(message) => condition("Denied", REASON_NODE_IDENTITY_CLAIMED, &message),
+                Ok(()) => {
+                    let (reason, message) = approval_decision(&csr.0, cfg).unwrap_or((
+                        "AutoApproved",
+                        "Auto approving kubelet client certificate after SubjectAccessReview.",
+                    ));
+                    condition("Approved", reason, message)
+                }
+            });
+            match client
+                .update_subresource_typed(
+                    ctx,
+                    &target,
+                    &Subresource::Custom("approval".to_owned()),
+                    &csr,
+                    &UpdateOptions::default(),
+                )
+                .await
+            {
+                Ok(updated) => csr = updated,
+                Err(e) if e.is_conflict() => continue,
+                Err(_) => return false,
+            }
+            if denied {
+                return true;
+            }
+        } else if let Some((path, node)) = &requester {
+            // An approved bootstrap request (e.g. a retry after interrupted
+            // issuance) must STILL hold its claim before it is signed; an
+            // approved self-renewal must still belong to the CURRENT
+            // ownership period.
+            match identity_verdict(client, ctx, cfg, &csr.0, *path, node, now).await {
+                Some(Ok(())) => {}
+                Some(Err(why)) => {
+                    csr.0.status.conditions.push(condition(
+                        "Failed",
+                        REASON_NODE_IDENTITY_CLAIMED,
+                        &why,
+                    ));
+                    match client
+                        .update_status(ctx, &csr, &UpdateOptions::default())
+                        .await
+                    {
+                        Ok(_) => return true,
+                        Err(e) if e.is_conflict() => continue,
+                        Err(_) => return false,
+                    }
+                }
+                None => return false,
+            }
+        }
+        match sign_request(ca, &csr.0, cfg) {
+            SignOutcome::NotOurs => return true,
+            SignOutcome::Issued { pem, .. } => {
+                // EVERY kubelet client certificate (bootstrap, self-renewal
+                // or operator-approved) is covered by the claim of the node
+                // named in the ISSUED certificate for its full validity,
+                // verified against the claim's CURRENT owner, BEFORE the
+                // certificate becomes visible (independent of CSR GC).
+                let Some(stale) =
+                    claim_for_issuance(client, ctx, &csr.0, requester.as_ref(), &pem, now).await
+                else {
+                    return false;
+                };
+                match stale {
+                    Some(why) => csr.0.status.conditions.push(condition(
+                        "Failed",
+                        REASON_NODE_IDENTITY_CLAIMED,
+                        &why,
+                    )),
+                    None => csr.0.status.certificate = Some(pem.into_bytes()),
+                }
+            }
+            SignOutcome::Failed(why) => {
+                csr.0
+                    .status
+                    .conditions
+                    .push(condition("Failed", "SignerValidationFailure", &why));
+            }
+        }
+        match client
+            .update_status(ctx, &csr, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return true,
+            Err(e) if e.is_conflict() => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Runs the approver + signer over a CSR informer until `shutdown`.
+/// `ready_tx` is signalled once the informer cache has synced.
+pub async fn run_csr_controller<C>(
+    client: C,
+    ca: Arc<ClusterCa>,
+    cfg: CsrControllerConfig,
+    ready_tx: Option<tokio::sync::oneshot::Sender<bool>>,
+    mut shutdown: ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let ctx = RequestContext::new(csr_controller_identity());
+    let factory = SharedInformerFactory::with_default_config(
+        client.clone(),
+        InformerConfig::new().with_request_context(ctx.clone()),
+    );
+    let sub = SubscriptionConfig::new(256)
+        .with_overflow_policy(OverflowPolicy::Wait)
+        .with_initial_snapshot(true);
+    let started = factory.informer::<CsrObj>().ok().and_then(|inf| {
+        let s = inf.subscribe(sub).ok()?;
+        factory.start().ok().map(|h| (inf, s, h))
+    });
+    let Some((informer, mut events, handle)) = started else {
+        if let Some(tx) = ready_tx {
+            let _sent = tx.send(false);
+        }
+        return;
+    };
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => false,
+        res = handle.wait_for_cache_sync() => res.is_ok(),
+    };
+    if let Some(tx) = ready_tx {
+        let _sent = tx.send(synced);
+    }
+    if !synced {
+        handle.shutdown_and_join().await;
+        return;
+    }
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
+    let mut gc = tokio::time::interval(cfg.gc_interval.max(Duration::from_millis(10)));
+    let mut pending: Vec<String> = Vec::new();
+    loop {
+        let name = tokio::select! {
+            () = shutdown.cancelled() => break,
+            _ = gc.tick() => {
+                let now = unix_now();
+                for c in informer.lister().snapshot().list_all() {
+                    // An issued kubelet client request is deleted only once
+                    // its claim is confirmed persisted (retried next sweep).
+                    let _gone = collect_csr_at(&client, &ctx, &cfg, &c.0, now).await;
+                }
+                None
+            }
+            ev = events.recv() => match ev {
+                Some(InformerEvent::Added(c) | InformerEvent::Resync(c)) => Some(c.0.metadata.name.clone()),
+                Some(InformerEvent::Modified { new, .. }) => Some(new.0.metadata.name.clone()),
+                Some(InformerEvent::Deleted(_)) => None,
+                None => break,
+            },
+            _ = retry.tick() => {
+                let names = core::mem::take(&mut pending);
+                for n in names {
+                    if !reconcile_csr(&client, &ctx, &ca, &cfg, &n).await {
+                        pending.push(n);
+                    }
+                }
+                None
+            }
+        };
+        if let Some(name) = name {
+            if !reconcile_csr(&client, &ctx, &ca, &cfg, &name).await && !pending.contains(&name) {
+                pending.push(name);
+            }
+        }
+    }
+    handle.shutdown_and_join().await;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rk_api_certificates::CertificateSigningRequestSpec;
+    use rk_authn::{CaBootstrapConfig, csr::usages};
+
+    use super::*;
+
+    fn csr(cn_node: &str, user: &str, groups: &[&str], signer: &str) -> CertificateSigningRequest {
+        let g = rk_authn::generate_node_client_csr(cn_node).unwrap();
+        CertificateSigningRequest {
+            spec: CertificateSigningRequestSpec {
+                request: Some(g.csr_pem.into_bytes()),
+                signer_name: signer.to_owned(),
+                usages: vec![
+                    usages::DIGITAL_SIGNATURE.to_owned(),
+                    usages::CLIENT_AUTH.to_owned(),
+                ],
+                username: user.to_owned(),
+                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+                expiration_seconds: Some(3600),
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        }
+    }
+
+    #[test]
+    fn approval_policy() {
+        let cfg = CsrControllerConfig::default();
+        let client = SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+        // Self rotation.
+        let c = csr("a", "system:node:a", &[NODES_GROUP], client);
+        assert!(approval_decision(&c, &cfg).is_some());
+        // Bootstrap token.
+        let c = csr(
+            "a",
+            "system:bootstrap:abcdef",
+            &[GROUP_BOOTSTRAPPERS],
+            client,
+        );
+        assert!(approval_decision(&c, &cfg).is_some());
+        let no_bootstrap = CsrControllerConfig {
+            approve_bootstrap: false,
+            ..cfg.clone()
+        };
+        assert!(approval_decision(&c, &no_bootstrap).is_none());
+        // Node B asking for node A's identity: never approved.
+        let c = csr("a", "system:node:b", &[NODES_GROUP], client);
+        assert!(approval_decision(&c, &cfg).is_none());
+        // Arbitrary user.
+        let c = csr("a", "alice", &["devs"], client);
+        assert!(approval_decision(&c, &cfg).is_none());
+        // Serving and foreign signers are not auto-approved.
+        let c = csr("a", "system:node:a", &[NODES_GROUP], SIGNER_KUBELET_SERVING);
+        assert!(approval_decision(&c, &cfg).is_none());
+    }
+
+    #[test]
+    fn approval_paths_and_gc_deadlines() {
+        let cfg = CsrControllerConfig::default();
+        let client = SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+        let c = csr("a", "system:node:a", &[NODES_GROUP], client);
+        assert_eq!(
+            approval_path(&c, &cfg),
+            Some((ApprovalPath::SelfNode, "a".to_owned()))
+        );
+        let mut b = csr(
+            "a",
+            "system:bootstrap:abcdef",
+            &[GROUP_BOOTSTRAPPERS],
+            client,
+        );
+        assert_eq!(
+            approval_path(&b, &cfg),
+            Some((ApprovalPath::Bootstrap, "a".to_owned()))
+        );
+        // An issued CSR for node `a` claims the identity for any OTHER CSR.
+        let mut issued = c.clone();
+        issued.metadata.name = "first".to_owned();
+        issued.status.certificate = Some(b"pem".to_vec());
+        b.metadata.name = "second".to_owned();
+        assert!(issued_for_node(&issued, "second", "a"));
+        assert!(!issued_for_node(&issued, "first", "a"));
+        assert!(!issued_for_node(&issued, "second", "b"));
+        // GC: pending 24h, completed 1h after creation.
+        b.metadata.creation_timestamp = Time::from_unix_seconds(1_000);
+        assert!(!gc_due(&b, 1_000 + 3_600, &cfg));
+        assert!(gc_due(&b, 1_000 + 24 * 3_600, &cfg));
+        issued.metadata.creation_timestamp = Time::from_unix_seconds(1_000);
+        assert!(!gc_due(&issued, 1_000 + 3_599, &cfg));
+        assert!(gc_due(&issued, 1_000 + 3_600, &cfg));
+    }
+
+    fn claim(uid: &str, expires_at: i64, claimed_at: i64, generation: u64) -> NodeClaim {
+        NodeClaim {
+            node: "n".to_owned(),
+            csr_uid: uid.to_owned(),
+            expires_at,
+            claimed_at,
+            owner_generation: generation,
+            owner_public_key: format!("key-{uid}"),
+            cert_fingerprints: vec![CertFingerprint {
+                sha256: FP_CURRENT.to_owned(),
+                not_after: expires_at,
+            }],
+            fingerprints_tracked: true,
+            legacy_owner_migration_pending: false,
+            issued_recoveries: BTreeMap::new(),
+        }
+    }
+
+    /// A fingerprint issued in the claim's current generation.
+    const FP_CURRENT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    /// A fingerprint of an earlier owner's certificate.
+    const FP_OLD: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    /// `ownerPublicKey` (hex key bytes) of legacy owner A.
+    const KEY_A: &str = "04aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    /// `ownerPublicKey` (hex key bytes) of a later owner B.
+    const KEY_B: &str = "04bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// The server-stamped key digest of a certificate for `key_hex`.
+    fn key_digest(key_hex: &str) -> String {
+        rk_authn::public_key_sha256_hex(&unhex(key_hex).unwrap())
+    }
+
+    /// R8 P1-2: at capacity, recording a certificate that expires BEFORE
+    /// every held entry evicts the earliest-expiring EXISTING fingerprint /
+    /// recovery record, never the one just recorded.
+    #[test]
+    fn record_at_capacity_keeps_the_new_entry() {
+        let mut c = claim("u1", 10_000, 100, 1);
+        c.cert_fingerprints = (0..MAX_CLAIM_FINGERPRINTS)
+            .map(|i| CertFingerprint {
+                sha256: format!("{i:064x}"),
+                not_after: 5_000 + i64::try_from(i).unwrap(),
+            })
+            .collect();
+        c.issued_recoveries = (0..MAX_CLAIM_RECOVERIES)
+            .map(|i| {
+                let not_after = 5_000 + i64::try_from(i).unwrap();
+                (
+                    format!("req-{i}"),
+                    RecoveryEntry {
+                        cert_pem: String::new(),
+                        not_after,
+                    },
+                )
+            })
+            .collect();
+        let fresh = CertFingerprint {
+            sha256: FP_CURRENT.to_owned(),
+            not_after: 4_000,
+        };
+        c.record(
+            &IssuedRecord {
+                fingerprint: fresh.clone(),
+                issued: Some(("pem".to_owned(), "req-new".to_owned())),
+            },
+            1_000,
+        );
+        assert!(c.has_fingerprint(FP_CURRENT));
+        assert_eq!(c.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+        assert!(!c.has_fingerprint(&format!("{:064x}", 0)));
+        assert!(c.issued_recoveries.contains_key("req-new"));
+        assert_eq!(c.issued_recoveries.len(), MAX_CLAIM_RECOVERIES);
+        assert!(!c.issued_recoveries.contains_key("req-0"));
+        // Pinning the installed certificate goes through the same bound.
+        let mut p = c.clone();
+        p.cert_fingerprints.retain(|f| f.sha256 != FP_CURRENT);
+        p.cert_fingerprints.push(CertFingerprint {
+            sha256: FP_OLD.to_owned(),
+            not_after: 9_000,
+        });
+        let pinned = p.pin_installed("n", &fresh, 1, 1_000).unwrap();
+        assert!(pinned.has_fingerprint(FP_CURRENT));
+        assert_eq!(pinned.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+    }
+
+    /// R3 P1-2: the ownership epoch round-trips, R2 claims (no epoch keys)
+    /// still parse, and every issuer is verified against the CURRENT owner.
+    #[test]
+    fn claim_epochs_gate_every_issuer() {
+        let c = claim("u1", 2_000, 100, 3);
+        let cm = c.to_config_map(&claim_name("n").unwrap());
+        assert_eq!(NodeClaim::from_config_map(&cm), Some(c.clone()));
+        let mut legacy = cm.clone();
+        for k in [
+            CLAIM_KEY_CLAIMED_AT,
+            CLAIM_KEY_OWNER_GENERATION,
+            CLAIM_KEY_OWNER_PUBLIC_KEY,
+        ] {
+            legacy.data.as_mut().unwrap().remove(k);
+        }
+        let parsed = NodeClaim::from_config_map(&legacy).unwrap();
+        assert_eq!((parsed.claimed_at, parsed.owner_generation), (0, 0));
+        assert!(parsed.owner_public_key.is_empty());
+
+        // Self-renewal requested at 50, BEFORE the current owner claimed the
+        // name at 100: stale. Requested at/after 100: extended, epoch kept.
+        let renew = |created| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "key-r",
+            created,
+            presented: FP_CURRENT,
+            presented_key: "",
+        };
+        assert!(renew(50).next(Some(c.clone()), "n", 3_000, 60).is_err());
+        let next = renew(100)
+            .next(Some(c.clone()), "n", 3_000, 150)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                next.csr_uid.as_str(),
+                next.claimed_at,
+                next.owner_generation
+            ),
+            ("u1", 100, 3)
+        );
+        assert_eq!(next.expires_at, 3_000);
+        assert_eq!(renew(100).next(Some(c.clone()), "n", 1_000, 150), Ok(None));
+
+        // Bootstrap: only the owner (uid or same key) may be issued.
+        let boot = |csr_uid, key_hex| ClaimIssuer::Bootstrap { csr_uid, key_hex };
+        assert!(
+            boot("u2", "key-u2")
+                .next(Some(c.clone()), "n", 3_000, 150)
+                .is_err()
+        );
+        assert!(
+            boot("u1", "")
+                .next(Some(c.clone()), "n", 3_000, 150)
+                .is_ok()
+        );
+        assert!(
+            boot("u9", "key-u1")
+                .next(Some(c.clone()), "n", 3_000, 150)
+                .is_ok()
+        );
+
+        // Operator: a live foreign claim keeps its owner; an expired one is
+        // taken over as a NEW ownership period.
+        let op = ClaimIssuer::Operator {
+            csr_uid: "m",
+            key_hex: "key-m",
+        };
+        let live = op.next(Some(c.clone()), "n", 3_000, 150).unwrap().unwrap();
+        assert_eq!((live.csr_uid.as_str(), live.owner_generation), ("u1", 3));
+        let taken = op
+            .next(Some(c.clone()), "n", 9_000, 5_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                taken.csr_uid.as_str(),
+                taken.claimed_at,
+                taken.owner_generation
+            ),
+            ("m", 5_000, 4)
+        );
+
+        // Backfill only ever raises expiresAt; a malformed claim already
+        // blocks bootstraps, every other issuer fails closed on it.
+        let back = ClaimIssuer::Backfill {
+            csr_uid: "old",
+            key_hex: "",
+            created: 10,
+        };
+        let raised = back
+            .next(Some(c.clone()), "n", 9_000, 5_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!((raised.csr_uid.as_str(), raised.expires_at), ("u1", 9_000));
+        // R4 P1-5: a malformed claim never covers a backfill either.
+        assert!(back.next(None, "n", 9_000, 5_000).is_err());
+        assert!(op.next(None, "n", 9_000, 5_000).is_err());
+        assert_eq!(back.fresh("n", 9_000, 5_000).unwrap().claimed_at, 10);
+    }
+
+    /// R4 P1-1: a self-renewal is only issued when the certificate that
+    /// authenticated it was issued in the claim's CURRENT generation —
+    /// independent of how late the request was created.
+    #[test]
+    fn self_renewal_requires_a_current_generation_fingerprint() {
+        let c = claim("u1", 2_000, 100, 3);
+        let renew = |presented| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "key-r",
+            created: 500,
+            presented,
+            presented_key: "",
+        };
+        assert!(
+            renew(FP_CURRENT)
+                .next(Some(c.clone()), "n", 3_000, 600)
+                .is_ok()
+        );
+        for stale in [FP_OLD, ""] {
+            let why = renew(stale)
+                .next(Some(c.clone()), "n", 3_000, 600)
+                .unwrap_err();
+            assert!(why.contains("stale self-renewal"), "{why}");
+        }
+        // No claim: a self-renewal can never mint one.
+        assert!(renew(FP_CURRENT).fresh("n", 3_000, 600).is_err());
+        // A takeover starts an empty generation.
+        let op = ClaimIssuer::Operator {
+            csr_uid: "m",
+            key_hex: "key-m",
+        };
+        let taken = op.next(Some(c), "n", 9_000, 5_000).unwrap().unwrap();
+        assert!(taken.cert_fingerprints.is_empty());
+        assert!(!taken.has_fingerprint(FP_CURRENT));
+    }
+
+    /// R4 P1-1 / P1-2: fingerprints round-trip, expired ones are pruned on
+    /// record, the list is bounded, and a fresh issuance stores a recovery
+    /// record for its request digest; malformed fingerprint data makes the
+    /// whole claim malformed.
+    #[test]
+    fn claim_records_round_trip_and_prune() {
+        let mut c = claim("u1", 2_000, 100, 3);
+        c.record(
+            &IssuedRecord {
+                fingerprint: CertFingerprint {
+                    sha256: FP_OLD.to_owned(),
+                    not_after: 5_000,
+                },
+                issued: Some(("PEM".to_owned(), "abc".to_owned())),
+            },
+            2_500,
+        );
+        assert_eq!(c.cert_fingerprints.len(), 1, "expired FP_CURRENT pruned");
+        assert!(c.has_fingerprint(FP_OLD) && !c.has_fingerprint(FP_CURRENT));
+        assert_eq!(
+            c.issued_recoveries.get("abc"),
+            Some(&RecoveryEntry {
+                cert_pem: "PEM".to_owned(),
+                not_after: 5_000,
+            })
+        );
+        // (Only well-formed sha256 keys survive a parse.)
+        c.issued_recoveries.clear();
+        let cm = c.to_config_map(&claim_name("n").unwrap());
+        assert_eq!(NodeClaim::from_config_map(&cm), Some(c.clone()));
+        for i in 0..(MAX_CLAIM_FINGERPRINTS + 5) {
+            c.record(
+                &IssuedRecord {
+                    fingerprint: CertFingerprint {
+                        sha256: format!("{i:064x}"),
+                        not_after: 10_000 + i64::try_from(i).unwrap(),
+                    },
+                    issued: None,
+                },
+                2_500,
+            );
+        }
+        assert_eq!(c.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+        assert!(
+            !c.has_fingerprint(FP_OLD),
+            "earliest-expiring dropped first"
+        );
+        let mut bad = cm;
+        bad.data
+            .as_mut()
+            .unwrap()
+            .insert(CLAIM_KEY_CERT_FINGERPRINTS.to_owned(), "zz:1".to_owned());
+        assert_eq!(NodeClaim::from_config_map(&bad), None);
+    }
+
+    /// R4 P1-4: GC deletes carry the snapshot's uid + resourceVersion.
+    #[test]
+    fn gc_deletes_are_preconditioned() {
+        let mut c = csr(
+            "a",
+            "system:node:a",
+            &[NODES_GROUP],
+            SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        );
+        assert_eq!(gc_delete_options(&c), None, "no uid/rv: never deleted");
+        c.metadata.uid = "uid-1".to_owned();
+        c.metadata.resource_version = "42".to_owned();
+        let p = gc_delete_options(&c).unwrap().preconditions.unwrap();
+        assert_eq!(
+            (p.uid.as_deref(), p.resource_version.as_deref()),
+            (Some("uid-1"), Some("42"))
+        );
+    }
+
+    #[test]
+    fn signing_bounds_lifetime_and_rejects_invalid() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let cfg = CsrControllerConfig {
+            max_duration: Duration::from_secs(1800),
+            ..CsrControllerConfig::default()
+        };
+        let c = csr(
+            "a",
+            "system:node:a",
+            &[NODES_GROUP],
+            SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        );
+        let (pem, not_after) = match sign_request(&ca, &c, &cfg) {
+            SignOutcome::Issued {
+                pem,
+                not_after_unix,
+            } => Some((pem, not_after_unix)),
+            _ => None,
+        }
+        .unwrap();
+        let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        let cert = rk_authn::parse_certificate(&der).unwrap();
+        assert_eq!(cert.subject_cn.as_deref(), Some("system:node:a"));
+        assert_eq!(cert.subject_orgs, vec![NODES_GROUP.to_owned()]);
+        // Requested 3600 s, capped at 1800 s (+300 s backdate).
+        assert!(cert.not_after_unix - cert.not_before_unix <= 1800 + 300);
+        assert_eq!(cert.not_after_unix, not_after);
+        let mut bad = c.clone();
+        bad.spec.usages = vec![usages::SERVER_AUTH.to_owned()];
+        assert!(matches!(
+            sign_request(&ca, &bad, &cfg),
+            SignOutcome::Failed(_)
+        ));
+        let mut other = c;
+        other.spec.signer_name = "example.com/x".to_owned();
+        assert_eq!(sign_request(&ca, &other, &cfg), SignOutcome::NotOurs);
+    }
+
+    /// A fresh issuance record of `pem` for request digest `request`
+    /// (fingerprint `fp`), valid until `not_after`.
+    fn issuance(fp: &str, request: &str, pem: &str, not_after: i64) -> IssuedRecord {
+        IssuedRecord {
+            fingerprint: CertFingerprint {
+                sha256: fp.to_owned(),
+                not_after,
+            },
+            issued: Some((pem.to_owned(), request.to_owned())),
+        }
+    }
+
+    /// R5 P1-1: a claim persisted before fingerprints were tracked (no
+    /// marker, no fingerprints, no recovery records) is migrated by its live
+    /// owner's first authenticated self-renewal (created at/after
+    /// `claimedAt`, claim unexpired); every claim written since is tracked,
+    /// so a takeover's empty generation is NEVER migrated by an old owner.
+    #[test]
+    fn legacy_claim_is_migrated_by_the_live_owners_self_renewal() {
+        let mut legacy = claim("u1", 2_000, 100, 3);
+        legacy.cert_fingerprints.clear();
+        legacy.fingerprints_tracked = false;
+        legacy.legacy_owner_migration_pending = true;
+        legacy.owner_public_key = KEY_A.to_owned();
+        let cm = legacy.to_config_map(&claim_name("n").unwrap());
+        assert!(
+            !cm.data
+                .as_ref()
+                .unwrap()
+                .contains_key(CLAIM_KEY_FINGERPRINTS_TRACKED)
+        );
+        let parsed = NodeClaim::from_config_map(&cm).unwrap();
+        assert!(parsed.is_legacy());
+        let key_a = key_digest(KEY_A);
+        let renew = |created| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "key-r",
+            created,
+            presented: FP_OLD,
+            presented_key: &key_a,
+        };
+        let pinned = renew(500)
+            .next(Some(parsed.clone()), "n", i64::MIN, 600)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.has_fingerprint(FP_OLD) && !pinned.is_legacy());
+        assert_eq!(
+            (pinned.csr_uid.as_str(), pinned.owner_generation),
+            ("u1", 3)
+        );
+        // Persisted with the marker: no second migration of another cert.
+        let round = NodeClaim::from_config_map(&pinned.to_config_map("x")).unwrap();
+        assert!(round.fingerprints_tracked && !round.legacy_owner_migration_pending);
+        let other = ClaimIssuer::SelfRenewal {
+            csr_uid: "r2",
+            key_hex: "key-r2",
+            created: 500,
+            presented: FP_CURRENT,
+            presented_key: &key_a,
+        };
+        assert!(other.next(Some(round), "n", 3_000, 600).is_err());
+        // Never: before claimedAt, after expiry, without a stamped
+        // fingerprint, or for another node.
+        assert!(
+            renew(50)
+                .next(Some(parsed.clone()), "n", 3_000, 600)
+                .is_err()
+        );
+        assert!(
+            renew(500)
+                .next(Some(parsed.clone()), "n", 3_000, 2_001)
+                .is_err()
+        );
+        let unstamped = ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "key-r",
+            created: 500,
+            presented: "",
+            presented_key: &key_a,
+        };
+        assert!(
+            unstamped
+                .next(Some(parsed.clone()), "n", 3_000, 600)
+                .is_err()
+        );
+        assert!(
+            renew(500)
+                .next(Some(parsed.clone()), "m", 3_000, 600)
+                .is_err()
+        );
+        // A takeover starts a TRACKED empty generation: not legacy.
+        let op = ClaimIssuer::Operator {
+            csr_uid: "m",
+            key_hex: "key-m",
+        };
+        let taken = op.next(Some(parsed), "n", 9_000, 5_000).unwrap().unwrap();
+        assert!(taken.cert_fingerprints.is_empty() && !taken.is_legacy());
+        assert!(renew(5_100).next(Some(taken), "n", 9_000, 5_100).is_err());
+    }
+
+    /// R5 P1-2: recovery records are keyed by request digest: a later
+    /// issuance (e.g. operator-approved) never displaces an earlier still
+    /// valid one; expired records are pruned, at most
+    /// [`MAX_CLAIM_RECOVERIES`] kept; a takeover clears them.
+    #[test]
+    fn recovery_records_are_keyed_by_request_digest() {
+        let req = |i: usize| format!("{i:064x}");
+        let mut c = claim("u1", 50_000, 100, 3);
+        c.record(&issuance(FP_OLD, &req(1), "RENEWAL", 9_000), 1_000);
+        c.record(&issuance(FP_CURRENT, &req(2), "OPERATOR", 8_000), 1_000);
+        assert_eq!(c.issued_recoveries[&req(1)].cert_pem, "RENEWAL");
+        assert_eq!(c.issued_recoveries[&req(2)].cert_pem, "OPERATOR");
+        let cm = c.to_config_map(&claim_name("n").unwrap());
+        assert_eq!(NodeClaim::from_config_map(&cm), Some(c.clone()));
+        // Expired ones pruned on the next write.
+        c.record(&issuance(FP_OLD, &req(3), "LATER", 20_000), 8_500);
+        assert!(!c.issued_recoveries.contains_key(&req(2)));
+        assert!(c.issued_recoveries.contains_key(&req(1)));
+        for i in 10..(10 + MAX_CLAIM_RECOVERIES + 4) {
+            let fp = format!("{:064x}", i + 1_000);
+            let not_after = 30_000 + i64::try_from(i).unwrap();
+            c.record(&issuance(&fp, &req(i), "X", not_after), 8_500);
+        }
+        assert_eq!(c.issued_recoveries.len(), MAX_CLAIM_RECOVERIES);
+        assert!(
+            !c.issued_recoveries.contains_key(&req(1)),
+            "earliest dropped"
+        );
+        // A takeover (new generation) clears them.
+        let op = ClaimIssuer::Operator {
+            csr_uid: "m",
+            key_hex: "key-m",
+        };
+        let taken = op.next(Some(c), "n", 90_000, 60_000).unwrap().unwrap();
+        assert!(taken.issued_recoveries.is_empty());
+        // Malformed JSON or a non-digest key makes the claim malformed.
+        let mut bad = cm;
+        for broken in ["{", r#"{"zz":{"certPem":"P","notAfter":1}}"#] {
+            bad.data
+                .as_mut()
+                .unwrap()
+                .insert(CLAIM_KEY_ISSUED_RECOVERIES.to_owned(), broken.to_owned());
+            assert_eq!(NodeClaim::from_config_map(&bad), None, "{broken}");
+        }
+    }
+
+    /// R5 P1-3: a backfill against a claim naming ANOTHER node is stale
+    /// (never `Covered`, never rewritten to name this node).
+    #[test]
+    fn backfill_rejects_a_claim_naming_another_node() {
+        let mut c = claim("u1", 2_000, 0, 1);
+        c.node = "other".to_owned();
+        let back = ClaimIssuer::Backfill {
+            csr_uid: "old",
+            key_hex: "key-old",
+            created: 10,
+        };
+        let why = back.next(Some(c.clone()), "n", 1_000, 500).unwrap_err();
+        assert!(why.contains("names another node"), "{why}");
+        assert!(back.next(Some(c), "n", 9_000, 500).is_err());
+    }
+
+    /// R6 P1-1: legacy migration is cryptographically bound to
+    /// `ownerPublicKey`. An interrupted takeover left a claim with an
+    /// advanced `ownerGeneration`, the NEW owner B's key, no fingerprints and
+    /// no tracking marker: the OLD owner A's self-renewal — created at/after
+    /// `claimedAt` and authenticated by A's still valid certificate — is
+    /// denied (key mismatch), while B's renewal migrates and is approved.
+    #[test]
+    fn interrupted_takeover_legacy_migration_requires_the_owner_key() {
+        let mut cm = claim("u-b", 9_000, 1_000, 4).to_config_map(&claim_name("n").unwrap());
+        let data = cm.data.as_mut().unwrap();
+        for k in [
+            CLAIM_KEY_CERT_FINGERPRINTS,
+            CLAIM_KEY_FINGERPRINTS_TRACKED,
+            CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING,
+        ] {
+            data.remove(k);
+        }
+        data.insert(CLAIM_KEY_OWNER_PUBLIC_KEY.to_owned(), KEY_B.to_owned());
+        let held = NodeClaim::from_config_map(&cm).unwrap();
+        assert!(held.is_legacy() && held.legacy_owner_migration_pending);
+        assert_eq!(held.owner_generation, 4);
+        let (key_a, key_b) = (key_digest(KEY_A), key_digest(KEY_B));
+        let renew = |presented, presented_key| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "",
+            created: 1_500,
+            presented,
+            presented_key,
+        };
+        // Old owner A: later timestamp, valid certificate, wrong key pair.
+        let why = renew(FP_OLD, key_a.as_str())
+            .next(Some(held.clone()), "n", i64::MIN, 1_600)
+            .unwrap_err();
+        assert!(why.contains("stale self-renewal"), "{why}");
+        // Unstamped key or an empty ownerPublicKey never migrates.
+        assert!(
+            renew(FP_OLD, "")
+                .next(Some(held.clone()), "n", i64::MIN, 1_600)
+                .is_err()
+        );
+        let mut keyless = held.clone();
+        keyless.owner_public_key.clear();
+        assert!(
+            renew(FP_CURRENT, key_b.as_str())
+                .next(Some(keyless), "n", i64::MIN, 1_600)
+                .is_err()
+        );
+        // Owner B (matching ownerPublicKey) migrates and renews.
+        let pinned = renew(FP_CURRENT, key_b.as_str())
+            .next(Some(held), "n", i64::MIN, 1_600)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.has_fingerprint(FP_CURRENT) && !pinned.is_legacy());
+        assert_eq!(pinned.owner_generation, 4);
+        let round = NodeClaim::from_config_map(&pinned.to_config_map("x")).unwrap();
+        assert_eq!(round, pinned);
+        // After migration A still cannot renew (not a recorded fingerprint).
+        assert!(
+            renew(FP_OLD, key_a.as_str())
+                .next(Some(round.clone()), "n", 9_500, 1_700)
+                .is_err()
+        );
+        assert!(
+            renew(FP_CURRENT, key_b.as_str())
+                .next(Some(round), "n", 9_500, 1_700)
+                .is_ok()
+        );
+    }
+
+    /// R6 P1-2: `legacyOwnerMigrationPending` is tracked separately from
+    /// `certFingerprints` / `issuedRecoveries`. An R4 claim (CSR already
+    /// GC'd) records an unrelated operator-approved certificate (and a
+    /// backfill): the live legacy owner (matching `ownerPublicKey`) STILL
+    /// migrates its own certificate and renews, clearing the flag; a
+    /// non-owner key is still rejected.
+    #[test]
+    fn legacy_owner_migration_survives_unrelated_issuances() {
+        let mut cm = claim("u1", 9_000, 100, 2).to_config_map(&claim_name("n").unwrap());
+        let data = cm.data.as_mut().unwrap();
+        for k in [
+            CLAIM_KEY_CERT_FINGERPRINTS,
+            CLAIM_KEY_FINGERPRINTS_TRACKED,
+            CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING,
+        ] {
+            data.remove(k);
+        }
+        data.insert(CLAIM_KEY_OWNER_PUBLIC_KEY.to_owned(), KEY_A.to_owned());
+        let legacy = NodeClaim::from_config_map(&cm).unwrap();
+        assert!(legacy.is_legacy());
+
+        // An operator issues an unrelated certificate for the same live node
+        // (claim unexpired: owner kept, certificate recorded), then a
+        // backfill of another issued request is recorded too.
+        let op = ClaimIssuer::Operator {
+            csr_uid: "m",
+            key_hex: "04cc",
+        };
+        let mut after = op
+            .next(Some(legacy.clone()), "n", 9_500, 500)
+            .unwrap()
+            .unwrap_or_else(|| legacy.clone());
+        let fp_operator = format!("{:064x}", 0x0e);
+        after.record(
+            &issuance(&fp_operator, &format!("{:064x}", 7), "OP", 9_500),
+            500,
+        );
+        let back = ClaimIssuer::Backfill {
+            csr_uid: "old",
+            key_hex: "",
+            created: 200,
+        };
+        let mut after = back
+            .next(Some(after.clone()), "n", 9_600, 600)
+            .unwrap()
+            .unwrap_or(after);
+        after.record(
+            &IssuedRecord {
+                fingerprint: CertFingerprint {
+                    sha256: format!("{:064x}", 0x0f),
+                    not_after: 9_600,
+                },
+                issued: None,
+            },
+            600,
+        );
+        assert!(after.fingerprints_tracked && !after.cert_fingerprints.is_empty());
+        assert!(!after.issued_recoveries.is_empty());
+        let stored = after.to_config_map("x");
+        assert_eq!(
+            stored.data.as_ref().unwrap()[CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING],
+            "true"
+        );
+        let after = NodeClaim::from_config_map(&stored).unwrap();
+        assert!(
+            after.is_legacy(),
+            "unrelated issuances keep the migration pending"
+        );
+
+        let renew = |presented, presented_key| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "",
+            created: 700,
+            presented,
+            presented_key,
+        };
+        // A non-owner key pair is rejected.
+        let key_b = key_digest(KEY_B);
+        assert!(
+            renew(FP_OLD, key_b.as_str())
+                .next(Some(after.clone()), "n", i64::MIN, 800)
+                .is_err()
+        );
+        // The live legacy owner migrates, clearing the flag, and renews.
+        let key_a = key_digest(KEY_A);
+        let pinned = renew(FP_OLD, key_a.as_str())
+            .next(Some(after), "n", i64::MIN, 800)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.has_fingerprint(FP_OLD) && pinned.has_fingerprint(&fp_operator));
+        let pinned = NodeClaim::from_config_map(&pinned.to_config_map("x")).unwrap();
+        assert!(!pinned.legacy_owner_migration_pending);
+        assert!(
+            renew(FP_OLD, key_a.as_str())
+                .next(Some(pinned.clone()), "n", 9_900, 900)
+                .is_ok()
+        );
+        // A generation advance (takeover) also ends a pending migration.
+        let taken = op.next(Some(legacy), "n", 20_000, 9_800).unwrap().unwrap();
+        assert!(!taken.is_legacy() && taken.owner_generation == 3);
+    }
+
+    /// R7 P1-2: a claim persisted by R6 — tracked (it recorded an
+    /// UNRELATED operator certificate) but WITHOUT the
+    /// `legacyOwnerMigrationPending` key — is still pending: a non-owner key
+    /// is denied, the bootstrap owner key (matching `ownerPublicKey`)
+    /// migrates exactly once (flag persisted `"false"`), and afterwards an
+    /// unrecorded certificate, even of the owner key, is denied.
+    #[test]
+    fn persisted_r6_claim_without_pending_flag_allows_one_owner_migration() {
+        let fp_operator = format!("{:064x}", 0x0e);
+        let mut r6 = claim("u1", 9_000, 100, 2);
+        r6.owner_public_key = KEY_A.to_owned();
+        r6.cert_fingerprints = vec![CertFingerprint {
+            sha256: fp_operator.clone(),
+            not_after: 9_000,
+        }];
+        let mut cm = r6.to_config_map(&claim_name("n").unwrap());
+        let data = cm.data.as_mut().unwrap();
+        assert_eq!(data[CLAIM_KEY_FINGERPRINTS_TRACKED], "true");
+        data.remove(CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING);
+        let held = NodeClaim::from_config_map(&cm).unwrap();
+        assert!(held.fingerprints_tracked && held.has_fingerprint(&fp_operator));
+        assert!(
+            held.is_legacy(),
+            "absent flag => pending, even when tracked"
+        );
+
+        let renew = |presented, presented_key| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "",
+            created: 500,
+            presented,
+            presented_key,
+        };
+        let (key_a, key_b) = (key_digest(KEY_A), key_digest(KEY_B));
+        // 1. A non-owner key pair is denied.
+        let why = renew(FP_OLD, key_b.as_str())
+            .next(Some(held.clone()), "n", i64::MIN, 600)
+            .unwrap_err();
+        assert!(why.contains("stale self-renewal"), "{why}");
+        // ... also before claimedAt or once expired (all guards kept).
+        let early = ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "",
+            created: 50,
+            presented: FP_OLD,
+            presented_key: &key_a,
+        };
+        assert!(early.next(Some(held.clone()), "n", i64::MIN, 600).is_err());
+        assert!(
+            renew(FP_OLD, key_a.as_str())
+                .next(Some(held.clone()), "n", i64::MIN, 9_001)
+                .is_err()
+        );
+        // 2. The bootstrap owner key migrates once, flag persisted "false".
+        let pinned = renew(FP_OLD, key_a.as_str())
+            .next(Some(held), "n", i64::MIN, 600)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.has_fingerprint(FP_OLD) && pinned.has_fingerprint(&fp_operator));
+        let stored = pinned.to_config_map("x");
+        assert_eq!(
+            stored.data.as_ref().unwrap()[CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING],
+            "false"
+        );
+        let done = NodeClaim::from_config_map(&stored).unwrap();
+        assert!(!done.is_legacy());
+        assert!(
+            renew(FP_OLD, key_a.as_str())
+                .next(Some(done.clone()), "n", 9_500, 700)
+                .is_ok()
+        );
+        // 3. Afterwards an unrecorded certificate — even of the owner key —
+        // is denied.
+        assert!(
+            renew(FP_CURRENT, key_a.as_str())
+                .next(Some(done), "n", i64::MIN, 700)
+                .is_err()
+        );
+    }
+
+    /// A CA-signed kubelet client certificate for `cn` over `public_key`,
+    /// issued by `ca` at unix `at` for `secs` seconds.
+    fn client_cert(ca: &ClusterCa, cn: &str, public_key: &[u8], at: i64, secs: u64) -> String {
+        ca.sign_public_key(
+            &LeafCertSpec::client(cn, vec![NODES_GROUP.to_owned()]).with_validity_secs(secs),
+            public_key,
+            &rk_authn::FixedClock::new(at),
+        )
+        .unwrap()
+        .cert_pem
+    }
+
+    /// R7 P1-1: only a currently valid, CA-chained kubelet CLIENT leaf of
+    /// `system:node:<node>` (in `system:nodes`) is accepted for pinning —
+    /// PEM (also a kubelet cert + key file) or DER; another node's, an
+    /// expired, a foreign-CA, a CA or a malformed certificate is rejected.
+    #[test]
+    fn installed_certificate_verification_is_strict() {
+        let now = unix_now();
+        let day_ago = rk_authn::FixedClock::new(now - 86_400);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &day_ago).unwrap();
+        let other_ca = ClusterCa::generate(&CaBootstrapConfig::default(), &day_ago).unwrap();
+        let rotated = rk_authn::generate_node_client_csr("n").unwrap();
+        let installed = client_cert(&ca, "system:node:n", &rotated.public_key, now, 3_600);
+        let ca_pem = Some(ca.cert_pem());
+        let verify = |pem: &str, node: &str, ca: Option<&str>| {
+            verify_installed_certificate(pem.as_bytes(), node, ca, now)
+        };
+        assert!(matches!(
+            verify(&installed, "m", ca_pem),
+            Err(PinError::WrongSubject { .. })
+        ));
+        let not_a_node = client_cert(&ca, "alice", &rotated.public_key, now, 3_600);
+        assert!(matches!(
+            verify(&not_a_node, "n", ca_pem),
+            Err(PinError::WrongSubject { .. })
+        ));
+        let expired = client_cert(&ca, "system:node:n", &rotated.public_key, now - 7_200, 600);
+        assert!(matches!(
+            verify(&expired, "n", ca_pem),
+            Err(PinError::NotValid { .. })
+        ));
+        assert!(matches!(
+            verify(&installed, "n", Some(other_ca.cert_pem())),
+            Err(PinError::Untrusted(_))
+        ));
+        assert!(matches!(
+            verify("garbage", "n", ca_pem),
+            Err(PinError::MalformedCertificate(_))
+        ));
+        assert!(matches!(
+            verify(ca.cert_pem(), "n", None),
+            Err(PinError::MalformedCertificate(_))
+        ));
+        // A PEM (also a kubelet cert + key file) and its DER both verify.
+        let fp = verify(&installed, "n", ca_pem).unwrap();
+        let with_key = format!("{installed}{}", rotated.key_pem.as_str());
+        assert_eq!(verify(&with_key, "n", ca_pem).unwrap(), fp);
+        let der = rk_authn::decode_pem_all(&installed, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            verify_installed_certificate(&der, "n", None, now).unwrap(),
+            fp
+        );
+        assert_eq!(fp.sha256, cert_sha256(&installed));
+    }
+
+    /// R7 P1-1: an R4 legacy node whose self-renewal ROTATED its key (claim
+    /// kept the bootstrap `ownerPublicKey`, CSR garbage-collected) is denied
+    /// automatic renewal; an operator pins the installed certificate (subject,
+    /// validity, CA chain and `ownerGeneration` verified) and the node then
+    /// renews as itself.
+    #[test]
+    fn operator_pins_the_installed_certificate_of_a_rotated_key_legacy_node() {
+        let now = unix_now();
+        let day_ago = rk_authn::FixedClock::new(now - 86_400);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &day_ago).unwrap();
+        let boot = rk_authn::generate_node_client_csr("n").unwrap();
+        let rotated = rk_authn::generate_node_client_csr("n").unwrap();
+        let installed = client_cert(&ca, "system:node:n", &rotated.public_key, now, 3_600);
+        let installed_fp = cert_sha256(&installed);
+        let mut legacy = claim("u1", now + 3_000, now - 1_000, 5);
+        legacy.owner_public_key = hex(&boot.public_key);
+        legacy.cert_fingerprints.clear();
+        legacy.fingerprints_tracked = false;
+        legacy.legacy_owner_migration_pending = true;
+        let rotated_key = rk_authn::public_key_sha256_hex(&rotated.public_key);
+        let renew = |created| ClaimIssuer::SelfRenewal {
+            csr_uid: "r",
+            key_hex: "",
+            created,
+            presented: &installed_fp,
+            presented_key: &rotated_key,
+        };
+        // 1. Automatic migration stays strict: rotated key != ownerPublicKey.
+        assert!(!legacy.owner_key_matches(&rotated_key));
+        let why = renew(now)
+            .next(Some(legacy.clone()), "n", i64::MIN, now)
+            .unwrap_err();
+        assert!(why.contains("stale self-renewal"), "{why}");
+
+        let fp = verify_installed_certificate(installed.as_bytes(), "n", Some(ca.cert_pem()), now)
+            .unwrap();
+        assert_eq!(fp.sha256, installed_fp);
+
+        // 2. A stale ownerGeneration (or a claim naming another node) is
+        // rejected.
+        assert_eq!(
+            legacy.pin_installed("n", &fp, 4, now),
+            Err(PinError::StaleOwnerGeneration {
+                expected: 4,
+                actual: 5
+            })
+        );
+        let mut elsewhere = legacy.clone();
+        elsewhere.node = "m".to_owned();
+        assert!(matches!(
+            elsewhere.pin_installed("n", &fp, 5, now),
+            Err(PinError::ClaimMalformed(_))
+        ));
+
+        // 4. Pinned: recorded, tracked, migration ended, owner kept.
+        let pinned = legacy.pin_installed("n", &fp, 5, now).unwrap();
+        assert!(pinned.has_fingerprint(&installed_fp) && pinned.fingerprints_tracked);
+        assert!(!pinned.is_legacy());
+        assert_eq!(
+            (
+                pinned.csr_uid.as_str(),
+                pinned.owner_generation,
+                pinned.claimed_at,
+                pinned.owner_public_key.as_str()
+            ),
+            ("u1", 5, now - 1_000, legacy.owner_public_key.as_str())
+        );
+        assert!(pinned.expires_at >= fp.not_after);
+        let stored = pinned.to_config_map("x");
+        assert_eq!(
+            stored.data.as_ref().unwrap()[CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING],
+            "false"
+        );
+        let round = NodeClaim::from_config_map(&stored).unwrap();
+        assert_eq!(round, pinned);
+        // The rotated-key node now renews as itself.
+        assert!(renew(now).next(Some(round), "n", now + 3_600, now).is_ok());
+    }
+
+    fn cert_sha256(pem: &str) -> String {
+        rk_authn::sha256_hex(
+            &rk_authn::decode_pem_all(pem, "CERTIFICATE")
+                .unwrap()
+                .remove(0),
+        )
+    }
+}

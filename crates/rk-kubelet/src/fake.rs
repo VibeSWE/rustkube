@@ -2272,11 +2272,14 @@ impl VolumeManager for FakeVolumes {
     }
 }
 
-/// Fake [`PodNetwork`] (`10.88.0.N/16`).
+/// Fake [`PodNetwork`] (`10.88.0.N/16`, or host addresses of an IPv4 pod
+/// CIDR set by [`FakeNetwork::with_pod_cidr`]).
 #[derive(Debug, Default)]
 pub struct FakeNetwork {
     attached: Mutex<BTreeMap<String, PodIps>>,
     next: Mutex<u32>,
+    /// `(network, host mask)` of the IPv4 pod CIDR, if any.
+    pod_cidr: Option<(u32, u32)>,
     fail_setups: Mutex<u32>,
     fail_teardowns: Mutex<u32>,
     not_ready: Mutex<bool>,
@@ -2295,6 +2298,33 @@ pub struct FakeNetwork {
 }
 
 impl FakeNetwork {
+    /// Allocates pod IPs from the IPv4 `cidr` (`a.b.c.d/len`, `len <= 30`)
+    /// instead of `10.88.0.0/16`, so fake workers with distinct
+    /// `spec.podCIDR`s never hand out the same Pod IP. An unparseable or
+    /// IPv6 CIDR keeps the default range.
+    #[must_use]
+    pub fn with_pod_cidr(mut self, cidr: &str) -> Self {
+        self.pod_cidr = cidr.split_once('/').and_then(|(ip, len)| {
+            let ip: std::net::Ipv4Addr = ip.parse().ok()?;
+            let len: u32 = len.parse().ok().filter(|l| *l <= 30)?;
+            let host = u32::MAX.checked_shr(len).unwrap_or(0);
+            Some((u32::from(ip) & !host, host))
+        });
+        self
+    }
+
+    fn ip_for(&self, n: u32) -> String {
+        match self.pod_cidr {
+            // Skip the network (.0) and gateway (.1) addresses; wrap within
+            // the usable host range.
+            Some((net, host)) => {
+                let usable = host.saturating_sub(2).max(1);
+                std::net::Ipv4Addr::from(net | (n.saturating_sub(1) % usable + 2)).to_string()
+            }
+            None => format!("10.88.{}.{}", (n / 250) % 250, n % 250 + 2),
+        }
+    }
+
     /// Also records every `ADD` / `DEL` in `rt`'s op log as
     /// `cni_add <uid>` / `cni_del <uid> sandbox=<live|stopped|gone>`
     /// (the runtime sandbox state at the time of the call), for ordering
@@ -2425,7 +2455,7 @@ impl PodNetwork for FakeNetwork {
                 let mut n = lock(&self.next);
                 *n += 1;
                 let ips = PodIps {
-                    ips: vec![format!("10.88.{}.{}", (*n / 250) % 250, *n % 250 + 2)],
+                    ips: vec![self.ip_for(*n)],
                 };
                 a.insert(att.pod_uid.clone(), ips.clone());
                 ips

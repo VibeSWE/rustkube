@@ -248,6 +248,10 @@ pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) 
             time_added: None,
         })
         .collect();
+    if let Some(cidr) = &cfg.pod_cidr {
+        node.spec.pod_cidr.clone_from(cidr);
+        node.spec.pod_cidrs = vec![cidr.clone()];
+    }
     node.status = v1::NodeStatus {
         capacity: Some(cap),
         allocatable: Some(alloc),

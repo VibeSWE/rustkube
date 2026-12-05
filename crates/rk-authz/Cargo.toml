@@ -11,6 +11,7 @@ publish.workspace = true
 # `Identity` contract, and the hot `rk-authz-eval` kernel. Zero `rk-store-*`:
 # reviews are answered from the compiled snapshot with zero storage reads.
 [dependencies]
+rk-api-core.workspace = true
 rk-api-meta.workspace = true
 rk-api-rbac.workspace = true
 rk-api-authorization.workspace = true

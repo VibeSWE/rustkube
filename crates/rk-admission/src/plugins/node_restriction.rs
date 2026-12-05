@@ -170,7 +170,7 @@ pub fn admit(
         ("coordination.k8s.io", "leases") => admit_lease(attrs, obj, caller_node),
         ("storage.k8s.io", "csinodes") => admit_csi_node(attrs, obj, caller_node),
         ("resource.k8s.io", "resourceslices") => admit_resource_slice(attrs, obj),
-        ("certificates.k8s.io", "certificatesigningrequests") => admit_csr(attrs, obj),
+        ("certificates.k8s.io", "certificatesigningrequests") => admit_csr(attrs, obj, caller_node),
         _ => Ok(()),
     }
 }
@@ -1118,15 +1118,47 @@ fn admit_resource_slice(
     Ok(())
 }
 
-fn admit_csr(attrs: &AdmissionAttributes, obj: &AdmissionObject) -> Result<(), AdmissionError> {
-    if attrs.operation == AdmissionOperation::Create {
-        let name = attrs.effective_name(obj);
-        return Err(AdmissionError::forbidden(
+/// Upstream `admitCSR`: a node may only create a
+/// `kubernetes.io/kubelet-serving` or
+/// `kubernetes.io/kube-apiserver-client-kubelet` CSR whose (parsed,
+/// signature-verified) subject `CN` is exactly `system:node:<caller_node>`;
+/// other signers are left to the signer's own validation.
+fn admit_csr(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    caller_node: &str,
+) -> Result<(), AdmissionError> {
+    if attrs.operation != AdmissionOperation::Create {
+        return Ok(());
+    }
+    let name = attrs.effective_name(obj);
+    let forbidden = |msg: &str| {
+        AdmissionError::forbidden(
             PLUGIN_NAME,
             GroupResource::new("certificates.k8s.io", "certificatesigningrequests"),
             name,
+            msg,
+        )
+    };
+    let Some(csr) = obj.as_certificate_signing_request() else {
+        return Err(forbidden(
             "unexpected object type for CertificateSigningRequest",
         ));
+    };
+    let signer = csr.spec.signer_name.as_str();
+    if signer != rk_authn::SIGNER_KUBELET_SERVING
+        && signer != rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+    {
+        return Ok(());
+    }
+    let request = csr.spec.request.as_deref().unwrap_or_default();
+    let parsed = rk_authn::parse_csr_pem(request)
+        .map_err(|e| forbidden(&format!("unable to parse csr: {e}")))?;
+    let want = format!("{NODE_USER_PREFIX}{caller_node}");
+    if parsed.subject_cn.as_deref() != Some(want.as_str()) {
+        return Err(forbidden(&format!(
+            "can only create a node CSR with CN={want}"
+        )));
     }
     Ok(())
 }

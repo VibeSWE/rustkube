@@ -1,0 +1,968 @@
+//! PKCS#10 (RFC 2986) certificate signing requests for kubelet TLS bootstrap
+//! and rotation (`certificates.k8s.io/v1` `spec.request`).
+//!
+//! * [`generate_node_client_csr`] mints a fresh ECDSA P-256 key and a signed
+//!   `CN=system:node:<name>, O=system:nodes` request (what a kubelet submits
+//!   with its bootstrap token, and again with its current client certificate
+//!   on every rotation).
+//! * [`parse_csr_pem`] / [`parse_csr_der`] strictly parse a request and
+//!   **verify its self-signature** (proof of possession of the private key)
+//!   before exposing the subject, public key, and requested SANs.
+//! * [`validate_kubelet_client_csr`] / [`validate_kubelet_serving_csr`] are
+//!   the upstream `IsKubeletClientCSR` / `IsKubeletServingCSR` checks
+//!   (`pkg/apis/certificates/helpers.go`) the approver and signer share.
+//!
+//! Only ECDSA P-256 / `ecdsa-with-SHA256` requests are accepted: the single
+//! `ring` stack (ADR-020) and the cluster CA both use that curve, and it is
+//! the upstream kubelet's default key type.
+
+use std::net::IpAddr;
+
+use ring::rand::SystemRandom;
+use ring::signature::{
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA384_ASN1,
+    ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ED25519, EcdsaKeyPair, KeyPair as _,
+    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512,
+    UnparsedPublicKey, VerificationAlgorithm,
+};
+use zeroize::Zeroizing;
+
+use crate::der::{
+    self, DerReader, OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_ECDSA_WITH_SHA256,
+    OID_ID_EC_PUBLIC_KEY, OID_ORGANIZATION, OID_PRIME256V1, OID_SUBJECT_ALT_NAME, TAG_BIT_STRING,
+    TAG_BOOLEAN, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, TAG_SET,
+};
+use crate::error::{AuthError, AuthResult};
+
+/// PEM label of a PKCS#10 request.
+pub const CSR_PEM_LABEL: &str = "CERTIFICATE REQUEST";
+/// `kubernetes.io/kube-apiserver-client-kubelet` signer.
+pub const SIGNER_KUBE_APISERVER_CLIENT_KUBELET: &str =
+    "kubernetes.io/kube-apiserver-client-kubelet";
+/// `kubernetes.io/kubelet-serving` signer.
+pub const SIGNER_KUBELET_SERVING: &str = "kubernetes.io/kubelet-serving";
+/// Username prefix of node identities.
+pub const NODE_CN_PREFIX: &str = "system:node:";
+/// Group of node identities.
+pub const NODES_GROUP: &str = "system:nodes";
+/// `UserInfo.extra` key carrying the lowercase hex SHA-256 of the DER leaf
+/// client certificate that authenticated the request. Stamped ONLY by the
+/// API server's X.509 authentication (never by a token, never
+/// impersonable), so a CSR's `spec.extra` proves which certificate created
+/// it.
+pub const EXTRA_CLIENT_CERT_SHA256: &str = "authentication.rustkube.io/client-cert-sha256";
+/// `UserInfo.extra` key carrying [`public_key_sha256_hex`] of the
+/// `SubjectPublicKeyInfo` key of the DER leaf client certificate that
+/// authenticated the request: the SHA-256 of exactly the raw key bytes
+/// ([`crate::ParsedCertificate::subject_public_key`], the same bytes as
+/// [`ParsedCsr::public_key`]) whose lowercase hex a node-identity claim stores
+/// as its `ownerPublicKey`. Stamped ONLY by the API server's X.509
+/// authentication alongside [`EXTRA_CLIENT_CERT_SHA256`] (never by a token,
+/// never impersonable), so a CSR's `spec.extra` proves which KEY PAIR
+/// created it.
+pub const EXTRA_CLIENT_CERT_PUBKEY_SHA256: &str =
+    "authentication.rustkube.io/client-cert-pubkey-sha256";
+
+/// Lowercase hex SHA-256 of raw public key bytes (the
+/// `SubjectPublicKeyInfo` BIT STRING content of a certificate or PKCS#10
+/// request): the canonical value of [`EXTRA_CLIENT_CERT_PUBKEY_SHA256`].
+#[must_use]
+pub fn public_key_sha256_hex(public_key: &[u8]) -> String {
+    sha256_hex(public_key)
+}
+
+/// Lowercase hex SHA-256 of `data` (e.g. a DER certificate fingerprint).
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    d.as_ref()
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ok = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// `pkcs-9-at-extensionRequest` (1.2.840.113549.1.9.14).
+const OID_EXTENSION_REQUEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E];
+/// `[0] IMPLICIT SET OF Attribute` (constructed).
+const TAG_CTX_CONSTRUCTED_0: u8 = 0xA0;
+/// `NULL`.
+const TAG_NULL: u8 = 0x05;
+/// Nesting bound of DER accepted inside attribute values / extensions.
+const MAX_NESTED_DER_DEPTH: u8 = 16;
+/// Upper bound of an accepted request.
+const MAX_CSR_DER_BYTES: usize = 16 * 1024;
+/// `ecdsa-with-SHA384` (1.2.840.10045.4.3.3).
+const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+/// `secp384r1` (1.3.132.0.34).
+const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+/// `rsaEncryption` (1.2.840.113549.1.1.1).
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+/// `sha256WithRSAEncryption` (1.2.840.113549.1.1.11).
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+/// `sha384WithRSAEncryption` (1.2.840.113549.1.1.12).
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+/// `sha512WithRSAEncryption` (1.2.840.113549.1.1.13).
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
+/// `id-Ed25519` (1.3.101.112).
+const OID_ED25519: &[u8] = &[0x2B, 0x65, 0x70];
+
+/// A strictly parsed, signature-verified PKCS#10 request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedCsr {
+    /// Subject `CN`, if present.
+    pub subject_cn: Option<String>,
+    /// Subject `O` values in request order.
+    pub subject_orgs: Vec<String>,
+    /// 65-byte uncompressed P-256 public key point (signature verified).
+    pub public_key: Vec<u8>,
+    /// Requested SAN `dNSName`s.
+    pub dns_names: Vec<String>,
+    /// Requested SAN `iPAddress`es.
+    pub ip_addresses: Vec<IpAddr>,
+    /// `true` when the SAN extension carried any other name type (e-mail,
+    /// URI, …), which no kubelet signer accepts.
+    pub has_other_sans: bool,
+    /// `true` when the request asks for `BasicConstraints` `cA = TRUE`
+    /// (never granted by a kubelet signer).
+    pub requests_ca: bool,
+}
+
+/// A freshly generated private key and the PEM request signed by it.
+pub struct GeneratedCsr {
+    /// PEM `CERTIFICATE REQUEST` (what goes into `spec.request`).
+    pub csr_pem: String,
+    /// PKCS#8 DER private key (zeroized on drop).
+    pub key_pkcs8_der: Zeroizing<Vec<u8>>,
+    /// PKCS#8 PEM private key (zeroized on drop).
+    pub key_pem: Zeroizing<String>,
+    /// The key's uncompressed public point.
+    pub public_key: Vec<u8>,
+}
+
+impl core::fmt::Debug for GeneratedCsr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GeneratedCsr")
+            .field("csr_pem_bytes", &self.csr_pem.len())
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Generates an ECDSA P-256 key and a PKCS#10 request for `CN=common_name`
+/// with `O=organizations` (no SANs).
+///
+/// # Errors
+/// [`AuthError`] on an empty / control-character subject or a `ring` failure.
+pub fn generate_csr(common_name: &str, organizations: &[String]) -> AuthResult<GeneratedCsr> {
+    generate_csr_with_extensions(common_name, organizations, &[])
+}
+
+/// [`generate_csr`] additionally requesting the DER `Extension`s in
+/// `extensions` (an `extensionRequest` attribute; e.g. `BasicConstraints`).
+///
+/// # Errors
+/// See [`generate_csr`].
+pub fn generate_csr_with_extensions(
+    common_name: &str,
+    organizations: &[String],
+    extensions: &[Vec<u8>],
+) -> AuthResult<GeneratedCsr> {
+    if common_name.is_empty() || common_name.chars().any(char::is_control) {
+        return Err(AuthError::invalid_argument(
+            "CSR common name must be non-empty without control characters",
+        ));
+    }
+    if organizations
+        .iter()
+        .any(|o| o.is_empty() || o.chars().any(char::is_control))
+    {
+        return Err(AuthError::invalid_argument(
+            "CSR organizations must be non-empty without control characters",
+        ));
+    }
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+        .map_err(|_err| AuthError::crypto("failed to generate P-256 keypair"))?;
+    let key_pkcs8_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
+        .map_err(|_err| AuthError::crypto("failed to parse generated P-256 keypair"))?;
+    let public_key = kp.public_key().as_ref().to_vec();
+
+    // CertificationRequestInfo ::= SEQUENCE { version 0, subject, spki, [0] attributes }
+    let mut cri_body = Vec::with_capacity(256);
+    cri_body.extend_from_slice(&der::encode_integer_unsigned(&[0]));
+    cri_body.extend_from_slice(&der::encode_name(common_name, organizations));
+    cri_body.extend_from_slice(&der::encode_ec_p256_spki(&public_key)?);
+    let attributes = if extensions.is_empty() {
+        Vec::new()
+    } else {
+        let exts = der::encode_sequence(&extensions.concat());
+        let mut attr = der::encode_oid(OID_EXTENSION_REQUEST);
+        attr.extend_from_slice(&der::encode_set(&exts));
+        der::encode_sequence(&attr)
+    };
+    cri_body.extend_from_slice(&der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &attributes));
+    let cri = der::encode_sequence(&cri_body);
+
+    let sig = kp
+        .sign(&rng, &cri)
+        .map_err(|_err| AuthError::crypto("ECDSA P-256 CSR signing failed"))?;
+    let mut body = Vec::with_capacity(cri.len() + 96);
+    body.extend_from_slice(&cri);
+    body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+    body.extend_from_slice(&der::encode_bit_string(sig.as_ref(), 0));
+    let csr_der = der::encode_sequence(&body);
+
+    Ok(GeneratedCsr {
+        csr_pem: der::encode_pem(CSR_PEM_LABEL, &csr_der),
+        key_pem: der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der),
+        key_pkcs8_der,
+        public_key,
+    })
+}
+
+/// [`generate_csr`] for the kubelet client identity of `node_name`
+/// (`CN=system:node:<node_name>`, `O=system:nodes`).
+///
+/// # Errors
+/// See [`generate_csr`].
+pub fn generate_node_client_csr(node_name: &str) -> AuthResult<GeneratedCsr> {
+    if node_name.is_empty() {
+        return Err(AuthError::invalid_argument("node name must be non-empty"));
+    }
+    generate_csr(
+        &format!("{NODE_CN_PREFIX}{node_name}"),
+        &[NODES_GROUP.to_owned()],
+    )
+}
+
+/// Parses a PEM request (exactly one `CERTIFICATE REQUEST` block) and
+/// verifies its signature.
+///
+/// # Errors
+/// [`AuthError`] when the PEM, DER, algorithm, key, or signature is invalid.
+pub fn parse_csr_pem(pem: &[u8]) -> AuthResult<ParsedCsr> {
+    let text = core::str::from_utf8(pem)
+        .map_err(|_err| AuthError::invalid_certificate("CSR PEM is not valid UTF-8"))?;
+    let blocks = der::decode_pem_all(text, CSR_PEM_LABEL)?;
+    let [block] = blocks.as_slice() else {
+        return Err(AuthError::invalid_certificate(
+            "expected exactly one CERTIFICATE REQUEST PEM block",
+        ));
+    };
+    parse_csr_der(block)
+}
+
+/// Strictly parses a DER request and verifies its `ecdsa-with-SHA256`
+/// signature with the embedded P-256 key.
+///
+/// # Errors
+/// [`AuthError`] when the DER, algorithm, key, or signature is invalid.
+pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
+    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
+        return Err(AuthError::invalid_certificate(
+            "CSR DER is empty or exceeds size limit",
+        ));
+    }
+    let mut outer = DerReader::new(der_bytes);
+    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
+    outer.ensure_empty()?;
+    let mut csr = DerReader::new(csr_body);
+    let (cri_body, cri_raw) = csr.expect_tag_with_raw(TAG_SEQUENCE)?;
+    let sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
+    let sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
+    csr.ensure_empty()?;
+
+    let mut alg = DerReader::new(sig_alg);
+    if alg.expect_tag(TAG_OID)? != OID_ECDSA_WITH_SHA256 {
+        return Err(AuthError::invalid_certificate(
+            "CSR signature algorithm must be ecdsa-with-SHA256",
+        ));
+    }
+    expect_alg_params(&mut alg, false)?;
+    let (&unused, sig) = sig_bits
+        .split_first()
+        .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
+    if unused != 0 {
+        return Err(AuthError::invalid_certificate(
+            "non-zero unused bits in CSR signature",
+        ));
+    }
+
+    let mut cri = DerReader::new(cri_body);
+    if cri.expect_tag(TAG_INTEGER)? != [0] {
+        return Err(AuthError::invalid_certificate("unsupported CSR version"));
+    }
+    let subject = cri.expect_tag(TAG_SEQUENCE)?;
+    let spki = cri.expect_tag(TAG_SEQUENCE)?;
+    let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
+    cri.ensure_empty()?;
+    validate_attributes(attributes)?;
+
+    let public_key = parse_p256_spki(spki)?;
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &public_key)
+        .verify(cri_raw, sig)
+        .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))?;
+
+    let (subject_cn, subject_orgs) = parse_subject(subject)?;
+    let mut parsed = ParsedCsr {
+        subject_cn,
+        subject_orgs,
+        public_key,
+        dns_names: Vec::new(),
+        ip_addresses: Vec::new(),
+        has_other_sans: false,
+        requests_ca: false,
+    };
+    parse_attributes(attributes, &mut parsed)?;
+    Ok(parsed)
+}
+
+/// Strict PKCS#10 structure check + self-signature verification of a PEM
+/// request for ANY signer (upstream `x509.ParseCertificateRequest` +
+/// `CheckSignature`, run on `certificatesigningrequests` create): exactly one
+/// `CERTIFICATE REQUEST` block; a version-0 `CertificationRequestInfo`; and a
+/// valid signature by the embedded key with one of ECDSA P-256 / P-384
+/// (SHA-256 / SHA-384), RSA PKCS#1 v1.5 (2048–8192 bit, SHA-256 / 384 / 512)
+/// or Ed25519.
+///
+/// # Errors
+/// [`AuthError`] naming the first structural or cryptographic defect.
+pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
+    let text = core::str::from_utf8(pem)
+        .map_err(|_err| AuthError::invalid_certificate("CSR PEM is not valid UTF-8"))?;
+    let blocks = der::decode_pem_all(text, CSR_PEM_LABEL)?;
+    let [der_bytes] = blocks.as_slice() else {
+        return Err(AuthError::invalid_certificate(
+            "expected exactly one CERTIFICATE REQUEST PEM block",
+        ));
+    };
+    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
+        return Err(AuthError::invalid_certificate(
+            "CSR DER is empty or exceeds size limit",
+        ));
+    }
+    let mut outer = DerReader::new(der_bytes);
+    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
+    outer.ensure_empty()?;
+    let mut csr = DerReader::new(csr_body);
+    let (cri_body, cri_raw) = csr.expect_tag_with_raw(TAG_SEQUENCE)?;
+    let sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
+    let sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
+    csr.ensure_empty()?;
+    let mut cri = DerReader::new(cri_body);
+    if cri.expect_tag(TAG_INTEGER)? != [0] {
+        return Err(AuthError::invalid_certificate("unsupported CSR version"));
+    }
+    let subject = cri.expect_tag(TAG_SEQUENCE)?;
+    let spki = cri.expect_tag(TAG_SEQUENCE)?;
+    let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
+    cri.ensure_empty()?;
+    parse_subject(subject)?;
+    validate_attributes(attributes)?;
+
+    let mut alg = DerReader::new(sig_alg);
+    let sig_oid = alg.expect_tag(TAG_OID)?;
+    let (&unused, sig) = sig_bits
+        .split_first()
+        .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
+    if unused != 0 {
+        return Err(AuthError::invalid_certificate(
+            "non-zero unused bits in CSR signature",
+        ));
+    }
+    let mut sr = DerReader::new(spki);
+    let key_alg = sr.expect_tag(TAG_SEQUENCE)?;
+    let key_bits = sr.expect_tag(TAG_BIT_STRING)?;
+    sr.ensure_empty()?;
+    let (&key_unused, key) = key_bits
+        .split_first()
+        .ok_or_else(|| AuthError::invalid_certificate("empty CSR public key"))?;
+    if key_unused != 0 {
+        return Err(AuthError::invalid_certificate(
+            "non-zero unused bits in CSR public key",
+        ));
+    }
+    let mut kr = DerReader::new(key_alg);
+    let key_oid = kr.expect_tag(TAG_OID)?;
+    let curve = if key_oid == OID_ID_EC_PUBLIC_KEY {
+        Some(kr.expect_tag(TAG_OID)?)
+    } else {
+        None
+    };
+    // Key parameters: the EC curve (read above) and nothing else; NULL (or
+    // absent) for RSA; absent for Ed25519.
+    expect_alg_params(&mut kr, key_oid == OID_RSA_ENCRYPTION)?;
+    // Signature parameters: NULL (or absent) for RSA PKCS#1 v1.5, absent
+    // for ECDSA / Ed25519.
+    expect_alg_params(
+        &mut alg,
+        sig_oid == OID_SHA256_WITH_RSA
+            || sig_oid == OID_SHA384_WITH_RSA
+            || sig_oid == OID_SHA512_WITH_RSA,
+    )?;
+    let algorithm: &'static dyn VerificationAlgorithm = match (key_oid, curve, sig_oid) {
+        (k, Some(c), s) if k == OID_ID_EC_PUBLIC_KEY && c == OID_PRIME256V1 => {
+            if s == OID_ECDSA_WITH_SHA256 {
+                &ECDSA_P256_SHA256_ASN1
+            } else if s == OID_ECDSA_WITH_SHA384 {
+                &ECDSA_P256_SHA384_ASN1
+            } else {
+                return Err(unsupported_csr_algorithm());
+            }
+        }
+        (k, Some(c), s) if k == OID_ID_EC_PUBLIC_KEY && c == OID_SECP384R1 => {
+            if s == OID_ECDSA_WITH_SHA256 {
+                &ECDSA_P384_SHA256_ASN1
+            } else if s == OID_ECDSA_WITH_SHA384 {
+                &ECDSA_P384_SHA384_ASN1
+            } else {
+                return Err(unsupported_csr_algorithm());
+            }
+        }
+        (k, None, s) if k == OID_RSA_ENCRYPTION => {
+            if s == OID_SHA256_WITH_RSA {
+                &RSA_PKCS1_2048_8192_SHA256
+            } else if s == OID_SHA384_WITH_RSA {
+                &RSA_PKCS1_2048_8192_SHA384
+            } else if s == OID_SHA512_WITH_RSA {
+                &RSA_PKCS1_2048_8192_SHA512
+            } else {
+                return Err(unsupported_csr_algorithm());
+            }
+        }
+        (k, None, s) if k == OID_ED25519 && s == OID_ED25519 => &ED25519,
+        _ => return Err(unsupported_csr_algorithm()),
+    };
+    UnparsedPublicKey::new(algorithm, key)
+        .verify(cri_raw, sig)
+        .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))
+}
+
+/// The remaining `AlgorithmIdentifier` parameters in `r`: absent, or (when
+/// `null_allowed`) exactly one `NULL`; anything else is refused.
+fn expect_alg_params(r: &mut DerReader<'_>, null_allowed: bool) -> AuthResult<()> {
+    if !r.is_empty() {
+        let (tag, body) = r.read_tlv()?;
+        if !(null_allowed && tag == TAG_NULL && body.is_empty()) {
+            return Err(AuthError::invalid_certificate(
+                "unexpected CSR algorithm parameters",
+            ));
+        }
+    }
+    r.ensure_empty()
+}
+
+/// Every element of `bytes` is well-formed DER (definite minimal lengths,
+/// low tag numbers, `NULL` empty, `BOOLEAN` one byte), recursing into
+/// constructed elements at most `depth` levels.
+fn validate_der_elements(bytes: &[u8], depth: u8) -> AuthResult<()> {
+    if depth == 0 {
+        return Err(AuthError::invalid_certificate(
+            "CSR attribute DER nested too deeply",
+        ));
+    }
+    let mut r = DerReader::new(bytes);
+    while !r.is_empty() {
+        let (tag, body) = r.read_tlv()?;
+        if tag & 0x1F == 0x1F {
+            return Err(AuthError::invalid_certificate(
+                "high-tag-number DER form in CSR attribute",
+            ));
+        }
+        if tag & 0x20 != 0 {
+            validate_der_elements(body, depth - 1)?;
+        } else if (tag == TAG_NULL && !body.is_empty()) || (tag == TAG_BOOLEAN && body.len() != 1) {
+            return Err(AuthError::invalid_certificate(
+                "malformed primitive DER in CSR attribute",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Exactly one well-formed DER element.
+fn validate_single_der(bytes: &[u8], what: &str) -> AuthResult<()> {
+    let check = || -> AuthResult<()> {
+        let mut r = DerReader::new(bytes);
+        let _element = r.read_tlv()?;
+        r.ensure_empty()?;
+        validate_der_elements(bytes, MAX_NESTED_DER_DEPTH)
+    };
+    check().map_err(|e| AuthError::invalid_certificate(format!("malformed DER in CSR {what}: {e}")))
+}
+
+/// Structural validation of the PKCS#10 `attributes` (`[0] SET OF
+/// Attribute`): every `Attribute` is `SEQUENCE { OID, SET OF value }` with
+/// well-formed nested DER values, and every `extensionRequest` extension is
+/// `SEQUENCE { OID, BOOLEAN?, OCTET STRING }` whose `extnValue` is exactly
+/// one well-formed DER element (upstream `x509.ParseCertificateRequest`
+/// parses all of it before accepting a request).
+fn validate_attributes(body: &[u8]) -> AuthResult<()> {
+    let mut r = DerReader::new(body);
+    while !r.is_empty() {
+        let attr = r.expect_tag(TAG_SEQUENCE)?;
+        let mut ar = DerReader::new(attr);
+        let oid = ar.expect_tag(TAG_OID)?;
+        let values = ar.expect_tag(TAG_SET)?;
+        ar.ensure_empty()?;
+        if oid.is_empty() {
+            return Err(AuthError::invalid_certificate("empty CSR attribute OID"));
+        }
+        validate_der_elements(values, MAX_NESTED_DER_DEPTH)?;
+        if oid != OID_EXTENSION_REQUEST {
+            continue;
+        }
+        let mut vr = DerReader::new(values);
+        while !vr.is_empty() {
+            let exts = vr.expect_tag(TAG_SEQUENCE)?;
+            let mut er = DerReader::new(exts);
+            while !er.is_empty() {
+                let ext = er.expect_tag(TAG_SEQUENCE)?;
+                let mut xr = DerReader::new(ext);
+                let _ext_oid = xr.expect_tag(TAG_OID)?;
+                if xr.peek_tag() == Some(TAG_BOOLEAN) {
+                    let _critical = xr.expect_tag(TAG_BOOLEAN)?;
+                }
+                let value = xr.expect_tag(TAG_OCTET_STRING)?;
+                xr.ensure_empty()?;
+                validate_single_der(value, "extension value")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_csr_algorithm() -> AuthError {
+    AuthError::invalid_certificate("unsupported CSR public key / signature algorithm")
+}
+
+fn parse_p256_spki(spki: &[u8]) -> AuthResult<Vec<u8>> {
+    let mut r = DerReader::new(spki);
+    let alg = r.expect_tag(TAG_SEQUENCE)?;
+    let bits = r.expect_tag(TAG_BIT_STRING)?;
+    r.ensure_empty()?;
+    let mut ar = DerReader::new(alg);
+    let key_oid = ar.expect_tag(TAG_OID)?;
+    let curve = ar.expect_tag(TAG_OID)?;
+    ar.ensure_empty()?;
+    if key_oid != OID_ID_EC_PUBLIC_KEY || curve != OID_PRIME256V1 {
+        return Err(AuthError::invalid_certificate(
+            "CSR public key must be ECDSA P-256",
+        ));
+    }
+    let (&unused, point) = bits
+        .split_first()
+        .ok_or_else(|| AuthError::invalid_certificate("empty CSR public key"))?;
+    if unused != 0 || point.len() != 65 || point.first() != Some(&0x04) {
+        return Err(AuthError::invalid_certificate(
+            "CSR public key must be an uncompressed P-256 point",
+        ));
+    }
+    Ok(point.to_vec())
+}
+
+fn parse_subject(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>)> {
+    let mut r = DerReader::new(body);
+    let mut cn = None;
+    let mut orgs = Vec::new();
+    while !r.is_empty() {
+        let set = r.expect_tag(TAG_SET)?;
+        let mut sr = DerReader::new(set);
+        while !sr.is_empty() {
+            let atv = sr.expect_tag(TAG_SEQUENCE)?;
+            let mut ar = DerReader::new(atv);
+            let oid = ar.expect_tag(TAG_OID)?;
+            let (tag, value) = ar.read_tlv()?;
+            ar.ensure_empty()?;
+            if oid == OID_COMMON_NAME || oid == OID_ORGANIZATION {
+                let text = der::decode_directory_string_pub(tag, value)?;
+                if oid == OID_COMMON_NAME {
+                    if cn.is_some() {
+                        return Err(AuthError::invalid_certificate(
+                            "CSR subject carries more than one CN",
+                        ));
+                    }
+                    cn = Some(text);
+                } else {
+                    orgs.push(text);
+                }
+            }
+        }
+    }
+    Ok((cn, orgs))
+}
+
+fn parse_attributes(body: &[u8], out: &mut ParsedCsr) -> AuthResult<()> {
+    let mut r = DerReader::new(body);
+    while !r.is_empty() {
+        let attr = r.expect_tag(TAG_SEQUENCE)?;
+        let mut ar = DerReader::new(attr);
+        let oid = ar.expect_tag(TAG_OID)?;
+        let values = ar.expect_tag(TAG_SET)?;
+        ar.ensure_empty()?;
+        if oid != OID_EXTENSION_REQUEST {
+            continue;
+        }
+        let mut vr = DerReader::new(values);
+        while !vr.is_empty() {
+            let exts = vr.expect_tag(TAG_SEQUENCE)?;
+            let mut er = DerReader::new(exts);
+            while !er.is_empty() {
+                let ext = er.expect_tag(TAG_SEQUENCE)?;
+                let mut xr = DerReader::new(ext);
+                let ext_oid = xr.expect_tag(TAG_OID)?;
+                if xr.peek_tag() == Some(0x01) {
+                    let _critical = xr.read_tlv()?;
+                }
+                let value = xr.expect_tag(TAG_OCTET_STRING)?;
+                xr.ensure_empty()?;
+                if ext_oid == OID_SUBJECT_ALT_NAME {
+                    out.has_other_sans |=
+                        der::parse_san_pub(value, &mut out.dns_names, &mut out.ip_addresses)?;
+                } else if ext_oid == OID_BASIC_CONSTRAINTS {
+                    out.requests_ca |= basic_constraints_is_ca(value)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A DER `BasicConstraints` extension (`cA = is_ca`), e.g. for
+/// [`generate_csr_with_extensions`].
+#[must_use]
+pub fn basic_constraints_extension(is_ca: bool) -> Vec<u8> {
+    let body = if is_ca {
+        der::encode_sequence(&der::encode_boolean(true))
+    } else {
+        der::encode_sequence(&[])
+    };
+    der::encode_extension(OID_BASIC_CONSTRAINTS, true, &body)
+}
+
+/// `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }`.
+fn basic_constraints_is_ca(value: &[u8]) -> AuthResult<bool> {
+    let mut r = DerReader::new(value);
+    let body = r.expect_tag(TAG_SEQUENCE)?;
+    r.ensure_empty()?;
+    let mut br = DerReader::new(body);
+    if br.peek_tag() == Some(TAG_BOOLEAN) {
+        let b = br.expect_tag(TAG_BOOLEAN)?;
+        return Ok(b.iter().any(|&x| x != 0));
+    }
+    Ok(false)
+}
+
+/// Requested `spec.usages` of a CSR (upstream `KeyUsage` strings).
+pub mod usages {
+    /// `digital signature`.
+    pub const DIGITAL_SIGNATURE: &str = "digital signature";
+    /// `key encipherment`.
+    pub const KEY_ENCIPHERMENT: &str = "key encipherment";
+    /// `client auth`.
+    pub const CLIENT_AUTH: &str = "client auth";
+    /// `server auth`.
+    pub const SERVER_AUTH: &str = "server auth";
+}
+
+/// Upstream `IsKubeletClientCSR` (`ValidateKubeletClientCSR`): `O` is exactly
+/// `[system:nodes]`, `CN` starts with `system:node:`, no SANs, and the usages
+/// are `client auth` plus `digital signature` (and optionally `key
+/// encipherment`). Returns the node name on success.
+///
+/// # Errors
+/// A human-readable reason the request is not a kubelet client CSR.
+pub fn validate_kubelet_client_csr<'a>(
+    csr: &'a ParsedCsr,
+    requested_usages: &[String],
+) -> Result<&'a str, String> {
+    let node = node_name_of(csr)?;
+    if csr.requests_ca {
+        return Err("kubelet client certificates must not request BasicConstraints cA".to_owned());
+    }
+    if !csr.dns_names.is_empty() || !csr.ip_addresses.is_empty() || csr.has_other_sans {
+        return Err("kubelet client certificates must not carry subjectAltNames".to_owned());
+    }
+    let allowed = [
+        usages::DIGITAL_SIGNATURE,
+        usages::KEY_ENCIPHERMENT,
+        usages::CLIENT_AUTH,
+    ];
+    check_usages(
+        requested_usages,
+        &allowed,
+        &[usages::CLIENT_AUTH, usages::DIGITAL_SIGNATURE],
+    )?;
+    Ok(node)
+}
+
+/// Upstream `IsKubeletServingCSR`: `O` is exactly `[system:nodes]`, `CN`
+/// starts with `system:node:`, at least one DNS or IP SAN and no other SAN
+/// type, and usages `server auth` + `digital signature` (optionally `key
+/// encipherment`). Returns the node name on success.
+///
+/// # Errors
+/// A human-readable reason the request is not a kubelet serving CSR.
+pub fn validate_kubelet_serving_csr<'a>(
+    csr: &'a ParsedCsr,
+    requested_usages: &[String],
+) -> Result<&'a str, String> {
+    let node = node_name_of(csr)?;
+    if csr.requests_ca {
+        return Err("kubelet serving certificates must not request BasicConstraints cA".to_owned());
+    }
+    if csr.has_other_sans {
+        return Err("kubelet serving certificates may only carry DNS and IP SANs".to_owned());
+    }
+    if csr.dns_names.is_empty() && csr.ip_addresses.is_empty() {
+        return Err("kubelet serving certificates require a DNS or IP SAN".to_owned());
+    }
+    let allowed = [
+        usages::DIGITAL_SIGNATURE,
+        usages::KEY_ENCIPHERMENT,
+        usages::SERVER_AUTH,
+    ];
+    check_usages(
+        requested_usages,
+        &allowed,
+        &[usages::SERVER_AUTH, usages::DIGITAL_SIGNATURE],
+    )?;
+    Ok(node)
+}
+
+fn node_name_of(csr: &ParsedCsr) -> Result<&str, String> {
+    if csr.subject_orgs.len() != 1
+        || csr.subject_orgs.first().map(String::as_str) != Some(NODES_GROUP)
+    {
+        return Err(format!(
+            "subject organization must be exactly [{NODES_GROUP}]"
+        ));
+    }
+    let cn = csr.subject_cn.as_deref().unwrap_or_default();
+    match cn.strip_prefix(NODE_CN_PREFIX) {
+        Some(node) if !node.is_empty() => Ok(node),
+        _ => Err(format!(
+            "subject common name must start with {NODE_CN_PREFIX:?}"
+        )),
+    }
+}
+
+fn check_usages(requested: &[String], allowed: &[&str], required: &[&str]) -> Result<(), String> {
+    if let Some(bad) = requested.iter().find(|u| !allowed.contains(&u.as_str())) {
+        return Err(format!("usage {bad:?} is not allowed"));
+    }
+    if let Some(missing) = required.iter().find(|r| !requested.iter().any(|u| u == *r)) {
+        return Err(format!("usage {missing:?} is required"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::ca::{CaBootstrapConfig, ClusterCa, LeafCertSpec};
+    use crate::clock::SystemClock;
+
+    fn client_usages() -> Vec<String> {
+        vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::CLIENT_AUTH.to_owned(),
+        ]
+    }
+
+    #[test]
+    fn generated_csr_roundtrips_and_validates_as_kubelet_client() {
+        let g = generate_node_client_csr("node-a").unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert_eq!(p.subject_cn.as_deref(), Some("system:node:node-a"));
+        assert_eq!(p.subject_orgs, vec!["system:nodes".to_owned()]);
+        assert_eq!(p.public_key, g.public_key);
+        assert_eq!(
+            validate_kubelet_client_csr(&p, &client_usages()),
+            Ok("node-a")
+        );
+        assert!(validate_kubelet_serving_csr(&p, &client_usages()).is_err());
+    }
+
+    #[test]
+    fn tampered_csr_fails_signature_verification() {
+        let g = generate_node_client_csr("node-a").unwrap();
+        let mut der = der::decode_pem_all(&g.csr_pem, CSR_PEM_LABEL)
+            .unwrap()
+            .remove(0);
+        // Flip one byte inside the CN ("node-a" -> "node-b").
+        let pos = der.windows(6).position(|w| w == b"node-a").unwrap();
+        der[pos + 5] = b'b';
+        let err = parse_csr_der(&der).unwrap_err();
+        assert!(err.to_string().contains("signature"), "{err}");
+    }
+
+    #[test]
+    fn client_validation_rejects_wrong_org_cn_and_usages() {
+        let g = generate_csr("system:node:x", &["system:masters".to_owned()]).unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert!(validate_kubelet_client_csr(&p, &client_usages()).is_err());
+        let g = generate_csr("admin", &["system:nodes".to_owned()]).unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert!(validate_kubelet_client_csr(&p, &client_usages()).is_err());
+        let g = generate_node_client_csr("x").unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        let bad = vec![
+            usages::SERVER_AUTH.to_owned(),
+            usages::CLIENT_AUTH.to_owned(),
+        ];
+        assert!(validate_kubelet_client_csr(&p, &bad).is_err());
+        assert!(validate_kubelet_client_csr(&p, &[usages::CLIENT_AUTH.to_owned()]).is_err());
+    }
+
+    #[test]
+    fn ca_signs_csr_public_key_with_time_ordered_serials() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let g = generate_node_client_csr("node-a").unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        let spec = LeafCertSpec::client("system:node:node-a", vec!["system:nodes".to_owned()])
+            .with_validity_secs(600);
+        let a = ca
+            .sign_public_key(&spec, &p.public_key, &SystemClock)
+            .unwrap();
+        let b = ca
+            .sign_public_key(&spec, &p.public_key, &SystemClock)
+            .unwrap();
+        let pa = crate::der::parse_certificate(&a.cert_der).unwrap();
+        let pb = crate::der::parse_certificate(&b.cert_der).unwrap();
+        assert_eq!(pa.subject_public_key, p.public_key);
+        assert_eq!(pa.subject_cn.as_deref(), Some("system:node:node-a"));
+        assert!(pa.has_client_auth_eku());
+        assert_eq!(pa.serial.len(), 16);
+        assert!(pb.serial > pa.serial, "serials must be time ordered");
+        assert!(pa.not_after_unix - pa.not_before_unix <= 600 + 300);
+    }
+
+    #[test]
+    fn rejects_ca_basic_constraints_requests() {
+        let ca_ext = basic_constraints_extension(true);
+        let g = generate_csr_with_extensions(
+            "system:node:x",
+            &["system:nodes".to_owned()],
+            core::slice::from_ref(&ca_ext),
+        )
+        .unwrap();
+        verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert!(p.requests_ca);
+        let err = validate_kubelet_client_csr(&p, &client_usages()).unwrap_err();
+        assert!(err.contains("cA"), "{err}");
+        let serving = vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::SERVER_AUTH.to_owned(),
+        ];
+        assert!(validate_kubelet_serving_csr(&p, &serving).is_err());
+        // A non-CA BasicConstraints is fine.
+        let g = generate_csr_with_extensions(
+            "system:node:x",
+            &["system:nodes".to_owned()],
+            &[basic_constraints_extension(false)],
+        )
+        .unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert!(!p.requests_ca);
+        assert_eq!(validate_kubelet_client_csr(&p, &client_usages()), Ok("x"));
+    }
+
+    #[test]
+    fn generic_pkcs10_verification_rejects_tampering_and_garbage() {
+        let g = generate_node_client_csr("node-a").unwrap();
+        verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+        let mut der = der::decode_pem_all(&g.csr_pem, CSR_PEM_LABEL)
+            .unwrap()
+            .remove(0);
+        let pos = der.windows(6).position(|w| w == b"node-a").unwrap();
+        der[pos + 5] = b'b';
+        let tampered = der::encode_pem(CSR_PEM_LABEL, &der);
+        assert!(verify_pkcs10_pem(tampered.as_bytes()).is_err());
+        assert!(verify_pkcs10_pem(b"not pem").is_err());
+        let junk = der::encode_pem(CSR_PEM_LABEL, &[0x30, 0x03, 0x02, 0x01, 0x00]);
+        assert!(verify_pkcs10_pem(junk.as_bytes()).is_err());
+    }
+
+    /// Rebuilds a CSR from its signed `CertificationRequestInfo`, a
+    /// (possibly altered) signature `AlgorithmIdentifier` body and the
+    /// original signature.
+    fn rebuild(der_bytes: &[u8], sig_alg_body: &[u8]) -> String {
+        let mut outer = DerReader::new(der_bytes);
+        let body = outer.expect_tag(TAG_SEQUENCE).unwrap();
+        let mut r = DerReader::new(body);
+        let (_, cri_raw) = r.expect_tag_with_raw(TAG_SEQUENCE).unwrap();
+        let _alg = r.expect_tag(TAG_SEQUENCE).unwrap();
+        let (_, _, sig_raw) = r.read_tlv_with_raw().unwrap();
+        let mut inner = cri_raw.to_vec();
+        inner.extend_from_slice(&der::encode_sequence(sig_alg_body));
+        inner.extend_from_slice(sig_raw);
+        der::encode_pem(CSR_PEM_LABEL, &der::encode_sequence(&inner))
+    }
+
+    /// P2-4: nested DER inside attributes (here a correctly SIGNED
+    /// extension whose `extnValue` is truncated DER) and algorithm
+    /// parameters is validated before a request is accepted.
+    #[test]
+    fn rejects_malformed_nested_attribute_and_algorithm_der() {
+        let orgs = ["system:nodes".to_owned()];
+        // A well-formed unknown extension is fine.
+        let ok_ext = der::encode_extension(&[0x2A, 0x03, 0x04], false, &der::encode_sequence(&[]));
+        let g = generate_csr_with_extensions("system:node:x", &orgs, &[ok_ext]).unwrap();
+        verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+        parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        // extnValue `30 05 02 01` claims 5 body bytes but carries 2.
+        for bad_value in [
+            &[0x30, 0x05, 0x02, 0x01][..],
+            &[0x30, 0x03, 0x05, 0x01, 0x00][..], // NULL with a body
+            &[0x30, 0x00, 0x30, 0x00][..],       // two elements
+            &[0x30, 0x80, 0x00, 0x00][..],       // indefinite length
+        ] {
+            let bad_ext = der::encode_extension(&[0x2A, 0x03, 0x04], false, bad_value);
+            let g = generate_csr_with_extensions("system:node:x", &orgs, &[bad_ext]).unwrap();
+            let err = verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap_err();
+            assert!(
+                err.to_string().contains("DER") || err.to_string().contains("NULL"),
+                "{bad_value:?}: {err}"
+            );
+            assert!(
+                parse_csr_pem(g.csr_pem.as_bytes()).is_err(),
+                "{bad_value:?}"
+            );
+        }
+        // Signature AlgorithmIdentifier parameters are outside the signed
+        // bytes: ECDSA must carry none.
+        let g = generate_node_client_csr("node-a").unwrap();
+        let der_bytes = der::decode_pem_all(&g.csr_pem, CSR_PEM_LABEL)
+            .unwrap()
+            .remove(0);
+        let alg_oid = der::encode_tlv(TAG_OID, OID_ECDSA_WITH_SHA256);
+        let same = rebuild(&der_bytes, &alg_oid);
+        verify_pkcs10_pem(same.as_bytes()).unwrap();
+        parse_csr_pem(same.as_bytes()).unwrap();
+        for params in [&[0x05, 0x00][..], &[0x30, 0x03, 0x02, 0x01][..]] {
+            let mut body = alg_oid.clone();
+            body.extend_from_slice(params);
+            let pem = rebuild(&der_bytes, &body);
+            assert!(verify_pkcs10_pem(pem.as_bytes()).is_err(), "{params:?}");
+            assert!(parse_csr_pem(pem.as_bytes()).is_err(), "{params:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_garbage_and_multiple_blocks() {
+        assert!(parse_csr_pem(b"not pem").is_err());
+        let g = generate_node_client_csr("n").unwrap();
+        let two = format!("{}{}", g.csr_pem, g.csr_pem);
+        assert!(parse_csr_pem(two.as_bytes()).is_err());
+        assert!(parse_csr_der(&[0x30, 0x00]).is_err());
+    }
+}

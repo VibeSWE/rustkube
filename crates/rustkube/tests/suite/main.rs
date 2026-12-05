@@ -1,5 +1,6 @@
-//! `rustkube ctl snapshot` CLI suite (one test binary): exit codes, JSON output, and the
-//! full save → verify → restore (1 and 3 voters) drill against real data dirs.
+//! `rustkube` suite (one test binary): `ctl snapshot` exit codes, JSON output, and the
+//! full save → verify → restore (1 and 3 voters) drill against real data dirs; plus the
+//! two-node `rustkube agent` join e2e ([`agent_join`]).
 
 #![allow(
     clippy::unwrap_used,
@@ -21,6 +22,8 @@ use rk_raft_store_snapshot::{
 };
 use rk_store_api::{KvEntry, Revision, TxnOutcome, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig};
+
+mod agent_join;
 
 fn test_dir(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR"))

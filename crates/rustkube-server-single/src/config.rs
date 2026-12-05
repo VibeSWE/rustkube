@@ -279,9 +279,78 @@ pub struct ServerConfig {
     /// state lives under `<data-dir>/csi-local`, CSI targets under
     /// `<data-dir>/kubelet/csi`.
     pub local_csi: bool,
+    /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
+    pub agent_join: Option<AgentJoin>,
+}
+
+/// Default lifetime of kubelet client certificates issued to joined agents.
+pub const DEFAULT_KUBELET_CERT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Default age of a joined worker's `kube-node-lease` Lease after which it
+/// is tainted `node.kubernetes.io/unreachable:NoSchedule` (upstream
+/// `nodeLeaseDurationSeconds`).
+pub const DEFAULT_NODE_LEASE_GRACE: Duration = Duration::from_secs(40);
+
+/// Remote `rustkube agent` join settings: kubelet TLS bootstrap tokens
+/// (`<id>.<secret>`, group `system:bootstrappers`), the in-process
+/// `certificates.k8s.io/v1` approver + signer, the multi-node Node
+/// authorizer, Lease-age readiness of joined workers, and an unpinned
+/// scheduler.
+///
+/// `bootstrap_tokens` may be EMPTY (`--enable-agent-join`): enrollment is
+/// then closed, yet every already joined node keeps renewing its client
+/// certificate as itself (`selfnodeclient`) and stays confined by the Node
+/// authorizer.
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgentJoin {
+    /// Accepted bootstrap tokens (secret: never printed by `Debug`).
+    pub bootstrap_tokens: Vec<String>,
+    /// Upper bound of issued kubelet certificate lifetimes (a CSR's
+    /// `expirationSeconds` may only shorten it, never below 10 minutes).
+    pub kubelet_cert_ttl: Duration,
+    /// A joined worker whose Lease is older than this is tainted
+    /// `unreachable:NoSchedule` (no new Pods) until it renews again.
+    pub node_lease_grace: Duration,
+}
+
+impl Default for AgentJoin {
+    fn default() -> Self {
+        Self {
+            bootstrap_tokens: Vec::new(),
+            kubelet_cert_ttl: DEFAULT_KUBELET_CERT_TTL,
+            node_lease_grace: DEFAULT_NODE_LEASE_GRACE,
+        }
+    }
+}
+
+impl core::fmt::Debug for AgentJoin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AgentJoin")
+            .field("bootstrap_tokens", &self.bootstrap_tokens.len())
+            .field("kubelet_cert_ttl", &self.kubelet_cert_ttl)
+            .field("node_lease_grace", &self.node_lease_grace)
+            .finish()
+    }
 }
 
 impl ServerConfig {
+    /// The in-process CSR approver / signer configuration of agent-join mode
+    /// (`None` without `--enable-agent-join`). The control plane's own
+    /// [`ServerConfig::node_name`] is RESERVED from the start, so a
+    /// bootstrap token can never claim it, even before the local kubelet
+    /// registers its `Node`.
+    #[must_use]
+    pub fn csr_controller_config(&self) -> Option<rk_controller_manager::csr::CsrControllerConfig> {
+        let join = self.agent_join.as_ref()?;
+        Some(rk_controller_manager::csr::CsrControllerConfig {
+            max_duration: join.kubelet_cert_ttl,
+            // Enrollment closed (`--enable-agent-join` without tokens): only
+            // `selfnodeclient` renewals are approved.
+            approve_bootstrap: !join.bootstrap_tokens.is_empty(),
+            reserved_node_names: vec![self.node_name.clone()],
+            ..rk_controller_manager::csr::CsrControllerConfig::default()
+        })
+    }
+
     /// Defaults rooted at `data_dir`: durable store, `rustkube-rt` runtime.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
@@ -316,6 +385,7 @@ impl ServerConfig {
             rt_pod_cgroup_parent: None,
             rt_pod_cgroup_root: None,
             local_csi: true,
+            agent_join: None,
         }
     }
 
@@ -428,6 +498,14 @@ impl ServerConfig {
             return Err(err_config(format!(
                 "--insecure-registry {bad:?} must be a bare host[:port]"
             )));
+        }
+        if let Some(join) = &self.agent_join {
+            if join.node_lease_grace < Duration::from_secs(1) {
+                return Err(err_config("agent join node lease grace must be >= 1s"));
+            }
+            if join.kubelet_cert_ttl < Duration::from_secs(600) {
+                return Err(err_config("--kubelet-cert-ttl-secs must be >= 600"));
+            }
         }
         if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
             return Err(err_config(

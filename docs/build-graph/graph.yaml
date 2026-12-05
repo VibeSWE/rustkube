@@ -2034,7 +2034,7 @@
   title: '`rustkube agent` remote join with NodeAuthorizer and NodeRestriction'
   phase: 2
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rustkube-server-single
   - rk-client-remote

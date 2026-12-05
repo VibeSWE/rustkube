@@ -45,6 +45,9 @@
 //!   condition taints, zone-rate-limited NoExecute tainting, taint
 //!   eviction), all sharing `ControllerRevision` history and a
 //!   [`workloads::DeadlineTimer`] on the injected runtime clock.
+//! * **[`csr`] (agent join):** `certificates.k8s.io/v1` kubelet CSR
+//!   auto-approver (`nodeclient` / `selfnodeclient` policy) and cluster-CA
+//!   signer for `kube-apiserver-client-kubelet` / `kubelet-serving`.
 //! * **[`manager::ControllerManager`]:** unified runner with shared
 //!   informers, optional fenced leader election, per-controller graceful
 //!   shutdown, and `--dry-run`.
@@ -61,6 +64,7 @@
     )
 )]
 
+pub mod csr;
 pub mod deployment;
 pub mod endpointslice;
 pub mod gc;
