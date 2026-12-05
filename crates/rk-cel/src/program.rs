@@ -83,6 +83,7 @@ impl ProgramKey {
 /// Bitflag constants for [`CompiledProgram::flags`].
 const PROG_USES_OLD_SELF: u8 = 1 << 0;
 const PROG_OPTIONAL_OLD_SELF: u8 = 1 << 1;
+const PROG_USES_INPUT_BYTE_CONSERVATION: u8 = 1 << 2;
 
 /// Immutable, `Send + Sync` compiled CEL program ready for direct zero-JSON evaluation
 /// over [`rk_dyndoc::ValueRef`].
@@ -126,7 +127,7 @@ impl CompiledProgram {
             config.max_ast_nodes,
         )?;
         let tc = typecheck(&arena, env, config.max_ast_depth)?;
-        let estimated_cost = estimate_static_cost(
+        let static_cost = estimate_static_cost(
             &arena,
             env,
             &tc.node_types,
@@ -141,13 +142,16 @@ impl CompiledProgram {
         if env.is_optional_old_self() {
             flags |= PROG_OPTIONAL_OLD_SELF;
         }
+        if static_cost.uses_input_byte_conservation {
+            flags |= PROG_USES_INPUT_BYTE_CONSERVATION;
+        }
         Ok(Self {
             source: source.to_owned(),
             arena: Box::new(arena),
             node_types: tc.node_types,
             compiled_regexes: tc.compiled_regexes,
             result_type: tc.root_type,
-            estimated_cost,
+            estimated_cost: static_cost.estimate,
             config: *config,
             key: ProgramKey::compute(source, env),
             flags,
@@ -176,6 +180,13 @@ impl CompiledProgram {
     #[must_use]
     pub const fn is_optional_old_self(&self) -> bool {
         (self.flags & PROG_OPTIONAL_OLD_SELF) != 0
+    }
+
+    /// Returns `true` if static cost analysis relied on Kubernetes' 3 MiB input-byte
+    /// conservation bound (which is enforced unconditionally at evaluation entry).
+    #[must_use]
+    pub const fn uses_input_byte_conservation(&self) -> bool {
+        (self.flags & PROG_USES_INPUT_BYTE_CONSERVATION) != 0
     }
 
     /// Returns `true` if this rule should be skipped on `CREATE` (when `oldSelf` is absent),
@@ -223,6 +234,7 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
+            self.uses_input_byte_conservation(),
             &ctx,
             &mut cost,
             &mut scratch,
@@ -266,6 +278,7 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
+            self.uses_input_byte_conservation(),
             &ctx,
             cost,
             scratch,
@@ -290,6 +303,7 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
+            self.uses_input_byte_conservation(),
             ctx,
             cost,
             scratch,
@@ -314,6 +328,7 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
+            self.uses_input_byte_conservation(),
             ctx,
             &mut cost,
             scratch,
@@ -499,7 +514,7 @@ impl CompiledRuleSet {
         })
     }
 
-    /// Compiles with default per-rule and per-CRD (`10_000_000`) budgets.
+    /// Compiles with default per-rule (`10_000_000`) and per-CRD (`100_000_000`) budgets.
     pub fn compile_default(
         specs: &[ValidationRuleSpec],
         self_type: &CelType,

@@ -9,6 +9,9 @@
     clippy::cognitive_complexity
 )]
 
+#[path = "suite/k3s_crd_corpus.rs"]
+mod k3s_crd_corpus;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -1320,8 +1323,8 @@ fn p1_4_static_cost_optional_props_range_and_sets() {
     // 3. sets.contains / intersects / equivalent are priced as O(M * N).
     let sets_big_env = CompileEnv::new(CelType::object(
         ObjectSchema::new()
-            .with_field("a", CelType::list_bounded(CelType::Int, 2_000))
-            .with_field("b", CelType::list_bounded(CelType::Int, 2_000)),
+            .with_field("a", CelType::list_bounded(CelType::Int, 4_000))
+            .with_field("b", CelType::list_bounded(CelType::Int, 4_000)),
     ));
     assert_eq!(
         CompiledProgram::compile("sets.contains(self.a, self.b)", &sets_big_env)
@@ -3245,9 +3248,18 @@ fn r6_fix2_elem_eq_cost_depth_cutoff_and_hidden_preserved_fields() {
         );
     }
 
-    // Unbounded preserve-unknown-fields singleton set exceeds default 1M budget (3 MiB / 6 * 3 > 1M),
+    // Unbounded preserve-unknown-fields singleton set exceeds a 1M budget (3 MiB / 6 * 3 > 1M),
     // and under a generous static budget its static_max_cost >= actual_runtime_cost.
-    let err = CompiledProgram::compile("self.unboundedA != self.unboundedB", &env).unwrap_err();
+    let one_m_cfg = CompileConfig {
+        static_cost_budget: 1_000_000,
+        ..CompileConfig::default()
+    };
+    let err = CompiledProgram::compile_with_config(
+        "self.unboundedA != self.unboundedB",
+        &env,
+        &one_m_cfg,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), CelErrorKind::CostBudgetExceeded);
     let generous_cfg = CompileConfig {
         static_cost_budget: 20_000_000,
@@ -4423,8 +4435,12 @@ fn r10_computed_string_size_preserved_through_containers_optionals_and_comprehen
     }
 
     // String transforms (`lowerAscii`, `upperAscii`, `trim`) on a 3.6M-byte computed string
-    // incur 3 * 360k = 1.08M cost units (> default 1M budget), so default compile rejects them
+    // incur 3 * 360k = 1.08M cost units (> 1M budget), so a 1M static budget rejects them
     // and an expanded budget satisfies `cost_used <= estimated_cost().max`.
+    let one_m_cfg = CompileConfig {
+        static_cost_budget: 1_000_000,
+        ..CompileConfig::default()
+    };
     let big_cfg = CompileConfig {
         static_cost_budget: 2_000_000,
         runtime_cost_budget: 2_000_000,
@@ -4435,11 +4451,11 @@ fn r10_computed_string_size_preserved_through_containers_optionals_and_comprehen
         "''.startsWith((self + self).upperAscii())",
         "''.startsWith((self + self).trim())",
     ] {
-        let err = CompiledProgram::compile(expr, &env).unwrap_err();
+        let err = CompiledProgram::compile_with_config(expr, &env, &one_m_cfg).unwrap_err();
         assert_eq!(
             err.kind(),
             CelErrorKind::CostBudgetExceeded,
-            "expected default 1M budget rejection for {expr}, got {err:?}"
+            "expected 1M budget rejection for {expr}, got {err:?}"
         );
         let prog = CompiledProgram::compile_with_config(expr, &env, &big_cfg).unwrap();
         let outcome = prog
@@ -4717,12 +4733,16 @@ fn r12_fix5_ternary_map_value_does_not_inflate_filtered_key_bound() {
     }
 
     // Joining `{'k': self}` with a non-empty list `[self]` MUST preserve `self`'s 3 MiB bound
-    // and reject under the default 1M budget, and indexing `['k']` MUST still preserve value `self`.
+    // and reject under a 1M budget, and indexing `['k']` MUST still preserve value `self`.
+    let one_m_cfg = CompileConfig {
+        static_cost_budget: 1_000_000,
+        ..CompileConfig::default()
+    };
     for expr in [
         "(true ? {'k': self} : [self]).filter(k, true)[0].split('').reverse().size() == 1",
         "(true ? {'k': self} : [])['k'].split('').reverse().size() == 1",
     ] {
-        let err = CompiledProgram::compile(expr, &env).unwrap_err();
+        let err = CompiledProgram::compile_with_config(expr, &env, &one_m_cfg).unwrap_err();
         assert_eq!(
             err.kind(),
             CelErrorKind::CostBudgetExceeded,

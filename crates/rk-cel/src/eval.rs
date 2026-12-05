@@ -16,8 +16,8 @@ use rk_dyndoc::{DynNode, ValueRef};
 use crate::ast::{
     BinaryOp, CompKind, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY, UnaryOp,
 };
-use crate::cost::CostTracker;
-use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1};
+use crate::cost::{CostTracker, MAX_K8S_OBJECT_BYTES};
+use crate::error::{CelError, CelErrorKind, err_cold, err_cost_budget, err_depth_limit, err_msg1};
 use crate::regex_nfa::{NfaRegex, NfaScratch};
 use crate::schema::{CelListType, CelType, ObjectSchema};
 use crate::stdlib::{eval_global, eval_method, eval_namespaced};
@@ -125,6 +125,150 @@ pub struct EvalOutcome {
 
 const _: () = assert!(core::mem::size_of::<EvalOutcome>() <= 64);
 
+/// Exact canonical JSON byte length of a quoted and escaped string (zero allocations).
+#[inline]
+fn json_escaped_str_bytes(s: &str) -> u64 {
+    let mut len = (s.len() as u64).saturating_add(2);
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => {
+                len = len.saturating_add(1);
+            }
+            0x00..=0x1f => {
+                len = len.saturating_add(5);
+            }
+            _ => {}
+        }
+    }
+    len
+}
+
+#[inline]
+const fn u64_decimal_len(mut v: u64) -> u64 {
+    let mut n = 1u64;
+    while v >= 10 {
+        v /= 10;
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+const fn i64_decimal_len(v: i64) -> u64 {
+    let sign = if v < 0 { 1u64 } else { 0u64 };
+    sign + u64_decimal_len(v.unsigned_abs())
+}
+
+struct CountingFmtWriter {
+    len: u64,
+    has_dot_or_exp: bool,
+}
+
+impl std::fmt::Write for CountingFmtWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.len = self.len.saturating_add(s.len() as u64);
+        if !self.has_dot_or_exp && s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+            self.has_dot_or_exp = true;
+        }
+        Ok(())
+    }
+}
+
+/// Exact canonical JSON byte length of `f64` matching `rk_dyndoc::encode::write_f64`
+/// with zero heap allocations.
+fn f64_canonical_json_bytes(v: f64) -> u64 {
+    use std::fmt::Write as _;
+    if !v.is_finite() {
+        return 4; // "null"
+    }
+    let bits = v.to_bits();
+    if bits == 0 {
+        return 3; // "0.0"
+    }
+    if bits == (-0.0f64).to_bits() {
+        return 4; // "-0.0"
+    }
+    let abs = v.abs();
+    let use_exp = !(1e-6..1e21).contains(&abs);
+    let mut cw = CountingFmtWriter {
+        len: 0,
+        has_dot_or_exp: false,
+    };
+    let res = if use_exp {
+        write!(cw, "{v:e}")
+    } else {
+        write!(cw, "{v}")
+    };
+    if res.is_err() {
+        return 32;
+    }
+    if cw.has_dot_or_exp {
+        cw.len
+    } else {
+        cw.len.saturating_add(2)
+    }
+}
+
+/// Enforces that `val`'s canonical JSON serialized byte length does not exceed `limit`
+/// (3 MiB for KEP-2876 object-size bounds & input-byte conservation), with zero heap
+/// allocations and immediate early exit as soon as `limit` is exceeded.
+fn check_input_bytes_limit(val: ValueRef<'_>, limit: u64) -> Result<(), CelError> {
+    let mut total = 0u64;
+    accumulate_canonical_json_bytes(val, limit, 0, &mut total)
+}
+
+fn accumulate_canonical_json_bytes(
+    val: ValueRef<'_>,
+    limit: u64,
+    depth: usize,
+    total: &mut u64,
+) -> Result<(), CelError> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err(err_depth_limit(MAX_EVAL_DEPTH));
+    }
+    let add = match val.raw() {
+        DynNode::Null | DynNode::Bool(true) => 4,
+        DynNode::Bool(false) => 5,
+        DynNode::Int(v) => i64_decimal_len(v),
+        DynNode::Uint(v) => u64_decimal_len(v),
+        DynNode::Float(v) => f64_canonical_json_bytes(v),
+        DynNode::String(_) => json_escaped_str_bytes(val.as_str().unwrap_or("")),
+        DynNode::Array(_) => {
+            let n = val.len() as u64;
+            let overhead = 2u64.saturating_add(n.saturating_sub(1));
+            *total = total.saturating_add(overhead);
+            if *total > limit {
+                return Err(err_cost_budget(*total, limit));
+            }
+            for elem in val.array_iter() {
+                accumulate_canonical_json_bytes(elem, limit, depth + 1, total)?;
+            }
+            return Ok(());
+        }
+        DynNode::Object(_) => {
+            let n = val.len() as u64;
+            let overhead = 2u64.saturating_add(n.saturating_sub(1));
+            *total = total.saturating_add(overhead);
+            if *total > limit {
+                return Err(err_cost_budget(*total, limit));
+            }
+            for (k, v) in val.object_entries() {
+                *total = total.saturating_add(json_escaped_str_bytes(k).saturating_add(1));
+                if *total > limit {
+                    return Err(err_cost_budget(*total, limit));
+                }
+                accumulate_canonical_json_bytes(v, limit, depth + 1, total)?;
+            }
+            return Ok(());
+        }
+    };
+    *total = total.saturating_add(add);
+    if *total > limit {
+        return Err(err_cost_budget(*total, limit));
+    }
+    Ok(())
+}
+
 /// Evaluates `arena` against `ctx`, threading an explicit [`CostTracker`] so consumed
 /// cost is preserved on BOTH `Ok` and `Err` outcomes.
 #[allow(clippy::too_many_arguments)]
@@ -133,10 +277,20 @@ pub(crate) fn evaluate_with_cost<'a>(
     node_types: &'a [CelType],
     compiled_regexes: &'a [(ExprId, NfaRegex)],
     optional_old_self: bool,
+    enforce_input_byte_limit: bool,
     ctx: &EvalContext<'a>,
     cost: &mut CostTracker,
     scratch: &mut EvalScratch,
 ) -> Result<CelValue<'a>, CelError> {
+    if enforce_input_byte_limit {
+        check_input_bytes_limit(ctx.self_val, MAX_K8S_OBJECT_BYTES)?;
+        if let Some(old) = ctx.old_self {
+            check_input_bytes_limit(old, MAX_K8S_OBJECT_BYTES)?;
+        }
+        for extra in ctx.extra_vars {
+            check_input_bytes_limit(extra.value, MAX_K8S_OBJECT_BYTES)?;
+        }
+    }
     scratch.bytes_buf.clear();
     let mut ev = Evaluator {
         arena,

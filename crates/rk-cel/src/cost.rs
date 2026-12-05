@@ -7,21 +7,42 @@
 
 use crate::ast::{BinaryOp, CompKind, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY};
 use crate::error::{CelError, err_cost_budget, err_depth_limit};
-use crate::regex_nfa::{MAX_CAPTURE_GROUPS, MAX_REGEX_STATES, NfaRegex};
+use crate::regex_nfa::{MAX_CAPTURE_GROUPS, MAX_REGEX_BYTES, MAX_REGEX_STATES, NfaRegex};
 use crate::schema::{CelListType, CelType, ListSchema, ObjectSchema, UNBOUNDED};
 use crate::stdlib::MAX_FLATTEN_DEPTH;
 use crate::typecheck::CompileEnv;
 
-/// Default per-rule KEP-2876 static cost budget (`1_000_000` cost units).
-pub const DEFAULT_PER_RULE_COST_BUDGET: u64 = 1_000_000;
-/// Default per-CRD aggregate static cost budget (`10_000_000` cost units).
-pub const DEFAULT_PER_CRD_COST_BUDGET: u64 = 10_000_000;
-/// Default per-evaluation runtime cost budget (`1_000_000` cost units).
+/// Default per-rule KEP-2876 static cost budget (`10_000_000` cost units, matching
+/// upstream Kubernetes `apiextensions-apiserver` `StaticEstimatedCostLimit`).
+pub const DEFAULT_PER_RULE_COST_BUDGET: u64 = 10_000_000;
+/// Default per-CRD aggregate static cost budget (`100_000_000` cost units, matching
+/// upstream Kubernetes `apiextensions-apiserver` `StaticEstimatedCRDCostLimit`).
+pub const DEFAULT_PER_CRD_COST_BUDGET: u64 = 100_000_000;
+/// Default per-evaluation runtime cost budget (`1_000_000` cost units, matching
+/// upstream Kubernetes `PerCallLimit`).
 pub const DEFAULT_RUNTIME_COST_BUDGET: u64 = 1_000_000;
 /// Maximum Kubernetes serialized API object size used to bound unsized schemas (3 MiB).
 pub const MAX_K8S_OBJECT_BYTES: u64 = 3 * 1024 * 1024;
 /// Shared safety upper bound for `lists.range(n)` in both static cost estimation and runtime.
 pub(crate) const MAX_LIST_RANGE_LEN: u64 = 10_000;
+/// Worst-case UTF-8 byte length produced by `string(...)` / `format(...)` on any scalar
+/// (`f64::Display` formats `-2.2250738585072014e-308` / `-5e-324` to 327 bytes; `"%.20f"`
+/// on `f64::MIN` formats to 331 bytes; 336 covers all scalar stringifications with headroom).
+const MAX_SCALAR_STRING_BYTES: u64 = 336;
+/// Extra byte headroom added to a `quantity(s)` input length to bound `Quantity::as_str()`
+/// after `BinarySI` shift (`<= 19` digits), nano carry (`+1`), sign (`+1`), alignment zeros
+/// (`+2`), and decimal exponent suffix (`<= 12` bytes).
+const QUANTITY_PARSE_STRING_HEADROOM: u64 = 36;
+/// Worst-case UTF-8 byte length of a `Quantity` produced by `add`/`sub`, bounded by
+/// `rk_api_meta::Quantity`'s 4096 significant-digit limit plus sign, zero padding, and suffix.
+const MAX_QUANTITY_ARITH_STRING_BYTES: u64 = 4128;
+
+/// Result of KEP-2876 static cost analysis.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StaticCostResult {
+    pub(crate) estimate: CostEstimate,
+    pub(crate) uses_input_byte_conservation: bool,
+}
 
 /// Static cost estimate interval `[min, max]` produced by KEP-2876 analysis.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -101,21 +122,27 @@ pub(crate) fn estimate_static_cost(
     compiled_regexes: &[(ExprId, NfaRegex)],
     budget: u64,
     max_depth: usize,
-) -> Result<CostEstimate, CelError> {
+) -> Result<StaticCostResult, CelError> {
     let mut est = StaticCostEstimator {
         arena,
         env,
         node_types,
+        node_costs: vec![None; node_types.len()],
         node_sizes: vec![None; node_types.len()],
         compiled_regexes,
         max_depth,
         scopes: Vec::new(),
+        zero_pass_var: None,
+        used_input_byte_conservation: false,
     };
     let (cost, _size) = est.eval_node(arena.root, 0)?;
     if cost.max > budget {
         return Err(err_cost_budget(cost.max, budget));
     }
-    Ok(cost)
+    Ok(StaticCostResult {
+        estimate: cost,
+        uses_input_byte_conservation: est.used_input_byte_conservation,
+    })
 }
 
 /// Conservative minimum JSON serialized bytes per element for an unbounded schema node
@@ -126,13 +153,14 @@ pub(crate) fn estimate_static_cost(
 /// with exact `N.saturating_sub(1)` commas and `min(4, inner)` for nullable required fields.
 pub(crate) fn min_serialized_bytes(ty: &CelType, depth: usize) -> u64 {
     if depth > 32 {
-        return 2;
+        return 1;
     }
     match ty {
         CelType::Bool | CelType::Null | CelType::Duration => 4,
-        CelType::Int | CelType::Uint | CelType::Double | CelType::IntOrString => 1,
         CelType::Timestamp => 12,
         CelType::Quantity => 3,
+        CelType::String { .. } | CelType::Bytes { .. } | CelType::List(_) | CelType::Map(_) => 2,
+        CelType::Optional(inner) => min_serialized_bytes(inner, depth + 1),
         CelType::Object(obj) => {
             let mut min_size = 2u64; // `{}`
             let mut req_count = 0u64;
@@ -160,7 +188,8 @@ pub(crate) fn min_serialized_bytes(ty: &CelType, depth: usize) -> u64 {
                 total
             }
         }
-        _ => 2,
+        // `Int`, `Uint`, `Double`, `IntOrString`, `Dyn`, and any unknown type can serialize as `0` (1 B).
+        _ => 1,
     }
 }
 
@@ -231,8 +260,53 @@ fn worst_case_size(ty: &CelType) -> u64 {
         }
         CelType::Object(obj) => object_worst_case_visible_entries(obj),
         CelType::Optional(inner) => worst_case_size(inner),
+        CelType::Quantity => MAX_K8S_OBJECT_BYTES.saturating_add(QUANTITY_PARSE_STRING_HEADROOM),
         CelType::IntOrString | CelType::Dyn => MAX_K8S_OBJECT_BYTES,
         _ => 1,
+    }
+}
+
+/// Returns `true` when any static worst-case size bound derived from `ty` (or a nested
+/// descendant of `ty`) relies on Kubernetes' 3 MiB [`MAX_K8S_OBJECT_BYTES`] object-size cap.
+fn type_relies_on_object_size_cap(ty: &CelType, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    match ty {
+        CelType::String { max_length } => {
+            *max_length == UNBOUNDED || max_length.saturating_mul(4) > MAX_K8S_OBJECT_BYTES
+        }
+        CelType::Bytes { max_length } => {
+            *max_length == UNBOUNDED || *max_length > MAX_K8S_OBJECT_BYTES
+        }
+        CelType::IntOrString | CelType::Dyn | CelType::Quantity => true,
+        CelType::Optional(inner) => type_relies_on_object_size_cap(inner, depth + 1),
+        CelType::List(ls) => {
+            ls.max_items == UNBOUNDED || type_relies_on_object_size_cap(&ls.elem, depth + 1)
+        }
+        CelType::Map(ms) => {
+            ms.max_properties == UNBOUNDED
+                || type_relies_on_object_size_cap(&ms.key, depth + 1)
+                || type_relies_on_object_size_cap(&ms.value, depth + 1)
+        }
+        CelType::Object(obj) => {
+            obj.preserve_unknown_fields()
+                || (obj.additional_properties().is_some() && obj.max_properties().is_none())
+                || obj
+                    .additional_properties()
+                    .is_some_and(|ap| type_relies_on_object_size_cap(ap, depth + 1))
+                || obj
+                    .fields()
+                    .iter()
+                    .any(|(_, ft)| type_relies_on_object_size_cap(ft, depth + 1))
+                || (obj.is_embedded_resource()
+                    && ["apiVersion", "kind", "metadata"].iter().any(|&name| {
+                        obj.field(name).is_none()
+                            && ObjectSchema::embedded_resource_field_ref(name)
+                                .is_some_and(|ft| type_relies_on_object_size_cap(ft, depth + 1))
+                    }))
+        }
+        _ => false,
     }
 }
 
@@ -241,6 +315,22 @@ const fn string_traversal_cost(len: u64) -> u64 {
     // KEP-2876 charges ceil(len / 10) for linear string traversals (min 1).
     let q = len / 10;
     let r = if len % 10 != 0 { 1 } else { 0 };
+    let c = q.saturating_add(r);
+    if c == 0 { 1 } else { c }
+}
+
+/// Upstream `cel-go` `RegexStringLengthCostFactor = 0.25`: `ceil(pattern_bytes / 4)` (min 1),
+/// capped at [`MAX_REGEX_BYTES`] because runtime compilation rejects longer patterns.
+#[inline]
+pub(crate) const fn regex_pattern_cost(pat_bytes: u64) -> u64 {
+    let max_bytes = MAX_REGEX_BYTES as u64;
+    let capped = if pat_bytes > max_bytes {
+        max_bytes
+    } else {
+        pat_bytes
+    };
+    let q = capped / 4;
+    let r = if capped % 4 != 0 { 1 } else { 0 };
     let c = q.saturating_add(r);
     if c == 0 { 1 } else { c }
 }
@@ -1963,15 +2053,22 @@ struct StaticCostEstimator<'a> {
     arena: &'a ExprArena,
     env: &'a CompileEnv,
     node_types: &'a [CelType],
+    node_costs: Vec<Option<CostEstimate>>,
     node_sizes: Vec<Option<NodeSize>>,
     compiled_regexes: &'a [(ExprId, NfaRegex)],
     max_depth: usize,
     scopes: Vec<ScopeVar>,
+    zero_pass_var: Option<u32>,
+    used_input_byte_conservation: bool,
 }
 
 impl<'a> StaticCostEstimator<'a> {
     fn type_of(&self, id: ExprId) -> &'a CelType {
         self.node_types.get(id.as_usize()).unwrap_or(&CelType::Dyn)
+    }
+
+    fn cost_of(&self, id: ExprId) -> Option<CostEstimate> {
+        self.node_costs.get(id.as_usize()).copied().flatten()
     }
 
     fn size_of(&self, id: ExprId) -> Option<NodeSize> {
@@ -1985,13 +2082,6 @@ impl<'a> StaticCostEstimator<'a> {
             }
         }
         None
-    }
-
-    fn regex_states(&self, call_id: ExprId) -> u64 {
-        self.find_compiled_regex(call_id)
-            .map_or(MAX_REGEX_STATES as u64, |re| {
-                (re.state_count() as u64).max(1)
-            })
     }
 
     /// Upper bound on runtime cost charged by PikeVM capture search (`find`, `findAll`,
@@ -2946,6 +3036,17 @@ impl<'a> StaticCostEstimator<'a> {
         if next_depth > self.max_depth {
             return Err(err_depth_limit(self.max_depth));
         }
+        // During an input-byte-conservation zero-size pass for `var_idx`, any subexpression
+        // that does not reference `var_idx` (including nested/shadowed comprehensions) has
+        // the exact same cost and size already computed in the full-size pass — reuse in O(1)
+        // so nested comprehensions never trigger O(2^d) re-traversals.
+        if let Some(var_idx) = self.zero_pass_var {
+            if !self.expr_uses_var(id, var_idx, 0) {
+                if let (Some(c), Some(s)) = (self.cost_of(id), self.size_of(id)) {
+                    return Ok((c, s));
+                }
+            }
+        }
         let Some(expr) = self.arena.node(id) else {
             return Ok((CostEstimate::constant(1), NodeSize::leaf(1)));
         };
@@ -2963,9 +3064,14 @@ impl<'a> StaticCostEstimator<'a> {
                 Ok((CostEstimate::constant(0), NodeSize::leaf(len)))
             }
             Expr::Ident(idx) => {
-                let sz = self
-                    .lookup_scope_size(idx)
-                    .unwrap_or_else(|| NodeSize::from_type(ty));
+                let sz = if let Some(scoped) = self.lookup_scope_size(idx) {
+                    scoped
+                } else {
+                    if type_relies_on_object_size_cap(ty, 0) {
+                        self.used_input_byte_conservation = true;
+                    }
+                    NodeSize::from_type(ty)
+                };
                 Ok((CostEstimate::constant(1), sz))
             }
             Expr::List { start, len } => self.eval_list_lit(start, len, next_depth),
@@ -3012,8 +3118,13 @@ impl<'a> StaticCostEstimator<'a> {
                 body,
             } => self.eval_comprehension(iter_range, iter_var, kind, filter, body, next_depth),
         }?;
-        if let Some(slot) = self.node_sizes.get_mut(id.as_usize()) {
-            *slot = Some(res.1);
+        if self.zero_pass_var.is_none() {
+            if let Some(slot) = self.node_costs.get_mut(id.as_usize()) {
+                *slot = Some(res.0);
+            }
+            if let Some(slot) = self.node_sizes.get_mut(id.as_usize()) {
+                *slot = Some(res.1);
+            }
         }
         Ok(res)
     }
@@ -3041,11 +3152,20 @@ impl<'a> StaticCostEstimator<'a> {
             let mut elem = if let CelType::Object(obj) = unwrap_one_optional(operand_ty) {
                 let field_name = self.arena.str_at(field);
                 if let Some(declared_ty) = object_cel_field_type(obj, field_name) {
+                    if type_relies_on_object_size_cap(declared_ty, 0) {
+                        self.used_input_byte_conservation = true;
+                    }
                     NodeSize::from_type(declared_ty)
                 } else {
+                    if type_relies_on_object_size_cap(base_res_ty, 0) {
+                        self.used_input_byte_conservation = true;
+                    }
                     os.index_elem(base_res_ty)
                 }
             } else {
+                if type_relies_on_object_size_cap(base_res_ty, 0) {
+                    self.used_input_byte_conservation = true;
+                }
                 os.index_elem(base_res_ty)
             };
             if is_opt_result {
@@ -3077,17 +3197,29 @@ impl<'a> StaticCostEstimator<'a> {
             if let Some(Expr::StringLit(s_idx)) = self.arena.node(index) {
                 let key = self.arena.str_at(s_idx);
                 if let Some(declared_ty) = object_cel_field_type(obj, key) {
+                    if type_relies_on_object_size_cap(declared_ty, 0) {
+                        self.used_input_byte_conservation = true;
+                    }
                     NodeSize::from_type(declared_ty)
                 } else {
+                    if type_relies_on_object_size_cap(base_res_ty, 0) {
+                        self.used_input_byte_conservation = true;
+                    }
                     os.index_elem(base_res_ty)
                 }
             } else {
+                if type_relies_on_object_size_cap(operand_ty, 0) {
+                    self.used_input_byte_conservation = true;
+                }
                 let keys = self
                     .arena
                     .collect_reachable_string_literals(index, self.max_depth);
                 object_computed_index_size(obj, keys.as_deref())
             }
         } else {
+            if type_relies_on_object_size_cap(base_res_ty, 0) {
+                self.used_input_byte_conservation = true;
+            }
             os.index_elem(base_res_ty)
         };
         if is_opt_result {
@@ -3556,7 +3688,23 @@ impl<'a> StaticCostEstimator<'a> {
         };
         match func {
             "matches" => {
-                let re_factor = self.regex_states(call_id);
+                let pat_arg_idx = if target.is_present() && target_ns != Some("regex") {
+                    0
+                } else {
+                    1
+                };
+                let pat_id = arg_ids.get(pat_arg_idx).copied();
+                let pat_ns = if pat_arg_idx == 0 { arg0_ns } else { arg1_ns };
+                let pat_len = match pat_id.and_then(|id| self.arena.node(id)) {
+                    Some(Expr::StringLit(idx)) => self.arena.str_at(idx).len() as u64,
+                    _ => match pat_id.map(|id| self.type_of(id)) {
+                        Some(CelType::String { max_length }) if *max_length != UNBOUNDED => {
+                            string_byte_bound(*max_length, MAX_REGEX_BYTES as u64).max(pat_ns.size)
+                        }
+                        _ => MAX_REGEX_BYTES as u64,
+                    },
+                };
+                let re_factor = regex_pattern_cost(pat_len);
                 (
                     1u64.saturating_add(string_traversal_cost(text_len).saturating_mul(re_factor)),
                     NodeSize::leaf(1),
@@ -3695,13 +3843,33 @@ impl<'a> StaticCostEstimator<'a> {
                     .first()
                     .map_or(&CelType::Dyn, |&id| self.type_of(id));
                 let out_len = match arg0_ty {
-                    CelType::String { .. }
-                    | CelType::Bytes { .. }
-                    | CelType::Url
-                    | CelType::IntOrString
-                    | CelType::Dyn => arg0_ns.size,
-                    _ => arg0_ns.size.max(64),
+                    CelType::String { .. } | CelType::Bytes { .. } | CelType::Url => arg0_ns.size,
+                    CelType::Quantity => arg0_ns.size.max(64),
+                    CelType::Bool => 5,
+                    CelType::Int | CelType::Uint => 20,
+                    CelType::Timestamp => 35,
+                    CelType::Duration | CelType::Ip | CelType::Cidr => 64,
+                    CelType::Double => MAX_SCALAR_STRING_BYTES,
+                    _ => arg0_ns.size.max(MAX_SCALAR_STRING_BYTES),
                 };
+                (1, NodeSize::leaf(out_len))
+            }
+            "quantity" if !target.is_present() && arg_ids.len() == 1 => {
+                let out_len = arg0_ns
+                    .size
+                    .saturating_add(QUANTITY_PARSE_STRING_HEADROOM)
+                    .max(64);
+                (1, NodeSize::leaf(out_len))
+            }
+            "add" | "sub"
+                if target.is_present()
+                    && arg_ids.len() == 1
+                    && matches!(res_ty, CelType::Quantity) =>
+            {
+                let out_len = recv_ns
+                    .size
+                    .max(arg0_ns.size)
+                    .max(MAX_QUANTITY_ARITH_STRING_BYTES);
                 (1, NodeSize::leaf(out_len))
             }
             "bytes" | "url" if !target.is_present() && arg_ids.len() == 1 => {
@@ -4016,9 +4184,11 @@ impl<'a> StaticCostEstimator<'a> {
                         .first()
                         .map_or(1, |&id| type_elem_worst_case_size(self.type_of(id)))
                 });
-                let out_len = recv_ns
-                    .size
-                    .saturating_add(arg0_ns.size.saturating_mul(arg0_elem.max(32)));
+                let out_len = recv_ns.size.saturating_add(
+                    arg0_ns
+                        .size
+                        .saturating_mul(arg0_elem.max(MAX_SCALAR_STRING_BYTES)),
+                );
                 (
                     string_traversal_cost(recv_ns.size).saturating_add(1),
                     NodeSize::leaf(out_len),
@@ -4336,6 +4506,18 @@ impl<'a> StaticCostEstimator<'a> {
         self.scopes.pop();
         let (fc, bc, body_ns) = inner_res?;
 
+        let per_iter_zero_opt = self.conserved_zero_iter_cost(
+            iter_range,
+            range_ty,
+            range_ns,
+            iter_var,
+            iter_var_ty,
+            iter_var_ns,
+            filter,
+            body,
+            depth,
+        )?;
+
         let per_iter_max = 1u64.saturating_add(fc.max).saturating_add(bc.max).max(1);
         // Runtime object comprehensions charge 1 unit per hidden/preserved raw entry scanned
         // without evaluating the predicate/body (`eval.rs`). Only charge hidden-entry scan units
@@ -4349,13 +4531,31 @@ impl<'a> StaticCostEstimator<'a> {
             }
         }
         if range_ns.may_have_hidden_obj() {
+            self.used_input_byte_conservation = true;
             raw_obj_entries = raw_obj_entries.max(MAX_K8S_OBJECT_BYTES / 6);
         }
         let hidden_scan_max = raw_obj_entries.saturating_sub(range_ns.size);
-        let loop_max = range_ns
-            .size
-            .saturating_mul(per_iter_max)
-            .saturating_add(hidden_scan_max);
+        let naive_loop = range_ns.size.saturating_mul(per_iter_max);
+        let bounded_loop = if let Some(per_iter_zero) = per_iter_zero_opt {
+            // Extreme point of {0 <= x_i <= M, sum x_i <= B}: at most ceil(B / M) iterations
+            // can reach full size M; the remaining iterations are bounded by `per_iter_zero`.
+            let full_iters = MAX_K8S_OBJECT_BYTES
+                .div_ceil(iter_var_ns.size.max(1))
+                .min(range_ns.size);
+            let zero_iters = range_ns.size.saturating_sub(full_iters);
+            let conserved = zero_iters
+                .saturating_mul(per_iter_zero)
+                .saturating_add(full_iters.saturating_mul(per_iter_max));
+            if conserved < naive_loop {
+                self.used_input_byte_conservation = true;
+                conserved
+            } else {
+                naive_loop
+            }
+        } else {
+            naive_loop
+        };
+        let loop_max = bounded_loop.saturating_add(hidden_scan_max);
         let alloc_overhead = match kind {
             CompKind::Filter | CompKind::Map | CompKind::MapFilter => 10u64,
             CompKind::All | CompKind::Exists | CompKind::ExistsOne => 1u64,
@@ -4370,6 +4570,323 @@ impl<'a> StaticCostEstimator<'a> {
         let out_size =
             self.comprehension_out_size(kind, range_ns, iter_var_ty, iter_var_ns, body, body_ns);
         Ok((total, out_size))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conserved_zero_iter_cost(
+        &mut self,
+        iter_range: ExprId,
+        range_ty: &CelType,
+        range_ns: NodeSize,
+        iter_var: u32,
+        iter_var_ty: &CelType,
+        iter_var_ns: NodeSize,
+        filter: ExprId,
+        body: ExprId,
+        depth: usize,
+    ) -> Result<Option<u64>, CelError> {
+        let uses_iter_var =
+            self.expr_uses_var(filter, iter_var, 0) || self.expr_uses_var(body, iter_var, 0);
+        let can_conserve = self.zero_pass_var.is_none()
+            && uses_iter_var
+            && matches!(range_ty, CelType::Map(_) | CelType::List(_))
+            && matches!(iter_var_ty, CelType::String { .. })
+            && range_ns.size > 1
+            && iter_var_ns.size > 0
+            && range_ns.size.saturating_mul(iter_var_ns.size) > MAX_K8S_OBJECT_BYTES
+            && self.is_direct_input_container(iter_range, 0)
+            && self.is_strictly_affine_in_var(filter, iter_var, 0)
+            && self.is_strictly_affine_in_var(body, iter_var, 0);
+        if !can_conserve {
+            return Ok(None);
+        }
+        self.scopes.push(ScopeVar {
+            name_idx: iter_var,
+            size: NodeSize::leaf(0),
+        });
+        self.zero_pass_var = Some(iter_var);
+        let zero_res = (|| {
+            let (fc0, _) = if filter.is_present() {
+                self.eval_node(filter, depth)?
+            } else {
+                (CostEstimate::constant(0), NodeSize::leaf(1))
+            };
+            let (bc0, _) = self.eval_node(body, depth)?;
+            Ok::<_, CelError>((fc0, bc0))
+        })();
+        self.zero_pass_var = None;
+        self.scopes.pop();
+        let (fc0, bc0) = zero_res?;
+        Ok(Some(
+            1u64.saturating_add(fc0.max).saturating_add(bc0.max).max(1),
+        ))
+    }
+
+    /// Returns `true` when `id` evaluates strictly to a container whose elements/keys are
+    /// disjoint slices of the raw input Kubernetes object (`<= MAX_K8S_OBJECT_BYTES`), so
+    /// the sum of element/key byte lengths across all iterations cannot exceed `3 MiB`.
+    fn is_direct_input_container(&self, id: ExprId, depth: usize) -> bool {
+        if !id.is_present() || depth > self.max_depth {
+            return false;
+        }
+        let Some(expr) = self.arena.node(id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(idx) => {
+                self.lookup_scope_size(idx).is_none()
+                    && matches!(self.arena.str_at(idx), "self" | "oldSelf")
+            }
+            Expr::Select { operand, flags, .. } => {
+                (flags & SELECT_TEST_ONLY) == 0
+                    && self.is_direct_input_container(operand, depth + 1)
+            }
+            Expr::Index { operand, .. } => self.is_direct_input_container(operand, depth + 1),
+            Expr::Comprehension {
+                iter_range,
+                kind: CompKind::Filter,
+                ..
+            } => self.is_direct_input_container(iter_range, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `id` references `var_idx` outside any shadowing comprehension scope.
+    fn expr_uses_var(&self, id: ExprId, var_idx: u32, depth: usize) -> bool {
+        if !id.is_present() || depth > self.max_depth {
+            return true;
+        }
+        let Some(expr) = self.arena.node(id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(idx) => idx == var_idx,
+            Expr::Unary { operand, .. } | Expr::Select { operand, .. } => {
+                self.expr_uses_var(operand, var_idx, depth + 1)
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_uses_var(lhs, var_idx, depth + 1)
+                    || self.expr_uses_var(rhs, var_idx, depth + 1)
+            }
+            Expr::Index { operand, index, .. } => {
+                self.expr_uses_var(operand, var_idx, depth + 1)
+                    || self.expr_uses_var(index, var_idx, depth + 1)
+            }
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.expr_uses_var(cond, var_idx, depth + 1)
+                    || self.expr_uses_var(then_br, var_idx, depth + 1)
+                    || self.expr_uses_var(else_br, var_idx, depth + 1)
+            }
+            Expr::Call {
+                target,
+                args_start,
+                args_len,
+                ..
+            } => {
+                if target.is_present() && self.expr_uses_var(target, var_idx, depth + 1) {
+                    return true;
+                }
+                self.arena
+                    .arg_slice(args_start, args_len)
+                    .iter()
+                    .any(|&arg| self.expr_uses_var(arg, var_idx, depth + 1))
+            }
+            Expr::List { start, len } => self
+                .arena
+                .arg_slice(start, len)
+                .iter()
+                .any(|&e| self.expr_uses_var(e, var_idx, depth + 1)),
+            Expr::Map { start, len } => self.arena.map_slice(start, len).iter().any(|entry| {
+                self.expr_uses_var(entry.key, var_idx, depth + 1)
+                    || self.expr_uses_var(entry.value, var_idx, depth + 1)
+            }),
+            Expr::Comprehension {
+                iter_range,
+                iter_var,
+                filter,
+                body,
+                ..
+            } => {
+                if self.expr_uses_var(iter_range, var_idx, depth + 1) {
+                    return true;
+                }
+                if iter_var == var_idx {
+                    return false;
+                }
+                self.expr_uses_var(filter, var_idx, depth + 1)
+                    || self.expr_uses_var(body, var_idx, depth + 1)
+            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Uint(_)
+            | Expr::Double(_)
+            | Expr::StringLit(_)
+            | Expr::BytesLit(_) => false,
+        }
+    }
+
+    /// Returns `true` when every runtime cost contribution of `var_idx` in `id` is
+    /// provably affine (non-decreasing, non-concave `c0 + c1 * len(var)`) so total cost
+    /// over `N` disjoint input elements with `sum len(x_i) <= B` is bounded by
+    /// `(N - 1) * cost(0) + cost(B)`.
+    fn is_strictly_affine_in_var(&self, id: ExprId, var_idx: u32, depth: usize) -> bool {
+        if !id.is_present() {
+            return true;
+        }
+        if depth > self.max_depth {
+            return false;
+        }
+        if !self.expr_uses_var(id, var_idx, depth) {
+            return true;
+        }
+        let Some(expr) = self.arena.node(id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(idx) => idx == var_idx,
+            Expr::Unary { operand, .. } => {
+                self.is_strictly_affine_in_var(operand, var_idx, depth + 1)
+            }
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.is_strictly_affine_in_var(cond, var_idx, depth + 1)
+                    && self.is_strictly_affine_in_var(then_br, var_idx, depth + 1)
+                    && self.is_strictly_affine_in_var(else_br, var_idx, depth + 1)
+            }
+            Expr::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And | BinaryOp::Or => {
+                    self.is_strictly_affine_in_var(lhs, var_idx, depth + 1)
+                        && self.is_strictly_affine_in_var(rhs, var_idx, depth + 1)
+                }
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => {
+                    // Reject string/bytes/list/map comparisons where `min(lhs, rhs)` is concave.
+                    let scalar_cmp = matches!(
+                        self.type_of(lhs),
+                        CelType::Int
+                            | CelType::Uint
+                            | CelType::Double
+                            | CelType::Bool
+                            | CelType::Null
+                    ) && matches!(
+                        self.type_of(rhs),
+                        CelType::Int
+                            | CelType::Uint
+                            | CelType::Double
+                            | CelType::Bool
+                            | CelType::Null
+                    );
+                    scalar_cmp
+                        && self.is_strictly_affine_in_var(lhs, var_idx, depth + 1)
+                        && self.is_strictly_affine_in_var(rhs, var_idx, depth + 1)
+                }
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                    let numeric = matches!(
+                        self.type_of(lhs),
+                        CelType::Int | CelType::Uint | CelType::Double
+                    ) && matches!(
+                        self.type_of(rhs),
+                        CelType::Int | CelType::Uint | CelType::Double
+                    );
+                    numeric
+                        && self.is_strictly_affine_in_var(lhs, var_idx, depth + 1)
+                        && self.is_strictly_affine_in_var(rhs, var_idx, depth + 1)
+                }
+                BinaryOp::In => false,
+            },
+            Expr::Index { operand, index, .. } => {
+                matches!(self.type_of(operand), CelType::List(_))
+                    && !self.expr_uses_var(index, var_idx, depth + 1)
+                    && self.is_strictly_affine_in_var(operand, var_idx, depth + 1)
+            }
+            Expr::Call {
+                target,
+                func,
+                args_start,
+                args_len,
+            } => self.is_affine_call_in_var(target, func, args_start, args_len, var_idx, depth),
+            _ => false,
+        }
+    }
+
+    fn is_affine_call_in_var(
+        &self,
+        target: ExprId,
+        func: u32,
+        args_start: u32,
+        args_len: u32,
+        var_idx: u32,
+        depth: usize,
+    ) -> bool {
+        let name = self.arena.str_at(func);
+        let args = self.arena.arg_slice(args_start, args_len);
+        let no_var_in_args = |slice: &[ExprId]| {
+            slice
+                .iter()
+                .all(|&a| !self.expr_uses_var(a, var_idx, depth + 1))
+        };
+        match name {
+            "matches" => {
+                if target.is_present() {
+                    args.len() == 1
+                        && self.is_strictly_affine_in_var(target, var_idx, depth + 1)
+                        && no_var_in_args(args)
+                } else if let [text_arg, pat_arg] = args {
+                    self.is_strictly_affine_in_var(*text_arg, var_idx, depth + 1)
+                        && !self.expr_uses_var(*pat_arg, var_idx, depth + 1)
+                } else {
+                    false
+                }
+            }
+            "contains" | "startsWith" | "endsWith" => {
+                target.is_present()
+                    && matches!(self.type_of(target), CelType::String { .. })
+                    && args.len() == 1
+                    && self.is_strictly_affine_in_var(target, var_idx, depth + 1)
+                    && no_var_in_args(args)
+            }
+            "lowerAscii" | "upperAscii" | "trim" => {
+                target.is_present()
+                    && args.is_empty()
+                    && self.is_strictly_affine_in_var(target, var_idx, depth + 1)
+            }
+            "split" | "substring" => {
+                target.is_present()
+                    && matches!(self.type_of(target), CelType::String { .. })
+                    && self.is_strictly_affine_in_var(target, var_idx, depth + 1)
+                    && no_var_in_args(args)
+            }
+            "size" => {
+                if target.is_present() {
+                    args.is_empty()
+                        && matches!(
+                            self.type_of(target),
+                            CelType::String { .. } | CelType::List(_)
+                        )
+                        && self.is_strictly_affine_in_var(target, var_idx, depth + 1)
+                } else if let [arg0] = args {
+                    matches!(
+                        self.type_of(*arg0),
+                        CelType::String { .. } | CelType::List(_)
+                    ) && self.is_strictly_affine_in_var(*arg0, var_idx, depth + 1)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 
     fn comprehension_out_size(
@@ -4514,5 +5031,17 @@ mod tests {
         .expect("parse schema");
         // `{"n":0,"ts":null}` = 2 + (1+1+3) + (2+4+3) + 1 comma = 17 B.
         assert_eq!(min_serialized_bytes(&from_json, 0), 17);
+
+        // R3 P1-3: `Dyn` and depth-fallback both have 1-byte minimum (JSON `0`).
+        assert_eq!(min_serialized_bytes(&CelType::Dyn, 0), 1);
+        assert_eq!(min_serialized_bytes(&CelType::Dyn, 33), 1);
+        let req_dyn = CelType::object(ObjectSchema::new().with_required_field("x", CelType::Dyn));
+        // `{"x":0}` = 7 B (not 8 B); list element stride = 8 B -> 393,216 >= 360,000.
+        assert_eq!(min_serialized_bytes(&req_dyn, 0), 7);
+
+        // R3 P1-3: Embedded resource with zero declared fields still relies on 3 MiB cap
+        // via its unshadowed implicit `metadata`/`apiVersion`/`kind` fields.
+        let bare_embedded = CelType::object(ObjectSchema::new().with_embedded_resource(true));
+        assert!(type_relies_on_object_size_cap(&bare_embedded, 0));
     }
 }

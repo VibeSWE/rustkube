@@ -525,12 +525,13 @@ fn eval_matches<'a>(
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
     let str_units = (text.len() as u64 / 10).max(1);
+    let re_units = crate::cost::regex_pattern_cost(pattern.len() as u64);
     if let Some(re) = precompiled {
-        cost.charge(str_units.saturating_mul((re.state_count() as u64).max(1)))?;
+        cost.charge(str_units.saturating_mul(re_units))?;
         Ok(CelValue::Bool(re.is_match_with_scratch(text, re_scratch)))
     } else {
         let re = NfaRegex::compile(pattern)?;
-        cost.charge(str_units.saturating_mul((re.state_count() as u64).max(1)))?;
+        cost.charge(str_units.saturating_mul(re_units))?;
         Ok(CelValue::Bool(re.is_match_with_scratch(text, re_scratch)))
     }
 }
