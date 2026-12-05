@@ -1467,7 +1467,7 @@
   title: Server-side Table printing and JSON/protobuf content negotiation
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   soft_after: []
@@ -1551,7 +1551,7 @@
   title: kubectl logs (-f, --previous, --since, --tail, -c)
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - first-pod-single-node
   - rk-apiserver-node-proxy
@@ -1614,7 +1614,7 @@
   title: kubectl auth can-i, auth whoami, create token, --as
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   - rk-authn
