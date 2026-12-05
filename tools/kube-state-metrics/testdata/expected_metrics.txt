@@ -1,0 +1,433 @@
+# TYPE kube_certificatesigningrequest_cert_length gauge
+kube_certificatesigningrequest_cert_length{certificatesigningrequest="ksm-csr-1",signer_name="kubernetes.io/kube-apiserver-client"} 67
+# TYPE kube_certificatesigningrequest_condition gauge
+kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="approved",signer_name="kubernetes.io/kube-apiserver-client"} 1
+kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="denied",signer_name="kubernetes.io/kube-apiserver-client"} 0
+kube_certificatesigningrequest_condition{certificatesigningrequest="ksm-csr-1",condition="failed",signer_name="kubernetes.io/kube-apiserver-client"} 0
+# TYPE kube_certificatesigningrequest_created gauge
+kube_certificatesigningrequest_created{certificatesigningrequest="ksm-csr-1",signer_name="kubernetes.io/kube-apiserver-client"} <normalized>
+# TYPE kube_configmap_created gauge
+kube_configmap_created{configmap="app-config",namespace="ksm-e2e"} <normalized>
+# TYPE kube_configmap_info gauge
+kube_configmap_info{configmap="app-config",namespace="ksm-e2e"} 1
+# TYPE kube_configmap_metadata_resource_version gauge
+kube_configmap_metadata_resource_version{configmap="app-config",namespace="ksm-e2e"} <normalized>
+# TYPE kube_cronjob_created gauge
+kube_cronjob_created{cronjob="nightly",namespace="ksm-e2e"} <normalized>
+# TYPE kube_cronjob_info gauge
+kube_cronjob_info{concurrency_policy="Allow",cronjob="nightly",namespace="ksm-e2e",schedule="0 3 * * *",timezone="local"} 1
+# TYPE kube_cronjob_metadata_resource_version gauge
+kube_cronjob_metadata_resource_version{cronjob="nightly",namespace="ksm-e2e"} <normalized>
+# TYPE kube_cronjob_next_schedule_time gauge
+kube_cronjob_next_schedule_time{cronjob="nightly",namespace="ksm-e2e"} <normalized>
+# TYPE kube_cronjob_spec_failed_job_history_limit gauge
+kube_cronjob_spec_failed_job_history_limit{cronjob="nightly",namespace="ksm-e2e"} 1
+# TYPE kube_cronjob_spec_successful_job_history_limit gauge
+kube_cronjob_spec_successful_job_history_limit{cronjob="nightly",namespace="ksm-e2e"} 3
+# TYPE kube_cronjob_spec_suspend gauge
+kube_cronjob_spec_suspend{cronjob="nightly",namespace="ksm-e2e"} 0
+# TYPE kube_cronjob_status_active gauge
+kube_cronjob_status_active{cronjob="nightly",namespace="ksm-e2e"} 0
+# TYPE kube_cronjob_status_last_schedule_time gauge
+kube_cronjob_status_last_schedule_time{cronjob="nightly",namespace="ksm-e2e"} 1.767323045e+09
+# TYPE kube_cronjob_status_last_successful_time gauge
+kube_cronjob_status_last_successful_time{cronjob="nightly",namespace="ksm-e2e"} 1.767323045e+09
+# TYPE kube_daemonset_created gauge
+kube_daemonset_created{daemonset="agent",namespace="ksm-e2e"} <normalized>
+# TYPE kube_daemonset_metadata_generation gauge
+kube_daemonset_metadata_generation{daemonset="agent",namespace="ksm-e2e"} 1
+# TYPE kube_daemonset_status_current_number_scheduled gauge
+kube_daemonset_status_current_number_scheduled{daemonset="agent",namespace="ksm-e2e"} 1
+# TYPE kube_daemonset_status_desired_number_scheduled gauge
+kube_daemonset_status_desired_number_scheduled{daemonset="agent",namespace="ksm-e2e"} 1
+# TYPE kube_daemonset_status_number_available gauge
+kube_daemonset_status_number_available{daemonset="agent",namespace="ksm-e2e"} 1
+# TYPE kube_daemonset_status_number_misscheduled gauge
+kube_daemonset_status_number_misscheduled{daemonset="agent",namespace="ksm-e2e"} 0
+# TYPE kube_daemonset_status_number_ready gauge
+kube_daemonset_status_number_ready{daemonset="agent",namespace="ksm-e2e"} 1
+# TYPE kube_daemonset_status_number_unavailable gauge
+kube_daemonset_status_number_unavailable{daemonset="agent",namespace="ksm-e2e"} 0
+# TYPE kube_daemonset_status_observed_generation gauge
+kube_daemonset_status_observed_generation{daemonset="agent",namespace="ksm-e2e"} 1
+# TYPE kube_daemonset_status_updated_number_scheduled gauge
+kube_daemonset_status_updated_number_scheduled{daemonset="agent",namespace="ksm-e2e"} 1
+# TYPE kube_deployment_created gauge
+kube_deployment_created{deployment="web",namespace="ksm-e2e"} <normalized>
+# TYPE kube_deployment_metadata_generation gauge
+kube_deployment_metadata_generation{deployment="web",namespace="ksm-e2e"} 1
+# TYPE kube_deployment_owner gauge
+kube_deployment_owner{deployment="web",namespace="ksm-e2e",owner_kind="",owner_name=""} 1
+# TYPE kube_deployment_spec_paused gauge
+kube_deployment_spec_paused{deployment="web",namespace="ksm-e2e"} 0
+# TYPE kube_deployment_spec_replicas gauge
+kube_deployment_spec_replicas{deployment="web",namespace="ksm-e2e"} 2
+# TYPE kube_deployment_spec_strategy_rollingupdate_max_surge gauge
+kube_deployment_spec_strategy_rollingupdate_max_surge{deployment="web",namespace="ksm-e2e"} 1
+# TYPE kube_deployment_spec_strategy_rollingupdate_max_unavailable gauge
+kube_deployment_spec_strategy_rollingupdate_max_unavailable{deployment="web",namespace="ksm-e2e"} 0
+# TYPE kube_deployment_status_condition gauge
+kube_deployment_status_condition{condition="Available",deployment="web",namespace="ksm-e2e",reason="MinimumReplicasUnavailable",status="false"} 1
+kube_deployment_status_condition{condition="Available",deployment="web",namespace="ksm-e2e",reason="MinimumReplicasUnavailable",status="true"} 0
+kube_deployment_status_condition{condition="Available",deployment="web",namespace="ksm-e2e",reason="MinimumReplicasUnavailable",status="unknown"} 0
+# TYPE kube_deployment_status_observed_generation gauge
+kube_deployment_status_observed_generation{deployment="web",namespace="ksm-e2e"} 1
+# TYPE kube_deployment_status_replicas gauge
+kube_deployment_status_replicas{deployment="web",namespace="ksm-e2e"} 2
+# TYPE kube_deployment_status_replicas_available gauge
+kube_deployment_status_replicas_available{deployment="web",namespace="ksm-e2e"} 1
+# TYPE kube_deployment_status_replicas_ready gauge
+kube_deployment_status_replicas_ready{deployment="web",namespace="ksm-e2e"} 1
+# TYPE kube_deployment_status_replicas_unavailable gauge
+kube_deployment_status_replicas_unavailable{deployment="web",namespace="ksm-e2e"} 1
+# TYPE kube_deployment_status_replicas_updated gauge
+kube_deployment_status_replicas_updated{deployment="web",namespace="ksm-e2e"} 2
+# TYPE kube_endpointslice_created gauge
+kube_endpointslice_created{endpointslice="web-abcde",namespace="ksm-e2e"} <normalized>
+# TYPE kube_endpointslice_endpoints gauge
+kube_endpointslice_endpoints{address="10.244.1.5",endpoint_nodename="ksm-node-1",endpoint_zone="",endpointslice="web-abcde",hostname="",namespace="ksm-e2e",ready="true",serving="true",targetref_kind="Pod",targetref_name="web-0",targetref_namespace="ksm-e2e",terminating="false"} 1
+# TYPE kube_endpointslice_info gauge
+kube_endpointslice_info{addresstype="IPv4",endpointslice="web-abcde",namespace="ksm-e2e"} 1
+# TYPE kube_endpointslice_ports gauge
+kube_endpointslice_ports{endpointslice="web-abcde",namespace="ksm-e2e",port_name="http",port_number="8080",port_protocol="TCP"} 1
+# TYPE kube_horizontalpodautoscaler_created gauge
+kube_horizontalpodautoscaler_created{horizontalpodautoscaler="web",namespace="ksm-e2e"} <normalized>
+# TYPE kube_horizontalpodautoscaler_info gauge
+kube_horizontalpodautoscaler_info{horizontalpodautoscaler="web",namespace="ksm-e2e",scaletargetref_api_version="apps/v1",scaletargetref_kind="Deployment",scaletargetref_name="web"} 1
+# TYPE kube_horizontalpodautoscaler_metadata_generation gauge
+kube_horizontalpodautoscaler_metadata_generation{horizontalpodautoscaler="web",namespace="ksm-e2e"} 0
+# TYPE kube_horizontalpodautoscaler_spec_max_replicas gauge
+kube_horizontalpodautoscaler_spec_max_replicas{horizontalpodautoscaler="web",namespace="ksm-e2e"} 6
+# TYPE kube_horizontalpodautoscaler_spec_min_replicas gauge
+kube_horizontalpodautoscaler_spec_min_replicas{horizontalpodautoscaler="web",namespace="ksm-e2e"} 2
+# TYPE kube_horizontalpodautoscaler_spec_target_metric gauge
+kube_horizontalpodautoscaler_spec_target_metric{container="",horizontalpodautoscaler="web",metric_name="cpu",metric_target_type="utilization",namespace="ksm-e2e"} 70
+kube_horizontalpodautoscaler_spec_target_metric{container="",horizontalpodautoscaler="web",metric_name="memory",metric_target_type="average",namespace="ksm-e2e"} 1.048576e+08
+# TYPE kube_horizontalpodautoscaler_status_condition gauge
+kube_horizontalpodautoscaler_status_condition{condition="AbleToScale",horizontalpodautoscaler="web",namespace="ksm-e2e",status="false"} 0
+kube_horizontalpodautoscaler_status_condition{condition="AbleToScale",horizontalpodautoscaler="web",namespace="ksm-e2e",status="true"} 1
+kube_horizontalpodautoscaler_status_condition{condition="AbleToScale",horizontalpodautoscaler="web",namespace="ksm-e2e",status="unknown"} 0
+# TYPE kube_horizontalpodautoscaler_status_current_replicas gauge
+kube_horizontalpodautoscaler_status_current_replicas{horizontalpodautoscaler="web",namespace="ksm-e2e"} 2
+# TYPE kube_horizontalpodautoscaler_status_desired_replicas gauge
+kube_horizontalpodautoscaler_status_desired_replicas{horizontalpodautoscaler="web",namespace="ksm-e2e"} 3
+# TYPE kube_ingress_created gauge
+kube_ingress_created{ingress="web",namespace="ksm-e2e"} <normalized>
+# TYPE kube_ingress_info gauge
+kube_ingress_info{ingress="web",ingressclass="ksm-nginx",namespace="ksm-e2e"} 1
+# TYPE kube_ingress_metadata_resource_version gauge
+kube_ingress_metadata_resource_version{ingress="web",namespace="ksm-e2e"} <normalized>
+# TYPE kube_ingress_path gauge
+kube_ingress_path{host="web.example.com",ingress="web",namespace="ksm-e2e",path="/",path_type="Prefix",service_name="web",service_port="80"} 1
+# TYPE kube_ingress_tls gauge
+kube_ingress_tls{ingress="web",namespace="ksm-e2e",secret="web-tls",tls_host="web.example.com"} 1
+# TYPE kube_job_complete gauge
+kube_job_complete{condition="false",job_name="migrate",namespace="ksm-e2e"} 0
+kube_job_complete{condition="true",job_name="migrate",namespace="ksm-e2e"} 1
+kube_job_complete{condition="unknown",job_name="migrate",namespace="ksm-e2e"} 0
+# TYPE kube_job_created gauge
+kube_job_created{job_name="migrate",namespace="ksm-e2e"} <normalized>
+# TYPE kube_job_info gauge
+kube_job_info{job_name="migrate",namespace="ksm-e2e"} 1
+# TYPE kube_job_owner gauge
+kube_job_owner{job_name="migrate",namespace="ksm-e2e",owner_is_controller="",owner_kind="",owner_name=""} 1
+# TYPE kube_job_spec_active_deadline_seconds gauge
+kube_job_spec_active_deadline_seconds{job_name="migrate",namespace="ksm-e2e"} 600
+# TYPE kube_job_spec_completions gauge
+kube_job_spec_completions{job_name="migrate",namespace="ksm-e2e"} 1
+# TYPE kube_job_spec_parallelism gauge
+kube_job_spec_parallelism{job_name="migrate",namespace="ksm-e2e"} 1
+# TYPE kube_job_status_active gauge
+kube_job_status_active{job_name="migrate",namespace="ksm-e2e"} 0
+# TYPE kube_job_status_completion_time gauge
+kube_job_status_completion_time{job_name="migrate",namespace="ksm-e2e"} 1.767323045e+09
+# TYPE kube_job_status_failed gauge
+kube_job_status_failed{job_name="migrate",namespace="ksm-e2e"} 0
+# TYPE kube_job_status_ready gauge
+kube_job_status_ready{job_name="migrate",namespace="ksm-e2e"} 0
+# TYPE kube_job_status_start_time gauge
+kube_job_status_start_time{job_name="migrate",namespace="ksm-e2e"} 1.767323045e+09
+# TYPE kube_job_status_succeeded gauge
+kube_job_status_succeeded{job_name="migrate",namespace="ksm-e2e"} 1
+# TYPE kube_lease_owner gauge
+kube_lease_owner{lease="leader",lease_holder="web-0",namespace="ksm-e2e",owner_kind="",owner_name=""} 1
+# TYPE kube_lease_renew_time gauge
+kube_lease_renew_time{lease="leader",namespace="ksm-e2e"} 1.767323045e+09
+# TYPE kube_limitrange gauge
+kube_limitrange{constraint="default",limitrange="limits",namespace="ksm-e2e",resource="cpu",type="Container"} 0.5
+kube_limitrange{constraint="defaultRequest",limitrange="limits",namespace="ksm-e2e",resource="cpu",type="Container"} 0.1
+kube_limitrange{constraint="max",limitrange="limits",namespace="ksm-e2e",resource="cpu",type="Container"} 2
+# TYPE kube_limitrange_created gauge
+kube_limitrange_created{limitrange="limits",namespace="ksm-e2e"} <normalized>
+# TYPE kube_mutatingadmissionpolicy_created gauge
+kube_mutatingadmissionpolicy_created{mutatingadmissionpolicy="ksm-map",namespace=""} <normalized>
+# TYPE kube_mutatingadmissionpolicy_info gauge
+kube_mutatingadmissionpolicy_info{failure_policy="Fail",mutatingadmissionpolicy="ksm-map",namespace="",param_api_version="",param_kind="",reinvocation_policy="Never"} 1
+# TYPE kube_mutatingadmissionpolicybinding_created gauge
+kube_mutatingadmissionpolicybinding_created{mutatingadmissionpolicybinding="ksm-mapb",namespace=""} <normalized>
+# TYPE kube_mutatingadmissionpolicybinding_info gauge
+kube_mutatingadmissionpolicybinding_info{mutatingadmissionpolicybinding="ksm-mapb",namespace="",param_name="",param_namespace="",param_not_found_action="",policy_name="ksm-map"} 1
+# TYPE kube_mutatingwebhookconfiguration_created gauge
+kube_mutatingwebhookconfiguration_created{mutatingwebhookconfiguration="ksm-mwc",namespace=""} <normalized>
+# TYPE kube_mutatingwebhookconfiguration_info gauge
+kube_mutatingwebhookconfiguration_info{mutatingwebhookconfiguration="ksm-mwc",namespace=""} 1
+# TYPE kube_mutatingwebhookconfiguration_metadata_resource_version gauge
+kube_mutatingwebhookconfiguration_metadata_resource_version{mutatingwebhookconfiguration="ksm-mwc",namespace=""} <normalized>
+# TYPE kube_mutatingwebhookconfiguration_webhook_clientconfig_service gauge
+kube_mutatingwebhookconfiguration_webhook_clientconfig_service{mutatingwebhookconfiguration="ksm-mwc",namespace="",service_name="web",service_namespace="ksm-e2e",webhook_name="mgadget.ksm.example.com"} 1
+# TYPE kube_namespace_created gauge
+kube_namespace_created{namespace="ksm-e2e"} <normalized>
+# TYPE kube_namespace_status_phase gauge
+kube_namespace_status_phase{namespace="ksm-e2e",phase="Active"} 1
+kube_namespace_status_phase{namespace="ksm-e2e",phase="Terminating"} 0
+# TYPE kube_networkpolicy_created gauge
+kube_networkpolicy_created{namespace="ksm-e2e",networkpolicy="deny-all"} <normalized>
+# TYPE kube_networkpolicy_spec_egress_rules gauge
+kube_networkpolicy_spec_egress_rules{namespace="ksm-e2e",networkpolicy="deny-all"} 0
+# TYPE kube_networkpolicy_spec_ingress_rules gauge
+kube_networkpolicy_spec_ingress_rules{namespace="ksm-e2e",networkpolicy="deny-all"} 0
+# TYPE kube_node_created gauge
+kube_node_created{node="ksm-node-1"} <normalized>
+# TYPE kube_node_info gauge
+kube_node_info{container_runtime_version="rustkube://0.0.1",internal_ip="192.0.2.10",kernel_version="6.8.0",kubelet_version="v1.37.3",kubeproxy_version="deprecated",node="ksm-node-1",os_image="RustKube Test OS",pod_cidr="10.244.1.0/24",provider_id="rustkube://ksm-node-1",system_uuid="<uid>"} 1
+# TYPE kube_node_spec_unschedulable gauge
+kube_node_spec_unschedulable{node="ksm-node-1"} 0
+# TYPE kube_node_status_addresses gauge
+kube_node_status_addresses{address="192.0.2.10",node="ksm-node-1",type="InternalIP"} 1
+# TYPE kube_node_status_allocatable gauge
+kube_node_status_allocatable{node="ksm-node-1",resource="cpu",unit="core"} 3.8
+kube_node_status_allocatable{node="ksm-node-1",resource="memory",unit="byte"} 7.516192768e+09
+kube_node_status_allocatable{node="ksm-node-1",resource="pods",unit="integer"} 110
+# TYPE kube_node_status_capacity gauge
+kube_node_status_capacity{node="ksm-node-1",resource="cpu",unit="core"} 4
+kube_node_status_capacity{node="ksm-node-1",resource="memory",unit="byte"} 8.589934592e+09
+kube_node_status_capacity{node="ksm-node-1",resource="pods",unit="integer"} 110
+# TYPE kube_node_status_condition gauge
+kube_node_status_condition{condition="Ready",node="ksm-node-1",status="false"} 0
+kube_node_status_condition{condition="Ready",node="ksm-node-1",status="true"} 1
+kube_node_status_condition{condition="Ready",node="ksm-node-1",status="unknown"} 0
+# TYPE kube_persistentvolume_access_mode gauge
+kube_persistentvolume_access_mode{access_mode="ReadWriteOnce",persistentvolume="ksm-pv-1"} 1
+# TYPE kube_persistentvolume_capacity_bytes gauge
+kube_persistentvolume_capacity_bytes{persistentvolume="ksm-pv-1"} 1.073741824e+09
+# TYPE kube_persistentvolume_claim_ref gauge
+kube_persistentvolume_claim_ref{claim_namespace="ksm-e2e",name="data",persistentvolume="ksm-pv-1"} 1
+# TYPE kube_persistentvolume_created gauge
+kube_persistentvolume_created{persistentvolume="ksm-pv-1"} <normalized>
+# TYPE kube_persistentvolume_info gauge
+kube_persistentvolume_info{azure_disk_name="",csi_driver="",csi_volume_handle="",ebs_volume_id="",fc_lun="",fc_target_wwns="",fc_wwids="",gce_persistent_disk_name="",host_path="/srv/ksm-pv-1",host_path_type="",iscsi_initiator_name="",iscsi_iqn="",iscsi_lun="",iscsi_target_portal="",local_fs="",local_path="",nfs_path="",nfs_server="",persistentvolume="ksm-pv-1",reclaim_policy="Retain",storageclass="ksm-fast"} 1
+# TYPE kube_persistentvolume_status_phase gauge
+kube_persistentvolume_status_phase{persistentvolume="ksm-pv-1",phase="Available"} 0
+kube_persistentvolume_status_phase{persistentvolume="ksm-pv-1",phase="Bound"} 1
+kube_persistentvolume_status_phase{persistentvolume="ksm-pv-1",phase="Failed"} 0
+kube_persistentvolume_status_phase{persistentvolume="ksm-pv-1",phase="Pending"} 0
+kube_persistentvolume_status_phase{persistentvolume="ksm-pv-1",phase="Released"} 0
+# TYPE kube_persistentvolume_volume_mode gauge
+kube_persistentvolume_volume_mode{persistentvolume="ksm-pv-1",volumemode="Filesystem"} 1
+# TYPE kube_persistentvolumeclaim_access_mode gauge
+kube_persistentvolumeclaim_access_mode{access_mode="ReadWriteOnce",namespace="ksm-e2e",persistentvolumeclaim="data"} 1
+# TYPE kube_persistentvolumeclaim_created gauge
+kube_persistentvolumeclaim_created{namespace="ksm-e2e",persistentvolumeclaim="data"} <normalized>
+# TYPE kube_persistentvolumeclaim_info gauge
+kube_persistentvolumeclaim_info{namespace="ksm-e2e",persistentvolumeclaim="data",storageclass="ksm-fast",volumemode="Filesystem",volumename="ksm-pv-1"} 1
+# TYPE kube_persistentvolumeclaim_resource_requests_storage_bytes gauge
+kube_persistentvolumeclaim_resource_requests_storage_bytes{namespace="ksm-e2e",persistentvolumeclaim="data"} 1.073741824e+09
+# TYPE kube_persistentvolumeclaim_status_phase gauge
+kube_persistentvolumeclaim_status_phase{namespace="ksm-e2e",persistentvolumeclaim="data",phase="Bound"} 1
+kube_persistentvolumeclaim_status_phase{namespace="ksm-e2e",persistentvolumeclaim="data",phase="Lost"} 0
+kube_persistentvolumeclaim_status_phase{namespace="ksm-e2e",persistentvolumeclaim="data",phase="Pending"} 0
+# TYPE kube_pod_container_info gauge
+kube_pod_container_info{container="app",container_id="rustkube://0123456789abcdef",image="registry.example/web:1.0",image_id="registry.example/web@sha256:0000000000000000000000000000000000000000000000000000000000000001",image_spec="registry.example/web:1.0",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
+# TYPE kube_pod_container_resource_limits gauge
+kube_pod_container_resource_limits{container="app",namespace="ksm-e2e",node="ksm-node-1",pod="web-0",resource="cpu",uid="<uid>",unit="core"} 0.2
+kube_pod_container_resource_limits{container="app",namespace="ksm-e2e",node="ksm-node-1",pod="web-0",resource="memory",uid="<uid>",unit="byte"} 1.34217728e+08
+# TYPE kube_pod_container_resource_requests gauge
+kube_pod_container_resource_requests{container="app",namespace="ksm-e2e",node="ksm-node-1",pod="web-0",resource="cpu",uid="<uid>",unit="core"} 0.1
+kube_pod_container_resource_requests{container="app",namespace="ksm-e2e",node="ksm-node-1",pod="web-0",resource="memory",uid="<uid>",unit="byte"} 6.7108864e+07
+# TYPE kube_pod_container_state_started gauge
+kube_pod_container_state_started{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
+# TYPE kube_pod_container_status_last_terminated_exitcode gauge
+kube_pod_container_status_last_terminated_exitcode{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 137
+# TYPE kube_pod_container_status_last_terminated_reason gauge
+kube_pod_container_status_last_terminated_reason{container="app",namespace="ksm-e2e",pod="web-0",reason="OOMKilled",uid="<uid>"} 1
+# TYPE kube_pod_container_status_last_terminated_timestamp gauge
+kube_pod_container_status_last_terminated_timestamp{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
+# TYPE kube_pod_container_status_ready gauge
+kube_pod_container_status_ready{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
+# TYPE kube_pod_container_status_restarts_total counter
+kube_pod_container_status_restarts_total{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 2
+# TYPE kube_pod_container_status_running gauge
+kube_pod_container_status_running{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
+# TYPE kube_pod_container_status_terminated gauge
+kube_pod_container_status_terminated{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 0
+# TYPE kube_pod_container_status_waiting gauge
+kube_pod_container_status_waiting{container="app",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 0
+# TYPE kube_pod_created gauge
+kube_pod_created{namespace="ksm-e2e",pod="web-0",uid="<uid>"} <normalized>
+# TYPE kube_pod_info gauge
+kube_pod_info{created_by_kind="",created_by_name="",host_ip="192.0.2.10",host_network="false",namespace="ksm-e2e",node="ksm-node-1",pod="web-0",pod_ip="10.244.1.5",priority_class="",uid="<uid>"} 1
+# TYPE kube_pod_ips gauge
+kube_pod_ips{ip="10.244.1.5",ip_family="4",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
+# TYPE kube_pod_owner gauge
+kube_pod_owner{namespace="ksm-e2e",owner_is_controller="",owner_kind="",owner_name="",pod="web-0",uid="<uid>"} 1
+# TYPE kube_pod_restart_policy gauge
+kube_pod_restart_policy{namespace="ksm-e2e",pod="web-0",type="Always",uid="<uid>"} 1
+# TYPE kube_pod_scheduler gauge
+kube_pod_scheduler{name="default-scheduler",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
+# TYPE kube_pod_service_account gauge
+kube_pod_service_account{namespace="ksm-e2e",pod="web-0",service_account="",uid="<uid>"} 1
+# TYPE kube_pod_start_time gauge
+kube_pod_start_time{namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
+# TYPE kube_pod_status_container_ready_time gauge
+kube_pod_status_container_ready_time{namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
+# TYPE kube_pod_status_initialized_time gauge
+kube_pod_status_initialized_time{namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
+# TYPE kube_pod_status_phase gauge
+kube_pod_status_phase{namespace="ksm-e2e",phase="Failed",pod="web-0",uid="<uid>"} 0
+kube_pod_status_phase{namespace="ksm-e2e",phase="Pending",pod="web-0",uid="<uid>"} 0
+kube_pod_status_phase{namespace="ksm-e2e",phase="Running",pod="web-0",uid="<uid>"} 1
+kube_pod_status_phase{namespace="ksm-e2e",phase="Succeeded",pod="web-0",uid="<uid>"} 0
+kube_pod_status_phase{namespace="ksm-e2e",phase="Unknown",pod="web-0",uid="<uid>"} 0
+# TYPE kube_pod_status_qos_class gauge
+kube_pod_status_qos_class{namespace="ksm-e2e",pod="web-0",qos_class="BestEffort",uid="<uid>"} 0
+kube_pod_status_qos_class{namespace="ksm-e2e",pod="web-0",qos_class="Burstable",uid="<uid>"} 1
+kube_pod_status_qos_class{namespace="ksm-e2e",pod="web-0",qos_class="Guaranteed",uid="<uid>"} 0
+# TYPE kube_pod_status_ready gauge
+kube_pod_status_ready{condition="false",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 0
+kube_pod_status_ready{condition="true",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
+kube_pod_status_ready{condition="unknown",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 0
+# TYPE kube_pod_status_ready_time gauge
+kube_pod_status_ready_time{namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
+# TYPE kube_pod_status_scheduled gauge
+kube_pod_status_scheduled{condition="false",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 0
+kube_pod_status_scheduled{condition="true",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1
+kube_pod_status_scheduled{condition="unknown",namespace="ksm-e2e",pod="web-0",uid="<uid>"} 0
+# TYPE kube_pod_status_scheduled_time gauge
+kube_pod_status_scheduled_time{namespace="ksm-e2e",pod="web-0",uid="<uid>"} 1.767323045e+09
+# TYPE kube_poddisruptionbudget_created gauge
+kube_poddisruptionbudget_created{namespace="ksm-e2e",poddisruptionbudget="web-pdb"} <normalized>
+# TYPE kube_poddisruptionbudget_status_current_healthy gauge
+kube_poddisruptionbudget_status_current_healthy{namespace="ksm-e2e",poddisruptionbudget="web-pdb"} 1
+# TYPE kube_poddisruptionbudget_status_desired_healthy gauge
+kube_poddisruptionbudget_status_desired_healthy{namespace="ksm-e2e",poddisruptionbudget="web-pdb"} 1
+# TYPE kube_poddisruptionbudget_status_expected_pods gauge
+kube_poddisruptionbudget_status_expected_pods{namespace="ksm-e2e",poddisruptionbudget="web-pdb"} 1
+# TYPE kube_poddisruptionbudget_status_observed_generation gauge
+kube_poddisruptionbudget_status_observed_generation{namespace="ksm-e2e",poddisruptionbudget="web-pdb"} 1
+# TYPE kube_poddisruptionbudget_status_pod_disruptions_allowed gauge
+kube_poddisruptionbudget_status_pod_disruptions_allowed{namespace="ksm-e2e",poddisruptionbudget="web-pdb"} 0
+# TYPE kube_replicaset_created gauge
+kube_replicaset_created{namespace="ksm-e2e",replicaset="web-6d4b75cb6d"} <normalized>
+# TYPE kube_replicaset_metadata_generation gauge
+kube_replicaset_metadata_generation{namespace="ksm-e2e",replicaset="web-6d4b75cb6d"} 1
+# TYPE kube_replicaset_owner gauge
+kube_replicaset_owner{namespace="ksm-e2e",owner_is_controller="",owner_kind="",owner_name="",replicaset="web-6d4b75cb6d"} 1
+# TYPE kube_replicaset_spec_replicas gauge
+kube_replicaset_spec_replicas{namespace="ksm-e2e",replicaset="web-6d4b75cb6d"} 2
+# TYPE kube_replicaset_status_fully_labeled_replicas gauge
+kube_replicaset_status_fully_labeled_replicas{namespace="ksm-e2e",replicaset="web-6d4b75cb6d"} 2
+# TYPE kube_replicaset_status_observed_generation gauge
+kube_replicaset_status_observed_generation{namespace="ksm-e2e",replicaset="web-6d4b75cb6d"} 1
+# TYPE kube_replicaset_status_ready_replicas gauge
+kube_replicaset_status_ready_replicas{namespace="ksm-e2e",replicaset="web-6d4b75cb6d"} 1
+# TYPE kube_replicaset_status_replicas gauge
+kube_replicaset_status_replicas{namespace="ksm-e2e",replicaset="web-6d4b75cb6d"} 2
+# TYPE kube_replicationcontroller_created gauge
+kube_replicationcontroller_created{namespace="ksm-e2e",replicationcontroller="legacy"} <normalized>
+# TYPE kube_replicationcontroller_metadata_generation gauge
+kube_replicationcontroller_metadata_generation{namespace="ksm-e2e",replicationcontroller="legacy"} 1
+# TYPE kube_replicationcontroller_owner gauge
+kube_replicationcontroller_owner{namespace="ksm-e2e",owner_is_controller="",owner_kind="",owner_name="",replicationcontroller="legacy"} 1
+# TYPE kube_replicationcontroller_spec_replicas gauge
+kube_replicationcontroller_spec_replicas{namespace="ksm-e2e",replicationcontroller="legacy"} 1
+# TYPE kube_replicationcontroller_status_available_replicas gauge
+kube_replicationcontroller_status_available_replicas{namespace="ksm-e2e",replicationcontroller="legacy"} 1
+# TYPE kube_replicationcontroller_status_fully_labeled_replicas gauge
+kube_replicationcontroller_status_fully_labeled_replicas{namespace="ksm-e2e",replicationcontroller="legacy"} 1
+# TYPE kube_replicationcontroller_status_observed_generation gauge
+kube_replicationcontroller_status_observed_generation{namespace="ksm-e2e",replicationcontroller="legacy"} 1
+# TYPE kube_replicationcontroller_status_ready_replicas gauge
+kube_replicationcontroller_status_ready_replicas{namespace="ksm-e2e",replicationcontroller="legacy"} 1
+# TYPE kube_replicationcontroller_status_replicas gauge
+kube_replicationcontroller_status_replicas{namespace="ksm-e2e",replicationcontroller="legacy"} 1
+# TYPE kube_resourcequota gauge
+kube_resourcequota{namespace="ksm-e2e",resource="pods",resourcequota="compute",type="hard"} 10
+kube_resourcequota{namespace="ksm-e2e",resource="pods",resourcequota="compute",type="used"} 1
+kube_resourcequota{namespace="ksm-e2e",resource="requests.cpu",resourcequota="compute",type="hard"} 2
+kube_resourcequota{namespace="ksm-e2e",resource="requests.cpu",resourcequota="compute",type="used"} 0.1
+# TYPE kube_resourcequota_created gauge
+kube_resourcequota_created{namespace="ksm-e2e",resourcequota="compute"} <normalized>
+# TYPE kube_secret_created gauge
+kube_secret_created{namespace="ksm-e2e",secret="app-secret"} <normalized>
+# TYPE kube_secret_info gauge
+kube_secret_info{namespace="ksm-e2e",secret="app-secret"} 1
+# TYPE kube_secret_metadata_resource_version gauge
+kube_secret_metadata_resource_version{namespace="ksm-e2e",secret="app-secret"} <normalized>
+# TYPE kube_secret_owner gauge
+kube_secret_owner{namespace="ksm-e2e",owner_is_controller="",owner_kind="",owner_name="",secret="app-secret"} 1
+# TYPE kube_secret_type gauge
+kube_secret_type{namespace="ksm-e2e",secret="app-secret",type="Opaque"} 1
+# TYPE kube_service_created gauge
+kube_service_created{namespace="ksm-e2e",service="web",uid="<uid>"} <normalized>
+# TYPE kube_service_info gauge
+kube_service_info{cluster_ip="None",external_name="",external_traffic_policy="",load_balancer_ip="",namespace="ksm-e2e",service="web",uid="<uid>"} 1
+# TYPE kube_service_spec_type gauge
+kube_service_spec_type{namespace="ksm-e2e",service="web",type="ClusterIP",uid="<uid>"} 1
+# TYPE kube_statefulset_created gauge
+kube_statefulset_created{namespace="ksm-e2e",statefulset="db"} <normalized>
+# TYPE kube_statefulset_metadata_generation gauge
+kube_statefulset_metadata_generation{namespace="ksm-e2e",statefulset="db"} 1
+# TYPE kube_statefulset_persistentvolumeclaim_retention_policy gauge
+kube_statefulset_persistentvolumeclaim_retention_policy{namespace="ksm-e2e",statefulset="db",when_deleted="Retain",when_scaled="Retain"} 1
+# TYPE kube_statefulset_replicas gauge
+kube_statefulset_replicas{namespace="ksm-e2e",statefulset="db"} 3
+# TYPE kube_statefulset_status_current_revision gauge
+kube_statefulset_status_current_revision{namespace="ksm-e2e",revision="db-7c9f",statefulset="db"} 1
+# TYPE kube_statefulset_status_observed_generation gauge
+kube_statefulset_status_observed_generation{namespace="ksm-e2e",statefulset="db"} 1
+# TYPE kube_statefulset_status_replicas gauge
+kube_statefulset_status_replicas{namespace="ksm-e2e",statefulset="db"} 3
+# TYPE kube_statefulset_status_replicas_available gauge
+kube_statefulset_status_replicas_available{namespace="ksm-e2e",statefulset="db"} 2
+# TYPE kube_statefulset_status_replicas_current gauge
+kube_statefulset_status_replicas_current{namespace="ksm-e2e",statefulset="db"} 3
+# TYPE kube_statefulset_status_replicas_ready gauge
+kube_statefulset_status_replicas_ready{namespace="ksm-e2e",statefulset="db"} 2
+# TYPE kube_statefulset_status_replicas_updated gauge
+kube_statefulset_status_replicas_updated{namespace="ksm-e2e",statefulset="db"} 3
+# TYPE kube_statefulset_status_update_revision gauge
+kube_statefulset_status_update_revision{namespace="ksm-e2e",revision="db-7c9f",statefulset="db"} 1
+# TYPE kube_storageclass_created gauge
+kube_storageclass_created{storageclass="ksm-fast"} <normalized>
+# TYPE kube_storageclass_info gauge
+kube_storageclass_info{provisioner="local.csi.rustkube.io",reclaim_policy="Delete",storageclass="ksm-fast",volume_binding_mode="Immediate"} 1
+# TYPE kube_validatingadmissionpolicy_created gauge
+kube_validatingadmissionpolicy_created{namespace="",validatingadmissionpolicy="ksm-vap"} <normalized>
+# TYPE kube_validatingadmissionpolicy_info gauge
+kube_validatingadmissionpolicy_info{failure_policy="Fail",namespace="",param_api_version="",param_kind="",validatingadmissionpolicy="ksm-vap"} 1
+# TYPE kube_validatingadmissionpolicybinding_created gauge
+kube_validatingadmissionpolicybinding_created{namespace="",validatingadmissionpolicybinding="ksm-vapb"} <normalized>
+# TYPE kube_validatingadmissionpolicybinding_info gauge
+kube_validatingadmissionpolicybinding_info{namespace="",param_name="",param_namespace="",param_not_found_action="",policy_name="ksm-vap",validatingadmissionpolicybinding="ksm-vapb"} 1
+# TYPE kube_validatingadmissionpolicybinding_validation_action gauge
+kube_validatingadmissionpolicybinding_validation_action{action="Deny",namespace="",validatingadmissionpolicybinding="ksm-vapb"} 1
+# TYPE kube_validatingwebhookconfiguration_created gauge
+kube_validatingwebhookconfiguration_created{namespace="",validatingwebhookconfiguration="ksm-vwc"} <normalized>
+# TYPE kube_validatingwebhookconfiguration_info gauge
+kube_validatingwebhookconfiguration_info{namespace="",validatingwebhookconfiguration="ksm-vwc"} 1
+# TYPE kube_validatingwebhookconfiguration_metadata_resource_version gauge
+kube_validatingwebhookconfiguration_metadata_resource_version{namespace="",validatingwebhookconfiguration="ksm-vwc"} <normalized>
+# TYPE kube_validatingwebhookconfiguration_webhook_clientconfig_service gauge
+kube_validatingwebhookconfiguration_webhook_clientconfig_service{namespace="",service_name="web",service_namespace="ksm-e2e",validatingwebhookconfiguration="ksm-vwc",webhook_name="vgadget.ksm.example.com"} 1
+# TYPE kube_volumeattachment_created gauge
+kube_volumeattachment_created{volumeattachment="ksm-va-1"} <normalized>
+# TYPE kube_volumeattachment_info gauge
+kube_volumeattachment_info{attacher="local.csi.rustkube.io",node="ksm-node-1",volumeattachment="ksm-va-1"} 1
+# TYPE kube_volumeattachment_labels gauge
+kube_volumeattachment_labels{volumeattachment="ksm-va-1"} 1
+# TYPE kube_volumeattachment_spec_source_persistentvolume gauge
+kube_volumeattachment_spec_source_persistentvolume{volumeattachment="ksm-va-1",volumename="ksm-pv-1"} 1
+# TYPE kube_volumeattachment_status_attached gauge
+kube_volumeattachment_status_attached{volumeattachment="ksm-va-1"} 1
+# TYPE kube_volumeattachment_status_attachment_metadata gauge
+kube_volumeattachment_status_attachment_metadata{metadata_device_path="/dev/ksm0",volumeattachment="ksm-va-1"} 1

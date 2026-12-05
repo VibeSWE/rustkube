@@ -1150,6 +1150,7 @@ impl<S: KvStore> ApiPipeline<S> {
             let base = m.generate_name.clone();
             obj.meta_mut().name = self.generate_name(&base);
         }
+        obj.finish_create_identity();
     }
 
     /// The create write; `Ok(None)` when an auto-allocated Service value

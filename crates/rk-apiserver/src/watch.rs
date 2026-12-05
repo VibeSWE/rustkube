@@ -631,6 +631,28 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.last_rev
     }
 
+    /// Advances progress to the store's watch progress revision `rev`
+    /// ([`KvStore::watch_progress_revision`]), which the caller sampled
+    /// **before** the [`Self::poll_item`] that just returned `Pending`: every
+    /// event `<= rev` was fanned out to this cursor before `rev` was
+    /// published and has since been consumed (delivered or filtered), so the
+    /// client's view is current through `rev`. Only single-prefix cursors on
+    /// a revision boundary, after the initial snapshot, advance; dual-prefix
+    /// watches keep event-only progress.
+    pub fn observe_progress(&mut self, rev: Revision) {
+        let Some(c) = self.cursor.as_ref() else {
+            return;
+        };
+        if self.dual.is_none()
+            && self.initial_done
+            && !self.rev_open
+            && !c.rev_has_more()
+            && !c.is_closed()
+        {
+            self.last_rev = self.last_rev.max(rev);
+        }
+    }
+
     /// Whether a periodic progress bookmark may be sent now: requested, the
     /// initial snapshot (if any) fully delivered, and no revision partially
     /// delivered.

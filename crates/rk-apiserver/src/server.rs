@@ -57,7 +57,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apf::{ApfConfig, ApfController, ApfError, Permit, WorkEstimate};
-use rk_store_api::KvStore;
+use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -264,6 +264,8 @@ struct Shared<S: KvStore> {
     body_read_timeout: Duration,
     /// `Some(drain deadline)` once shutdown started.
     stop: watch::Receiver<Option<Instant>>,
+    /// [`WatchCloser`] epoch: every bump ends the watch streams in flight.
+    watch_epoch: watch::Receiver<u64>,
 }
 
 /// Builder for the HTTP ingress.
@@ -289,12 +291,33 @@ impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
     }
 }
 
+/// Ends every watch stream in flight on a running server **gracefully**,
+/// exactly as if each one's `timeoutSeconds` had elapsed: the response body
+/// ends cleanly (no `ERROR` event), the server keeps serving, and watches
+/// opened afterwards are unaffected.
+///
+/// Clients re-watch from their last observed `resourceVersion` (an object
+/// event or a progress `BOOKMARK`); if compaction has since moved past it
+/// they get `410 Gone` and relist. Test harnesses use it to force the
+/// re-watch path deterministically instead of waiting minutes for client
+/// watch timeouts.
+#[derive(Clone, Debug)]
+pub struct WatchCloser(Arc<watch::Sender<u64>>);
+
+impl WatchCloser {
+    /// Ends the watch streams currently in flight.
+    pub fn end_watches(&self) {
+        self.0.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+}
+
 /// A running server.
 #[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    watch_closer: WatchCloser,
 }
 
 impl ServerHandle {
@@ -302,6 +325,12 @@ impl ServerHandle {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// A handle that gracefully ends this server's in-flight watch streams.
+    #[must_use]
+    pub fn watch_closer(&self) -> WatchCloser {
+        self.watch_closer.clone()
     }
 
     /// Graceful shutdown: readiness off, stop accepting, drain.
@@ -419,6 +448,7 @@ where
         let addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (stop_tx, stop_rx) = watch::channel(None);
+        let (epoch_tx, epoch_rx) = watch::channel(0_u64);
         let shared = Arc::new(Shared {
             pipeline: Arc::clone(&self.pipeline),
             authn: self.authn,
@@ -428,6 +458,7 @@ where
             observer: self.observer,
             body_read_timeout: self.body_read_timeout,
             stop: stop_rx,
+            watch_epoch: epoch_rx,
         });
         if self.pipeline.aggregation_enabled() {
             // The availability / registration controller lives as long as
@@ -448,6 +479,7 @@ where
             addr,
             shutdown: Some(shutdown_tx),
             task,
+            watch_closer: WatchCloser(Arc::new(epoch_tx)),
         })
     }
 }
@@ -1076,11 +1108,14 @@ fn stream_watch<S: KvStore>(
     } else {
         Some(permit)
     };
+    let pipeline = Arc::clone(&shared.pipeline);
     tokio::spawn(pump(
         w,
         tx,
+        move || pipeline.store().watch_progress_revision(),
         shared.bookmark_interval,
         shared.stop.clone(),
+        shared.watch_epoch.clone(),
         init_permit,
     ));
     resp
@@ -1122,8 +1157,8 @@ enum Step {
 }
 
 /// Streams encoded watch events into the response body until the stream
-/// ends, `timeoutSeconds` elapses, the client disconnects or the server
-/// shuts down. Every `send` (bounded channel backpressure) races the same
+/// ends, `timeoutSeconds` elapses, the client disconnects, the server
+/// shuts down or a [`WatchCloser`] ends the watches in flight. Every `send` (bounded channel backpressure) races the same
 /// deadline and shutdown signal.
 ///
 /// For watches carrying an initial snapshot (`sendInitialEvents=true` or
@@ -1135,10 +1170,14 @@ enum Step {
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
+    progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
+    mut epoch: watch::Receiver<u64>,
     mut init_permit: Option<Permit>,
 ) {
+    // Only epochs bumped after this watch started end it.
+    epoch.borrow_and_update();
     let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
@@ -1160,10 +1199,12 @@ async fn pump(
             () = &mut deadline => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
+            Ok(()) = epoch.changed() => Step::Stop,
         };
         let ev = match step {
             Step::Event(Some(ev)) => ev,
-            Step::Tick => match w.stream.progress_bookmark() {
+            // Sampled before the drain check inside `progress_bookmark_at`.
+            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
                 Some(ev) => ev,
                 None => continue,
             },

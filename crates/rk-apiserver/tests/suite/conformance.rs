@@ -893,6 +893,90 @@ fn progress_bookmarks_wait_for_the_initial_snapshot() {
     assert_eq!(b.resource_version, end_rv);
 }
 
+/// Regression (`test-kube-state-metrics`): a periodic bookmark on an idle
+/// collection advertises the store's watch progress revision (etcd
+/// `progress_notify` semantics) once every queued event was delivered, so
+/// a reflector resuming after a compaction to the head does not `410`.
+#[test]
+fn progress_bookmarks_follow_store_progress_on_idle_collections() {
+    use rk_apiserver::pipeline::rv_string;
+    use rk_store_api::KvStore;
+
+    let a = api();
+    let (code, created) = req(&a, Method::Post, CMS, cm("a"));
+    assert_eq!(code, 201);
+    let rv = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let RestReply::Watch(mut w) = call(
+        &a,
+        Method::Get,
+        &format!("{CMS}?watch=true&resourceVersion={rv}&allowWatchBookmarks=true"),
+        &Value::Null,
+    ) else {
+        panic!("not a watch");
+    };
+    // Writes outside the watched collection only.
+    for n in ["x", "y"] {
+        let (code, _) = req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/other/configmaps",
+            cm(n),
+        );
+        assert_eq!(code, 201);
+    }
+    let progress = a.store().watch_progress_revision();
+    assert!(rv_string(progress) > rv);
+    // Event-only progress stays at the watch RV ...
+    assert_eq!(w.stream.progress_bookmark().unwrap().resource_version, rv);
+    // ... store progress advances the idle watch.
+    let b = w.stream.progress_bookmark_at(progress).unwrap();
+    assert_eq!(b.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b.resource_version, rv_string(progress));
+
+    // An event already queued is delivered before any bookmark covering it.
+    assert_eq!(req(&a, Method::Post, CMS, cm("b")).0, 201);
+    let p2 = a.store().watch_progress_revision();
+    let ev = w.stream.progress_bookmark_at(p2).unwrap();
+    assert_eq!(ev.event, rk_wire::EventType::Added);
+    assert_eq!(ev.resource_version, rv_string(p2));
+    let b = w.stream.progress_bookmark_at(p2).unwrap();
+    assert_eq!(b.resource_version, rv_string(p2));
+
+    // Resuming from the bookmark after compacting to it succeeds.
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/other/configmaps",
+            cm("z"),
+        )
+        .0,
+        201
+    );
+    let p3 = a.store().watch_progress_revision();
+    let b = w.stream.progress_bookmark_at(p3).unwrap();
+    a.store().compact_sync(p3);
+    let RestReply::Watch(mut resumed) = call(
+        &a,
+        Method::Get,
+        &format!(
+            "{CMS}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
+            b.resource_version
+        ),
+        &Value::Null,
+    ) else {
+        panic!("not a watch");
+    };
+    let mut cx = Context::from_waker(core::task::Waker::noop());
+    assert!(
+        matches!(resumed.stream.poll_out(&mut cx), Poll::Pending),
+        "resume at the bookmarked RV must not expire"
+    );
+}
+
 #[test]
 fn watch_honours_table_and_partial_metadata_negotiation() {
     let a = api();

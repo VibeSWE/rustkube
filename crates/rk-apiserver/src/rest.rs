@@ -134,6 +134,21 @@ pub trait RestWatch: Send {
     /// A progress `BOOKMARK` at the last delivered revision (when
     /// `allowWatchBookmarks=true`).
     fn progress_bookmark(&mut self) -> Option<WatchOut>;
+    /// The frame for a periodic progress tick, given the store's
+    /// [`KvStore::watch_progress_revision`] `progress` sampled by the caller
+    /// **before** this call: an event that is already queued (it may be at or
+    /// below `progress`) is returned first; once the stream is drained the
+    /// `BOOKMARK` advertises `max(last delivered, progress)`, because every
+    /// event `<= progress` was queued to the cursor before `progress` was
+    /// published and has now been consumed (etcd `progress_notify` /
+    /// watch-cache bookmark semantics: an idle collection's bookmark keeps up
+    /// with the store head, so a resume after compaction does not `410`).
+    ///
+    /// The default ignores `progress` (event-only progress).
+    fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        let _ = progress;
+        self.progress_bookmark()
+    }
     /// Whether the initial snapshot (if any) has been fully delivered.
     fn initial_events_done(&self) -> bool {
         true
@@ -702,6 +717,18 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
             rev,
             initial_events_end: false,
         }))
+    }
+
+    fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        // The pump re-polls with its own waker right after the tick.
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        match self.inner.poll_item(&mut cx) {
+            Poll::Ready(Some(item)) => return Some(self.encode_item(item)),
+            Poll::Ready(None) => return None,
+            Poll::Pending => {}
+        }
+        self.inner.observe_progress(progress);
+        self.progress_bookmark()
     }
 
     fn initial_events_done(&self) -> bool {

@@ -117,6 +117,6 @@ mod tests {
             .property("protocol");
         assert!(d.unwrap().contains("Defaults to \"TCP\""));
         assert_eq!(def, Some(&Value::from("TCP")));
-        assert!(definition("io.k8s.api.batch.v1.Job").is_none());
+        assert!(definition("io.k8s.api.node.v1.RuntimeClass").is_none());
     }
 }

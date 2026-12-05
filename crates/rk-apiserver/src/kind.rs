@@ -31,10 +31,20 @@ use crate::registry::{self, ResourceDef};
 
 /// Concrete Rust types of every registered kind (the `with_kind!` targets).
 pub mod types {
+    pub use rk_api_admissionregistration::{
+        MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
+        ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        ValidatingWebhookConfiguration,
+    };
     pub use rk_api_apiextensions::CustomResourceDefinition;
     pub use rk_api_apiregistration::APIService;
     pub use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
     pub use rk_api_autoscaling::HorizontalPodAutoscaler;
+    /// `autoscaling/v2` `HorizontalPodAutoscaler` (the storage version;
+    /// distinct Rust type from `autoscaling/v1`).
+    pub use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler as HorizontalPodAutoscalerV2;
+    pub use rk_api_batch::{CronJob, Job};
+    pub use rk_api_certificates::CertificateSigningRequest;
     pub use rk_api_coordination::Lease;
     pub use rk_api_core::{
         ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
@@ -48,6 +58,7 @@ pub mod types {
     pub use rk_api_policy::PodDisruptionBudget;
     pub use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
     pub use rk_api_scheduling::PriorityClass;
+    pub use rk_api_storage::{StorageClass, VolumeAttachment};
 }
 
 use types::*;
@@ -124,6 +135,12 @@ pub trait ApiKind:
 
     /// `PrepareForCreate` beyond the generic metadata handling.
     fn prepare_for_create(&mut self) {}
+
+    /// The identity-dependent tail of `BeforeCreate`, run once the final
+    /// `metadata.uid` and (generated) `metadata.name` are set and before
+    /// validation (e.g. the Job strategy's `generateSelector`, which upstream
+    /// runs at the top of `Validate`).
+    fn finish_create_identity(&mut self) {}
 
     /// The clock-dependent part of `PrepareForCreate` (run right after
     /// [`Self::prepare_for_create`] with the creation time), e.g. a local
@@ -1714,6 +1731,222 @@ api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerLi
 
     /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    /// Stored as `autoscaling/v2` (the storage version, see [`crate::hpa`]).
+    fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let v2 = crate::hpa::v1_to_v2(self);
+        rk_wire::encode_protobuf(&v2, out)
+    }
+
+    fn decode_from_storage(
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+    ) -> Result<Self, WireError> {
+        let legacy = rk_wire::parse_unknown(raw)
+            .is_ok_and(|u| u.api_version == rk_api_autoscaling::API_VERSION);
+        if legacy {
+            rk_wire::decode_protobuf(raw, opts)
+        } else {
+            crate::hpa::decode_v2(raw, opts).map(|v2| crate::hpa::v2_to_v1(&v2))
+        }
+    }
+});
+
+api_kind!(
+    HorizontalPodAutoscalerV2,
+    rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscalerList,
+    HORIZONTALPODAUTOSCALERS_V2 {
+    defaults!(rk_api_autoscaling::defaults::v2::apply_defaults_horizontal_pod_autoscaler);
+    /// Printed through the `autoscaling/v1` view (whose `TARGETS` column
+    /// already renders every metric from the conversion annotations).
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        let v1: Vec<HorizontalPodAutoscaler> = items.iter().map(crate::hpa::v2_to_v1).collect();
+        crate::table::horizontal_pod_autoscaler(&v1, list, opts)
+    }
+    status_kind!(reset);
+
+    /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    fn decode_from_storage(
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+    ) -> Result<Self, WireError> {
+        crate::hpa::decode_v2(raw, opts)
+    }
+});
+
+// ---------------------------------------------------------------------------
+// batch/v1
+// ---------------------------------------------------------------------------
+
+/// `batch.LegacyJobNameLabel` / `batch.JobNameLabel`.
+const JOB_NAME_LABELS: [&str; 2] = ["job-name", "batch.kubernetes.io/job-name"];
+/// `batch.LegacyControllerUid` / `batch.ControllerUidLabel`.
+const JOB_UID_LABELS: [&str; 2] = ["controller-uid", "batch.kubernetes.io/controller-uid"];
+
+/// `generateSelector` (`pkg/registry/batch/job/strategy.go`): unless
+/// `spec.manualSelector`, label the pod template with the job name / uid and
+/// select on `batch.kubernetes.io/controller-uid`. User-set labels are kept
+/// (a conflicting selector then fails validation, like upstream).
+fn generate_job_selector(job: &mut Job) {
+    if job.spec.manual_selector == Some(true) {
+        return;
+    }
+    let name = job.metadata.name.clone();
+    let uid = job.metadata.uid.clone();
+    let labels = job
+        .spec
+        .template
+        .metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new);
+    for key in JOB_NAME_LABELS {
+        labels.entry(key.to_owned()).or_insert_with(|| name.clone());
+    }
+    for key in JOB_UID_LABELS {
+        labels.entry(key.to_owned()).or_insert_with(|| uid.clone());
+    }
+    let selector = job.spec.selector.get_or_insert_with(Box::default);
+    selector
+        .match_labels
+        .get_or_insert_with(BTreeMap::new)
+        .entry(JOB_UID_LABELS[1].to_owned())
+        .or_insert(uid);
+}
+
+api_kind!(Job, rk_api_batch::JobList, JOBS {
+    defaults!(rk_api_batch::defaults::apply_defaults_job);
+    default_table!();
+    status_kind!(reset);
+    spec_eq!();
+
+    /// `jobStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    fn finish_create_identity(&mut self) {
+        generate_job_selector(self);
+    }
+
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        (label == "status.successful")
+            .then(|| Cow::Owned(self.status.succeeded.to_string()))
+    }
+});
+
+api_kind!(CronJob, rk_api_batch::CronJobList, CRONJOBS {
+    defaults!(rk_api_batch::defaults::apply_defaults_cron_job);
+    default_table!();
+    status_kind!(reset);
+    spec_eq!();
+
+    /// `cronJobStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+});
+
+// ---------------------------------------------------------------------------
+// certificates.k8s.io/v1 + storage.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+api_kind!(
+    CertificateSigningRequest,
+    rk_api_certificates::CertificateSigningRequestList,
+    CERTIFICATESIGNINGREQUESTS {
+    default_table!();
+    status_kind!(reset);
+
+    /// `csrStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        (label == "spec.signerName").then_some(Cow::Borrowed(self.spec.signer_name.as_str()))
+    }
+});
+
+api_kind!(StorageClass, rk_api_storage::StorageClassList, STORAGECLASSES {
+    defaults!(rk_api_storage::defaults::apply_defaults_storage_class);
+    default_table!();
+});
+
+api_kind!(VolumeAttachment, rk_api_storage::VolumeAttachmentList, VOLUMEATTACHMENTS {
+    default_table!();
+    status_kind!(reset);
+
+    /// `volumeAttachmentStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+});
+
+// ---------------------------------------------------------------------------
+// admissionregistration.k8s.io/v1 (REST storage; enforcement is installed
+// programmatically, see `crate::webhook`)
+// ---------------------------------------------------------------------------
+
+api_kind!(
+    MutatingWebhookConfiguration,
+    rk_api_admissionregistration::MutatingWebhookConfigurationList,
+    MUTATINGWEBHOOKCONFIGURATIONS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_webhook_configuration);
+    default_table!();
+
+    fn spec_eq(&self, old: &Self) -> bool {
+        self.webhooks == old.webhooks
+    }
+});
+
+api_kind!(
+    ValidatingWebhookConfiguration,
+    rk_api_admissionregistration::ValidatingWebhookConfigurationList,
+    VALIDATINGWEBHOOKCONFIGURATIONS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_webhook_configuration);
+    default_table!();
+
+    fn spec_eq(&self, old: &Self) -> bool {
+        self.webhooks == old.webhooks
+    }
+});
+
+api_kind!(
+    ValidatingAdmissionPolicy,
+    rk_api_admissionregistration::ValidatingAdmissionPolicyList,
+    VALIDATINGADMISSIONPOLICIES {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_admission_policy);
+    default_table!();
+    status_kind!(reset);
+    spec_eq!();
+
+    /// `validatingAdmissionPolicyStatusStrategy`: `spec` is reset.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+});
+
+api_kind!(
+    ValidatingAdmissionPolicyBinding,
+    rk_api_admissionregistration::ValidatingAdmissionPolicyBindingList,
+    VALIDATINGADMISSIONPOLICYBINDINGS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_admission_policy_binding);
+    default_table!();
+    spec_eq!();
+});
+
+api_kind!(
+    MutatingAdmissionPolicy,
+    rk_api_admissionregistration::MutatingAdmissionPolicyList,
+    MUTATINGADMISSIONPOLICIES {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_admission_policy);
+    default_table!();
+    spec_eq!();
+});
+
+api_kind!(
+    MutatingAdmissionPolicyBinding,
+    rk_api_admissionregistration::MutatingAdmissionPolicyBindingList,
+    MUTATINGADMISSIONPOLICYBINDINGS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_admission_policy_binding);
+    default_table!();
+    spec_eq!();
 });
 
 // ---------------------------------------------------------------------------

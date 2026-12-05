@@ -32,7 +32,7 @@ use rk_apiserver::{
 };
 use rk_client_api::Identity;
 use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
-use rk_store_api::KvStore;
+use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -901,7 +901,14 @@ where
 fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
-    tokio::spawn(pump(w, tx, BOOKMARK_INTERVAL, shared.stop.clone()));
+    let pipeline = Arc::clone(&shared.pipeline);
+    tokio::spawn(pump(
+        w,
+        tx,
+        move || pipeline.store().watch_progress_revision(),
+        BOOKMARK_INTERVAL,
+        shared.stop.clone(),
+    ));
     watch_headers(ct, ResBody::Stream(rx))
 }
 
@@ -936,6 +943,7 @@ enum Step {
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
+    progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
 ) {
@@ -952,7 +960,8 @@ async fn pump(
         };
         let ev = match step {
             Step::Event(Some(ev)) => ev,
-            Step::Tick => match w.stream.progress_bookmark() {
+            // Sampled before the drain check inside `progress_bookmark_at`.
+            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
                 Some(ev) => ev,
                 None => continue,
             },
