@@ -29,8 +29,12 @@ pub enum MirrorErrorKind {
     /// Operation was cancelled via shutdown signal.
     Cancelled,
     /// Source and target resolve to the same cluster (identical endpoint or
-    /// identical `kube-system` / `default` Namespace UID).
+    /// identical `kube-system` / `default` / `kube-public` Namespace UID).
     SameCluster,
+    /// Read-only identity probes could not PROVE source and target are
+    /// distinct clusters (no anchor Namespace present on both sides with
+    /// non-empty, different UIDs); startup is refused fail-closed.
+    ClusterIdentityUnknown,
     /// One-shot sync finished with failed discovery groups, GVRs missing on
     /// target, or CR watchers that could not be established.
     Incomplete,
@@ -50,6 +54,7 @@ impl fmt::Display for MirrorErrorKind {
             Self::StatusServer => "status server",
             Self::Cancelled => "cancelled",
             Self::SameCluster => "same cluster",
+            Self::ClusterIdentityUnknown => "cluster identity unknown",
             Self::Incomplete => "incomplete",
         };
         f.write_str(label)
@@ -173,6 +178,18 @@ impl MirrorError {
     #[must_use]
     pub fn same_cluster(message: impl Into<String>) -> Self {
         Self::new(MirrorErrorKind::SameCluster, message.into(), None)
+    }
+
+    /// Source/target cluster identity could not be distinguished (fail closed).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn cluster_identity_unknown(message: impl Into<String>) -> Self {
+        Self::new(
+            MirrorErrorKind::ClusterIdentityUnknown,
+            message.into(),
+            None,
+        )
     }
 
     /// One-shot sync could not mirror every non-excluded GVR.

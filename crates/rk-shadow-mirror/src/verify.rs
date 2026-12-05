@@ -2,9 +2,8 @@
 //! mirrored GVRs and producing a structured diff report.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use rk_client_api::GroupVersionResource;
 use rk_informer::ObjectKey;
 use serde::Serialize;
 use serde_json::Value;
@@ -12,20 +11,29 @@ use serde_json::Value;
 use crate::discovery::{DiscoveredResource, DiscoveryFilter, discover_source};
 use crate::error::MirrorError;
 use crate::normalize::{
-    canonicalize_for_compare, diff_json_paths, extract_identity, object_uid, strip_source_uid,
+    canonicalize_for_compare, diff_json_paths, extract_identity, object_uid, source_uid_annotation,
+    strip_source_uid,
 };
 use crate::owners::{GroupKind, owner_ref_group_kind};
+use crate::pager::{ListEndpoint, Pager};
 use crate::source::ReadOnlySource;
 use crate::target::{TargetClient, crd_is_established};
 
-/// `(group, kind, namespace, name)` -> target uid index.
-type TargetUidIndex = BTreeMap<(String, String, String, String), String>;
+/// `(group, kind, namespace, name)` identity of a referenced owner.
+type OwnerId = (String, String, String, String);
+
+/// Target owner identity -> `(target uid, source-uid annotation)`.
+type TargetOwnerIndex = BTreeMap<OwnerId, (String, Option<String>)>;
+
+/// `(dependent gvr, dependent key, owner)` -> the SOURCE dependent's
+/// `ownerReferences[].uid` for that owner.
+type SourceOwnerRefs = BTreeMap<(String, ObjectKey, OwnerId), String>;
 
 /// One owner reference on a target dependent awaiting resolution.
 struct OwnerCheck {
     gvr: String,
     key: ObjectKey,
-    owner: (String, String, String, String),
+    owner: OwnerId,
     uid: String,
 }
 
@@ -63,6 +71,17 @@ pub enum ObjectDiffKind {
         owner: String,
         /// UID recorded on the target dependent.
         uid: String,
+    },
+    /// A target dependent's owner reference resolves to a target owner that
+    /// mirrors a DIFFERENT source owner incarnation than the one the source
+    /// dependent references (R2 P2-1).
+    OwnerIncarnationMismatch {
+        /// Owner as `<group>/<kind>/<namespace>/<name>`.
+        owner: String,
+        /// Owner uid referenced by the SOURCE dependent.
+        expected_source_uid: String,
+        /// Source-uid annotation of the resolved TARGET owner (`""` if none).
+        target_owner_source_uid: String,
     },
     /// A target CRD violates `status.storedVersions` / `Established`
     /// invariants (P2-3).
@@ -158,6 +177,17 @@ impl fmt::Display for VerifyReport {
                         diff.gvr, obj_label
                     )?;
                 }
+                ObjectDiffKind::OwnerIncarnationMismatch {
+                    owner,
+                    expected_source_uid,
+                    target_owner_source_uid,
+                } => {
+                    writeln!(
+                        f,
+                        "  OWNER_INCARNATION {} {} -> {owner} source_uid={expected_source_uid} target_owner_source_uid={target_owner_source_uid}",
+                        diff.gvr, obj_label
+                    )?;
+                }
                 ObjectDiffKind::CrdInvariantViolation { reason } => {
                     writeln!(
                         f,
@@ -181,7 +211,13 @@ impl fmt::Display for VerifyReport {
 ///   annotation) and compares deletion lifecycle state (terminating vs live),
 ///   never raw deletion timestamps.
 /// * `ownerReferences[].uid` is NOT compared literally: every target
-///   reference must resolve to the actual target UID of the referenced owner.
+///   reference must resolve to the actual target UID of the referenced
+///   owner, AND that target owner's source-uid annotation must equal the
+///   uid the SOURCE dependent references (same owner incarnation, R2 P2-1).
+/// * Memory is bounded per GVR (R2 P2-2): source pages are streamed into
+///   compact per-key canonical summaries (serialized canonical JSON) and
+///   target pages are streamed and compared against them; full decoded
+///   lists are never retained.
 /// * Failed source discovery group/versions are reported as drift, so the
 ///   report never claims equality for a group that could not be read.
 /// * Target CRDs must list their current storage version in
@@ -216,7 +252,8 @@ pub async fn verify_mirror(
 
     let mut ctx = CompareCtx {
         kinds: &kinds,
-        target_uids: TargetUidIndex::new(),
+        target_owners: TargetOwnerIndex::new(),
+        source_refs: SourceOwnerRefs::new(),
         owner_checks: Vec::new(),
     };
     for res in &resources {
@@ -237,8 +274,25 @@ pub async fn verify_mirror(
 
 struct CompareCtx<'a> {
     kinds: &'a BTreeMap<GroupKind, DiscoveredResource>,
-    target_uids: TargetUidIndex,
+    target_owners: TargetOwnerIndex,
+    source_refs: SourceOwnerRefs,
     owner_checks: Vec<OwnerCheck>,
+}
+
+/// Per-GVR target-side observations, discarded and rebuilt if the target
+/// pager restarts its snapshot.
+#[derive(Default)]
+struct TargetPass {
+    diffs: Vec<ObjectDiff>,
+    matched: BTreeSet<ObjectKey>,
+    owners: Vec<(OwnerId, (String, Option<String>))>,
+    checks: Vec<OwnerCheck>,
+    objects: usize,
+}
+
+fn encode_canonical(canon: &Value) -> Result<String, MirrorError> {
+    serde_json::to_string(canon)
+        .map_err(|e| MirrorError::codec(format!("encode canonical verify summary: {e}")))
 }
 
 async fn compare_gvr(
@@ -250,76 +304,173 @@ async fn compare_gvr(
     ctx: &mut CompareCtx<'_>,
     report: &mut VerifyReport,
 ) -> Result<(), MirrorError> {
-    let src_listed = source
-        .list_all_json(&res.gvr, page_limit, max_objects_per_gvr)
-        .await?;
+    let gvr_str = res.gvr.to_string();
+
+    // 1. Stream source pages into compact canonical summaries.
+    let mut summaries: BTreeMap<ObjectKey, String> = BTreeMap::new();
+    let mut src_refs: SourceOwnerRefs = BTreeMap::new();
+    let mut src_pager = Pager::new(
+        ListEndpoint::Source(source),
+        &res.gvr,
+        page_limit,
+        max_objects_per_gvr,
+    );
+    while let Some(chunk) = Box::pin(src_pager.next_page()).await? {
+        if chunk.restarted {
+            summaries.clear();
+            src_refs.clear();
+        }
+        for item in &chunk.items {
+            let id = extract_identity(item, res.namespaced)?;
+            let key = id.key();
+            for (owner, uid) in owner_refs_of(item, ctx.kinds, &key) {
+                src_refs.insert((gvr_str.clone(), key.clone(), owner), uid);
+            }
+            let canon = canonicalize_for_verify(item, res, ctx.kinds);
+            summaries.insert(key, encode_canonical(&canon)?);
+        }
+    }
     report.checked_gvrs += 1;
 
-    let tgt_listed = match target
-        .list_all_json(&res.gvr, page_limit, max_objects_per_gvr)
-        .await
-    {
-        Ok(listed) => listed,
-        Err(err) => {
-            report.diffs.push(ObjectDiff {
-                gvr: res.gvr.to_string(),
-                namespace: String::new(),
-                name: String::new(),
-                detail: ObjectDiffKind::TargetGvrUnavailable {
-                    reason: err.to_string(),
-                },
-            });
-            return Ok(());
+    // 2. Stream target pages, comparing each item against its summary.
+    let mut pass = TargetPass::default();
+    let mut tgt_pager = Pager::new(
+        ListEndpoint::Target(target),
+        &res.gvr,
+        page_limit,
+        max_objects_per_gvr,
+    );
+    loop {
+        let chunk = match Box::pin(tgt_pager.next_page()).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(err) => {
+                report.diffs.push(ObjectDiff {
+                    gvr: gvr_str,
+                    namespace: String::new(),
+                    name: String::new(),
+                    detail: ObjectDiffKind::TargetGvrUnavailable {
+                        reason: err.to_string(),
+                    },
+                });
+                return Ok(());
+            }
+        };
+        if chunk.restarted {
+            pass = TargetPass::default();
         }
-    };
-
-    for item in &tgt_listed.items {
-        record_target_identity(item, res, ctx)?;
-        if res.is_crd() {
-            check_crd_invariants(item, res, report)?;
+        for item in &chunk.items {
+            compare_target_item(item, res, &gvr_str, &summaries, ctx.kinds, &mut pass)?;
         }
     }
 
-    let src_map = index_by_key(&src_listed.items, res, ctx.kinds)?;
-    let tgt_map = index_by_key(&tgt_listed.items, res, ctx.kinds)?;
-    report.checked_source_objects += src_map.len();
-    report.checked_target_objects += tgt_map.len();
-
-    diff_object_maps(&res.gvr, res, &src_map, &tgt_map, &mut report.diffs);
+    for key in summaries.keys() {
+        if !pass.matched.contains(key) {
+            pass.diffs.push(ObjectDiff {
+                gvr: gvr_str.clone(),
+                namespace: key.namespace().to_owned(),
+                name: key.name().to_owned(),
+                detail: ObjectDiffKind::MissingOnTarget,
+            });
+        }
+    }
+    report.checked_source_objects += summaries.len();
+    report.checked_target_objects += pass.objects;
+    report.diffs.append(&mut pass.diffs);
+    ctx.target_owners.extend(pass.owners);
+    ctx.owner_checks.append(&mut pass.checks);
+    ctx.source_refs.append(&mut src_refs);
     Ok(())
 }
 
-/// Records a target object's uid and queues its owner references for
-/// resolution against the actual target owners.
-fn record_target_identity(
+/// Compares one target item against the source summary for its key and
+/// records its owner identity / owner-reference checks.
+fn compare_target_item(
     item: &Value,
     res: &DiscoveredResource,
-    ctx: &mut CompareCtx<'_>,
+    gvr_str: &str,
+    summaries: &BTreeMap<ObjectKey, String>,
+    kinds: &BTreeMap<GroupKind, DiscoveredResource>,
+    pass: &mut TargetPass,
 ) -> Result<(), MirrorError> {
     let id = extract_identity(item, res.namespaced)?;
-    let ns = id.namespace.clone().unwrap_or_default();
-    ctx.target_uids.insert(
+    let key = id.key();
+    pass.objects += 1;
+    pass.owners.push((
         (
             res.gvr.group.clone(),
             res.kind.clone(),
-            ns.clone(),
+            key.namespace().to_owned(),
             id.name.clone(),
         ),
-        object_uid(item).to_owned(),
-    );
+        (
+            object_uid(item).to_owned(),
+            source_uid_annotation(item).map(str::to_owned),
+        ),
+    ));
+    for (owner, uid) in owner_refs_of(item, kinds, &key) {
+        pass.checks.push(OwnerCheck {
+            gvr: gvr_str.to_owned(),
+            key: key.clone(),
+            owner,
+            uid,
+        });
+    }
+    if res.is_crd() {
+        check_crd_invariants(item, res, &mut pass.diffs)?;
+    }
+
+    let Some(src_summary) = summaries.get(&key) else {
+        pass.diffs.push(ObjectDiff {
+            gvr: gvr_str.to_owned(),
+            namespace: key.namespace().to_owned(),
+            name: key.name().to_owned(),
+            detail: ObjectDiffKind::ExtraOnTarget,
+        });
+        return Ok(());
+    };
+    let _first = pass.matched.insert(key.clone());
+    let tgt_canon = canonicalize_for_verify(item, res, kinds);
+    if encode_canonical(&tgt_canon)? == *src_summary {
+        return Ok(());
+    }
+    // Slow path (mismatching serializations only): structural comparison
+    // and differing paths.
+    let src_canon: Value = serde_json::from_str(src_summary)
+        .map_err(|e| MirrorError::codec(format!("decode canonical verify summary: {e}")))?;
+    if src_canon != tgt_canon {
+        let paths = diff_json_paths(&src_canon, &tgt_canon, MAX_DIFF_PATHS_PER_OBJECT);
+        pass.diffs.push(ObjectDiff {
+            gvr: gvr_str.to_owned(),
+            namespace: key.namespace().to_owned(),
+            name: key.name().to_owned(),
+            detail: ObjectDiffKind::ContentMismatch { paths },
+        });
+    }
+    Ok(())
+}
+
+/// Owner references of `item` (a dependent with `key`) to MIRRORED owner
+/// kinds, as `(owner identity, referenced uid)`.
+fn owner_refs_of(
+    item: &Value,
+    kinds: &BTreeMap<GroupKind, DiscoveredResource>,
+    key: &ObjectKey,
+) -> Vec<(OwnerId, String)> {
     let refs = item
         .get("metadata")
         .and_then(|m| m.get("ownerReferences"))
         .and_then(Value::as_array);
+    let mut out = Vec::new();
     for owner_ref in refs.into_iter().flatten() {
         let Some((group, kind)) = owner_ref_group_kind(owner_ref) else {
             continue;
         };
-        let Some(owner_res) = ctx.kinds.get(&(group.clone(), kind.clone())) else {
+        let Some(owner_res) = kinds.get(&(group.clone(), kind.clone())) else {
             continue;
         };
         let owner_ns = if owner_res.namespaced {
-            ns.clone()
+            key.namespace().to_owned()
         } else {
             String::new()
         };
@@ -333,32 +484,53 @@ fn record_target_identity(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        ctx.owner_checks.push(OwnerCheck {
-            gvr: res.gvr.to_string(),
-            key: id.key(),
-            owner: (group, kind, owner_ns, name),
-            uid,
-        });
+        out.push(((group, kind, owner_ns, name), uid));
     }
-    Ok(())
+    out
 }
 
 fn check_owner_references(ctx: &CompareCtx<'_>, report: &mut VerifyReport) {
     for check in &ctx.owner_checks {
-        let resolved = ctx.target_uids.get(&check.owner);
-        if resolved.is_some_and(|uid| *uid == check.uid) {
-            continue;
-        }
         let (group, kind, ns, name) = &check.owner;
-        report.diffs.push(ObjectDiff {
-            gvr: check.gvr.clone(),
-            namespace: check.key.namespace().to_owned(),
-            name: check.key.name().to_owned(),
-            detail: ObjectDiffKind::DanglingOwnerReference {
-                owner: format!("{group}/{kind}/{ns}/{name}"),
-                uid: check.uid.clone(),
-            },
-        });
+        let owner_label = format!("{group}/{kind}/{ns}/{name}");
+        let resolved = ctx
+            .target_owners
+            .get(&check.owner)
+            .filter(|(uid, _)| *uid == check.uid);
+        let Some((_uid, target_owner_source_uid)) = resolved else {
+            report.diffs.push(ObjectDiff {
+                gvr: check.gvr.clone(),
+                namespace: check.key.namespace().to_owned(),
+                name: check.key.name().to_owned(),
+                detail: ObjectDiffKind::DanglingOwnerReference {
+                    owner: owner_label,
+                    uid: check.uid.clone(),
+                },
+            });
+            continue;
+        };
+        // R2 P2-1: the resolved target owner must mirror the SAME source
+        // owner incarnation the source dependent references.
+        let Some(expected) =
+            ctx.source_refs
+                .get(&(check.gvr.clone(), check.key.clone(), check.owner.clone()))
+        else {
+            // No such reference on the source dependent: reported as a
+            // content mismatch / extra object instead.
+            continue;
+        };
+        if target_owner_source_uid.as_deref() != Some(expected.as_str()) {
+            report.diffs.push(ObjectDiff {
+                gvr: check.gvr.clone(),
+                namespace: check.key.namespace().to_owned(),
+                name: check.key.name().to_owned(),
+                detail: ObjectDiffKind::OwnerIncarnationMismatch {
+                    owner: owner_label,
+                    expected_source_uid: expected.clone(),
+                    target_owner_source_uid: target_owner_source_uid.clone().unwrap_or_default(),
+                },
+            });
+        }
     }
 }
 
@@ -367,7 +539,7 @@ fn check_owner_references(ctx: &CompareCtx<'_>, report: &mut VerifyReport) {
 fn check_crd_invariants(
     crd: &Value,
     res: &DiscoveredResource,
-    report: &mut VerifyReport,
+    diffs: &mut Vec<ObjectDiff>,
 ) -> Result<(), MirrorError> {
     let id = extract_identity(crd, false)?;
     let storage = crd
@@ -395,7 +567,7 @@ fn check_crd_invariants(
         problems.push("not Established".to_owned());
     }
     if !problems.is_empty() {
-        report.diffs.push(ObjectDiff {
+        diffs.push(ObjectDiff {
             gvr: res.gvr.to_string(),
             namespace: String::new(),
             name: id.name,
@@ -439,61 +611,4 @@ fn canonicalize_for_verify(
         meta.remove("ownerReferences");
     }
     canon
-}
-
-fn index_by_key(
-    items: &[Value],
-    res: &DiscoveredResource,
-    kinds: &BTreeMap<GroupKind, DiscoveredResource>,
-) -> Result<BTreeMap<ObjectKey, Value>, MirrorError> {
-    let mut map = BTreeMap::new();
-    for item in items {
-        let id = extract_identity(item, res.namespaced)?;
-        let canon = canonicalize_for_verify(item, res, kinds);
-        map.insert(id.key(), canon);
-    }
-    Ok(map)
-}
-
-fn diff_object_maps(
-    gvr: &GroupVersionResource,
-    _res: &DiscoveredResource,
-    src: &BTreeMap<ObjectKey, Value>,
-    tgt: &BTreeMap<ObjectKey, Value>,
-    diffs: &mut Vec<ObjectDiff>,
-) {
-    let gvr_str = gvr.to_string();
-
-    for (key, src_val) in src {
-        match tgt.get(key) {
-            None => diffs.push(ObjectDiff {
-                gvr: gvr_str.clone(),
-                namespace: key.namespace().to_owned(),
-                name: key.name().to_owned(),
-                detail: ObjectDiffKind::MissingOnTarget,
-            }),
-            Some(tgt_val) => {
-                if src_val != tgt_val {
-                    let paths = diff_json_paths(src_val, tgt_val, MAX_DIFF_PATHS_PER_OBJECT);
-                    diffs.push(ObjectDiff {
-                        gvr: gvr_str.clone(),
-                        namespace: key.namespace().to_owned(),
-                        name: key.name().to_owned(),
-                        detail: ObjectDiffKind::ContentMismatch { paths },
-                    });
-                }
-            }
-        }
-    }
-
-    for key in tgt.keys() {
-        if !src.contains_key(key) {
-            diffs.push(ObjectDiff {
-                gvr: gvr_str.clone(),
-                namespace: key.namespace().to_owned(),
-                name: key.name().to_owned(),
-                detail: ObjectDiffKind::ExtraOnTarget,
-            });
-        }
-    }
 }

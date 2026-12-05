@@ -3,11 +3,14 @@
 //! race-free orphan pruning, and the same-cluster write guard.
 //!
 //! ## Safety invariants
-//! * **Same-cluster guard (P1-1):** [`ensure_distinct_clusters`] runs before
-//!   ANY target write in both [`MirrorEngine::start`] and
-//!   [`MirrorEngine::sync_once`]: identical normalized endpoints are refused,
-//!   and aliased endpoints (proxy, `localhost` vs `127.0.0.1`, ...) are
-//!   detected via read-only `kube-system` / `default` Namespace UID equality.
+//! * **Same-cluster guard (P1-1, fail closed — R2 P1-1):**
+//!   [`ensure_distinct_clusters`] runs before ANY target write in both
+//!   [`MirrorEngine::start`] and [`MirrorEngine::sync_once`]: identical
+//!   normalized endpoints are refused, aliased endpoints (proxy, `localhost`
+//!   vs `127.0.0.1`, ...) are detected via read-only anchor Namespace
+//!   (`kube-system`, `default`, `kube-public`) UID equality, and startup is
+//!   REFUSED unless at least one anchor exists on both sides with non-empty,
+//!   different UIDs.
 //! * **Nothing is silently dropped (P1-2):** failed discovery group/versions,
 //!   source GVRs missing on target, and CR watchers whose initial list failed
 //!   are tracked as *pending*; continuous mode retries them on a timer and
@@ -23,8 +26,23 @@
 //!   source `GET` (`404` required), namespace pruning is serialized with the
 //!   namespaced-object namespace guard, and every prune write is pinned to
 //!   the exact target `uid` the pruner observed.
-//! * **Bounded work (P2-1):** relists and live replays hold a
-//!   `max_concurrency` permit; idle open watches do not.
+//! * **Bounded work (P2-1) without permit deadlocks (R2 P1-3):** relists and
+//!   live replays hold a `max_concurrency` permit; idle open watches do not.
+//!   Every permit wait is cancellation-aware, and no task ever stops + joins
+//!   a child watcher while holding a permit.
+//! * **CRD bootstrap is tracked explicitly (R2 P1-4):** until
+//!   `apiextensions.k8s.io/v1` discovery, the initial CRD sync AND the CRD
+//!   watch handoff have all succeeded, the CRD phase stays pending
+//!   (`/readyz` `503`, `--once` `Incomplete`).
+//! * **Terminating CRDs are replayed, not force-deleted (R2 P1-2):** a source
+//!   CRD with `deletionTimestamp` is mirrored as a normal target `DELETE`
+//!   (finalizers retained) and its CR watcher keeps running; forced teardown
+//!   happens only on CONFIRMED source removal (`DELETED` / relist `404`) and
+//!   only after every target CR instance is confirmed gone (R2 P1-8).
+//! * **Single-writer owner repairs (R2 P1-5/P1-6):** owner-triggered
+//!   dependent repairs are queued per `(group, resource)` and executed by
+//!   that collection's own watcher (fresh source `GET`), never by the
+//!   owner's task; `--once` drains them sequentially until quiescent.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,8 +59,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::discovery::{
-    DiscoveredResource, DiscoveryFailure, DiscoveryFilter, GroupResource, discover_source,
-    group_resource, namespace_gvr, resource_from_crd_json,
+    DiscoveredResource, DiscoveryFailure, DiscoveryFilter, DiscoverySnapshot, GroupResource,
+    crd_gvr, discover_source, group_resource, namespace_gvr, resource_from_crd_json,
 };
 use crate::error::MirrorError;
 use crate::metrics::{MetricsSnapshot, MirrorMetrics, StatusServerHandle, spawn_status_server};
@@ -131,6 +149,9 @@ struct MirrorContext {
     permits: Arc<Semaphore>,
     watchers: Arc<WatcherRegistry>,
     owners: Arc<OwnerTracker>,
+    /// Routes owner-triggered dependent repairs to each collection's single
+    /// writer (R2 P1-6).
+    repairs: Arc<RepairRouter>,
     /// Serializes namespace creation by the namespaced-object guard with
     /// namespace orphan pruning (P1-9).
     ns_lock: Arc<tokio::sync::Mutex<()>>,
@@ -168,13 +189,25 @@ pub fn normalize_endpoint(raw: &str) -> String {
     format!("{scheme}://{host}:{port}{path}")
 }
 
-/// Refuses to mirror a cluster onto itself BEFORE any target write.
+/// Well-known Namespaces every real cluster has, probed (read-only, in
+/// order) to prove that source and target are DIFFERENT clusters.
+pub const IDENTITY_ANCHOR_NAMESPACES: [&str; 3] = ["kube-system", "default", "kube-public"];
+
+/// Refuses to mirror a cluster onto itself BEFORE any target write, failing
+/// CLOSED when identity cannot be established (R2 P1-1).
 ///
 /// 1. Identical normalized endpoint URLs are rejected.
-/// 2. Aliased endpoints are detected read-only: the `kube-system` (falling
-///    back to `default`) Namespace is read from both clusters and identical
-///    UIDs abort (mirrored target objects always get fresh UIDs, so equal
-///    UIDs prove both endpoints reach the same cluster).
+/// 2. Every anchor Namespace in [`IDENTITY_ANCHOR_NAMESPACES`] is read from
+///    both clusters (`GET` only). An anchor present on BOTH sides with the
+///    SAME non-empty UID proves both endpoints reach the same cluster
+///    ([`MirrorErrorKind::SameCluster`](crate::MirrorErrorKind::SameCluster);
+///    mirrored target objects always get fresh UIDs). Anchors that are
+///    missing (`404`) on either side or carry an empty UID prove nothing and
+///    are skipped.
+/// 3. Startup proceeds ONLY when at least one anchor exists on both sides
+///    with non-empty, DIFFERENT UIDs; otherwise it is refused with
+///    [`MirrorErrorKind::ClusterIdentityUnknown`](crate::MirrorErrorKind::ClusterIdentityUnknown),
+///    so two aliases of one cluster can never write or prune the source.
 pub async fn ensure_distinct_clusters(
     source: &ReadOnlySource,
     target: &TargetClient,
@@ -186,21 +219,32 @@ pub async fn ensure_distinct_clusters(
             "source and target endpoints are identical ({src_url}); refusing to mirror a cluster onto itself"
         )));
     }
-    for ns in ["kube-system", "default"] {
+    let mut proven_distinct = false;
+    for ns in IDENTITY_ANCHOR_NAMESPACES {
         let ns_ref = ObjectRef::cluster(namespace_gvr(), ns);
         let src = source.get_json_optional(&ns_ref).await?;
         let tgt = target.get_json_optional(&ns_ref).await?;
-        if let (Some(src), Some(tgt)) = (src, tgt) {
-            let (src_uid, tgt_uid) = (object_uid(&src), object_uid(&tgt));
-            if !src_uid.is_empty() && src_uid == tgt_uid {
-                return Err(MirrorError::same_cluster(format!(
-                    "source ({src_url}) and target ({tgt_url}) are the same cluster: Namespace {ns:?} has identical uid {src_uid}"
-                )));
-            }
-            return Ok(());
+        let (Some(src), Some(tgt)) = (src, tgt) else {
+            continue;
+        };
+        let (src_uid, tgt_uid) = (object_uid(&src), object_uid(&tgt));
+        if src_uid.is_empty() || tgt_uid.is_empty() {
+            continue;
         }
+        if src_uid == tgt_uid {
+            return Err(MirrorError::same_cluster(format!(
+                "source ({src_url}) and target ({tgt_url}) are the same cluster: Namespace {ns:?} has identical uid {src_uid}"
+            )));
+        }
+        proven_distinct = true;
     }
-    Ok(())
+    if proven_distinct {
+        Ok(())
+    } else {
+        Err(MirrorError::cluster_identity_unknown(format!(
+            "cannot prove source ({src_url}) and target ({tgt_url}) are different clusters: none of the anchor Namespaces {IDENTITY_ANCHOR_NAMESPACES:?} exists on both sides with non-empty, distinct uids; refusing to start"
+        )))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -213,11 +257,18 @@ struct Pending {
     failures: Vec<DiscoveryFailure>,
     missing: BTreeSet<GroupVersionResource>,
     watchers: BTreeMap<GroupResource, DiscoveredResource>,
+    /// CRD phase not yet established: `apiextensions.k8s.io/v1` discovery,
+    /// initial CRD sync, or (continuous mode) the CRD watch handoff has not
+    /// succeeded yet (R2 P1-4).
+    crd_bootstrap: bool,
 }
 
 impl Pending {
     fn count(&self) -> usize {
-        self.failures.len() + self.missing.len() + self.watchers.len()
+        self.failures.len()
+            + self.missing.len()
+            + self.watchers.len()
+            + usize::from(self.crd_bootstrap)
     }
 
     fn is_empty(&self) -> bool {
@@ -226,6 +277,11 @@ impl Pending {
 
     fn describe(&self) -> String {
         let mut parts = Vec::new();
+        if self.crd_bootstrap {
+            parts.push(format!(
+                "CRD phase not established ({CRD_GROUP_VERSION} discovery, initial CRD sync, or CRD watch handoff pending)"
+            ));
+        }
         for f in &self.failures {
             parts.push(format!(
                 "discovery failed for {}: {}",
@@ -320,11 +376,218 @@ impl WatcherRegistry {
 
 /// Stops the watcher for `gr` and JOINS it before returning, so no second
 /// writer for the same collection can ever overlap with it.
+///
+/// Callers must NOT hold a concurrency permit (R2 P1-3): the watcher may be
+/// waiting for one (its wait is cancellation-aware, so it exits promptly).
 async fn stop_watcher(ctx: &MirrorContext, gr: &GroupResource) {
     if let Some(w) = ctx.watchers.take(gr) {
         w.shutdown.shutdown();
         drop(w.handle.await);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Single-writer owner repair routing (R2 P1-5 / P1-6)
+// ---------------------------------------------------------------------------
+
+/// Deduplicated queue of dependents awaiting an owner-triggered repair,
+/// consumed ONLY by the collection's single writer.
+#[derive(Default)]
+struct RepairQueue {
+    keys: Mutex<BTreeSet<ObjectKey>>,
+    notify: tokio::sync::Notify,
+}
+
+impl RepairQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<ObjectKey>> {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, key: ObjectKey) {
+        let _new = self.lock().insert(key);
+        self.notify.notify_one();
+    }
+
+    fn extend(&self, keys: BTreeSet<ObjectKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        self.lock().extend(keys);
+        self.notify.notify_one();
+    }
+
+    fn take_all(&self) -> Vec<ObjectKey> {
+        core::mem::take(&mut *self.lock()).into_iter().collect()
+    }
+}
+
+struct RegisteredQueue {
+    generation: u64,
+    res: DiscoveredResource,
+    queue: Arc<RepairQueue>,
+}
+
+/// A writer's registration with the [`RepairRouter`].
+struct WriterRepairs {
+    gr: GroupResource,
+    generation: u64,
+    queue: Arc<RepairQueue>,
+}
+
+#[derive(Default)]
+struct RouterState {
+    next_generation: u64,
+    queues: BTreeMap<GroupResource, RegisteredQueue>,
+    /// Repairs for collections with no registered writer (bootstrap,
+    /// `--once`, a watcher being replaced): handed to the next writer that
+    /// registers, or drained sequentially by `--once`.
+    deferred: BTreeMap<GroupResource, (DiscoveredResource, BTreeSet<ObjectKey>)>,
+}
+
+/// Routes owner-triggered repairs to the single writer of each dependent
+/// `(group, resource)` (R2 P1-6).
+#[derive(Default)]
+struct RepairRouter {
+    inner: Mutex<RouterState>,
+}
+
+impl RepairRouter {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RouterState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers the single writer of `res`'s `(group, resource)`, handing
+    /// it every repair deferred for that collection.
+    fn register(&self, res: &DiscoveredResource) -> WriterRepairs {
+        let gr = group_resource(res);
+        let mut st = self.lock();
+        st.next_generation = st.next_generation.wrapping_add(1);
+        let generation = st.next_generation;
+        let queue = Arc::new(RepairQueue::default());
+        if let Some((_res, keys)) = st.deferred.remove(&gr) {
+            queue.extend(keys);
+        }
+        if let Some(prev) = st.queues.remove(&gr) {
+            queue.extend(prev.queue.take_all().into_iter().collect());
+        }
+        st.queues.insert(
+            gr.clone(),
+            RegisteredQueue {
+                generation,
+                res: res.clone(),
+                queue: Arc::clone(&queue),
+            },
+        );
+        WriterRepairs {
+            gr,
+            generation,
+            queue,
+        }
+    }
+
+    /// Deregisters a writer on exit; unprocessed repairs are deferred to its
+    /// successor.
+    fn deregister(&self, writer: &WriterRepairs) {
+        let mut st = self.lock();
+        let owned = st
+            .queues
+            .get(&writer.gr)
+            .is_some_and(|q| q.generation == writer.generation);
+        if !owned {
+            return;
+        }
+        if let Some(reg) = st.queues.remove(&writer.gr) {
+            let leftover: BTreeSet<ObjectKey> = reg.queue.take_all().into_iter().collect();
+            if !leftover.is_empty() {
+                st.deferred
+                    .entry(writer.gr.clone())
+                    .or_insert_with(|| (reg.res.clone(), BTreeSet::new()))
+                    .1
+                    .extend(leftover);
+            }
+        }
+    }
+
+    /// Routes one repair to the dependent collection's writer (or defers it).
+    fn route(&self, res: DiscoveredResource, key: ObjectKey) {
+        let gr = group_resource(&res);
+        let mut st = self.lock();
+        if let Some(reg) = st.queues.get(&gr) {
+            reg.queue.push(key);
+            return;
+        }
+        let _new = st
+            .deferred
+            .entry(gr)
+            .or_insert_with(|| (res, BTreeSet::new()))
+            .1
+            .insert(key);
+    }
+
+    /// Drains every deferred repair.
+    fn take_deferred(&self) -> Vec<(DiscoveredResource, ObjectKey)> {
+        let deferred = core::mem::take(&mut self.lock().deferred);
+        let mut out = Vec::new();
+        for (_gr, (res, keys)) in deferred {
+            for key in keys {
+                out.push((res.clone(), key));
+            }
+        }
+        out
+    }
+
+    /// Drops deferred repairs of a removed collection.
+    fn forget(&self, gr: &GroupResource) {
+        let _dropped = self.lock().deferred.remove(gr);
+    }
+}
+
+/// Moves every repair queued by the owner tracker to its single writer.
+fn route_owner_repairs(ctx: &MirrorContext) {
+    for (res, key) in ctx.owners.take_repairs() {
+        ctx.repairs.route(res, key);
+    }
+}
+
+/// Upper bound on `--once` repair drain rounds before reporting
+/// [`MirrorErrorKind::Incomplete`](crate::MirrorErrorKind::Incomplete).
+const MAX_ONCE_REPAIR_ROUNDS: usize = 16;
+
+/// `--once`: runs every pending owner-triggered repair sequentially (the
+/// only writer left after the initial sync) until quiescent (R2 P1-5).
+async fn drain_repairs_sequentially(ctx: &MirrorContext) -> Result<(), MirrorError> {
+    for _round in 0..MAX_ONCE_REPAIR_ROUNDS {
+        route_owner_repairs(ctx);
+        let batch = ctx.repairs.take_deferred();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        for (res, key) in batch {
+            Box::pin(remirror_dependent(ctx, &res, &key)).await?;
+        }
+    }
+    route_owner_repairs(ctx);
+    let left = ctx.repairs.take_deferred().len();
+    if left == 0 {
+        return Ok(());
+    }
+    Err(MirrorError::incomplete(format!(
+        "{left} owner-reference repairs did not quiesce after {MAX_ONCE_REPAIR_ROUNDS} rounds"
+    )))
+}
+
+/// `group/version` serving CustomResourceDefinitions.
+const CRD_GROUP_VERSION: &str = "apiextensions.k8s.io/v1";
+
+/// `true` when CRDs are NOT excluded and `apiextensions.k8s.io/v1`
+/// discovery failed (so the CRD phase cannot have run).
+fn crd_discovery_failed(snap: &DiscoverySnapshot, filter: &DiscoveryFilter) -> bool {
+    snap.crds.is_none()
+        && !filter.is_excluded(&crd_gvr())
+        && snap
+            .failures
+            .iter()
+            .any(|f| f.group_version == CRD_GROUP_VERSION)
 }
 
 /// State handed off from phased bootstrap into live watch mode.
@@ -425,13 +688,16 @@ impl MirrorEngine {
     /// wait Established -> Namespaces -> all remaining GVRs + orphan pruning).
     ///
     /// Returns [`MirrorErrorKind::Incomplete`](crate::MirrorErrorKind::Incomplete)
-    /// when any non-excluded group/version failed discovery or any source GVR
-    /// is not served by target.
+    /// when any non-excluded group/version failed discovery (including a
+    /// CRD phase that could not run), any source GVR is not served by
+    /// target, or owner-reference repairs did not quiesce. Every pending
+    /// owner-triggered repair is drained sequentially before success.
     pub async fn sync_once(&self) -> Result<SyncSummary, MirrorError> {
         ensure_distinct_clusters(&self.source, &self.target).await?;
         let shutdown = ShutdownController::new();
         let ctx = self.build_context(shutdown.signal());
-        let state = Box::pin(run_phased_bootstrap(&ctx)).await?;
+        let state = Box::pin(run_phased_bootstrap(&ctx, false)).await?;
+        Box::pin(drain_repairs_sequentially(&ctx)).await?;
         if !state.pending.is_empty() {
             return Err(MirrorError::incomplete(format!(
                 "mirror pass incomplete: {}",
@@ -465,7 +731,7 @@ impl MirrorEngine {
         };
 
         let ctx = self.build_context(shutdown.signal());
-        let state = match Box::pin(run_phased_bootstrap(&ctx)).await {
+        let mut state = match Box::pin(run_phased_bootstrap(&ctx, true)).await {
             Ok(s) => s,
             Err(err) => {
                 shutdown.shutdown();
@@ -476,12 +742,33 @@ impl MirrorEngine {
             }
         };
 
+        // CRD watch handoff (R2 P1-4): the CRD phase is established only once
+        // the live CRD watch is open; until then `/readyz` stays `503`.
+        let mut crd_stream = None;
+        let mut crd_phase_established = !state.pending.crd_bootstrap;
+        if let Some((crd_res, rv)) = state.crd_phase.as_ref() {
+            match ctx
+                .source
+                .watch(&crd_res.gvr, rv, ctx.config.watch_timeout_seconds)
+                .await
+            {
+                Ok(stream) => {
+                    crd_stream = Some(stream);
+                    crd_phase_established = true;
+                }
+                Err(_) => ctx.metrics.errors_total.inc(),
+            }
+        }
+        state.pending.crd_bootstrap = !crd_phase_established;
+        state.pending.publish(&ctx.metrics);
+
         let mut core_tasks = Vec::new();
         if let Some((ns_res, ns_rv)) = state.ns_phase {
             let task_ctx = ctx.clone();
             let signal = ctx.root_shutdown.clone();
+            let repairs = ctx.repairs.register(&ns_res);
             core_tasks.push(tokio::spawn(async move {
-                Box::pin(run_gvr_watch_loop(task_ctx, ns_res, ns_rv, signal)).await;
+                Box::pin(run_gvr_watch_loop(task_ctx, ns_res, ns_rv, signal, repairs)).await;
             }));
         }
         for (res, rv) in state.gvr_phases {
@@ -492,6 +779,8 @@ impl MirrorEngine {
             crd: state.crd_phase,
             crd_names: state.crd_names,
             pending: state.pending,
+            crd_phase_established,
+            initial_stream: crd_stream,
         };
         let task_ctx = ctx.clone();
         core_tasks.push(tokio::spawn(async move {
@@ -517,17 +806,41 @@ impl MirrorEngine {
             permits: Arc::new(Semaphore::new(concurrency)),
             watchers: Arc::new(WatcherRegistry::new()),
             owners: Arc::new(OwnerTracker::new()),
+            repairs: Arc::new(RepairRouter::default()),
             ns_lock: Arc::new(tokio::sync::Mutex::new(())),
             root_shutdown,
         }
     }
 }
 
+/// Waits for a concurrency permit, aborting on root shutdown (R2 P1-3).
 async fn acquire_permit(ctx: &MirrorContext) -> Result<OwnedSemaphorePermit, MirrorError> {
-    Arc::clone(&ctx.permits)
-        .acquire_owned()
-        .await
-        .map_err(|e| MirrorError::cancelled(format!("semaphore closed: {e}")))
+    let mut root = ctx.root_shutdown.clone();
+    tokio::select! {
+        biased;
+        () = root.cancelled() => Err(MirrorError::cancelled("shutdown while waiting for a concurrency permit")),
+        res = Arc::clone(&ctx.permits).acquire_owned() => {
+            res.map_err(|e| MirrorError::cancelled(format!("semaphore closed: {e}")))
+        }
+    }
+}
+
+/// Watcher permit wait: aborts on root OR the watcher's own shutdown, so a
+/// controller stopping + joining this watcher can never deadlock on a
+/// permit the watcher is queued for (R2 P1-3).
+async fn acquire_watcher_permit(
+    ctx: &MirrorContext,
+    local: &mut ShutdownSignal,
+) -> Result<OwnedSemaphorePermit, MirrorError> {
+    let mut root = ctx.root_shutdown.clone();
+    tokio::select! {
+        biased;
+        () = root.cancelled() => Err(MirrorError::cancelled("shutdown while waiting for a concurrency permit")),
+        () = local.cancelled() => Err(MirrorError::cancelled("watcher stopped while waiting for a concurrency permit")),
+        res = Arc::clone(&ctx.permits).acquire_owned() => {
+            res.map_err(|e| MirrorError::cancelled(format!("semaphore closed: {e}")))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +853,15 @@ async fn acquire_permit(ctx: &MirrorContext) -> Result<OwnedSemaphorePermit, Mir
 /// 3. Re-discover all served GVRs (built-ins + CRDs pinned to their storage
 ///    version) and synchronize every GVR served on target with bounded
 ///    concurrency and orphan pruning; record everything else as pending.
-async fn run_phased_bootstrap(ctx: &MirrorContext) -> Result<BootstrapState, MirrorError> {
+///
+/// The CRD phase stays pending (R2 P1-4) when `apiextensions.k8s.io/v1`
+/// discovery failed on the first pass (a later successful pass must NOT
+/// silently skip CRDs) and, in `continuous` mode, until the caller hands the
+/// CRD watch off.
+async fn run_phased_bootstrap(
+    ctx: &MirrorContext,
+    continuous: bool,
+) -> Result<BootstrapState, MirrorError> {
     let initial = discover_source(&ctx.source, &ctx.config.filter).await?;
     ctx.owners.set_kinds(initial.kind_index());
 
@@ -553,6 +874,7 @@ async fn run_phased_bootstrap(ctx: &MirrorContext) -> Result<BootstrapState, Mir
     } else {
         None
     };
+    let crd_unsynced = crd_discovery_failed(&initial, &ctx.config.filter);
     let crd_names = crd_name_set(&crds);
     ctx.metrics
         .crds_mirrored
@@ -574,6 +896,7 @@ async fn run_phased_bootstrap(ctx: &MirrorContext) -> Result<BootstrapState, Mir
 
     let mut pending = Pending {
         failures: core::mem::take(&mut refreshed.failures),
+        crd_bootstrap: crd_unsynced || (continuous && crd_phase.is_some()),
         ..Pending::default()
     };
     let mut to_sync = Vec::new();
@@ -657,54 +980,67 @@ async fn sync_gvrs_bounded(
 // CRD reconciliation
 // ---------------------------------------------------------------------------
 
-/// CRD relist: applies all live source CRDs, waits for each to become
-/// `Established=True` and discoverable on target, stops + joins watchers of
-/// CRDs no longer on source (including deletions only seen by a `410` relist),
-/// and prunes orphan target CRDs (after a source `404` recheck, uid-pinned).
+/// CRD relist: applies every source CRD (live AND terminating), waits for
+/// each live CRD to become `Established=True` and discoverable on target,
+/// stops + joins watchers of CRDs no longer present on source (including
+/// deletions only seen by a `410` relist), and tears down target CRDs whose
+/// source CRD is CONFIRMED gone (`404` recheck, uid-pinned).
 ///
-/// Returns the list `resourceVersion` and the live source CRDs.
+/// * A terminating source CRD (`deletionTimestamp`, still present) is NOT
+///   torn down: it is mirrored as a normal finalizer-retaining target
+///   `DELETE` and stays in the returned set so its CR watcher keeps running
+///   while instances exist (R2 P1-2).
+/// * The concurrency permit is held only for the list + replay part and
+///   released BEFORE any watcher is stopped + joined (R2 P1-3).
+///
+/// Returns the list `resourceVersion` and the source CRDs present.
 async fn reconcile_crds_full(
     ctx: &MirrorContext,
     crd_res: &DiscoveredResource,
 ) -> Result<(String, Vec<Value>), MirrorError> {
     ctx.metrics.relists_total.inc();
-    let src_listed = ctx
-        .source
-        .list_all_json(
-            &crd_res.gvr,
-            ctx.config.list_page_limit,
-            ctx.config.max_objects_per_gvr,
-        )
-        .await?;
-
-    let mut live = Vec::with_capacity(src_listed.items.len());
-    for crd in src_listed.items {
-        let id = extract_identity(&crd, false)?;
-        if id.is_deleting {
-            continue;
-        }
-        Box::pin(mirror_object(ctx, crd_res, &crd, false)).await?;
-        live.push(crd);
-    }
-
-    for crd in &live {
-        let name = extract_identity(crd, false)?.name;
-        let expected = resource_from_crd_json(crd);
-        ctx.target
-            .wait_crd_established(&name, expected.as_ref(), ctx.config.crd_established_timeout)
+    let (rv, present) = {
+        let _permit = acquire_permit(ctx).await?;
+        let src_listed = ctx
+            .source
+            .list_all_json(
+                &crd_res.gvr,
+                ctx.config.list_page_limit,
+                ctx.config.max_objects_per_gvr,
+            )
             .await?;
-    }
+        let mut present = Vec::with_capacity(src_listed.items.len());
+        for crd in src_listed.items {
+            Box::pin(mirror_object(ctx, crd_res, &crd, false)).await?;
+            present.push(crd);
+        }
+        for crd in &present {
+            let id = extract_identity(crd, false)?;
+            if id.is_deleting {
+                continue;
+            }
+            let expected = resource_from_crd_json(crd);
+            ctx.target
+                .wait_crd_established(
+                    &id.name,
+                    expected.as_ref(),
+                    ctx.config.crd_established_timeout,
+                )
+                .await?;
+        }
+        (src_listed.resource_version, present)
+    };
 
-    // Stop + join watchers of CRDs that disappeared from source.
-    let live_grs = custom_group_resources(&live);
+    // Permit released: stop + join watchers of CRDs gone from source.
+    let present_grs = custom_group_resources(&present);
     for gr in ctx.watchers.custom_keys() {
-        if !live_grs.contains(&gr) {
+        if !present_grs.contains(&gr) {
             stop_watcher(ctx, &gr).await;
         }
     }
 
-    // Prune orphan CRDs on target.
-    let live_names = crd_name_set(&live);
+    // Tear down target CRDs whose source CRD is confirmed removed.
+    let present_names = crd_name_set(&present);
     let tgt_listed = ctx
         .target
         .list_all_json(
@@ -715,62 +1051,96 @@ async fn reconcile_crds_full(
         .await?;
     for tgt_crd in &tgt_listed.items {
         let id = extract_identity(tgt_crd, false)?;
-        if live_names.contains(&id.name) {
+        if present_names.contains(&id.name) {
             continue;
         }
         let src_ref = id.object_ref(crd_res.gvr.clone());
-        let still_on_source = ctx
-            .source
-            .get_json_optional(&src_ref)
-            .await?
-            .is_some_and(|c| !extract_identity(&c, false).is_ok_and(|i| i.is_deleting));
-        if still_on_source {
+        if ctx.source.get_json_optional(&src_ref).await?.is_some() {
+            // Still present on source (live or terminating): never force.
             continue;
         }
-        if let Some(cr_res) = resource_from_crd_json(tgt_crd) {
-            stop_watcher(ctx, &group_resource(&cr_res)).await;
-            ctx.owners.remove_kind(&cr_res);
-            drop(Box::pin(delete_all_target_instances(ctx, &cr_res)).await);
-        }
-        let deleted = ctx
-            .target
-            .delete_confirmed(
-                crd_res,
-                None,
-                &id.name,
-                DeletePin::TargetUid(object_uid(tgt_crd)),
-                &ctx.metrics,
-            )
-            .await?;
+        let deleted = Box::pin(teardown_target_crd(
+            ctx,
+            crd_res,
+            tgt_crd,
+            &id.name,
+            DeletePin::TargetUid(object_uid(tgt_crd)),
+        ))
+        .await?;
         if deleted {
             ctx.metrics.orphan_prunes_total.inc();
         }
     }
 
-    Ok((src_listed.resource_version, live))
+    Ok((rv, present))
 }
 
+/// Forced teardown of a target CRD after CONFIRMED source removal
+/// (`DELETED` watch event or relist `404`), R2 P1-8:
+/// 1. stop + join the CR watcher (no permit held, R2 P1-3),
+/// 2. under a permit, delete every target CR instance — propagating every
+///    `LIST` / `DELETE` error — and confirm `0` instances remain,
+/// 3. only then delete (and finalizer-strip) the target CRD incarnation.
+///
+/// Any error leaves the CRD in place so teardown is retried.
+async fn teardown_target_crd(
+    ctx: &MirrorContext,
+    crd_res: &DiscoveredResource,
+    crd: &Value,
+    name: &str,
+    pin: DeletePin<'_>,
+) -> Result<bool, MirrorError> {
+    let cr_res = resource_from_crd_json(crd);
+    if let Some(cr_res) = cr_res.as_ref() {
+        let gr = group_resource(cr_res);
+        stop_watcher(ctx, &gr).await;
+        ctx.owners.remove_kind(cr_res);
+        ctx.repairs.forget(&gr);
+    }
+    let _permit = acquire_permit(ctx).await?;
+    if let Some(cr_res) = cr_res.as_ref() {
+        Box::pin(delete_all_target_instances(ctx, cr_res)).await?;
+    }
+    ctx.target
+        .delete_confirmed(crd_res, None, name, pin, &ctx.metrics)
+        .await
+}
+
+/// Maximum full streaming passes deleting target CR instances before a
+/// CRD teardown is reported as failed (and retried later).
+const MAX_INSTANCE_TEARDOWN_PASSES: usize = 4;
+
 /// Deletes every target instance of a removed custom resource collection
-/// (each pinned to its listed target uid).
+/// (each pinned to its listed target uid), streaming target `LIST` pages
+/// incrementally (P2-2). Every `LIST` / `DELETE` error is propagated; success
+/// requires a complete pass that observes ZERO remaining instances (a
+/// collection no longer served — `404` — has none).
 async fn delete_all_target_instances(
     ctx: &MirrorContext,
     res: &DiscoveredResource,
 ) -> Result<(), MirrorError> {
-    let Ok(tgt_listed) = ctx
-        .target
-        .list_all_json(
+    for _pass in 0..MAX_INSTANCE_TEARDOWN_PASSES {
+        let mut pager = Pager::new(
+            ListEndpoint::Target(&ctx.target),
             &res.gvr,
             ctx.config.list_page_limit,
             ctx.config.max_objects_per_gvr,
-        )
-        .await
-    else {
-        return Ok(());
-    };
-    for item in &tgt_listed.items {
-        if let Ok(id) = extract_identity(item, res.namespaced) {
-            drop(
-                ctx.target
+        );
+        let mut observed = 0_usize;
+        loop {
+            let chunk = match Box::pin(pager.next_page()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) if err.client_error().is_some_and(ClientError::is_not_found) => {
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+            for item in &chunk.items {
+                observed = observed.saturating_add(1);
+                let id = extract_identity(item, res.namespaced)?;
+                let _deleted = ctx
+                    .target
                     .delete_confirmed(
                         res,
                         id.namespace.as_deref(),
@@ -778,11 +1148,17 @@ async fn delete_all_target_instances(
                         DeletePin::TargetUid(object_uid(item)),
                         &ctx.metrics,
                     )
-                    .await,
-            );
+                    .await?;
+            }
+        }
+        if observed == 0 {
+            return Ok(());
         }
     }
-    Ok(())
+    Err(MirrorError::codec(format!(
+        "target instances of {} still present after {MAX_INSTANCE_TEARDOWN_PASSES} teardown passes",
+        res.gvr
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -896,7 +1272,10 @@ async fn prune_candidate(
 /// * create/update/replace + `/status` replay (incl. status clearing, P1-7),
 /// * for a terminating source object, issues a normal (finalizer-preserving)
 ///   target `DELETE` so target enters the same terminating state (P1-8),
-/// * re-mirrors dependents waiting for this owner's target UID.
+/// * registers the dependent and publishes this object's own source->target
+///   uid mapping atomically with respect to each other (R2 P1-5), then
+///   routes every resulting dependent repair to the dependent collection's
+///   single writer (R2 P1-6) — never writing a dependent from this task.
 async fn mirror_object(
     ctx: &MirrorContext,
     res: &DiscoveredResource,
@@ -906,7 +1285,7 @@ async fn mirror_object(
     let id = extract_identity(source_obj, res.namespaced)?;
     let mut desired = source_obj.clone();
     stamp_source_uid(&mut desired);
-    let owner_uids = translate_owner_refs(
+    let owner_uses = translate_owner_refs(
         &ctx.owners,
         &ctx.target,
         &mut desired,
@@ -920,32 +1299,41 @@ async fn mirror_object(
         &desired,
         prefer_update,
     ))
-    .await?;
-    ctx.owners.record_dependent(res, &id.key(), owner_uids);
+    .await;
+    let applied = match applied {
+        Ok(applied) => applied,
+        Err(err) => {
+            route_owner_repairs(ctx);
+            return Err(err);
+        }
+    };
+    // Atomic register + recheck: queues a self-repair when an owner mapping
+    // appeared or changed after translation.
+    let _stale = ctx.owners.record_dependent(res, &id.key(), owner_uses);
 
     if id.is_deleting && !applied.target_deleting() && !applied.target_uid().is_empty() {
         let obj_ref = id.object_ref(res.gvr.clone());
-        ctx.target
+        if let Err(err) = ctx
+            .target
             .mark_terminating(&obj_ref, applied.target_uid())
-            .await?;
-    }
-
-    let src_uid = object_uid(source_obj);
-    if ctx.owners.record_mapping(src_uid, applied.target_uid()) {
-        for (dep_res, dep_key) in ctx.owners.dependents_of(src_uid) {
-            if Box::pin(remirror_dependent(ctx, &dep_res, &dep_key))
-                .await
-                .is_err()
-            {
-                ctx.metrics.errors_total.inc();
-            }
+            .await
+        {
+            route_owner_repairs(ctx);
+            return Err(err);
         }
     }
+
+    let _changed = ctx
+        .owners
+        .record_mapping(object_uid(source_obj), applied.target_uid());
+    route_owner_repairs(ctx);
     Ok(applied)
 }
 
-/// Re-mirrors one dependent from its current source state (read-only `GET`)
-/// after its owner's target UID became known or changed.
+/// Re-mirrors one dependent from its CURRENT source state (fresh read-only
+/// `GET`) after its owner's target UID became known or changed. Only ever
+/// called by the dependent collection's single writer (or sequentially by
+/// `--once` after the initial sync).
 async fn remirror_dependent(
     ctx: &MirrorContext,
     res: &DiscoveredResource,
@@ -1019,6 +1407,7 @@ async fn ensure_namespace_mirrored(
     let _changed = ctx
         .owners
         .record_mapping(object_uid(&ns_obj), applied.target_uid());
+    route_owner_repairs(ctx);
     Ok(())
 }
 
@@ -1060,12 +1449,17 @@ fn spawn_gvr_watcher(
     let per_gvr_sig = controller.signal();
     let task_ctx = ctx.clone();
     let task_res = res.clone();
+    // Registered synchronously so no repair can be routed between the
+    // previous writer's exit and this writer's start without being handed
+    // over.
+    let repairs = ctx.repairs.register(&res);
     let handle = tokio::spawn(async move {
         Box::pin(run_gvr_watch_loop(
             task_ctx,
             task_res,
             initial_rv,
             per_gvr_sig,
+            repairs,
         ))
         .await;
     });
@@ -1097,12 +1491,15 @@ async fn tick_opt(iv: &mut Option<Interval>) {
     }
 }
 
-/// Live watch + `410 Gone` relist + periodic reconcile loop for one GVR.
+/// Live watch + `410 Gone` relist + periodic reconcile loop for one GVR —
+/// the SINGLE writer of its `(group, resource)`, including owner-triggered
+/// dependent repairs routed to `repairs` (R2 P1-6).
 async fn run_gvr_watch_loop(
     ctx: MirrorContext,
     res: DiscoveredResource,
     mut last_rv: String,
     mut local_shutdown: ShutdownSignal,
+    repairs: WriterRepairs,
 ) {
     ctx.metrics.active_watchers.inc();
     let mut root_shutdown = ctx.root_shutdown.clone();
@@ -1116,10 +1513,13 @@ async fn run_gvr_watch_loop(
         }
 
         if needs_relist {
-            let relisted = match acquire_permit(&ctx).await {
-                Ok(_permit) => Box::pin(reconcile_gvr_full(&ctx, &res)).await,
-                Err(err) => Err(err),
+            // Cancellation-aware: a controller stopping this watcher never
+            // waits on a permit this task is queued for (R2 P1-3).
+            let Ok(permit) = acquire_watcher_permit(&ctx, &mut local_shutdown).await else {
+                break;
             };
+            let relisted = Box::pin(reconcile_gvr_full(&ctx, &res)).await;
+            drop(permit);
             match relisted {
                 Ok(new_rv) => {
                     last_rv = new_rv;
@@ -1167,6 +1567,7 @@ async fn run_gvr_watch_loop(
             &mut root_shutdown,
             &mut local_shutdown,
             &mut reconcile_tick,
+            &repairs.queue,
         ))
         .await;
 
@@ -1183,6 +1584,7 @@ async fn run_gvr_watch_loop(
         }
     }
 
+    ctx.repairs.deregister(&repairs);
     ctx.metrics.active_watchers.dec();
 }
 
@@ -1202,12 +1604,21 @@ async fn drive_gvr_stream(
     root_shutdown: &mut ShutdownSignal,
     local_shutdown: &mut ShutdownSignal,
     reconcile_tick: &mut Option<Interval>,
+    repairs: &RepairQueue,
 ) -> StreamOutcome {
     loop {
         let next = tokio::select! {
             () = root_shutdown.cancelled() => return StreamOutcome::Shutdown,
             () = local_shutdown.cancelled() => return StreamOutcome::Shutdown,
             () = tick_opt(reconcile_tick) => return StreamOutcome::RelistNow,
+            () = repairs.notify.notified() => {
+                if let Some(outcome) =
+                    Box::pin(process_repairs(ctx, res, repairs, local_shutdown)).await
+                {
+                    return outcome;
+                }
+                continue;
+            }
             ev = stream.next_event() => ev,
         };
 
@@ -1221,14 +1632,47 @@ async fn drive_gvr_stream(
                 return StreamOutcome::BackoffAndRelist;
             }
             Some(Ok(event)) => {
-                if let Some(outcome) =
-                    Box::pin(handle_gvr_watch_event(ctx, res, event, last_rv)).await
+                if let Some(outcome) = Box::pin(handle_gvr_watch_event(
+                    ctx,
+                    res,
+                    event,
+                    last_rv,
+                    local_shutdown,
+                ))
+                .await
                 {
                     return outcome;
                 }
             }
         }
     }
+}
+
+/// Runs queued owner-triggered repairs INSIDE this collection's single
+/// writer: each dependent is re-read fresh from source and re-mirrored. A
+/// failure falls back to a full relist (which re-mirrors every object with
+/// the current owner mappings).
+async fn process_repairs(
+    ctx: &MirrorContext,
+    res: &DiscoveredResource,
+    repairs: &RepairQueue,
+    local_shutdown: &mut ShutdownSignal,
+) -> Option<StreamOutcome> {
+    let keys = repairs.take_all();
+    if keys.is_empty() {
+        return None;
+    }
+    let Ok(_permit) = acquire_watcher_permit(ctx, local_shutdown).await else {
+        return Some(StreamOutcome::Shutdown);
+    };
+    for key in keys {
+        if Box::pin(remirror_dependent(ctx, res, &key)).await.is_err() {
+            ctx.metrics.errors_total.inc();
+            return Some(StreamOutcome::BackoffAndRelist);
+        }
+        ctx.metrics.owner_repairs_total.inc();
+    }
+    None
 }
 
 fn watch_error_outcome(status: &rk_api_meta::Status) -> StreamOutcome {
@@ -1245,6 +1689,7 @@ async fn handle_gvr_watch_event(
     res: &DiscoveredResource,
     event: ClientWatchEvent<RawObject>,
     last_rv: &mut String,
+    local_shutdown: &mut ShutdownSignal,
 ) -> Option<StreamOutcome> {
     let (raw, kind) = match event {
         ClientWatchEvent::Bookmark {
@@ -1274,7 +1719,8 @@ async fn handle_gvr_watch_event(
     };
 
     // Live replay holds a concurrency permit; idle watches do not (P2-1).
-    let Ok(_permit) = acquire_permit(ctx).await else {
+    // The wait is cancellation-aware (R2 P1-3).
+    let Ok(_permit) = acquire_watcher_permit(ctx, local_shutdown).await else {
         return Some(StreamOutcome::Shutdown);
     };
     let replayed = match kind {
@@ -1311,12 +1757,38 @@ struct ControlLoop {
     crd: Option<(DiscoveredResource, String)>,
     crd_names: BTreeSet<String>,
     pending: Pending,
+    /// `true` once `apiextensions.k8s.io/v1` discovery, the initial CRD
+    /// sync AND the CRD watch handoff have all succeeded (or CRDs are
+    /// excluded / not served) — R2 P1-4.
+    crd_phase_established: bool,
+    /// CRD watch opened by the bootstrap handoff.
+    initial_stream: Option<rk_client_remote::RemoteWatch>,
+}
+
+impl ControlLoop {
+    fn set_crd_phase_established(&mut self, established: bool, metrics: &MirrorMetrics) {
+        self.crd_phase_established = established;
+        self.pending.crd_bootstrap = !established;
+        self.pending.publish(metrics);
+    }
+}
+
+/// Static descriptor of the CRD collection (control-loop repair queue).
+fn crd_resource() -> DiscoveredResource {
+    DiscoveredResource {
+        gvr: crd_gvr(),
+        kind: "CustomResourceDefinition".to_owned(),
+        namespaced: false,
+        has_status: true,
+        has_finalize: false,
+    }
 }
 
 enum Wake {
     Shutdown,
     Retry,
     Reconcile,
+    Repairs,
     Event(Option<Result<ClientWatchEvent<RawObject>, ClientError>>),
 }
 
@@ -1340,8 +1812,11 @@ async fn run_control_loop(ctx: MirrorContext, mut state: ControlLoop) {
     let mut backoff = ctx.config.backoff.state();
     let mut retry_tick = make_interval(Some(ctx.config.retry_interval));
     let mut reconcile_tick = make_interval(ctx.config.reconcile_interval);
-    let mut stream: Option<rk_client_remote::RemoteWatch> = None;
+    let mut stream: Option<rk_client_remote::RemoteWatch> = state.initial_stream.take();
     let mut needs_relist = false;
+    // The control loop is the single writer of CRDs: owner repairs of CRD
+    // dependents run here.
+    let crd_repairs = ctx.repairs.register(&crd_resource());
 
     loop {
         state.pending.publish(&ctx.metrics);
@@ -1363,7 +1838,7 @@ async fn run_control_loop(ctx: MirrorContext, mut state: ControlLoop) {
         }
         let opened = open_crd_stream(
             &ctx,
-            &state,
+            &mut state,
             &mut root_shutdown,
             &mut stream,
             &mut needs_relist,
@@ -1372,20 +1847,33 @@ async fn run_control_loop(ctx: MirrorContext, mut state: ControlLoop) {
         let flow = match opened {
             Flow::Next => {
                 let has_pending = !state.pending.is_empty();
+                let crd_writer = state.crd.is_some();
                 let wake = tokio::select! {
                     () = root_shutdown.cancelled() => Wake::Shutdown,
                     () = tick_opt(&mut retry_tick), if has_pending => Wake::Retry,
                     () = tick_opt(&mut reconcile_tick) => Wake::Reconcile,
+                    () = crd_repairs.queue.notify.notified(), if crd_writer => Wake::Repairs,
                     ev = next_crd_event(&mut stream) => Wake::Event(ev),
                 };
-                Box::pin(handle_wake(
-                    &ctx,
-                    &mut state,
-                    wake,
-                    &mut stream,
-                    &mut needs_relist,
-                ))
-                .await
+                if matches!(wake, Wake::Repairs) {
+                    Box::pin(process_crd_repairs(
+                        &ctx,
+                        &state,
+                        &crd_repairs.queue,
+                        &mut needs_relist,
+                    ))
+                    .await;
+                    Flow::Next
+                } else {
+                    Box::pin(handle_wake(
+                        &ctx,
+                        &mut state,
+                        wake,
+                        &mut stream,
+                        &mut needs_relist,
+                    ))
+                    .await
+                }
             }
             other => other,
         };
@@ -1400,7 +1888,39 @@ async fn run_control_loop(ctx: MirrorContext, mut state: ControlLoop) {
         }
     }
 
+    ctx.repairs.deregister(&crd_repairs);
     ctx.metrics.active_watchers.dec();
+}
+
+/// Runs queued owner repairs of CRD dependents in the control loop (the
+/// CRDs' single writer).
+async fn process_crd_repairs(
+    ctx: &MirrorContext,
+    state: &ControlLoop,
+    queue: &RepairQueue,
+    needs_relist: &mut bool,
+) {
+    let Some((crd_res, _)) = state.crd.as_ref() else {
+        return;
+    };
+    let keys = queue.take_all();
+    if keys.is_empty() {
+        return;
+    }
+    let Ok(_permit) = acquire_permit(ctx).await else {
+        return;
+    };
+    for key in keys {
+        if Box::pin(remirror_dependent(ctx, crd_res, &key))
+            .await
+            .is_err()
+        {
+            ctx.metrics.errors_total.inc();
+            *needs_relist = true;
+            return;
+        }
+        ctx.metrics.owner_repairs_total.inc();
+    }
 }
 
 /// What the control loop does after one step.
@@ -1415,10 +1935,11 @@ enum Flow {
     Backoff,
 }
 
-/// Opens the CRD watch when CRDs are served and no stream is live.
+/// Opens the CRD watch when CRDs are served and no stream is live; the first
+/// successful open completes the CRD watch handoff (R2 P1-4).
 async fn open_crd_stream(
     ctx: &MirrorContext,
-    state: &ControlLoop,
+    state: &mut ControlLoop,
     root_shutdown: &mut ShutdownSignal,
     stream: &mut Option<rk_client_remote::RemoteWatch>,
     needs_relist: &mut bool,
@@ -1436,6 +1957,9 @@ async fn open_crd_stream(
     match opened {
         Ok(s) => {
             *stream = Some(s);
+            if !state.crd_phase_established {
+                state.set_crd_phase_established(true, &ctx.metrics);
+            }
             Flow::Next
         }
         Err(err) => {
@@ -1460,6 +1984,8 @@ async fn handle_wake(
 ) -> Flow {
     match wake {
         Wake::Shutdown => Flow::Stop,
+        // Handled by the caller (needs the loop-owned repair queue).
+        Wake::Repairs => Flow::Next,
         Wake::Retry => {
             if Box::pin(retry_pending(ctx, state)).await.is_err() {
                 ctx.metrics.errors_total.inc();
@@ -1507,17 +2033,45 @@ async fn handle_wake(
     }
 }
 
+/// Runs the CRD phase from the control loop when bootstrap could not
+/// (R2 P1-4): `apiextensions.k8s.io/v1` discovery failed earlier, so the
+/// initial CRD sync is (re)attempted here; the CRD watch handoff then
+/// happens in [`open_crd_stream`]. A successful discovery that shows CRDs
+/// excluded / not served establishes the phase trivially.
+async fn ensure_crd_phase(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<(), MirrorError> {
+    if state.crd.is_some() || state.crd_phase_established {
+        return Ok(());
+    }
+    let snap = discover_source(&ctx.source, &ctx.config.filter).await?;
+    match snap.crds.clone() {
+        Some(crd_res) => {
+            let (rv, present) = Box::pin(reconcile_crds_full(ctx, &crd_res)).await?;
+            state.crd_names = crd_name_set(&present);
+            ctx.metrics
+                .crds_mirrored
+                .set(i64::try_from(state.crd_names.len()).unwrap_or(i64::MAX));
+            state.crd = Some((crd_res, rv));
+        }
+        None => {
+            if !crd_discovery_failed(&snap, &ctx.config.filter) {
+                state.set_crd_phase_established(true, &ctx.metrics);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Full CRD relist (when CRDs are served) followed by topology reconcile.
+/// No concurrency permit is held while watchers are stopped (R2 P1-3):
+/// [`reconcile_crds_full`] releases its own permit before any join.
 async fn control_relist(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<(), MirrorError> {
+    Box::pin(ensure_crd_phase(ctx, state)).await?;
     let crds = match state.crd.as_ref() {
         Some((crd_res, _)) => {
             let crd_res = crd_res.clone();
-            let (rv, live) = {
-                let _permit = acquire_permit(ctx).await?;
-                Box::pin(reconcile_crds_full(ctx, &crd_res)).await?
-            };
+            let (rv, present) = Box::pin(reconcile_crds_full(ctx, &crd_res)).await?;
             state.crd = Some((crd_res, rv));
-            live
+            present
         }
         None => Vec::new(),
     };
@@ -1532,21 +2086,19 @@ async fn control_relist(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<
 /// watcher for every non-excluded GVR, re-pinning CRs to the CRD version
 /// policy from a fresh read-only CRD list.
 async fn retry_pending(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<(), MirrorError> {
+    Box::pin(ensure_crd_phase(ctx, state)).await?;
+    // Terminating CRDs stay in the set: their CR watchers keep running
+    // while instances exist (R2 P1-2).
     let crds = match state.crd.as_ref() {
         Some((crd_res, _)) => {
-            let listed = ctx
-                .source
+            ctx.source
                 .list_all_json(
                     &crd_res.gvr,
                     ctx.config.list_page_limit,
                     ctx.config.max_objects_per_gvr,
                 )
-                .await?;
-            listed
+                .await?
                 .items
-                .into_iter()
-                .filter(|c| !extract_identity(c, false).is_ok_and(|i| i.is_deleting))
-                .collect()
         }
         None => Vec::new(),
     };
@@ -1673,7 +2225,10 @@ async fn handle_crd_watch_event(
         return Some(StreamOutcome::BackoffAndRelist);
     };
 
-    let handled = if deleted || id.is_deleting {
+    // Only a `DELETED` event confirms source removal; a `MODIFIED` CRD with
+    // `deletionTimestamp` is still present and is replayed as termination
+    // (finalizers retained, CR watcher kept) by `upsert_crd` (R2 P1-2).
+    let handled = if deleted {
         Box::pin(remove_crd(ctx, state, &crd_res, &crd)).await
     } else {
         Box::pin(upsert_crd(ctx, state, &crd_res, &crd)).await
@@ -1695,21 +2250,28 @@ async fn handle_crd_watch_event(
 
 /// Live CRD add/modify: mirror + establish the CRD, then (re)concile its
 /// single `(group, resource)` watcher at the policy version.
+///
+/// A terminating source CRD is mirrored as a normal, finalizer-retaining
+/// target `DELETE` (via [`mirror_object`]); its CR watcher is KEPT so
+/// instance terminations / finalizer releases keep replaying (R2 P1-2).
 async fn upsert_crd(
     ctx: &MirrorContext,
     state: &mut ControlLoop,
     crd_res: &DiscoveredResource,
     crd: &Value,
 ) -> Result<(), MirrorError> {
-    let name = extract_identity(crd, false)?.name;
+    let id = extract_identity(crd, false)?;
+    let name = id.name;
     {
         let _permit = acquire_permit(ctx).await?;
         Box::pin(mirror_object(ctx, crd_res, crd, true)).await?;
     }
     let derived = resource_from_crd_json(crd);
-    ctx.target
-        .wait_crd_established(&name, derived.as_ref(), ctx.config.crd_established_timeout)
-        .await?;
+    if !id.is_deleting {
+        ctx.target
+            .wait_crd_established(&name, derived.as_ref(), ctx.config.crd_established_timeout)
+            .await?;
+    }
     state.crd_names.insert(name);
     if let Some(cr_res) = derived {
         if ctx.config.filter.is_excluded(&cr_res.gvr) {
@@ -1722,8 +2284,10 @@ async fn upsert_crd(
     Ok(())
 }
 
-/// Live CRD delete (or source CRD entering termination): stop + join the CR
-/// watcher, delete target CRs, then delete the target CRD incarnation.
+/// Live CRD `DELETED` (CONFIRMED source removal): stop + join the CR
+/// watcher, delete every target CR instance (errors propagated, `0`
+/// remaining confirmed), and only then force-delete the target CRD
+/// incarnation (R2 P1-8). On error the CRD stays and teardown is retried.
 async fn remove_crd(
     ctx: &MirrorContext,
     state: &mut ControlLoop,
@@ -1732,11 +2296,7 @@ async fn remove_crd(
 ) -> Result<(), MirrorError> {
     let name = extract_identity(crd, false)?.name;
     if let Some(cr_res) = resource_from_crd_json(crd) {
-        let gr = group_resource(&cr_res);
-        stop_watcher(ctx, &gr).await;
-        state.pending.watchers.remove(&gr);
-        ctx.owners.remove_kind(&cr_res);
-        drop(Box::pin(delete_all_target_instances(ctx, &cr_res)).await);
+        let _was_pending = state.pending.watchers.remove(&group_resource(&cr_res));
     }
     let src_uid = object_uid(crd);
     let pin = if src_uid.is_empty() {
@@ -1744,10 +2304,7 @@ async fn remove_crd(
     } else {
         DeletePin::SourceUid(src_uid)
     };
-    let _deleted = ctx
-        .target
-        .delete_confirmed(crd_res, None, &name, pin, &ctx.metrics)
-        .await?;
+    let _deleted = Box::pin(teardown_target_crd(ctx, crd_res, crd, &name, pin)).await?;
     state.crd_names.remove(&name);
     Ok(())
 }
@@ -1778,7 +2335,66 @@ async fn wait_backoff_root(
 
 #[cfg(test)]
 mod tests {
-    use crate::engine::normalize_endpoint;
+    use rk_client_api::GroupVersionResource;
+    use rk_informer::ObjectKey;
+
+    use crate::discovery::DiscoveredResource;
+    use crate::engine::{RepairRouter, normalize_endpoint};
+
+    fn cm(version: &str) -> DiscoveredResource {
+        DiscoveredResource {
+            gvr: GroupVersionResource::new("", version, "configmaps"),
+            kind: "ConfigMap".to_owned(),
+            namespaced: true,
+            has_status: false,
+            has_finalize: false,
+        }
+    }
+
+    /// R2 P1-6: owner-triggered repairs are only ever QUEUED for the
+    /// dependent collection's single writer (keyed by `(group, resource)`,
+    /// version-independent), deferred while no writer is registered, handed
+    /// to the next writer, and never lost on writer replacement.
+    #[test]
+    fn owner_repairs_route_only_to_the_dependent_collections_single_writer() {
+        let router = RepairRouter::default();
+        let key = ObjectKey::namespaced("ns", "dep");
+
+        router.route(cm("v1"), key.clone());
+        assert_eq!(router.take_deferred().len(), 1, "no writer: deferred");
+
+        router.route(cm("v1"), key.clone());
+        let writer = router.register(&cm("v1"));
+        assert_eq!(
+            writer.queue.take_all(),
+            vec![key.clone()],
+            "handed to writer"
+        );
+        assert!(router.take_deferred().is_empty());
+
+        router.route(cm("v2"), key.clone());
+        assert_eq!(
+            writer.queue.take_all(),
+            vec![key.clone()],
+            "same (group, resource) at another version reaches the same writer"
+        );
+
+        router.route(cm("v1"), key.clone());
+        let successor = router.register(&cm("v1"));
+        router.deregister(&writer);
+        assert_eq!(
+            successor.queue.take_all(),
+            vec![key.clone()],
+            "pending repairs follow the successor; stale deregistration is a no-op"
+        );
+
+        router.route(cm("v1"), key.clone());
+        router.deregister(&successor);
+        assert_eq!(router.take_deferred().len(), 1, "leftovers are deferred");
+        router.route(cm("v1"), key);
+        router.forget(&(String::new(), "configmaps".to_owned()));
+        assert!(router.take_deferred().is_empty());
+    }
 
     #[test]
     fn endpoint_normalization_collapses_aliases() {

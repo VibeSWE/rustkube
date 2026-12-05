@@ -379,9 +379,12 @@ impl TargetClient {
                 };
                 Ok((out, latest))
             }
-            // Fallback for target objects without incarnation tracking: an
-            // immutable-field rejection means source replaced the object.
-            Err(err) if legacy && err.client_error().is_some_and(ClientError::is_invalid) => {
+            // Fallback for target objects without incarnation tracking: ONLY
+            // a `422 Invalid` that explicitly reports an immutable-field
+            // violation means source replaced the object (R2 P1-7). Any
+            // other validation error is returned WITHOUT touching the
+            // existing target object.
+            Err(err) if legacy && err.client_error().is_some_and(is_immutable_field_rejection) => {
                 Box::pin(self.replace_incarnation(res, obj_ref, desired, &existing, metrics)).await
             }
             Err(err) => Err(err),
@@ -425,6 +428,11 @@ impl TargetClient {
         mut existing: Value,
         metrics: &Arc<MirrorMetrics>,
     ) -> Result<(bool, Value), MirrorError> {
+        // R2 P1-6: every retry is pinned to the incarnation observed on the
+        // first attempt; a refetch showing a different uid means a
+        // replacement appeared and the stale desired state must not be
+        // applied to it.
+        let pinned_uid = object_uid(&existing).to_owned();
         for _attempt in 0..MAX_CONFLICT_RETRIES {
             if main_body_equal(source_obj, &existing, res) {
                 return Ok((false, existing));
@@ -451,6 +459,9 @@ impl TargetClient {
                             err,
                         ));
                     };
+                    if object_uid(&refreshed) != pinned_uid {
+                        return Err(replaced_during_retry(obj_ref, &pinned_uid, &refreshed, err));
+                    }
                     existing = refreshed;
                 }
                 Err(err) => {
@@ -471,6 +482,7 @@ impl TargetClient {
         mut current: Value,
         metrics: &Arc<MirrorMetrics>,
     ) -> Result<(bool, Value), MirrorError> {
+        let pinned_uid = object_uid(&current).to_owned();
         for _attempt in 0..MAX_CONFLICT_RETRIES {
             if status_equal(source_obj, &current, res) {
                 return Ok((false, current));
@@ -499,6 +511,9 @@ impl TargetClient {
                     let Some(refreshed) = self.get_json_optional(obj_ref).await? else {
                         return Ok((false, current));
                     };
+                    if object_uid(&refreshed) != pinned_uid {
+                        return Err(replaced_during_retry(obj_ref, &pinned_uid, &refreshed, err));
+                    }
                     current = refreshed;
                 }
                 Err(err) => {
@@ -777,6 +792,46 @@ enum StripRound {
     Gone,
     Replaced,
     Again,
+}
+
+/// Aborts a stale conflict retry: the target object was replaced by a
+/// different incarnation (`uid`) while the update was being retried.
+#[cold]
+#[inline(never)]
+fn replaced_during_retry(
+    obj_ref: &ObjectRef,
+    pinned_uid: &str,
+    refreshed: &Value,
+    err: ClientError,
+) -> MirrorError {
+    MirrorError::target_api(
+        &format!(
+            "UPDATE {obj_ref:?} aborted: target incarnation uid {pinned_uid:?} was replaced by {:?} during conflict retry",
+            object_uid(refreshed)
+        ),
+        err,
+    )
+}
+
+/// `true` only for a `422 Invalid` whose Status explicitly reports an
+/// immutable-field violation (message or any `details.causes[]` entry
+/// mentioning `immutable`, e.g. `field is immutable`). Ordinary schema /
+/// validation `422`s are NOT immutable-field rejections.
+#[must_use]
+pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
+    if !err.is_invalid() {
+        return false;
+    }
+    let mentions_immutable = |text: &str| text.to_ascii_lowercase().contains("immutable");
+    let Some(status) = err.status() else {
+        return false;
+    };
+    mentions_immutable(&status.message)
+        || status.details.as_ref().is_some_and(|d| {
+            d.causes
+                .iter()
+                .any(|c| mentions_immutable(&c.message) || mentions_immutable(&c.reason))
+        })
 }
 
 fn is_deleting(obj: &Value) -> bool {

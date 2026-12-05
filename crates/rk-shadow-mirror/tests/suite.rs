@@ -67,7 +67,23 @@ struct TestCluster {
 }
 
 impl TestCluster {
+    /// A cluster seeded with the `kube-system` identity anchor Namespace
+    /// (every real cluster has one; the fail-closed same-cluster guard
+    /// requires a distinct anchor uid on both sides).
     async fn start() -> Self {
+        let cluster = Self::start_bare().await;
+        let _ = cluster
+            .create_json(
+                GroupVersionResource::core_v1("namespaces"),
+                None,
+                &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "kube-system"}}),
+            )
+            .await;
+        cluster
+    }
+
+    /// A cluster with NO identity anchor Namespaces.
+    async fn start_bare() -> Self {
         let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()).with_crds());
         let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
         let server = ApiServer::new(pipeline)
@@ -255,6 +271,31 @@ struct ProxyState {
     delay_done: AtomicUsize,
     delete_hook: Mutex<Option<(String, DeleteHook)>>,
     delete_hook_fired: AtomicUsize,
+    blank_uid_paths: Mutex<Vec<String>>,
+    pre_delays: Mutex<Vec<PreDelay>>,
+    pre_delay_started: AtomicUsize,
+    pre_delay_done: AtomicUsize,
+    write_faults: Mutex<Vec<WriteFault>>,
+    write_fault_hits: AtomicUsize,
+}
+
+/// One-shot delay applied BEFORE a matching request is forwarded upstream
+/// (so the upstream snapshot is taken after the delay).
+struct PreDelay {
+    method: Method,
+    path: String,
+    watch: bool,
+    delay: Duration,
+}
+
+/// Write fault: matching non-GET requests get `status` (a full Status
+/// JSON) while `remaining > 0`; `hook` runs (once) before responding.
+struct WriteFault {
+    method: Method,
+    path: String,
+    remaining: usize,
+    status: Value,
+    hook: Option<DeleteHook>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -439,6 +480,63 @@ impl SourceTripwireProxy {
         self.state.delete_hook_fired.load(Ordering::SeqCst)
     }
 
+    /// Non-watch GETs of exactly `path` are answered with `metadata.uid`
+    /// blanked (`""`).
+    fn blank_uid(&self, path: &str) {
+        lock(&self.state.blank_uid_paths).push(path.to_owned());
+    }
+
+    /// Delays the next `method` request of exactly `path` (watch or not)
+    /// BEFORE forwarding it upstream.
+    fn pre_delay_next(&self, method: Method, path: &str, watch: bool, delay: Duration) {
+        lock(&self.state.pre_delays).push(PreDelay {
+            method,
+            path: path.to_owned(),
+            watch,
+            delay,
+        });
+    }
+
+    fn pre_delay_started(&self) -> usize {
+        self.state.pre_delay_started.load(Ordering::SeqCst)
+    }
+
+    fn pre_delay_done(&self) -> usize {
+        self.state.pre_delay_done.load(Ordering::SeqCst)
+    }
+
+    fn add_write_fault(
+        &self,
+        method: Method,
+        path: &str,
+        remaining: usize,
+        status: Value,
+        hook: Option<DeleteHook>,
+    ) {
+        lock(&self.state.write_faults).push(WriteFault {
+            method,
+            path: path.to_owned(),
+            remaining,
+            status,
+            hook,
+        });
+    }
+
+    fn clear_write_faults(&self) {
+        lock(&self.state.write_faults).clear();
+    }
+
+    fn write_fault_hits(&self) -> usize {
+        self.state.write_fault_hits.load(Ordering::SeqCst)
+    }
+
+    fn non_get_requests(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .filter(|r| !r.starts_with("GET "))
+            .collect()
+    }
+
     async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _sent = tx.send(());
@@ -572,10 +670,48 @@ async fn proxy_request(
         return boxed_json_response(StatusCode::FORBIDDEN, &body);
     }
 
+    let is_watch = pq.contains("watch=true");
+    let pre_delay = {
+        let mut guard = lock(&state.pre_delays);
+        guard
+            .iter()
+            .position(|d| d.method == method && d.path == path && d.watch == is_watch)
+            .map(|idx| guard.remove(idx))
+    };
+    if let Some(d) = pre_delay {
+        state.pre_delay_started.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(d.delay).await;
+        state.pre_delay_done.fetch_add(1, Ordering::SeqCst);
+    }
+
     if method == Method::GET {
         state.get_count.fetch_add(1, Ordering::SeqCst);
         if let Some(resp) = injected_get_response(state, &path, &pq) {
             return resp;
+        }
+    } else {
+        let fault = {
+            let mut guard = lock(&state.write_faults);
+            guard
+                .iter_mut()
+                .find(|f| f.method == method && f.path == path && f.remaining > 0)
+                .map(|f| {
+                    f.remaining -= 1;
+                    (f.status.clone(), f.hook.take())
+                })
+        };
+        if let Some((status, hook)) = fault {
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            state.write_fault_hits.fetch_add(1, Ordering::SeqCst);
+            let code = status
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok())
+                .unwrap_or(500);
+            let code = StatusCode::from_u16(code).expect("valid fault status");
+            return boxed_json_response(code, &status);
         }
     }
 
@@ -612,7 +748,31 @@ async fn proxy_request(
         }
     }
 
-    if method == Method::GET && !pq.contains("watch=true") {
+    if method == Method::GET && !is_watch && lock(&state.blank_uid_paths).contains(&path) {
+        let (parts, body) = resp.into_parts();
+        let bytes = body
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        let bytes = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(mut val) => {
+                if let Some(meta) = val.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.insert("uid".to_owned(), json!(""));
+                }
+                Bytes::from(serde_json::to_vec(&val).expect("re-encode"))
+            }
+            Err(_) => bytes,
+        };
+        let mut parts = parts;
+        parts.headers.remove(http::header::CONTENT_LENGTH);
+        let body = Full::new(bytes)
+            .map_err(|never: Infallible| match never {})
+            .boxed();
+        return Response::from_parts(parts, body);
+    }
+
+    if method == Method::GET && !is_watch {
         let delay = {
             let mut guard = lock(&state.delay_once);
             if guard.as_ref().is_some_and(|(p, _)| *p == path) {
@@ -2107,7 +2267,6 @@ fn cm_resource() -> rk_shadow_mirror::DiscoveredResource {
 #[tokio::test]
 async fn p1_1_same_cluster_guard_refuses_identical_and_aliased_endpoints() {
     let cluster = TestCluster::start().await;
-    let _ = create_ns(&cluster, "kube-system").await;
     let _ = create_ns(&cluster, "default").await;
     let _ = create_cm(&cluster, "default", "precious", json!({})).await;
     let proxy_a = SourceTripwireProxy::start(&cluster.url).await;
@@ -2182,6 +2341,116 @@ async fn p1_1_same_cluster_guard_refuses_identical_and_aliased_endpoints() {
     );
     proxy_a.shutdown().await;
     proxy_b.shutdown().await;
+}
+
+/// Asserts that BOTH `sync_once` and `start` refuse with
+/// `ClusterIdentityUnknown` and that neither cluster saw a single write.
+async fn assert_identity_unknown_refused(
+    src_proxy: &SourceTripwireProxy,
+    tgt_proxy: &SourceTripwireProxy,
+    label: &str,
+) {
+    let engine = MirrorEngine::new(
+        ro_source(&src_proxy.url),
+        target_client(&tgt_proxy.url),
+        fast_cfg(),
+    );
+    let err = engine
+        .sync_once()
+        .await
+        .expect_err("--once must refuse unprovable identity");
+    assert_eq!(
+        err.kind(),
+        rk_shadow_mirror::MirrorErrorKind::ClusterIdentityUnknown,
+        "{label}: {err}"
+    );
+    let engine = MirrorEngine::new(
+        ro_source(&src_proxy.url),
+        target_client(&tgt_proxy.url),
+        fast_cfg(),
+    );
+    let err = engine
+        .start()
+        .await
+        .err()
+        .expect("continuous start must refuse unprovable identity");
+    assert_eq!(
+        err.kind(),
+        rk_shadow_mirror::MirrorErrorKind::ClusterIdentityUnknown,
+        "{label}: {err}"
+    );
+    assert_eq!(
+        src_proxy.non_get_violations(),
+        0,
+        "{label}: {:?}",
+        src_proxy.violations()
+    );
+    assert!(
+        tgt_proxy.non_get_requests().is_empty(),
+        "{label}: target saw writes: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+}
+
+/// R2 P1-1: the guard fails CLOSED when read-only probes cannot prove the
+/// clusters are distinct — (a) every anchor Namespace is `404` on both
+/// sides, (b) every anchor carries an empty uid — with ZERO writes.
+#[tokio::test]
+async fn r2_p1_1_same_cluster_guard_fails_closed_without_distinct_identity() {
+    // (a) No anchor Namespace on either side (aliases of one bare cluster
+    // would look exactly like this).
+    let src_bare = TestCluster::start_bare().await;
+    let tgt_bare = TestCluster::start_bare().await;
+    let _ = create_ns(&src_bare, "apps").await;
+    let _ = create_cm(&src_bare, "apps", "precious", json!({})).await;
+    let src_proxy = SourceTripwireProxy::start(&src_bare.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&tgt_bare.url).await;
+    Box::pin(assert_identity_unknown_refused(
+        &src_proxy,
+        &tgt_proxy,
+        "all anchors 404",
+    ))
+    .await;
+    assert!(
+        tgt_bare
+            .get_json(GroupVersionResource::core_v1("namespaces"), None, "apps")
+            .await
+            .is_none(),
+        "nothing may be mirrored"
+    );
+    src_proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+
+    // (b) Anchors exist on both sides but every uid reads back empty.
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    for cluster in [&source, &target] {
+        let _ = create_ns(cluster, "default").await;
+        let _ = create_ns(cluster, "kube-public").await;
+    }
+    let src_proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    for proxy in [&src_proxy, &tgt_proxy] {
+        for ns in ["kube-system", "default", "kube-public"] {
+            proxy.blank_uid(&format!("/api/v1/namespaces/{ns}"));
+        }
+    }
+    Box::pin(assert_identity_unknown_refused(
+        &src_proxy,
+        &tgt_proxy,
+        "all anchor uids empty",
+    ))
+    .await;
+
+    // Control: once real uids are visible (distinct clusters) startup works.
+    let src = ro_source(&source.url);
+    let tgt = target_client(&target.url);
+    let _ = MirrorEngine::new(src, tgt, fast_cfg())
+        .sync_once()
+        .await
+        .expect("distinct anchor uids prove distinct clusters");
+    src_proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
 }
 
 // P1-2 ----------------------------------------------------------------------
@@ -3267,4 +3536,805 @@ async fn p2_4_periodic_reconcile_heals_drift_on_quiet_long_lived_watches() {
     assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
     handle.shutdown().await;
     proxy.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Astra R2 regression tests (R2 P1-1 .. P1-8, P2-1)
+// ---------------------------------------------------------------------------
+
+async fn wait_served(cluster: &TestCluster, path: &str) {
+    wait_until(Duration::from_secs(10), || async {
+        cluster
+            .admin
+            .get_path(&RequestContext::default(), path)
+            .await
+            .is_ok()
+    })
+    .await;
+}
+
+/// GET that maps EVERY error (incl. an unserved collection) to `None`.
+async fn try_get(
+    cluster: &TestCluster,
+    gvr: GroupVersionResource,
+    namespace: Option<&str>,
+    name: &str,
+) -> Option<Value> {
+    let target = obj_ref(gvr, namespace, name);
+    let raw = cluster
+        .admin
+        .get(&RequestContext::default(), &target, &GetOptions::default())
+        .await
+        .ok()?;
+    serde_json::from_slice(raw.body.as_slice()).ok()
+}
+
+fn is_terminating(obj: &Value) -> bool {
+    obj.pointer("/metadata/deletionTimestamp")
+        .is_some_and(|v| !v.is_null())
+}
+
+fn cr_body(group: &str, kind: &str, name: &str, extra_meta: &Value) -> Value {
+    let mut meta = json!({"name": name, "namespace": "default"});
+    if let (Some(m), Some(extra)) = (meta.as_object_mut(), extra_meta.as_object()) {
+        for (k, v) in extra {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    json!({"apiVersion": format!("{group}/v1"), "kind": kind, "metadata": meta,
+        "spec": {"target": "x", "replicas": 1, "enabled": true}})
+}
+
+fn simple_crd(
+    group: &'static str,
+    plural: &'static str,
+    singular: &'static str,
+    kind: &'static str,
+) -> CrdSpecDef {
+    CrdSpecDef {
+        group,
+        plural,
+        singular,
+        kind,
+        scope: "Namespaced",
+        versions: &[("v1", true)],
+        has_status: false,
+    }
+}
+
+// R2 P1-2 -------------------------------------------------------------------
+
+/// A source CRD that is terminating (still present, held by a finalizer on
+/// one of its instances) is replayed as termination — target CRD and the
+/// instance enter `Terminating` with finalizers retained, the CR watcher
+/// keeps running — and is only removed once the source removal completes.
+#[tokio::test]
+async fn r2_p1_2_terminating_crd_replayed_as_termination_not_force_deleted() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let holds = simple_crd("hold.example.io", "holds", "hold", "Hold");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&holds))
+        .await;
+    wait_served(&source, "/apis/hold.example.io/v1").await;
+    let hold_gvr = GroupVersionResource::new("hold.example.io", "v1", "holds");
+    let crd_name = "holds.hold.example.io";
+    let _ = source
+        .create_json(
+            hold_gvr.clone(),
+            Some("default"),
+            &cr_body(
+                "hold.example.io",
+                "Hold",
+                "pinned",
+                &json!({"finalizers": ["example.io/hold"]}),
+            ),
+        )
+        .await;
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    let hold_watchers = || {
+        handle
+            .watched_resources()
+            .into_iter()
+            .filter(|r| r.gvr.resource == "holds")
+            .count()
+    };
+    wait_until(Duration::from_secs(10), || async {
+        try_get(&target, hold_gvr.clone(), Some("default"), "pinned")
+            .await
+            .is_some()
+    })
+    .await;
+    assert_eq!(hold_watchers(), 1);
+
+    // Source CRD deletion: Terminating while the instance finalizer holds it.
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        source
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .is_some_and(|c| is_terminating(&c))
+            && try_get(&source, hold_gvr.clone(), Some("default"), "pinned")
+                .await
+                .is_some_and(|o| is_terminating(&o))
+    })
+    .await;
+
+    // The termination is replayed on target, finalizers retained ...
+    wait_until(Duration::from_secs(10), || async {
+        target
+            .get_json(crd_gvr_t(), None, crd_name)
+            .await
+            .is_some_and(|c| is_terminating(&c))
+            && try_get(&target, hold_gvr.clone(), Some("default"), "pinned")
+                .await
+                .is_some_and(|o| {
+                    is_terminating(&o)
+                        && o.pointer("/metadata/finalizers") == Some(&json!(["example.io/hold"]))
+                })
+    })
+    .await;
+    // ... and NOTHING is force-deleted while the source finalizer holds it.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        assert!(
+            target.get_json(crd_gvr_t(), None, crd_name).await.is_some(),
+            "terminating target CRD was force-deleted"
+        );
+        let inst = try_get(&target, hold_gvr.clone(), Some("default"), "pinned")
+            .await
+            .expect("finalizer-held target instance was force-deleted");
+        assert_eq!(
+            inst.pointer("/metadata/finalizers"),
+            Some(&json!(["example.io/hold"]))
+        );
+        assert_eq!(hold_watchers(), 1, "CR watcher must keep running");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(source.get_json(crd_gvr_t(), None, crd_name).await.is_some());
+
+    // Releasing the source finalizer completes the removal on both sides.
+    let mut pinned = try_get(&source, hold_gvr.clone(), Some("default"), "pinned")
+        .await
+        .expect("source instance");
+    set_nested(&mut pinned, "metadata", "finalizers", json!([]));
+    let _ = source
+        .update_json(hold_gvr.clone(), Some("default"), "pinned", &pinned)
+        .await;
+    wait_until(Duration::from_secs(15), || async {
+        source.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+            && target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+            && hold_watchers() == 0
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "after terminating CRD completes").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R2 P1-3 -------------------------------------------------------------------
+
+/// `--max-concurrency 1`: the control loop's CRD relist holds the single
+/// permit while a CR watcher queues for it, and that watcher's CRD is gone
+/// from the relist snapshot. The relist must stop + join the watcher
+/// without deadlocking (permit released before the join; the watcher's
+/// permit wait is cancellation-aware).
+#[tokio::test]
+async fn r2_p1_3_max_concurrency_1_crd_relist_stops_permit_blocked_watcher() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let blockers = simple_crd("block.example.io", "blockers", "blocker", "Blocker");
+    let keepers = simple_crd("keep.example.io", "keepers", "keeper", "Keeper");
+    for def in [&blockers, &keepers] {
+        let _ = source
+            .create_json(crd_gvr_t(), None, &build_crd_json(def))
+            .await;
+    }
+    wait_served(&source, "/apis/block.example.io/v1").await;
+    wait_served(&source, "/apis/keep.example.io/v1").await;
+    let blocker_gvr = GroupVersionResource::new("block.example.io", "v1", "blockers");
+    let keeper_gvr = GroupVersionResource::new("keep.example.io", "v1", "keepers");
+
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let cfg = MirrorConfig {
+        max_concurrency: 1,
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start");
+    let watchers_for = |plural: &'static str| {
+        handle
+            .watched_resources()
+            .into_iter()
+            .filter(|r| r.gvr.resource == plural)
+            .count()
+    };
+    assert_eq!(watchers_for("blockers"), 1);
+    assert_eq!(watchers_for("keepers"), 1);
+
+    // Force a CRD relist whose source LIST is held (permit held) for 3s
+    // BEFORE it is forwarded, so its snapshot is taken after the deletion.
+    let crd_list = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    proxy.pre_delay_next(Method::GET, crd_list, false, Duration::from_secs(3));
+    proxy.arm_410_watch("/apis/apiextensions.k8s.io/v1/customresourcedefinitions?");
+    wait_until(Duration::from_secs(10), || async {
+        proxy.pre_delay_started() >= 1
+    })
+    .await;
+
+    // The blockers watcher now queues for the single (held) permit ...
+    let _ = source
+        .create_json(
+            blocker_gvr.clone(),
+            Some("default"),
+            &cr_body("block.example.io", "Blocker", "queued", &json!({})),
+        )
+        .await;
+    // ... and its CRD disappears before the held relist snapshot is taken.
+    source
+        .delete(crd_gvr_t(), None, "blockers.block.example.io")
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        source
+            .get_json(crd_gvr_t(), None, "blockers.block.example.io")
+            .await
+            .is_none()
+    })
+    .await;
+    assert_eq!(
+        proxy.pre_delay_done(),
+        0,
+        "source CRD deletion must complete inside the held relist window"
+    );
+
+    wait_until(Duration::from_secs(10), || async {
+        proxy.pre_delay_done() >= 1
+    })
+    .await;
+    let released = Instant::now();
+    wait_until(Duration::from_secs(10), || async {
+        watchers_for("blockers") == 0
+            && target
+                .get_json(crd_gvr_t(), None, "blockers.block.example.io")
+                .await
+                .is_none()
+    })
+    .await;
+    assert!(
+        released.elapsed() < Duration::from_secs(5),
+        "watcher stop + CRD teardown took {:?}",
+        released.elapsed()
+    );
+
+    // The control loop and the remaining watcher are still live.
+    let _ = source
+        .create_json(
+            keeper_gvr.clone(),
+            Some("default"),
+            &cr_body("keep.example.io", "Keeper", "after", &json!({})),
+        )
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        try_get(&target, keeper_gvr.clone(), Some("default"), "after")
+            .await
+            .is_some()
+    })
+    .await;
+    assert_eq!(watchers_for("keepers"), 1);
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown must not hang");
+    proxy.shutdown().await;
+}
+
+// R2 P1-4 -------------------------------------------------------------------
+
+/// A single `503` on `apiextensions.k8s.io/v1` discovery during the first
+/// pass keeps the CRD phase pending: `--once` is `Incomplete`, and the
+/// continuous mirror withholds `/readyz` `200` until the CRD watch has
+/// started, then mirrors CRDs added later.
+#[tokio::test]
+async fn r2_p1_4_crd_phase_stays_pending_across_transient_discovery_failure() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let early = simple_crd("early.example.io", "earlies", "early", "Early");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&early))
+        .await;
+    wait_served(&source, "/apis/early.example.io/v1").await;
+    let early_gvr = GroupVersionResource::new("early.example.io", "v1", "earlies");
+    let _ = source
+        .create_json(
+            early_gvr.clone(),
+            Some("default"),
+            &cr_body("early.example.io", "Early", "e1", &json!({})),
+        )
+        .await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let crd_gv_path = "/apis/apiextensions.k8s.io/v1";
+
+    // (a) --once.
+    proxy.add_fault(crd_gv_path, false, 1, 503);
+    let err = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect_err("--once must not succeed without the CRD phase");
+    assert_eq!(err.kind(), rk_shadow_mirror::MirrorErrorKind::Incomplete);
+    assert!(err.message().contains("CRD phase"), "{err}");
+    assert_eq!(proxy.fault_hits(), 1);
+
+    // (b) continuous.
+    proxy.add_fault(crd_gv_path, false, 1, 503);
+    let cfg = MirrorConfig {
+        status_addr: Some("127.0.0.1:0".parse().expect("addr")),
+        retry_interval: Duration::from_millis(400),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start");
+    assert_eq!(proxy.fault_hits(), 2);
+    let status_addr = handle.status_addr().expect("status addr");
+    let (code, _) = http_get_text(&format!("http://{status_addr}/readyz")).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    let crd_watch_started = || {
+        proxy.requests().iter().any(|r| {
+            r.starts_with("GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions?")
+                && r.contains("watch=true")
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (code, _) = http_get_text(&format!("http://{status_addr}/readyz")).await;
+        if code == StatusCode::OK {
+            assert!(
+                crd_watch_started(),
+                "/readyz returned 200 before the CRD watch started"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "never became ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        target
+            .get_json(crd_gvr_t(), None, "earlies.early.example.io")
+            .await
+            .is_some()
+    );
+
+    // A CRD added later is mirrored through the (now live) CRD watch.
+    let late = simple_crd("late.example.io", "lates", "late", "Late");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&late))
+        .await;
+    wait_served(&source, "/apis/late.example.io/v1").await;
+    let late_gvr = GroupVersionResource::new("late.example.io", "v1", "lates");
+    let _ = source
+        .create_json(
+            late_gvr.clone(),
+            Some("default"),
+            &cr_body("late.example.io", "Late", "l1", &json!({})),
+        )
+        .await;
+    wait_until(Duration::from_secs(15), || async {
+        try_get(&target, late_gvr.clone(), Some("default"), "l1")
+            .await
+            .is_some()
+            && try_get(&target, early_gvr.clone(), Some("default"), "e1")
+                .await
+                .is_some()
+    })
+    .await;
+    assert_verify_equal(&src, &tgt, "after CRD phase recovery").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R2 P1-5 + P2-1 ------------------------------------------------------------
+
+async fn create_owned_secret(source: &TestCluster, name: &str, owner: &str, owner_uid: &str) {
+    let _ = source
+        .create_json(
+            GroupVersionResource::core_v1("secrets"),
+            Some("default"),
+            &json!({"apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": name, "namespace": "default",
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "ConfigMap",
+                        "name": owner, "uid": owner_uid}]},
+                "type": "Opaque", "data": {"k": "dg=="}}),
+        )
+        .await;
+}
+
+async fn dependent_points_at_owner(target: &TestCluster, dep: &str, owner: &str) -> bool {
+    let Some(dep_obj) = target
+        .get_json(
+            GroupVersionResource::core_v1("secrets"),
+            Some("default"),
+            dep,
+        )
+        .await
+    else {
+        return false;
+    };
+    let Some(owner_obj) = target
+        .get_json(
+            GroupVersionResource::core_v1("configmaps"),
+            Some("default"),
+            owner,
+        )
+        .await
+    else {
+        return false;
+    };
+    dep_obj.pointer("/metadata/ownerReferences/0/uid") == owner_obj.pointer("/metadata/uid")
+}
+
+/// Deterministic interleaving: the dependent translates its owner
+/// reference while the owner is absent on target, the owner then publishes
+/// its mapping (no dependent registered yet), and only afterwards the
+/// dependent finishes its target write and registers. The atomic
+/// register-and-recheck must repair it — in `--once` (drained before
+/// success) and continuously (through the dependent's single writer).
+#[tokio::test]
+async fn r2_p1_5_owner_published_before_late_dependent_registration_is_repaired() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let cm_posts = "/api/v1/namespaces/default/configmaps";
+    let secret_posts = "/api/v1/namespaces/default/secrets";
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+
+    // (a) --once: owner (configmaps) and dependent (secrets) are synced by
+    // concurrent workers; the owner write lands at ~1.5s, the dependent's at
+    // ~3s (after the owner published its mapping).
+    let owner = create_cm(&source, "default", "once-owner", json!({})).await;
+    create_owned_secret(&source, "once-dep", "once-owner", &uid_of(&owner)).await;
+    tgt_proxy.pre_delay_next(Method::POST, cm_posts, false, Duration::from_millis(1500));
+    tgt_proxy.pre_delay_next(
+        Method::POST,
+        secret_posts,
+        false,
+        Duration::from_millis(3000),
+    );
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("--once");
+    assert_eq!(tgt_proxy.pre_delay_done(), 2);
+    assert!(
+        dependent_points_at_owner(&target, "once-dep", "once-owner").await,
+        "--once must drain the late dependent's repair before returning"
+    );
+    assert_verify_equal(&src, &tgt, "--once owner interleaving").await;
+
+    // R2 P2-1: a target owner mirroring a DIFFERENT source incarnation is
+    // flagged even though the dependent's target uid resolves.
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+    let mut tgt_owner = target
+        .get_json(cm_gvr.clone(), Some("default"), "once-owner")
+        .await
+        .expect("target owner");
+    if let Some(ann) = tgt_owner
+        .pointer_mut("/metadata/annotations")
+        .and_then(Value::as_object_mut)
+    {
+        ann.insert(
+            rk_shadow_mirror::SOURCE_UID_ANNOTATION.to_owned(),
+            json!("00000000-0000-0000-0000-00000000dead"),
+        );
+    }
+    let _ = target
+        .update_json(cm_gvr.clone(), Some("default"), "once-owner", &tgt_owner)
+        .await;
+    let report = verify_now(&src, &tgt).await;
+    assert!(
+        report.diffs.iter().any(|d| d.name == "once-dep"
+            && matches!(d.detail, ObjectDiffKind::OwnerIncarnationMismatch { .. })),
+        "verify must flag the wrong owner incarnation:\n{report}"
+    );
+
+    // (b) continuous: same interleaving on live watch events. (Bootstrap
+    // also replaces the tampered owner incarnation, which re-routes
+    // `once-dep`'s repair to the secrets watcher.)
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    assert_verify_equal(&src, &tgt, "after owner incarnation heal").await;
+    let repairs_before = handle.metrics().owner_repairs_total.get();
+    tgt_proxy.pre_delay_next(Method::POST, cm_posts, false, Duration::from_millis(1500));
+    tgt_proxy.pre_delay_next(
+        Method::POST,
+        secret_posts,
+        false,
+        Duration::from_millis(3000),
+    );
+    let live_owner = create_cm(&source, "default", "live-owner", json!({})).await;
+    create_owned_secret(&source, "live-dep", "live-owner", &uid_of(&live_owner)).await;
+    wait_until(Duration::from_secs(15), || async {
+        tgt_proxy.pre_delay_done() >= 4
+            && dependent_points_at_owner(&target, "live-dep", "live-owner").await
+    })
+    .await;
+    assert!(
+        handle.metrics().owner_repairs_total.get() > repairs_before,
+        "the repair must run through the dependent's single writer"
+    );
+    assert_verify_equal(&src, &tgt, "continuous owner interleaving").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R2 P1-6 + P1-7 ------------------------------------------------------------
+
+fn desired_cm(name: &str, value: &str) -> Value {
+    json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": name, "namespace": "default", "uid": format!("src-{name}"),
+            "annotations": {rk_shadow_mirror::SOURCE_UID_ANNOTATION: format!("src-{name}")}},
+        "data": {"k": value}})
+}
+
+fn invalid_status(name: &str, message: &str, cause_reason: &str) -> Value {
+    json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "Invalid",
+        "code": 422, "message": format!("ConfigMap {name:?} is invalid: {message}"),
+        "details": {"name": name, "kind": "ConfigMap",
+            "causes": [{"reason": cause_reason, "message": message, "field": "data"}]}})
+}
+
+/// R2 P1-6: a `409` conflict retry whose refetch sees a DIFFERENT target
+/// uid aborts instead of applying stale desired state to the replacement.
+/// R2 P1-7: an ordinary `422` on an unannotated target object never
+/// deletes it; only an explicit immutable-field `422` replaces it.
+#[tokio::test]
+async fn r2_p1_6_p1_7_uid_pinned_conflict_retry_and_validation_422_keeps_target() {
+    let target = TestCluster::start().await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&target, "default").await;
+    let cm_gvr = GroupVersionResource::core_v1("configmaps");
+    let tgt = target_client(&tgt_proxy.url);
+    let metrics = rk_shadow_mirror::MirrorMetrics::new();
+
+    // P1-6: replacement appears between the conflicting PUT and the refetch.
+    let original = create_cm(&target, "default", "contested", json!({})).await;
+    let admin = target.admin.clone();
+    let hook: DeleteHook = Box::new(move || {
+        Box::pin(async move {
+            let ctx = RequestContext::default();
+            let obj_ref = ObjectRef::namespaced(
+                GroupVersionResource::core_v1("configmaps"),
+                "default",
+                "contested",
+            );
+            let _ = admin
+                .delete(&ctx, &obj_ref, &DeleteOptions::default())
+                .await
+                .expect("delete original");
+            let replacement = json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "contested", "namespace": "default"},
+                "data": {"k": "replacement"}});
+            let _ = admin
+                .create(
+                    &ctx,
+                    &CollectionRef::new(
+                        GroupVersionResource::core_v1("configmaps"),
+                        NamespaceScope::Namespaced("default".to_owned()),
+                    ),
+                    EncodedBody::new(
+                        ContentFormat::Json,
+                        serde_json::to_vec(&replacement).expect("enc"),
+                    ),
+                    &CreateOptions::default(),
+                )
+                .await
+                .expect("create replacement");
+        })
+    });
+    tgt_proxy.add_write_fault(
+        Method::PUT,
+        "/api/v1/namespaces/default/configmaps/contested",
+        1,
+        status_json(409, "Conflict", "the object has been modified"),
+        Some(hook),
+    );
+    let err = tgt
+        .apply_object(
+            &cm_resource(),
+            &desired_cm("contested", "desired"),
+            true,
+            &metrics,
+        )
+        .await
+        .expect_err("stale conflict retry must abort");
+    assert!(err.message().contains("replaced"), "{err}");
+    assert_eq!(tgt_proxy.write_fault_hits(), 1);
+    let now = target
+        .get_json(cm_gvr.clone(), Some("default"), "contested")
+        .await
+        .expect("replacement");
+    assert_ne!(uid_of(&now), uid_of(&original));
+    assert_eq!(
+        now.pointer("/data/k"),
+        Some(&json!("replacement")),
+        "replacement must not be overwritten with stale desired state"
+    );
+
+    // P1-7 (a): ordinary validation 422 -> error, target object untouched.
+    let legacy = create_cm(&target, "default", "legacy", json!({})).await;
+    let legacy_path = "/api/v1/namespaces/default/configmaps/legacy";
+    tgt_proxy.add_write_fault(
+        Method::PUT,
+        legacy_path,
+        usize::MAX,
+        invalid_status(
+            "legacy",
+            "data[bad key]: Invalid value: \"bad key\": a valid config key must consist of alphanumeric characters",
+            "FieldValueInvalid",
+        ),
+        None,
+    );
+    let err = tgt
+        .apply_object(&cm_resource(), &desired_cm("legacy", "new"), true, &metrics)
+        .await
+        .expect_err("validation 422 must surface");
+    assert!(
+        err.client_error()
+            .is_some_and(rk_client_api::ClientError::is_invalid),
+        "{err}"
+    );
+    let still = target
+        .get_json(cm_gvr.clone(), Some("default"), "legacy")
+        .await
+        .expect("legacy target object must survive a validation 422");
+    assert_eq!(uid_of(&still), uid_of(&legacy));
+    assert!(!is_terminating(&still));
+    assert_eq!(still.pointer("/data/k"), Some(&json!("legacy")));
+    assert!(
+        !tgt_proxy
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("DELETE ") && r.contains(legacy_path)),
+        "no DELETE may be issued for an ordinary validation error"
+    );
+    tgt_proxy.clear_write_faults();
+
+    // P1-7 (b): explicit immutable-field 422 -> incarnation replaced.
+    let frozen = create_cm(&target, "default", "frozen", json!({})).await;
+    tgt_proxy.add_write_fault(
+        Method::PUT,
+        "/api/v1/namespaces/default/configmaps/frozen",
+        1,
+        invalid_status(
+            "frozen",
+            "data: Forbidden: field is immutable when `immutable` is set",
+            "FieldValueForbidden",
+        ),
+        None,
+    );
+    let applied = tgt
+        .apply_object(
+            &cm_resource(),
+            &desired_cm("frozen", "fresh"),
+            true,
+            &metrics,
+        )
+        .await
+        .expect("immutable-field 422 replaces the incarnation");
+    assert_eq!(applied.outcome, rk_shadow_mirror::ApplyOutcome::Replaced);
+    let replaced = target
+        .get_json(cm_gvr.clone(), Some("default"), "frozen")
+        .await
+        .expect("replaced");
+    assert_ne!(uid_of(&replaced), uid_of(&frozen));
+    assert_eq!(replaced.pointer("/data/k"), Some(&json!("fresh")));
+    tgt_proxy.shutdown().await;
+}
+
+// R2 P1-8 -------------------------------------------------------------------
+
+/// Target CR instance cleanup errors propagate: the target CRD of a
+/// confirmed-removed source CRD is NOT force-deleted until every instance
+/// is gone (a target `DELETE` failure keeps the teardown pending).
+#[tokio::test]
+async fn r2_p1_8_crd_teardown_waits_for_confirmed_instance_cleanup() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    for cluster in [&source, &target] {
+        let _ = create_ns(cluster, "default").await;
+    }
+    // Target-only CRD (source removal confirmed by a 404) with an instance.
+    let orphans = simple_crd("orphan.example.io", "orphans", "orphan", "Orphan");
+    let crd_name = "orphans.orphan.example.io";
+    let _ = target
+        .create_json(crd_gvr_t(), None, &build_crd_json(&orphans))
+        .await;
+    wait_served(&target, "/apis/orphan.example.io/v1").await;
+    let orphan_gvr = GroupVersionResource::new("orphan.example.io", "v1", "orphans");
+    let inst = target
+        .create_json(
+            orphan_gvr.clone(),
+            Some("default"),
+            &cr_body(
+                "orphan.example.io",
+                "Orphan",
+                "held-inst",
+                &json!({"finalizers": ["example.io/hold"]}),
+            ),
+        )
+        .await;
+    let inst_path = "/apis/orphan.example.io/v1/namespaces/default/orphans/held-inst";
+    tgt_proxy.add_write_fault(
+        Method::DELETE,
+        inst_path,
+        usize::MAX,
+        status_json(500, "InternalError", "injected instance delete failure"),
+        None,
+    );
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+
+    let _err = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect_err("instance cleanup error must propagate");
+    assert!(tgt_proxy.write_fault_hits() >= 1);
+    let crd_now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD must NOT be force-deleted while instances remain");
+    assert!(
+        !is_terminating(&crd_now),
+        "target CRD must not even be deleted"
+    );
+    let inst_now = try_get(&target, orphan_gvr.clone(), Some("default"), "held-inst")
+        .await
+        .expect("instance remains");
+    assert_eq!(uid_of(&inst_now), uid_of(&inst));
+    assert!(
+        !tgt_proxy
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("DELETE ") && r.contains(crd_name)),
+        "no CRD DELETE before instance cleanup succeeded"
+    );
+
+    // Once instance deletion works, teardown completes: instances, then CRD.
+    tgt_proxy.clear_write_faults();
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("teardown completes");
+    assert!(target.get_json(crd_gvr_t(), None, crd_name).await.is_none());
+    assert_verify_equal(&src, &tgt, "after CRD teardown").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
 }

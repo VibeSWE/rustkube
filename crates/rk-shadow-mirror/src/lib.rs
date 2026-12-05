@@ -13,9 +13,14 @@
 //!   and waits for each CRD to report `Established=True` + appear in target
 //!   discovery, then mirrors `Namespace`s, then synchronizes and watches all
 //!   remaining built-in and custom resource GVRs with bounded concurrency.
+//! * **Fail-closed same-cluster guard:** startup is refused unless a
+//!   well-known anchor Namespace (`kube-system`, `default`, `kube-public`)
+//!   exists on both clusters with non-empty, DIFFERENT UIDs.
 //! * **Dynamic CRD lifecycle:** a live CRD watch establishes newly added CRDs
-//!   and spawns per-GVR watchers automatically, and tears down watchers +
-//!   cleans up custom resources when a CRD is deleted.
+//!   and spawns per-GVR watchers automatically; a terminating source CRD is
+//!   replayed as a finalizer-retaining target termination, and watchers +
+//!   custom resources are torn down only after CONFIRMED source removal and
+//!   confirmed target instance cleanup.
 //! * **`410 Gone` relist & orphan pruning:** initial sync, `410 Gone`/`Expired`
 //!   relists, transient disconnect recoveries, and periodic reconciles compute
 //!   exact key diffs and prune target orphans deleted during disconnects.
@@ -74,5 +79,8 @@ pub use pager::{ListEndpoint, PageChunk, Pager};
 pub use source::{
     DEFAULT_MAX_LIST_PAGES, DEFAULT_MAX_OBJECTS_PER_GVR, ListPage, ListedCollection, ReadOnlySource,
 };
-pub use target::{Applied, ApplyOutcome, DeletePin, TargetClient, crd_is_established};
+pub use target::{
+    Applied, ApplyOutcome, DeletePin, TargetClient, crd_is_established,
+    is_immutable_field_rejection,
+};
 pub use verify::{ObjectDiff, ObjectDiffKind, VerifyReport, verify_mirror};

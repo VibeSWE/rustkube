@@ -44,6 +44,9 @@ pub struct MirrorMetrics {
     pub source_gets_total: Counter,
     /// Total watch bookmarks observed from the source cluster.
     pub bookmarks_total: Counter,
+    /// Total owner-triggered dependent repairs executed by the dependent
+    /// collection's single writer.
+    pub owner_repairs_total: Counter,
     /// Current number of mirrored CRDs established on target.
     pub crds_mirrored: Gauge,
     /// Current number of GVRs that completed initial sync.
@@ -80,6 +83,8 @@ pub struct MetricsSnapshot {
     pub source_gets_total: u64,
     /// Total watch bookmarks received.
     pub bookmarks_total: u64,
+    /// Total owner-triggered dependent repairs executed.
+    pub owner_repairs_total: u64,
     /// Mirrored CRD count.
     pub crds_mirrored: i64,
     /// Synced GVR count.
@@ -129,6 +134,7 @@ impl MirrorMetrics {
             errors_total: self.errors_total.get(),
             source_gets_total: self.source_gets_total.get(),
             bookmarks_total: self.bookmarks_total.get(),
+            owner_repairs_total: self.owner_repairs_total.get(),
             crds_mirrored: self.crds_mirrored.get(),
             synced_gvrs: self.synced_gvrs.get(),
             active_watchers: self.active_watchers.get(),
@@ -194,6 +200,12 @@ impl MirrorMetrics {
             "rk_shadow_mirror_bookmarks_total",
             "Total watch BOOKMARK frames observed from the source cluster.",
             snap.bookmarks_total,
+        );
+        write_counter(
+            &mut out,
+            "rk_shadow_mirror_owner_repairs_total",
+            "Total owner-triggered dependent repairs executed by the dependent's single writer.",
+            snap.owner_repairs_total,
         );
         write_gauge(
             &mut out,
