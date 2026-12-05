@@ -5704,3 +5704,615 @@ async fn r4_p1_8_once_deferred_crd_repair_uses_mirror_crd_sequencing() {
     proxy.shutdown().await;
     tgt_proxy.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Astra R5 regression tests (R5 P1-1, P1-3, P1-4, P1-5, P1-7, P1-8; P1-2 is
+// unit-tested in `target.rs`, P1-6 in `owners.rs`)
+// ---------------------------------------------------------------------------
+
+const CRD_LIST_PATH: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+
+async fn wait_source_crd_gone(source: &TestCluster, name: &str) {
+    wait_until(Duration::from_secs(10), || async {
+        source.get_json(crd_gvr_t(), None, name).await.is_none()
+    })
+    .await;
+}
+
+// R5 P1-1 -------------------------------------------------------------------
+
+/// `mirror_crd`'s provenance check observes target CRD A (annotated with
+/// the listed source uid); before `apply_crd` runs, A is replaced by B on
+/// BOTH sides (target B annotated with source B's uid, holding an
+/// instance). The pinned apply sees a different target uid and restarts
+/// provenance validation, which proves the listed event A stale: B is never
+/// drained or replaced, its instance survives untouched.
+#[tokio::test]
+async fn r5_p1_1_target_crd_swapped_after_provenance_check_restarts_never_drains() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    for cluster in [&source, &target] {
+        let _ = create_ns(cluster, "default").await;
+    }
+    let swaps = simple_crd("swap.example.io", "swaps", "swap", "Swap");
+    let crd_name = "swaps.swap.example.io";
+    let swap_gvr = GroupVersionResource::new("swap.example.io", "v1", "swaps");
+    let crd_a = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&swaps))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("seed --once");
+    let tgt_a = wait_crd_established_on(&target, crd_name).await;
+    assert_eq!(source_uid_tag(&tgt_a), Some(uid_of(&crd_a)));
+
+    // The provenance GET's (A) response is delivered late; A -> B meanwhile.
+    let crd_path = format!("{CRD_LIST_PATH}/{crd_name}");
+    tgt_proxy.delay_next_list(&crd_path, Duration::from_millis(4000));
+    let (once_src, once_tgt) = (src.clone(), tgt.clone());
+    let once = tokio::spawn(async move {
+        MirrorEngine::new(once_src, once_tgt, fast_cfg())
+            .sync_once()
+            .await
+    });
+    wait_until(Duration::from_secs(10), || async {
+        tgt_proxy.delay_started() >= 1
+    })
+    .await;
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    let crd_b = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&swaps))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        swap_gvr.clone(),
+        Some("default"),
+        &cr_body("swap.example.io", "Swap", "keep", &json!({})),
+    )
+    .await;
+    target.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+    })
+    .await;
+    let mut tgt_b_body = build_crd_json(&swaps);
+    set_nested(
+        &mut tgt_b_body,
+        "metadata",
+        "annotations",
+        json!({rk_shadow_mirror::SOURCE_UID_ANNOTATION: uid_of(&crd_b)}),
+    );
+    let _ = target.create_json(crd_gvr_t(), None, &tgt_b_body).await;
+    let tgt_b = wait_crd_established_on(&target, crd_name).await;
+    let tgt_keep = create_eventually(
+        &target,
+        swap_gvr.clone(),
+        Some("default"),
+        &cr_body("swap.example.io", "Swap", "keep", &json!({})),
+    )
+    .await;
+    assert_eq!(
+        tgt_proxy.delay_done(),
+        0,
+        "A -> B must happen inside the provenance window"
+    );
+
+    let _ = once
+        .await
+        .expect("join --once")
+        .expect("--once after the A -> B swap");
+    assert_eq!(tgt_proxy.delay_done(), 1);
+    let now_b = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD B");
+    assert_eq!(
+        uid_of(&now_b),
+        uid_of(&tgt_b),
+        "B must never be drained / replaced for the stale event A"
+    );
+    assert!(!is_terminating(&now_b));
+    assert_eq!(source_uid_tag(&now_b), Some(uid_of(&crd_b)));
+    let now_keep = try_get(&target, swap_gvr.clone(), Some("default"), "keep")
+        .await
+        .expect("B's instance must survive");
+    assert_eq!(uid_of(&now_keep), uid_of(&tgt_keep));
+    assert!(
+        target_deletes(&tgt_proxy, "/swaps/keep").is_empty(),
+        "{:?}",
+        tgt_proxy.non_get_requests()
+    );
+    assert!(
+        target_deletes(&tgt_proxy, crd_name).is_empty(),
+        "{:?}",
+        tgt_proxy.non_get_requests()
+    );
+    assert_verify_equal(&src, &tgt, "after the A -> B swap").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R5 P1-3 -------------------------------------------------------------------
+
+/// A persistent `503` on the target CRD `LIST` makes the Phase 3
+/// classification of CRD-backed collections impossible: it is recorded
+/// pending (never propagated) — `--once` returns `Incomplete` without
+/// syncing any Phase 3 collection, continuous startup survives with
+/// `/readyz` `503`, retries, and mirrors everything once the `503` clears.
+#[tokio::test]
+async fn r5_p1_3_target_crd_list_failure_in_phase3_is_pending() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let clss = simple_crd("cls.example.io", "clss", "cls", "Cls");
+    let crd_name = "clss.cls.example.io";
+    let cls_gvr = GroupVersionResource::new("cls.example.io", "v1", "clss");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&clss))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        cls_gvr.clone(),
+        Some("default"),
+        &cr_body("cls.example.io", "Cls", "c1", &json!({})),
+    )
+    .await;
+    let _ = create_cm(&source, "default", "plain", json!({})).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+    tgt_proxy.add_fault(CRD_LIST_PATH, false, usize::MAX, 503);
+
+    let err = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect_err("--once must not succeed while classification fails");
+    assert_eq!(
+        err.kind(),
+        rk_shadow_mirror::MirrorErrorKind::Incomplete,
+        "{err}"
+    );
+    assert!(err.message().contains("unclassified"), "{err}");
+    let cms = GroupVersionResource::core_v1("configmaps");
+    assert!(
+        target
+            .get_json(cms.clone(), Some("default"), "plain")
+            .await
+            .is_none(),
+        "no unclassified Phase 3 collection is synced"
+    );
+    assert!(
+        try_get(&target, cls_gvr.clone(), Some("default"), "c1")
+            .await
+            .is_none()
+    );
+
+    let cfg = MirrorConfig {
+        status_addr: Some("127.0.0.1:0".parse().expect("addr")),
+        retry_interval: Duration::from_millis(150),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("a failed target CRD LIST must not abort continuous startup");
+    let addr = handle.status_addr().expect("status addr");
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        assert_eq!(readyz(addr).await, StatusCode::SERVICE_UNAVAILABLE);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let hits = tgt_proxy.fault_hits();
+    wait_until(Duration::from_secs(5), || async {
+        tgt_proxy.fault_hits() > hits
+    })
+    .await;
+    tgt_proxy.clear_faults();
+    wait_readyz(addr, StatusCode::OK, Duration::from_secs(15)).await;
+    assert!(
+        try_get(&target, cls_gvr.clone(), Some("default"), "c1")
+            .await
+            .is_some()
+    );
+    assert!(
+        target
+            .get_json(cms.clone(), Some("default"), "plain")
+            .await
+            .is_some()
+    );
+    assert_verify_equal(&src, &tgt, "after classification recovery").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R5 P1-4 -------------------------------------------------------------------
+
+/// While `apiextensions.k8s.io/v1` discovery keeps failing, the retry path
+/// must stop BEFORE topology reconciliation: the CR collection of a
+/// terminating target CRD is never started as a built-in (no `POST` into
+/// the terminating CRD); once discovery recovers it mirrors cleanly.
+#[tokio::test]
+async fn r5_p1_4_unresolved_crd_discovery_never_starts_cr_collection_as_builtin() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let pends = simple_crd("pend.example.io", "pends", "pend", "Pend");
+    let crd_name = "pends.pend.example.io";
+    let pend_gvr = GroupVersionResource::new("pend.example.io", "v1", "pends");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&pends))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        pend_gvr.clone(),
+        Some("default"),
+        &cr_body(
+            "pend.example.io",
+            "Pend",
+            "held",
+            &json!({"finalizers": ["example.io/hold"]}),
+        ),
+    )
+    .await;
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_until(Duration::from_secs(10), || async {
+        try_get(&source, pend_gvr.clone(), Some("default"), "held")
+            .await
+            .is_some_and(|o| is_terminating(&o))
+    })
+    .await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+    let _ = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .sync_once()
+        .await
+        .expect("seed terminating target CRD");
+    let tgt_crd = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD");
+    assert!(is_terminating(&tgt_crd));
+
+    let cr_posts = || {
+        tgt_proxy
+            .non_get_requests()
+            .into_iter()
+            .filter(|r| r.starts_with("POST /apis/pend.example.io/"))
+            .count()
+    };
+    let posts_before = cr_posts();
+    proxy.add_fault("/apis/apiextensions.k8s.io/v1", false, usize::MAX, 503);
+    let cfg = MirrorConfig {
+        status_addr: Some("127.0.0.1:0".parse().expect("addr")),
+        retry_interval: Duration::from_millis(100),
+        ..fast_cfg()
+    };
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), cfg)
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.status_addr().expect("status addr");
+    let hits = proxy.fault_hits();
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        assert_eq!(readyz(addr).await, StatusCode::SERVICE_UNAVAILABLE);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        proxy.fault_hits() > hits,
+        "the retry path re-attempted CRD discovery"
+    );
+    assert_eq!(
+        cr_posts(),
+        posts_before,
+        "no POST into the terminating CRD while the CRD phase is unresolved: {:?}",
+        tgt_proxy.non_get_requests()
+    );
+    assert!(
+        !handle
+            .watched_resources()
+            .iter()
+            .any(|r| r.gvr.group == "pend.example.io"),
+        "the CR collection must not start as a built-in"
+    );
+
+    proxy.clear_faults();
+    wait_readyz(addr, StatusCode::OK, Duration::from_secs(15)).await;
+    assert_eq!(
+        cr_posts(),
+        posts_before,
+        "GET-first under a terminating CRD"
+    );
+    let crd_now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD");
+    assert_eq!(uid_of(&crd_now), uid_of(&tgt_crd));
+    let held = try_get(&target, pend_gvr, Some("default"), "held")
+        .await
+        .expect("held instance");
+    assert!(is_terminating(&held));
+    assert_verify_equal(&src, &tgt, "after CRD discovery recovery").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}
+
+// R5 P1-5 -------------------------------------------------------------------
+
+/// The source CRD `LIST` snapshot still contains CRD X, which the source
+/// deleted before `mirror_crd`'s provenance `GET` (target X is legacy, so
+/// provenance is checked and proves the entry stale). The CRD pass is
+/// relisted, so `--once` prunes target X instead of reporting success with
+/// an unpruned orphan.
+#[tokio::test]
+async fn r5_p1_5_stale_listed_crd_is_relisted_and_target_orphan_pruned() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let gones = simple_crd("gone.example.io", "gones", "gone", "Gone");
+    let crd_name = "gones.gone.example.io";
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&gones))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = target
+        .create_json(crd_gvr_t(), None, &build_crd_json(&gones))
+        .await;
+    let legacy = wait_crd_established_on(&target, crd_name).await;
+    assert_eq!(source_uid_tag(&legacy), None, "legacy target CRD");
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+
+    proxy.delay_next_list(CRD_LIST_PATH, Duration::from_millis(3000));
+    let (once_src, once_tgt) = (src.clone(), tgt.clone());
+    let once = tokio::spawn(async move {
+        MirrorEngine::new(once_src, once_tgt, fast_cfg())
+            .sync_once()
+            .await
+    });
+    wait_until(Duration::from_secs(10), || async {
+        proxy.delay_started() >= 1
+    })
+    .await;
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    assert_eq!(proxy.delay_done(), 0, "the delivered LIST is stale");
+    let _ = once
+        .await
+        .expect("join --once")
+        .expect("--once after relisting the CRDs");
+    assert_eq!(proxy.delay_done(), 1);
+    assert!(
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none(),
+        "the stale-listed CRD's target orphan must be pruned before --once succeeds"
+    );
+    assert_verify_equal(&src, &tgt, "after stale CRD list").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+}
+
+// R5 P1-7 -------------------------------------------------------------------
+
+/// The dependent `dep-inst` is owned by CR instance `w1`. `w1` disappears
+/// from target (finalization) while every source event / relist of its
+/// collection is lost, so its cached `source -> target` mapping is never
+/// evicted by a watch event, a prune, or the drain `LIST` (which sees no
+/// instance). Confirmed removal of the CRD incarnation must still evict
+/// it and repair `dep-inst` (dangling owner reference dropped).
+#[tokio::test]
+async fn r5_p1_7_crd_teardown_evicts_instance_mappings_unseen_by_drain() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let _ = create_ns(&source, "default").await;
+    let evs = simple_crd("ev.example.io", "evs", "ev", "Ev");
+    let crd_name = "evs.ev.example.io";
+    let ev_gvr = GroupVersionResource::new("ev.example.io", "v1", "evs");
+    let _ = source
+        .create_json(crd_gvr_t(), None, &build_crd_json(&evs))
+        .await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let w1 = create_eventually(
+        &source,
+        ev_gvr.clone(),
+        Some("default"),
+        &cr_body("ev.example.io", "Ev", "w1", &json!({})),
+    )
+    .await;
+    let _ = create_cm(
+        &source,
+        "default",
+        "dep-inst",
+        json!({"ownerReferences": [{"apiVersion": "ev.example.io/v1",
+            "kind": "Ev", "name": "w1", "uid": uid_of(&w1)}]}),
+    )
+    .await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&target.url);
+    let handle = MirrorEngine::new(src.clone(), tgt.clone(), fast_cfg())
+        .start()
+        .await
+        .expect("start");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tgt_w1_uid = loop {
+        if let Some(inst) = try_get(&target, ev_gvr.clone(), Some("default"), "w1").await {
+            if cm_owner_uid(&target, "dep-inst").await == Some(uid_of(&inst)) {
+                break uid_of(&inst);
+            }
+        }
+        assert!(Instant::now() < deadline, "dep-inst never resolved");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Lose every source event / relist of the instance collection.
+    let ev_path = "/apis/ev.example.io/v1/evs";
+    proxy.add_fault(ev_path, false, usize::MAX, 503);
+    proxy.add_fault(ev_path, true, usize::MAX, 503);
+    proxy.set_blackout("/apis/ev.example.io/v1/evs?");
+    wait_until(Duration::from_secs(5), || async {
+        proxy.blackout_hits() >= 1
+    })
+    .await;
+    // Target finalization removes w1 before any drain LIST runs.
+    target.delete(ev_gvr.clone(), Some("default"), "w1").await;
+    wait_until(Duration::from_secs(5), || async {
+        try_get(&target, ev_gvr.clone(), Some("default"), "w1")
+            .await
+            .is_none()
+    })
+    .await;
+    assert_eq!(
+        cm_owner_uid(&target, "dep-inst").await.as_deref(),
+        Some(tgt_w1_uid.as_str()),
+        "still pointing at the removed instance"
+    );
+
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    wait_until(Duration::from_secs(15), || async {
+        target.get_json(crd_gvr_t(), None, crd_name).await.is_none()
+            && cm_owner_uid(&target, "dep-inst").await.is_none()
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        assert_ne!(
+            cm_owner_uid(&target, "dep-inst").await.as_deref(),
+            Some(tgt_w1_uid.as_str()),
+            "never re-written with the dead instance uid"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    proxy.clear_blackout();
+    proxy.clear_faults();
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    handle.shutdown().await;
+    proxy.shutdown().await;
+}
+
+// R5 P1-8 -------------------------------------------------------------------
+
+/// `--once`: the source CRD is recreated (new uid, new instance) after
+/// Phase 3 synced the old incarnation's collection. The deferred CRD owner
+/// repair tears the old target incarnation down and creates the new one —
+/// whose CR collection must then be reconciled before `--once` completes
+/// (never left empty).
+#[tokio::test]
+async fn r5_p1_8_once_repair_that_recreates_a_crd_reconciles_its_collection() {
+    let source = TestCluster::start().await;
+    let target = TestCluster::start().await;
+    let proxy = SourceTripwireProxy::start(&source.url).await;
+    let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    let _ = create_ns(&source, "default").await;
+    let owner_ns = create_ns(&source, "rc-own").await;
+    let recs = simple_crd("rec.example.io", "recs", "rec", "Rec");
+    let crd_name = "recs.rec.example.io";
+    let rec_gvr = GroupVersionResource::new("rec.example.io", "v1", "recs");
+    let mut crd_body = build_crd_json(&recs);
+    set_nested(
+        &mut crd_body,
+        "metadata",
+        "ownerReferences",
+        json!([{"apiVersion": "v1", "kind": "Namespace", "name": "rc-own",
+            "uid": uid_of(&owner_ns)}]),
+    );
+    let _ = source.create_json(crd_gvr_t(), None, &crd_body).await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        rec_gvr.clone(),
+        Some("default"),
+        &cr_body("rec.example.io", "Rec", "a-inst", &json!({})),
+    )
+    .await;
+    let _ = create_cm(&source, "default", "slow", json!({})).await;
+    let src = ro_source(&proxy.url);
+    let tgt = target_client(&tgt_proxy.url);
+
+    // Phase 3 is held open by a slow configmap write while the CRD repair
+    // (owner Namespace mapped in Phase 2) waits in the deferred queue.
+    tgt_proxy.pre_delay_next(
+        Method::POST,
+        "/api/v1/namespaces/default/configmaps",
+        false,
+        Duration::from_millis(4000),
+    );
+    let (once_src, once_tgt) = (src.clone(), tgt.clone());
+    let once = tokio::spawn(async move {
+        MirrorEngine::new(once_src, once_tgt, fast_cfg())
+            .sync_once()
+            .await
+    });
+    wait_until(Duration::from_secs(10), || async {
+        tgt_proxy.pre_delay_started() >= 1
+            && try_get(&target, rec_gvr.clone(), Some("default"), "a-inst")
+                .await
+                .is_some()
+    })
+    .await;
+    let tgt_a = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("target CRD A");
+    // Recreate the source CRD: new uid, new instance.
+    source.delete(crd_gvr_t(), None, crd_name).await;
+    wait_source_crd_gone(&source, crd_name).await;
+    let crd_b = source.create_json(crd_gvr_t(), None, &crd_body).await;
+    let _ = wait_crd_established_on(&source, crd_name).await;
+    let _ = create_eventually(
+        &source,
+        rec_gvr.clone(),
+        Some("default"),
+        &cr_body("rec.example.io", "Rec", "b-inst", &json!({})),
+    )
+    .await;
+    assert_eq!(
+        tgt_proxy.pre_delay_done(),
+        0,
+        "source changed before the repair drain"
+    );
+    let _ = once
+        .await
+        .expect("join --once")
+        .expect("--once with a CRD-recreating repair");
+
+    let now = target
+        .get_json(crd_gvr_t(), None, crd_name)
+        .await
+        .expect("replacement target CRD");
+    assert_ne!(uid_of(&now), uid_of(&tgt_a), "old incarnation replaced");
+    assert_eq!(source_uid_tag(&now), Some(uid_of(&crd_b)));
+    assert!(
+        try_get(&target, rec_gvr.clone(), Some("default"), "b-inst")
+            .await
+            .is_some(),
+        "the recreated CRD's collection must be reconciled before --once completes"
+    );
+    assert!(
+        try_get(&target, rec_gvr, Some("default"), "a-inst")
+            .await
+            .is_none()
+    );
+    assert_verify_equal(&src, &tgt, "after CRD-recreating --once repair").await;
+    assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
+    proxy.shutdown().await;
+    tgt_proxy.shutdown().await;
+}

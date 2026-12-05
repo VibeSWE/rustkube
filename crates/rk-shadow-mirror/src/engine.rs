@@ -88,7 +88,32 @@
 //!   confirmed-removed instance / CRD of a CRD teardown evicts the owner
 //!   mapping, unlinks the dependent registration, and routes the queued
 //!   dependent repairs immediately.
-//! * **`--once` CRD repairs use [`mirror_crd`] (R4 P1-8).**
+//! * **`--once` CRD repairs use [`mirror_crd`] (R4 P1-8)** and, when the
+//!   repair created or replaced a live target CRD, reconcile that CRD's CR
+//!   collection before `--once` completes (R5 P1-8).
+//! * **Provenance-pinned CRD writes (R5 P1-1):** the target CRD uid that
+//!   [`mirror_crd`]'s provenance check verified is the ONLY incarnation the
+//!   following write may touch ([`ApplyPin`]); any other uid, a vanished
+//!   CRD, or a `409 AlreadyExists` restarts provenance validation from the
+//!   top (fresh source `GET` + target `GET`) in a bounded loop, and only a
+//!   verified uid is ever drained by a replacement teardown.
+//! * **Unclassifiable CR collections are deferred (R5 P1-3):** a failed
+//!   Phase 3 target CRD `LIST` is recorded pending and every Phase 3
+//!   collection is deferred until classification + CRD reconciliation
+//!   succeed (continuous: `/readyz` `503` + retries; `--once`:
+//!   `Incomplete`).
+//! * **No topology without a resolved CRD phase (R5 P1-4):** while
+//!   `apiextensions.k8s.io/v1` discovery still fails, BOTH retry paths stop
+//!   before topology reconciliation, so no CR collection ever starts as a
+//!   built-in.
+//! * **Stale CRD list snapshots are relisted (R5 P1-5):** a listed source
+//!   CRD proven stale by [`mirror_crd`] invalidates the whole CRD list pass
+//!   (bounded relists, then pending), so a deleted CRD never shields its
+//!   target orphan from pruning.
+//! * **Owner-cache eviction of removed CRD incarnations (R5 P1-6/P1-7):**
+//!   every confirmed-removed target object bumps the lookup epoch of its
+//!   source uid even when nothing is cached, and a removed CRD incarnation
+//!   evicts ALL cached instance mappings of its collection.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,7 +139,7 @@ use crate::normalize::{extract_identity, object_uid, source_uid_annotation, stam
 use crate::owners::{OwnerTracker, translate_owner_refs};
 use crate::pager::{ListEndpoint, Pager};
 use crate::source::{DEFAULT_MAX_OBJECTS_PER_GVR, ReadOnlySource};
-use crate::target::{Applied, DeletePin, TargetClient};
+use crate::target::{Applied, ApplyOutcome, ApplyPin, DeletePin, TargetClient};
 
 /// Default maximum concurrent replay/sync workers.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
@@ -1006,8 +1031,29 @@ async fn run_phased_bootstrap(
     // terminating is UNKNOWN; every target-CRD-backed collection is deferred
     // (pending, retried once CRD reconciliation succeeds) so no `POST` is
     // ever issued into a terminating target CRD (`405`).
+    //
+    // R5 P1-3: a failed target CRD `LIST` leaves EVERY collection
+    // unclassified; the failure is recorded pending (never propagated, so
+    // continuous startup survives and `--once` reports `Incomplete`) and all
+    // Phase 3 collections are deferred until classification + CRD
+    // reconciliation succeed.
+    let mut unclassified = false;
     let crd_backed = if crd_unsynced {
-        Some(target_crd_group_resources(ctx).await?)
+        match target_crd_group_resources(ctx).await {
+            Ok(set) => Some(set),
+            Err(err) => {
+                ctx.metrics.errors_total.inc();
+                unclassified = true;
+                let note = format!(
+                    "target CRD LIST failed (CR-backed collections unclassified, all deferred): {err}"
+                );
+                pending.crd_error = Some(match pending.crd_error.take() {
+                    Some(prev) => format!("{prev}; {note}"),
+                    None => note,
+                });
+                None
+            }
+        }
     } else {
         None
     };
@@ -1018,7 +1064,7 @@ async fn run_phased_bootstrap(
             continue;
         }
         let gr = group_resource(&res);
-        if crd_backed.as_ref().is_some_and(|set| set.contains(&gr)) {
+        if unclassified || crd_backed.as_ref().is_some_and(|set| set.contains(&gr)) {
             pending.watchers.insert(gr, res);
         } else {
             to_sync.push(res);
@@ -1137,11 +1183,38 @@ async fn sync_gvrs_bounded(
 /// * Concurrency permits are held only around list / replay steps and are
 ///   released BEFORE any watcher is stopped + joined (R2 P1-3).
 ///
+/// * A listed source CRD that [`mirror_crd`] proves STALE (deleted or
+///   recreated between the `LIST` and the provenance `GET`) invalidates the
+///   whole pass: the CRD list is retried (bounded by
+///   [`MAX_CRD_LIST_RETRIES`]) so a deleted CRD is never treated as present
+///   (which would shield its target orphan from pruning); a list that keeps
+///   churning fails as [`MirrorErrorKind::Incomplete`] (pending) — R5 P1-5.
+///
 /// Returns the list `resourceVersion` and the source CRDs present.
 async fn reconcile_crds_full(
     ctx: &MirrorContext,
     crd_res: &DiscoveredResource,
 ) -> Result<(String, Vec<Value>), MirrorError> {
+    for _attempt in 0..=MAX_CRD_LIST_RETRIES {
+        if let Some(done) = Box::pin(reconcile_crds_pass(ctx, crd_res)).await? {
+            return Ok(done);
+        }
+    }
+    Err(MirrorError::incomplete(format!(
+        "source CRD list kept changing (stale entries) across {} passes; CRD reconciliation pending",
+        MAX_CRD_LIST_RETRIES + 1
+    )))
+}
+
+/// Relists of a CRD pass invalidated by a stale entry (R5 P1-5).
+const MAX_CRD_LIST_RETRIES: usize = 2;
+
+/// One CRD list pass of [`reconcile_crds_full`]; `Ok(None)` when a listed
+/// source CRD proved stale (the caller relists).
+async fn reconcile_crds_pass(
+    ctx: &MirrorContext,
+    crd_res: &DiscoveredResource,
+) -> Result<Option<(String, Vec<Value>)>, MirrorError> {
     ctx.metrics.relists_total.inc();
     let src_listed = {
         let _permit = acquire_permit(ctx).await?;
@@ -1154,15 +1227,15 @@ async fn reconcile_crds_full(
             .await?
     };
     let present = src_listed.items;
-    let mut skipped = BTreeSet::new();
     for crd in &present {
-        if !Box::pin(mirror_crd(ctx, crd_res, crd, false)).await? {
-            let _new = skipped.insert(object_uid(crd).to_owned());
+        if Box::pin(mirror_crd(ctx, crd_res, crd)).await? == CrdMirrored::Stale {
+            // R5 P1-5: the snapshot no longer reflects the source.
+            return Ok(None);
         }
     }
     for crd in &present {
         let id = extract_identity(crd, false)?;
-        if id.is_deleting || skipped.contains(object_uid(crd)) {
+        if id.is_deleting {
             continue;
         }
         let expected = resource_from_crd_json(crd);
@@ -1216,7 +1289,7 @@ async fn reconcile_crds_full(
         }
     }
 
-    Ok((rv, present))
+    Ok(Some((rv, present)))
 }
 
 /// Mirrors one source CRD (the control loop / bootstrap is the CRDs' single
@@ -1239,50 +1312,95 @@ async fn reconcile_crds_full(
 ///    collection's only writer meanwhile), and only THEN is the
 ///    finalizer-retaining target `DELETE` issued (R3 P1-4).
 ///
+/// Every target write is pinned to the target CRD uid the provenance check
+/// verified ([`ApplyPin`]); a different uid, a vanished CRD, a `409
+/// AlreadyExists`, or a [`MirrorErrorKind::ReplacementRequired`] naming an
+/// UNVERIFIED uid restarts the provenance validation from the top (fresh
+/// source `GET` + target `GET`), bounded by [`MAX_CRD_PROVENANCE_ATTEMPTS`]
+/// — an unverified incarnation is never drained (R5 P1-1).
+///
 /// Live CRDs are NOT waited on here; callers wait for establishment.
-/// Returns `Ok(true)` when the CRD was applied.
 async fn mirror_crd(
     ctx: &MirrorContext,
     crd_res: &DiscoveredResource,
     crd: &Value,
-    prefer_update: bool,
-) -> Result<bool, MirrorError> {
+) -> Result<CrdMirrored, MirrorError> {
     let id = extract_identity(crd, false)?;
     let src_uid = object_uid(crd);
     let crd_ref = id.object_ref(crd_res.gvr.clone());
-    if let Some(existing) = ctx.target.get_json_optional(&crd_ref).await? {
-        let annotated = source_uid_annotation(&existing);
-        let foreign = !src_uid.is_empty() && annotated.is_some_and(|have| have != src_uid);
-        let dead = object_is_deleting(&existing) && !id.is_deleting;
-        let unproven = annotated.is_none() && !mapped_to_target(ctx, src_uid, &existing);
-        if (foreign || dead || unproven) && !source_crd_is_current(ctx, &crd_ref, src_uid).await? {
-            return Ok(false);
+    let mut applied = None;
+    for attempt in 0..MAX_CRD_PROVENANCE_ATTEMPTS {
+        // R5 P1-1: a restart re-verifies the source incarnation first.
+        if attempt > 0 && !source_crd_is_current(ctx, &crd_ref, src_uid).await? {
+            return Ok(CrdMirrored::Stale);
         }
-        if foreign || dead {
-            Box::pin(replace_stale_target_crd(
-                ctx,
-                crd_res,
-                &id.name,
-                &crd_ref,
-                object_uid(&existing),
-            ))
-            .await?;
+        let mut expected: Option<String> = None;
+        if let Some(existing) = ctx.target.get_json_optional(&crd_ref).await? {
+            let annotated = source_uid_annotation(&existing);
+            let foreign = !src_uid.is_empty() && annotated.is_some_and(|have| have != src_uid);
+            let dead = object_is_deleting(&existing) && !id.is_deleting;
+            let unproven = annotated.is_none() && !mapped_to_target(ctx, src_uid, &existing);
+            if (foreign || dead || unproven)
+                && !source_crd_is_current(ctx, &crd_ref, src_uid).await?
+            {
+                return Ok(CrdMirrored::Stale);
+            }
+            if foreign || dead {
+                Box::pin(replace_stale_target_crd(
+                    ctx,
+                    crd_res,
+                    &id.name,
+                    &crd_ref,
+                    object_uid(&existing),
+                ))
+                .await?;
+            } else {
+                expected = Some(object_uid(&existing).to_owned());
+            }
+        }
+        let pin = match expected.as_deref() {
+            None => ApplyPin::Absent,
+            Some(uid) if !uid.is_empty() => ApplyPin::TargetUid(uid),
+            // No uid to pin to (never served by a real API server).
+            Some(_) => ApplyPin::Unpinned {
+                prefer_update: true,
+            },
+        };
+        match Box::pin(apply_crd(ctx, crd_res, crd, pin)).await {
+            Ok(done) => {
+                applied = Some(done);
+                break;
+            }
+            Err(err) if err.kind() == MirrorErrorKind::TargetChanged => {}
+            Err(err) if err.kind() == MirrorErrorKind::ReplacementRequired => {
+                let Some(stale_uid) = err.replacement_target_uid().map(str::to_owned) else {
+                    return Err(err);
+                };
+                // Only the provenance-VERIFIED incarnation may be drained; any
+                // other uid restarts validation untouched.
+                if expected.as_deref() == Some(stale_uid.as_str()) {
+                    Box::pin(replace_stale_target_crd(
+                        ctx, crd_res, &id.name, &crd_ref, &stale_uid,
+                    ))
+                    .await?;
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
-
-    let applied = match Box::pin(apply_crd(ctx, crd_res, crd, prefer_update)).await {
-        Ok(applied) => applied,
-        Err(err) if err.kind() == MirrorErrorKind::ReplacementRequired => {
-            let Some(stale_uid) = err.replacement_target_uid().map(str::to_owned) else {
-                return Err(err);
-            };
-            Box::pin(replace_stale_target_crd(
-                ctx, crd_res, &id.name, &crd_ref, &stale_uid,
-            ))
-            .await?;
-            Box::pin(apply_crd(ctx, crd_res, crd, prefer_update)).await?
-        }
-        Err(err) => return Err(err),
+    let Some(applied) = applied else {
+        return Err(MirrorError::codec(format!(
+            "target CRD {:?} kept changing during {MAX_CRD_PROVENANCE_ATTEMPTS} provenance validations; apply pending",
+            id.name
+        )));
+    };
+    let mirrored = if matches!(
+        applied.outcome,
+        ApplyOutcome::Created | ApplyOutcome::Replaced
+    ) {
+        CrdMirrored::Created
+    } else {
+        CrdMirrored::Kept
     };
     let derived = resource_from_crd_json(crd);
     let gr = derived.as_ref().map(group_resource);
@@ -1290,13 +1408,13 @@ async fn mirror_crd(
         if let Some(gr) = gr.as_ref() {
             ctx.set_cr_terminating(gr, true);
         }
-        return Ok(true);
+        return Ok(mirrored);
     }
     if let Some(gr) = gr.as_ref() {
         ctx.set_cr_terminating(gr, false);
     }
     if !id.is_deleting || applied.target_uid().is_empty() {
-        return Ok(true);
+        return Ok(mirrored);
     }
 
     // R3 P1-4: source terminating, target still active.
@@ -1321,18 +1439,35 @@ async fn mirror_crd(
     if let Some(gr) = gr.as_ref() {
         ctx.set_cr_terminating(gr, true);
     }
-    Ok(true)
+    Ok(mirrored)
 }
 
-/// Applies a CRD (no termination replay) under a concurrency permit.
+/// Outcome of [`mirror_crd`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum CrdMirrored {
+    /// The source CRD is no longer the current source incarnation; nothing
+    /// was written (R4 P1-1).
+    Stale,
+    /// Applied onto the existing, provenance-verified target incarnation.
+    Kept,
+    /// A NEW target incarnation was created (possibly after tearing down a
+    /// stale one).
+    Created,
+}
+
+/// Bounded provenance restarts of [`mirror_crd`] (R5 P1-1).
+const MAX_CRD_PROVENANCE_ATTEMPTS: usize = 4;
+
+/// Applies a CRD (no termination replay) under a concurrency permit,
+/// pinned to the provenance-verified target incarnation (R5 P1-1).
 async fn apply_crd(
     ctx: &MirrorContext,
     crd_res: &DiscoveredResource,
     crd: &Value,
-    prefer_update: bool,
+    pin: ApplyPin<'_>,
 ) -> Result<Applied, MirrorError> {
     let _permit = acquire_permit(ctx).await?;
-    Box::pin(mirror_object_with(ctx, crd_res, crd, prefer_update, false)).await
+    Box::pin(mirror_object_with(ctx, crd_res, crd, pin, false)).await
 }
 
 /// Tears down the stale target CRD incarnation `stale_uid` (pinned; R3
@@ -1493,7 +1628,13 @@ async fn teardown_target_crd(
             // (replacement) exists.
             match pin {
                 CrdPin::SourceUid(src) => ctx.owners.forget_mapping(src),
-                CrdPin::TargetUid(uid) => ctx.owners.forget_target_uid(uid),
+                CrdPin::TargetUid(uid) => ctx.owners.forget_target_uid(uid, None),
+            }
+            // R5 P1-7: no target CRD of this name exists, so no instance of
+            // its collection exists either: evict every cached instance
+            // mapping of it.
+            if let Some(gr) = gr_from_crd_name(name) {
+                ctx.owners.forget_collection(&gr);
             }
             route_owner_repairs(ctx);
             let src_ref = ObjectRef::cluster(crd_res.gvr.clone(), name);
@@ -1537,7 +1678,7 @@ async fn teardown_target_crd(
             if let Some(gr) = gr.as_ref() {
                 ctx.set_cr_terminating(gr, false);
             }
-            forget_removed_crd(ctx, crd_res, name, &pinned_uid);
+            forget_removed_crd(ctx, crd_res, name, &crd, gr.as_ref());
             return Ok(false);
         }
     }
@@ -1561,23 +1702,32 @@ async fn teardown_target_crd(
             .await?
             .is_some_and(|c| object_uid(&c) == pinned_uid);
     if gone {
-        forget_removed_crd(ctx, crd_res, name, &pinned_uid);
+        forget_removed_crd(ctx, crd_res, name, &crd, gr.as_ref());
     }
     Ok(deleted)
 }
 
-/// R4 P1-6: a confirmed-removed target CRD (exact `pinned_uid`) is evicted
-/// from the owner cache, its dependent registration is unlinked, and every
-/// queued dependent repair is routed to its writer.
+/// R4 P1-6: a confirmed-removed target CRD (the pinned incarnation `crd`)
+/// is evicted from the owner cache — its source uid's lookup epoch bumped
+/// even when nothing is cached (R5 P1-6) — its dependent registration is
+/// unlinked, EVERY cached instance mapping of its collection `gr` is
+/// evicted (R5 P1-7: including instances target finalization removed
+/// before any drain `LIST` observed them), and every queued dependent
+/// repair is routed to its writer.
 fn forget_removed_crd(
     ctx: &MirrorContext,
     crd_res: &DiscoveredResource,
     name: &str,
-    pinned_uid: &str,
+    crd: &Value,
+    gr: Option<&GroupResource>,
 ) {
-    ctx.owners.forget_target_uid(pinned_uid);
+    ctx.owners
+        .forget_target_uid(object_uid(crd), source_uid_annotation(crd));
     ctx.owners
         .forget_dependent(&crd_res.gvr, &ObjectKey::cluster(name));
+    if let Some(gr) = gr {
+        ctx.owners.forget_collection(gr);
+    }
     route_owner_repairs(ctx);
 }
 
@@ -1671,7 +1821,8 @@ async fn delete_all_target_instances(
                 // here, or already absent / replaced): evict its owner
                 // mapping; a deleted instance's dependent registration is
                 // unlinked too.
-                ctx.owners.forget_target_uid(object_uid(item));
+                ctx.owners
+                    .forget_target_uid(object_uid(item), source_uid_annotation(item));
                 if deleted {
                     ctx.owners.forget_dependent(&res.gvr, &id.key());
                 }
@@ -1816,7 +1967,7 @@ async fn mirror_object(
         ctx,
         res,
         source_obj,
-        prefer_update,
+        ApplyPin::Unpinned { prefer_update },
         true,
     ))
     .await
@@ -1829,7 +1980,7 @@ async fn mirror_object_with(
     ctx: &MirrorContext,
     res: &DiscoveredResource,
     source_obj: &Value,
-    prefer_update: bool,
+    pin: ApplyPin<'_>,
     replay_termination: bool,
 ) -> Result<Applied, MirrorError> {
     let id = extract_identity(source_obj, res.namespaced)?;
@@ -1843,13 +1994,7 @@ async fn mirror_object_with(
     )
     .await?;
 
-    let applied = Box::pin(apply_with_namespace_guard(
-        ctx,
-        res,
-        &desired,
-        prefer_update,
-    ))
-    .await;
+    let applied = Box::pin(apply_with_namespace_guard(ctx, res, &desired, pin)).await;
     let applied = match applied {
         Ok(applied) => applied,
         Err(err) => {
@@ -1879,7 +2024,7 @@ async fn mirror_object_with(
 
     let _changed = ctx
         .owners
-        .record_mapping(object_uid(source_obj), applied.target_uid());
+        .record_mapping_in(res, object_uid(source_obj), applied.target_uid());
     route_owner_repairs(ctx);
     Ok(applied)
 }
@@ -1904,8 +2049,8 @@ async fn remirror_dependent(
         // same instance-sync and uid-pinned termination sequencing as
         // bootstrap — never the generic object path.
         Some(obj) if res.is_crd() => {
-            let applied = Box::pin(mirror_crd(ctx, res, &obj, true)).await?;
-            if applied && !object_is_deleting(&obj) {
+            let mirrored = Box::pin(mirror_crd(ctx, res, &obj)).await?;
+            if mirrored != CrdMirrored::Stale && !object_is_deleting(&obj) {
                 let expected = resource_from_crd_json(&obj);
                 ctx.target
                     .wait_crd_established(
@@ -1914,6 +2059,16 @@ async fn remirror_dependent(
                         ctx.config.crd_established_timeout,
                     )
                     .await?;
+                // R5 P1-8: a newly created / replaced live CRD would be left
+                // EMPTY (its predecessor's instances were drained, or Phase 3
+                // never saw it): reconcile its CR collection before `--once`
+                // completes (sequential: `--once` has no other writer).
+                let cr_res = expected.filter(|r| !ctx.config.filter.is_excluded(&r.gvr));
+                if let (CrdMirrored::Created, Some(cr_res)) = (mirrored, cr_res) {
+                    ctx.owners.add_kind(&cr_res);
+                    let _permit = acquire_permit(ctx).await?;
+                    let _rv = Box::pin(reconcile_gvr_full(ctx, &cr_res)).await?;
+                }
             }
         }
         Some(obj) => {
@@ -1930,11 +2085,11 @@ async fn apply_with_namespace_guard(
     ctx: &MirrorContext,
     res: &DiscoveredResource,
     desired: &Value,
-    prefer_update: bool,
+    pin: ApplyPin<'_>,
 ) -> Result<Applied, MirrorError> {
     match ctx
         .target
-        .apply_object(res, desired, prefer_update, &ctx.metrics)
+        .apply_object_pinned(res, desired, pin, &ctx.metrics)
         .await
     {
         Ok(applied) => Ok(applied),
@@ -1944,7 +2099,7 @@ async fn apply_with_namespace_guard(
                 ensure_namespace_mirrored(ctx, ns).await?;
                 return ctx
                     .target
-                    .apply_object(res, desired, prefer_update, &ctx.metrics)
+                    .apply_object_pinned(res, desired, pin, &ctx.metrics)
                     .await;
             }
             Err(err)
@@ -1977,7 +2132,7 @@ async fn ensure_namespace_mirrored(
         .await?;
     let _changed = ctx
         .owners
-        .record_mapping(object_uid(&ns_obj), applied.target_uid());
+        .record_mapping_in(&ns_res, object_uid(&ns_obj), applied.target_uid());
     route_owner_repairs(ctx);
     Ok(())
 }
@@ -2590,9 +2745,17 @@ async fn handle_wake(
 /// initial CRD sync is (re)attempted here; the CRD watch handoff then
 /// happens in [`open_crd_stream`]. A successful discovery that shows CRDs
 /// excluded / not served establishes the phase trivially.
-async fn ensure_crd_phase(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<(), MirrorError> {
+///
+/// Returns `Ok(false)` while the CRD phase is still UNRESOLVED
+/// (`apiextensions.k8s.io/v1` discovery keeps failing, R5 P1-4): callers
+/// must stop BEFORE topology reconciliation — an empty CRD list would let a
+/// CR collection start as a built-in and `POST` into a terminating CRD.
+async fn ensure_crd_phase(
+    ctx: &MirrorContext,
+    state: &mut ControlLoop,
+) -> Result<bool, MirrorError> {
     if state.crd.is_some() || state.crd_phase_established {
-        return Ok(());
+        return Ok(true);
     }
     let snap = discover_source(&ctx.source, &ctx.config.filter).await?;
     match snap.crds.clone() {
@@ -2611,19 +2774,27 @@ async fn ensure_crd_phase(ctx: &MirrorContext, state: &mut ControlLoop) -> Resul
             state.crd = Some((crd_res, rv));
         }
         None => {
-            if !crd_discovery_failed(&snap, &ctx.config.filter) {
-                state.set_crd_phase_established(true, &ctx.metrics);
+            if crd_discovery_failed(&snap, &ctx.config.filter) {
+                state.pending.crd_error =
+                    Some(format!("{CRD_GROUP_VERSION} discovery still failing"));
+                return Ok(false);
             }
+            state.set_crd_phase_established(true, &ctx.metrics);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Full CRD relist (when CRDs are served) followed by topology reconcile.
 /// No concurrency permit is held while watchers are stopped (R2 P1-3):
 /// [`reconcile_crds_full`] releases its own permit before any join.
+///
+/// While the CRD phase is unresolved (R5 P1-4) nothing else runs: the CRD
+/// phase stays pending (`/readyz` `503`) and the retry timer re-attempts it.
 async fn control_relist(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<(), MirrorError> {
-    Box::pin(ensure_crd_phase(ctx, state)).await?;
+    if !Box::pin(ensure_crd_phase(ctx, state)).await? {
+        return Ok(());
+    }
     let crds = match state.crd.as_ref() {
         Some((crd_res, _)) => {
             let crd_res = crd_res.clone();
@@ -2643,8 +2814,13 @@ async fn control_relist(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<
 /// Retries pending work: re-runs discovery (source + target) and ensures a
 /// watcher for every non-excluded GVR, re-pinning CRs to the CRD version
 /// policy from a fresh read-only CRD list.
+///
+/// Stops before topology reconciliation while the CRD phase is unresolved
+/// (R5 P1-4).
 async fn retry_pending(ctx: &MirrorContext, state: &mut ControlLoop) -> Result<(), MirrorError> {
-    Box::pin(ensure_crd_phase(ctx, state)).await?;
+    if !Box::pin(ensure_crd_phase(ctx, state)).await? {
+        return Ok(());
+    }
     // Terminating CRDs stay in the set: their CR watchers keep running
     // while instances exist (R2 P1-2).
     let crds = match state.crd.as_ref() {
@@ -2826,7 +3002,7 @@ async fn upsert_crd(
 ) -> Result<(), MirrorError> {
     let id = extract_identity(crd, false)?;
     let name = id.name;
-    if !Box::pin(mirror_crd(ctx, crd_res, crd, true)).await? {
+    if Box::pin(mirror_crd(ctx, crd_res, crd)).await? == CrdMirrored::Stale {
         // Stale event (R4 P1-1): a newer event / relist handles the CRD.
         return Ok(());
     }

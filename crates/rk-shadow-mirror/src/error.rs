@@ -43,6 +43,11 @@ pub enum MirrorErrorKind {
     /// be applied (R4 P1-2); [`MirrorError::replacement_target_uid`] names
     /// the exact observed target CRD `uid`.
     ReplacementRequired,
+    /// A provenance-pinned target write observed a DIFFERENT target
+    /// incarnation than the one its provenance check verified (another
+    /// `uid`, or a `409 AlreadyExists` where none was expected) — R5 P1-1;
+    /// the caller must restart its provenance validation from the top.
+    TargetChanged,
 }
 
 impl fmt::Display for MirrorErrorKind {
@@ -62,6 +67,7 @@ impl fmt::Display for MirrorErrorKind {
             Self::ClusterIdentityUnknown => "cluster identity unknown",
             Self::Incomplete => "incomplete",
             Self::ReplacementRequired => "replacement required",
+            Self::TargetChanged => "target changed",
         };
         f.write_str(label)
     }
@@ -219,6 +225,15 @@ impl MirrorError {
         let mut err = Self::new(MirrorErrorKind::ReplacementRequired, message.into(), None);
         err.0.replacement_uid = Some(target_uid.to_owned());
         err
+    }
+
+    /// A provenance-pinned target write found a different target
+    /// incarnation than the verified one (R5 P1-1).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn target_changed(message: impl Into<String>) -> Self {
+        Self::new(MirrorErrorKind::TargetChanged, message.into(), None)
     }
 
     /// Observed target `uid` carried by a

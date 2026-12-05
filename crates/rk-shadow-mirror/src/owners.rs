@@ -33,6 +33,16 @@
 //!   overwrite a newer mapping (or resurrect a removed one). Removal also
 //!   queues every indexed dependent and makes any concurrent registration
 //!   that wrote the removed mapping stale.
+//! * **Removal always invalidates in-flight lookups (R5 P1-6):**
+//!   [`OwnerTracker::forget_target_uid`] takes the removed object's source
+//!   uid and bumps that key's epoch EVEN WHEN no mapping is cached, so a
+//!   first-time lookup that read the owner right before its teardown can
+//!   never publish the dead target uid into an empty cache.
+//! * **Per-collection eviction (R5 P1-7):** every mapping (and in-flight
+//!   lookup) is indexed by its owner's `(group, resource)`;
+//!   [`OwnerTracker::forget_collection`] evicts ALL of them when a CRD
+//!   incarnation is confirmed removed — including instances that target
+//!   finalization deleted before any drain `LIST` could observe them.
 
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +52,7 @@ use rk_client_api::{GroupVersionResource, ObjectRef};
 use rk_informer::ObjectKey;
 use serde_json::Value;
 
-use crate::discovery::DiscoveredResource;
+use crate::discovery::{DiscoveredResource, GroupResource, group_resource};
 use crate::error::MirrorError;
 use crate::normalize::{object_uid, source_uid_annotation};
 use crate::target::TargetClient;
@@ -68,15 +78,21 @@ pub struct OwnerUse {
 /// lookup for the key is in flight, so the map stays bounded; a fresh entry
 /// always starts from the global monotonic counter, so a captured epoch can
 /// never be confused with a later one.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct KeyEpoch {
     epoch: u64,
     inflight: usize,
+    /// Owner collection of the in-flight lookup (R5 P1-7).
+    collection: Option<GroupResource>,
 }
 
 #[derive(Default)]
 struct OwnerState {
     uid_map: BTreeMap<String, String>,
+    /// Owner collection of every cached mapping (R5 P1-7).
+    collection_of: BTreeMap<String, GroupResource>,
+    /// Reverse index: cached owner source uids per `(group, resource)`.
+    by_collection: BTreeMap<GroupResource, BTreeSet<String>>,
     /// Global monotonic epoch counter (never reused).
     next_epoch: u64,
     /// Epochs of owner keys with in-flight target lookups.
@@ -100,6 +116,44 @@ impl OwnerState {
         if let Some(entry) = self.epochs.get_mut(source_uid) {
             entry.epoch = fresh;
         }
+    }
+
+    /// Removes the cached mapping of `source_uid` (and its collection
+    /// index entry); `true` when one existed.
+    fn remove_mapping(&mut self, source_uid: &str) -> bool {
+        if let Some(gr) = self.collection_of.remove(source_uid) {
+            let now_empty = self.by_collection.get_mut(&gr).is_some_and(|set| {
+                set.remove(source_uid);
+                set.is_empty()
+            });
+            if now_empty {
+                self.by_collection.remove(&gr);
+            }
+        }
+        self.uid_map.remove(source_uid).is_some()
+    }
+
+    /// Records the owner collection of a cached mapping.
+    fn index_collection(&mut self, source_uid: &str, collection: Option<&GroupResource>) {
+        let Some(gr) = collection else {
+            return;
+        };
+        if self.collection_of.get(source_uid) == Some(gr) {
+            return;
+        }
+        if let Some(prev) = self.collection_of.remove(source_uid) {
+            if let Some(set) = self.by_collection.get_mut(&prev) {
+                set.remove(source_uid);
+                if set.is_empty() {
+                    self.by_collection.remove(&prev);
+                }
+            }
+        }
+        self.collection_of.insert(source_uid.to_owned(), gr.clone());
+        self.by_collection
+            .entry(gr.clone())
+            .or_default()
+            .insert(source_uid.to_owned());
     }
 
     /// Queues every indexed dependent of `source_uid` for repair.
@@ -199,7 +253,24 @@ impl OwnerTracker {
             return false;
         }
         let mut st = self.state();
-        publish_mapping(&mut st, source_uid, target_uid)
+        publish_mapping(&mut st, source_uid, target_uid, None)
+    }
+
+    /// [`Self::record_mapping`] for an owner served by `res`, indexed by
+    /// its `(group, resource)` so [`Self::forget_collection`] can evict it
+    /// (R5 P1-7).
+    pub fn record_mapping_in(
+        &self,
+        res: &DiscoveredResource,
+        source_uid: &str,
+        target_uid: &str,
+    ) -> bool {
+        if source_uid.is_empty() || target_uid.is_empty() {
+            return false;
+        }
+        let gr = group_resource(res);
+        let mut st = self.state();
+        publish_mapping(&mut st, source_uid, target_uid, Some(&gr))
     }
 
     /// Forgets the mapping for a removed source object (R3 P1-7): bumps the
@@ -213,7 +284,7 @@ impl OwnerTracker {
         }
         let mut st = self.state();
         st.bump_epoch(source_uid);
-        if st.uid_map.remove(source_uid).is_some() {
+        if st.remove_mapping(source_uid) {
             st.queue_dependents_of(source_uid);
         }
     }
@@ -223,11 +294,20 @@ impl OwnerTracker {
     /// affected source key's epoch is bumped (invalidating in-flight
     /// lookups) and its indexed dependents are queued for repair, so no
     /// dependent keeps (or is ever re-written with) the dead target uid.
-    pub fn forget_target_uid(&self, target_uid: &str) {
+    ///
+    /// `source_uid` is the removed object's
+    /// [`SOURCE_UID_ANNOTATION`](crate::normalize::SOURCE_UID_ANNOTATION)
+    /// (R5 P1-6): its epoch is bumped EVEN WHEN no mapping is cached, so a
+    /// first-time [`resolve_from_target`] that read the owner just before
+    /// the teardown can never publish the dead uid into an empty cache.
+    pub fn forget_target_uid(&self, target_uid: &str, source_uid: Option<&str>) {
+        let mut st = self.state();
+        if let Some(src) = source_uid.filter(|s| !s.is_empty()) {
+            st.bump_epoch(src);
+        }
         if target_uid.is_empty() {
             return;
         }
-        let mut st = self.state();
         let stale: Vec<String> = st
             .uid_map
             .iter()
@@ -236,30 +316,82 @@ impl OwnerTracker {
             .collect();
         for src in stale {
             st.bump_epoch(&src);
-            let _removed = st.uid_map.remove(&src);
+            let _removed = st.remove_mapping(&src);
             st.queue_dependents_of(&src);
         }
     }
 
+    /// Evicts EVERY cached owner mapping (and invalidates every in-flight
+    /// lookup) of the `(group, resource)` collection `gr`, queues their
+    /// dependents for repair, and unlinks every dependent registration of
+    /// that collection — used once a CRD incarnation is confirmed removed
+    /// from target, so instances that target finalization deleted before
+    /// any drain `LIST` saw them are evicted too (R5 P1-7).
+    pub fn forget_collection(&self, gr: &GroupResource) {
+        let mut st = self.state();
+        let fresh = st.fresh_epoch();
+        for entry in st.epochs.values_mut() {
+            if entry.collection.as_ref() == Some(gr) {
+                entry.epoch = fresh;
+            }
+        }
+        let owners: Vec<String> = st
+            .by_collection
+            .get(gr)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        for src in owners {
+            st.bump_epoch(&src);
+            let _removed = st.remove_mapping(&src);
+            st.queue_dependents_of(&src);
+        }
+        let deps: Vec<DependentKey> = st
+            .by_dep
+            .keys()
+            .filter(|(gvr, _key)| gvr.group == gr.0 && gvr.resource == gr.1)
+            .cloned()
+            .collect();
+        for dep in deps {
+            st.repairs.remove(&dep);
+            unlink_dependent(&mut st, &dep);
+        }
+    }
+
+    /// Number of cached mappings indexed under `gr` (diagnostics/tests).
+    #[must_use]
+    pub fn collection_mapping_count(&self, gr: &GroupResource) -> usize {
+        self.state().by_collection.get(gr).map_or(0, BTreeSet::len)
+    }
+
     /// Starts an epoch-guarded target lookup of owner `source_uid`: the
     /// key's current epoch is captured BEFORE the lookup's `GET` is issued.
-    fn begin_lookup(&self, source_uid: &str) -> OwnerLookup<'_> {
+    fn begin_lookup(&self, source_uid: &str, collection: Option<GroupResource>) -> OwnerLookup<'_> {
         let mut st = self.state();
         let epoch = match st.epochs.get_mut(source_uid) {
             Some(entry) => {
                 entry.inflight = entry.inflight.saturating_add(1);
+                if entry.collection.is_none() {
+                    entry.collection.clone_from(&collection);
+                }
                 entry.epoch
             }
             None => {
                 let epoch = st.fresh_epoch();
-                st.epochs
-                    .insert(source_uid.to_owned(), KeyEpoch { epoch, inflight: 1 });
+                st.epochs.insert(
+                    source_uid.to_owned(),
+                    KeyEpoch {
+                        epoch,
+                        inflight: 1,
+                        collection: collection.clone(),
+                    },
+                );
                 epoch
             }
         };
         OwnerLookup {
             tracker: self,
             source_uid: source_uid.to_owned(),
+            collection,
             epoch,
             finished: false,
         }
@@ -358,7 +490,13 @@ impl OwnerTracker {
 
 /// Publishes `source_uid -> target_uid` under the tracker lock; a new or
 /// changed mapping bumps the key's epoch and queues its dependents.
-fn publish_mapping(st: &mut OwnerState, source_uid: &str, target_uid: &str) -> bool {
+fn publish_mapping(
+    st: &mut OwnerState,
+    source_uid: &str,
+    target_uid: &str,
+    collection: Option<&GroupResource>,
+) -> bool {
+    st.index_collection(source_uid, collection);
     let prev = st
         .uid_map
         .insert(source_uid.to_owned(), target_uid.to_owned());
@@ -375,6 +513,7 @@ fn publish_mapping(st: &mut OwnerState, source_uid: &str, target_uid: &str) -> b
 struct OwnerLookup<'a> {
     tracker: &'a OwnerTracker,
     source_uid: String,
+    collection: Option<GroupResource>,
     epoch: u64,
     finished: bool,
 }
@@ -390,7 +529,8 @@ impl OwnerLookup<'_> {
         let unchanged = release_lookup(&mut st, &self.source_uid, self.epoch);
         match observed {
             Some(uid) if unchanged => {
-                let _changed = publish_mapping(&mut st, &self.source_uid, &uid);
+                let _changed =
+                    publish_mapping(&mut st, &self.source_uid, &uid, self.collection.as_ref());
                 Some(uid)
             }
             _ if unchanged => None,
@@ -530,6 +670,7 @@ async fn resolve_from_target(
     Box::pin(resolve_guarded(
         tracker,
         src_uid,
+        Some(group_resource(owner_res)),
         target.get_json_optional(&obj_ref),
     ))
     .await
@@ -542,12 +683,13 @@ async fn resolve_from_target(
 async fn resolve_guarded<F>(
     tracker: &OwnerTracker,
     src_uid: &str,
+    collection: Option<GroupResource>,
     fetch: F,
 ) -> Result<Option<String>, MirrorError>
 where
     F: Future<Output = Result<Option<Value>, MirrorError>>,
 {
-    let lookup = tracker.begin_lookup(src_uid);
+    let lookup = tracker.begin_lookup(src_uid, collection);
     let observed = fetch.await?.and_then(|owner| {
         if source_uid_annotation(&owner) != Some(src_uid) {
             return None;
@@ -700,7 +842,7 @@ mod tests {
         assert!(!t.record_dependent(&cm(), &key, written.clone()));
         assert!(t.take_repairs().is_empty());
 
-        t.forget_target_uid("crd-tgt-old");
+        t.forget_target_uid("crd-tgt-old", None);
         assert_eq!(t.target_uid_of("crd-src"), None, "old target uid evicted");
         assert_eq!(t.target_uid_of("other-src").as_deref(), Some("other-tgt"));
         assert_eq!(t.take_repairs().len(), 1, "dependent queued for repair");
@@ -708,8 +850,8 @@ mod tests {
             t.record_dependent(&cm(), &key, written),
             "a registration that wrote the evicted target uid is stale"
         );
-        t.forget_target_uid("");
-        t.forget_target_uid("unknown");
+        t.forget_target_uid("", None);
+        t.forget_target_uid("unknown", None);
         assert_eq!(t.mapping_count(), 1);
     }
 
@@ -732,7 +874,7 @@ mod tests {
             let _sent = started_tx.send(());
             Ok::<_, MirrorError>(Some(rx.await.expect("gate")))
         };
-        let resolver = async { resolve_guarded(&t, "owner-src", fetch).await };
+        let resolver = async { resolve_guarded(&t, "owner-src", None, fetch).await };
         let driver = async {
             started_rx.await.expect("lookup started");
             assert!(t.lookup_epoch("owner-src").is_some(), "epoch captured");
@@ -766,7 +908,7 @@ mod tests {
             let _sent = started_tx.send(());
             Ok::<_, MirrorError>(Some(rx.await.expect("gate")))
         };
-        let resolver = async { resolve_guarded(&t, "owner-src", fetch).await };
+        let resolver = async { resolve_guarded(&t, "owner-src", None, fetch).await };
         let driver = async {
             started_rx.await.expect("lookup started");
             t.forget_mapping("owner-src");
@@ -792,11 +934,122 @@ mod tests {
         // (c) an undisturbed lookup caches its result.
         let t = OwnerTracker::new();
         let fetch = async { Ok::<_, MirrorError>(Some(target_owner("owner-src", "tgt-A"))) };
-        let resolved = resolve_guarded(&t, "owner-src", fetch)
+        let resolved = resolve_guarded(&t, "owner-src", None, fetch)
             .await
             .expect("resolve");
         assert_eq!(resolved.as_deref(), Some("tgt-A"));
         assert_eq!(t.target_uid_of("owner-src").as_deref(), Some("tgt-A"));
         assert!(t.lookup_epoch("owner-src").is_none());
+    }
+
+    /// R5 P1-6: a FIRST-TIME lookup (nothing cached) reads the owner, then
+    /// the owner's teardown runs `forget_target_uid` on the EMPTY cache,
+    /// then the lookup completes with the dead uid: the epoch bump keyed by
+    /// the removed object's source uid stops it from being published.
+    #[tokio::test]
+    async fn first_time_lookup_across_teardown_on_empty_cache_publishes_nothing() {
+        let t = OwnerTracker::new();
+        assert_eq!(t.mapping_count(), 0, "empty cache");
+        let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let fetch = async move {
+            let _sent = started_tx.send(());
+            Ok::<_, MirrorError>(Some(rx.await.expect("gate")))
+        };
+        let resolver = async { resolve_guarded(&t, "owner-src", None, fetch).await };
+        let driver = async {
+            started_rx.await.expect("lookup started");
+            // The GET already observed `tgt-dead`; teardown confirms it gone.
+            t.forget_target_uid("tgt-dead", Some("owner-src"));
+            let _sent = tx.send(target_owner("owner-src", "tgt-dead"));
+        };
+        let (resolved, ()) = tokio::join!(resolver, driver);
+        assert_eq!(resolved.expect("resolve"), None, "dead uid not returned");
+        assert_eq!(
+            t.target_uid_of("owner-src"),
+            None,
+            "the dead target uid must never be published into the empty cache"
+        );
+        assert_eq!(t.mapping_count(), 0);
+        assert!(
+            t.lookup_epoch("owner-src").is_none(),
+            "epoch entry released"
+        );
+    }
+
+    fn widget() -> DiscoveredResource {
+        DiscoveredResource {
+            gvr: GroupVersionResource::new("w.example.io", "v1", "widgets"),
+            kind: "Widget".to_owned(),
+            namespaced: true,
+            has_status: false,
+            has_finalize: false,
+        }
+    }
+
+    /// R5 P1-7: when a CRD incarnation is confirmed removed, EVERY cached
+    /// instance mapping of its collection is evicted (even instances no
+    /// drain `LIST` ever observed), in-flight lookups of that collection
+    /// are invalidated, dependents are queued, and the collection's own
+    /// dependent registrations are unlinked; other collections are kept.
+    #[tokio::test]
+    async fn forget_collection_evicts_every_instance_mapping_of_the_crd() {
+        let t = OwnerTracker::new();
+        let gr = ("w.example.io".to_owned(), "widgets".to_owned());
+        assert!(t.record_mapping_in(&widget(), "w1-src", "w1-tgt"));
+        assert!(t.record_mapping_in(&widget(), "w2-src", "w2-tgt"));
+        assert!(t.record_mapping_in(&cm(), "cm-src", "cm-tgt"));
+        assert_eq!(t.collection_mapping_count(&gr), 2);
+        let dep = ObjectKey::namespaced("ns", "dep");
+        let written = vec![OwnerUse {
+            source_uid: "w1-src".to_owned(),
+            target_uid: Some("w1-tgt".to_owned()),
+        }];
+        assert!(!t.record_dependent(&cm(), &dep, written.clone()));
+        // A widget instance that is itself a registered dependent.
+        let inst = ObjectKey::namespaced("ns", "w2");
+        let inst_owner = vec![OwnerUse {
+            source_uid: "cm-src".to_owned(),
+            target_uid: Some("cm-tgt".to_owned()),
+        }];
+        assert!(!t.record_dependent(&widget(), &inst, inst_owner));
+        assert!(t.take_repairs().is_empty());
+
+        // In-flight first-time lookup of a third widget across the eviction.
+        let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let fetch = async move {
+            let _sent = started_tx.send(());
+            Ok::<_, MirrorError>(Some(rx.await.expect("gate")))
+        };
+        let resolver = async { resolve_guarded(&t, "w3-src", Some(gr.clone()), fetch).await };
+        let driver = async {
+            started_rx.await.expect("lookup started");
+            t.forget_collection(&gr);
+            let _sent = tx.send(target_owner("w3-src", "w3-tgt"));
+        };
+        let (resolved, ()) = tokio::join!(resolver, driver);
+        assert_eq!(resolved.expect("resolve"), None);
+
+        for src in ["w1-src", "w2-src", "w3-src"] {
+            assert_eq!(t.target_uid_of(src), None, "{src} evicted");
+        }
+        assert_eq!(t.target_uid_of("cm-src").as_deref(), Some("cm-tgt"));
+        assert_eq!(t.collection_mapping_count(&gr), 0);
+        let repairs = t.take_repairs();
+        assert_eq!(
+            repairs.len(),
+            1,
+            "the dependent of w1 is queued: {repairs:?}"
+        );
+        assert_eq!(repairs.first().map(|(_, k)| k), Some(&dep));
+        assert!(
+            t.dependents_of("cm-src").is_empty(),
+            "the widget instance's own registration is unlinked"
+        );
+        assert!(
+            t.record_dependent(&cm(), &dep, written),
+            "a registration that wrote an evicted instance uid is stale"
+        );
     }
 }

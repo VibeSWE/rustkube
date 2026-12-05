@@ -84,6 +84,22 @@ impl Applied {
     }
 }
 
+/// Which target incarnation a replay write may touch (R5 P1-1).
+#[derive(Copy, Clone, Debug)]
+pub enum ApplyPin<'a> {
+    /// Create-or-update whatever is observed (`prefer_update`: `GET` first
+    /// instead of `POST` first).
+    Unpinned {
+        /// `GET` the existing object before deciding create vs update.
+        prefer_update: bool,
+    },
+    /// The provenance check observed NO target object: only `POST`; a
+    /// `409 AlreadyExists` is a changed target.
+    Absent,
+    /// Only the provenance-checked target object with exactly this `uid`.
+    TargetUid(&'a str),
+}
+
 /// Which target incarnation a confirmed-removal delete may touch.
 #[derive(Copy, Clone, Debug)]
 pub enum DeletePin<'a> {
@@ -270,19 +286,69 @@ impl TargetClient {
         prefer_update: bool,
         metrics: &Arc<MirrorMetrics>,
     ) -> Result<Applied, MirrorError> {
+        Box::pin(self.apply_object_pinned(
+            res,
+            desired,
+            ApplyPin::Unpinned { prefer_update },
+            metrics,
+        ))
+        .await
+    }
+
+    /// [`Self::apply_object`] restricted to ONE provenance-checked target
+    /// incarnation (R5 P1-1): with [`ApplyPin::TargetUid`] the write only
+    /// ever touches that exact target `uid`, with [`ApplyPin::Absent`] it
+    /// only ever creates. Observing anything else (another uid, the object
+    /// vanished, or a `409 AlreadyExists`) fails with
+    /// [`MirrorErrorKind::TargetChanged`](crate::MirrorErrorKind::TargetChanged)
+    /// WITHOUT writing, so the caller re-runs its provenance validation.
+    pub async fn apply_object_pinned(
+        &self,
+        res: &DiscoveredResource,
+        desired: &Value,
+        pin: ApplyPin<'_>,
+        metrics: &Arc<MirrorMetrics>,
+    ) -> Result<Applied, MirrorError> {
         let id = extract_identity(desired, res.namespaced)?;
         let obj_ref = id.object_ref(res.gvr.clone());
 
-        let existing = if prefer_update {
-            self.get_json_optional(&obj_ref).await?
-        } else {
-            None
-        };
-        let (mut outcome, current) = match existing {
-            Some(existing) => {
-                Box::pin(self.reconcile_existing(res, &obj_ref, desired, existing, metrics)).await?
+        let (mut outcome, current) = match pin {
+            ApplyPin::Unpinned { prefer_update } => {
+                let existing = if prefer_update {
+                    self.get_json_optional(&obj_ref).await?
+                } else {
+                    None
+                };
+                match existing {
+                    Some(existing) => {
+                        Box::pin(self.reconcile_existing(res, &obj_ref, desired, existing, metrics))
+                            .await?
+                    }
+                    None => {
+                        Box::pin(self.create_or_update(res, &obj_ref, desired, metrics)).await?
+                    }
+                }
             }
-            None => Box::pin(self.create_or_update(res, &obj_ref, desired, metrics)).await?,
+            ApplyPin::Absent => match self.create_raw(res, &obj_ref, desired, metrics).await? {
+                Ok(created) => (ApplyOutcome::Created, created),
+                Err(err) => {
+                    return Err(MirrorError::target_changed(format!(
+                        "CREATE {obj_ref:?}: a target incarnation appeared after the provenance check: {err}"
+                    )));
+                }
+            },
+            ApplyPin::TargetUid(expected) => match self.get_json_optional(&obj_ref).await? {
+                Some(existing) if !expected.is_empty() && object_uid(&existing) == expected => {
+                    Box::pin(self.reconcile_existing(res, &obj_ref, desired, existing, metrics))
+                        .await?
+                }
+                other => {
+                    let seen = other.as_ref().map_or("<absent>", object_uid).to_owned();
+                    return Err(MirrorError::target_changed(format!(
+                        "{obj_ref:?}: target incarnation changed from verified uid {expected:?} to {seen:?}"
+                    )));
+                }
+            },
         };
 
         // Replay `/status` subresource when supported and divergent.
@@ -473,13 +539,17 @@ impl TargetClient {
                 }
                 Err(err) if err.is_conflict() => {
                     let Some(refreshed) = self.get_json_optional(obj_ref).await? else {
-                        return Err(MirrorError::target_api(
-                            &format!("UPDATE {obj_ref:?} vanished during conflict retry"),
-                            err,
-                        ));
+                        return Err(MirrorError::target_changed(format!(
+                            "UPDATE {obj_ref:?} vanished during conflict retry: {err}"
+                        )));
                     };
                     if object_uid(&refreshed) != pinned_uid {
-                        return Err(replaced_during_retry(obj_ref, &pinned_uid, &refreshed, err));
+                        return Err(replaced_during_retry(
+                            obj_ref,
+                            &pinned_uid,
+                            &refreshed,
+                            &err,
+                        ));
                     }
                     existing = refreshed;
                 }
@@ -536,7 +606,12 @@ impl TargetClient {
                         ));
                     };
                     if object_uid(&refreshed) != pinned_uid {
-                        return Err(replaced_during_retry(obj_ref, &pinned_uid, &refreshed, err));
+                        return Err(replaced_during_retry(
+                            obj_ref,
+                            &pinned_uid,
+                            &refreshed,
+                            &err,
+                        ));
                     }
                     current = refreshed;
                 }
@@ -887,15 +962,12 @@ fn replaced_during_retry(
     obj_ref: &ObjectRef,
     pinned_uid: &str,
     refreshed: &Value,
-    err: ClientError,
+    err: &ClientError,
 ) -> MirrorError {
-    MirrorError::target_api(
-        &format!(
-            "UPDATE {obj_ref:?} aborted: target incarnation uid {pinned_uid:?} was replaced by {:?} during conflict retry",
-            object_uid(refreshed)
-        ),
-        err,
-    )
+    MirrorError::target_changed(format!(
+        "UPDATE {obj_ref:?} aborted: target incarnation uid {pinned_uid:?} was replaced by {:?} during conflict retry: {err}",
+        object_uid(refreshed)
+    ))
 }
 
 /// A CRD incarnation replacement must go through the engine's pinned CRD
@@ -914,24 +986,22 @@ fn crd_replacement_required(obj_ref: &ObjectRef, existing: &Value) -> MirrorErro
 }
 
 /// `true` only for a `422 Invalid` whose STRUCTURED Status reports an
-/// immutable-field violation (R3 P1-8, R4 P1-7):
+/// immutable-field violation (R3 P1-8, R4 P1-7, R5 P1-2): `details.causes[]`
+/// must be NON-EMPTY and EVERY cause must have reason `FieldValueInvalid` or
+/// `FieldValueForbidden` and a message — with every double-quoted segment
+/// (rejected values) removed and the object name stripped ONLY from a
+/// leading diagnostic prefix — saying the field `is immutable`.
 ///
-/// * with `details.causes[]`: EVERY cause has reason `FieldValueInvalid` or
-///   `FieldValueForbidden` and a message — with every double-quoted segment
-///   (rejected values) removed and the object name stripped ONLY from a
-///   leading diagnostic prefix — saying the field `is immutable`. A mixed
-///   `422` (one immutable cause plus any other invalid field) is NOT an
-///   immutable-field rejection, so the target object is never deleted for
-///   it;
-/// * without causes: the top-level message, with its `<Kind> "<name>" is
-///   invalid: ` prefix and quoted segments removed, contains the exact
-///   phrase `field is immutable`.
+/// * A mixed `422` (one immutable cause plus any other invalid field) is NOT
+///   an immutable-field rejection, so the target object is never deleted
+///   for it.
+/// * A `422` WITHOUT causes is ambiguous (its free-form message may join
+///   several field errors, e.g. `spec.selector: field is immutable,
+///   spec.replicas: must be nonnegative`) and is NEVER an immutable-field
+///   rejection: there is no message-substring fallback.
 ///
-/// The raw top-level message is never searched for `immutable` (an object
-/// named e.g. `immutable-config` must not match), and the object name is
-/// never removed from the middle of a message (an object named `a` must not
-/// corrupt `field is immutable`); ambiguous `422`s are NOT immutable-field
-/// rejections.
+/// The object name is never removed from the middle of a message (an
+/// object named `a` must not corrupt `field is immutable`).
 #[must_use]
 pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
     if !err.is_invalid() {
@@ -940,22 +1010,19 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
     let Some(status) = err.status() else {
         return false;
     };
-    let object_name = status.details.as_ref().map_or("", |d| d.name.as_str());
-    let causes = status
-        .details
-        .as_ref()
-        .map(|d| d.causes.as_slice())
-        .unwrap_or_default();
-    if causes.is_empty() {
-        return unquoted_text(strip_name_prefix(&status.message, object_name))
-            .contains("field is immutable");
-    }
-    causes.iter().all(|c| {
-        matches!(
-            c.reason.as_str(),
-            "FieldValueInvalid" | "FieldValueForbidden"
-        ) && unquoted_text(strip_name_prefix(&c.message, object_name)).contains("is immutable")
-    })
+    let Some(details) = status.details.as_ref() else {
+        return false;
+    };
+    let object_name = details.name.as_str();
+    let causes = details.causes.as_slice();
+    // R5 P1-2: no causes = ambiguous = never an immutable-field rejection.
+    !causes.is_empty()
+        && causes.iter().all(|c| {
+            matches!(
+                c.reason.as_str(),
+                "FieldValueInvalid" | "FieldValueForbidden"
+            ) && unquoted_text(strip_name_prefix(&c.message, object_name)).contains("is immutable")
+        })
 }
 
 /// Strips a leading diagnostic prefix naming `object_name` — `<name>: `,
@@ -1152,8 +1219,9 @@ mod tests {
                 "Invalid value: \"10.0.0.9\": field is immutable"
             )],
         )));
-        // No causes: only the exact phrase outside quoted names / values.
-        assert!(is_immutable_field_rejection(&invalid(
+        // No causes: ambiguous, NEVER immutable (R5 P1-2), even with the
+        // exact phrase in the top-level message.
+        assert!(!is_immutable_field_rejection(&invalid(
             "job",
             "Job \"job\" is invalid: spec.selector: field is immutable",
             &[],
@@ -1228,27 +1296,71 @@ mod tests {
                 "Forbidden: field is immutable when `immutable` is set"
             )],
         )));
+        // Name-prefixed CAUSE messages: only the leading prefix is stripped.
         assert!(is_immutable_field_rejection(&invalid(
             "a",
             "Job \"a\" is invalid: spec.selector: field is immutable",
-            &[],
-        )));
-        assert!(is_immutable_field_rejection(&invalid(
-            "a",
-            "Job a is invalid: spec.selector: field is immutable",
-            &[],
+            &[("FieldValueInvalid", "a: field is immutable")],
         )));
         assert!(is_immutable_field_rejection(&invalid(
             "e",
             "e: field is immutable",
-            &[],
+            &[(
+                "FieldValueInvalid",
+                "Job e is invalid: spec.selector: field is immutable"
+            )],
         )));
+        // The same messages WITHOUT causes are ambiguous (R5 P1-2).
+        for message in [
+            "Job \"a\" is invalid: spec.selector: field is immutable",
+            "Job a is invalid: spec.selector: field is immutable",
+            "a: field is immutable",
+        ] {
+            assert!(
+                !is_immutable_field_rejection(&invalid("a", message, &[])),
+                "{message}"
+            );
+        }
         // A prefix that does not name the object is kept (and never
         // matches on its own).
         assert!(!is_immutable_field_rejection(&invalid(
             "a",
             "ConfigMap \"b\" is invalid: data: too long",
             &[],
+        )));
+    }
+
+    /// R5 P1-2: a `422` with EMPTY `details.causes` is never an
+    /// immutable-field rejection — in particular a comma-joined message
+    /// mixing an immutable field with an ordinary validation failure (the
+    /// removed substring fallback matched it and deleted the target).
+    #[test]
+    fn empty_causes_422_is_never_immutable_even_when_mixed() {
+        assert!(!is_immutable_field_rejection(&invalid(
+            "job",
+            "spec.selector: field is immutable, spec.replicas: must be nonnegative",
+            &[],
+        )));
+        assert!(!is_immutable_field_rejection(&invalid(
+            "job",
+            "Job \"job\" is invalid: [spec.selector: field is immutable, spec.replicas: must be nonnegative]",
+            &[],
+        )));
+        // No details at all: also ambiguous.
+        let bare = ClientError::from_status(Status {
+            status: "Failure".to_owned(),
+            reason: "Invalid".to_owned(),
+            code: 422,
+            message: "spec.selector: field is immutable".to_owned(),
+            details: None,
+            ..Status::default()
+        });
+        assert!(!is_immutable_field_rejection(&bare));
+        // The structured equivalent (every cause immutable) still counts.
+        assert!(is_immutable_field_rejection(&invalid(
+            "job",
+            "Job \"job\" is invalid: spec.selector: field is immutable",
+            &[("FieldValueInvalid", "field is immutable")],
         )));
     }
 }
