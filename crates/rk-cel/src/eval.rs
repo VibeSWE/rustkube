@@ -976,7 +976,7 @@ impl<'a> Evaluator<'a, '_, '_> {
                 &inner,
                 field,
                 result_ty,
-                !test_only,
+                true,
                 &mut self.scratch.bytes_buf,
                 self.cost,
             )?;
@@ -987,11 +987,16 @@ impl<'a> Evaluator<'a, '_, '_> {
             };
         }
 
+        // The default-empty-map fallback applies to presence tests as well:
+        // the Kubernetes DRA mapper's `Find` reports an absent domain as an
+        // empty map with `found = true`, and cel-go's presence qualifier
+        // (`has(m.key)`) is answered from that same `Find`. Only the `in`
+        // operator (`Contains`) reports actual membership (see `eval_in`).
         let found = select_field_opt(
             &target,
             field,
             result_ty,
-            !test_only,
+            true,
             &mut self.scratch.bytes_buf,
             self.cost,
         )?;

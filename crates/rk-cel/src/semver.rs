@@ -187,15 +187,18 @@ fn strict_numeric(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+/// Dot-separated identifiers of a pre-release or build suffix. A numeric
+/// pre-release identifier must have no leading zero and fit `u64`, as
+/// `blang/semver`'s `NewPRVersion` (`strconv.ParseUint(s, 10, 64)`); build
+/// identifiers are never read as numbers.
 fn valid_identifiers(s: &str, pre_release: bool) -> bool {
     !s.is_empty()
         && s.split('.').all(|id| {
             !id.is_empty()
                 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 && !(pre_release
-                    && id.len() > 1
-                    && id.starts_with('0')
-                    && id.bytes().all(|b| b.is_ascii_digit()))
+                    && id.bytes().all(|b| b.is_ascii_digit())
+                    && ((id.len() > 1 && id.starts_with('0')) || id.parse::<u64>().is_err()))
         })
 }
 
@@ -266,6 +269,14 @@ mod tests {
             assert_eq!(a.precedence(&b), Ordering::Less, "{a} < {b}");
         }
         assert_eq!(SemVer::parse("1.0.0+a"), SemVer::parse("1.0.0+b"));
+        // A numeric pre-release identifier must fit `u64` (`blang/semver`
+        // `NewPRVersion`); alphanumeric and build identifiers are not numbers.
+        assert!(SemVer::parse("1.0.0-18446744073709551615").is_some());
+        assert!(SemVer::parse("1.0.0-18446744073709551616").is_none());
+        assert!(SemVer::parse("1.0.0-rc.99999999999999999999").is_none());
+        assert!(!SemVer::is_valid("v1.0.0-99999999999999999999", true));
+        assert!(SemVer::parse("1.0.0-99999999999999999999a").is_some());
+        assert!(SemVer::parse("1.0.0+99999999999999999999").is_some());
         assert_eq!(
             SemVer::parse_normalized("v01.2").map(|v| v.to_string()),
             Some("1.2.0".to_owned())

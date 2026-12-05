@@ -421,10 +421,14 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
 // ---- resource.k8s.io/v1 (opt-in) -------------------------------------------
 // Upstream `pkg/registry/resource/*`: `deviceclasses`, `resourceclaims`
 // (`/status` carries allocation and `reservedFor`), `resourceclaimtemplates`
-// and `resourceslices`.
+// and `resourceslices`. The `deviceclass` and `resourceslice` strategies
+// maintain `metadata.generation` (1 on create, `+1` per spec change); the
+// claim and template strategies do not. `resourceslices` select on the
+// field labels of `resourceslice.toSelectableFields` (the upstream
+// ResourceSlice controller lists and watches by `spec.driver`).
 def!(DEVICECLASSES, DeviceClasses, "resource.k8s.io", "v1", "deviceclasses",
     "deviceclass", "DeviceClass", "DeviceClassList", ns = false,
-    prefix = "/registry/deviceclasses/", sub = 0, gen = false, ret = false,
+    prefix = "/registry/deviceclasses/", sub = 0, gen = true, ret = false,
     cou = false, uu = true, ttl = 0, short = [], fields = []);
 def!(RESOURCECLAIMS, ResourceClaims, "resource.k8s.io", "v1", "resourceclaims",
     "resourceclaim", "ResourceClaim", "ResourceClaimList", ns = true,
@@ -437,8 +441,9 @@ def!(RESOURCECLAIMTEMPLATES, ResourceClaimTemplates, "resource.k8s.io", "v1",
     cou = false, uu = true, ttl = 0, short = [], fields = []);
 def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
     "resourceslice", "ResourceSlice", "ResourceSliceList", ns = false,
-    prefix = "/registry/resourceslices/", sub = 0, gen = false, ret = false,
-    cou = false, uu = true, ttl = 0, short = [], fields = []);
+    prefix = "/registry/resourceslices/", sub = 0, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
 
 /// Every registered resource in discovery order.
 pub static ALL: [&ResourceDef; 35] = [

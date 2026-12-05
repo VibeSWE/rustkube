@@ -252,7 +252,9 @@ impl ObjectSchema {
 
     /// When enabled, looking up an absent key on this object returns an empty
     /// map `{}` (Kubernetes DRA domain-map semantics for `device.attributes`
-    /// and `device.capacity`).
+    /// and `device.capacity`). As upstream, this applies to field selection,
+    /// indexing, optional selection and the `has(m.key)` presence test (which
+    /// is therefore always `true`); `key in m` still tests real membership.
     #[must_use]
     pub fn with_default_empty_map(mut self, enabled: bool) -> Self {
         if enabled {

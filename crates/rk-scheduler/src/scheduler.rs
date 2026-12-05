@@ -80,9 +80,8 @@ use crate::dra::{
 use crate::objects::{
     CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject, NamespaceObject,
     NodeObject, PdbObject, PodObject, PriorityClassObject, PvObject, PvcObject, ReplicaSetObject,
-    ReplicationControllerObject, ResourceClaimObject, ResourceClaimTemplateObject,
-    ResourceSliceObject, ServiceObject, StatefulSetObject, StorageClassObject,
-    VolumeAttachmentObject,
+    ReplicationControllerObject, ResourceClaimObject, ResourceSliceObject, ServiceObject,
+    StatefulSetObject, StorageClassObject, VolumeAttachmentObject,
 };
 use crate::queue::{BackoffPolicy, Clock, ClusterEvent, SchedulingQueue, TokioClock};
 use crate::report::{
@@ -3051,11 +3050,16 @@ async fn recv_preemption(subs: &mut Option<Box<PreemptionSubs>>) -> Option<Preem
 }
 
 /// DRA `resource.k8s.io/v1` informers.
+///
+/// As upstream's scheduler, there is none for `ResourceClaimTemplate`:
+/// scheduling only reads the claims generated from templates, and the
+/// bootstrap `system:kube-scheduler` role grants nothing on
+/// `resourceclaimtemplates`, so a mandatory template informer would keep the
+/// scheduler from starting under RBAC.
 struct DraInformers {
     classes: SharedIndexInformer<DeviceClassObject>,
     slices: SharedIndexInformer<ResourceSliceObject>,
     claims: SharedIndexInformer<ResourceClaimObject>,
-    templates: SharedIndexInformer<ResourceClaimTemplateObject>,
 }
 
 /// DRA informer subscriptions.
@@ -3063,7 +3067,6 @@ struct DraSubs {
     classes: EventSubscription<DeviceClassObject>,
     slices: EventSubscription<ResourceSliceObject>,
     claims: EventSubscription<ResourceClaimObject>,
-    templates: EventSubscription<ResourceClaimTemplateObject>,
 }
 
 impl DraInformers {
@@ -3075,13 +3078,11 @@ impl DraInformers {
             classes: factory.informer::<DeviceClassObject>()?,
             slices: factory.informer::<ResourceSliceObject>()?,
             claims: factory.informer::<ResourceClaimObject>()?,
-            templates: factory.informer::<ResourceClaimTemplateObject>()?,
         };
         let subs = DraSubs {
             classes: i.classes.subscribe(sub)?,
             slices: i.slices.subscribe(sub)?,
             claims: i.claims.subscribe(sub)?,
-            templates: i.templates.subscribe(sub)?,
         };
         Ok((i, subs))
     }
@@ -3116,12 +3117,6 @@ impl DraInformers {
         );
         seed_kind(
             core,
-            DraKind::ResourceClaimTemplate,
-            &self.templates.lister(),
-            DraEvent::ResourceClaimTemplate,
-        );
-        seed_kind(
-            core,
             DraKind::ResourceClaim,
             &self.claims.lister(),
             DraEvent::ResourceClaim,
@@ -3135,7 +3130,6 @@ impl DraSubs {
             Some(e) = self.classes.recv() => Some(DraEvent::DeviceClass(e)),
             Some(e) = self.slices.recv() => Some(DraEvent::ResourceSlice(e)),
             Some(e) = self.claims.recv() => Some(DraEvent::ResourceClaim(e)),
-            Some(e) = self.templates.recv() => Some(DraEvent::ResourceClaimTemplate(e)),
             else => None,
         }
     }

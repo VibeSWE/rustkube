@@ -73,6 +73,9 @@
 //!   aggregation layer in front of real mTLS mock extension servers
 //!   (`sample-apiserver` + KEDA external metrics): front-proxy identity,
 //!   availability reasons, streaming proxying, merged discovery / OpenAPI.
+//! * [`dra_r4`] — regression tests for the `rk-scheduler-preemption-dra` R4
+//!   review findings on `resource.k8s.io/v1` (create / update / `/status`
+//!   validation, generation tracking, `ResourceSlice` field selectors).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -101,6 +104,7 @@ mod crd_r4;
 mod crd_r5;
 mod crd_r6;
 mod discovery_openapi;
+mod dra_r4;
 mod http;
 mod loopback;
 mod node_proxy;
