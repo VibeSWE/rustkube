@@ -604,8 +604,8 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // P1-5: the most compact layout a released rt wrote for this record
     // (see `dec_container_snapshot_tail`), so compacting a recovered record
     // never grows it past what it was on disk.
-    if c.spec.stdin || c.spec.stdin_once {
-        // v2 tail: `log_incomplete`, then tagged stdin flags + mounts.
+    if api::needs_spec_tail_v2(&c.spec) {
+        // v2 tail: `log_incomplete`, then tagged stdio flags + mounts.
         w.bool(c.log_incomplete);
         api::enc_spec_tail_v2(w, &c.spec);
     } else if api::is_legacy_mount_table(&c.spec.mounts) {
@@ -768,8 +768,7 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
         } else {
             api::SpecTail {
                 mounts: api::dec_mounts(&mut r)?,
-                stdin: false,
-                stdin_once: false,
+                ..api::SpecTail::default()
             }
         };
         r.finish()?;
@@ -785,8 +784,7 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
             flag,
             api::SpecTail {
                 mounts,
-                stdin: false,
-                stdin_once: false,
+                ..api::SpecTail::default()
             },
         ))
     };
@@ -839,6 +837,7 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.mounts = tail.mounts;
             spec.stdin = tail.stdin;
             spec.stdin_once = tail.stdin_once;
+            spec.tty = tail.tty;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -2441,6 +2440,42 @@ mod tests {
         assert!(got.stdin);
         assert!(got.stdin_once);
         assert_eq!(*got, sp);
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R3 P1-5: `tty` (alone, or with `stdin`) survives replay and compaction
+    /// through the v2 spec tail, so a recovered tty container is re-adopted
+    /// as one.
+    #[test]
+    fn tty_flag_survives_replay_and_compaction() {
+        let dir = tmpdir("tty-compact");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let mut only_tty = cspec("c-tty");
+        only_tty.tty = true;
+        let mut tty_in = cspec("c-tty-in");
+        tty_in.tty = true;
+        tty_in.stdin = true;
+        for sp in [&only_tty, &tty_in] {
+            j.append(EventKind::ContainerCreated(Box::new(sp.clone())), 1)
+                .unwrap();
+        }
+        drop(j);
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(
+            j.state().containers.get(&cid("c-tty")).unwrap().spec,
+            only_tty
+        );
+        j.compact().unwrap();
+        drop(j);
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let got = &j.state().containers.get(&cid("c-tty")).unwrap().spec;
+        assert!(got.tty && !got.stdin && !got.stdin_once);
+        assert_eq!(*got, only_tty);
+        assert_eq!(
+            j.state().containers.get(&cid("c-tty-in")).unwrap().spec,
+            tty_in
+        );
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
     }

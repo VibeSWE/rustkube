@@ -373,6 +373,23 @@ pub enum ProcessStdio {
         /// Read end of the process' stderr.
         stderr: Option<OwnedFd>,
     },
+    /// Attach to an already-running `tty: true` container (R3 P1-5).
+    ///
+    /// The runtime owns the terminal and keeps reading the master itself (it
+    /// writes the container log), so output arrives on a dedicated fan-out
+    /// pipe, never from the master. The master is only *written* (stdin) and
+    /// resized (`TIOCSWINSZ`). Closing the session's stdin never sends `VEOF`:
+    /// the terminal belongs to the container, not to this attach (upstream CRI
+    /// leaves a TTY container's stdin open on detach).
+    AttachTty {
+        /// Read end of this attach's copy of the terminal output.
+        output: OwnedFd,
+        /// The PTY master, used only for `TIOCSWINSZ`.
+        master: OwnedFd,
+        /// The PTY master again for input; `None` when the container was not
+        /// started with `stdin: true` (input is then discarded).
+        stdin: Option<OwnedFd>,
+    },
 }
 
 /// A running exec / attach target.

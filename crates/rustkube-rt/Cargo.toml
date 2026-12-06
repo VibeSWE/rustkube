@@ -26,6 +26,8 @@ rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdi
 
 [dev-dependencies]
 proptest.workspace = true
+# Tests only: `TIOCSWINSZ` on a tty container's master (lifecycle suite).
+rustix = { workspace = true, features = ["termios"] }
 
 # Lints mirror `[workspace.lints]` verbatim (Cargo cannot partially override
 # `workspace = true`).

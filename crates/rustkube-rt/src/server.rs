@@ -190,6 +190,25 @@ impl Conn {
         before.saturating_sub(self.pending_exec_acks.len())
     }
 
+    /// R3 P1-2: `SIGKILL`s every exec this connection still owns — sent
+    /// `ExecOwned` replies awaiting `ExecAck` **and** exec replies still
+    /// queued behind a full socket — and returns how many. Called right
+    /// before `Reexec` replaces the process image: `execve` closes the
+    /// `O_CLOEXEC` pidfds without running any [`ExecGuard`] `Drop`, and the
+    /// connections (hence any later `ExecAck`) die with the old image, so an
+    /// unacknowledged exec would otherwise be orphaned.
+    pub fn abort_exec_handoffs(&mut self) -> usize {
+        let mut killed = self.pending_exec_acks.len();
+        self.pending_exec_acks.clear(); // each dropped guard SIGKILLs its process
+        for o in &mut self.out {
+            if let Some(handoff) = o.handoff.take() {
+                killed += 1;
+                drop(handoff); // armed guard ⇒ SIGKILL
+            }
+        }
+        killed
+    }
+
     /// Queues an already-encoded frame and tries to flush.
     pub fn push_raw(&mut self, bytes: Box<[u8]>, fds: Vec<OwnedFd>) -> Flow {
         self.push_raw_with_handoff(bytes, fds, None)
@@ -346,6 +365,15 @@ impl Conns {
             .iter_mut()
             .flatten()
             .map(|c| c.expire_exec_acks(now))
+            .sum()
+    }
+
+    /// [`Conn::abort_exec_handoffs`] across every connection (pre-`Reexec`).
+    pub fn abort_exec_handoffs(&mut self) -> usize {
+        self.slots
+            .iter_mut()
+            .flatten()
+            .map(Conn::abort_exec_handoffs)
             .sum()
     }
 }
@@ -585,5 +613,94 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// R3 P1-2: right before `Reexec`, every exec still owned by a connection
+    /// — a sent `ExecOwned` reply awaiting `ExecAck`, and an exec reply still
+    /// queued behind a full socket — is `SIGKILL`ed (never orphaned by
+    /// `execve` closing the pidfds without `Drop`); an acknowledged exec
+    /// belongs to its client and survives.
+    #[test]
+    fn abort_exec_handoffs_kills_every_unacknowledged_exec_before_reexec() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let exec_frame = |req_id: u32, child: &std::process::Child| Frame::Response {
+            req_id,
+            resp: Response::Exec {
+                pid: i32::try_from(child.id()).unwrap(),
+                tty: false,
+            },
+        };
+        let mut scratch = Vec::new();
+        let mut conns = Conns::default();
+        let mut peers = Vec::new();
+
+        // 1. Reply sent, `ExecAck` still outstanding.
+        let (mut unacked, pidfd) = spawn_sleeper();
+        let (a, b) = pair();
+        peers.push(b);
+        let mut c = Conn::new(a, (0, 1));
+        let flow = c.send_exec(
+            &exec_frame(1, &unacked),
+            vec![pidfd.try_clone().unwrap()],
+            ExecHandoff::UntilAck {
+                req_id: 1,
+                guard: ExecGuard::new(pidfd),
+                timeout: EXEC_ACK_TIMEOUT,
+            },
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Drained);
+        assert!(c.next_exec_ack_deadline().is_some());
+        conns.insert(c).unwrap();
+
+        // 2. Reply still queued behind a full socket buffer (never sent).
+        let (mut queued, pidfd) = spawn_sleeper();
+        let (a, b) = pair();
+        peers.push(b);
+        let mut c = Conn::new(a, (0, 1));
+        let big: Box<[u8]> = vec![0u8; 64 * 1024].into();
+        while c.push_raw(big.clone(), Vec::new()) != Flow::Blocked {}
+        let flow = c.send_exec(
+            &exec_frame(2, &queued),
+            vec![pidfd.try_clone().unwrap()],
+            ExecHandoff::UntilAck {
+                req_id: 2,
+                guard: ExecGuard::new(pidfd),
+                timeout: EXEC_ACK_TIMEOUT,
+            },
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Blocked);
+        conns.insert(c).unwrap();
+
+        // 3. Acknowledged: the client owns it now.
+        let (mut acked, pidfd) = spawn_sleeper();
+        let (a, b) = pair();
+        peers.push(b);
+        let mut c = Conn::new(a, (0, 1));
+        let flow = c.send_exec(
+            &exec_frame(3, &acked),
+            vec![pidfd.try_clone().unwrap()],
+            ExecHandoff::UntilAck {
+                req_id: 3,
+                guard: ExecGuard::new(pidfd),
+                timeout: EXEC_ACK_TIMEOUT,
+            },
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Drained);
+        assert!(c.ack_exec(3));
+        conns.insert(c).unwrap();
+
+        assert_eq!(conns.abort_exec_handoffs(), 2);
+        assert_eq!(unacked.wait().unwrap().signal(), Some(9));
+        assert_eq!(queued.wait().unwrap().signal(), Some(9));
+        assert!(conns.next_exec_ack_deadline().is_none());
+        assert_eq!(conns.abort_exec_handoffs(), 0, "idempotent");
+        assert!(acked.try_wait().unwrap().is_none(), "acked exec survives");
+        let _ = acked.kill();
+        let _ = acked.wait();
+        drop(peers);
     }
 }

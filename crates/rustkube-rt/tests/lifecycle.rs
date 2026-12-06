@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use common::{Opts, Stack, wait_exit, wait_until};
 use rustkube_rt::api::{
-    ContainerSpec, ContainerState, EventKind, ExitReason, Frame, MAX_FRAME, Request, Response,
+    ContainerSpec, ContainerState, ErrorCode, EventKind, ExitReason, Frame, MAX_FRAME, Request,
+    Response,
 };
 use rustkube_rt::client::Client;
 use rustkube_rt::crilog::parse_cri_line;
@@ -757,6 +758,405 @@ fn attach_upgrade_compatibility_both_orders() {
     println!("RK lifecycle attach_upgrade_compatibility_both_orders ok");
 }
 
+/// Requests a [`fake_rt`] saw, in order (their `Debug` form).
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A scripted rt on its own socket for client-side contracts. Each decoded
+/// request is recorded, then `answer` returns `Some((resp, fds))` to reply or
+/// `None` to drop the connection right there (an old rt rejecting an unknown
+/// op, or a transport failure after the request was sent). Connections are
+/// served one at a time; the thread exits once no client connects for 3 s.
+fn fake_rt(
+    sock: &std::path::Path,
+    mut answer: impl FnMut(&Request) -> Option<(Response, Vec<std::os::fd::OwnedFd>)> + Send + 'static,
+) -> Seen {
+    let listener = transport::listen(sock).unwrap();
+    let seen = Seen::default();
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        loop {
+            let mut p = [rustix::event::PollFd::new(
+                &listener,
+                rustix::event::PollFlags::IN,
+            )];
+            let idle = rustix::event::Timespec {
+                tv_sec: 3,
+                tv_nsec: 0,
+            };
+            if rustix::event::poll(&mut p, Some(&idle)).unwrap_or(0) == 0 {
+                return;
+            }
+            let Ok(conn) = rustix::net::accept(&listener) else {
+                continue;
+            };
+            let (mut rbuf, mut wbuf) = (Vec::new(), Vec::new());
+            while let Ok(Some((n, _))) = transport::recv_frame(&conn, &mut rbuf) {
+                let Ok(Frame::Request { req_id, req }) =
+                    rustkube_rt::api::decode_frame(rbuf.get(..n).unwrap())
+                else {
+                    break;
+                };
+                log.lock().unwrap().push(format!("{req:?}"));
+                let Some((resp, fds)) = answer(&req) else {
+                    break;
+                };
+                assert!(rustkube_rt::api::encode_frame(
+                    &mut wbuf,
+                    &Frame::Response { req_id, resp }
+                ));
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                if transport::send_frame(&conn, &wbuf, &borrowed).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    seen
+}
+
+/// Spawns `sh -c script` with piped stdio and answers it the way rt answers
+/// an exec: `Response::Exec` + `[pidfd, stdin_w, stdout_r, stderr_r]`.
+fn fake_exec(script: &str) -> (std::process::Child, Response, Vec<std::os::fd::OwnedFd>) {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    let fds = vec![
+        common::pidfd(pid),
+        child.stdin.take().unwrap().into(),
+        child.stdout.take().unwrap().into(),
+        child.stderr.take().unwrap().into(),
+    ];
+    (child, Response::Exec { pid, tty: false }, fds)
+}
+
+fn count(seen: &Seen, prefix: &str) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.starts_with(prefix))
+        .count()
+}
+
+/// R3 P1-1 / P1-3 / legacy-attach note, against scripted peers:
+/// * EOF right after `ExecOwned` is sent is an "outcome unknown" error and the
+///   command is never sent again (no legacy `Exec` resend).
+/// * An rt predating `ExecOwned` (drops the side-effect-free probe) gets
+///   exactly one legacy `Exec` and never an `ExecOwned`.
+/// * An `ExecAck` refused with `NotFound` is an error and the client kills
+///   the process through its pidfd.
+/// * A legacy `Attach` answered with `[stdout_r, stderr_r]` keeps stderr.
+fn client_exec_and_attach_contracts() {
+    let dir = common::private_tempdir("client-contracts");
+    let id = ContainerId::new("c1").unwrap();
+    let argv = || vec!["/bin/true".to_owned()];
+    let not_found = |what: &str| Response::Error {
+        code: ErrorCode::NotFound,
+        message: what.to_owned(),
+    };
+
+    // 1. EOF after ExecOwned: one execution request, never resent.
+    let sock = dir.join("eof.sock");
+    let seen = fake_rt(&sock, move |req| match req {
+        Request::ExecAck { exec_req_id: 0 } => Some((not_found("probe"), Vec::new())),
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    let e = c.exec(id, argv(), false).unwrap_err();
+    assert!(e.to_string().contains("outcome unknown"), "{e}");
+    assert_eq!(count(&seen, "ExecOwned"), 1, "{:?}", seen.lock().unwrap());
+    assert_eq!(count(&seen, "Exec {"), 0, "{:?}", seen.lock().unwrap());
+    drop(c);
+
+    // 2. An rt predating ExecOwned: the probe is dropped (twice: a restart
+    // mid-probe must not downgrade), then exactly one legacy Exec runs.
+    let sock = dir.join("old.sock");
+    let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kids = std::sync::Arc::clone(&children);
+    let seen = fake_rt(&sock, move |req| match req {
+        Request::Exec { .. } => {
+            let (child, resp, fds) = fake_exec("exit 0");
+            kids.lock().unwrap().push(child);
+            Some((resp, fds))
+        }
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    let session = c.exec(id, argv(), false).unwrap();
+    assert!(session.pid > 0);
+    assert_eq!(count(&seen, "ExecAck"), 2, "{:?}", seen.lock().unwrap());
+    assert_eq!(count(&seen, "ExecOwned"), 0, "{:?}", seen.lock().unwrap());
+    assert_eq!(count(&seen, "Exec {"), 1, "{:?}", seen.lock().unwrap());
+    for mut child in children.lock().unwrap().drain(..) {
+        child.wait().unwrap();
+    }
+    drop(c);
+
+    // 3. ExecAck refused (deadline passed): an error, and the client kills
+    // the process it was handed.
+    let sock = dir.join("late-ack.sock");
+    let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kids = std::sync::Arc::clone(&children);
+    let seen = fake_rt(&sock, move |req| match req {
+        Request::ExecAck { .. } => Some((not_found("not awaiting an ack"), Vec::new())),
+        Request::ExecOwned { .. } => {
+            let (child, resp, fds) = fake_exec("exec sleep 60");
+            kids.lock().unwrap().push(child);
+            Some((resp, fds))
+        }
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    let e = c.exec(id, argv(), false).unwrap_err();
+    assert!(e.to_string().contains("not acknowledged"), "{e}");
+    assert_eq!(count(&seen, "ExecOwned"), 1, "{:?}", seen.lock().unwrap());
+    let mut child = children.lock().unwrap().pop().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9),
+        "a refused ack must kill the exec'd process: {status:?}"
+    );
+    drop(c);
+
+    // 4. Legacy Attach answered with two fds keeps stderr separate.
+    let sock = dir.join("attach2.sock");
+    let _seen = fake_rt(&sock, |req| match req {
+        Request::Attach(_) => {
+            let (out_r, out_w) = rustix::pipe::pipe().unwrap();
+            let (err_r, err_w) = rustix::pipe::pipe().unwrap();
+            rustix::io::write(&out_w, b"r1-out\n").unwrap();
+            rustix::io::write(&err_w, b"r1-err\n").unwrap();
+            Some((Response::Ok, vec![out_r, err_r]))
+        }
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    let streams = c.attach_streams(id, false).unwrap();
+    let mut buf = [0_u8; 64];
+    let n = rustix::io::read(&streams.stdout, &mut buf).unwrap();
+    assert_eq!(buf.get(..n).unwrap(), b"r1-out\n");
+    let stderr = streams
+        .stderr
+        .expect("a 2-fd legacy Attach answer keeps stderr");
+    let n = rustix::io::read(&stderr, &mut buf).unwrap();
+    assert_eq!(buf.get(..n).unwrap(), b"r1-err\n");
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+    println!("RK lifecycle client_exec_and_attach_contracts ok");
+}
+
+/// R3 P1-2: `Reexec` kills every exec whose handoff was never acknowledged
+/// (`execve` would otherwise close its kill-on-drop pidfd without a kill).
+fn reexec_kills_unacknowledged_exec() {
+    let mut s = stack("reexec-exec", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p1", "p1");
+    let ctr = s.run_sh(&mut c, &pod, "host", "exec sleep 60", |_| {});
+
+    let pidfile = s.dir.join("exec.pid");
+    let sock = transport::connect(&s.socket()).unwrap();
+    let mut frame = Vec::new();
+    let req = Frame::Request {
+        req_id: 91,
+        req: Request::ExecOwned {
+            id: ctr,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo $$ > {}; exec sleep 60", pidfile.display()),
+            ],
+            tty: false,
+        },
+    };
+    assert!(rustkube_rt::api::encode_frame(&mut frame, &req));
+    transport::send_frame(&sock, &frame, &[]).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .is_some()
+        }),
+        "exec process never wrote its pidfile"
+    );
+    let exec_pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc_dir = std::path::PathBuf::from(format!("/proc/{exec_pid}"));
+    assert!(proc_dir.exists());
+
+    // The connection stays open and never acks; rt is upgraded under it.
+    let mark = s.lines.mark();
+    c.reexec().unwrap();
+    s.lines
+        .wait_from(mark, "reexec line", Duration::from_secs(10), |l| {
+            l.starts_with("RK rt reexec") && common::field(l, "aborted_unacked_execs") == Some("1")
+        });
+    assert!(
+        wait_until(Duration::from_secs(3), || !proc_dir.exists()),
+        "unacknowledged exec {exec_pid} survived Reexec"
+    );
+    let ready = s
+        .lines
+        .wait_from(mark, "re-exec'd rt ready", Duration::from_secs(20), |l| {
+            l.starts_with("RK rt ready")
+        });
+    s.track(common::field(&ready, "pid").unwrap().parse().unwrap());
+    drop(sock);
+    let mut c = s.client();
+    c.stop_container(ctr, 0).unwrap();
+    println!("RK lifecycle reexec_kills_unacknowledged_exec ok pid={exec_pid}");
+}
+
+/// R3 P1-4: the anchor parks the container's stdin writer, so a `stdin:
+/// true, stdinOnce: false` container keeps its stdin across an rt crash and a
+/// later attach still delivers input; `stdinOnce` closes the parked writer
+/// too (the container sees EOF), and that close survives a restart.
+fn stdin_survives_rt_restart() {
+    let mut s = stack("stdin-restart", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p1", "p1");
+    let multi = s.run_sh(
+        &mut c,
+        &pod,
+        "multi",
+        "while IFS= read -r line; do echo got:$line; done; echo closed",
+        |sp| sp.stdin = true,
+    );
+    let once_after = s.run_sh(
+        &mut c,
+        &pod,
+        "onceafter",
+        "cat; echo eof-after; exec sleep 60",
+        |sp| {
+            sp.stdin = true;
+            sp.stdin_once = true;
+        },
+    );
+    let once_before = s.run_sh(
+        &mut c,
+        &pod,
+        "oncebefore",
+        "cat; echo eof-before; exec sleep 60",
+        |sp| {
+            sp.stdin = true;
+            sp.stdin_once = true;
+        },
+    );
+    let write = |fd: std::os::fd::OwnedFd, bytes: &[u8]| {
+        std::fs::File::from(fd).write_all(bytes).unwrap();
+    };
+
+    let at = c.attach_streams(multi, true).unwrap();
+    write(
+        at.stdin.expect("stdin: true attach gets stdin"),
+        b"before\n",
+    );
+    Stack::wait_log(&mut c, multi, "got:before");
+    // stdinOnce consumed before the crash: the container must see EOF even
+    // though the anchor parked a copy of the writer.
+    let at = c.attach_streams(once_before, true).unwrap();
+    write(at.stdin.expect("first stdinOnce attach gets stdin"), b"x\n");
+    Stack::wait_log(&mut c, once_before, "eof-before");
+
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+
+    let at = c.attach_streams(multi, true).unwrap();
+    write(
+        at.stdin
+            .expect("stdin survives an rt restart (anchor-parked writer)"),
+        b"after\n",
+    );
+    Stack::wait_log(&mut c, multi, "got:after");
+    assert_eq!(
+        c.container_status(multi).unwrap().state,
+        ContainerState::Running
+    );
+    let at = c.attach_streams(once_after, true).unwrap();
+    write(
+        at.stdin
+            .expect("an unconsumed stdinOnce stdin survives an rt restart"),
+        b"y\n",
+    );
+    Stack::wait_log(&mut c, once_after, "eof-after");
+    let at = c.attach_streams(once_before, true).unwrap();
+    assert!(
+        at.stdin.is_none(),
+        "a stdinOnce stdin closed before the restart is never handed out again"
+    );
+    for id in [multi, once_after, once_before] {
+        c.stop_container(id, 0).unwrap();
+    }
+    println!("RK lifecycle stdin_survives_rt_restart ok");
+}
+
+/// R3 P1-5: a `tty: true, stdin: true` container runs on a real terminal;
+/// attach hands out the master (input + resize) and the output fan-out, the
+/// terminal echoes, `TIOCSWINSZ` reaches the container, stderr is empty, and
+/// the CRI log records the terminal output.
+fn tty_container_attach_echo_and_resize() {
+    let mut s = stack("tty-attach", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p1", "p1");
+    let tty = s.run_sh(
+        &mut c,
+        &pod,
+        "tty",
+        "[ -t 0 ] && [ -t 1 ] && echo is-a-tty; \
+         while IFS= read -r l; do echo \"got:$l size:$(stty size)\"; done",
+        |sp| {
+            sp.tty = true;
+            sp.stdin = true;
+        },
+    );
+    Stack::wait_log(&mut c, tty, "is-a-tty");
+    let at = c.attach_streams(tty, true).unwrap();
+    let master = at
+        .tty_master
+        .expect("a tty container's attach has the master");
+    let stdin = at.stdin.expect("tty + stdin: true attach gets input");
+    let mut buf = [0_u8; 256];
+    let stderr = at.stderr.expect("tty attach answers a (dead) stderr pipe");
+    assert_eq!(
+        rustix::io::read(&stderr, &mut buf).unwrap(),
+        0,
+        "a terminal has no separate stderr"
+    );
+    let size = rustix::termios::Winsize {
+        ws_row: 37,
+        ws_col: 101,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(&master, size).unwrap();
+    std::fs::File::from(stdin).write_all(b"hello\n").unwrap();
+    let mut out = std::fs::File::from(at.stdout);
+    let mut got = String::new();
+    while !got.contains("got:hello size:37 101") {
+        let n = out.read(&mut buf).unwrap();
+        assert!(n > 0, "tty output closed early: {got:?}");
+        got.push_str(&String::from_utf8_lossy(buf.get(..n).unwrap()));
+    }
+    let echo = got.find("hello").unwrap();
+    assert!(
+        echo < got.find("got:hello").unwrap(),
+        "the terminal echoes input before the program answers: {got:?}"
+    );
+    Stack::wait_log(&mut c, tty, "got:hello size:37 101");
+    drop(master);
+    c.stop_container(tty, 0).unwrap();
+    println!("RK lifecycle tty_container_attach_echo_and_resize ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -789,6 +1189,19 @@ fn main() -> ExitCode {
         (
             "attach_upgrade_compatibility_both_orders",
             attach_upgrade_compatibility_both_orders,
+        ),
+        (
+            "client_exec_and_attach_contracts",
+            client_exec_and_attach_contracts,
+        ),
+        (
+            "reexec_kills_unacknowledged_exec",
+            reexec_kills_unacknowledged_exec,
+        ),
+        ("stdin_survives_rt_restart", stdin_survives_rt_restart),
+        (
+            "tty_container_attach_echo_and_resize",
+            tty_container_attach_echo_and_resize,
         ),
     ])
 }

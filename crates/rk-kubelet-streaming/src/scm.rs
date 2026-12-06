@@ -944,6 +944,15 @@ fn serve_helper_conn(conn: &OwnedFd, handler: &dyn HelperHandler) {
             }
             send_started(conn, StartedKind::Pipes(mask), &fds)
         }
+        // The helper wire protocol has no TTY-attach shape; a handler that hands
+        // one back is refused rather than silently downgraded to pipes.
+        ProcessStdio::AttachTty { .. } => {
+            reply_error(
+                conn,
+                &BackendError::internal("runtime helper cannot relay a TTY attach"),
+            );
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
     };
     // Close the helper's copies so EOF / SIGPIPE propagate between kubelet and process.
     drop(stdio);

@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use crate::wire::ContainerId;
 
-/// One parked container: the 3 unrecoverable fd classes plus reaped status.
+/// One parked container: the 3 unrecoverable fd classes (plus the optional
+/// stdin writer) and reaped status.
 #[derive(Debug)]
 pub struct Slot {
     /// Container id.
@@ -15,6 +16,11 @@ pub struct Slot {
     pub pid: i32,
     /// `[pidfd, stdout_r, stderr_r]`.
     pub fds: [OwnedFd; 3],
+    /// Write end of the container's stdin pipe (`stdin: true` containers whose
+    /// stdin is still open): parked so an rt restart can re-adopt it instead of
+    /// delivering EOF to the payload. Closed by [`crate::Op::CloseStdin`]
+    /// (`stdinOnce` consumed it) and replayed as the 4th `Entry` fd.
+    pub stdin: Option<OwnedFd>,
     /// Raw wait status once the anchor reaped it.
     pub status: Option<i32>,
     /// pidfd currently registered in epoll.
@@ -262,6 +268,7 @@ mod tests {
             id: ContainerId::new(id).unwrap(),
             pid,
             fds: [p(), p(), p()],
+            stdin: None,
             status: None,
             polled: false,
             log_error: false,

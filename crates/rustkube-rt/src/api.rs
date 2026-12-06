@@ -198,6 +198,11 @@ pub struct ContainerSpec {
     pub stdin: bool,
     /// Close container stdin after the first attach session disconnects (effective with `stdin`).
     pub stdin_once: bool,
+    /// Run the payload on a pseudo-terminal: its stdin/stdout/stderr are the
+    /// pty slave, its controlling terminal is set, rt reads (and logs) the
+    /// master as `stdout`, and attach hands out a master dup for input and
+    /// `TIOCSWINSZ` resize (upstream `tty: true`).
+    pub tty: bool,
 }
 
 /// Container lifecycle state.
@@ -457,7 +462,11 @@ pub enum Request {
     },
     /// Client acknowledgement that it received the fds for an earlier
     /// [`Request::ExecOwned`] (`exec_req_id`) and took over kill ownership;
-    /// answered with `Response::Ok`.
+    /// answered with `Response::Ok`, or `Error{NotFound}` when no such
+    /// exec is still awaiting its ack (unknown token, or the ack deadline
+    /// already passed and rt killed the process) — never a false `Ok` for
+    /// a process rt already killed. `exec_req_id: 0` (never a request id)
+    /// is the client's side-effect-free capability probe.
     ExecAck {
         /// Request id of the acknowledged [`Request::ExecOwned`].
         exec_req_id: u32,
@@ -541,9 +550,18 @@ pub enum Response {
     },
     /// Split-stream [`Request::AttachStreams`] answer: carries
     /// `SCM_RIGHTS[stdout_r, stderr_r]` (plus `stdin_w` as FD 2 iff `has_stdin`).
+    /// For a `tty: true` container FD 2 is always a dup of the pty master
+    /// (resize via `TIOCSWINSZ`; input only when `has_stdin`), and `stderr_r`
+    /// is at EOF (the payload's stderr is the terminal).
+    ///
+    /// Wire: one flags byte (`bit0` = `has_stdin`, `bit1` = `tty`), so the
+    /// non-tty answers stay byte-identical to the original `bool`.
     Attach {
-        /// Whether FD 2 is the container's stdin pipe write end.
+        /// Whether the client may write the container's stdin (FD 2: the
+        /// stdin pipe write end, or for `tty` the pty master).
         has_stdin: bool,
+        /// The container runs on a pty; FD 2 is its master.
+        tty: bool,
     },
 }
 
@@ -627,10 +645,10 @@ fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
 
 /// Encodes a container spec (also used by the journal): the base fields,
 /// then the trailing extension in its most compact released layout
-/// ([`enc_mounts_tail`] when `!stdin && !stdin_once`, else [`enc_spec_tail_v2`]).
+/// ([`enc_mounts_tail`] unless [`needs_spec_tail_v2`], else [`enc_spec_tail_v2`]).
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    if s.stdin || s.stdin_once {
+    if needs_spec_tail_v2(s) {
         enc_spec_tail_v2(w, s);
     } else {
         enc_mounts_tail(w, &s.mounts);
@@ -690,7 +708,16 @@ pub const SPEC_TAIL_WIRE_V2: u8 = 2;
 const SPEC_FLAG_STDIN: u8 = 1 << 0;
 /// [`SPEC_TAIL_WIRE_V2`] flag bit: container has `stdinOnce: true`.
 const SPEC_FLAG_STDIN_ONCE: u8 = 1 << 1;
-const SPEC_FLAG_MASK: u8 = SPEC_FLAG_STDIN | SPEC_FLAG_STDIN_ONCE;
+/// [`SPEC_TAIL_WIRE_V2`] flag bit: container has `tty: true`.
+const SPEC_FLAG_TTY: u8 = 1 << 2;
+const SPEC_FLAG_MASK: u8 = SPEC_FLAG_STDIN | SPEC_FLAG_STDIN_ONCE | SPEC_FLAG_TTY;
+
+/// Whether `s` needs the [`SPEC_TAIL_WIRE_V2`] tail (any stdio flag set);
+/// otherwise the most compact released mount-table layout is kept.
+#[must_use]
+pub fn needs_spec_tail_v2(s: &ContainerSpec) -> bool {
+    s.stdin || s.stdin_once || s.tty
+}
 
 /// Decoded container-spec tail fields (mounts + optional stdin flags).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -701,6 +728,8 @@ pub struct SpecTail {
     pub stdin: bool,
     /// Container `stdinOnce`.
     pub stdin_once: bool,
+    /// Container `tty`.
+    pub tty: bool,
 }
 
 /// Container spec fields up to `log_path` (the pre-mount wire format, still
@@ -747,6 +776,9 @@ pub fn enc_spec_tail_v2(w: &mut Writer<'_>, s: &ContainerSpec) {
     }
     if s.stdin_once {
         flags |= SPEC_FLAG_STDIN_ONCE;
+    }
+    if s.tty {
+        flags |= SPEC_FLAG_TTY;
     }
     w.u8(SPEC_TAIL_WIRE_V2);
     w.u8(flags);
@@ -994,9 +1026,9 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
             w.u8(11);
             w.u64(*head_seq);
         }
-        Response::Attach { has_stdin } => {
+        Response::Attach { has_stdin, tty } => {
             w.u8(12);
-            w.bool(*has_stdin);
+            w.u8(u8::from(*has_stdin) | (u8::from(*tty) << 1));
         }
     }
 }
@@ -1086,6 +1118,7 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.mounts = tail.mounts;
     spec.stdin = tail.stdin;
     spec.stdin_once = tail.stdin_once;
+    spec.tty = tail.tty;
     Ok(spec)
 }
 
@@ -1105,14 +1138,12 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
         Err(v2_err) => match dec_exact(tail, dec_mounts) {
             Ok(mounts) => Ok(SpecTail {
                 mounts,
-                stdin: false,
-                stdin_once: false,
+                ..SpecTail::default()
             }),
             Err(v1_err) => dec_exact(tail, dec_mounts_legacy)
                 .map(|mounts| SpecTail {
                     mounts,
-                    stdin: false,
-                    stdin_once: false,
+                    ..SpecTail::default()
                 })
                 .map_err(|_| {
                     if tail.first() == Some(&SPEC_TAIL_WIRE_V2) {
@@ -1125,12 +1156,12 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
     }
 }
 
-/// Decodes a [`SPEC_TAIL_WIRE_V2`] tail (version byte, non-zero stdin flags,
+/// Decodes a [`SPEC_TAIL_WIRE_V2`] tail (version byte, non-zero stdio flags,
 /// mounts).
 ///
 /// # Errors
 /// Malformed input, unknown version/flags, or zero flags (canonical V2 is
-/// emitted only when `stdin || stdin_once`).
+/// emitted only when [`needs_spec_tail_v2`]).
 pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
     if r.u8()? != SPEC_TAIL_WIRE_V2 {
         return Err(DecodeError("spec tail version"));
@@ -1144,6 +1175,7 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         mounts,
         stdin: (flags & SPEC_FLAG_STDIN) != 0,
         stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
+        tty: (flags & SPEC_FLAG_TTY) != 0,
     })
 }
 
@@ -1257,6 +1289,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         mounts: Vec::new(),
         stdin: false,
         stdin_once: false,
+        tty: false,
     })
 }
 
@@ -1484,9 +1517,16 @@ fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
             containers: dec_list(r, dec_status)?,
         },
         11 => Response::SnapshotEnd { head_seq: r.u64()? },
-        12 => Response::Attach {
-            has_stdin: r.bool()?,
-        },
+        12 => {
+            let flags = r.u8()?;
+            if flags & !0b11 != 0 {
+                return Err(DecodeError("attach flags"));
+            }
+            Response::Attach {
+                has_stdin: flags & 1 != 0,
+                tty: flags & 0b10 != 0,
+            }
+        }
         _ => return Err(DecodeError("response op")),
     })
 }
@@ -1545,7 +1585,7 @@ pub(crate) mod strategies {
             proptest::collection::vec("[A-Z]{1,4}=.{0,6}", 0..4),
             proptest::collection::vec(any::<u32>(), 0..3),
             any::<(bool, bool, u32, u32, u64, u64, u32, u32, u32)>(),
-            any::<(bool, bool)>(),
+            any::<(bool, bool, bool)>(),
         )
             .prop_map(
                 |(id, pod_uid, name, argv, env, groups, t, st)| ContainerSpec {
@@ -1570,6 +1610,7 @@ pub(crate) mod strategies {
                     mounts: Vec::new(),
                     stdin: st.0,
                     stdin_once: st.1,
+                    tty: st.2,
                 },
             )
     }
@@ -1688,7 +1729,7 @@ pub(crate) mod strategies {
                 }
             }),
             any::<u64>().prop_map(|head_seq| Response::SnapshotEnd { head_seq }),
-            any::<bool>().prop_map(|has_stdin| Response::Attach { has_stdin }),
+            any::<(bool, bool)>().prop_map(|(has_stdin, tty)| Response::Attach { has_stdin, tty }),
         ]
     }
 }
@@ -1848,6 +1889,7 @@ pub(crate) mod pre_mount_fixtures {
             mounts: Vec::new(),
             stdin: false,
             stdin_once: false,
+            tty: false,
         }
     }
 }

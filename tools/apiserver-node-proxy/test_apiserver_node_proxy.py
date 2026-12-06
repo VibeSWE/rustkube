@@ -47,6 +47,7 @@ import argparse
 import base64
 import contextlib
 import http.server
+import io
 import json
 import os
 import re
@@ -61,6 +62,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
@@ -134,23 +136,75 @@ class GateInterrupted(BaseException):
         super().__init__(f"interrupted by {name} ({signum})")
 
 
+class SignalGuard:
+    """SIGTERM/SIGINT bookkeeping for the gate (R3 P1-6).
+
+    The first signal is remembered (`received`: it decides the report and the
+    `128 + signum` exit status) and turned into ONE `GateInterrupted`, raised
+    at most once per run so the code that catches it can always finish
+    teardown. Inside `deferred()` (teardown: killing the server process
+    group, reaping, removing the owned work dir, publishing the report) a
+    signal is only recorded; the interruption is raised when the outermost
+    deferred section ends, never in the middle of teardown."""
+
+    def __init__(self) -> None:
+        self.received: int | None = None
+        self.raised = False
+        self.depth = 0
+
+    def handle(self, signum: int, _frame: Any) -> None:
+        self.note(signum)
+        if self.depth == 0:
+            self._raise_once()
+
+    def note(self, signum: int) -> None:
+        if self.received is None:
+            self.received = signum
+
+    def _raise_once(self) -> None:
+        if self.received is not None and not self.raised:
+            self.raised = True
+            raise GateInterrupted(self.received)
+
+    @contextlib.contextmanager
+    def deferred(self) -> Iterator[None]:
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+            if self.depth == 0:
+                self._raise_once()
+
+
+def shielded(guard: SignalGuard | None, fn: Callable[[], Any]) -> Any:
+    """Runs `fn` to completion with termination signals deferred. An
+    interruption raised before the shield is up (a signal landing exactly at
+    `finally:` entry) or when it comes down is recorded and `fn` is run (again:
+    teardown steps are idempotent) until it has completed once."""
+    if guard is None:
+        return fn()
+    result: Any = None
+    done = False
+    while not done:
+        try:
+            with guard.deferred():
+                result = fn()
+                done = True
+        except GateInterrupted as e:
+            guard.note(e.signum)
+    return result
+
+
 @contextlib.contextmanager
-def install_signal_handlers() -> Iterator[None]:
-    """Convert SIGTERM and SIGINT into `GateInterrupted` so cleanup always runs."""
+def install_signal_handlers(guard: SignalGuard) -> Iterator[SignalGuard]:
+    """Route SIGTERM and SIGINT to `guard` for the duration of the run."""
     prev: dict[int, Any] = {}
-
-    def handle(signum: int, _frame: Any) -> None:
-        # Mask repeated termination signals while teardown executes so cleanup
-        # finishes killing the server process group and removing the work dir.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        raise GateInterrupted(signum)
-
     for sig in (signal.SIGTERM, signal.SIGINT):
         prev[sig] = signal.getsignal(sig)
-        signal.signal(sig, handle)
+        signal.signal(sig, guard.handle)
     try:
-        yield
+        yield guard
     finally:
         for sig, old in prev.items():
             signal.signal(sig, old)
@@ -366,11 +420,18 @@ class WorkDir:
         self.owned = path is None
         self.path = Path(tempfile.mkdtemp(prefix="rk-np-gate-")) if path is None else Path(path)
 
-    def __enter__(self) -> Path:
+    def enter(self) -> Path:
         self.path.mkdir(parents=True, exist_ok=True)
         return self.path
 
+    def __enter__(self) -> Path:
+        return self.enter()
+
     def __exit__(self, *_exc: Any) -> None:
+        self.remove()
+
+    def remove(self) -> None:
+        """Removes an owned work dir (idempotent); an explicit one is kept."""
         if self.owned and self.path.exists():
             try:
                 shutil.rmtree(self.path)
@@ -543,6 +604,7 @@ class Gate:
         self.backend: Backend | None = None
         self.listeners: list[TlsListener] = []
         self.backend_ca: tuple[Path, Path] | None = None
+        self.server_group_killed = False
 
     # -- infrastructure
 
@@ -630,23 +692,28 @@ class Gate:
         self.passed("sigterm-exit-0", "SIGTERM: running server exited 0")
 
     def cleanup(self) -> None:
+        """Idempotent teardown (run under `shielded`, possibly more than once)."""
         for p in self.children:
             if p.poll() is None:
                 p.kill()
                 p.wait()
         if self.server is not None:
             # Kill the entire process group (even if the leader already exited
-            # and left grandchildren behind in its session) and reap the server.
-            try:
-                os.killpg(self.server.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            # and left grandchildren behind in its session) exactly once (a
+            # second killpg could hit a recycled group id), and reap the server.
+            if not self.server_group_killed:
+                try:
+                    os.killpg(self.server.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.server_group_killed = True
             if self.server.poll() is None:
                 self.server.wait()
         if self.backend is not None:
             self.backend.close()
-        for listener in self.listeners:
-            listener.close()
+            self.backend = None
+        while self.listeners:
+            self.listeners.pop().close()
 
     # -- raw HTTPS / upgrade probes
 
@@ -1133,7 +1200,7 @@ class Gate:
         self.step_raw_proxies(kc)
         self.passed("rbac-granted", "after granting the subresources the same SA succeeds on all of them")
 
-    def run(self) -> None:
+    def run(self, guard: SignalGuard | None = None) -> None:
         try:
             self.start_server()
             self.step_discovery_and_node()
@@ -1162,7 +1229,7 @@ class Gate:
             log(f"server log tail:\n{tail}")
             raise
         finally:
-            self.cleanup()
+            shielded(guard, self.cleanup)
 
 
 # ------------------------------------------------------------------- self-test
@@ -1390,16 +1457,19 @@ class SelfTest(unittest.TestCase):
             if created is not None and created.exists():
                 shutil.rmtree(created)
 
-    def test_sigterm_cancels_gate_and_cleans_up_server_and_workdir(self) -> None:
-        def pid_alive(pid: int) -> bool:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            return True
+    @staticmethod
+    def pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
 
-        helper_dir = Path(tempfile.mkdtemp(prefix="rk-np-gate-sigterm-"))
-        ready_file = helper_dir / "ready.json"
+    @staticmethod
+    def fake_tools(helper_dir: Path, ready_file: Path) -> tuple[Path, Path]:
+        """A fake kubectl (answers `version`) and a fake server that writes a
+        secret into the work dir, starts a grandchild in its session, records
+        both pids in `ready_file`, then sleeps."""
         fake_kubectl = helper_dir / "fake-kubectl.py"
         fake_server = helper_dir / "fake-server.py"
         fake_kubectl.write_text(
@@ -1427,6 +1497,109 @@ class SelfTest(unittest.TestCase):
         )
         os.chmod(fake_kubectl, 0o700)
         os.chmod(fake_server, 0o700)
+        return fake_kubectl, fake_server
+
+    def test_signal_guard_defers_and_raises_once(self) -> None:
+        g = SignalGuard()
+        with self.assertRaises(GateInterrupted) as ctx:
+            g.handle(signal.SIGTERM, None)
+        self.assertEqual(ctx.exception.signum, signal.SIGTERM)
+        g.handle(signal.SIGINT, None)  # recorded only: never a second raise
+        self.assertEqual(g.received, signal.SIGTERM)
+
+        g = SignalGuard()
+        steps: list[str] = []
+        with self.assertRaises(GateInterrupted):
+            with g.deferred():
+                with g.deferred():
+                    g.handle(signal.SIGINT, None)
+                    steps.append("inner teardown finished")
+                steps.append("outer teardown finished")
+        self.assertEqual(steps, ["inner teardown finished", "outer teardown finished"])
+        self.assertEqual(g.received, signal.SIGINT)
+
+        # `shielded` reruns a step whose shield was not up yet and swallows the
+        # interruption raised when the shield comes down after it completed.
+        g = SignalGuard()
+        runs: list[int] = []
+
+        def step() -> str:
+            runs.append(1)
+            if len(runs) == 1:
+                g.handle(signal.SIGTERM, None)
+            return "done"
+
+        self.assertEqual(shielded(g, step), "done")
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(g.received, signal.SIGTERM)
+        g = SignalGuard()
+        attempts: list[int] = []
+
+        def early() -> str:
+            # The interruption that landed just before the shield went up.
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise GateInterrupted(signal.SIGTERM)
+            return "ok"
+
+        self.assertEqual(shielded(g, early), "ok")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(g.received, signal.SIGTERM)
+        self.assertEqual(g.depth, 0)
+
+    def test_sigterm_inside_cleanup_after_a_failure_still_tears_down(self) -> None:
+        """R3 P1-6: a SIGTERM delivered while teardown is already running
+        (here: right before the server's process group is killed, after a
+        gate failure) neither skips the killpg nor the owned work dir removal,
+        and turns the run into `128 + SIGTERM`."""
+        helper_dir = Path(tempfile.mkdtemp(prefix="rk-np-gate-cleanup-sig-"))
+        ready_file = helper_dir / "ready.json"
+        fake_kubectl, fake_server = self.fake_tools(helper_dir, ready_file)
+        real_wait_until = wait_until
+        real_killpg = os.killpg
+        killpg_calls: list[tuple[int, int]] = []
+        info: dict[str, Any] = {}
+
+        def fail_once_started(desc: str, timeout: float, fn: Callable[[], Any], interval: float = 0.25) -> Any:
+            info.update(real_wait_until(
+                "fake server start", 15,
+                lambda: json.loads(ready_file.read_text()) if ready_file.exists() else None, 0.05))
+            raise GateFailure(f"simulated failure while waiting for {desc}")
+
+        def killpg_after_sigterm(pgid: int, sig: int) -> None:
+            killpg_calls.append((pgid, sig))
+            os.kill(os.getpid(), signal.SIGTERM)  # lands inside teardown
+            real_killpg(pgid, sig)
+
+        out = io.StringIO()
+        try:
+            with mock.patch(f"{__name__}.wait_until", fail_once_started), \
+                    mock.patch.object(os, "killpg", killpg_after_sigterm), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = main(["--server-bin", str(fake_server), "--kubectl", str(fake_kubectl),
+                           "--node-ip", "127.0.0.1"])
+            self.assertEqual(rc, 128 + signal.SIGTERM, out.getvalue())
+            self.assertIn("interrupted by SIGTERM", out.getvalue())
+            self.assertEqual([sig for _, sig in killpg_calls], [signal.SIGKILL])
+            self.assertEqual(killpg_calls[0][0], info["server_pid"])
+            self.assertFalse(self.pid_alive(info["server_pid"]), "server not reaped")
+            wait_until("grandchild dead", 5, lambda: not self.pid_alive(info["grandchild_pid"]), 0.05)
+            self.assertFalse(Path(info["work_dir"]).exists(), f"owned work dir leaked: {info['work_dir']}")
+        finally:
+            for key in ("server_pid", "grandchild_pid"):
+                pid = info.get(key)
+                if pid is not None and self.pid_alive(pid):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+            if "work_dir" in info and Path(info["work_dir"]).exists():
+                shutil.rmtree(info["work_dir"], ignore_errors=True)
+            shutil.rmtree(helper_dir, ignore_errors=True)
+
+    def test_sigterm_cancels_gate_and_cleans_up_server_and_workdir(self) -> None:
+        pid_alive = self.pid_alive
+        helper_dir = Path(tempfile.mkdtemp(prefix="rk-np-gate-sigterm-"))
+        ready_file = helper_dir / "ready.json"
+        fake_kubectl, fake_server = self.fake_tools(helper_dir, ready_file)
         proc: subprocess.Popen[str] | None = None
         server_pid: int | None = None
         grandchild_pid: int | None = None
@@ -1481,6 +1654,72 @@ class SelfTest(unittest.TestCase):
             shutil.rmtree(helper_dir, ignore_errors=True)
 
 
+class GateRun:
+    """One gate run: `execute` does the work (and may be interrupted once);
+    `finish` is teardown + report, always run with signals deferred."""
+
+    def __init__(self, args: argparse.Namespace, guard: SignalGuard) -> None:
+        self.args = args
+        self.guard = guard
+        self.work: WorkDir | None = None
+        self.gate: Gate | None = None
+        self.error: BaseException | None = None
+        self.result: int | None = None
+
+    def execute(self) -> None:
+        try:
+            with self.guard.deferred():
+                # Never leak a freshly created temp dir to a signal landing
+                # between its creation and `self.work` being set.
+                self.work = WorkDir(self.args.work_dir)
+                path = self.work.enter()
+            self.gate = Gate(self.args, path)
+            self.gate.run(self.guard)
+        except GateInterrupted:
+            raise
+        except (GateFailure, subprocess.CalledProcessError, OSError) as e:
+            self.error = e
+        except Exception as e:  # noqa: BLE001 -- still tear down, then report
+            log("unexpected error:\n" + "".join(traceback.format_exception(e)))
+            self.error = e
+
+    def finish(self, started: float) -> int:
+        if self.result is not None:
+            return self.result
+        removal: GateFailure | None = None
+        if self.gate is not None:
+            self.gate.cleanup()
+        if self.work is not None:
+            try:
+                self.work.remove()
+            except GateFailure as e:
+                removal = e
+        done = len(self.gate.checks) if self.gate is not None else 0
+        extra = f"; {removal}" if removal is not None and self.error is not None else ""
+        if self.guard.received is not None:
+            why = GateInterrupted(self.guard.received)
+            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {why}{extra}")
+            self.result = 128 + self.guard.received
+        elif self.error is not None or removal is not None:
+            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {self.error or removal}{extra}")
+            self.result = 1
+        elif self.gate is None:
+            print("apiserver-node-proxy gate: FAIL, gate never initialized")
+            self.result = 1
+        elif problems := verdict_problems(self.gate.checks):
+            print(f"apiserver-node-proxy gate: FAIL, incomplete run: {problems}")
+            self.result = 1
+        else:
+            gate = self.gate
+            print(json.dumps({"kubectl": KUBECTL_VERSION, "node_ip": gate.node_ip, "checks": gate.details},
+                             indent=1))
+            print(f"apiserver-node-proxy gate: PASS ({len(gate.checks)} checks, "
+                  f"{time.monotonic() - started:.1f}s)")
+            self.result = 0
+        sys.stdout.flush()
+        return self.result
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server-bin", help="release rustkube-server-single binary")
@@ -1497,30 +1736,22 @@ def main(argv: list[str] | None = None) -> int:
     if not args.server_bin:
         ap.error("--server-bin is required")
     started = time.monotonic()
-    gate: Gate | None = None
-    with install_signal_handlers():
-        try:
-            with WorkDir(args.work_dir) as work:
-                gate = Gate(args, work)
-                gate.run()
-        except GateInterrupted as e:
-            done = len(gate.checks) if gate is not None else 0
-            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {e}")
-            return 128 + e.signum
-        except (GateFailure, subprocess.CalledProcessError, OSError) as e:
-            done = len(gate.checks) if gate is not None else 0
-            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {e}")
-            return 1
-    if gate is None:
-        print("apiserver-node-proxy gate: FAIL, gate never initialized")
-        return 1
-    problems = verdict_problems(gate.checks)
-    if problems:
-        print(f"apiserver-node-proxy gate: FAIL, incomplete run: {problems}")
-        return 1
-    print(json.dumps({"kubectl": KUBECTL_VERSION, "node_ip": gate.node_ip, "checks": gate.details}, indent=1))
-    print(f"apiserver-node-proxy gate: PASS ({len(gate.checks)} checks, {time.monotonic() - started:.1f}s)")
-    return 0
+    guard = SignalGuard()
+    run = GateRun(args, guard)
+    with install_signal_handlers(guard):
+        # The one interruption may land anywhere -- in the gate, at the edge
+        # of a teardown shield, or just before `finish` -- and is caught here;
+        # `finish` (idempotent, signals deferred) always runs to completion
+        # and applies the recorded signal to the report and exit status.
+        pending = True
+        while True:
+            try:
+                if pending:
+                    pending = False
+                    run.execute()
+                return shielded(guard, lambda: run.finish(started))
+            except GateInterrupted as e:
+                guard.note(e.signum)
 
 
 if __name__ == "__main__":

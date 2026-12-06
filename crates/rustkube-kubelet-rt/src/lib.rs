@@ -630,6 +630,9 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         mounts,
         stdin: cfg.stdin,
         stdin_once: cfg.stdin_once,
+        // R3 P1-5: a `tty: true` container runs on a real pty (attach gets
+        // the master for input + resize), never on pipes.
+        tty: cfg.tty,
     })
 }
 
@@ -1794,6 +1797,7 @@ mod tests {
         cfg.security.no_new_privs = true;
         cfg.stdin = true;
         cfg.stdin_once = true;
+        cfg.tty = true;
         let spec = container_spec(&cfg).expect("spec");
         assert_eq!(spec.env, vec!["A=1".to_owned(), "B=x=y".to_owned()]);
         assert_eq!(spec.id.map(|i| i.as_str().to_owned()), Some(cfg.id.clone()));
@@ -1805,6 +1809,7 @@ mod tests {
         assert!(spec.no_new_privs);
         assert!(spec.stdin);
         assert!(spec.stdin_once);
+        assert!(spec.tty, "tty reaches the runtime's ContainerSpec");
         assert!(
             spec.rootfs.is_empty(),
             "rootfs is filled after the overlay mount"

@@ -436,10 +436,32 @@ async fn rt_attach(
     c: &ContainerInfo,
     req: &StreamRequest,
 ) -> Result<ProcessIo, BackendError> {
-    let out = rt
-        .attach_streams(&c.id, req.stdin)
+    // R3 P1-5: upstream CRI `ValidateAttachRequest` ("tty and stderr cannot
+    // both be true": one terminal cannot be split into two streams). kubectl
+    // never sends it (it asks `stderr: !tty`), so `kubectl attach` without `-t`
+    // to a TTY container (`tty: false, stderr: true`) is still served, as by
+    // containerd: the terminal output arrives on stdout, stderr stays empty.
+    if req.tty && req.stderr {
+        return Err(BackendError::bad_request(
+            "tty and stderr cannot both be true",
+        ));
+    }
+    // A `tty: true` request never consumes a non-TTY container's `stdinOnce`
+    // stdin before it is refused below (a TTY container's stdin is the
+    // terminal, handed out regardless and never closed by `stdinOnce`).
+    let mut out = rt
+        .attach_streams(&c.id, req.stdin && !req.tty)
         .await
         .map_err(|e| runtime_error(&e))?;
+    if let Some(master) = out.tty_master.take() {
+        return Ok(rt_attach_tty(rt, c, req, out.stdout, master, out.stdin));
+    }
+    if req.tty {
+        return Err(BackendError::bad_request(format!(
+            "container {} was not started with tty: true; attach without a terminal",
+            c.name
+        )));
+    }
     // When the container was started with `stdin: true` (and its stdin has not
     // yet been closed by `stdinOnce`), the runtime hands back the write end of
     // the container's stdin pipe. Otherwise (container `stdin: false`, closed
@@ -453,23 +475,8 @@ async fn rt_attach(
         let (sink, theirs) = stream_pair()?;
         (Some(sink), Some(theirs))
     };
-    let rt = Arc::clone(rt);
-    let (pod_uid, id) = (c.pod_uid.clone(), c.id.clone());
+    let watch = attach_exit_watch(rt, c);
     let exit = Box::pin(async move {
-        let watch = async {
-            loop {
-                tokio::time::sleep(ATTACH_POLL).await;
-                let cs = rt
-                    .list_containers(Some(&pod_uid))
-                    .await
-                    .map_err(|e| runtime_error(&e))?;
-                match cs.into_iter().find(|c| c.id == id) {
-                    Some(c) if c.state == ContainerRunState::Running => {}
-                    Some(c) => return Ok(c.exit.map_or(0, |e| e.code)),
-                    None => return Ok(0),
-                }
-            }
-        };
         let discard = async {
             if let Some(sink) = &sink {
                 let mut buf = vec![0_u8; 8192];
@@ -491,6 +498,53 @@ async fn rt_attach(
         },
         exit,
     })
+}
+
+/// Attach to a running `tty: true` container (R3 P1-5): output from the rt's
+/// fan-out pipe, input and resize on the terminal master. Input for a
+/// container started without `stdin: true` is accepted and discarded (the
+/// streaming server drops it when `stdin` is `None`).
+fn rt_attach_tty(
+    rt: &Arc<RtPodRuntime>,
+    c: &ContainerInfo,
+    req: &StreamRequest,
+    output: OwnedFd,
+    master: OwnedFd,
+    stdin: Option<OwnedFd>,
+) -> ProcessIo {
+    let stdin = stdin.filter(|_| req.stdin);
+    let watch = attach_exit_watch(rt, c);
+    ProcessIo {
+        stdio: ProcessStdio::AttachTty {
+            output,
+            master,
+            stdin,
+        },
+        exit: Box::pin(watch),
+    }
+}
+
+/// Resolves with the attached container's exit code once it stops running.
+fn attach_exit_watch(
+    rt: &Arc<RtPodRuntime>,
+    c: &ContainerInfo,
+) -> impl core::future::Future<Output = Result<i32, BackendError>> + Send + 'static {
+    let rt = Arc::clone(rt);
+    let (pod_uid, id) = (c.pod_uid.clone(), c.id.clone());
+    async move {
+        loop {
+            tokio::time::sleep(ATTACH_POLL).await;
+            let cs = rt
+                .list_containers(Some(&pod_uid))
+                .await
+                .map_err(|e| runtime_error(&e))?;
+            match cs.into_iter().find(|c| c.id == id) {
+                Some(c) if c.state == ContainerRunState::Running => {}
+                Some(c) => return Ok(c.exit.map_or(0, |e| e.code)),
+                None => return Ok(0),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,6 +1179,11 @@ mod tests {
             /// (`AttachStreams`) by dropping the connection, and answers legacy
             /// `Attach` with 1 merged FD.
             pub(super) legacy_attach_only: bool,
+            /// A `tty: true` container: `AttachStreams` answers the way rt does
+            /// for one (`[output, dead stderr, master]`, `tty: true`).
+            pub(super) tty_master: Option<OwnedFd>,
+            /// The TTY container was started with `stdin: true`.
+            pub(super) tty_stdin: bool,
         }
 
         pub(super) struct FakeRt {
@@ -1273,6 +1332,20 @@ mod tests {
                     if g.legacy_attach_only {
                         return None;
                     }
+                    let tty_master = g.tty_master.as_ref().map(|m| m.try_clone().unwrap());
+                    if let Some(master) = tty_master {
+                        let (out_r, out_w) = rustix::pipe::pipe().unwrap();
+                        let (err_r, err_w) = rustix::pipe::pipe().unwrap();
+                        drop(err_w);
+                        rustix::io::write(&out_w, b"tty-output\n").unwrap();
+                        g.attach_writers.push(out_w);
+                        let has_stdin = g.tty_stdin;
+                        let resp = Response::Attach {
+                            has_stdin,
+                            tty: true,
+                        };
+                        return Some((resp, vec![out_r, err_r, master]));
+                    }
                     let (out_r, out_w) = rustix::pipe::pipe().unwrap();
                     let (err_r, err_w) = rustix::pipe::pipe().unwrap();
                     rustix::io::write(&out_w, b"attach-stdout\n").unwrap();
@@ -1292,7 +1365,13 @@ mod tests {
                     if let Some(fd) = stdin_fd {
                         fds.push(fd);
                     }
-                    (Response::Attach { has_stdin }, fds)
+                    (
+                        Response::Attach {
+                            has_stdin,
+                            tty: false,
+                        },
+                        fds,
+                    )
                 }
                 Request::Attach(_) => {
                     let (merged_r, merged_w) = rustix::pipe::pipe().unwrap();
@@ -1639,6 +1718,121 @@ mod tests {
             .expect("stdinOnce must deliver EOF after first attach disconnects")
             .unwrap();
         assert_eq!(eof, 0);
+    }
+
+    /// A PTY pair standing in for a `tty: true` container's terminal.
+    fn pty_pair() -> (OwnedFd, OwnedFd) {
+        use rustix::pty::OpenptFlags;
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = rustix::pty::openpt(flags).unwrap();
+        rustix::pty::grantpt(&master).unwrap();
+        rustix::pty::unlockpt(&master).unwrap();
+        let slave = rustix::pty::ioctl_tiocgptpeer(&master, flags).unwrap();
+        (master, slave)
+    }
+
+    /// R3 P1-5: attaching to a `tty: true` container hands over the rt's
+    /// output pipe plus the terminal master: input typed into the session
+    /// reaches the container's terminal, resizes apply to it, and output comes
+    /// from the fan-out pipe. `kubectl attach` without `-t` (`tty: false,
+    /// stderr: true`) is served the same way (stderr stays empty), and input
+    /// is dropped when the session did not ask for stdin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rt_attach_tty_container_drives_the_terminal() {
+        let (rt, backend) = rt_backend("x");
+        let (master, slave) = pty_pair();
+        {
+            let mut g = rt.state.lock().unwrap();
+            g.tty_master = Some(master);
+            g.tty_stdin = true;
+        }
+        let req = StreamRequest {
+            stdin: true,
+            stdout: true,
+            tty: true,
+            ..StreamRequest::default()
+        };
+        let ProcessIo { stdio, exit } = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        drop(exit);
+        let ProcessStdio::AttachTty {
+            output,
+            master,
+            stdin: Some(stdin),
+        } = stdio
+        else {
+            panic!("a tty attach must hand over output, master and stdin: {stdio:?}");
+        };
+        let mut buf = [0_u8; 64];
+        let n = rustix::io::read(&output, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"tty-output\n");
+        rustix::io::write(&stdin, b"typed\n").unwrap();
+        let n = rustix::io::read(&slave, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"typed\n");
+        let size = rustix::termios::Winsize {
+            ws_row: 33,
+            ws_col: 91,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&master, size).unwrap();
+        let ws = rustix::termios::tcgetwinsize(&slave).unwrap();
+        assert_eq!((ws.ws_col, ws.ws_row), (91, 33));
+
+        let no_t = StreamRequest {
+            stdin: false,
+            stdout: true,
+            stderr: true,
+            ..StreamRequest::default()
+        };
+        let io = backend.attach(&target(Some(UID_A)), &no_t).await.unwrap();
+        assert!(
+            matches!(io.stdio, ProcessStdio::AttachTty { stdin: None, .. }),
+            "kubectl attach without -t is served without input: {:?}",
+            io.stdio
+        );
+    }
+
+    /// R3 P1-5: `tty` + `stderr` is refused (upstream CRI), and so is a
+    /// terminal attach to a container started without a TTY, without
+    /// consuming that container's `stdinOnce` stdin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rt_attach_refuses_tty_mismatches() {
+        let (rt, backend) = rt_backend("x");
+        let (_in_r, in_w) = rustix::pipe::pipe().unwrap();
+        {
+            let mut g = rt.state.lock().unwrap();
+            g.container_stdin = Some(in_w);
+            g.container_stdin_once = true;
+        }
+        let both = StreamRequest {
+            stdout: true,
+            stderr: true,
+            tty: true,
+            ..StreamRequest::default()
+        };
+        let e = backend
+            .attach(&target(Some(UID_A)), &both)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::BadRequest, "{e}");
+        assert!(e.to_string().contains("tty and stderr"), "{e}");
+
+        let tty_on_pipes = StreamRequest {
+            stdin: true,
+            stdout: true,
+            tty: true,
+            ..StreamRequest::default()
+        };
+        let e = backend
+            .attach(&target(Some(UID_A)), &tty_on_pipes)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::BadRequest, "{e}");
+        assert!(e.to_string().contains("not started with tty"), "{e}");
+        assert!(
+            rt.state.lock().unwrap().container_stdin.is_some(),
+            "a refused tty attach must not consume the stdinOnce stdin"
+        );
     }
 
     /// R2 P1-5: a new client talking to an older runtime (that rejects

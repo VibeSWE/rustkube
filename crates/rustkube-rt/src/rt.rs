@@ -569,10 +569,16 @@ impl Rt {
             let (msg, mut fds) = self.anchor_recv(ANCHOR_TIMEOUT)?;
             match msg.op {
                 Op::Entry => {
-                    let fds3 = fds
-                        .take3()
+                    // R3 P1-4: a 4th fd is the container's still-open stdin
+                    // writer the anchor parked for exactly this recovery.
+                    let parked = if fds.count() == 4 {
+                        fds.take4().map(|[p, o, e, i]| ([p, o, e], Some(i)))
+                    } else {
+                        fds.take3().map(|f| (f, None))
+                    };
+                    let (fds3, stdin) = parked
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "entry fds"))?;
-                    entries.push((msg, fds3));
+                    entries.push((msg, fds3, stdin));
                 }
                 Op::Reaped => reaped_notes.push(msg),
                 Op::End => break msg.aux2,
@@ -581,7 +587,7 @@ impl Rt {
         };
         let mut seen = BTreeSet::new();
         let (mut adopted, mut drained, mut killed, mut uncommitted) = (0u32, 0u32, 0u32, 0u32);
-        for (msg, fds3) in entries {
+        for (msg, fds3, parked_stdin) in entries {
             let rec = self
                 .journal
                 .state()
@@ -600,15 +606,20 @@ impl Rt {
                         rustix::process::pidfd_send_signal(&fds3[0], rustix::process::Signal::KILL);
                 }
             }
+            let anchor_stdin = parked_stdin.is_some();
             let i = self.adopt(
                 msg.id,
                 msg.pid,
                 fds3,
-                None,
+                parked_stdin,
                 msg.status,
                 msg.flags & wire::flags::LOG_ERROR != 0,
                 true,
             )?;
+            if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+                // The anchor still holds its dup: `stdinOnce` must close it.
+                l.anchor_stdin = anchor_stdin;
+            }
             match decision {
                 Reconcile::Adopt => {}
                 Reconcile::Drain => self.mark_exit_done(i),
@@ -1262,8 +1273,15 @@ impl Rt {
         for i in 0..self.slots.len() {
             self.flush_partials(i);
         }
+        // R3 P1-2: `execve` closes every `O_CLOEXEC` pidfd and connection
+        // without running `Drop`, so no `ExecGuard` could fire afterwards and
+        // no `ExecAck` could ever arrive: kill every exec still awaiting its
+        // ack (or whose reply is still queued) now, never orphan it. A client
+        // that already holds the reply sees its `ExecAck` fail on the closed
+        // connection and kills its own copy too (`Client::exec`).
+        let aborted_execs = self.conns.abort_exec_handoffs();
         emit!(
-            "RK rt reexec gen={} pid={}",
+            "RK rt reexec gen={} pid={} aborted_unacked_execs={aborted_execs}",
             self.cfg.generation,
             rustix::process::getpid().as_raw_nonzero()
         );

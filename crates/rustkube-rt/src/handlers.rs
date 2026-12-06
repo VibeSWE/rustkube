@@ -452,18 +452,36 @@ impl Rt {
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
             Request::ExecAck { exec_req_id } => {
-                if let Some(c) = self.conns.get_mut(i) {
-                    c.ack_exec(exec_req_id);
-                }
-                self.reply(i, req_id, Response::Ok, Vec::new());
+                // R3 P1-3: `Ok` only when this ack really transferred kill
+                // ownership of a live exec. An ack for a token rt no longer
+                // holds — unknown, or already expired (`EXEC_ACK_TIMEOUT`
+                // dropped the guard and SIGKILLed the process) — is an
+                // explicit `NotFound`, so the client never reports a
+                // successful handoff of a process rt already killed.
+                let acked = self
+                    .conns
+                    .get_mut(i)
+                    .is_some_and(|c| c.ack_exec(exec_req_id));
+                let r = if acked {
+                    Ok(Response::Ok)
+                } else {
+                    Err(api_err(
+                        ErrorCode::NotFound,
+                        format!(
+                            "exec {exec_req_id} is not awaiting an ack on this connection \
+                             (unknown, or its ack deadline passed and the process was killed)"
+                        ),
+                    ))
+                };
+                self.reply_result(i, req_id, r);
             }
             Request::Attach(id) => match self.attach_legacy(&id) {
                 Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
             Request::AttachStreams { id, stdin } => match self.attach_streams(&id, stdin) {
-                Ok((fds, has_stdin)) => {
-                    self.reply(i, req_id, Response::Attach { has_stdin }, fds);
+                Ok((fds, has_stdin, tty)) => {
+                    self.reply(i, req_id, Response::Attach { has_stdin, tty }, fds);
                 }
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
@@ -980,6 +998,117 @@ mod tests {
             live_leaf.exists(),
             "retry must never clean up a live sandbox's cgroup"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// R3 P1-3: `ExecAck` answers `Ok` only for an exec still awaiting its
+    /// ack on this connection. A late ack (the deadline already expired and
+    /// rt killed the process) and an unknown token (incl. the client's `0`
+    /// capability probe) get `Error{NotFound}` — never `Ok` for a process rt
+    /// already killed.
+    #[test]
+    fn exec_ack_is_refused_once_expired_or_unknown() {
+        use crate::server::{Conn, EXEC_ACK_TIMEOUT, ExecGuard, ExecHandoff};
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let (mut rt, _anchor, dir) = crate::rt::testkit::rt("execack");
+        let (ours, peer) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let i = rt.conns.insert(Conn::new(ours, (0, 1))).unwrap();
+        let sleeper = || {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+            let pidfd =
+                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+            (child, pidfd)
+        };
+        let mut scratch = Vec::new();
+        let mut send_exec = |rt: &mut Rt, req_id: u32, timeout: std::time::Duration| {
+            let (child, pidfd) = sleeper();
+            let frame = Frame::Response {
+                req_id,
+                resp: Response::Exec {
+                    pid: i32::try_from(child.id()).unwrap(),
+                    tty: false,
+                },
+            };
+            let flow = rt.conns.get_mut(i).unwrap().send_exec(
+                &frame,
+                vec![pidfd.try_clone().unwrap()],
+                ExecHandoff::UntilAck {
+                    req_id,
+                    guard: ExecGuard::new(pidfd),
+                    timeout,
+                },
+                &mut scratch,
+            );
+            assert_eq!(flow, crate::server::Flow::Drained);
+            child
+        };
+        let mut buf = Vec::new();
+        let mut answer = |want_req: u32| loop {
+            let (n, _fds) = crate::transport::recv_frame(&peer, &mut buf)
+                .unwrap()
+                .unwrap();
+            match api::decode_frame(buf.get(..n).unwrap()).unwrap() {
+                Frame::Response { req_id, resp } if req_id == want_req => return resp,
+                _ => {}
+            }
+        };
+
+        // 1. The ack deadline passed: rt killed the exec; the late ack is refused.
+        let mut late = send_exec(&mut rt, 5, std::time::Duration::ZERO);
+        let expired = rt
+            .conns
+            .expire_exec_acks(std::time::Instant::now() + std::time::Duration::from_millis(1));
+        assert_eq!(expired, 1);
+        assert_eq!(late.wait().unwrap().signal(), Some(9));
+        rt.handle(i, 6, Request::ExecAck { exec_req_id: 5 });
+        assert!(
+            matches!(
+                answer(6),
+                Response::Error {
+                    code: ErrorCode::NotFound,
+                    ..
+                }
+            ),
+            "late ExecAck must not be answered Ok"
+        );
+
+        // 2. Unknown token (the client's side-effect-free capability probe).
+        rt.handle(i, 7, Request::ExecAck { exec_req_id: 0 });
+        assert!(matches!(
+            answer(7),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+
+        // 3. A timely ack transfers ownership: `Ok`, and the process survives.
+        let mut kept = send_exec(&mut rt, 8, EXEC_ACK_TIMEOUT);
+        rt.handle(i, 9, Request::ExecAck { exec_req_id: 8 });
+        assert_eq!(answer(9), Response::Ok);
+        // A second ack for the same exec is no longer pending.
+        rt.handle(i, 10, Request::ExecAck { exec_req_id: 8 });
+        assert!(matches!(
+            answer(10),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(kept.try_wait().unwrap().is_none());
+        let _ = kept.kill();
+        let _ = kept.wait();
         drop(std::fs::remove_dir_all(&dir));
     }
 
