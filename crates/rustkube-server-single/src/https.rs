@@ -733,6 +733,47 @@ fn handle_readyz_not_ready(
     (resp, 503, reason_detail.to_owned())
 }
 
+/// An `ApiError` reply to an authenticated caller.
+fn api_error_outcome(accept: &str, e: &ApiError, identity: Identity) -> HandleOutcome {
+    HandleOutcome {
+        response: full(error_response(accept, e)),
+        identity: Some(identity),
+        status_code: e.code(),
+        reason: e.status().message.clone(),
+    }
+}
+
+/// Proxies `req` to the extension API server of a remote `APIService`
+/// ([`ApiPipeline::proxy_aggregated`]: authorized and audited there).
+async fn proxy_outcome<S>(
+    shared: &Arc<Shared<S>>,
+    route: rk_apiserver::AggregatedRoute,
+    identity: Identity,
+    req: Request<Incoming>,
+    accept: &str,
+) -> HandleOutcome
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let stop = shared.stop.clone();
+    let proxied = Box::pin(
+        shared
+            .pipeline
+            .proxy_aggregated(route, &identity, req, stop),
+    )
+    .await;
+    match proxied {
+        Ok(resp) => HandleOutcome {
+            status_code: resp.status().as_u16(),
+            response: resp.map(|b| ResBody::Proxied(Box::pin(b))),
+            identity: Some(identity),
+            reason: String::new(),
+        },
+        Err(e) => api_error_outcome(accept, &e, identity),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
@@ -906,45 +947,12 @@ where
     // loaded, `/apis…` requests are `503` — never served by stale routes or
     // from local storage. The proxy authorizes the request itself (audited).
     if !shared.metrics_only {
-        let routed = match shared.pipeline.aggregated_route(path).await {
-            Ok(r) => r,
-            Err(e) => {
-                let code = e.code();
-                let reason = e.status().message.clone();
-                return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
-                    identity: Some(identity),
-                    status_code: code,
-                    reason,
-                };
+        match shared.pipeline.aggregated_route(path).await {
+            Ok(None) => {}
+            Ok(Some(route)) => {
+                return Box::pin(proxy_outcome(shared, route, identity, req, &accept)).await;
             }
-        };
-        if let Some(route) = routed {
-            let stop = shared.stop.clone();
-            let proxied = Box::pin(
-                shared
-                    .pipeline
-                    .proxy_aggregated(route, &identity, req, stop),
-            )
-            .await;
-            return match proxied {
-                Ok(resp) => HandleOutcome {
-                    status_code: resp.status().as_u16(),
-                    response: resp.map(|b| ResBody::Proxied(Box::pin(b))),
-                    identity: Some(identity),
-                    reason: String::new(),
-                },
-                Err(e) => {
-                    let code = e.code();
-                    let reason = e.status().message.clone();
-                    HandleOutcome {
-                        response: full(error_response(&accept, &e)),
-                        identity: Some(identity),
-                        status_code: code,
-                        reason,
-                    }
-                }
-            };
+            Err(e) => return api_error_outcome(&accept, &e, identity),
         }
     }
 

@@ -201,6 +201,35 @@ fn bool_switch(flag: &str, inline_val: Option<&str>) -> Result<bool, ServerError
     }
 }
 
+/// Resolves who owns the runtime's cgroups: `--rt-cgroup-parent` names the
+/// managed runtime's parent with `--spawn-runtime`, else an external
+/// `rustkube-rt`'s (`--runtime-socket`) own `--cgroup-parent`, where the
+/// built-in metrics API reads its pod cgroups (never with `--fake-runtime`).
+fn apply_runtime_ownership(state: &mut ParseState, spawn_runtime: bool) -> Result<(), ServerError> {
+    if state.cfg.managed_runtime.is_some() && !spawn_runtime {
+        return Err(err_config("--runtime-bin-dir requires --spawn-runtime"));
+    }
+    if spawn_runtime {
+        let parent = state.rt_cgroup_parent.take();
+        let rt = managed(state);
+        if let Some(parent) = parent {
+            rt.cgroup_parent = parent;
+        }
+    } else if let Some(parent) = state.rt_cgroup_parent.take() {
+        // An external `rustkube-rt` (`--runtime-socket`) started with its own
+        // `--cgroup-parent`: the built-in metrics API reads its pod cgroups
+        // there (never with --fake-runtime).
+        if state.fake_runtime {
+            return Err(err_config(
+                "--rt-cgroup-parent requires --spawn-runtime or an external --runtime-socket \
+                 runtime (not --fake-runtime)",
+            ));
+        }
+        state.cfg.external_rt_cgroup_parent = Some(parent);
+    }
+    Ok(())
+}
+
 /// Parses command-line arguments (excluding argv[0]).
 ///
 /// # Errors
@@ -308,27 +337,7 @@ where
     if !state.cni_bin_dirs.is_empty() {
         state.cfg.cni.bin_dirs = core::mem::take(&mut state.cni_bin_dirs);
     }
-    if state.cfg.managed_runtime.is_some() && !spawn_runtime {
-        return Err(err_config("--runtime-bin-dir requires --spawn-runtime"));
-    }
-    if spawn_runtime {
-        let parent = state.rt_cgroup_parent.take();
-        let rt = managed(&mut state);
-        if let Some(parent) = parent {
-            rt.cgroup_parent = parent;
-        }
-    } else if let Some(parent) = state.rt_cgroup_parent.take() {
-        // An external `rustkube-rt` (`--runtime-socket`) started with its own
-        // `--cgroup-parent`: the built-in metrics API reads its pod cgroups
-        // there (validated below: not with --fake-runtime).
-        if state.fake_runtime {
-            return Err(err_config(
-                "--rt-cgroup-parent requires --spawn-runtime or an external --runtime-socket \
-                 runtime (not --fake-runtime)",
-            ));
-        }
-        state.cfg.external_rt_cgroup_parent = Some(parent);
-    }
+    apply_runtime_ownership(&mut state, spawn_runtime)?;
     if let Some(ttl) = state.kubelet_cert_ttl {
         let Some(join) = state.cfg.agent_join.as_mut() else {
             return Err(err_config(
