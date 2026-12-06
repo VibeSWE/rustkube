@@ -1528,7 +1528,9 @@ def self_test_store_inspection(tmp: Path) -> None:
         expect_fail(non_wal, f"envelope only in non-canonical WAL file {bad_wal}")
         no_canon = tmp / f"no-canon-wal-{bad_wal}"
         (no_canon / "wal").mkdir(parents=True)
+        (no_canon / "checkpoints").mkdir()
         (no_canon / "wal" / bad_wal).write_bytes(envelope_record)
+        (no_canon / "checkpoints" / published(42)).write_bytes(checkpoint(envelope_value, 42))
         expect_fail(no_canon, f"only non-canonical WAL file {bad_wal} present")
 
     misplaced_leaky = tmp / "misplaced-leaky"
