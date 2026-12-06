@@ -569,6 +569,7 @@ def inspect_encrypted_store(
     """
     check(store_dir.is_dir(), f"HA store dir missing: {store_dir}")
     wal_dir = store_dir / "wal"
+    checkpoints_dir = store_dir / "checkpoints"
     check(wal_dir.is_dir(), f"HA WAL dir missing: {wal_dir}")
     summary: dict[str, Any] = {
         "wal_segments": 0,
@@ -594,30 +595,36 @@ def inspect_encrypted_store(
             blobs: list[tuple[str, bytes]] = [("raw", data)]
             if path.parent == wal_dir and data:
                 summary["wal_segments"] += 1
-            parsed = parse_checkpoint_name(name)
-            if parsed is None:
-                check(
-                    not name.endswith(CHECKPOINT_SUFFIX) and not name.startswith(CHECKPOINT_NAME_PREFIX),
-                    f"non-canonical checkpoint file name {path} (expected {CHECKPOINT_NAME_PREFIX}<20 digits>{CHECKPOINT_SUFFIX})",
-                )
-                if data.startswith(SNAPSHOT_MAGIC) or data.startswith(ZSTD_FRAME_MAGIC):
-                    # Scanned for plaintext only: Raft never loads a
-                    # non-canonically named blob, so it is never envelope evidence.
-                    blobs.append(("decoded-blob", decode_checkpoint_payload(data)))
+            if path.parent == checkpoints_dir:
+                parsed = parse_checkpoint_name(name)
+                if parsed is None:
+                    check(
+                        not name.endswith(CHECKPOINT_SUFFIX) and not name.startswith(CHECKPOINT_NAME_PREFIX),
+                        f"non-canonical checkpoint file name {path} (expected {CHECKPOINT_NAME_PREFIX}<20 digits>{CHECKPOINT_SUFFIX})",
+                    )
+                    if data.startswith(SNAPSHOT_MAGIC) or data.startswith(ZSTD_FRAME_MAGIC):
+                        # Scanned for plaintext only: Raft never loads a
+                        # non-canonically named blob, so it is never envelope evidence.
+                        blobs.append(("decoded-blob", decode_checkpoint_payload(data)))
+                elif parsed[1]:
+                    # In-flight `.tmp` write (never loaded; swept on open): raw scan only.
+                    summary["checkpoint_tmp_files"] += 1
+                elif parsed[0] == HARD_STATE_INDEX:
+                    verify_hard_state_sidecar(path, data)
+                    summary["hard_state_sidecars"] += 1
+                else:
+                    blobs.append(("decoded-checkpoint", decode_published_checkpoint(path, data, parsed[0])))
                     summary["checkpoints_decoded"] += 1
-            elif parsed[1]:
-                # In-flight `.tmp` write (never loaded; swept on open): raw scan only.
-                summary["checkpoint_tmp_files"] += 1
-            elif parsed[0] == HARD_STATE_INDEX:
-                verify_hard_state_sidecar(path, data)
-                summary["hard_state_sidecars"] += 1
-            else:
-                blobs.append(("decoded-checkpoint", decode_published_checkpoint(path, data, parsed[0])))
-                summary["checkpoints_decoded"] += 1
+            elif data.startswith(SNAPSHOT_MAGIC) or data.startswith(ZSTD_FRAME_MAGIC):
+                # Raft only loads published checkpoints directly under `checkpoints/`;
+                # misplaced compressed files are still scanned for plaintext, never evidence.
+                blobs.append(("decoded-blob", decode_checkpoint_payload(data)))
             for kind, blob in blobs:
                 for needle in sentinels:
                     check(needle not in blob, f"plaintext Secret bytes found in {kind} {path}")
-                evidence = kind == "decoded-checkpoint" or (kind == "raw" and path.parent == wal_dir)
+                evidence = (kind == "decoded-checkpoint" and path.parent == checkpoints_dir) or (
+                    kind == "raw" and path.parent == wal_dir
+                )
                 if evidence and envelope_near_key(blob, secret_key):
                     summary["envelope_found_in"].append(f"{kind}:{path.relative_to(store_dir)}")
     check(summary["wal_segments"] > 0, f"no readable WAL segments under {wal_dir}")
@@ -1473,6 +1480,26 @@ def self_test_store_inspection(tmp: Path) -> None:
     (stray / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
     (stray / "stray.bin").write_bytes(checkpoint(envelope_value))
     expect_fail(stray, "envelope only in a non-canonical blob")
+
+    # Valid index-42 checkpoints placed outside `checkpoints/` (directly under
+    # `ha/` or in a nested subdirectory) are never loaded by Raft -> FAIL
+    # without a WAL envelope, and still fail if they hide plaintext.
+    for label, rel_parent in (("root", Path(".")), ("nested", Path("checkpoints") / "nested")):
+        misplaced = tmp / f"misplaced-{label}"
+        (misplaced / "wal").mkdir(parents=True)
+        (misplaced / "checkpoints").mkdir(exist_ok=True)
+        (misplaced / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
+        dest_dir = misplaced / rel_parent
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        (dest_dir / published(42)).write_bytes(checkpoint(envelope_value, 42))
+        expect_fail(misplaced, f"valid checkpoint misplaced under {rel_parent}")
+
+    misplaced_leaky = tmp / "misplaced-leaky"
+    (misplaced_leaky / "wal").mkdir(parents=True)
+    (misplaced_leaky / "checkpoints").mkdir()
+    (misplaced_leaky / "wal" / "seg-0").write_bytes(envelope_record)
+    (misplaced_leaky / published(42)).write_bytes(checkpoint(b"leaked-" + sentinels[0], 42))
+    expect_fail(misplaced_leaky, "misplaced checkpoint hiding compressed plaintext")
 
     # (c) zstd-compressed checkpoint holding ONLY the KMS envelope, filed under
     #     its own applied index -> PASS.
