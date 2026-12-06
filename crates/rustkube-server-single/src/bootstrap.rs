@@ -30,8 +30,10 @@ use crate::authz::{
     controller_manager_cluster_role, controller_manager_cluster_role_binding,
     controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
     controller_manager_rest_cluster_role_binding, narrow_r1_service_account_rules,
-    rbac_syncer_identity, read_rbac_migration_marker, strip_node_scoped_resources,
-    write_bootstrap_marker, write_rbac_migration_marker,
+    node_autoapprove_bootstrap_cluster_role_binding,
+    node_autoapprove_rotation_cluster_role_binding, rbac_syncer_identity,
+    read_rbac_migration_marker, strip_node_scoped_resources, write_bootstrap_marker,
+    write_rbac_migration_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -553,19 +555,187 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
                 create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
             }
         }
-        // `v5`: the additive `rk-controllers-rest` grants. No store older
-        // than this marker was ever given them, so an absent object is
-        // never an administrator's deletion here; an existing one (an
-        // administrator's own object of that name, or a crash before the
-        // marker) is left exactly as it is.
-        let role = controller_manager_rest_cluster_role();
-        let label = format!("ClusterRole/{}", role.metadata.name);
-        create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
-        let binding = controller_manager_rest_cluster_role_binding();
-        let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
-        create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+        // `v5`: the additive `rk-controllers-rest` grants and revocable CSR
+        // auto-approval bindings. Verify any existing role rules and binding
+        // `roleRef`/subjects BEFORE creating a missing counterpart so an
+        // administrator's existing role with broader rules is never bound.
+        migrate_v5_rest_rbac(client, ctx).await?;
     }
     write_rbac_migration_marker(store, MIGRATION_V5_CONTROLLER_MANAGER).await
+}
+
+/// Verifies and creates the v5 `rk-controllers-rest` role/binding pair and the
+/// revocable CSR auto-approval bindings without touching conflicting
+/// administrator-owned objects.
+async fn migrate_v5_rest_rbac<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<(), ServerError> {
+    let desired_role = controller_manager_rest_cluster_role();
+    let desired_binding = controller_manager_rest_cluster_role_binding();
+    let role_name = desired_role.metadata.name.clone();
+    let binding_name = desired_binding.metadata.name.clone();
+
+    let mut rest_done = false;
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing_role = match client
+            .get_typed::<ClusterRoleObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &role_name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(cr) => Some(cr.0),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(err_bootstrap(format!("get ClusterRole/{role_name}: {e}"))),
+        };
+        let existing_binding = match client
+            .get_typed::<ClusterRoleBindingObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &binding_name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(crb) => Some(crb.0),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "get ClusterRoleBinding/{binding_name}: {e}"
+                )));
+            }
+        };
+
+        if let Some(ref cr) = existing_role {
+            if cr.rules != desired_role.rules || cr.aggregation_rule.is_some() {
+                return Err(err_bootstrap(format!(
+                    "v5 RBAC migration conflict: existing ClusterRole/{role_name} has custom rules; \
+                     leaving ClusterRole/{role_name} and ClusterRoleBinding/{binding_name} untouched"
+                )));
+            }
+        }
+        if let Some(ref crb) = existing_binding {
+            if crb.role_ref != desired_binding.role_ref || crb.subjects != desired_binding.subjects
+            {
+                return Err(err_bootstrap(format!(
+                    "v5 RBAC migration conflict: existing ClusterRoleBinding/{binding_name} has \
+                     custom roleRef or subjects; leaving ClusterRole/{role_name} and \
+                     ClusterRoleBinding/{binding_name} untouched"
+                )));
+            }
+        }
+
+        if existing_role.is_none() {
+            match client
+                .create_typed(
+                    ctx,
+                    &ClusterRoleObj(desired_role.clone()),
+                    &CreateOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.is_already_exists() => continue,
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "create ClusterRole/{role_name}: {e}"
+                    )));
+                }
+            }
+        }
+        if existing_binding.is_none() {
+            match client
+                .create_typed(
+                    ctx,
+                    &ClusterRoleBindingObj(desired_binding.clone()),
+                    &CreateOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.is_already_exists() => continue,
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "create ClusterRoleBinding/{binding_name}: {e}"
+                    )));
+                }
+            }
+        }
+        rest_done = true;
+        break;
+    }
+    if !rest_done {
+        return Err(err_bootstrap(format!(
+            "v5 RBAC migration for {role_name} kept encountering concurrent creates"
+        )));
+    }
+
+    for desired in [
+        node_autoapprove_rotation_cluster_role_binding(),
+        node_autoapprove_bootstrap_cluster_role_binding(),
+    ] {
+        ensure_verified_binding(client, ctx, desired).await?;
+    }
+    Ok(())
+}
+
+/// Ensures `desired` `ClusterRoleBinding` exists with matching `roleRef` and
+/// `subjects`; leaves any conflicting existing binding untouched and reports
+/// the conflict.
+async fn ensure_verified_binding<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    desired: ClusterRoleBinding,
+) -> Result<(), ServerError> {
+    let name = desired.metadata.name.clone();
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        match client
+            .get_typed::<ClusterRoleBindingObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(existing) => {
+                if existing.0.role_ref != desired.role_ref
+                    || existing.0.subjects != desired.subjects
+                {
+                    return Err(err_bootstrap(format!(
+                        "v5 RBAC migration conflict: existing ClusterRoleBinding/{name} has \
+                         custom roleRef or subjects; leaving it untouched"
+                    )));
+                }
+                return Ok(());
+            }
+            Err(e) if e.is_not_found() => {
+                match client
+                    .create_typed(
+                        ctx,
+                        &ClusterRoleBindingObj(desired.clone()),
+                        &CreateOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(e) if e.is_already_exists() => continue,
+                    Err(e) => {
+                        return Err(err_bootstrap(format!(
+                            "create ClusterRoleBinding/{name}: {e}"
+                        )));
+                    }
+                }
+            }
+            Err(e) => return Err(err_bootstrap(format!("get ClusterRoleBinding/{name}: {e}"))),
+        }
+    }
+    Err(err_bootstrap(format!(
+        "v5 RBAC migration for ClusterRoleBinding/{name} kept encountering concurrent creates"
+    )))
 }
 
 /// What [`migrate_controller_manager_role`] did.

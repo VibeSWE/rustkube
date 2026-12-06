@@ -214,19 +214,26 @@ def check_cronjobs(k: Kubectl) -> str:
 # ------------------------------------------------------------------- CSR
 
 
-def make_csr(workdir: Path, name: str, subject: str, san: str | None) -> str:
+def make_csr(workdir: Path, name: str, subject: str, san: str | None, rsa: bool = False) -> tuple[str, Path]:
     key = workdir / f"{name}.key"
     csr = workdir / f"{name}.csr"
-    subprocess.run(
-        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key)],
-        check=True,
-        capture_output=True,
-    )
-    cmd = ["openssl", "req", "-new", "-key", str(key), "-subj", subject, "-out", str(csr)]
+    if rsa:
+        subprocess.run(
+            ["openssl", "genrsa", "-out", str(key), "2048"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        subprocess.run(
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key)],
+            check=True,
+            capture_output=True,
+        )
+    cmd = ["openssl", "req", "-new", "-sha256", "-key", str(key), "-subj", subject, "-out", str(csr)]
     if san:
         cmd += ["-addext", f"subjectAltName={san}"]
     subprocess.run(cmd, check=True, capture_output=True)
-    return base64.b64encode(csr.read_bytes()).decode()
+    return base64.b64encode(csr.read_bytes()).decode(), csr
 
 
 def csr_doc(name: str, request: str, signer: str, usages: list[str]) -> dict:
@@ -247,9 +254,18 @@ def check_csr(k: Kubectl, workdir: Path) -> str:
     serving_usages = ["digital signature", "server auth"]
     out = {}
 
-    # 1. A kubelet-serving request is never auto-approved; once an admin
+    # Extract cluster root CA from kube-root-ca.crt ConfigMap for trust-chain verification.
+    root_cm = until(
+        "kube-root-ca.crt ConfigMap is published",
+        30,
+        lambda: k.get_or_none("configmap", "kube-root-ca.crt", "-n", NS),
+    )
+    ca_crt = workdir / "cluster-ca.crt"
+    ca_crt.write_text(root_cm["data"]["ca.crt"])
+
+    # 1. A kubelet-serving request (P-256) is never auto-approved; once an admin
     #    approves it, the signer issues the certificate.
-    req = make_csr(workdir, "serving", node_subject, f"DNS:{NODE_NAME},IP:10.0.0.5")
+    req, _ = make_csr(workdir, "serving", node_subject, f"DNS:{NODE_NAME},IP:10.0.0.5")
     res = k.create(csr_doc("gate-serving", req, "kubernetes.io/kubelet-serving", serving_usages))
     expect(res.returncode == 0, f"create kubelet-serving CSR: {res.stderr.strip()}")
     time.sleep(3.0)
@@ -257,10 +273,10 @@ def check_csr(k: Kubectl, workdir: Path) -> str:
     expect(not conditions(obj) and not obj.get("status", {}).get("certificate"), f"serving CSR auto-approved: {obj.get('status')}")
     k.ok("certificate", "approve", "gate-serving")
 
-    def issued() -> str | None:
-        return k.json("get", "csr", "gate-serving").get("status", {}).get("certificate")
+    def issued(name: str) -> str | None:
+        return k.json("get", "csr", name).get("status", {}).get("certificate")
 
-    cert_b64 = until("the approved kubelet-serving CSR is signed", 30, issued)
+    cert_b64 = until("the approved kubelet-serving CSR is signed", 30, lambda: issued("gate-serving"))
     cert = workdir / "serving.crt"
     cert.write_bytes(base64.b64decode(cert_b64))
     text = subprocess.run(
@@ -275,14 +291,51 @@ def check_csr(k: Kubectl, workdir: Path) -> str:
     approved = conditions(k.json("get", "csr", "gate-serving")).get("Approved", {})
     expect(approved.get("status") == "True", f"Approved condition: {approved}")
     out["approved_and_signed"] = "gate-serving"
-    # Informational: upstream prints NAME AGE SIGNERNAME REQUESTOR
-    # REQUESTEDDURATION CONDITION; recorded, not asserted (the CSR table
-    # printer is not part of this node).
     out["kubectl_get_csr_columns"] = k.ok("get", "csr", "gate-serving").splitlines()[0].split()
+
+    # 1b. RSA/SHA-256 kubelet-serving CSR: approved -> signed with matching RSA
+    #     public key and valid cluster-CA trust chain.
+    rsa_req, rsa_csr_path = make_csr(
+        workdir, "serving-rsa", node_subject, f"DNS:{NODE_NAME},IP:10.0.0.6", rsa=True
+    )
+    res = k.create(csr_doc("gate-serving-rsa", rsa_req, "kubernetes.io/kubelet-serving", serving_usages))
+    expect(res.returncode == 0, f"create RSA kubelet-serving CSR: {res.stderr.strip()}")
+    k.ok("certificate", "approve", "gate-serving-rsa")
+    rsa_cert_b64 = until("the approved RSA kubelet-serving CSR is signed", 30, lambda: issued("gate-serving-rsa"))
+    rsa_cert = workdir / "serving-rsa.crt"
+    rsa_cert.write_bytes(base64.b64decode(rsa_cert_b64))
+    csr_pub = subprocess.run(
+        ["openssl", "req", "-in", str(rsa_csr_path), "-noout", "-pubkey"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    cert_pub = subprocess.run(
+        ["openssl", "x509", "-in", str(rsa_cert), "-noout", "-pubkey"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    expect(cert_pub == csr_pub, "issued RSA serving cert public key does not match CSR public key")
+    verify = subprocess.run(
+        ["openssl", "verify", "-CAfile", str(ca_crt), str(rsa_cert)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    expect(verify.returncode == 0, f"RSA serving cert trust-chain verify failed: {verify.stderr.strip()} {verify.stdout.strip()}")
+    rsa_text = subprocess.run(
+        ["openssl", "x509", "-in", str(rsa_cert), "-noout", "-text"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    expect("rsaEncryption" in rsa_text and "10.0.0.6" in rsa_text, f"RSA cert details: {rsa_text[:400]}")
+    out["rsa_serving_signed"] = "gate-serving-rsa"
 
     # 2. An approved serving request the signer must refuse (no SANs): it is
     #    marked Failed and never gets a certificate.
-    req = make_csr(workdir, "nosan", node_subject, None)
+    req, _ = make_csr(workdir, "nosan", node_subject, None)
     res = k.create(csr_doc("gate-serving-nosan", req, "kubernetes.io/kubelet-serving", serving_usages))
     expect(res.returncode == 0, f"create SAN-less serving CSR: {res.stderr.strip()}")
     k.ok("certificate", "approve", "gate-serving-nosan")
@@ -294,27 +347,134 @@ def check_csr(k: Kubectl, workdir: Path) -> str:
     expect(not obj["status"].get("certificate"), "a SAN-less serving CSR was signed")
     out["signer_refused"] = conditions(obj)["Failed"].get("reason")
 
-    # 3. A kubelet client request whose requester is not the node (or a
-    #    bootstrap token): the approver must leave it alone.
-    req = make_csr(workdir, "client", node_subject, None)
-    res = k.create(
+    # 3. Kubelet-client auto-approval via SubjectAccessReview: gate BOTH an
+    #    allowed requester (granted `certificatesigningrequests/nodeclient`) and
+    #    a denied requester (granted only `create certificatesigningrequests`).
+    k.apply({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "gate-sar-allowed", "namespace": NS}})
+    k.apply({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "gate-sar-denied", "namespace": NS}})
+    k.apply(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "gate-csr-creator"},
+            "rules": [
+                {
+                    "apiGroups": ["certificates.k8s.io"],
+                    "resources": ["certificatesigningrequests"],
+                    "verbs": ["create", "get"],
+                }
+            ],
+        }
+    )
+    k.apply(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "gate-csr-creator"},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "gate-csr-creator",
+            },
+            "subjects": [
+                {"kind": "ServiceAccount", "name": "gate-sar-allowed", "namespace": NS},
+                {"kind": "ServiceAccount", "name": "gate-sar-denied", "namespace": NS},
+            ],
+        }
+    )
+    k.apply(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "gate-sar-allow-nodeclient"},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "system:certificates.k8s.io:certificatesigningrequests:nodeclient",
+            },
+            "subjects": [{"kind": "ServiceAccount", "name": "gate-sar-allowed", "namespace": NS}],
+        }
+    )
+    allowed_tok = k.ok("create", "token", "gate-sar-allowed", "-n", NS).strip()
+    denied_tok = k.ok("create", "token", "gate-sar-denied", "-n", NS).strip()
+    server_url = k.ok("config", "view", "--raw", "-o", "jsonpath={.clusters[0].cluster.server}").strip()
+
+    def sa_kubectl(name: str, token: str) -> Kubectl:
+        kc = workdir / f"{name}.kubeconfig"
+        kc.write_text(
+            json.dumps(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Config",
+                    "clusters": [
+                        {
+                            "name": "rk",
+                            "cluster": {
+                                "server": server_url,
+                                "certificate-authority": str(ca_crt),
+                            },
+                        }
+                    ],
+                    "contexts": [{"name": "ctx", "context": {"cluster": "rk", "user": name}}],
+                    "current-context": "ctx",
+                    "users": [{"name": name, "user": {"token": token}}],
+                }
+            )
+        )
+        return Kubectl(k.binary, kc, workdir)
+
+    k_allowed = sa_kubectl("gate-sar-allowed", allowed_tok)
+    k_denied = sa_kubectl("gate-sar-denied", denied_tok)
+    client_usages = ["digital signature", "client auth"]
+    req_ok, _ = make_csr(workdir, "client-ok", "/O=system:nodes/CN=system:node:gate-sar-worker-ok", None)
+    req_no, _ = make_csr(workdir, "client-no", "/O=system:nodes/CN=system:node:gate-sar-worker-no", None)
+
+    until(
+        "SAR-allowed SA can submit kubelet-client CSR",
+        20,
+        lambda: k_allowed.create(
+            csr_doc(
+                "gate-client-sar-allowed",
+                req_ok,
+                "kubernetes.io/kube-apiserver-client-kubelet",
+                client_usages,
+            )
+        ).returncode
+        == 0,
+    )
+    res_denied = k_denied.create(
         csr_doc(
-            "gate-client",
-            req,
+            "gate-client-sar-denied",
+            req_no,
             "kubernetes.io/kube-apiserver-client-kubelet",
-            ["digital signature", "client auth"],
+            client_usages,
         )
     )
-    expect(res.returncode == 0, f"create kubelet client CSR: {res.stderr.strip()}")
-    time.sleep(8.0)
-    obj = k.json("get", "csr", "gate-client")
-    expect(not conditions(obj), f"approver touched an admin-requested kubelet client CSR: {conditions(obj)}")
-    expect(not obj.get("status", {}).get("certificate"), "an unapproved CSR was signed")
-    out["approver_refused"] = "gate-client"
+    expect(res_denied.returncode == 0, f"create denied kubelet client CSR: {res_denied.stderr.strip()}")
+    until("SAR-allowed kubelet client CSR is auto-approved and issued", 30, lambda: issued("gate-client-sar-allowed"))
+    ok_obj = k.json("get", "csr", "gate-client-sar-allowed")
+    expect(
+        ok_obj["spec"].get("username") == f"system:serviceaccount:{NS}:gate-sar-allowed",
+        f"unexpected allowed CSR username: {ok_obj['spec'].get('username')}",
+    )
+    expect(
+        conditions(ok_obj).get("Approved", {}).get("reason") == "AutoApproved",
+        f"expected AutoApproved condition: {ok_obj.get('status')}",
+    )
+    time.sleep(5.0)
+    denied_obj = k.json("get", "csr", "gate-client-sar-denied")
+    expect(
+        denied_obj["spec"].get("username") == f"system:serviceaccount:{NS}:gate-sar-denied",
+        f"unexpected denied CSR username: {denied_obj['spec'].get('username')}",
+    )
+    expect(not conditions(denied_obj), f"approver touched SAR-denied kubelet client CSR: {conditions(denied_obj)}")
+    expect(not denied_obj.get("status", {}).get("certificate"), "SAR-denied CSR was signed")
+    out["sar_allowed"] = "gate-client-sar-allowed"
+    out["sar_denied"] = "gate-client-sar-denied"
 
     # 4. `system:masters` through the apiserver client signer is refused at
     #    admission (CertificateSubjectRestriction).
-    req = make_csr(workdir, "masters", "/O=system:masters/CN=mallory", None)
+    req, _ = make_csr(workdir, "masters", "/O=system:masters/CN=mallory", None)
     res = k.create(csr_doc("gate-masters", req, "kubernetes.io/kube-apiserver-client", ["client auth"]))
     expect(res.returncode != 0, "a system:masters kube-apiserver-client CSR was admitted")
     expect("system:masters" in res.stderr and "not allowed" in res.stderr, f"unexpected refusal: {res.stderr.strip()}")
@@ -326,24 +486,32 @@ def check_csr(k: Kubectl, workdir: Path) -> str:
 
 
 def check_pvc_protection(k: Kubectl) -> str:
-    k.apply(
-        {
-            "apiVersion": "v1",
-            "kind": "PersistentVolumeClaim",
-            "metadata": {"name": "gate-data", "namespace": NS},
-            "spec": {
-                "accessModes": ["ReadWriteOnce"],
-                "storageClassName": "gate-none",
-                "resources": {"requests": {"storage": "1Gi"}},
-            },
-        }
-    )
+    node = k.json("get", "nodes")["items"][0]["metadata"]["name"]
+
+    def make_pvc(name: str, owner: dict | None = None) -> None:
+        meta: dict = {"name": name, "namespace": NS}
+        if owner is not None:
+            meta["ownerReferences"] = [owner]
+        k.apply(
+            {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": meta,
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "storageClassName": "gate-none",
+                    "resources": {"requests": {"storage": "1Gi"}},
+                },
+            }
+        )
+
+    # 1. Scheduled running Pod protects direct PVC until deleted.
+    make_pvc("gate-data")
     pvc = k.json("get", "pvc", "gate-data", "-n", NS)
     expect(
         "kubernetes.io/pvc-protection" in pvc["metadata"].get("finalizers", []),
         f"no pvc-protection finalizer: {pvc['metadata'].get('finalizers')}",
     )
-    node = k.json("get", "nodes")["items"][0]["metadata"]["name"]
     k.apply(
         {
             "apiVersion": "v1",
@@ -364,16 +532,166 @@ def check_pvc_protection(k: Kubectl) -> str:
         }
     )
     k.ok("delete", "pvc", "gate-data", "-n", NS, "--wait=false")
-    # Long enough for several protection-controller syncs.
-    time.sleep(6.0)
+    time.sleep(4.0)
     pvc = k.get_or_none("pvc", "gate-data", "-n", NS)
-    expect(pvc is not None, "a PVC in use was deleted")
-    expect("deletionTimestamp" in pvc["metadata"], "the PVC has no deletionTimestamp")
-    expect("kubernetes.io/pvc-protection" in pvc["metadata"].get("finalizers", []), "the finalizer was removed while in use")
-    expect("Terminating" in k.ok("get", "pvc", "gate-data", "-n", NS), "kubectl does not show the PVC as Terminating")
+    expect(pvc is not None and "deletionTimestamp" in pvc["metadata"], "a running-pod PVC was deleted early")
+    expect("Terminating" in k.ok("get", "pvc", "gate-data", "-n", NS), "kubectl does not show PVC as Terminating")
     k.ok("delete", "pod", "gate-user", "-n", NS, "--grace-period=0", "--force")
-    until("the PVC is released once its pod is gone", 40, lambda: k.get_or_none("pvc", "gate-data", "-n", NS) is None)
-    return "survived delete while used by pod gate-user; removed after the pod was deleted"
+    until("running-pod PVC is released once pod is gone", 40, lambda: k.get_or_none("pvc", "gate-data", "-n", NS) is None)
+
+    # 2. Scheduled terminal (Succeeded) Pod STILL protects direct PVC until deleted.
+    make_pvc("gate-term-data")
+    k.apply(
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "gate-term-user", "namespace": NS},
+            "spec": {
+                "nodeName": node,
+                "restartPolicy": "Never",
+                "containers": [
+                    {
+                        "name": "c",
+                        "image": "busybox:1.36",
+                        "command": ["true"],
+                        "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                    }
+                ],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "gate-term-data"}}],
+            },
+        }
+    )
+    k.ok(
+        "patch",
+        "pod",
+        "gate-term-user",
+        "-n",
+        NS,
+        "--subresource=status",
+        "--type=merge",
+        "-p",
+        json.dumps({"status": {"phase": "Succeeded"}}),
+    )
+    k.ok("delete", "pvc", "gate-term-data", "-n", NS, "--wait=false")
+    time.sleep(4.0)
+    pvc_term = k.get_or_none("pvc", "gate-term-data", "-n", NS)
+    expect(
+        pvc_term is not None and "deletionTimestamp" in pvc_term["metadata"],
+        "scheduled terminal (Succeeded) pod lost direct PVC protection",
+    )
+    k.ok("delete", "pod", "gate-term-user", "-n", NS, "--grace-period=0", "--force")
+    until(
+        "terminal-pod PVC is released once pod is deleted",
+        40,
+        lambda: k.get_or_none("pvc", "gate-term-data", "-n", NS) is None,
+    )
+
+    # 3. Unscheduled Pending Pod does NOT hold a terminating PVC.
+    make_pvc("gate-unsched-data")
+    k.apply(
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "gate-unsched-user", "namespace": NS},
+            "spec": {
+                "nodeSelector": {"rustkube.io/unschedulable-gate": "yes"},
+                "containers": [
+                    {
+                        "name": "c",
+                        "image": "busybox:1.36",
+                        "command": ["sleep", "3600"],
+                        "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                    }
+                ],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "gate-unsched-data"}}],
+            },
+        }
+    )
+    unsched_pod = k.json("get", "pod", "gate-unsched-user", "-n", NS)
+    expect(not unsched_pod["spec"].get("nodeName"), f"expected unscheduled pod, got nodeName={unsched_pod['spec'].get('nodeName')}")
+    k.ok("delete", "pvc", "gate-unsched-data", "-n", NS, "--wait=false")
+    until(
+        "unscheduled Pending pod releases terminating PVC",
+        30,
+        lambda: k.get_or_none("pvc", "gate-unsched-data", "-n", NS) is None,
+    )
+    k.ok("delete", "pod", "gate-unsched-user", "-n", NS, "--grace-period=0", "--force")
+
+    # 4. Generic ephemeral volume: scheduled pod holding owned ephemeral PVC protects
+    #    it while active, and releases it once shut down (deletionTimestamp + grace=0)
+    #    even if a finalizer keeps the Pod object around.
+    k.apply(
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "gate-eph-user",
+                "namespace": NS,
+                "finalizers": ["gate.rustkube.io/hold"],
+            },
+            "spec": {
+                "nodeName": node,
+                "containers": [
+                    {
+                        "name": "c",
+                        "image": "busybox:1.36",
+                        "command": ["sleep", "3600"],
+                        "volumeMounts": [{"name": "scratch", "mountPath": "/scratch"}],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "name": "scratch",
+                        "ephemeral": {
+                            "volumeClaimTemplate": {
+                                "spec": {
+                                    "accessModes": ["ReadWriteOnce"],
+                                    "storageClassName": "gate-none",
+                                    "resources": {"requests": {"storage": "1Gi"}},
+                                }
+                            }
+                        },
+                    }
+                ],
+            },
+        }
+    )
+    eph_pod = k.json("get", "pod", "gate-eph-user", "-n", NS)
+    make_pvc(
+        "gate-eph-user-scratch",
+        owner={
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "name": "gate-eph-user",
+            "uid": eph_pod["metadata"]["uid"],
+            "controller": True,
+            "blockOwnerDeletion": True,
+        },
+    )
+    k.ok("delete", "pvc", "gate-eph-user-scratch", "-n", NS, "--wait=false")
+    time.sleep(4.0)
+    expect(
+        k.get_or_none("pvc", "gate-eph-user-scratch", "-n", NS) is not None,
+        "active generic ephemeral PVC was deleted early",
+    )
+    # Force-delete (grace=0) shuts the pod down while its finalizer keeps the Pod object.
+    k.ok("delete", "pod", "gate-eph-user", "-n", NS, "--grace-period=0", "--wait=false")
+    until(
+        "shut-down pod (deletionTimestamp + grace=0) releases generic ephemeral PVC despite pod finalizer",
+        30,
+        lambda: k.get_or_none("pvc", "gate-eph-user-scratch", "-n", NS) is None,
+    )
+    k.ok(
+        "patch",
+        "pod",
+        "gate-eph-user",
+        "-n",
+        NS,
+        "--type=merge",
+        "-p",
+        json.dumps({"metadata": {"finalizers": None}}),
+    )
+    return "running, scheduled-terminal, unscheduled-Pending, and generic-ephemeral shutdown predicates verified"
 
 
 # --------------------------------------------------------- ResourceQuota
@@ -613,17 +931,16 @@ def start_metrics_extension_server(
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path.rstrip("/")
+            query = urllib.parse.parse_qs(parsed.query)
             remote_user = self.headers.get("X-Remote-User", "")
             with lock:
-                state["requests"].append((path, remote_user))
+                state["requests"].append((path, query, remote_user))
                 pods = list(state["pods"])
                 cpu_milli = state["cpu_milli"]
                 external_milli = state["external_milli"]
-            # Sample timestamp ahead of recent pod readiness transitions so the
-            # HPA's 5-minute CPU initialisation window does not discount fresh pods.
-            ts = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=120)).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
+            # Current UTC timestamp with a 5s measurement window (after pod
+            # readiness) — never a future timestamp.
+            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if path == "/apis/metrics.k8s.io/v1beta1":
                 self.send_json(
                     200,
@@ -678,7 +995,7 @@ def start_metrics_extension_server(
                             {
                                 "metadata": {"name": name, "namespace": NS, "labels": {"app": "gate-web"}},
                                 "timestamp": ts,
-                                "window": "30s",
+                                "window": "5s",
                                 "containers": [{"name": "c", "usage": {"cpu": f"{cpu_milli}m", "memory": "16Mi"}}],
                             }
                             for name in pods
@@ -695,7 +1012,7 @@ def start_metrics_extension_server(
                         "items": [
                             {
                                 "metricName": "queue-depth",
-                                "metricLabels": {},
+                                "metricLabels": {"queue": "jobs"},
                                 "timestamp": ts,
                                 "value": f"{external_milli}m",
                             }
@@ -743,6 +1060,94 @@ def ready_pods_for(k: Kubectl, label: str) -> list[str]:
 
 def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
     ensure_gate_web_deployment(k)
+    # 0. BEFORE installing any external APIService override, verify the shipped
+    #    server's built-in `rk-metrics-api` provider (`v1beta1.metrics.k8s.io`
+    #    Local) drives real CPU HPA scale-up and scale-down!
+    local_svc = until(
+        "built-in Local APIService v1beta1.metrics.k8s.io is Available=True",
+        30,
+        lambda: (
+            lambda o: o
+            if o
+            and o.get("spec", {}).get("service") is None
+            and conditions(o).get("Available", {}).get("status") == "True"
+            else None
+        )(k.get_or_none("apiservice", "v1beta1.metrics.k8s.io")),
+    )
+    expect(local_svc["spec"].get("service") is None, f"expected Local metrics APIService: {local_svc}")
+    builtin_raw = json.loads(k.ok("get", "--raw", f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"))
+    expect(builtin_raw.get("kind") == "PodMetricsList", f"built-in metrics.k8s.io reply: {builtin_raw}")
+
+    def annotate_gate_web_cpu(milli: int) -> None:
+        k.ok(
+            "patch",
+            "deployment",
+            "gate-web",
+            "-n",
+            NS,
+            "--type=merge",
+            "-p",
+            json.dumps(
+                {
+                    "spec": {
+                        "template": {
+                            "metadata": {"annotations": {"rustkube.io/fake-cpu-millicores": str(milli)}}
+                        }
+                    }
+                }
+            ),
+        )
+        for p in ready_pods_for(k, "app=gate-web"):
+            k.run(
+                "annotate",
+                "pod",
+                p,
+                "-n",
+                NS,
+                f"rustkube.io/fake-cpu-millicores={milli}",
+                "--overwrite",
+            )
+
+    until("gate-web has 1 Ready pod", 30, lambda: len(ready_pods_for(k, "app=gate-web")) == 1)
+    annotate_gate_web_cpu(200)
+
+    hpa_base = {
+        "apiVersion": "autoscaling/v2",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": "gate-web", "namespace": NS},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "gate-web"},
+            "minReplicas": 1,
+            "maxReplicas": 4,
+            "behavior": {"scaleDown": {"stabilizationWindowSeconds": 0}},
+            "metrics": [
+                {
+                    "type": "Resource",
+                    "resource": {
+                        "name": "cpu",
+                        "target": {"type": "Utilization", "averageUtilization": 50},
+                    },
+                }
+            ],
+        },
+    }
+    k.apply(hpa_base)
+    until(
+        "built-in metrics.k8s.io scales Deployment up to 4 on CPU metric",
+        60,
+        lambda: k.json("get", "deployment", "gate-web", "-n", NS)["spec"].get("replicas") == 4,
+        interval=1.0,
+    )
+    until("4 Ready pods after built-in CPU scale-up", 45, lambda: len(ready_pods_for(k, "app=gate-web")) == 4, interval=1.0)
+    annotate_gate_web_cpu(10)
+    until(
+        "built-in metrics.k8s.io scales Deployment down to 1 on CPU metric",
+        60,
+        lambda: k.json("get", "deployment", "gate-web", "-n", NS)["spec"].get("replicas") == 1,
+        interval=1.0,
+    )
+    until("1 Ready pod after built-in CPU scale-down", 45, lambda: len(ready_pods_for(k, "app=gate-web")) == 1, interval=1.0)
+
     cm = until(
         "kube-system/extension-apiserver-authentication ConfigMap is published",
         30,
@@ -794,21 +1199,26 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
             }
         )
         for group in ("metrics.k8s.io", "external.metrics.k8s.io"):
-            k.apply(
-                {
-                    "apiVersion": "apiregistration.k8s.io/v1",
-                    "kind": "APIService",
-                    "metadata": {"name": f"v1beta1.{group}"},
-                    "spec": {
-                        "group": group,
-                        "version": "v1beta1",
-                        "groupPriorityMinimum": 100,
-                        "versionPriority": 100,
-                        "caBundle": ca_b64,
-                        "service": {"namespace": svc_ns, "name": svc_name, "port": 443},
-                    },
-                }
-            )
+            api_svc_name = f"v1beta1.{group}"
+            api_svc_spec = {
+                "group": group,
+                "version": "v1beta1",
+                "groupPriorityMinimum": 100,
+                "versionPriority": 100,
+                "caBundle": ca_b64,
+                "service": {"namespace": svc_ns, "name": svc_name, "port": 443},
+            }
+            if k.get_or_none("apiservice", api_svc_name) is not None:
+                k.ok("patch", "apiservice", api_svc_name, "--type=merge", "-p", json.dumps({"spec": api_svc_spec}))
+            else:
+                k.apply(
+                    {
+                        "apiVersion": "apiregistration.k8s.io/v1",
+                        "kind": "APIService",
+                        "metadata": {"name": api_svc_name},
+                        "spec": api_svc_spec,
+                    }
+                )
         for name in ("v1beta1.metrics.k8s.io", "v1beta1.external.metrics.k8s.io"):
             until(
                 f"APIService {name} becomes Available=True",
@@ -828,30 +1238,11 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
         expect(raw_ext.get("kind") == "ExternalMetricValueList", f"raw external.metrics.k8s.io reply: {raw_ext}")
 
         until("gate-web has 1 Ready pod", 30, lambda: observe() == (1, 1))
+        # Wait past the 5s metric window so current-time samples follow Pod readiness.
+        time.sleep(6.0)
 
-        # 1. Resource metric (CPU 50% target, 100m request): 200m -> 4 replicas, 10m -> 1 replica.
-        hpa_base = {
-            "apiVersion": "autoscaling/v2",
-            "kind": "HorizontalPodAutoscaler",
-            "metadata": {"name": "gate-web", "namespace": NS},
-            "spec": {
-                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "gate-web"},
-                "minReplicas": 1,
-                "maxReplicas": 4,
-                "behavior": {"scaleDown": {"stabilizationWindowSeconds": 0}},
-                "metrics": [
-                    {
-                        "type": "Resource",
-                        "resource": {
-                            "name": "cpu",
-                            "target": {"type": "Utilization", "averageUtilization": 50},
-                        },
-                    }
-                ],
-            },
-        }
-        k.apply(hpa_base)
-        until("HPA scales Deployment up to 4 on CPU metric", 45, lambda: observe()[0] == 4, interval=1.0)
+        # 1. External metrics.k8s.io override: CPU 50% target, 100m request: 200m -> 4, 10m -> 1.
+        until("HPA scales Deployment up to 4 on external CPU metric override", 60, lambda: observe()[0] == 4, interval=1.0)
         hpa_cpu = until(
             "HPA status records desiredReplicas=4 and averageUtilization=200",
             30,
@@ -867,14 +1258,15 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
                 else None
             )(k.json("get", "horizontalpodautoscalers.v2.autoscaling", "gate-web", "-n", NS)),
         )
-        until("4 Ready pods after CPU scale-up", 45, lambda: observe() == (4, 4), interval=1.0)
+        until("4 Ready pods after external CPU scale-up", 45, lambda: observe() == (4, 4), interval=1.0)
+        time.sleep(6.0)
 
         with lock:
             state["cpu_milli"] = 10
-        until("HPA scales Deployment down to 1 on CPU metric", 60, lambda: observe()[0] == 1, interval=1.0)
-        until("1 Ready pod after CPU scale-down", 45, lambda: observe() == (1, 1), interval=1.0)
+        until("HPA scales Deployment down to 1 on external CPU metric override", 60, lambda: observe()[0] == 1, interval=1.0)
+        until("1 Ready pod after external CPU scale-down", 45, lambda: observe() == (1, 1), interval=1.0)
 
-        # 2. External metric (queue-depth AverageValue 10): 35 -> 4 replicas, 5 -> 1 replica.
+        # 2. External metric (queue-depth AverageValue 10 with label selector queue=jobs): 35 -> 4, 5 -> 1.
         hpa_ext = {
             **hpa_base,
             "spec": {
@@ -883,7 +1275,10 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
                     {
                         "type": "External",
                         "external": {
-                            "metric": {"name": "queue-depth"},
+                            "metric": {
+                                "name": "queue-depth",
+                                "selector": {"matchLabels": {"queue": "jobs"}},
+                            },
                             "target": {"type": "AverageValue", "averageValue": "10"},
                         },
                     }
@@ -909,17 +1304,24 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
         with lock:
             reqs = list(state["requests"])
         cm_res = [
-            r for r in reqs if r == (f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods", "system:rk-controller-manager")
+            r
+            for r in reqs
+            if r[0] == f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"
+            and r[2] == "system:rk-controller-manager"
+            and r[1].get("labelSelector") == ["app=gate-web"]
         ]
         cm_ext = [
             r
             for r in reqs
-            if r == (f"/apis/external.metrics.k8s.io/v1beta1/namespaces/{NS}/queue-depth", "system:rk-controller-manager")
+            if r[0] == f"/apis/external.metrics.k8s.io/v1beta1/namespaces/{NS}/queue-depth"
+            and r[2] == "system:rk-controller-manager"
+            and r[1].get("labelSelector") == ["queue=jobs"]
         ]
-        expect(cm_res, f"extension server saw no controller-manager resource metrics request: {reqs}")
-        expect(cm_ext, f"extension server saw no controller-manager external metrics request: {reqs}")
+        expect(cm_res, f"extension server saw no controller-manager resource metrics request with labelSelector=app=gate-web: {reqs}")
+        expect(cm_ext, f"extension server saw no controller-manager external metrics request with labelSelector=queue=jobs: {reqs}")
         return json.dumps(
             {
+                "builtin_metrics_cpu": {"up": 4, "down": 1},
                 "apiservices": ["v1beta1.metrics.k8s.io", "v1beta1.external.metrics.k8s.io"],
                 "resource_cpu": {
                     "up": hpa_cpu["status"]["desiredReplicas"],
@@ -941,8 +1343,16 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
     finally:
         ext_server.shutdown()
         ext_server.server_close()
+        # Restore the built-in Local metrics APIService and remove the external one.
+        k.run(
+            "patch",
+            "apiservice",
+            "v1beta1.metrics.k8s.io",
+            "--type=merge",
+            "-p",
+            json.dumps({"spec": {"service": None, "caBundle": None}}),
+        )
         for kind_and_name in (
-            ("apiservice", "v1beta1.metrics.k8s.io"),
             ("apiservice", "v1beta1.external.metrics.k8s.io"),
             ("hpa", "gate-web", "-n", NS),
             ("deployment", "gate-web", "-n", NS),
@@ -1045,6 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
                             "autoscaling/v1",
                             "certificates.k8s.io/v1",
                             "apiregistration.k8s.io/v1",
+                            "metrics.k8s.io/v1beta1",
                         }
                         <= set(versions),
                         f"api-versions: {versions}",

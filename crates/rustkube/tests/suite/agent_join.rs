@@ -1525,7 +1525,8 @@ async fn start_claims_server(name: &str) -> (PathBuf, ServerHandle, RemoteClient
         "metadata":{"name":"test-node-bootstrapper"},
         "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:node-bootstrapper"},
         "subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:bootstrappers"},
-                    {"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"}]}"#;
+                    {"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"},
+                    {"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"manual-requester"}]}"#;
     admin
         .create(
             &ctx(),
@@ -1910,8 +1911,12 @@ async fn every_issued_kubelet_client_cert_is_claimed_and_backfilled_before_gc() 
     };
     let now = unix_now();
 
-    // (a) Manual, operator-approved request.
-    let (m, _) = Box::pin(create_csr_as(&admin, &ctx(), "manual-m", "node-m")).await;
+    // (a) Manual, operator-approved request (requester has create-CSR RBAC
+    //     only — no `nodeclient`/`selfnodeclient` SAR auto-approval).
+    let mut manual_id = Identity::new("manual-requester");
+    manual_id.groups = vec!["system:authenticated".to_owned()];
+    let manual_ctx = ctx().with_impersonate(manual_id);
+    let (m, _) = Box::pin(create_csr_as(&admin, &manual_ctx, "manual-m", "node-m")).await;
     assert!(
         !m.0.spec
             .groups

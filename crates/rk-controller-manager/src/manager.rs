@@ -142,8 +142,10 @@ use crate::workloads::{
 /// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
 /// (legacy Secret-based tokens), `ephemeral-volume`,
 /// `persistentvolume-expander`, `validatingadmissionpolicy-status`,
-/// `service-cidr`, the `kubernetes.io/kube-apiserver-client` and
-/// `kubernetes.io/legacy-unknown` CSR signers.
+/// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
+/// signer. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
+/// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
+/// retains the name only for compatibility with pre-v1 stored data.)
 ///
 /// **Left out on purpose:**
 /// * `bootstrap-signer`, `token-cleaner` — disabled by default upstream

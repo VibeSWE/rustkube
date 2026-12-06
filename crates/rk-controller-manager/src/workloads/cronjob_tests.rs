@@ -64,6 +64,7 @@ struct Fake {
     real_cj: CronJob,
     created: Mutex<Vec<Job>>,
     deleted: Mutex<Vec<String>>,
+    deleted_uids: Mutex<Vec<(String, String, Option<String>)>>,
 }
 
 impl Fake {
@@ -75,6 +76,7 @@ impl Fake {
             real_cj,
             created: Mutex::new(Vec::new()),
             deleted: Mutex::new(Vec::new()),
+            deleted_uids: Mutex::new(Vec::new()),
         }
     }
 }
@@ -126,11 +128,21 @@ impl JobControl for Fake {
         Ok(job)
     }
 
-    async fn delete_job(&self, _namespace: &str, name: &str) -> Result<(), ControllerError> {
+    async fn delete_job(
+        &self,
+        namespace: &str,
+        name: &str,
+        uid: Option<&str>,
+    ) -> Result<(), ControllerError> {
         if self.err {
             return Err(status_err(400, "BadRequest", "request is invalid"));
         }
         self.deleted.lock().unwrap().push(name.to_owned());
+        self.deleted_uids.lock().unwrap().push((
+            namespace.to_owned(),
+            name.to_owned(),
+            uid.map(str::to_owned),
+        ));
         Ok(())
     }
 
@@ -462,11 +474,12 @@ fn test_controller_v2_sync_cron_job() {
     }
 }
 
-fn finished_job(name: &str, started: i64) -> Arc<JobObj> {
+fn finished_job(cj: &CronJob, name: &str, started: i64) -> Arc<JobObj> {
     let mut j = Job::default();
-    j.metadata.namespace = "foo-ns".to_owned();
+    j.metadata.namespace.clone_from(&cj.metadata.namespace);
     j.metadata.name = name.to_owned();
     j.metadata.uid = name.to_owned();
+    j.metadata.owner_references = vec![new_controller_ref(cj)];
     j.status.start_time = Some(Time::from_unix_seconds(started));
     j.status.conditions = vec![JobCondition {
         type_: "Complete".to_owned(),
@@ -507,6 +520,7 @@ fn test_controller_v2_cleanup_finished_jobs() {
     let mut cj = CronJob::default();
     cj.metadata.namespace = "foo-ns".to_owned();
     cj.metadata.name = "fooer".to_owned();
+    cj.metadata.uid = "fooer-uid".to_owned();
     cj.spec.schedule = "0 * * * ?".to_owned();
     cj.spec.job_template.metadata.labels = Some([("key".to_owned(), "value".to_owned())].into());
     cj.status.last_schedule_time = Some(Time::from_unix_seconds(JUST_AFTER_THE_PRIOR_HOUR));
@@ -515,8 +529,12 @@ fn test_controller_v2_cleanup_finished_jobs() {
     // quota being reached (avoiding a deadlock)"
     cj.spec.successful_jobs_history_limit = Some(1);
     let jobs = [
-        finished_job("finished-job-started-hour-ago", JUST_BEFORE_THE_PRIOR_HOUR),
-        finished_job("finished-job-started-minute-ago", JUST_BEFORE_THE_HOUR),
+        finished_job(
+            &cj,
+            "finished-job-started-hour-ago",
+            JUST_BEFORE_THE_PRIOR_HOUR,
+        ),
+        finished_job(&cj, "finished-job-started-minute-ago", JUST_BEFORE_THE_HOUR),
     ];
     let mut control = Fake::new(cj.clone());
     control.create_err = CreateErr::Internal;
@@ -908,4 +926,78 @@ fn concurrency_policies_with_a_running_job() {
             "{policy}: next run"
         );
     }
+}
+
+/// R2 P1-2: `Replace` must verify namespace, controller owner, and expected UID
+/// before deleting an active Job so a newly created unrelated Job reusing the
+/// same name is never deleted.
+#[test]
+fn r2_p1_2_cronjob_replace_does_not_delete_unrelated_job_with_reused_name() {
+    let mut cj = cron_job();
+    cj.spec.schedule = "0 * * * ?".to_owned();
+    cj.spec.concurrency_policy = "Replace".to_owned();
+    cj.metadata.creation_timestamp = Time::from_unix_seconds(JUST_BEFORE_THE_PRIOR_HOUR);
+    cj.status.last_schedule_time = Some(Time::from_unix_seconds(TOP_OF_THE_HOUR - 3600));
+
+    // Active status references an earlier Job that disappeared.
+    let mut original = job_from_template(&cj, TOP_OF_THE_HOUR - 3600).unwrap();
+    original.metadata.uid = "uid-original".to_owned();
+    cj.status.active = vec![object_ref(&original)];
+
+    // Before reconciliation, an unrelated Job took the exact same name in the
+    // CronJob's namespace (different UID, no controller ownerReference to `cj`).
+    let mut unrelated = Job::default();
+    unrelated.metadata.name = original.metadata.name.clone();
+    unrelated.metadata.namespace = cj.metadata.namespace.clone();
+    unrelated.metadata.uid = "uid-unrelated".to_owned();
+
+    let mut control = Fake::new(cj.clone());
+    control.job = Some(unrelated);
+    let (got, outcome) = sync_once(&control, &cj, &[], JUST_AFTER_THE_HOUR);
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(
+        control.deleted.lock().unwrap().is_empty(),
+        "Replace must NEVER delete an unrelated Job that reused an active Job's name; deleted={:?}",
+        *control.deleted.lock().unwrap()
+    );
+    assert!(
+        !in_active_list(&got, "uid-original"),
+        "stale active reference must be pruned"
+    );
+    assert_eq!(control.created.lock().unwrap().len(), 1);
+
+    // History cleanup must pass observed UID precondition and refuse unowned jobs.
+    let mut cj_hist = cron_job();
+    cj_hist.spec.successful_jobs_history_limit = Some(1);
+    let owned_old = finished_job(&cj_hist, "owned-old", JUST_BEFORE_THE_PRIOR_HOUR);
+    let owned_new = finished_job(&cj_hist, "owned-new", JUST_BEFORE_THE_HOUR);
+    let mut foreign = Job::default();
+    foreign.metadata.namespace = cj_hist.metadata.namespace.clone();
+    foreign.metadata.name = "foreign-oldest".to_owned();
+    foreign.metadata.uid = "uid-foreign".to_owned();
+    foreign.status.start_time = Some(Time::from_unix_seconds(JUST_BEFORE_THE_PRIOR_HOUR - 600));
+    foreign.status.conditions = vec![JobCondition {
+        type_: "Complete".to_owned(),
+        status: "True".to_owned(),
+        ..JobCondition::default()
+    }];
+    let hist_control = Fake::new(cj_hist.clone());
+    let mut events = Vec::new();
+    let mut cj_copy = cj_hist.clone();
+    block_on(cleanup_finished_jobs(
+        &hist_control,
+        &mut cj_copy,
+        &[Arc::new(Kube::new(foreign)), owned_old, owned_new],
+        &mut events,
+    ));
+    let deleted = hist_control.deleted_uids.lock().unwrap();
+    assert_eq!(
+        *deleted,
+        vec![(
+            cj_hist.metadata.namespace.clone(),
+            "owned-old".to_owned(),
+            Some("owned-old".to_owned())
+        )],
+        "history cleanup must pass observed UID precondition and never delete foreign jobs"
+    );
 }

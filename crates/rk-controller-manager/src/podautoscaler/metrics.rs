@@ -216,15 +216,83 @@ pub struct MetricsQuery {
 pub type MetricsFetchFuture =
     Pin<Box<dyn Future<Output = Result<Vec<serde_json::Value>, String>> + Send>>;
 
+/// Future resolving the preferred supported `custom.metrics.k8s.io` version
+/// (`"v1beta2"` or `"v1beta1"`) from discovery.
+pub type CustomVersionFuture = Pin<Box<dyn Future<Output = Result<&'static str, String>> + Send>>;
+
+type FetchFn = Arc<dyn Fn(MetricsQuery) -> MetricsFetchFuture + Send + Sync>;
+type CustomVersionFn = Arc<dyn Fn() -> CustomVersionFuture + Send + Sync>;
+
+/// Selects a supported `custom.metrics.k8s.io` API version (`v1beta2` or
+/// `v1beta1`) from an `APIGroup` discovery JSON document.
+///
+/// # Errors
+/// When the document advertises neither `v1beta2` nor `v1beta1`.
+pub fn select_custom_metrics_version(
+    group_doc: &serde_json::Value,
+) -> Result<&'static str, String> {
+    let supported = |v: &str| match v {
+        "v1beta2" => Some("v1beta2"),
+        "v1beta1" => Some("v1beta1"),
+        _ => None,
+    };
+    if let Some(pref) = group_doc
+        .get("preferredVersion")
+        .and_then(|p| p.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(supported)
+    {
+        return Ok(pref);
+    }
+    let mut found_v1beta1 = false;
+    if let Some(versions) = group_doc
+        .get("versions")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in versions {
+            match entry.get("version").and_then(serde_json::Value::as_str) {
+                Some("v1beta2") => return Ok("v1beta2"),
+                Some("v1beta1") => found_v1beta1 = true,
+                _ => {}
+            }
+        }
+    }
+    if found_v1beta1 {
+        return Ok("v1beta1");
+    }
+    Err(
+        "no supported custom.metrics.k8s.io API version (v1beta2 or v1beta1) found in discovery"
+            .to_owned(),
+    )
+}
+
 /// The transport of [`RestMetricsClient`]: answers a [`MetricsQuery`] with
-/// the `items` of the returned list (a single object answers as one item).
+/// the `items` of the returned list (and optionally discovers the served
+/// `custom.metrics.k8s.io` version).
 #[derive(Clone)]
-pub struct MetricsFetch(Arc<dyn Fn(MetricsQuery) -> MetricsFetchFuture + Send + Sync>);
+pub struct MetricsFetch {
+    fetch: FetchFn,
+    discover_custom_version: Option<CustomVersionFn>,
+}
 
 impl MetricsFetch {
     /// Wraps a transport function.
     pub fn new(f: impl Fn(MetricsQuery) -> MetricsFetchFuture + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
+        Self {
+            fetch: Arc::new(f),
+            discover_custom_version: None,
+        }
+    }
+
+    /// Attaches a `custom.metrics.k8s.io` version discovery callback (returns
+    /// `"v1beta2"` or `"v1beta1"`).
+    #[must_use]
+    pub fn with_custom_version_discovery(
+        mut self,
+        f: impl Fn() -> CustomVersionFuture + Send + Sync + 'static,
+    ) -> Self {
+        self.discover_custom_version = Some(Arc::new(f));
+        self
     }
 }
 
@@ -318,13 +386,20 @@ impl RestMetricsClient {
 
     async fn items(&self, q: MetricsQuery) -> Result<Vec<serde_json::Value>, String> {
         let api = q.api;
-        let items = (self.fetch.0)(q)
+        let items = (self.fetch.fetch)(q)
             .await
             .map_err(|e| format!("unable to fetch metrics from {api} metrics API: {e}"))?;
         if items.is_empty() {
             return Err(format!("no metrics returned from {api} metrics API"));
         }
         Ok(items)
+    }
+
+    async fn custom_metrics_version(&self) -> Result<&'static str, String> {
+        match &self.fetch.discover_custom_version {
+            Some(discover) => discover().await,
+            None => Ok("v1beta2"),
+        }
     }
 }
 
@@ -348,13 +423,28 @@ pub fn time_nanos(t: &Time) -> Nanos {
     Nanos::from(t.unix_seconds()) * 1_000_000_000 + Nanos::from(t.nanos())
 }
 
-fn json_milli(v: Option<&serde_json::Value>) -> Option<i64> {
-    let q = match v? {
-        serde_json::Value::String(s) => Quantity::parse(s).ok()?,
-        serde_json::Value::Number(n) => Quantity::parse(&n.to_string()).ok()?,
-        _ => return None,
+fn parse_json_milli(v: Option<&serde_json::Value>, field: &str) -> Result<i64, String> {
+    let val = v.ok_or_else(|| format!("missing metric quantity {field}"))?;
+    let raw = match val {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Number(n) => {
+            let s = n.to_string();
+            let q = Quantity::parse(&s)
+                .map_err(|e| format!("invalid metric quantity {field} ({s:?}): {e}"))?;
+            return q
+                .as_milli_i64()
+                .ok_or_else(|| format!("out-of-range metric quantity {field} ({s:?})"));
+        }
+        other => {
+            return Err(format!(
+                "invalid metric quantity {field}: unexpected {other}"
+            ));
+        }
     };
+    let q = Quantity::parse(raw)
+        .map_err(|e| format!("invalid metric quantity {field} ({raw:?}): {e}"))?;
     q.as_milli_i64()
+        .ok_or_else(|| format!("out-of-range metric quantity {field} ({raw:?})"))
 }
 
 /// Go `time.ParseDuration` for the forms the metrics API emits
@@ -413,27 +503,49 @@ impl MetricsClient for RestMetricsClient {
                 metric_label_selector: String::new(),
             })
             .await?;
+        let fail = |e: String| format!("unable to fetch metrics from resource metrics API: {e}");
         let mut res = PodMetricsInfo::new();
         for m in &items {
-            let name = at(m, &["metadata", "name"]).as_str().unwrap_or_default();
+            if !m.is_object() {
+                return Err(fail("expected PodMetrics JSON object item".to_owned()));
+            }
+            let Some(name) = at(m, &["metadata", "name"]).as_str() else {
+                return Err(fail("missing metadata.name in PodMetrics item".to_owned()));
+            };
             let sample = |value| PodMetric {
                 timestamp: json_time(at(m, &["timestamp"])),
                 window: json_window(at(m, &["window"])),
                 value,
             };
-            let containers = at(m, &["containers"])
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
+            let containers = match m.get("containers") {
+                None | Some(serde_json::Value::Null) => &[][..],
+                Some(serde_json::Value::Array(arr)) => arr.as_slice(),
+                Some(_) => return Err(fail("containers field must be an array".to_owned())),
+            };
             if container.is_empty() {
                 // `getPodMetrics`: every container must report the resource.
                 let mut sum = 0i64;
                 let mut missing = containers.is_empty();
                 for c in containers {
-                    match json_milli(at(c, &["usage"]).get(resource)) {
-                        Some(v) => sum = sum.saturating_add(v),
-                        None => {
+                    let Some(usage) = c.get("usage") else {
+                        missing = true;
+                        break;
+                    };
+                    if usage.is_null() {
+                        missing = true;
+                        break;
+                    }
+                    if !usage.is_object() {
+                        return Err(fail("container usage must be a JSON object".to_owned()));
+                    }
+                    match usage.get(resource) {
+                        None | Some(serde_json::Value::Null) => {
                             missing = true;
                             break;
+                        }
+                        Some(raw) => {
+                            let v = parse_json_milli(Some(raw), resource).map_err(fail)?;
+                            sum = sum.saturating_add(v);
                         }
                     }
                 }
@@ -445,8 +557,14 @@ impl MetricsClient for RestMetricsClient {
                 .find(|c| at(c, &["name"]).as_str() == Some(container))
             {
                 // `getContainerMetrics`.
-                if let Some(v) = json_milli(at(c, &["usage"]).get(resource)) {
-                    res.insert(name.to_owned(), sample(v));
+                if let Some(usage) = c.get("usage").filter(|u| !u.is_null()) {
+                    if !usage.is_object() {
+                        return Err(fail("container usage must be a JSON object".to_owned()));
+                    }
+                    if let Some(raw) = usage.get(resource).filter(|u| !u.is_null()) {
+                        let v = parse_json_milli(Some(raw), resource).map_err(fail)?;
+                        res.insert(name.to_owned(), sample(v));
+                    }
                 }
             }
         }
@@ -460,36 +578,46 @@ impl MetricsClient for RestMetricsClient {
         selector: &Selector,
         metric_selector: &Selector,
     ) -> Result<PodMetricsInfo, String> {
+        let fail = |e: String| format!("unable to fetch metrics from custom metrics API: {e}");
+        let version = self.custom_metrics_version().await.map_err(fail)?;
         let items = self
             .items(MetricsQuery {
                 api: "custom",
                 group: "custom.metrics.k8s.io",
-                version: "v1beta2",
+                version,
                 namespace: namespace.to_owned(),
                 path: format!("pods/*/{metric_name}"),
                 label_selector: selector.to_string(),
                 metric_label_selector: metric_selector.to_string(),
             })
             .await?;
-        Ok(items
-            .iter()
-            .map(|m| {
-                let window = at(m, &["windowSeconds"])
-                    .as_u64()
-                    .map_or(DEFAULT_METRIC_WINDOW, Duration::from_secs);
-                (
-                    at(m, &["describedObject", "name"])
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    PodMetric {
-                        timestamp: json_time(at(m, &["timestamp"])),
-                        window,
-                        value: json_milli(m.get("value")).unwrap_or(0),
-                    },
-                )
-            })
-            .collect())
+        let mut res = PodMetricsInfo::new();
+        for m in &items {
+            if !m.is_object() {
+                return Err(fail("expected MetricValue JSON object item".to_owned()));
+            }
+            let Some(name) = at(m, &["describedObject", "name"])
+                .as_str()
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(fail(
+                    "missing describedObject.name in MetricValue item".to_owned(),
+                ));
+            };
+            let value = parse_json_milli(m.get("value"), "value").map_err(fail)?;
+            let window = at(m, &["windowSeconds"])
+                .as_u64()
+                .map_or(DEFAULT_METRIC_WINDOW, Duration::from_secs);
+            res.insert(
+                name.to_owned(),
+                PodMetric {
+                    timestamp: json_time(at(m, &["timestamp"])),
+                    window,
+                    value,
+                },
+            );
+        }
+        Ok(res)
     }
 
     async fn get_object_metric(
@@ -502,11 +630,15 @@ impl MetricsClient for RestMetricsClient {
         // `schema.ParseGroupVersion` + `mapper.RESTMapping`.
         let group = object.api_version.split_once('/').map_or("", |(g, _)| g);
         let fail = |e: String| format!("unable to fetch metrics from custom metrics API: {e}");
+        let version = self.custom_metrics_version().await.map_err(fail)?;
         let (ns, path) = if object.kind == "Namespace" && group.is_empty() {
-            // Root scoped: `namespaces/<name>/metrics/<metric>`.
+            // Upstream `customMetricsClient.GetObjectMetric`: root-scoped
+            // `namespaces/<hpa-ns>/metrics/<metric>`. Always uses the HPA's
+            // own namespace, never `describedObject.name`, so an HPA cannot
+            // cross the namespace boundary.
             (
                 String::new(),
-                format!("namespaces/{}/metrics/{metric_name}", object.name),
+                format!("namespaces/{namespace}/metrics/{metric_name}"),
             )
         } else {
             let Some(info) = self
@@ -531,10 +663,10 @@ impl MetricsClient for RestMetricsClient {
                 format!("{resource}/{}/{metric_name}", object.name),
             )
         };
-        let items = (self.fetch.0)(MetricsQuery {
+        let items = (self.fetch.fetch)(MetricsQuery {
             api: "custom",
             group: "custom.metrics.k8s.io",
-            version: "v1beta2",
+            version,
             namespace: ns,
             path,
             label_selector: String::new(),
@@ -543,7 +675,12 @@ impl MetricsClient for RestMetricsClient {
         .await
         .map_err(fail)?;
         match items.as_slice() {
-            [one] => Ok(json_milli(one.get("value")).unwrap_or(0)),
+            [one] => {
+                if !one.is_object() {
+                    return Err(fail("expected MetricValue JSON object item".to_owned()));
+                }
+                parse_json_milli(one.get("value"), "value").map_err(fail)
+            }
             other => Err(fail(format!(
                 "the custom metrics API server returned {} results when we asked for exactly one",
                 other.len()
@@ -557,6 +694,7 @@ impl MetricsClient for RestMetricsClient {
         namespace: &str,
         selector: &Selector,
     ) -> Result<Vec<i64>, String> {
+        let fail = |e: String| format!("unable to fetch metrics from external metrics API: {e}");
         let items = self
             .items(MetricsQuery {
                 api: "external",
@@ -568,9 +706,15 @@ impl MetricsClient for RestMetricsClient {
                 metric_label_selector: String::new(),
             })
             .await?;
-        Ok(items
-            .iter()
-            .map(|m| json_milli(m.get("value")).unwrap_or(0))
-            .collect())
+        let mut out = Vec::with_capacity(items.len());
+        for m in &items {
+            if !m.is_object() {
+                return Err(fail(
+                    "expected ExternalMetricValue JSON object item".to_owned(),
+                ));
+            }
+            out.push(parse_json_milli(m.get("value"), "value").map_err(fail)?);
+        }
+        Ok(out)
     }
 }

@@ -756,3 +756,66 @@ fn test_pod_evaluator_matching_scopes() {
     }));
     assert!(matches("CrossNamespacePodAffinity", &affine));
 }
+
+/// R2 P2-2: PVC quota usage evaluates `VolumeAttributesClass` scope across
+/// requested, current, and modification-target classes.
+#[tokio::test]
+async fn r2_p2_2_pvc_volume_attributes_class_scope() {
+    use super::evaluator::claim_matches_scope;
+    use rk_api_core::ModifyVolumeStatus;
+
+    let req = |op: &str, vals: &[&str]| ScopedResourceSelectorRequirement {
+        scope_name: "VolumeAttributesClass".to_owned(),
+        operator: op.to_owned(),
+        values: vals.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let mut pvc = PersistentVolumeClaim::default();
+    pvc.metadata.name = "c1".to_owned();
+    pvc.metadata.namespace = "ns".to_owned();
+    pvc.spec.resources = rk_api_core::VolumeResourceRequirements {
+        requests: Some(ResourceList::from([("storage".to_owned(), q("5Gi"))])),
+        ..Default::default()
+    };
+    // No VAC set.
+    assert!(!claim_matches_scope(&req("Exists", &[]), &pvc).unwrap());
+    assert!(claim_matches_scope(&req("DoesNotExist", &[]), &pvc).unwrap());
+    assert!(!claim_matches_scope(&req("In", &["gold"]), &pvc).unwrap());
+    assert!(claim_matches_scope(&req("NotIn", &["gold"]), &pvc).unwrap());
+
+    // Requested class.
+    pvc.spec.volume_attributes_class_name = Some("gold".to_owned());
+    assert!(claim_matches_scope(&req("Exists", &[]), &pvc).unwrap());
+    assert!(claim_matches_scope(&req("In", &["gold"]), &pvc).unwrap());
+    assert!(!claim_matches_scope(&req("NotIn", &["gold"]), &pvc).unwrap());
+
+    // Current class (status) & modification target class.
+    let mut pvc_cur = PersistentVolumeClaim::default();
+    pvc_cur.status.current_volume_attributes_class_name = Some("silver".to_owned());
+    assert!(claim_matches_scope(&req("In", &["silver"]), &pvc_cur).unwrap());
+
+    let mut pvc_mod = PersistentVolumeClaim::default();
+    pvc_mod.status.modify_volume_status = Some(Box::new(ModifyVolumeStatus {
+        target_volume_attributes_class_name: "platinum".to_owned(),
+        status: "InProgress".to_owned(),
+    }));
+    assert!(claim_matches_scope(&req("In", &["platinum"]), &pvc_mod).unwrap());
+
+    // End-to-end calculate_usage charges matching PVC under VolumeAttributesClass scope.
+    let source = Fake {
+        claims: Some(vec![pvc]),
+        ..Fake::default()
+    };
+    let mut quota = ResourceQuota::default();
+    quota.metadata.namespace = "ns".to_owned();
+    quota.spec.scope_selector = Some(Box::new(ScopeSelector {
+        match_expressions: vec![req("In", &["gold"])],
+    }));
+    let hard = ResourceList::from([
+        ("persistentvolumeclaims".to_owned(), q("5")),
+        ("requests.storage".to_owned(), q("20Gi")),
+    ]);
+    let (used, errs) = calculate_usage(&source, &quota, &hard, 0).await;
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(used.get("persistentvolumeclaims"), Some(&q("1")));
+    assert_eq!(used.get("requests.storage"), Some(&q("5Gi")));
+}

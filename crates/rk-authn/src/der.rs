@@ -851,7 +851,7 @@ pub(crate) fn parse_x509_time(tag: u8, bytes: &[u8]) -> AuthResult<i64> {
     Ok(days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
 }
 
-fn parse_spki_key_bytes(spki_body: &[u8]) -> AuthResult<Vec<u8>> {
+pub(crate) fn parse_spki_key_bytes(spki_body: &[u8]) -> AuthResult<Vec<u8>> {
     let mut r = DerReader::new(spki_body);
     let _alg = r.expect_tag(TAG_SEQUENCE)?;
     let bits = r.expect_tag(TAG_BIT_STRING)?;

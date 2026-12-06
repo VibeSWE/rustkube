@@ -9,6 +9,7 @@
 use core::ops::{Deref, DerefMut};
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use rk_api_authorization::SubjectAccessReview;
 use rk_api_autoscaling::Scale;
 use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
@@ -94,6 +95,15 @@ api_kind!(
     "certificates.k8s.io/v1",
     "CertificateSigningRequest",
     "certificatesigningrequests",
+    false
+);
+api_kind!(
+    SubjectAccessReview,
+    "authorization.k8s.io",
+    "v1",
+    "authorization.k8s.io/v1",
+    "SubjectAccessReview",
+    "subjectaccessreviews",
     false
 );
 api_kind!(

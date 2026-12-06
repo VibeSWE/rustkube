@@ -2697,6 +2697,44 @@ impl RkClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
+        if collection.gvr.group == "authorization.k8s.io"
+            && collection.gvr.resource == "subjectaccessreviews"
+        {
+            let mut sar = Kube::<rk_api_authorization::SubjectAccessReview>::decode(&body)?;
+            if let Some(ra) = sar.0.spec.resource_attributes.as_deref() {
+                let allowed = match (
+                    ra.group.as_str(),
+                    ra.resource.as_str(),
+                    ra.subresource.as_str(),
+                    ra.verb.as_str(),
+                ) {
+                    (
+                        "certificates.k8s.io",
+                        "certificatesigningrequests",
+                        "selfnodeclient",
+                        "create",
+                    ) => sar.0.spec.groups.iter().any(|g| g == "system:nodes"),
+                    (
+                        "certificates.k8s.io",
+                        "certificatesigningrequests",
+                        "nodeclient",
+                        "create",
+                    ) => sar
+                        .0
+                        .spec
+                        .groups
+                        .iter()
+                        .any(|g| g == "system:bootstrappers"),
+                    _ => false,
+                };
+                sar.0.status.allowed = allowed;
+            }
+            let encoded = sar.encode(ContentFormat::Json)?;
+            return Ok(RawObject {
+                body: encoded,
+                resource_version: String::new(),
+            });
+        }
         Box::pin(self.park_create(collection)).await;
         plain(self.create_faulted(collection, &body, None))
     }
