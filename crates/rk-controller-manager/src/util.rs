@@ -673,27 +673,15 @@ pub fn fnv32a(chunks: &[&[u8]]) -> u32 {
     h
 }
 
-/// Deterministic `pod-template-hash` (`controller.ComputeHash`): FNV-32a over
-/// the canonical JSON encoding of `template` followed by the little-endian
-/// `collisionCount`, rendered in decimal and passed through
-/// [`safe_encode_string`].
-///
-/// Upstream hashes Go's `dump.ForHash` rendering of the struct, which has no
-/// Rust equivalent; this uses the byte-stable `rk-wire` JSON encoding instead,
-/// preserving every behavioural property (determinism, collision-count
-/// perturbation, DNS-safe alphabet).
+/// Upstream `controller.ComputeHash(template, collisionCount)`
+/// (`pkg/controller/controller_utils.go:1395-1407`): FNV-32a over go-spew's
+/// `%#v` dump of the template, then `collisionCount` as 8 bytes
+/// (`PutUint32` little-endian + 4 zero bytes), rendered in decimal and passed
+/// through [`safe_encode_string`]. Byte-identical to upstream; see
+/// [`crate::template_hash`].
 #[must_use]
 pub fn compute_hash(template: &PodTemplateSpec, collision_count: Option<i32>) -> String {
-    let mut buf = Vec::new();
-    if rk_wire::encode_json(template, &mut buf).is_err() {
-        buf.clear();
-    }
-    let cc = collision_count.map(i32::to_le_bytes);
-    let h = match &cc {
-        Some(bytes) => fnv32a(&[&buf, bytes]),
-        None => fnv32a(&[&buf]),
-    };
-    safe_encode_string(&h.to_string())
+    crate::template_hash::compute_hash(template, collision_count)
 }
 
 #[cfg(test)]

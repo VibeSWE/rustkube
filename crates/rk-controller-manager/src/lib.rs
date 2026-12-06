@@ -79,6 +79,7 @@ pub mod rootca;
 pub mod serviceaccount;
 pub mod sink;
 pub mod storage;
+pub mod template_hash;
 pub mod util;
 pub mod workloads;
 
