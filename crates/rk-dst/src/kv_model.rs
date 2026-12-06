@@ -214,6 +214,25 @@ pub struct SnapshotEntry {
     pub live: Arc<BTreeMap<String, LiveEntry>>,
 }
 
+/// Per-conflict witness accounting of contending same-incarnation commits for
+/// a tracked `Delete(precondition_rv: None) -> Conflict` operation.
+///
+/// Exact commits (already proven `> tc.min_existing_rv`) increment `exact`.
+/// Hidden-interval commits spanning `tc.min_existing_rv` are tracked by their
+/// chronological snapshot index in `pending_snaps` so pinning/tightening a
+/// hidden commit to `<= tc.min_existing_rv` revokes its credit and consuming
+/// hidden credit tightens the snapshot chain's `rev_lo` to `> tc.min_existing_rv`
+/// (R8 P0-1).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct RetryConflictCredit {
+    /// Count of commits already guaranteed strictly above `tc.min_existing_rv`.
+    pub exact: usize,
+    /// Chronological snapshot indices of hidden-interval commits that may
+    /// still commit above `tc.min_existing_rv` (at most `budget - exact`
+    /// most-recent indices).
+    pub pending_snaps: Vec<usize>,
+}
+
 /// Sequential state of [`KvModel`].
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct KvState {
@@ -245,12 +264,12 @@ pub struct KvState {
     /// created or updated by an unhinted `Unknown` mutation whose true server RV
     /// may be constrained later by a CAS precondition, `Get`, `Delete`, or `List`.
     pub pending_rv_bounds: BTreeMap<String, (u64, u64, Option<usize>)>,
-    /// Per-conflict count of distinct same-incarnation `Update`/`Delete` commits
-    /// that ACTUALLY committed in THIS witness inside a tracked
+    /// Per-conflict witness accounting of distinct same-incarnation
+    /// `Update`/`Delete` commits inside a tracked
     /// `Delete(precondition_rv: None) -> Conflict` operation's interval, capped
     /// at `delete_retry_budget`. Empty whenever no such conflict can reach the
     /// retry budget.
-    pub retry_conflict_commits: BTreeMap<usize, usize>,
+    pub retry_conflict_commits: BTreeMap<usize, RetryConflictCredit>,
     /// Whether this branch relied on unmodeled pre-epoch historical state.
     pub pre_epoch_unverified: bool,
 }
@@ -465,6 +484,54 @@ impl KvState {
         }
         self.snapshots = Arc::new(chain);
         Some(Some(idx))
+    }
+
+    /// Raises `snapshots[snap_idx].rev_lo` to at least `min_rv`, propagates
+    /// strict monotonic revision bounds across the snapshot chain, and
+    /// synchronizes `pending_rv_bounds`, `live`, and `rev` accordingly (R8 P0-1).
+    fn enforce_snapshot_min_rv(&mut self, snap_idx: usize, min_rv: u64) -> bool {
+        let mut chain = (*self.snapshots).clone();
+        let Some(target) = chain.get_mut(snap_idx) else {
+            return false;
+        };
+        if target.rev_lo < min_rv {
+            target.rev_lo = min_rv;
+        }
+        if target.rev_lo > target.rev_hi || !propagate_snapshot_bounds(&mut chain) {
+            return false;
+        }
+        let mut newly_pinned = Vec::new();
+        for (key, (p_lo, p_hi, si_opt)) in &mut self.pending_rv_bounds {
+            if let Some(si) = *si_opt {
+                if let Some(snap) = chain.get(si) {
+                    let new_lo = (*p_lo).max(snap.rev_lo);
+                    let new_hi = (*p_hi).min(snap.rev_hi);
+                    if new_lo > new_hi {
+                        return false;
+                    }
+                    if new_lo != *p_lo {
+                        if let Some(entry) = self.live.get_mut(key) {
+                            let val = entry.value.clone();
+                            rewrite_placeholder_rv(&mut chain, si, key, *p_lo, &val, new_lo);
+                            entry.rv = new_lo;
+                        }
+                        *p_lo = new_lo;
+                    }
+                    *p_hi = new_hi;
+                    if *p_lo == *p_hi {
+                        newly_pinned.push(key.clone());
+                    }
+                }
+            }
+        }
+        for key in newly_pinned {
+            self.pending_rv_bounds.remove(&key);
+        }
+        if let Some(last) = chain.last() {
+            self.rev = self.rev.max(last.rev_lo);
+        }
+        self.snapshots = Arc::new(chain);
+        true
     }
 
     /// Tightens the latest snapshot's upper bound to `<= observed_rv` (e.g. on
@@ -964,12 +1031,43 @@ impl KvModel {
     /// If the checker cannot finish searching for such a witness within its
     /// budget, Porcupine returns [`crate::porcupine::CheckResult::Unknown`]
     /// (inconclusive), never a pass.
+    /// Consumes retry-exhaustion credit for `op_id` if and only if THIS witness
+    /// has at least `self.delete_retry_budget` distinct same-incarnation
+    /// commits that can all lie strictly above `tc.min_existing_rv`, tightening
+    /// any relied-upon hidden snapshot's `rev_lo` to `>= tc.min_existing_rv + 1`
+    /// so later operations cannot pin it below the Delete's floor (R8 P0-1).
+    fn consume_retry_exhaustion(&self, state: &KvState, op_id: usize) -> Option<KvState> {
+        if self.delete_retry_budget == 0 {
+            return None;
+        }
+        let tc = self
+            .tracked_retry_conflicts
+            .iter()
+            .find(|tc| tc.op_id == op_id)?;
+        let credit = state.retry_conflict_commits.get(&op_id)?;
+        let budget = self.delete_retry_budget;
+        if credit.exact >= budget {
+            let mut next = state.clone();
+            next.retry_conflict_commits.remove(&op_id);
+            return Some(next);
+        }
+        let need = budget - credit.exact;
+        if credit.pending_snaps.len() < need {
+            return None;
+        }
+        let threshold_snap = credit.pending_snaps[credit.pending_snaps.len() - need];
+        let min_rv = tc.min_existing_rv.checked_add(1)?;
+        let mut next = state.clone();
+        next.retry_conflict_commits.remove(&op_id);
+        if !next.enforce_snapshot_min_rv(threshold_snap, min_rv) {
+            return None;
+        }
+        Some(next)
+    }
+
+    #[cfg(test)]
     fn retry_exhaustion_explains(&self, state: &KvState, op_id: usize) -> bool {
-        self.delete_retry_budget > 0
-            && state
-                .retry_conflict_commits
-                .get(&op_id)
-                .is_some_and(|&commits| commits >= self.delete_retry_budget)
+        self.consume_retry_exhaustion(state, op_id).is_some()
     }
 
     /// Extracts the committed-mutation timeline and final snapshot chain from an
@@ -1440,6 +1538,10 @@ impl KvModel {
             }
         }
 
+        if !self.tracked_retry_conflicts.is_empty() {
+            needs_snapshots = true;
+        }
+
         self.track_snapshots = needs_snapshots;
         self
     }
@@ -1598,11 +1700,12 @@ impl KvModel {
         }
     }
 
-    /// Records that `op_id` committed an `Update` or `Delete` on `key` at a
-    /// revision `<= commit_rv_hi` in THIS witness, incrementing the contending
-    /// commit counter for every tracked `Delete(precondition_rv: None) -> Conflict`
-    /// whose interval overlaps `[op_call, commit_eff_ret]` and (for UID-guarded
-    /// deletes) whose guarded incarnation is still active at `state_before`.
+    /// Records that `op_id` committed an `Update` or `Delete` on `key` in
+    /// revision interval `[commit_rv_lo, commit_rv_hi]` (at snapshot index
+    /// `snap_idx`) in THIS witness, updating the contending commit credit for
+    /// every tracked `Delete(precondition_rv: None) -> Conflict` whose interval
+    /// overlaps `[op_call, commit_eff_ret]` and (for UID-guarded deletes) whose
+    /// guarded incarnation is still active at `state_before` (R8 P0-1).
     #[allow(clippy::too_many_arguments)]
     fn record_commit_for_retry_conflicts(
         &self,
@@ -1612,7 +1715,9 @@ impl KvModel {
         op_call: u64,
         commit_eff_ret: u64,
         key: &str,
+        commit_rv_lo: u64,
         commit_rv_hi: u64,
+        snap_idx: Option<usize>,
     ) {
         if self.tracked_retry_conflicts.is_empty() {
             return;
@@ -1631,9 +1736,24 @@ impl KvModel {
             if tc.uid_guard_rv.is_some() && self.incarnation_replaced(state_before, tc.op_id, key) {
                 continue;
             }
-            let count = next.retry_conflict_commits.entry(tc.op_id).or_insert(0);
-            if *count < budget {
-                *count = count.saturating_add(1);
+            let credit = next.retry_conflict_commits.entry(tc.op_id).or_default();
+            if credit.exact >= budget {
+                continue;
+            }
+            if commit_rv_lo > tc.min_existing_rv {
+                credit.exact = credit.exact.saturating_add(1);
+                let max_pending = budget.saturating_sub(credit.exact);
+                if credit.pending_snaps.len() > max_pending {
+                    let drop_n = credit.pending_snaps.len() - max_pending;
+                    credit.pending_snaps.drain(..drop_n);
+                }
+            } else if let Some(si) = snap_idx {
+                credit.pending_snaps.push(si);
+                let max_pending = budget.saturating_sub(credit.exact);
+                if credit.pending_snaps.len() > max_pending {
+                    let drop_n = credit.pending_snaps.len() - max_pending;
+                    credit.pending_snaps.drain(..drop_n);
+                }
             }
         }
     }
@@ -1760,6 +1880,9 @@ impl KvModel {
         next.last_delete_op_by_key.remove(key);
         next.rev = rv;
         next.observed_upto = observed_upto;
+        let Some(snap_idx) = next.push_mutation_snapshot(rv, rv, self.track_snapshots) else {
+            return;
+        };
         let commit_eff_ret = self
             .observed_commits
             .get(&rv)
@@ -1776,14 +1899,11 @@ impl KvModel {
                 commit_eff_ret,
                 key,
                 rv,
+                rv,
+                snap_idx,
             );
         }
-        if next
-            .push_mutation_snapshot(rv, rv, self.track_snapshots)
-            .is_some()
-        {
-            out.push(next);
-        }
+        out.push(next);
     }
 
     /// Pushes the successors of `base` in which an ambiguous write of `key`
@@ -1858,14 +1978,15 @@ impl KvModel {
                     );
                     next.last_delete_op_by_key.remove(key);
                     next.rev = iv_lo;
-                    if kind == WatchEventKind::Modified {
-                        self.record_commit_for_retry_conflicts(
-                            base, &mut next, op_id, call_ns, eff_ret, key, iv_hi,
-                        );
-                    }
                     if let Some(snap_idx) =
                         next.push_mutation_snapshot(iv_lo, iv_hi, self.track_snapshots)
                     {
+                        if kind == WatchEventKind::Modified {
+                            self.record_commit_for_retry_conflicts(
+                                base, &mut next, op_id, call_ns, eff_ret, key, iv_lo, iv_hi,
+                                snap_idx,
+                            );
+                        }
                         if iv_lo < iv_hi {
                             next.pending_rv_bounds
                                 .insert(key.to_owned(), (iv_lo, iv_hi, snap_idx));
@@ -1981,21 +2102,6 @@ impl KvModel {
         commit_bound_ns: u64,
         out: &mut Vec<KvState>,
     ) {
-        let commit_eff_ret = if commit_bound_ns < u64::MAX {
-            eff_ret.min(commit_bound_ns)
-        } else {
-            eff_ret
-        };
-        self.clear_retry_conflicts_before(&mut next, commit_eff_ret);
-        self.record_commit_for_retry_conflicts(
-            state_before,
-            &mut next,
-            op_id,
-            call_ns,
-            commit_eff_ret,
-            key,
-            rv_hi,
-        );
         next.live.remove(key);
         if self.tracked_delete_ops.contains(&op_id) {
             next.last_delete_op_by_key
@@ -2007,10 +2113,24 @@ impl KvModel {
             next.removed_floor.insert(key.to_owned(), rv_lo);
         }
         next.rev = rv_lo;
-        if next
-            .push_mutation_snapshot(rv_lo, rv_hi, self.track_snapshots)
-            .is_some()
-        {
+        if let Some(snap_idx) = next.push_mutation_snapshot(rv_lo, rv_hi, self.track_snapshots) {
+            let commit_eff_ret = if commit_bound_ns < u64::MAX {
+                eff_ret.min(commit_bound_ns)
+            } else {
+                eff_ret
+            };
+            self.clear_retry_conflicts_before(&mut next, commit_eff_ret);
+            self.record_commit_for_retry_conflicts(
+                state_before,
+                &mut next,
+                op_id,
+                call_ns,
+                commit_eff_ret,
+                key,
+                rv_lo,
+                rv_hi,
+                snap_idx,
+            );
             out.push(next);
         }
     }
@@ -2755,28 +2875,25 @@ impl KvModel {
                         out.push(next);
                     } else if let Some(exp) = precondition_rv {
                         self.push_cas_conflict_successors(state, key, exp, out);
-                    } else if self.retry_exhaustion_explains(state, op_id) {
-                        // Acceptance path (documented on `retry_exhaustion_explains`):
+                    } else if let Some(next) = self.consume_retry_exhaustion(state, op_id) {
+                        // Acceptance path (documented on `consume_retry_exhaustion`):
                         // THIS witness has actually committed >= `delete_retry_budget`
                         // distinct same-incarnation Update/Delete operations on `key`
-                        // inside this Delete's interval.
-                        let mut next = state.clone();
-                        next.retry_conflict_commits.remove(&op_id);
+                        // inside this Delete's interval and strictly above `min_existing_rv`.
                         out.push(next);
                     }
                 } else if precondition_rv.is_some()
                     && self.absent_conflict_is_delete_race(state, op_id, call_ns, key)
                 {
                     out.push(state.clone());
-                } else if precondition_rv.is_none() && self.retry_exhaustion_explains(state, op_id)
-                {
-                    // Final retry round lost to a concurrent Delete of the same
-                    // incarnation (bringing the witness's commit count to the
-                    // retry budget) so the server returned 409 before re-reading
-                    // NotFound.
-                    let mut next = state.clone();
-                    next.retry_conflict_commits.remove(&op_id);
-                    out.push(next);
+                } else if precondition_rv.is_none() {
+                    if let Some(next) = self.consume_retry_exhaustion(state, op_id) {
+                        // Final retry round lost to a concurrent Delete of the same
+                        // incarnation (bringing the witness's commit count to the
+                        // retry budget) so the server returned 409 before re-reading
+                        // NotFound.
+                        out.push(next);
+                    }
                 }
             }
             KvOutput::Unknown { .. } => {
@@ -5375,20 +5492,114 @@ mod tests {
         let base = model.init();
         let mut next = base.clone();
         for i in 0..budget {
-            model.record_commit_for_retry_conflicts(
-                &base,
-                &mut next,
-                i,
-                20,
-                30,
-                "x",
-                (i as u64) + 2,
-            );
+            let rv = (i as u64) + 2;
+            model.record_commit_for_retry_conflicts(&base, &mut next, i, 20, 30, "x", rv, rv, None);
         }
         assert!(
             model.retry_exhaustion_explains(&next, 999_999),
             "retry budget {} above u16::MAX must be satisfiable without saturating",
             budget
+        );
+    }
+
+    // R8 P0-1: A hidden Update must NOT keep retry credit from its interval
+    // upper bound when its actual RV is pinned BEFORE the Delete's bookmark/guard floor.
+    #[test]
+    fn r8_p0_1_hidden_update_loses_retry_credit_when_pinned_before_delete() {
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v0".to_owned(),
+                rv: 2,
+            },
+        );
+        // Watch starting at RV 10 with bookmark 10 received at t=40 (before Delete at [50, 60]).
+        let watch = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 10,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: None,
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Bookmark,
+                key: None,
+                value: None,
+                uid: None,
+                rv: 10,
+                initial_events_end: false,
+                recv_ns: 40,
+            }],
+            completed_cleanly: true,
+            required_fence_rv: None,
+            ..Default::default()
+        };
+        let ops_bad = vec![
+            r4_op(
+                0,
+                KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 2,
+                    value: "v1".to_owned(),
+                },
+                10,
+                KvOutput::Unknown {
+                    detail: "timeout".to_owned(),
+                },
+                20,
+            ),
+            r4_op(1, r4_delete("x", None), 50, KvOutput::Conflict, 60),
+            r4_op(
+                2,
+                KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 3,
+                    value: "v2".to_owned(),
+                },
+                70,
+                KvOutput::Updated { rv: 11 },
+                80,
+            ),
+        ];
+        let mut guards = BTreeMap::new();
+        guards.insert(1usize, 2u64);
+        let model_bad = KvModel::with_initial(2, initial.clone())
+            .with_incarnation_guards(guards.clone())
+            .with_delete_retry_budget(1)
+            .with_history_hints(&ops_bad, std::slice::from_ref(&watch));
+        let res_bad = check_operations(&model_bad, &ops_bad, &CheckConfig::default());
+        assert!(
+            res_bad.is_illegal(),
+            "hidden Update pinned to RV 3 (<= bookmark RV 10 before Delete [50,60]) must NOT grant retry credit: {res_bad:?}"
+        );
+
+        // Nearest valid control: later Update expects RV 11 (> bookmark 10) -> RV 12,
+        // so the hidden Update CAN legally commit at RV 11 during Delete [50, 60].
+        let ops_ok = vec![
+            ops_bad[0].clone(),
+            ops_bad[1].clone(),
+            r4_op(
+                2,
+                KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 11,
+                    value: "v2".to_owned(),
+                },
+                70,
+                KvOutput::Updated { rv: 12 },
+                80,
+            ),
+        ];
+        let model_ok = KvModel::with_initial(2, initial)
+            .with_incarnation_guards(guards)
+            .with_delete_retry_budget(1)
+            .with_history_hints(&ops_ok, &[watch]);
+        let res_ok = check_operations(&model_ok, &ops_ok, &CheckConfig::default());
+        assert!(
+            res_ok.is_linearizable(),
+            "hidden Update pinned to RV 11 (> bookmark 10) during Delete [50,60] must be legal: {res_ok:?}"
         );
     }
 }

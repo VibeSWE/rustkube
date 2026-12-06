@@ -31,7 +31,7 @@ use std::future::Future;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::thread;
@@ -517,15 +517,64 @@ fn classify_cleanup_unconfirmed(
     Ok(())
 }
 
+/// Verifies that every surviving object in the backing store matches BOTH
+/// `cleanup_unconfirmed.unowned_objects` AND an exact `(name, uid, nonce)`
+/// recorded by `FaultInjectingStore` at `CommittedThenError` fault injection
+/// (R7 P1-15, R8 P1-12).
+fn verify_leftover_entries(
+    leftover_entries: &[rk_store_api::KvEntry],
+    cleanup_unconfirmed: Option<&CleanupUnconfirmed>,
+    committed_creates: &BTreeSet<(String, String, String)>,
+) -> Result<(), String> {
+    let expected_unowned: BTreeSet<(String, String, Option<String>)> = cleanup_unconfirmed
+        .map(|u| {
+            u.unowned_objects
+                .iter()
+                .map(|o| (o.name.clone(), o.uid.clone(), o.create_nonce.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let actual_leftover: BTreeSet<(String, String, Option<String>)> = leftover_entries
+        .iter()
+        .map(|e| {
+            let (cm, _) = decode_stored_cm(&e.value);
+            let nonce = cm
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("rk-lincheck-create"))
+                .cloned();
+            (cm.metadata.name, cm.metadata.uid, nonce)
+        })
+        .collect();
+    if actual_leftover != expected_unowned {
+        return Err(format!(
+            "leftover stored objects differ from accounted unowned objects: actual={actual_leftover:?}, expected={expected_unowned:?}"
+        ));
+    }
+    for (name, uid, nonce_opt) in &actual_leftover {
+        let nonce = nonce_opt.as_deref().unwrap_or("");
+        if !committed_creates.contains(&(name.clone(), uid.clone(), nonce.to_owned())) {
+            return Err(format!(
+                "leftover stored object ({name:?}, uid={uid}, nonce={nonce:?}) was NOT committed by an injected CommittedThenError Create"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Decides whether a driver failure may be retried by the fault-injection
 /// test: `Ok(class)` iff the step that failed is one an injected fault can
-/// break, the error of that very step names the injected fault, AND any
+/// break, the error of that very step names the injected fault, any
 /// `cleanup_error` or `cleanup_unconfirmed` carried by the error is also
-/// explained per-request by injected faults (R6 finding 11, R7 P1-15).
+/// explained per-request by injected faults, AND when cleanup reported success
+/// (`e.cleanup_error.is_none()`), `leftover_entries` contains zero unreported
+/// stored survivors (R6 finding 11, R7 P1-15, R8 P1-12).
 fn classify_driver_failure(
     e: &DriverError,
     injected_create_nonces: &BTreeSet<String>,
     committed_then_error_creates: &BTreeSet<(String, String, String)>,
+    leftover_entries: &[rk_store_api::KvEntry],
 ) -> Result<String, String> {
     let injectable_step = matches!(
         e.kind,
@@ -557,6 +606,13 @@ fn classify_driver_failure(
             injected_create_nonces,
             committed_then_error_creates,
             None,
+        )?;
+    }
+    if e.cleanup_error.is_none() {
+        verify_leftover_entries(
+            leftover_entries,
+            e.cleanup_unconfirmed.as_ref(),
+            committed_then_error_creates,
         )?;
     }
     Ok(format!("{marker} broke driver step {:?}", e.kind))
@@ -667,45 +723,13 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         // Every surviving object in the store must match BOTH
                         // the cleanup report's unowned objects AND the exact
                         // `(name, uid, nonce)` recorded by `FaultInjectingStore`
-                        // at CommittedThenError fault injection (R7 P1-15).
-                        let expected_unowned: BTreeSet<(String, String, Option<String>)> = r
-                            .cleanup_unconfirmed
-                            .as_ref()
-                            .map(|u| {
-                                u.unowned_objects
-                                    .iter()
-                                    .map(|o| (o.name.clone(), o.uid.clone(), o.create_nonce.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let actual_leftover: BTreeSet<(String, String, Option<String>)> =
-                            leftover_entries
-                                .iter()
-                                .map(|e| {
-                                    let (cm, _) = decode_stored_cm(&e.value);
-                                    let nonce = cm
-                                        .metadata
-                                        .annotations
-                                        .as_ref()
-                                        .and_then(|a| a.get("rk-lincheck-create"))
-                                        .cloned();
-                                    (cm.metadata.name, cm.metadata.uid, nonce)
-                                })
-                                .collect();
-                        assert_eq!(
-                            actual_leftover, expected_unowned,
-                            "attempt {attempt}: leftover stored objects differ from accounted unowned objects"
-                        );
-                        for (name, uid, nonce_opt) in &actual_leftover {
-                            let nonce = nonce_opt.as_deref().unwrap_or("");
-                            assert!(
-                                committed_creates.contains(&(
-                                    name.clone(),
-                                    uid.clone(),
-                                    nonce.to_owned(),
-                                )),
-                                "attempt {attempt}: leftover stored object ({name:?}, uid={uid}, nonce={nonce:?}) was NOT committed by an injected CommittedThenError Create"
-                            );
+                        // at CommittedThenError fault injection (R7 P1-15, R8 P1-12).
+                        if let Err(why) = verify_leftover_entries(
+                            &leftover_entries,
+                            r.cleanup_unconfirmed.as_ref(),
+                            &committed_creates,
+                        ) {
+                            panic!("attempt {attempt}: {why}");
                         }
                         if committed_then_err > 0 {
                             accepted = Some((r, committed_then_err, total_faults, attempt));
@@ -718,6 +742,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                     &e,
                     &injected_create_nonces,
                     &committed_creates,
+                    &leftover_entries,
                 ) {
                     Ok(class) => class,
                     Err(why) => panic!("attempt {attempt}: {why}"),
@@ -4330,7 +4355,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         assert!(err.message.contains("backend unavailable"), "{err}");
         let empty_nonces = BTreeSet::new();
         let empty_creates = BTreeSet::new();
-        let why = classify_driver_failure(&err, &empty_nonces, &empty_creates)
+        let why = classify_driver_failure(&err, &empty_nonces, &empty_creates, &[])
             .expect_err("a failure nobody injected must not be retried");
         assert!(
             why.contains("no fault injected into it explains"),
@@ -4341,7 +4366,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         let (err, injected_reads) = run("injected transient_read").await;
         assert_eq!(err.kind, DriverErrorKind::FinalRead);
         assert_eq!(injected_reads, 1);
-        let class = classify_driver_failure(&err, &empty_nonces, &empty_creates)
+        let class = classify_driver_failure(&err, &empty_nonces, &empty_creates, &[])
             .expect("an injected failure is retried");
         assert!(class.contains("injected transient_read"), "{class}");
 
@@ -4353,7 +4378,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
             cleanup_error: None,
             cleanup_unconfirmed: None,
         };
-        assert!(classify_driver_failure(&rejected, &empty_nonces, &empty_creates).is_err());
+        assert!(classify_driver_failure(&rejected, &empty_nonces, &empty_creates, &[]).is_err());
         // Cleanup failures follow the same per-request rule, part by part.
         assert!(
             classify_cleanup_failure("cleanup list failed: unavailable: injected transient_read")
@@ -4373,7 +4398,9 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         );
         let mut with_cleanup = err.clone();
         with_cleanup.cleanup_error = Some("delete \"k\" (uid=u) failed: forbidden".to_owned());
-        assert!(classify_driver_failure(&with_cleanup, &empty_nonces, &empty_creates).is_err());
+        assert!(
+            classify_driver_failure(&with_cleanup, &empty_nonces, &empty_creates, &[]).is_err()
+        );
     });
 }
 
@@ -5325,7 +5352,7 @@ fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
         }),
     };
     assert!(
-        classify_driver_failure(&err, &empty_nonces, &empty_creates).is_err(),
+        classify_driver_failure(&err, &empty_nonces, &empty_creates, &[]).is_err(),
         "DriverError carrying an unexplained unowned object must NOT be excused as retryable"
     );
 
@@ -5383,8 +5410,37 @@ fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
         cleanup_unconfirmed: Some(explained),
         ..err
     };
+    let mut ann = BTreeMap::new();
+    ann.insert("rk-lincheck-create".to_owned(), "nonce-2".to_owned());
+    let survivor_cm = rk_api_core::ConfigMap {
+        type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+        metadata: rk_api_meta::ObjectMeta {
+            name: "p-k0".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-committed-then-err".to_owned(),
+            annotations: Some(ann),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        ..rk_api_core::ConfigMap::default()
+    };
+    let survivor_encoded =
+        rk_client_remote::encode_kube_message(&survivor_cm, rk_client_api::ContentFormat::Json)
+            .unwrap();
+    let matching_leftover = vec![rk_store_api::KvEntry {
+        key: bytes::Bytes::from_static(b"/registry/configmaps/default/p-k0"),
+        value: survivor_encoded.bytes,
+        create_rev: Revision(1),
+        mod_rev: Revision(1),
+        version: 1,
+    }];
     assert!(
-        classify_driver_failure(&err_explained, &both_injected, &committed).is_ok(),
+        classify_driver_failure(
+            &err_explained,
+            &both_injected,
+            &committed,
+            &matching_leftover
+        )
+        .is_ok(),
         "DriverError with exact injected cleanup_unconfirmed must be retryable"
     );
 }
@@ -5431,6 +5487,37 @@ enum R7ProxyMode {
         method: &'static str,
         drain_seen: Arc<AtomicBool>,
     },
+    /// R8 P1-4: On first WatchList open, sends regressing progress bookmarks
+    /// (rv=9 then rv=8) followed by clean EOF; subsequent WatchList opens
+    /// forward cleanly to upstream.
+    WatchListRegressingBookmarksThenHealthy,
+    /// R8 P1-5: On the first `count` WatchList opens, delays BEFORE sending
+    /// HTTP response headers by `delay` then immediately sends clean EOF;
+    /// attempt `count + 1` forwards cleanly to upstream.
+    DelayedWatchHeadersThenCleanEof {
+        delay: Duration,
+        count: usize,
+        seen: Arc<AtomicUsize>,
+    },
+    /// R8 P1-8: Rewrites `kind` on one successful JSON CRUD response (matching
+    /// `method` and `target_seed_only`) to `wrong_kind` (e.g. `"Secret"` or
+    /// `"NoSuchKind"`), keeping all metadata/data identical.
+    WrongKindOnCrud {
+        method: &'static str,
+        wrong_kind: &'static str,
+        target_seed_only: bool,
+        drain_seen: Arc<AtomicBool>,
+    },
+    /// R8 P1-9: Replaces one worker HTTP 200 DELETE response with a JSON
+    /// `Status` carrying `status: "Failure"` (HTTP 200).
+    Http200DeleteFailureStatus { drain_seen: Arc<AtomicBool> },
+    /// R8 P1-10: Rewrites `metadata.uid` to a foreign non-empty UID on one
+    /// successful worker GET response while preserving name, value, and RV.
+    SpoofGetUid { drain_seen: Arc<AtomicBool> },
+    /// R8 P1-14: First watch connection negotiates protobuf and closes cleanly
+    /// after 300ms; resumed connection negotiates JSON and sends ONLY a fence
+    /// bookmark covering `sentinel_rv`.
+    ResumedProtobufWatchDowngradesToJson { sentinel_rv: Arc<AtomicU64> },
 }
 
 struct R7Proxy {
@@ -5655,6 +5742,161 @@ fn extract_status_line(hdrs: &[u8]) -> String {
         .to_owned()
 }
 
+async fn handle_r8_wrong_kind_on_crud(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    wrong_kind: &'static str,
+    req_headers: &[u8],
+    req_body: &[u8],
+    fault_injected: &AtomicBool,
+) -> std::io::Result<bool> {
+    let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+    let status_line = extract_status_line(&hdrs);
+    if status_line.starts_with("200") || status_line.starts_with("201") {
+        if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "kind".to_owned(),
+                    serde_json::Value::String(wrong_kind.to_owned()),
+                );
+                if let Ok(rewritten) = serde_json::to_vec(&val) {
+                    fault_injected.store(true, Ordering::SeqCst);
+                    write_json_response(client, &status_line, &rewritten).await?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    write_json_response(client, &status_line, &body).await?;
+    Ok(true)
+}
+
+async fn handle_r8_http200_delete_failure_status(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    req_headers: &[u8],
+    req_body: &[u8],
+    fault_injected: &AtomicBool,
+) -> std::io::Result<bool> {
+    let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+    let status_line = extract_status_line(&hdrs);
+    if status_line.starts_with("200") {
+        fault_injected.store(true, Ordering::SeqCst);
+        let bad_status = br#"{"apiVersion":"v1","kind":"Status","metadata":{},"status":"Failure","reason":"InternalError","code":200,"message":"simulated HTTP 200 Status Failure"}"#;
+        write_json_response(client, "200 OK", bad_status).await?;
+    } else {
+        write_json_response(client, &status_line, &body).await?;
+    }
+    Ok(true)
+}
+
+async fn handle_r8_spoof_get_uid(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    req_headers: &[u8],
+    req_body: &[u8],
+    fault_injected: &AtomicBool,
+) -> std::io::Result<bool> {
+    let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+    let status_line = extract_status_line(&hdrs);
+    if status_line.starts_with("200") {
+        if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if let Some(meta) = val.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                meta.insert(
+                    "uid".to_owned(),
+                    serde_json::Value::String("uid-foreign-spoofed-r8".to_owned()),
+                );
+                if let Ok(rewritten) = serde_json::to_vec(&val) {
+                    fault_injected.store(true, Ordering::SeqCst);
+                    write_json_response(client, &status_line, &rewritten).await?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    write_json_response(client, &status_line, &body).await?;
+    Ok(true)
+}
+
+async fn handle_r8_capture_sentinel_rv(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    req_headers: &[u8],
+    req_body: &[u8],
+    sentinel_rv: &AtomicU64,
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncWriteExt as _;
+    let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+    let fmt = if body.starts_with(b"k8s\0") {
+        rk_client_api::ContentFormat::Protobuf
+    } else {
+        rk_client_api::ContentFormat::Json
+    };
+    let encoded = rk_client_api::EncodedBody::new(fmt, body.clone());
+    if let Ok(cm) = rk_client_remote::decode_kube_message::<rk_api_core::ConfigMap>(&encoded) {
+        if let Ok(rv) = cm.metadata.resource_version.parse::<u64>() {
+            sentinel_rv.store(rv, Ordering::SeqCst);
+        }
+    }
+    let status_line = extract_status_line(&hdrs);
+    let ct = if fmt == rk_client_api::ContentFormat::Protobuf {
+        "application/vnd.kubernetes.protobuf"
+    } else {
+        "application/json"
+    };
+    let resp_hdr = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    client.write_all(resp_hdr.as_bytes()).await?;
+    client.write_all(&body).await?;
+    client.flush().await?;
+    Ok(true)
+}
+
+async fn handle_r8_resumed_protobuf_downgrade_watch(
+    client: &mut tokio::net::TcpStream,
+    req_idx: usize,
+    sentinel_rv: &AtomicU64,
+    fault_injected: &AtomicBool,
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncWriteExt as _;
+    if req_idx == 0 {
+        client
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.kubernetes.protobuf;stream=watch\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        client.flush().await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        client.write_all(b"0\r\n\r\n").await?;
+        client.flush().await?;
+        return Ok(true);
+    }
+    fault_injected.store(true, Ordering::SeqCst);
+    client
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    client.flush().await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let target_rv = loop {
+        let rv = sentinel_rv.load(Ordering::SeqCst);
+        if rv > 0 || tokio::time::Instant::now() >= deadline {
+            break rv.max(1);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let bm = format!(
+        "{{\"type\":\"BOOKMARK\",\"object\":{{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{{\"resourceVersion\":\"{target_rv}\"}}}}}}\n"
+    );
+    write_frame(client, bm.as_bytes(), true).await?;
+    client.write_all(b"0\r\n\r\n").await?;
+    client.flush().await?;
+    Ok(true)
+}
+
 async fn handle_r7_non_watch(
     client: &mut tokio::net::TcpStream,
     upstream: SocketAddr,
@@ -5744,6 +5986,77 @@ async fn handle_r7_non_watch(
             }
             return Ok(true);
         }
+        R7ProxyMode::WrongKindOnCrud {
+            method,
+            wrong_kind,
+            target_seed_only,
+            drain_seen,
+        } if !drain_seen.load(Ordering::SeqCst)
+            && first_line.starts_with(&format!("{method} "))
+            && !first_line.contains("labelSelector=")
+            && !fault_injected.load(Ordering::SeqCst) =>
+        {
+            let matches_path = if *method == "POST" {
+                first_line.contains("/configmaps")
+                    && (!*target_seed_only || req_body.windows(4).any(|w| w == b"seed"))
+            } else {
+                first_line.contains("/configmaps/")
+            };
+            if matches_path {
+                return Box::pin(handle_r8_wrong_kind_on_crud(
+                    client,
+                    upstream,
+                    wrong_kind,
+                    req_headers,
+                    req_body,
+                    fault_injected,
+                ))
+                .await;
+            }
+        }
+        R7ProxyMode::Http200DeleteFailureStatus { drain_seen }
+            if !drain_seen.load(Ordering::SeqCst)
+                && first_line.starts_with("DELETE ")
+                && first_line.contains("/configmaps/")
+                && !fault_injected.load(Ordering::SeqCst) =>
+        {
+            return Box::pin(handle_r8_http200_delete_failure_status(
+                client,
+                upstream,
+                req_headers,
+                req_body,
+                fault_injected,
+            ))
+            .await;
+        }
+        R7ProxyMode::SpoofGetUid { drain_seen }
+            if !drain_seen.load(Ordering::SeqCst)
+                && first_line.starts_with("GET ")
+                && !first_line.contains("labelSelector=")
+                && first_line.contains("/configmaps/")
+                && !fault_injected.load(Ordering::SeqCst) =>
+        {
+            return Box::pin(handle_r8_spoof_get_uid(
+                client,
+                upstream,
+                req_headers,
+                req_body,
+                fault_injected,
+            ))
+            .await;
+        }
+        R7ProxyMode::ResumedProtobufWatchDowngradesToJson { sentinel_rv }
+            if first_line.starts_with("POST ") && req_body.windows(5).any(|w| w == b"drain") =>
+        {
+            return Box::pin(handle_r8_capture_sentinel_rv(
+                client,
+                upstream,
+                req_headers,
+                req_body,
+                sentinel_rv,
+            ))
+            .await;
+        }
         _ => {}
     }
     Ok(false)
@@ -5817,6 +6130,54 @@ async fn handle_r7_watch(
             .await?;
             return Ok(true);
         }
+        R7ProxyMode::WatchListRegressingBookmarksThenHealthy
+            if first_line.contains("sendInitialEvents=true")
+                && !fault_injected.swap(true, Ordering::SeqCst) =>
+        {
+            client
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            let bm9 = br#"{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"resourceVersion":"9"}}}"#;
+            let mut f9 = bm9.to_vec();
+            f9.push(b'\n');
+            write_frame(client, &f9, true).await?;
+            let bm8 = br#"{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"resourceVersion":"8"}}}"#;
+            let mut f8 = bm8.to_vec();
+            f8.push(b'\n');
+            write_frame(client, &f8, true).await?;
+            client.write_all(b"0\r\n\r\n").await?;
+            client.flush().await?;
+            return Ok(true);
+        }
+        R7ProxyMode::DelayedWatchHeadersThenCleanEof { delay, count, seen }
+            if first_line.contains("sendInitialEvents=true") =>
+        {
+            let idx = seen.fetch_add(1, Ordering::SeqCst);
+            if idx < *count {
+                fault_injected.store(true, Ordering::SeqCst);
+                // Delay BEFORE sending response headers, then immediately send
+                // headers + legal clean EOF (R8 P1-5).
+                tokio::time::sleep(*delay).await;
+                client
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+                    )
+                    .await?;
+                client.flush().await?;
+                return Ok(true);
+            }
+        }
+        R7ProxyMode::ResumedProtobufWatchDowngradesToJson { sentinel_rv } => {
+            return Box::pin(handle_r8_resumed_protobuf_downgrade_watch(
+                client,
+                req_idx,
+                sentinel_rv,
+                fault_injected,
+            ))
+            .await;
+        }
         _ => {}
     }
     Ok(false)
@@ -5862,7 +6223,10 @@ async fn handle_r7_proxy_conn(
         match &mode {
             R7ProxyMode::FakeDeleteAndEmptyUidCleanupReads { drain_seen }
             | R7ProxyMode::TamperFinalList { drain_seen, .. }
-            | R7ProxyMode::CorruptCrudSuccessBody { drain_seen, .. } => {
+            | R7ProxyMode::CorruptCrudSuccessBody { drain_seen, .. }
+            | R7ProxyMode::WrongKindOnCrud { drain_seen, .. }
+            | R7ProxyMode::Http200DeleteFailureStatus { drain_seen }
+            | R7ProxyMode::SpoofGetUid { drain_seen } => {
                 drain_seen.store(true, Ordering::SeqCst);
             }
             _ => {}
@@ -6447,4 +6811,430 @@ fn r7_p1_15_copied_replacement_with_different_uid_rejected() {
         classify_cleanup_unconfirmed(&exact, &injected, &committed, None).is_ok(),
         "exact (name, uid, nonce) from CommittedThenError must be accepted"
     );
+}
+
+// ============================================================================
+// R8 regression tests (P1-4, P1-5, P1-6, P1-8, P1-9, P1-10, P1-11, P1-12, P1-14)
+// ============================================================================
+
+// R8 P1-4: WatchList initial segment delivering regressing progress bookmarks
+// (9 -> 8) followed by EOF and a healthy retry must NOT clear/hide the
+// regressing bookmarks; it must report RegressingBookmark -> Violation.
+#[test]
+fn r8_p1_4_watchlist_regressing_bookmarks_before_eof_and_healthy_retry() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::WatchListRegressingBookmarksThenHealthy,
+        )
+        .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 2; // w0 = standard watch, w1 = WatchList
+        cfg.wire_mode = WireMode::Json;
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(proxy.was_fault_injected());
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Violation,
+            "regressing bookmarks (9 -> 8) before WatchList EOF must NOT vanish on retry: {:?}",
+            report.watch_validation
+        );
+        let errs = report
+            .watch_validation
+            .as_ref()
+            .expect_err("expected watch violation");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::RegressingBookmark),
+            "expected RegressingBookmark violation, got {errs:?}"
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R8 P1-5: Delayed WatchList response headers near `timeoutSeconds` followed by
+// three legal clean EOFs must count header wait toward watch duration and retry
+// cleanly rather than producing a false ServerClosed Violation.
+#[test]
+fn r8_p1_5_delayed_watch_headers_and_legal_clean_eof_not_false_violation() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::DelayedWatchHeadersThenCleanEof {
+                delay: Duration::from_millis(850),
+                count: 3,
+                seen: Arc::clone(&seen),
+            },
+        )
+        .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 2; // w1 = WatchList
+        cfg.wire_mode = WireMode::Json;
+        cfg.watch_timeout_seconds = 1;
+        cfg.watch_drain_timeout = Duration::from_secs(10);
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(proxy.was_fault_injected());
+        assert!(
+            seen.load(Ordering::SeqCst) >= 4,
+            "expected 3 delayed-header clean EOFs + 4th healthy retry, got {}",
+            seen.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Passed,
+            "3 delayed-header legal clean EOFs followed by healthy WatchList must PASS, got {:?}",
+            report.watch_validation
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R8 P1-6 (live driver half): When a watch resume hits HTTP 403/500 (ServerError)
+// AND the checker timeout expires, RunVerdict MUST stay Violation (never
+// downgraded to mere SearchBudgetExhausted / Inconclusive).
+#[test]
+fn r8_p1_6_expired_checker_timeout_preserves_watch_resume_server_error() {
+    rt().block_on(async {
+        for status in [403u16, 500u16] {
+            let server = bind_apiserver(MvccCacher::new()).await;
+            let proxy = R7Proxy::start(
+                server.local_addr(),
+                R7ProxyMode::NonRecoverableFirstResume {
+                    first_status: status,
+                    then_410: false,
+                },
+            )
+            .await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.workers = 1;
+            cfg.ops_per_worker = 4;
+            cfg.key_count = 1;
+            cfg.watches = 1;
+            cfg.wire_mode = WireMode::Json;
+            cfg.watch_timeout_seconds = 1;
+            cfg.quiet_before_drain = Duration::from_millis(1200);
+            cfg.check_config.timeout = Some(Duration::ZERO);
+
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            assert!(
+                proxy.was_fault_injected(),
+                "status={status}: resume error must have fired"
+            );
+            assert_eq!(report.watch_runs[0].end, WatchEnd::ServerError);
+            assert_eq!(
+                report.verdict(),
+                RunVerdict::Violation,
+                "status={status}: ServerError resume must stay Violation even when checker timeout expired: {:?}",
+                report.watch_validation
+            );
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+    });
+}
+
+// R8 P1-8: Successful JSON CRUD response with wrong `kind` (e.g. `Secret` or
+// `NoSuchKind`) and matching metadata/data must fail as ProtocolViolation!
+#[test]
+fn r8_p1_8_crud_response_wrong_kind_flagged_as_protocol_violation() {
+    rt().block_on(async {
+        for (method, wrong_kind) in [("GET", "Secret"), ("PUT", "NoSuchKind")] {
+            let server = bind_apiserver(MvccCacher::new()).await;
+            let drain_seen = Arc::new(AtomicBool::new(false));
+            let proxy = R7Proxy::start(
+                server.local_addr(),
+                R7ProxyMode::WrongKindOnCrud {
+                    method,
+                    wrong_kind,
+                    target_seed_only: false,
+                    drain_seen,
+                },
+            )
+            .await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.seed = 42;
+            cfg.workers = 2;
+            cfg.ops_per_worker = 25;
+            cfg.key_count = 2;
+            cfg.watches = 1;
+            cfg.wire_mode = WireMode::Json;
+
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            assert!(
+                proxy.was_fault_injected(),
+                "method={method} kind={wrong_kind}: proxy must have rewritten kind"
+            );
+            assert_eq!(
+                report.verdict(),
+                RunVerdict::Violation,
+                "method={method} kind={wrong_kind}: wrong kind on CRUD must produce Violation"
+            );
+            assert!(
+                report.has_crud_protocol_error(),
+                "expected KvOutput::ProtocolError for wrong kind"
+            );
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+    });
+}
+
+// R8 P1-9: HTTP 200 DELETE carrying a `Status` with `status: "Failure"` must
+// be recorded as ProtocolError -> Violation, NOT projected as Deleted!
+#[test]
+fn r8_p1_9_http200_delete_failure_status_flagged_as_protocol_violation() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let drain_seen = Arc::new(AtomicBool::new(false));
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::Http200DeleteFailureStatus { drain_seen },
+        )
+        .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.seed = 42;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 30;
+        cfg.key_count = 2;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(
+            proxy.was_fault_injected(),
+            "proxy must have injected HTTP 200 Status Failure on DELETE"
+        );
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Violation,
+            "HTTP 200 DELETE Status Failure must produce Violation, not Deleted"
+        );
+        assert!(
+            report.has_crud_protocol_error(),
+            "HTTP 200 DELETE Status Failure must record KvOutput::ProtocolError"
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R8 P1-10: A GET returning the right name/value/RV with a different non-empty
+// foreign UID must be flagged as a violation rather than silently ignored!
+#[test]
+fn r8_p1_10_get_mismatched_foreign_uid_flagged_as_violation() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let drain_seen = Arc::new(AtomicBool::new(false));
+        let proxy =
+            R7Proxy::start(server.local_addr(), R7ProxyMode::SpoofGetUid { drain_seen }).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.seed = 42;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 25;
+        cfg.key_count = 2;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(
+            proxy.was_fault_injected(),
+            "proxy must have spoofed UID on a worker GET"
+        );
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Violation,
+            "GET returning foreign/mismatched UID must produce Violation"
+        );
+        assert!(
+            report.has_crud_protocol_error(),
+            "GET with spoofed UID must record KvOutput::ProtocolError"
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R8 P1-11: CLI exits 1 on seed Create ProtocolViolation (proved violation),
+// and exits 2 on unreachable/transport driver errors.
+#[test]
+fn r8_p1_11_cli_exits_1_on_seed_protocol_violation_and_2_on_driver_error() {
+    let bin = env!("CARGO_BIN_EXE_rk-linearizability");
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let drain_seen = Arc::new(AtomicBool::new(false));
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::WrongKindOnCrud {
+                method: "POST",
+                wrong_kind: "Secret",
+                target_seed_only: true,
+                drain_seen,
+            },
+        )
+        .await;
+        let output = tokio::task::spawn_blocking({
+            let url = proxy.url();
+            move || {
+                std::process::Command::new(bin)
+                    .args([
+                        "--url",
+                        &url,
+                        "--format",
+                        "json",
+                        "--workers",
+                        "1",
+                        "--ops-per-worker",
+                        "2",
+                        "--watches",
+                        "1",
+                    ])
+                    .output()
+                    .expect("run rk-linearizability")
+            }
+        })
+        .await
+        .expect("join");
+        assert!(
+            proxy.was_fault_injected(),
+            "seed POST must have been tampered"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "seed Create ProtocolViolation must exit 1 (proved violation), stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+
+        // Control: unreachable transport error exits 2.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let dead_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let output2 = std::process::Command::new(bin)
+            .args([
+                "--url",
+                &dead_url,
+                "--format",
+                "json",
+                "--workers",
+                "1",
+                "--ops-per-worker",
+                "1",
+                "--watches",
+                "1",
+            ])
+            .output()
+            .expect("run rk-linearizability");
+        assert_eq!(
+            output2.status.code(),
+            Some(2),
+            "transport failure must exit 2, stderr: {}",
+            String::from_utf8_lossy(&output2.stderr)
+        );
+    });
+}
+
+// R8 P1-12: The Err branch of the fault-injection harness MUST inspect
+// `leftover_entries` when cleanup reported success, failing if any unreported
+// stored survivor remains.
+#[test]
+fn r8_p1_12_err_branch_rejects_unreported_leftover_survivor() {
+    let empty_nonces = BTreeSet::new();
+    let empty_creates = BTreeSet::new();
+    let err = DriverError {
+        kind: DriverErrorKind::FinalRead,
+        message: "final quorum list failed: injected transient_read".to_owned(),
+        cleanup_error: None,
+        cleanup_unconfirmed: None,
+    };
+    // Build a stored ConfigMap entry left behind in the backing store.
+    let cm = rk_api_core::ConfigMap {
+        type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+        metadata: rk_api_meta::ObjectMeta {
+            name: "lincheck-leaked-k0".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-unreported-survivor".to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        ..rk_api_core::ConfigMap::default()
+    };
+    let encoded =
+        rk_client_remote::encode_kube_message(&cm, rk_client_api::ContentFormat::Json).unwrap();
+    let leftover = vec![rk_store_api::KvEntry {
+        key: bytes::Bytes::from_static(b"/registry/configmaps/default/lincheck-leaked-k0"),
+        value: encoded.bytes,
+        create_rev: Revision(1),
+        mod_rev: Revision(1),
+        version: 1,
+    }];
+
+    // Clean store -> retryable.
+    assert!(
+        classify_driver_failure(&err, &empty_nonces, &empty_creates, &[]).is_ok(),
+        "fault-marked FinalRead with zero leftovers must be retryable"
+    );
+    // Unreported stored survivor -> MUST FAIL!
+    let why = classify_driver_failure(&err, &empty_nonces, &empty_creates, &leftover)
+        .expect_err("Err branch must NOT excuse an unreported stored survivor");
+    assert!(
+        why.contains("leftover stored objects differ"),
+        "expected leftover mismatch reason, got: {why}"
+    );
+}
+
+// R8 P1-14: A resumed protobuf watch that negotiates JSON and delivers ONLY a
+// fence bookmark MUST record JSON in BOTH `wire_formats` counts AND the watch
+// stream's per-segment `wire_formats` list so pure-protobuf smoke catches it.
+#[test]
+fn r8_p1_14_resumed_protobuf_watch_negotiating_json_is_recorded() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let sentinel_rv = Arc::new(AtomicU64::new(0));
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::ResumedProtobufWatchDowngradesToJson {
+                sentinel_rv: Arc::clone(&sentinel_rv),
+            },
+        )
+        .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 2;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Protobuf;
+        cfg.watch_timeout_seconds = 1;
+        cfg.quiet_before_drain = Duration::from_millis(500);
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(proxy.was_fault_injected());
+        assert_eq!(report.watch_runs[0].segments, 2);
+        assert!(
+            report.wire_formats.json > 0,
+            "resumed JSON bookmark-only watch MUST increment report.wire_formats.json: {:?}",
+            report.wire_formats
+        );
+        assert_eq!(
+            report.watches[0].wire_formats,
+            vec!["protobuf".to_owned(), "json".to_owned()],
+            "watch record must track every connection's negotiated wire format"
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+    });
 }

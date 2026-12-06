@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rk_dst::k8s_driver::{
-    DriverConfig, RunVerdict, TargetConfig, WireMode, run_http_linearizability,
+    DriverConfig, DriverErrorKind, RunVerdict, TargetConfig, WireMode, run_http_linearizability,
 };
 use rk_dst::porcupine::{CheckConfig, CheckResult};
 
@@ -253,6 +253,27 @@ const fn compute_exit_code(
     }
 }
 
+/// Maps a [`DriverErrorKind`] to the CLI exit code (R8 P1-11).
+///
+/// A proved server violation during seed/sentinel `Create` or baseline/final
+/// `List` (`ProtocolViolation` or `BaselineMismatch`) exits `1` per the CLI
+/// contract; transport, config, setup, and driver failures exit `2`.
+const fn driver_error_exit_code(kind: DriverErrorKind) -> i32 {
+    match kind {
+        DriverErrorKind::ProtocolViolation | DriverErrorKind::BaselineMismatch => 1,
+        DriverErrorKind::Setup
+        | DriverErrorKind::PreflightRead
+        | DriverErrorKind::Collision
+        | DriverErrorKind::SeedWrite
+        | DriverErrorKind::BaselineRead
+        | DriverErrorKind::WatchStart
+        | DriverErrorKind::WorkerRejected
+        | DriverErrorKind::Internal
+        | DriverErrorKind::SentinelWrite
+        | DriverErrorKind::FinalRead => 2,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() {
     let parsed = match parse_args(std::env::args()) {
@@ -283,8 +304,13 @@ fn main() {
     let report = match rt.block_on(run_http_linearizability(&parsed.config)) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error: driver failed: {e}");
-            std::process::exit(2);
+            let code = driver_error_exit_code(e.kind);
+            if code == 1 {
+                eprintln!("error: proved server violation ({:?}): {e}", e.kind);
+            } else {
+                eprintln!("error: driver failed ({:?}): {e}", e.kind);
+            }
+            std::process::exit(code);
         }
     };
 
@@ -538,5 +564,32 @@ mod tests {
         assert_eq!(compute_exit_code(Inconclusive, false, true), 2);
         // R5 finding 6: coverage lost solely to a driver deadline.
         assert_eq!(compute_exit_code(Inconclusive, false, false), 3);
+    }
+
+    #[test]
+    fn r8_p1_11_driver_protocol_violation_exits_1_transport_exits_2() {
+        assert_eq!(
+            driver_error_exit_code(DriverErrorKind::ProtocolViolation),
+            1
+        );
+        assert_eq!(driver_error_exit_code(DriverErrorKind::BaselineMismatch), 1);
+        for non_violation in [
+            DriverErrorKind::Setup,
+            DriverErrorKind::PreflightRead,
+            DriverErrorKind::Collision,
+            DriverErrorKind::SeedWrite,
+            DriverErrorKind::BaselineRead,
+            DriverErrorKind::WatchStart,
+            DriverErrorKind::WorkerRejected,
+            DriverErrorKind::Internal,
+            DriverErrorKind::SentinelWrite,
+            DriverErrorKind::FinalRead,
+        ] {
+            assert_eq!(
+                driver_error_exit_code(non_violation),
+                2,
+                "{non_violation:?} must exit 2"
+            );
+        }
     }
 }

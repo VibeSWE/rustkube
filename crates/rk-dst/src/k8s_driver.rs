@@ -866,8 +866,11 @@ struct SharedState {
     incarnation_guards: Mutex<BTreeMap<usize, u64>>,
     /// `op.id -> rv` for every recorded `Update` built on an owned observation.
     observation_floors: Mutex<BTreeMap<usize, u64>>,
-    /// `op.id -> metadata.uid` captured from HTTP Create/Update/Delete responses.
+    /// `op.id -> metadata.uid` captured from HTTP Create/Update/Delete/Get responses.
     op_uids: Mutex<BTreeMap<usize, String>>,
+    /// `(key, rv) -> metadata.uid` observed across CRUD/Get/List/Watch responses
+    /// to catch foreign/substituted UIDs at the same `(key, rv)` (R8 P1-10).
+    version_uids: Mutex<BTreeMap<(String, u64), String>>,
     wire_json: AtomicUsize,
     wire_proto: AtomicUsize,
     secondary_quorum_reads_succeeded: AtomicUsize,
@@ -965,13 +968,61 @@ impl SharedState {
         }
     }
 
-    /// Records the server-returned `metadata.uid` for an HTTP mutation op.
+    /// Records the server-returned `metadata.uid` for an HTTP mutation or GET op.
     fn record_op_uid(&self, op_id: usize, uid: Option<&str>) {
         if let Some(u) = uid.filter(|u| !u.is_empty()) {
             if let Ok(mut map) = self.op_uids.lock() {
                 map.insert(op_id, u.to_owned());
             }
         }
+    }
+
+    /// Records `(key, rv) -> uid` (ignoring any prior conflicting entry, which
+    /// is checked explicitly by `GET` and the post-workload UID cross-check).
+    fn record_version_uid(&self, key: &str, rv: u64, uid: &str) {
+        if rv == 0 || uid.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.version_uids.lock() {
+            map.entry((key.to_owned(), rv))
+                .or_insert_with(|| uid.to_owned());
+        }
+    }
+
+    /// Records `(key, rv) -> uid` and returns `Err` if a different non-empty UID
+    /// was already observed for the exact same `(key, rv)` (R8 P1-10).
+    fn observe_version_uid(&self, key: &str, rv: u64, uid: &str) -> Result<(), String> {
+        if rv == 0 || uid.is_empty() {
+            return Ok(());
+        }
+        if let Ok(mut map) = self.version_uids.lock() {
+            let k = (key.to_owned(), rv);
+            if let Some(prev) = map.get(&k) {
+                if prev != uid {
+                    return Err(format!(
+                        "UID {uid:?} at {key:?}@rv={rv} conflicts with previously observed UID {prev:?}"
+                    ));
+                }
+            } else {
+                map.insert(k, uid.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// `true` iff any `Create` request for `key` is still in flight or ended
+    /// ambiguously without a Create-response UID (R8 P1-10).
+    fn has_unresolved_create_for_key(&self, key: &str) -> bool {
+        self.ownership.lock().is_ok_and(|o| {
+            o.creates.values().any(|rec| {
+                rec.key == key
+                    && rec.uid.is_none()
+                    && matches!(
+                        rec.outcome,
+                        CreateOutcome::InFlight | CreateOutcome::Ambiguous
+                    )
+            })
+        })
     }
 
     /// Notes that a watch delivered an `ADDED` event carrying `nonce` for
@@ -1243,6 +1294,7 @@ pub async fn run_http_linearizability(
         incarnation_guards: Mutex::new(BTreeMap::new()),
         observation_floors: Mutex::new(BTreeMap::new()),
         op_uids: Mutex::new(BTreeMap::new()),
+        version_uids: Mutex::new(BTreeMap::new()),
         wire_json: AtomicUsize::new(0),
         wire_proto: AtomicUsize::new(0),
         secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -1449,8 +1501,11 @@ async fn run_http_linearizability_inner(
 
     shared.set_min_epoch_rv(initial_rv);
     shared.record_rv(initial_rv);
-    for entry in initial_live.values() {
+    for (k, entry) in &initial_live {
         shared.record_rv(entry.rv);
+        if let Some(uid) = initial_uids.get(k) {
+            shared.record_version_uid(k, entry.rv, uid);
+        }
     }
 
     // Seed exact pre-baseline snapshot for `seed_rv` if cluster RV advanced
@@ -1811,7 +1866,7 @@ async fn run_http_linearizability_inner(
     }
 
     // 6. Run WatchValidator and joint Porcupine linearizability checker.
-    let operations = shared
+    let mut operations = shared
         .ops
         .lock()
         .map_err(|_poisoned| {
@@ -1851,6 +1906,84 @@ async fn run_http_linearizability_inner(
             )
         })?
         .clone();
+
+    // Post-workload GET UID consistency check (R8 P1-10): catch any GET that
+    // raced ahead of Create/Update/Watch/List responses and returned a foreign
+    // or conflicting UID for `(key, rv)` (even when `watches == 0`).
+    {
+        let mut authoritative_uids: BTreeMap<(String, u64), String> = BTreeMap::new();
+        for (k, entry) in &initial_live {
+            if let Some(uid) = initial_uids.get(k).filter(|u| !u.is_empty()) {
+                authoritative_uids.insert((k.clone(), entry.rv), uid.clone());
+            }
+        }
+        for (k, entry) in &final_live {
+            if let Some(uid) = final_uids.get(k).filter(|u| !u.is_empty()) {
+                authoritative_uids
+                    .entry((k.clone(), entry.rv))
+                    .or_insert_with(|| uid.clone());
+            }
+        }
+        for op in &operations {
+            let Some(uid) = op_uids.get(&op.id).filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            match (&op.input, &op.output) {
+                (KvInput::Create { key, .. }, KvOutput::Created { rv })
+                | (KvInput::Update { key, .. }, KvOutput::Updated { rv })
+                | (
+                    KvInput::Delete { key, .. },
+                    KvOutput::Deleted {
+                        prev_rv: Some(rv), ..
+                    },
+                ) => {
+                    authoritative_uids
+                        .entry((key.clone(), *rv))
+                        .or_insert_with(|| uid.clone());
+                }
+                _ => {}
+            }
+        }
+        for stream in &watches {
+            for ev in &stream.events {
+                if matches!(ev.kind, WatchEventKind::Added | WatchEventKind::Modified) {
+                    if let (Some(k), Some(uid)) = (
+                        ev.key.as_deref(),
+                        ev.uid.as_deref().filter(|u| !u.is_empty()),
+                    ) {
+                        authoritative_uids
+                            .entry((k.to_owned(), ev.rv))
+                            .or_insert_with(|| uid.to_owned());
+                    }
+                }
+            }
+        }
+        for op in &mut operations {
+            if let (KvInput::Get { key, .. }, KvOutput::Found { rv, .. }) = (&op.input, &op.output)
+            {
+                if let Some(got_uid) = op_uids.get(&op.id).filter(|u| !u.is_empty()) {
+                    if let Some(exp_uid) = authoritative_uids.get(&(key.clone(), *rv)) {
+                        if exp_uid != got_uid {
+                            op.output = KvOutput::ProtocolError {
+                                detail: format!(
+                                    "GET {key:?}@rv={rv} returned UID {got_uid:?} conflicting with observed UID {exp_uid:?}"
+                                ),
+                            };
+                            continue;
+                        }
+                    }
+                    if !shared.is_proven(key, got_uid) && !shared.has_unresolved_create_for_key(key)
+                    {
+                        op.output = KvOutput::ProtocolError {
+                            detail: format!(
+                                "GET {key:?}@rv={rv} returned unowned foreign UID {got_uid:?}"
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+    }
 
     let mut op_counts = summarize_ops(&operations);
     op_counts.secondary_quorum_reads_succeeded = shared
@@ -2286,6 +2419,13 @@ async fn delete_proven_object(
     loop {
         attempt += 1;
         let (msg, retryable) = match admin_client.delete(ctx, &target, &opts).await {
+            Ok(DeleteResult::Status(st)) if st.status != "Success" => (
+                format!(
+                    "HTTP 200 cleanup DELETE {key:?} (uid={uid}) returned non-Success Status (status={:?}, reason={:?}, message={:?})",
+                    st.status, st.reason, st.message
+                ),
+                false,
+            ),
             Ok(_) => return Ok(()),
             Err(e) if e.is_not_found() => return Ok(()),
             Err(e) if e.is_conflict() => {
@@ -2342,6 +2482,12 @@ async fn live_object_uid(
     match client.get(ctx, target, &GetOptions::default()).await {
         Ok(raw) => {
             let cm: ConfigMap = decode_kube_message(&raw.body)?;
+            if cm.type_meta.api_version != "v1" || cm.type_meta.kind != "ConfigMap" {
+                return Err(ClientError::codec(format!(
+                    "cleanup GET {:?} returned unexpected TypeMeta ({:?}, {:?})",
+                    target.name, cm.type_meta.api_version, cm.type_meta.kind
+                )));
+            }
             if cm.metadata.name != target.name {
                 return Err(ClientError::codec(format!(
                     "cleanup GET {:?} returned mismatched name {:?}",
@@ -2432,18 +2578,36 @@ async fn resume_watch(p: &WatchTaskParams, from_rv: u64) -> Result<RemoteWatch, 
         .await
 }
 
+const fn content_format_label(fmt: ContentFormat) -> &'static str {
+    match fmt {
+        ContentFormat::Json => "json",
+        ContentFormat::Protobuf => "protobuf",
+        ContentFormat::Cbor => "cbor",
+    }
+}
+
 /// Returns `true` iff every partial WatchList initial event received so far is
 /// consistent with the pre-worker baseline (no corrupt value, wrong UID,
-/// duplicate key, or non-ADDED event). Used before retrying an interrupted
-/// initial snapshot so a corrupt initial event is NEVER discarded (R7 P0-8 & P1-9).
+/// duplicate key, non-ADDED event, or unexpected/regressing progress bookmark).
+/// Used before retrying an interrupted initial snapshot so a corrupt initial
+/// event or regressing bookmark is NEVER discarded (R7 P0-8 & P1-9, R8 P1-4).
 fn partial_watchlist_events_match_baseline(
     events: &[RecordedWatchEvent],
     baseline: Option<&BTreeMap<String, LiveEntry>>,
     baseline_uids: &BTreeMap<String, String>,
+    allow_bookmarks: bool,
 ) -> bool {
     let mut seen_keys = BTreeSet::new();
+    let mut last_bm_rv: Option<u64> = None;
     for ev in events {
         if ev.kind == WatchEventKind::Bookmark && !ev.initial_events_end {
+            if !allow_bookmarks || ev.rv == 0 {
+                return false;
+            }
+            if last_bm_rv.is_some_and(|prev| ev.rv < prev) {
+                return false;
+            }
+            last_bm_rv = Some(last_bm_rv.map_or(ev.rv, |prev| prev.max(ev.rv)));
             continue;
         }
         if ev.kind != WatchEventKind::Added {
@@ -2490,12 +2654,8 @@ fn spawn_terminal_watch_handle(
     detail: String,
     protocol_issues: Vec<WatchProtocolIssue>,
 ) -> JoinHandle<(WatchStreamRecord, WatchRunInfo)> {
-    let wire_format = match params.client.preferred_format() {
-        ContentFormat::Json => "json",
-        ContentFormat::Protobuf => "protobuf",
-        ContentFormat::Cbor => "cbor",
-    }
-    .to_owned();
+    let wire_format = content_format_label(params.client.preferred_format()).to_owned();
+    let wire_formats = vec![wire_format.clone()];
     tokio::spawn(async move {
         let run_info = WatchRunInfo {
             watch_id: params.watch_id,
@@ -2510,6 +2670,7 @@ fn spawn_terminal_watch_handle(
             send_initial_events: params.send_initial_events,
             allow_bookmarks: params.opts.allow_watch_bookmarks,
             wire_format,
+            wire_formats,
             initial_state: params.initial_state,
             events: Vec::new(),
             completed_cleanly: false,
@@ -2537,6 +2698,10 @@ async fn spawn_watch_task(
     params: WatchTaskParams,
 ) -> Result<JoinHandle<(WatchStreamRecord, WatchRunInfo)>, String> {
     let ctx = RequestContext::default();
+    // Start timing BEFORE sending the HTTP watch request / awaiting headers so
+    // delayed headers near `timeoutSeconds` count toward total watch duration
+    // (R8 P1-5).
+    let mut attempt_started = tokio::time::Instant::now();
     let mut stream = match params
         .client
         .watch(&ctx, &params.collection, &params.opts)
@@ -2577,12 +2742,8 @@ async fn spawn_watch_task(
     };
     let negotiated = stream.format();
     params.shared.record_format(negotiated);
-    let wire_format = match negotiated {
-        ContentFormat::Json => "json",
-        ContentFormat::Protobuf => "protobuf",
-        ContentFormat::Cbor => "cbor",
-    }
-    .to_owned();
+    let wire_format = content_format_label(negotiated).to_owned();
+    let mut wire_formats = vec![wire_format.clone()];
 
     // For KEP-3157 WatchList, wait for the initial snapshot + `initial-events-end`
     // bookmark to arrive before starting writers so the initial phase is cleanly
@@ -2608,7 +2769,6 @@ async fn spawn_watch_task(
             Duration::from_secs(u64::try_from(params.timeout_seconds.max(1)).unwrap_or(1))
                 .saturating_sub(Duration::from_millis(200));
         let mut init_quick_failures = 0usize;
-        let mut attempt_started = tokio::time::Instant::now();
         loop {
             match tokio::time::timeout_at(init_deadline, stream.next_event()).await {
                 Ok(Some(Ok(ev))) => {
@@ -2672,6 +2832,13 @@ async fn spawn_watch_task(
                         break;
                     }
                     if let Some(detail) = other_err {
+                        protocol_issues.push(WatchProtocolIssue {
+                            kind: WatchViolationKind::IncompleteCoverage,
+                            event_index: Some(events.len()),
+                            key: None,
+                            rv: Some(max_rv),
+                            message: detail.clone(),
+                        });
                         end = Some(WatchEnd::ServerError);
                         end_detail = Some(detail);
                         break;
@@ -2696,21 +2863,31 @@ async fn spawn_watch_task(
                     break;
                 }
                 Ok(Some(Err(err))) if !is_recoverable_watch_transport_error(&err) => {
-                    end = Some(WatchEnd::ServerError);
-                    end_detail = Some(format!(
+                    let detail = format!(
                         "watch initial non-recoverable error ({}): {err}",
                         err.kind()
-                    ));
+                    );
+                    protocol_issues.push(WatchProtocolIssue {
+                        kind: WatchViolationKind::IncompleteCoverage,
+                        event_index: Some(events.len()),
+                        key: None,
+                        rv: Some(max_rv),
+                        message: detail.clone(),
+                    });
+                    end = Some(WatchEnd::ServerError);
+                    end_detail = Some(detail);
                     break;
                 }
                 Ok(Some(Err(_)) | None) => {
                     // Never discard an interrupted initial attempt that already
-                    // delivered a corrupt initial event or protocol violation (R7 P0-8).
+                    // delivered a corrupt initial event, regressing bookmark,
+                    // or protocol violation (R7 P0-8, R8 P1-4).
                     if !protocol_issues.is_empty()
                         || !partial_watchlist_events_match_baseline(
                             &events,
                             params.initial_state.as_ref(),
                             &params.initial_uids,
+                            params.opts.allow_watch_bookmarks,
                         )
                     {
                         end = Some(WatchEnd::ServerClosed);
@@ -2753,6 +2930,8 @@ async fn spawn_watch_task(
                             tokio::time::timeout_at(init_deadline, tokio::time::sleep(backoff))
                                 .await;
                     }
+                    // Start timing BEFORE sending the retry watch request (R8 P1-5).
+                    let next_attempt_started = tokio::time::Instant::now();
                     match tokio::time::timeout_at(
                         init_deadline,
                         params.client.watch(&ctx, &params.collection, &params.opts),
@@ -2768,12 +2947,14 @@ async fn spawn_watch_task(
                             break;
                         }
                         Ok(Ok(next_stream)) => {
-                            params.shared.record_format(next_stream.format());
+                            let next_fmt = next_stream.format();
+                            params.shared.record_format(next_fmt);
+                            wire_formats.push(content_format_label(next_fmt).to_owned());
                             stream = next_stream;
                             init_segments += 1;
                             events.clear();
                             max_rv = 0;
-                            attempt_started = tokio::time::Instant::now();
+                            attempt_started = next_attempt_started;
                         }
                         Ok(Err(err)) if err.is_gone() => {
                             end = Some(WatchEnd::HistoryCompacted);
@@ -2794,11 +2975,19 @@ async fn spawn_watch_task(
                             break;
                         }
                         Ok(Err(err)) if !is_recoverable_watch_transport_error(&err) => {
-                            end = Some(WatchEnd::ServerError);
-                            end_detail = Some(format!(
+                            let detail = format!(
                                 "watch initial retry non-recoverable error ({}): {err}",
                                 err.kind()
-                            ));
+                            );
+                            protocol_issues.push(WatchProtocolIssue {
+                                kind: WatchViolationKind::IncompleteCoverage,
+                                event_index: Some(events.len()),
+                                key: None,
+                                rv: Some(max_rv),
+                                message: detail.clone(),
+                            });
+                            end = Some(WatchEnd::ServerError);
+                            end_detail = Some(detail);
                             break;
                         }
                         Ok(Err(err)) => {
@@ -2831,7 +3020,7 @@ async fn spawn_watch_task(
             drain_target.map(|_| tokio::time::Instant::now() + params.drain_timeout);
         let mut segments = init_segments;
         let mut quick_failures = 0usize;
-        let mut segment_started = tokio::time::Instant::now();
+        let mut segment_started = attempt_started;
         let mut segment_progress = false;
 
         while end.is_none() {
@@ -2914,6 +3103,13 @@ async fn spawn_watch_task(
                                 end = Some(WatchEnd::HistoryCompacted);
                                 end_detail = Some(detail);
                             } else if let Some(detail) = other_err {
+                                protocol_issues.push(WatchProtocolIssue {
+                                    kind: WatchViolationKind::IncompleteCoverage,
+                                    event_index: Some(events.len()),
+                                    key: None,
+                                    rv: Some(max_rv),
+                                    message: detail.clone(),
+                                });
                                 end = Some(WatchEnd::ServerError);
                                 end_detail = Some(detail);
                             }
@@ -2937,8 +3133,16 @@ async fn spawn_watch_task(
                             end_detail = Some(format!("watch 410 expired after rv={max_rv}: {err}"));
                         }
                         Some(Some(Err(err))) if !is_recoverable_watch_transport_error(&err) => {
+                            let detail = format!("non-recoverable watch error ({}): {err}", err.kind());
+                            protocol_issues.push(WatchProtocolIssue {
+                                kind: WatchViolationKind::IncompleteCoverage,
+                                event_index: Some(events.len()),
+                                key: None,
+                                rv: Some(max_rv),
+                                message: detail.clone(),
+                            });
                             end = Some(WatchEnd::ServerError);
-                            end_detail = Some(format!("non-recoverable watch error ({}): {err}", err.kind()));
+                            end_detail = Some(detail);
                         }
                         Some(Some(Err(_)) | None) => {
                             // Clean EOF (e.g. server `timeoutSeconds`) or
@@ -2949,7 +3153,7 @@ async fn spawn_watch_task(
                             } else {
                                 quick_failures += 1;
                             }
-                            let mut resumed = None;
+                            let mut resumed: Option<(RemoteWatch, tokio::time::Instant)> = None;
                             while quick_failures < WATCH_RESUME_MAX_QUICK_FAILURES {
                                 if quick_failures > 0 {
                                     tokio::time::sleep(Duration::from_millis(
@@ -2957,6 +3161,8 @@ async fn spawn_watch_task(
                                     ))
                                     .await;
                                 }
+                                // Start timing BEFORE sending the resumed HTTP watch request (R8 P1-5).
+                                let next_segment_started = tokio::time::Instant::now();
                                 let attempt = resume_watch(&params, max_rv);
                                 let opened = match drain_deadline {
                                     Some(deadline) => {
@@ -2973,7 +3179,7 @@ async fn spawn_watch_task(
                                 };
                                 match opened {
                                     Ok(next_stream) => {
-                                        resumed = Some(next_stream);
+                                        resumed = Some((next_stream, next_segment_started));
                                         break;
                                     }
                                     Err(err) if err.is_gone() => {
@@ -3005,13 +3211,21 @@ async fn spawn_watch_task(
                                         // Apply transport-only retry predicate to
                                         // opening a resumed watch stream and retain
                                         // the first terminal API error (403/500) so
-                                        // a subsequent resume or 410 cannot erase
-                                        // or downgrade it (R7 P1-11).
-                                        end = Some(WatchEnd::ServerError);
-                                        end_detail = Some(format!(
+                                        // a subsequent resume, 410, or checker timeout
+                                        // cannot erase or downgrade it (R7 P1-11, R8 P1-6).
+                                        let detail = format!(
                                             "resume from rv={max_rv} rejected with non-recoverable error ({}): {err}",
                                             err.kind()
-                                        ));
+                                        );
+                                        protocol_issues.push(WatchProtocolIssue {
+                                            kind: WatchViolationKind::IncompleteCoverage,
+                                            event_index: Some(events.len()),
+                                            key: None,
+                                            rv: Some(max_rv),
+                                            message: detail.clone(),
+                                        });
+                                        end = Some(WatchEnd::ServerError);
+                                        end_detail = Some(detail);
                                         break;
                                     }
                                     Err(err) => {
@@ -3021,10 +3235,17 @@ async fn spawn_watch_task(
                                 }
                             }
                             match resumed {
-                                Some(next_stream) => {
+                                Some((next_stream, started_at)) => {
+                                    // Record EVERY resumed connection's negotiated
+                                    // wire format so a protobuf watch that falls back
+                                    // to JSON on resume never slips past pure-protobuf
+                                    // checks (R8 P1-14).
+                                    let next_fmt = next_stream.format();
+                                    params.shared.record_format(next_fmt);
+                                    wire_formats.push(content_format_label(next_fmt).to_owned());
                                     stream = next_stream;
                                     segments += 1;
-                                    segment_started = tokio::time::Instant::now();
+                                    segment_started = started_at;
                                     segment_progress = false;
                                 }
                                 None => {
@@ -3065,6 +3286,7 @@ async fn spawn_watch_task(
             send_initial_events: params.send_initial_events,
             allow_bookmarks: params.opts.allow_watch_bookmarks,
             wire_format,
+            wire_formats,
             initial_state: params.initial_state,
             events,
             completed_cleanly: end == WatchEnd::ReachedFence,
@@ -3183,6 +3405,18 @@ fn decode_data_watch_event(
     };
     let name = cm.metadata.name;
     let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
+    if cm.type_meta.api_version != "v1" || cm.type_meta.kind != "ConfigMap" {
+        return DecodedWatchEvent::ProtocolIssue(WatchProtocolIssue {
+            kind: WatchViolationKind::ProtocolViolation,
+            event_index: None,
+            key: (!name.is_empty()).then_some(name),
+            rv: (rv > 0).then_some(rv),
+            message: format!(
+                "{kind} watch event carried unexpected TypeMeta (apiVersion={:?}, kind={:?})",
+                cm.type_meta.api_version, cm.type_meta.kind
+            ),
+        });
+    }
     // Finding 9 & R7 P1-12: validate non-empty expected namespace AND label
     // selector BEFORE projecting by name prefix so objects outside the
     // requested selector (or missing namespace) are caught as `SelectorMismatch`.
@@ -3251,6 +3485,9 @@ fn decode_data_watch_event(
     // empty `""` -> `Some("")`) so WatchValidator never treats missing/empty
     // DELETED payloads as wildcards (P1-6), AND preserve `metadata.uid`
     // (R6 finding 9).
+    if matches!(kind, WatchEventKind::Added | WatchEventKind::Modified) {
+        shared.record_version_uid(&name, rv, &cm.metadata.uid);
+    }
     let value = cm.data.as_ref().and_then(|d| d.get(DATA_FIELD)).cloned();
     DecodedWatchEvent::Event(RecordedWatchEvent {
         kind,
@@ -3421,6 +3658,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     },
                 };
                 let call = p.shared.now_ns();
+                let mut got_uid: Option<String> = None;
                 let out = match read_client.get(&ctx, &target, &opts).await {
                     Ok(raw) => {
                         p.shared.record_format(raw.body.format);
@@ -3430,18 +3668,41 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                                 &p.namespace,
                                 Some(&key),
                                 None,
+                                true,
                             ) {
                                 Ok((rv, value)) => {
-                                    // Feeds later preconditions only when the UID
-                                    // is proven to be this attempt's creation.
-                                    p.shared.record_owned(&key, &cm.metadata.uid, rv);
-                                    p.shared.record_rv(rv);
-                                    if used_secondary {
-                                        p.shared
-                                            .secondary_quorum_reads_succeeded
-                                            .fetch_add(1, Ordering::Relaxed);
+                                    // Verify UID consistency against previously
+                                    // observed `(key, rv)` UIDs and proven
+                                    // ownership instead of silently ignoring a
+                                    // foreign non-empty UID (R8 P1-10).
+                                    if let Err(detail) =
+                                        p.shared.observe_version_uid(&key, rv, &cm.metadata.uid)
+                                    {
+                                        KvOutput::ProtocolError {
+                                            detail: format!("GET {key:?}: {detail}"),
+                                        }
+                                    } else if !p.shared.is_proven(&key, &cm.metadata.uid)
+                                        && !p.shared.has_unresolved_create_for_key(&key)
+                                    {
+                                        KvOutput::ProtocolError {
+                                            detail: format!(
+                                                "GET {key:?}@rv={rv} returned unowned foreign UID {:?}",
+                                                cm.metadata.uid
+                                            ),
+                                        }
+                                    } else {
+                                        // Feeds later preconditions only when the UID
+                                        // is proven to be this attempt's creation.
+                                        p.shared.record_owned(&key, &cm.metadata.uid, rv);
+                                        p.shared.record_rv(rv);
+                                        got_uid = Some(cm.metadata.uid);
+                                        if used_secondary {
+                                            p.shared
+                                                .secondary_quorum_reads_succeeded
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        KvOutput::Found { value, rv }
                                     }
-                                    KvOutput::Found { value, rv }
                                 }
                                 Err(detail) => KvOutput::ProtocolError {
                                     detail: format!("GET {key:?}: {detail}"),
@@ -3472,8 +3733,10 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     },
                 };
                 let ret = p.shared.now_ns();
-                p.shared
-                    .push_op(p.worker_id, KvInput::Get { key, mode }, call, out, ret);
+                let op_id =
+                    p.shared
+                        .push_op(p.worker_id, KvInput::Get { key, mode }, call, out, ret);
+                p.shared.record_op_uid(op_id, got_uid.as_deref());
             }
             _ => {
                 // List: Quorum, Any (rv=0), NotOlderThan(known_rv), Exact(known_rv)
@@ -3638,15 +3901,49 @@ fn build_configmap(
     }
 }
 
-/// Validates a decoded ConfigMap's identity and payload integrity BEFORE
-/// projecting into `LiveEntry` or accepting a CRUD response (R7 P0-1, P1-2,
-/// P1-12, P1-13).
+/// Validates a decoded ConfigMap's TypeMeta, identity, and payload integrity
+/// BEFORE projecting into `LiveEntry` or accepting a CRUD response (R7 P0-1,
+/// P1-2, P1-12, P1-13, R8 P1-8).
+///
+/// When `require_type_meta` is `true` (all single-object CRUD responses),
+/// `apiVersion` MUST be `"v1"` and `kind` MUST be `"ConfigMap"`. When `false`
+/// (items inside a JSON `ConfigMapList`, where Kubernetes legitimately omits
+/// per-item TypeMeta), any non-empty `apiVersion`/`kind` MUST still match
+/// `"v1"` / `"ConfigMap"`.
 fn validate_scoped_cm_payload(
     cm: &ConfigMap,
     expected_namespace: &str,
     expected_name: Option<&str>,
     expected_value: Option<&str>,
+    require_type_meta: bool,
 ) -> Result<(u64, String), String> {
+    if require_type_meta {
+        if cm.type_meta.api_version != "v1" {
+            return Err(format!(
+                "response apiVersion {:?} != expected \"v1\"",
+                cm.type_meta.api_version
+            ));
+        }
+        if cm.type_meta.kind != "ConfigMap" {
+            return Err(format!(
+                "response kind {:?} != expected \"ConfigMap\"",
+                cm.type_meta.kind
+            ));
+        }
+    } else {
+        if !cm.type_meta.api_version.is_empty() && cm.type_meta.api_version != "v1" {
+            return Err(format!(
+                "list item apiVersion {:?} != expected \"v1\"",
+                cm.type_meta.api_version
+            ));
+        }
+        if !cm.type_meta.kind.is_empty() && cm.type_meta.kind != "ConfigMap" {
+            return Err(format!(
+                "list item kind {:?} != expected \"ConfigMap\"",
+                cm.type_meta.kind
+            ));
+        }
+    }
     if let Some(exp_name) = expected_name {
         if cm.metadata.name != exp_name {
             return Err(format!(
@@ -3720,6 +4017,7 @@ fn validate_create_response(
         expected_namespace,
         Some(expected_key),
         Some(expected_value),
+        true,
     )?;
     let got_run = created
         .metadata
@@ -3807,6 +4105,7 @@ async fn create_configmap(
                         // UID is the ONLY proof that enrols `(key, uid)` for
                         // deletion (R6 finding 1, R7 P0-1).
                         shared.finish_create(&nonce, CreateOutcome::Created, Some(&uid), None);
+                        shared.record_version_uid(key, rv, &uid);
                         shared.record_owned(key, &uid, rv);
                         Ok((KvOutput::Created { rv }, nonce, Some(uid)))
                     }
@@ -3893,9 +4192,16 @@ async fn update_configmap(
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
                 Ok(updated) => {
-                    match validate_scoped_cm_payload(&updated, namespace, Some(key), Some(value)) {
+                    match validate_scoped_cm_payload(
+                        &updated,
+                        namespace,
+                        Some(key),
+                        Some(value),
+                        true,
+                    ) {
                         Ok((rv, _)) => {
                             let uid = updated.metadata.uid;
+                            shared.record_version_uid(key, rv, &uid);
                             // An UPDATE response never establishes ownership by
                             // itself: it only refreshes the owned version when it
                             // names the (proven) UID this CAS was built on.
@@ -3979,14 +4285,17 @@ async fn delete_configmap(
         Ok(DeleteResult::Object(raw)) => {
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
-                Ok(cm) => match validate_scoped_cm_payload(&cm, namespace, Some(key), None) {
-                    Ok((prev_rv, prev_value)) => Ok((
-                        KvOutput::Deleted {
-                            prev_rv: Some(prev_rv),
-                            prev_value: Some(prev_value),
-                        },
-                        Some(cm.metadata.uid),
-                    )),
+                Ok(cm) => match validate_scoped_cm_payload(&cm, namespace, Some(key), None, true) {
+                    Ok((prev_rv, prev_value)) => {
+                        shared.record_version_uid(key, prev_rv, &cm.metadata.uid);
+                        Ok((
+                            KvOutput::Deleted {
+                                prev_rv: Some(prev_rv),
+                                prev_value: Some(prev_value),
+                            },
+                            Some(cm.metadata.uid),
+                        ))
+                    }
                     Err(reason) => Ok((
                         KvOutput::ProtocolError {
                             detail: format!("DELETE {key:?} response object invalid: {reason}"),
@@ -4002,13 +4311,27 @@ async fn delete_configmap(
                 )),
             }
         }
-        Ok(DeleteResult::Status(_)) => Ok((
-            KvOutput::Deleted {
-                prev_rv: None,
-                prev_value: None,
-            },
-            precondition_uid.map(str::to_owned),
-        )),
+        Ok(DeleteResult::Status(status)) => {
+            if status.status != "Success" {
+                Ok((
+                    KvOutput::ProtocolError {
+                        detail: format!(
+                            "HTTP 200 DELETE {key:?} returned Status with status={:?} (reason={:?}, code={}, message={:?})",
+                            status.status, status.reason, status.code, status.message
+                        ),
+                    },
+                    None,
+                ))
+            } else {
+                Ok((
+                    KvOutput::Deleted {
+                        prev_rv: None,
+                        prev_value: None,
+                    },
+                    precondition_uid.map(str::to_owned),
+                ))
+            }
+        }
         Err(e) if e.is_not_found() => Ok((KvOutput::NotFound, None)),
         Err(e) if e.is_conflict() => Ok((KvOutput::Conflict, None)),
         Err(e) if e.kind() == ClientErrorKind::Codec => Ok((
@@ -4108,12 +4431,10 @@ async fn list_scoped(
                 detail: format!("{RUN_LABEL_KEY}={got_label:?} != expected {expected_run_label:?}"),
             });
         }
-        let (rv, value) =
-            validate_scoped_cm_payload(&cm, expected_namespace, None, None).map_err(|detail| {
-                ListScopedError::ProtocolViolation {
-                    name: cm.metadata.name.clone(),
-                    detail,
-                }
+        let (rv, value) = validate_scoped_cm_payload(&cm, expected_namespace, None, None, false)
+            .map_err(|detail| ListScopedError::ProtocolViolation {
+                name: cm.metadata.name.clone(),
+                detail,
             })?;
         if !cm.metadata.name.starts_with(key_prefix) {
             continue;
@@ -4139,6 +4460,7 @@ async fn list_scoped(
         if let Some(nonce) = create_nonce {
             create_nonces.insert(name.clone(), nonce);
         }
+        shared.record_version_uid(&name, rv, &uid);
         uids.insert(name, uid);
     }
     Ok(ScopedList {
@@ -4362,6 +4684,7 @@ mod tests {
             incarnation_guards: Mutex::new(BTreeMap::new()),
             observation_floors: Mutex::new(BTreeMap::new()),
             op_uids: Mutex::new(BTreeMap::new()),
+            version_uids: Mutex::new(BTreeMap::new()),
             wire_json: AtomicUsize::new(0),
             wire_proto: AtomicUsize::new(0),
             secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -5039,5 +5362,122 @@ mod tests {
             }
             _ => panic!("watch event with empty namespace must produce SelectorMismatch"),
         }
+    }
+
+    // R8 P1-4 (unit half): WatchList partial-segment checker must NOT skip
+    // regressing progress bookmarks (e.g., 9 -> 8) before clearing & retrying.
+    #[test]
+    fn r8_p1_4_partial_watchlist_rejects_regressing_bookmarks() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert(
+            "p-seed".to_owned(),
+            LiveEntry {
+                value: "v".to_owned(),
+                rv: 2,
+            },
+        );
+        let mut baseline_uids = BTreeMap::new();
+        baseline_uids.insert("p-seed".to_owned(), "uid-seed".to_owned());
+
+        let regressing = vec![
+            RecordedWatchEvent {
+                kind: WatchEventKind::Bookmark,
+                rv: 9,
+                initial_events_end: false,
+                recv_ns: 10,
+                ..Default::default()
+            },
+            RecordedWatchEvent {
+                kind: WatchEventKind::Bookmark,
+                rv: 8,
+                initial_events_end: false,
+                recv_ns: 12,
+                ..Default::default()
+            },
+        ];
+        assert!(
+            !partial_watchlist_events_match_baseline(
+                &regressing,
+                Some(&baseline),
+                &baseline_uids,
+                true,
+            ),
+            "regressing progress bookmarks 9 -> 8 must NOT be cleared on retry"
+        );
+
+        // Monotonic progress bookmarks 8 -> 9 are legal when allow_bookmarks=true.
+        let monotonic = vec![regressing[1].clone(), regressing[0].clone()];
+        assert!(
+            partial_watchlist_events_match_baseline(
+                &monotonic,
+                Some(&baseline),
+                &baseline_uids,
+                true,
+            ),
+            "monotonic progress bookmarks 8 -> 9 must remain retryable"
+        );
+        // Any bookmark when allow_bookmarks=false must NOT be cleared.
+        assert!(
+            !partial_watchlist_events_match_baseline(
+                &monotonic,
+                Some(&baseline),
+                &baseline_uids,
+                false,
+            ),
+            "unexpected bookmark when allow_bookmarks=false must NOT be cleared"
+        );
+    }
+
+    // R8 P1-8 (unit half): JSON ConfigMap validation must verify apiVersion=="v1"
+    // and kind=="ConfigMap" on CRUD responses and watch events.
+    #[test]
+    fn r8_p1_8_json_configmap_validation_requires_v1_configmap_typemeta() {
+        let mut cm = build_configmap("default", "p-k0", "v", "r-x", "a-test", None, Some(5));
+        cm.metadata.uid = "uid-1".to_owned();
+        assert!(validate_scoped_cm_payload(&cm, "default", Some("p-k0"), Some("v"), true).is_ok());
+
+        for (bad_api, bad_kind) in [
+            ("v1", "Secret"),
+            ("v1", "NoSuchKind"),
+            ("v1", ""),
+            ("apps/v1", "ConfigMap"),
+            ("", "ConfigMap"),
+        ] {
+            let mut wrong = cm.clone();
+            wrong.type_meta = TypeMeta::new(bad_api, bad_kind);
+            assert!(
+                validate_scoped_cm_payload(&wrong, "default", Some("p-k0"), Some("v"), true)
+                    .is_err(),
+                "CRUD payload with apiVersion={bad_api:?}, kind={bad_kind:?} must fail validation"
+            );
+            let shared = test_shared_state();
+            let body = encode_kube_message(&wrong, ContentFormat::Json).expect("encode");
+            let raw = rk_client_api::RawObject::new(body.format, body.bytes);
+            match decode_data_watch_event(
+                WatchEventKind::Added,
+                &raw,
+                "default",
+                "p-",
+                "r-x",
+                10,
+                &shared,
+                false,
+            ) {
+                DecodedWatchEvent::ProtocolIssue(issue) => {
+                    assert_eq!(issue.kind, WatchViolationKind::ProtocolViolation);
+                }
+                _ => panic!(
+                    "watch event with apiVersion={bad_api:?}, kind={bad_kind:?} must produce ProtocolViolation"
+                ),
+            }
+        }
+
+        // List items may legally omit TypeMeta (empty strings), but explicit wrong kind fails!
+        let mut list_omitted = cm.clone();
+        list_omitted.type_meta = TypeMeta::new("", "");
+        assert!(validate_scoped_cm_payload(&list_omitted, "default", None, None, false).is_ok());
+        let mut list_wrong = cm;
+        list_wrong.type_meta = TypeMeta::new("v1", "Secret");
+        assert!(validate_scoped_cm_payload(&list_wrong, "default", None, None, false).is_err());
     }
 }

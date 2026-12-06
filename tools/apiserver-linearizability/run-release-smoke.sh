@@ -35,15 +35,91 @@ if [[ ! -x "$LINCHECK_BIN" ]]; then
     exit 2
 fi
 
-# Always create a fresh mode-0700 invocation directory (even when
-# RELEASE_SMOKE_DIR is specified) so a reused directory can never supply a
-# stale kubeconfig or expose extracted key material via caller umask (R7 P1-17).
-if [[ -n "${RELEASE_SMOKE_DIR:-}" ]]; then
-    mkdir -p "$RELEASE_SMOKE_DIR"
-    WORK_DIR="$(mktemp -d "$RELEASE_SMOKE_DIR/run.XXXXXX")"
-else
-    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rk-release-lincheck.XXXXXX")"
+WORKERS="${LINCHECK_WORKERS:-4}"
+OPS_PER_WORKER="${LINCHECK_OPS_PER_WORKER:-20}"
+KEYS="${LINCHECK_KEYS:-4}"
+WATCHES="${LINCHECK_WATCHES:-2}"
+SEED="${LINCHECK_SEED:-2026}"
+# Require at least 1 watch stream so CRUD-only traffic cannot pass the watch
+# smoke test (R8 P1-13).
+if ! [[ "$WATCHES" =~ ^[0-9]+$ ]] || [[ "$WATCHES" -lt 1 ]]; then
+    echo "error: LINCHECK_WATCHES must be an integer >= 1 (got: $WATCHES)" >&2
+    exit 2
 fi
+# Default to RustKube's server delete retry budget (16).
+DELETE_RETRY_BUDGET="${LINCHECK_DELETE_RETRY_BUDGET:-16}"
+QUIET_SECS="${LINCHECK_QUIET_SECS:-0}"
+WATCH_TIMEOUT_SECS="${LINCHECK_WATCH_TIMEOUT_SECS:-60}"
+WAL_SEGMENT_MIB="${RK_WAL_SEGMENT_MIB:-16}"
+WAL_SLOTS="${RK_WAL_SLOTS:-4}"
+
+# Always create a fresh mode-0700 invocation directory (even when
+# RELEASE_SMOKE_DIR is specified) AND verify that the parent and every ancestor
+# is neither a symlink nor group/world-writable without the sticky bit (like
+# /tmp), nor owned by an untrusted user, so no other writer can control the
+# pathname of the private run directory (R7 P1-17, R8 P1-15).
+WORK_DIR="$(python3 - "${RELEASE_SMOKE_DIR:-}" "${TMPDIR:-/tmp}" <<'PY'
+import os, stat, sys, tempfile
+
+release_smoke_dir = sys.argv[1]
+default_tmp = sys.argv[2]
+using_custom = bool(release_smoke_dir)
+raw_base = release_smoke_dir if using_custom else default_tmp
+
+if not raw_base or "\x00" in raw_base:
+    raise SystemExit("error: invalid empty or NUL-containing work directory path")
+
+# Normalize without following symlinks; reject '..' segments outright.
+parts_raw = raw_base.split("/")
+if ".." in parts_raw:
+    raise SystemExit(f"error: refusing work directory path with '..' segment: {raw_base!r}")
+abs_base = raw_base if os.path.isabs(raw_base) else os.path.join(os.getcwd(), raw_base)
+abs_base = os.path.normpath(abs_base)
+
+euid = os.geteuid()
+segments = [seg for seg in abs_base.split("/") if seg]
+cur = "/"
+
+def check_dir_safe(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit(f"error: refusing symlink in work directory path: {path!r}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"error: work directory ancestor is not a directory: {path!r}")
+    mode = stat.S_IMODE(st.st_mode)
+    is_gw_writable = bool(mode & (stat.S_IWGRP | stat.S_IWOTH))
+    is_sticky = bool(mode & stat.S_ISVTX)
+    if is_gw_writable and not is_sticky:
+        raise SystemExit(
+            f"error: refusing untrusted group/world-writable non-sticky directory {path!r} (mode {oct(mode)})"
+        )
+    if st.st_uid not in (0, euid):
+        raise SystemExit(
+            f"error: refusing directory {path!r} owned by untrusted uid={st.st_uid} (expected 0 or {euid})"
+        )
+
+check_dir_safe(cur)
+for seg in segments:
+    cur = os.path.join(cur, seg)
+    try:
+        os.lstat(cur)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    if exists:
+        check_dir_safe(cur)
+    else:
+        if not using_custom:
+            raise SystemExit(f"error: TMPDIR ancestor does not exist: {cur!r}")
+        os.mkdir(cur, 0o700)
+        check_dir_safe(cur)
+
+prefix = "run." if using_custom else "rk-release-lincheck."
+work_dir = tempfile.mkdtemp(prefix=prefix, dir=abs_base)
+os.chmod(work_dir, 0o700)
+print(work_dir)
+PY
+)"
 chmod 0700 "$WORK_DIR"
 DATA_DIR="$WORK_DIR/data"
 OUT_DIR="${RELEASE_SMOKE_OUT_DIR:-$WORK_DIR/reports}"
@@ -52,17 +128,19 @@ SERVER_LOG="$WORK_DIR/rustkube-server-single.log"
 mkdir -p "$DATA_DIR" "$OUT_DIR"
 chmod 0700 "$DATA_DIR"
 
-WORKERS="${LINCHECK_WORKERS:-4}"
-OPS_PER_WORKER="${LINCHECK_OPS_PER_WORKER:-20}"
-KEYS="${LINCHECK_KEYS:-4}"
-WATCHES="${LINCHECK_WATCHES:-2}"
-SEED="${LINCHECK_SEED:-2026}"
-# Default to RustKube's server delete retry budget (16).
-DELETE_RETRY_BUDGET="${LINCHECK_DELETE_RETRY_BUDGET:-16}"
-QUIET_SECS="${LINCHECK_QUIET_SECS:-0}"
-WATCH_TIMEOUT_SECS="${LINCHECK_WATCH_TIMEOUT_SECS:-60}"
-WAL_SEGMENT_MIB="${RK_WAL_SEGMENT_MIB:-16}"
-WAL_SLOTS="${RK_WAL_SLOTS:-4}"
+# Returns 0 iff PID is still running (exists AND is not a zombie/dead process).
+proc_is_alive() {
+    local p="$1"
+    kill -0 "$p" 2>/dev/null || return 1
+    if [[ -r "/proc/$p/stat" ]]; then
+        local stat_line state
+        stat_line="$(cat "/proc/$p/stat" 2>/dev/null)" || return 1
+        state="${stat_line##*) }"
+        state="${state%% *}"
+        [[ "$state" != "Z" && "$state" != "X" && "$state" != "x" ]] || return 1
+    fi
+    return 0
+}
 
 SERVER_PID=""
 stop_server() {
@@ -73,20 +151,36 @@ stop_server() {
     SERVER_PID=""
     local forced_kill=0
     local wait_rc=0
-    if kill -0 "$pid" 2>/dev/null; then
-        echo "[release-smoke] shutting down rustkube-server-single (pid=$pid)..." >&2
-        kill -TERM "$pid" 2>/dev/null || true
-        for _ in $(seq 1 100); do
-            if ! kill -0 "$pid" 2>/dev/null; then
-                break
-            fi
-            sleep 0.1
-        done
-        if kill -0 "$pid" 2>/dev/null; then
-            forced_kill=1
-            echo "[release-smoke] error: rustkube-server-single (pid=$pid) ignored SIGTERM; sending SIGKILL" >&2
-            kill -KILL "$pid" 2>/dev/null || true
+    # Verify the server is STILL alive BEFORE sending SIGTERM so a child that
+    # already exited 0 prematurely never reports a verified SIGTERM shutdown
+    # (R8 P2-1).
+    if ! proc_is_alive "$pid"; then
+        set +e
+        wait "$pid" 2>/dev/null
+        wait_rc=$?
+        set -e
+        echo "[release-smoke] error: rustkube-server-single (pid=$pid) exited prematurely (exit=$wait_rc) before SIGTERM shutdown was requested" >&2
+        return 1
+    fi
+    echo "[release-smoke] shutting down rustkube-server-single (pid=$pid)..." >&2
+    if ! kill -TERM "$pid" 2>/dev/null; then
+        set +e
+        wait "$pid" 2>/dev/null
+        wait_rc=$?
+        set -e
+        echo "[release-smoke] error: rustkube-server-single (pid=$pid) exited prematurely (exit=$wait_rc) before SIGTERM could be delivered" >&2
+        return 1
+    fi
+    for _ in $(seq 1 100); do
+        if ! proc_is_alive "$pid"; then
+            break
         fi
+        sleep 0.1
+    done
+    if proc_is_alive "$pid"; then
+        forced_kill=1
+        echo "[release-smoke] error: rustkube-server-single (pid=$pid) ignored SIGTERM; sending SIGKILL" >&2
+        kill -KILL "$pid" 2>/dev/null || true
     fi
     set +e
     wait "$pid"
@@ -292,30 +386,61 @@ watch_runs = r.get("watch_runs") or []
 watches = r.get("watches") or []
 w_ok = r["watch_validation"]["Ok"]
 
-require(len(watch_runs) == expected_watches, f"{fmt}: expected {expected_watches} watch_runs, got {len(watch_runs)}")
-require(len(watches) == expected_watches, f"{fmt}: expected {expected_watches} watch records, got {len(watches)}")
-require(w_ok.get("streams_checked") == expected_watches, f"{fmt}: expected streams_checked={expected_watches}, got {w_ok.get('streams_checked')}")
+require(expected_watches >= 1, f"{fmt}: expected_watches must be >= 1, got {expected_watches}")
+require(len(watch_runs) >= 1 and len(watch_runs) == expected_watches, f"{fmt}: expected {expected_watches} (>= 1) watch_runs, got {len(watch_runs)}")
+require(len(watches) >= 1 and len(watches) == expected_watches, f"{fmt}: expected {expected_watches} (>= 1) watch records, got {len(watches)}")
+require(w_ok.get("streams_checked", 0) >= 1 and w_ok.get("streams_checked") == expected_watches, f"{fmt}: expected streams_checked={expected_watches} (>= 1), got {w_ok.get('streams_checked')}")
 
 for w in watch_runs:
     require(w.get("end") == "ReachedFence", f"{fmt}: watch did not reach fence: {w}")
 for ws in watches:
     require(ws.get("completed_cleanly") is True, f"{fmt}: watch did not complete cleanly: {ws.get('watch_id')}")
 
-# Verify per-stream negotiated wire_format (R7 P1-16): protobuf mode MUST
-# negotiate protobuf on EVERY watch stream, json mode MUST negotiate json on
-# EVERY watch stream, and mixed mode MUST negotiate BOTH json and protobuf!
-stream_formats = [ws.get("wire_format") for ws in watches]
+# Verify per-stream negotiated wire_format across EVERY connection/resume
+# (R7 P1-16, R8 P1-13, R8 P1-14): protobuf mode MUST negotiate protobuf on
+# EVERY watch connection/resume, json mode MUST negotiate json on EVERY watch
+# connection/resume, and mixed mode MUST negotiate BOTH json and protobuf!
+all_stream_segments = []
+stream_formats = []
+for ws, w_run in zip(watches, watch_runs):
+    seg_fmts = ws.get("wire_formats")
+    if not seg_fmts:
+        seg_fmts = [ws.get("wire_format")]
+    expected_segs = w_run.get("segments", 1)
+    require(
+        len(seg_fmts) >= expected_segs and len(seg_fmts) >= 1,
+        f"{fmt}: watch#{ws.get('watch_id')} recorded {len(seg_fmts)} wire_formats for {expected_segs} segments: {seg_fmts}",
+    )
+    all_stream_segments.append(seg_fmts)
+    stream_formats.append(ws.get("wire_format"))
+
+require(len(stream_formats) >= 1, f"{fmt}: watch stream_formats must be non-empty")
 wf = r.get("wire_formats") or {}
 if fmt == "json":
     require(wf.get("json", 0) > 0 and wf.get("protobuf", 0) == 0, f"unexpected wire formats for json: {wf}")
-    require(all(sf == "json" for sf in stream_formats), f"json mode expected all watch streams json, got {stream_formats}")
+    require(
+        all(sf == "json" for segs in all_stream_segments for sf in segs),
+        f"json mode expected all watch connections/resumes json, got {all_stream_segments}",
+    )
 elif fmt == "protobuf":
     require(wf.get("protobuf", 0) > 0 and wf.get("json", 0) == 0, f"expected pure protobuf traffic: {wf}")
-    require(all(sf == "protobuf" for sf in stream_formats), f"protobuf mode expected all watch streams protobuf, got {stream_formats}")
+    require(
+        all(sf == "protobuf" for segs in all_stream_segments for sf in segs),
+        f"protobuf mode expected all watch connections/resumes protobuf, got {all_stream_segments}",
+    )
 else:
     require(wf.get("json", 0) > 0 and wf.get("protobuf", 0) > 0, f"expected mixed json+protobuf traffic: {wf}")
+    for idx, segs in enumerate(all_stream_segments):
+        require(
+            len(set(segs)) == 1 and segs[0] in ("json", "protobuf"),
+            f"mixed mode watch#{idx} switched wire format across resumes: {segs}",
+        )
     if expected_watches >= 2:
-        require("json" in stream_formats and "protobuf" in stream_formats, f"mixed mode expected both json and protobuf watch streams, got {stream_formats}")
+        flat_fmts = {sf for segs in all_stream_segments for sf in segs}
+        require(
+            "json" in flat_fmts and "protobuf" in flat_fmts,
+            f"mixed mode expected both json and protobuf watch streams, got {all_stream_segments}",
+        )
 
 # Verify KEP-3157 WatchList coverage when 2+ watch streams are configured.
 expected_watchlist = expected_watches // 2
