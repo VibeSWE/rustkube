@@ -930,6 +930,20 @@ pub trait KvStore: Send + Sync + 'static {
     fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
         self.watch_list(longest_common_prefix(prefixes))
     }
+
+    /// Like [`Self::subscribe_prefixes`], except when `from_rev > current_revision()`
+    /// the store registers at the current head while applying `from_rev` as a
+    /// skip floor before queue accounting so writes `<= from_rev` never charge
+    /// or overflow the bounded watch queue.
+    ///
+    /// Required (no clamping default) so wrapper stores (e.g. revision
+    /// translators, encryption layers, Raft proxies) explicitly forward or
+    /// translate the future floor instead of silently clamping to head.
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError>;
 }
 
 /// Longest byte prefix shared by every element of `prefixes` (empty for none).

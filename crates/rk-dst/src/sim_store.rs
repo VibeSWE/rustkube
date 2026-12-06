@@ -663,6 +663,16 @@ impl KvStore for SimKvStore {
         })
     }
 
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<SimWatch, StoreError> {
+        // `SimKvStore::subscribe` natively honors future `from_rev` as `after`
+        // without clamping or bounded-queue overflow.
+        self.subscribe_prefixes(prefixes, from_rev)
+    }
+
     fn watch_list(&self, prefix: &[u8]) -> Result<SimWatch, StoreError> {
         let g = self.lock();
         let mut pending = VecDeque::new();

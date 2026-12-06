@@ -366,7 +366,9 @@ fn invalid_rv(raw: &str, detail: &str) -> ApiError {
     ))
 }
 
-/// Parses a client `resourceVersion` (`""` = unset).
+/// Parses a client `resourceVersion` (`""` or `"0"` = unset / any version,
+/// matching upstream `APIObjectVersioner.ObjectResourceVersion` and
+/// `ParseResourceVersion`).
 pub fn parse_rv(raw: &str) -> ApiResult<Option<Revision>> {
     if raw.is_empty() {
         return Ok(None);
@@ -374,9 +376,11 @@ pub fn parse_rv(raw: &str) -> ApiResult<Option<Revision>> {
     if !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(invalid_rv(raw, "invalid syntax"));
     }
-    raw.parse::<u64>()
-        .map(|v| Some(Revision(v)))
-        .map_err(|_err| invalid_rv(raw, "value out of range"))
+    match raw.parse::<u64>() {
+        Ok(0) => Ok(None),
+        Ok(v) => Ok(Some(Revision(v))),
+        Err(_) => Err(invalid_rv(raw, "value out of range")),
+    }
 }
 
 fn storage_decode_options() -> DecodeOptions {
@@ -1026,9 +1030,12 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<K> {
         ensure_namespace::<K>(ns, &mut obj)?;
         if !obj.meta().resource_version.is_empty() {
-            return Err(ApiError::internal(
-                "resourceVersion should not be set on objects to be created",
-            ));
+            if crate::rest::parse_rv_u64(&obj.meta().resource_version).is_some_and(|v| v != 0) {
+                return Err(ApiError::internal(
+                    "resourceVersion should not be set on objects to be created",
+                ));
+            }
+            obj.meta_mut().resource_version.clear();
         }
         // The versioned -> internal conversion (Secret `stringData` folded
         // into `data`) precedes field tracking, so ownership is recorded on
@@ -2832,6 +2839,9 @@ mod tests {
         assert_eq!(rv_string(Revision(1_000_000_000_001)), "1000000000001");
         assert_eq!(rv_string(Revision(7)), "7");
         assert_eq!(parse_rv("").unwrap(), None);
+        assert_eq!(parse_rv("0").unwrap(), None);
+        assert_eq!(parse_rv("00").unwrap(), None);
+        assert_eq!(parse_rv("7").unwrap(), Some(Revision(7)));
         let bad = parse_rv("notanumber").unwrap_err();
         assert_eq!(bad.code(), 400);
         assert_eq!(

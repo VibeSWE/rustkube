@@ -1127,6 +1127,7 @@ fn frame(format: WireFormat, ev: &WatchOut, out: &mut Vec<u8>) -> bool {
 
 enum Step {
     Event(Option<WatchOut>),
+    FreshReady,
     Tick,
     Stop,
 }
@@ -1135,6 +1136,12 @@ enum Step {
 /// ends, `timeoutSeconds` elapses, the client disconnects or the server
 /// shuts down. Every `send` (bounded channel backpressure) races the same
 /// deadline and shutdown signal.
+///
+/// For watches waiting on WatchList freshness (`WaitFresh`), the stream
+/// timeout starts once freshness resolves (matching upstream `get.go:283` +
+/// `watch.go:404`) so a short `timeoutSeconds` does not discard the `504
+/// ResourceVersionTooLarge` frame; client disconnect and server shutdown are
+/// still honored during the wait.
 ///
 /// For watches carrying an initial snapshot (`sendInitialEvents=true` or
 /// unset-RV initial-snapshot watches), `init_permit` stays held until the
@@ -1149,7 +1156,9 @@ async fn pump(
     mut stop: watch::Receiver<Option<Instant>>,
     mut init_permit: Option<Permit>,
 ) {
-    let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
+    let timeout = w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT);
+    let mut timer_armed = !w.stream.is_waiting_fresh();
+    let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     loop {
@@ -1164,15 +1173,35 @@ async fn pump(
                         permit.finish_watch_init();
                     }
                 }
-                p
-            }) => Step::Event(ev),
-            _ = tick.tick() => Step::Tick,
-            () = &mut deadline => Step::Stop,
+                match p {
+                    Poll::Ready(ev) => Poll::Ready(Step::Event(ev)),
+                    Poll::Pending if !timer_armed && !w.stream.is_waiting_fresh() => {
+                        Poll::Ready(Step::FreshReady)
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }) => ev,
+            _ = tick.tick(), if timer_armed => Step::Tick,
+            () = &mut deadline, if timer_armed => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
+        let rearm = !timer_armed && !w.stream.is_waiting_fresh();
         let ev = match step {
-            Step::Event(Some(ev)) => ev,
+            Step::Event(Some(ev)) => {
+                if rearm && ev.event != EventType::Error {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                ev
+            }
+            Step::FreshReady => {
+                if rearm {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                continue;
+            }
             Step::Tick => match w.stream.progress_bookmark() {
                 Some(ev) => ev,
                 None => continue,
@@ -1198,7 +1227,7 @@ async fn pump(
         }
         let sent = tokio::select! {
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
-            () = &mut deadline => false,
+            () = &mut deadline, if timer_armed => false,
             _ = stopped(&mut stop) => false,
         };
         if !sent || terminal {

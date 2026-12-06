@@ -100,9 +100,6 @@ impl Item {
 struct SlotState {
     queue: VecDeque<Item>,
     cap: usize,
-    /// Live events with `rev <= skip_through` are not queued (covered by catch-up /
-    /// the WatchList snapshot, or before a future `from_rev`).
-    skip_through: u64,
     /// Revision of the first event that did not fit (`410 Gone`).
     overflow: Option<u64>,
     waker: Option<Waker>,
@@ -116,6 +113,10 @@ pub(crate) struct Slot {
     state: Mutex<SlotState>,
     /// Normalized registered prefixes (sorted, none a prefix of another).
     prefixes: Box<[Bytes]>,
+    /// Live events with `rev <= skip_through` are not queued (covered by catch-up /
+    /// the WatchList snapshot, or before a future `from_rev`). Immutable after creation
+    /// so fan-out can short-circuit skipped revisions without locking or allocating.
+    skip_through: u64,
     /// Lock-free mirror of `state.overflow.is_some()` (set once, never cleared),
     /// checked by the cursor before every delivery.
     overflowed: AtomicBool,
@@ -132,11 +133,11 @@ impl Slot {
     fn new(opts: WatchOptions, skip_through: u64, prefixes: Box<[Bytes]>) -> Arc<Self> {
         Arc::new(Slot {
             prefixes,
+            skip_through,
             state: Mutex::new(SlotState {
                 queue: VecDeque::new(),
                 // Never clamped: `0` means "no live events may be buffered".
                 cap: opts.queue_capacity,
-                skip_through,
                 overflow: None,
                 waker: None,
                 bookmarks: opts.bookmarks,
@@ -282,6 +283,9 @@ impl Registry {
     /// Push `delta` to every watcher whose prefix matches its key. Returns the number
     /// of watchers that overflowed.
     pub(crate) fn fanout(&mut self, delta: &Arc<Delta>, wakers: &mut Vec<Waker>) -> u64 {
+        if self.watchers == 0 {
+            return 0;
+        }
         let key = delta.key.as_ref();
         let mut overflowed = 0;
         for &len in self.lens.keys() {
@@ -292,8 +296,11 @@ impl Registry {
                 continue;
             };
             for (id, slot) in bucket {
+                if delta.rev <= slot.skip_through || slot.overflowed.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let mut st = lock(&slot.state);
-                if st.overflow.is_some() || delta.rev <= st.skip_through {
+                if st.overflow.is_some() {
                     continue;
                 }
                 slot.last_matched.store(delta.rev, Ordering::Release);
@@ -323,11 +330,14 @@ impl Registry {
         let Some(first_delta) = deltas.first() else {
             return 0;
         };
+        if self.watchers == 0 {
+            return 0;
+        }
         if let [single] = deltas {
             return self.fanout(single, wakers);
         }
         let rev = first_delta.rev;
-        let mut matches: Vec<(u64, usize)> = Vec::with_capacity(deltas.len());
+        let mut matches: Vec<(u64, usize)> = Vec::new();
         let mut slots: BTreeMap<u64, Arc<Slot>> = BTreeMap::new();
         for (delta_idx, delta) in deltas.iter().enumerate() {
             let key = delta.key.as_ref();
@@ -339,10 +349,19 @@ impl Registry {
                     continue;
                 };
                 for (id, slot) in bucket {
+                    if rev <= slot.skip_through || slot.overflowed.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if matches.is_empty() {
+                        matches.reserve(deltas.len());
+                    }
                     matches.push((*id, delta_idx));
                     slots.entry(*id).or_insert_with(|| slot.clone());
                 }
             }
+        }
+        if matches.is_empty() {
+            return 0;
         }
         // Stable sort groups by watcher id while preserving original delta order.
         matches.sort_by_key(|&(id, _)| id);
@@ -356,7 +375,7 @@ impl Registry {
                 continue;
             };
             let mut st = lock(&slot.state);
-            if st.overflow.is_some() || rev <= st.skip_through {
+            if st.overflow.is_some() {
                 continue;
             }
             slot.last_matched.store(rev, Ordering::Release);

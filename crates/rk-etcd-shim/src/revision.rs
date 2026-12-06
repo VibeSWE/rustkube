@@ -302,6 +302,17 @@ impl<S: KvStore> KvStore for EtcdRevisions<S> {
             .map_err(error_to_etcd)
     }
 
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .subscribe_prefixes_from_or_future(prefixes, to_store(from_rev))
+            .map(EtcdWatch)
+            .map_err(error_to_etcd)
+    }
+
     fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
         self.inner
             .watch_list_prefixes(prefixes)
@@ -406,5 +417,65 @@ mod tests {
         );
         let (e, _) = store.get(b"/k", None).await.unwrap();
         assert_eq!(e.unwrap().mod_rev, Revision(3));
+    }
+
+    /// R3 P1-4: `EtcdRevisions<MvccCacher>` must forward
+    /// `subscribe_prefixes_from_or_future` with the translated future revision
+    /// floor so oversized batches `<= future_rev` never overflow bounded watch
+    /// queues with `410 Compacted`.
+    #[tokio::test]
+    async fn r3_p1_4_etcd_revisions_future_watch_skips_oversized_batches_without_410() {
+        use rk_mvcc_cacher::{MvccCacher, MvccConfig};
+        use rk_store_api::{BatchOp, WatchCursor};
+
+        let cacher = MvccCacher::with_config(MvccConfig {
+            watch_queue_capacity: 2,
+            ..MvccConfig::default()
+        });
+        let store = EtcdRevisions::new(std::sync::Arc::new(cacher));
+        let head = store.current_revision();
+        let floor = Revision(head.get() + 2);
+
+        let mut watch = store
+            .subscribe_prefixes_from_or_future(&[b"/p/", b"/q/"], floor)
+            .expect("subscribe_prefixes_from_or_future");
+
+        // Commit an oversized 6-key batch strictly below `floor` (cap=2).
+        let ops: Vec<BatchOp> = (0..6)
+            .map(|i| BatchOp::put(format!("/p/pre-{i}").into_bytes(), b"v".to_vec()))
+            .collect();
+        let batch1 = store.batch_txn(BatchTxnRequest::new(ops)).await.unwrap();
+        assert_eq!(batch1.rev, Revision(head.get() + 1));
+
+        // Commit another oversized batch right at `floor` (still `<= floor`).
+        let ops2: Vec<BatchOp> = (0..6)
+            .map(|i| BatchOp::put(format!("/q/at-{i}").into_bytes(), b"v".to_vec()))
+            .collect();
+        let batch2 = store.batch_txn(BatchTxnRequest::new(ops2)).await.unwrap();
+        assert_eq!(batch2.rev, floor);
+
+        // Must NOT have overflowed with 410!
+        assert_eq!(
+            watch.try_next(),
+            Ok(None),
+            "writes <= future floor must be skipped without 410 overflow"
+        );
+
+        // Now commit an eligible write strictly above `floor` and verify delivery
+        // with etcd-numbered revision.
+        let after = store
+            .txn(TxnRequest::put(&b"/p/after"[..], &b"ok"[..]))
+            .await
+            .unwrap()
+            .committed_rev()
+            .unwrap();
+        assert_eq!(after, Revision(floor.get() + 1));
+        match watch.try_next().expect("eligible event must not 410") {
+            Some(WatchEvent::Added { entry }) => {
+                assert_eq!(entry.key.as_ref(), b"/p/after");
+                assert_eq!(entry.mod_rev, after);
+            }
+            other => panic!("expected Added(/p/after), got {other:?}"),
+        }
     }
 }

@@ -1167,6 +1167,27 @@ impl MvccCacher {
         MvccWatch::subscribe_locked(&self.core, head, prefixes, from_rev.get(), opts)
     }
 
+    /// Like [`Self::subscribe_prefixes_with`], except a future `from_rev > head`
+    /// registers at the current head with `skip_through = from_rev` so live
+    /// writes `<= from_rev` are skipped before queue accounting and never
+    /// overflow the bounded watch queue.
+    pub fn subscribe_prefixes_from_or_future_with(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+        opts: WatchOptions,
+    ) -> Result<MvccWatch, StoreError> {
+        if prefixes.is_empty() {
+            return Err(StoreError::Transient("watch needs at least one prefix"));
+        }
+        let _w = lock(&self.core.writer);
+        if self.core.watches_closed.load(Ordering::Acquire) {
+            return Err(StoreError::Transient("watch closed: store shut down"));
+        }
+        let head = read(&self.core.current).rev;
+        MvccWatch::subscribe_locked(&self.core, head, prefixes, from_rev.get(), opts)
+    }
+
     /// `sendInitialEvents=true` WatchList with explicit [`WatchOptions`].
     ///
     /// Fails with the retryable [`StoreError::Transient`] when
@@ -1503,6 +1524,18 @@ impl KvStore for MvccCacher {
 
     fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<MvccWatch, StoreError> {
         self.watch_list_prefixes_with(prefixes, self.default_watch_options())
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<MvccWatch, StoreError> {
+        self.subscribe_prefixes_from_or_future_with(
+            prefixes,
+            from_rev,
+            self.default_watch_options(),
+        )
     }
 }
 

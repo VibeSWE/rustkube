@@ -810,6 +810,7 @@ async fn run_pod_lifecycle_sim(
 ) -> Result<(), String> {
     let mut watch = pipeline
         .watch::<Pod>("", &WatchParams::default())
+        .await
         .map_err(|e| format!("pod lifecycle sim watch start failed: {e}"))?;
     loop {
         let next = tokio::select! {
@@ -896,6 +897,7 @@ async fn run_crd_registry_sync(
     };
     let mut watch = pipeline
         .watch::<CustomResourceDefinition>("", &watch_params)
+        .await
         .map_err(|e| format!("crd registry sync watch start failed: {e}"))?;
     loop {
         let next = tokio::select! {

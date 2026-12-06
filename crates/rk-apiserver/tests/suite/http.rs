@@ -2456,3 +2456,225 @@ fn unsatisfiable_accept_encoding_rejects_before_mutating() {
         srv.shutdown().await;
     });
 }
+
+#[test]
+fn w3_future_rv_watch_http_timeout_and_watchlist_error() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. Regular watch from a far-future RV returns HTTP 200 (not 504),
+        // stays open for timeoutSeconds=1, and closes with an empty body.
+        let started = std::time::Instant::now();
+        let resp = c
+            .open(
+                "GET",
+                &format!("{CMS}?watch=true&resourceVersion=999999999999999999&timeoutSeconds=1"),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(5), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert!(body.is_empty(), "expected empty body, got {body:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "watch closed too early ({:?})",
+            started.elapsed()
+        );
+
+        // 2. Regular watch from a near-future RV wakes and delivers once writes pass it.
+        let (code, seed) = c.json("POST", CMS, &cm("seed")).await;
+        assert_eq!(code, 201, "{seed}");
+        let cur: u64 = seed["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let target = cur + 2;
+        let mut resp = c
+            .open(
+                "GET",
+                &format!("{CMS}?watch=true&resourceVersion={target}&timeoutSeconds=5"),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(c.json("POST", CMS, &cm("skip-1")).await.0, 201);
+        assert_eq!(c.json("POST", CMS, &cm("skip-2")).await.0, 201);
+        assert_eq!(c.json("POST", CMS, &cm("deliver-3")).await.0, 201);
+        let mut buf = Vec::new();
+        let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+        assert_eq!(ev[0]["type"], "ADDED");
+        assert_eq!(ev[0]["object"]["metadata"]["name"], "deliver-3");
+        drop(resp);
+
+        // 3. WatchList (`sendInitialEvents=true`) from a far-future RV returns
+        // HTTP 200, waits ~3s, then emits a watch ERROR event with code 504.
+        let wl_started = std::time::Instant::now();
+        let mut resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=6"
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut buf = Vec::new();
+        let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+        assert!(
+            wl_started.elapsed() >= Duration::from_secs(2),
+            "WatchList failed too early ({:?})",
+            wl_started.elapsed()
+        );
+        assert_eq!(ev[0]["type"], "ERROR", "{ev:?}");
+        assert_eq!(ev[0]["object"]["code"], 504, "{ev:?}");
+        assert_eq!(ev[0]["object"]["reason"], "Timeout", "{ev:?}");
+        assert_eq!(
+            ev[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{ev:?}"
+        );
+
+        // 4. P1-7: WatchList with unreachable future RV and short timeoutSeconds=1
+        // must still deliver the 504 ResourceVersionTooLarge watch ERROR frame
+        // instead of closing with an empty body before WaitFresh resolves.
+        let short_started = std::time::Instant::now();
+        let resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=1"
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(6), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert!(
+            short_started.elapsed() >= Duration::from_secs(2),
+            "WatchList with timeoutSeconds=1 closed too early ({:?})",
+            short_started.elapsed()
+        );
+        let text = String::from_utf8_lossy(&body);
+        let evs: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(evs.len(), 1, "expected 504 ERROR frame, got {text:?}");
+        assert_eq!(evs[0]["type"], "ERROR", "{evs:?}");
+        assert_eq!(evs[0]["object"]["code"], 504, "{evs:?}");
+        assert_eq!(
+            evs[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{evs:?}"
+        );
+
+        srv.shutdown().await;
+    });
+}
+
+/// R3 P1-1 (HTTP pump): a future-RV WatchList with `timeoutSeconds=i64::MAX`
+/// must not overflow `Instant::now() + timeout` when WaitFresh resolves (either
+/// delivering its `504 ResourceVersionTooLarge` frame or catching up and
+/// streaming its initial-events-end bookmark).
+#[test]
+fn r3_p1_1_future_rv_watch_with_i64_max_timeout_returns_504_without_panic() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. Reachable future RV + timeoutSeconds=i64::MAX catches up and
+        // rearms the watch timeout without panicking.
+        let (code, seed) = c.json("POST", CMS, &cm("max-timeout-seed")).await;
+        assert_eq!(code, 201, "{seed}");
+        let cur: u64 = seed["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let target = cur + 1;
+        let mut resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target}&timeoutSeconds={}",
+                    i64::MAX
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(c.json("POST", CMS, &cm("max-timeout-bump")).await.0, 201);
+        let mut buf = Vec::new();
+        let evs = read_events(resp.body_mut(), &mut buf, 3).await;
+        assert!(
+            evs.iter().any(|e| {
+                e["type"] == "BOOKMARK"
+                    && e["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"] == "true"
+            }),
+            "expected initial-events-end bookmark without panic: {evs:?}"
+        );
+        drop(resp);
+
+        // 2. Unreachable future RV + timeoutSeconds=i64::MAX delivers clean 504.
+        let resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds={}",
+                    i64::MAX
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(6), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        let evs: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            evs.len(),
+            1,
+            "expected 504 ERROR frame on timeoutSeconds=i64::MAX, got {text:?}"
+        );
+        assert_eq!(evs[0]["type"], "ERROR", "{evs:?}");
+        assert_eq!(evs[0]["object"]["code"], 504, "{evs:?}");
+        assert_eq!(
+            evs[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{evs:?}"
+        );
+
+        srv.shutdown().await;
+    });
+}

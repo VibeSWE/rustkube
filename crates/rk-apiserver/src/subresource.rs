@@ -218,9 +218,9 @@ impl<S: KvStore> ApiPipeline<S> {
         for _ in 0..MAX_RETRIES {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
             check_scale_uid(&obj, scale, name)?;
-            if !rv.is_empty() && crate::rest::parse_rv_u64(rv) != Some(entry.mod_rev.get()) {
-                return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
-            }
+            let pinned =
+                crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)
+                    .map_err(ApiError::storage_race)?;
             let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
@@ -228,7 +228,7 @@ impl<S: KvStore> ApiPipeline<S> {
             obj.meta_mut().resource_version = rv_string(entry.mod_rev);
             match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
                 Ok((out, _)) => return scale_of(&out),
-                Err(e) if e.code() == 409 && rv.is_empty() => {}
+                Err(e) if e.code() == 409 && !pinned => {}
                 Err(e) => return Err(e),
             }
         }
@@ -262,6 +262,9 @@ impl<S: KvStore> ApiPipeline<S> {
             let read_rv = rv_string(entry.mod_rev);
             let pinned =
                 crate::rest::check_apply_rv(qr::<K>(), name, out.pinned.as_deref(), entry.mod_rev)?;
+            if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
+                return Err(crate::pipeline::unconditional_update_invalid::<K>(name));
+            }
             let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());

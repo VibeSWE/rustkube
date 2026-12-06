@@ -1113,6 +1113,7 @@ fn frame(format: WireFormat, ev: &WatchOut, out: &mut Vec<u8>) -> bool {
 
 enum Step {
     Event(Option<WatchOut>),
+    FreshReady,
     Tick,
     Stop,
 }
@@ -1123,19 +1124,41 @@ async fn pump(
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
 ) {
-    let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
+    let timeout = w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT);
+    let mut timer_armed = !w.stream.is_waiting_fresh();
+    let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     loop {
         let step = tokio::select! {
-            ev = core::future::poll_fn(|cx| w.stream.poll_out(cx)) => Step::Event(ev),
-            _ = tick.tick() => Step::Tick,
-            () = &mut deadline => Step::Stop,
+            ev = core::future::poll_fn(|cx| match w.stream.poll_out(cx) {
+                Poll::Ready(ev) => Poll::Ready(Step::Event(ev)),
+                Poll::Pending if !timer_armed && !w.stream.is_waiting_fresh() => {
+                    Poll::Ready(Step::FreshReady)
+                }
+                Poll::Pending => Poll::Pending,
+            }) => ev,
+            _ = tick.tick(), if timer_armed => Step::Tick,
+            () = &mut deadline, if timer_armed => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
+        let rearm = !timer_armed && !w.stream.is_waiting_fresh();
         let ev = match step {
-            Step::Event(Some(ev)) => ev,
+            Step::Event(Some(ev)) => {
+                if rearm && ev.event != EventType::Error {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                ev
+            }
+            Step::FreshReady => {
+                if rearm {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                continue;
+            }
             Step::Tick => match w.stream.progress_bookmark() {
                 Some(ev) => ev,
                 None => continue,
@@ -1149,7 +1172,7 @@ async fn pump(
         }
         let sent = tokio::select! {
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
-            () = &mut deadline => false,
+            () = &mut deadline, if timer_armed => false,
             _ = stopped(&mut stop) => false,
         };
         if !sent || terminal {

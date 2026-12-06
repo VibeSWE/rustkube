@@ -789,7 +789,7 @@ where
                 scale_reply(c, n, 200, &scale_of(r, &obj, true)?)
             }
             (Verb::List, "") => self.cr_list_reply(c, r).await,
-            (Verb::Watch, "") => self.cr_watch_reply(c, r),
+            (Verb::Watch, "") => self.cr_watch_reply(c, r).await,
             (Verb::Create, "") => self.cr_create_reply(c, r).await,
             (Verb::Update, "" | "status") => self.cr_update_reply(c, r).await,
             (Verb::Update, "scale") => self.cr_put_scale_reply(c, r).await,
@@ -1413,7 +1413,7 @@ where
         self.cr_items_reply(c, r, n, &meta, items)
     }
 
-    fn cr_watch_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+    async fn cr_watch_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Watch)?;
         let q = c.q();
         validate_watch(q)?;
@@ -1435,7 +1435,17 @@ where
                 WatchTarget::Partial(n.meta_version.api_version())
             }
         };
-        let stream = self.cr_watch(r.clone(), c.ns, &p, target)?;
+        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+            Some(
+                self.store
+                    .read_index()
+                    .await
+                    .map_err(|e| ApiError::store(r.gr(), "", &e))?,
+            )
+        } else {
+            None
+        };
+        let stream = self.cr_watch_with_min_rev(r.clone(), c.ns, &p, target, linear_rev)?;
         let timeout = q
             .timeout_seconds()
             .and_then(|s| u64::try_from(s).ok())
@@ -1483,9 +1493,12 @@ where
         Self::check_not_terminating(&r.crd, "create")?;
         ensure_ns(&r.crd, ns, &mut meta)?;
         if !meta.resource_version.is_empty() {
-            return Err(ApiError::internal(
-                "resourceVersion should not be set on objects to be created",
-            ));
+            if crate::rest::parse_rv_u64(&meta.resource_version).is_some_and(|v| v != 0) {
+                return Err(ApiError::internal(
+                    "resourceVersion should not be set on objects to be created",
+                ));
+            }
+            meta.resource_version.clear();
         }
         let name = meta.name.clone();
         let a = Admit {
@@ -1616,18 +1629,7 @@ where
             )));
         }
         let Some(want) = parse_rv(&nmeta.resource_version)? else {
-            let mut errs = ErrorList::new();
-            errs.push(FieldError::invalid(
-                &FieldPath::new("metadata").child("resourceVersion"),
-                "",
-                "must be specified for an update",
-            ));
-            return Err(ApiError::invalid(
-                &r.crd.group,
-                &r.crd.names.kind,
-                name,
-                &errs,
-            ));
+            return Err(cr_unconditional_update_invalid(r, name));
         };
         let key = r.key(ns, name);
         let entry = self
@@ -1815,10 +1817,21 @@ where
             check_gvk(&obj, &r.crd, &r.ver)?;
             let mut meta = meta_of(&obj, fv, &mut warnings)?;
             let read_rv = rv_string(entry.mod_rev);
-            if pinned && meta.resource_version != read_rv {
-                return Err(ApiError::conflict_modified(r.gr(), c.name()));
+            if pinned {
+                let matched = check_apply_rv(
+                    r.gr(),
+                    c.name(),
+                    Some(&meta.resource_version),
+                    entry.mod_rev,
+                )?;
+                if matched {
+                    meta.resource_version = read_rv;
+                } else {
+                    meta.resource_version.clear();
+                }
+            } else {
+                meta.resource_version = read_rv;
             }
-            meta.resource_version = read_rv;
             match self
                 .cr_update(r, ns, c.name(), obj, meta, c.info.subresource, w)
                 .await
@@ -1913,6 +1926,9 @@ where
                 }
             };
             let pinned = check_apply_rv(r.gr(), name, applied.pinned.as_deref(), rev)?;
+            if applied.pinned.is_some() && !pinned {
+                return Err(cr_unconditional_update_invalid(r, name));
+            }
             meta.resource_version = rv_string(rev);
             match self.cr_update(r, ns, name, obj, meta, sub, w).await {
                 Ok(out) => return self.cr_object_reply(c, r, n, 200, &out, applied.warnings),
@@ -1986,8 +2002,14 @@ where
             None => self.cr_fetch(r, c.ns, c.name()).await?,
         };
         let rv = rv_string(entry.mod_rev);
-        if !scale.metadata.resource_version.is_empty() && scale.metadata.resource_version != rv {
-            return Err(ApiError::conflict_modified(r.gr(), c.name()));
+        let pinned = check_apply_rv(
+            r.gr(),
+            c.name(),
+            Some(&scale.metadata.resource_version),
+            entry.mod_rev,
+        )?;
+        if !scale.metadata.resource_version.is_empty() && !pinned {
+            return Err(cr_unconditional_update_invalid(r, c.name()));
         }
         let w = CrWrite {
             dry_run: c.q().dry_run(),
@@ -2005,8 +2027,14 @@ where
             .await?;
         let scale = &admitted;
         validate_scale(r, scale)?;
-        if scale.metadata.resource_version != rv {
-            return Err(ApiError::conflict_modified(r.gr(), c.name()));
+        let post_pinned = check_apply_rv(
+            r.gr(),
+            c.name(),
+            Some(&scale.metadata.resource_version),
+            entry.mod_rev,
+        )?;
+        if !scale.metadata.resource_version.is_empty() && !post_pinned {
+            return Err(cr_unconditional_update_invalid(r, c.name()));
         }
         set_path(
             &mut obj,
@@ -2070,6 +2098,9 @@ where
                 )));
             }
             let pinned = check_apply_rv(r.gr(), name, out.pinned.as_deref(), entry.mod_rev)?;
+            if out.pinned.is_some() && !pinned {
+                return Err(cr_unconditional_update_invalid(r, name));
+            }
             let mut proposed = scale.clone();
             proposed.status = live.status.clone();
             proposed
@@ -2080,6 +2111,15 @@ where
                 .cr_admit_scale(r, c.ns, name, &live, &proposed, w)
                 .await?;
             validate_scale(r, scale)?;
+            let post_pinned = check_apply_rv(
+                r.gr(),
+                name,
+                Some(&scale.metadata.resource_version),
+                entry.mod_rev,
+            )?;
+            if !scale.metadata.resource_version.is_empty() && !post_pinned {
+                return Err(cr_unconditional_update_invalid(r, name));
+            }
             set_path(
                 &mut obj,
                 &paths.spec_replicas_path,
@@ -2344,6 +2384,18 @@ fn foreign_prefix(prefix: &str, crd: &str) -> ApiError {
     ApiError::internal(format!(
         "refusing to delete custom resources under {prefix}: not owned by custom resource definition {crd}"
     ))
+}
+
+#[cold]
+#[inline(never)]
+fn cr_unconditional_update_invalid(r: &CrRef, name: &str) -> ApiError {
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::invalid(
+        &FieldPath::new("metadata").child("resourceVersion"),
+        "",
+        "must be specified for an update",
+    ));
+    ApiError::invalid(&r.crd.group, &r.crd.names.kind, name, &errs)
 }
 
 fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResult<RestReply> {
