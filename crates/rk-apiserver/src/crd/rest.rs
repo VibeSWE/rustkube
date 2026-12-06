@@ -522,6 +522,10 @@ impl CrSelectors {
         let labels = if label.is_empty() {
             None
         } else {
+            // Upstream's exact `labels.Parse` error text (`400 BadRequest`).
+            if let Some(msg) = rk_meta_soa::label_parse_error(label) {
+                return Err(ApiError::bad_request(msg));
+            }
             let sel = LabelSelector::parse(label).map_err(|e| {
                 ApiError::bad_request(format!("unable to parse requirement: {}", e.0))
             })?;
@@ -2720,7 +2724,28 @@ where
                 Some(c.req.identity),
             )
             .await?;
-        let code = if !deleted && opts.orphan_dependents == Some(false) {
+        if deleted {
+            // DL6: custom resource stores keep `ReturnDeletedObject: false`
+            // (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-80`),
+            // so a completed delete returns `Status{Success}` naming the
+            // group and plural resource (`store.go:1458-1483`).
+            let m = stored_meta(&obj)?;
+            let gr = r.gr();
+            let status = rk_api_meta::Status {
+                type_meta: TypeMeta::new("v1", "Status"),
+                status: "Success".to_owned(),
+                details: Some(Box::new(rk_api_meta::StatusDetails {
+                    name: m.name,
+                    group: gr.group.to_owned(),
+                    kind: gr.resource.to_owned(),
+                    uid: m.uid,
+                    ..rk_api_meta::StatusDetails::default()
+                })),
+                ..rk_api_meta::Status::default()
+            };
+            return crate::rest::status_reply(n, c.pretty(n), 200, &status);
+        }
+        let code = if opts.orphan_dependents == Some(false) {
             202
         } else {
             200
