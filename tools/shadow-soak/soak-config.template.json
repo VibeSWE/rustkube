@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Source credentials must be a get/list/watch-only ServiceAccount.",
+  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Switches must be JSON true/false (never strings). Source credentials must be a get/list/watch-only ServiceAccount in every namespace.",
   "mirror_bin": "/REPLACE_ME/bin/rk-shadow-mirror",
   "source_kubeconfig": "/REPLACE_ME/source-readonly.kubeconfig",
   "source_context": null,
@@ -7,6 +7,7 @@
   "target_context": null,
   "status_addr": "127.0.0.1:9474",
   "exclusive_passive_target": false,
+  "allow_writable_source_credentials": false,
   "exclude_gvr": [],
   "include_gvr": [],
   "max_concurrency": 16,
@@ -31,6 +32,10 @@
     "max_errors_per_hour": 30,
     "max_rss_bytes": 2147483648,
     "rss_growth_max_ratio": 0.5,
-    "max_wal_bytes": 34359738368
+    "require_wal_probe": true,
+    "max_wal_bytes": 34359738368,
+    "min_wal_free_pct": 5.0,
+    "min_state_free_pct": 2.0,
+    "max_clock_skew_secs": 60
   }
 }

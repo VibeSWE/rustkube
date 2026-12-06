@@ -16,30 +16,45 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    URL, and the anchor-Namespace uid proof `rk-shadow-mirror` itself uses),
    refuses a target whose ``/version`` is not RustKube
    (``compiler == "rustc"`` and ``gitCommit == "rustkube"``), refuses a
-   RustKube *source* (swapped flags), refuses source credentials that can
-   mutate anything (``kubectl auth can-i`` - override only with
-   ``--allow-writable-source-credentials``), checks the mirror binary and that
-   its ``--help`` advertises every flag this harness will pass, checks
-   state-dir / target-WAL free space, and requires a loopback status bind.
-2. ``render-unit`` - prints (or writes) a hardened systemd unit running
-   ``rk-shadow-mirror mirror ...`` with exactly the CLI flags the binary
-   parses, plus an optional oneshot health service + timer that runs
+   RustKube *source* (swapped flags), refuses source credentials holding ANY
+   effective non-read grant - cluster-wide (``kubectl auth can-i <verb>
+   '*.*'``) and in every namespace (``kubectl auth can-i --list``, one
+   SelfSubjectRulesReview per namespace; incomplete/unreadable evaluation
+   fails closed) - override only with ``--allow-writable-source-credentials``
+   (config: JSON ``true`` only), checks the mirror binary and that its
+   ``--help`` advertises every flag this harness will pass, checks state-dir /
+   target-WAL free space, and requires a loopback status bind. When every
+   check passes it pins the (source, target) cluster identities - normalized
+   endpoint + anchor Namespace uids - in ``<state-dir>/cluster-identity.json``.
+2. ``render-unit`` - prints (or writes) a hardened systemd unit whose
+   ``ExecStart=`` is ``shadow_soak.py start-verified ...``: on EVERY start and
+   automatic restart it re-runs the preflight cluster gate with the unit's
+   effective arguments, requires the live identities to equal the pin, and
+   only then ``execv``s ``rk-shadow-mirror mirror ...`` (exactly the CLI flags
+   the binary parses; exit 2 = ``RestartPreventExitStatus`` on an identity
+   mismatch). Plus an optional oneshot health service + timer that runs
    ``check-health`` periodically. It never installs or starts anything.
 3. ``check-health`` - one soak sample: scrapes the mirror ``/readyz`` and
    ``/metrics`` (``--status-addr``), the target ``/readyz``, ``/version`` and
    ``/metrics`` (through ``kubectl get --raw``), the mirror RSS / FD count
-   (``/proc``), the target WAL size, optionally runs read-only
-   ``rk-shadow-mirror verify --json`` for drift, evaluates the SLOs, appends
-   one JSONL record to the soak ledger and exits 1 on any violation (that
-   exit status is the alert rule: wire it to ``OnFailure=`` or any pager).
+   (``/proc``), the target WAL size (MUST be measurable) and statvfs free
+   space, both cluster identities (checked against the pin), optionally runs
+   read-only ``rk-shadow-mirror verify --json`` for drift (persistent =
+   same ``gvr/namespace/name`` in both passes, whatever the difference kind),
+   evaluates the SLOs, appends one JSONL record to the soak ledger - also when
+   a probe fails or crashes - and exits 1 on any violation (that exit status
+   is the alert rule: wire it to ``OnFailure=`` or any pager).
 4. ``soak-report`` - folds the ledger into a sign-off JSON: uptime %, the
-   continuous healthy streak versus the 30-day target, max drift / lag,
-   error delta, restarts, RSS / WAL growth. Exit 0 PASS, 1 FAIL,
-   3 IN_PROGRESS.
+   continuous healthy streak versus the 30-day target (reset whenever the
+   source or target identity changes), max drift / lag, error delta,
+   restarts, RSS / WAL growth; samples dated beyond ``max_clock_skew_secs``
+   in the future FAIL it. Exit 0 PASS, 1 FAIL, 3 IN_PROGRESS.
 5. ``rollback`` - stops the mirror unit (never touches the source cluster:
    it does not even accept a source kubeconfig), proves zero active writers
-   (unit inactive, no non-``verify`` mirror process, status port closed,
-   target object fingerprint unchanged over a quiet window), and preserves a
+   (unit inactive, no non-``verify`` mirror process with full ``/proc``
+   visibility, status port closed, every target collection LIST succeeding
+   with unchanged items AND collection ``resourceVersion`` over a quiet
+   window), and preserves a
    forensic bundle (ledger, last scrape, journal, target WAL copy, sha256
    manifest) under ``<state-dir>/forensics/``.
 
@@ -50,7 +65,9 @@ Safety invariants (enforced in code, covered by ``test_unit.py`` and by
   admits ``get --raw <path>``, ``config view``, ``auth can-i`` and
   ``version`` - this harness cannot write to either cluster;
 * ``rollback`` never receives a source kubeconfig;
-* the rendered unit never runs as root and only binds loopback.
+* the rendered unit never runs as root, only binds loopback, and never starts
+  the mirror without ``start-verified`` re-checking clusters and credentials;
+* config switches are honoured only as JSON booleans (``"false"`` is refused).
 
 Exit codes: 0 ok / PASS, 1 check or SLO failure, 2 usage or config error,
 3 soak still IN_PROGRESS (``soak-report`` only).
@@ -61,10 +78,12 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as _dt
+import errno
 import fcntl
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -84,6 +103,11 @@ LEDGER_SCHEMA = "rk-shadow-soak.ledger/v1"
 REPORT_SCHEMA = "rk-shadow-soak.report/v1"
 ROLLBACK_SCHEMA = "rk-shadow-soak.rollback/v1"
 PREFLIGHT_SCHEMA = "rk-shadow-soak.preflight/v1"
+IDENTITY_SCHEMA = "rk-shadow-soak.identity/v1"
+#: `<state-dir>/<IDENTITY_PIN_FILE>`: the (source, target) cluster identity a
+#: successful `preflight` pins. `start-verified` refuses to exec the mirror and
+#: `check-health` marks every sample unhealthy unless the live identities equal it.
+IDENTITY_PIN_FILE = "cluster-identity.json"
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -163,10 +187,31 @@ TARGET_STORAGE_METRICS = (
     "apiserver_storage_objects",
 )
 
-#: Mutating verbs the SOURCE credentials must be denied (`kubectl auth can-i`).
-SOURCE_FORBIDDEN_VERBS = ("create", "update", "patch", "delete", "deletecollection")
+#: Mutating verbs the SOURCE credentials must be denied cluster-wide on
+#: `*.*` (`kubectl auth can-i <verb> '*.*' --all-namespaces`). This is only
+#: the coarse first layer: :func:`effective_source_grants` then inspects every
+#: effective rule in every namespace (`kubectl auth can-i --list`).
+SOURCE_FORBIDDEN_VERBS = ("create", "update", "patch", "delete", "deletecollection",
+                          "impersonate", "bind", "escalate", "*")
 #: Verbs the mirror needs on the source.
 SOURCE_REQUIRED_VERBS = ("get", "list", "watch")
+#: The ONLY resource verbs an effective source rule may grant (allowlist:
+#: anything else - create/update/patch/delete/deletecollection/impersonate/
+#: bind/escalate/approve/sign/use/`*`/... - makes the credentials writable).
+SOURCE_READ_VERBS = frozenset(SOURCE_REQUIRED_VERBS)
+#: Non-resource URL verbs a read-only identity may hold (HTTP GET/HEAD).
+SOURCE_NONRESOURCE_READ_VERBS = frozenset(("get", "head"))
+#: Evaluation-only review resources every authenticated user may `create`
+#: (`system:basic-user`); they are evaluated and never persisted.
+SELF_REVIEW_RESOURCES = frozenset((
+    "selfsubjectaccessreviews.authorization.k8s.io",
+    "selfsubjectrulesreviews.authorization.k8s.io",
+    "selfsubjectreviews.authentication.k8s.io",
+))
+#: `kubectl auth can-i --list` header (rbac SelfSubjectRulesReview table).
+CAN_I_LIST_HEADER = ["Resources", "Non-Resource", "URLs", "Resource", "Names", "Verbs"]
+#: `/proc/<pid>` read errors that only mean "that process just exited".
+VANISHED_PID_ERRNOS = frozenset((errno.ENOENT, errno.ESRCH, errno.ENOTDIR))
 
 #: Target object collections fingerprinted to prove zero active writers.
 DEFAULT_QUIESCE_PATHS = (
@@ -211,10 +256,17 @@ DEFAULT_SLO: dict[str, Any] = {
     "rss_growth_min_bytes": 128 * MIB,
     "rss_baseline_samples": 12,
     "max_open_fds": 16384,
-    # storage
+    # storage (a WAL size MUST be measurable: `target_wal_dir` or the target's
+    # `apiserver_storage_db_total_size_in_bytes`; free space is statvfs-checked
+    # on the WAL dir and on the state dir, in bytes AND percent of the fs)
+    "require_wal_probe": True,
     "max_wal_bytes": 32 * GIB,
     "min_wal_free_bytes": 5 * GIB,
+    "min_wal_free_pct": 5.0,
     "min_state_free_bytes": 1 * GIB,
+    "min_state_free_pct": 2.0,
+    # ledger timestamps may lead `soak-report`'s clock by at most this much
+    "max_clock_skew_secs": 60.0,
 }
 
 # ---------------------------------------------------------------------------
@@ -280,11 +332,22 @@ class Env:
     sleep: Callable[[float], None] = time.sleep
     proc_root: str = "/proc"
     disk_usage: Callable[[str], Any] = shutil.disk_usage
+    execv: Callable[[str, list[str]], Any] = os.execv
     stdout: Any = None
     stderr: Any = None
 
     def out(self, text: str) -> None:
         (self.stdout or sys.stdout).write(text)
+
+    def exec_replace(self, path: str, argv: list[str]) -> None:
+        """`execv` after flushing buffered output (the journal must see the
+        verification verdict that authorised this exec)."""
+        for stream in (self.stdout or sys.stdout, self.stderr or sys.stderr):
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                pass
+        self.execv(path, argv)
 
     def log(self, text: str) -> None:
         (self.stderr or sys.stderr).write(f"[{TOOL_NAME}] {text}\n")
@@ -300,7 +363,8 @@ class ReadOnlyKubectl:
 
     Allowed: ``get --raw <absolute path>`` (HTTP GET), ``config view``
     (credentials redacted - ``--raw`` is refused), ``auth can-i`` (a
-    SelfSubjectAccessReview: evaluated, never persisted) and ``version``.
+    SelfSubjectAccessReview, or with ``--list`` a SelfSubjectRulesReview:
+    evaluated, never persisted) and ``version``.
     Anything else raises :class:`SoakError` before a process is spawned.
     """
 
@@ -378,6 +442,12 @@ class ReadOnlyKubectl:
         if word == "no":
             return False, word
         return None, (err or out).strip()
+
+    def can_i_list(self, namespace: str) -> tuple[int, str, str]:
+        """`kubectl auth can-i --list --namespace=<ns>`: one
+        SelfSubjectRulesReview (evaluated, never persisted) = every effective
+        rule (cluster-wide bindings AND that namespace's RoleBindings)."""
+        return self.run(["auth", "can-i", "--list", f"--namespace={namespace}"])
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +577,118 @@ def is_loopback_hostport(addr: str) -> bool:
 def url_hostport(url: str) -> tuple[str, int]:
     p = urllib.parse.urlsplit(url)
     return p.hostname or "", p.port or (80 if p.scheme == "http" else 443)
+
+
+def parse_can_i_list(text: str) -> tuple[Optional[list[tuple[str, list[str], list[str], list[str]]]], str]:
+    """Parses the `kubectl auth can-i --list` table into
+    ``(resource, non_resource_urls, resource_names, verbs)`` rows.
+
+    Fail-closed: a missing/unknown header or ANY row that is not exactly
+    ``<resource?> [urls] [names] [verbs]`` makes the whole table unreadable
+    (``(None, reason)``) - never "no rules"."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or lines[0].split() != CAN_I_LIST_HEADER:
+        return None, f"unexpected `auth can-i --list` header: {lines[0][:120] if lines else '<empty>'!r}"
+    rows = []
+    for line in lines[1:]:
+        m = re.fullmatch(r"\s*([^\s\[\]]*)\s*\[([^\[\]]*)\]\s+\[([^\[\]]*)\]\s+\[([^\[\]]*)\]\s*", line)
+        if not m:
+            return None, f"unparseable `auth can-i --list` row {line[:160]!r}"
+        resource, urls, names, verbs = m.group(1), m.group(2).split(), m.group(3).split(), m.group(4).split()
+        if not verbs or (not resource and not urls):
+            return None, f"`auth can-i --list` row without verbs or subject {line[:160]!r}"
+        rows.append((resource, urls, names, verbs))
+    return rows, ""
+
+
+def disallowed_verbs(resource: str, urls: list[str], verbs: Iterable[str]) -> set[str]:
+    """Verbs of one effective rule that a read-only source identity must not
+    hold (allowlist: get/list/watch on resources, get/head on URLs, plus
+    `create` on the evaluation-only self-review resources)."""
+    vs = set(verbs)
+    if resource:
+        bad = vs - SOURCE_READ_VERBS
+        if resource in SELF_REVIEW_RESOURCES:
+            bad.discard("create")
+        return bad
+    return vs - SOURCE_NONRESOURCE_READ_VERBS
+
+
+def _is_not_found(detail: Any) -> bool:
+    return isinstance(detail, str) and ("NotFound" in detail or "the server could not find" in detail)
+
+
+def cluster_identity(kc: ReadOnlyKubectl) -> tuple[Optional[dict[str, Any]], str]:
+    """Stable identity of the cluster a kubeconfig reaches: the normalized API
+    endpoint plus the uids of the anchor Namespaces (`kube-system`,
+    `default`, `kube-public` - the same anchors `rk-shadow-mirror` uses). A
+    rebuilt or different cluster gets new uids even behind the same URL.
+    ``(None, reason)`` when it cannot be established."""
+    ok, url = kc.server_url()
+    if not ok:
+        return None, f"server URL unreadable: {url}"
+    anchors: dict[str, str] = {}
+    for ns in IDENTITY_ANCHOR_NAMESPACES:
+        ok, doc = kc.get_raw_json(f"/api/v1/namespaces/{ns}")
+        if not ok:
+            if _is_not_found(doc):
+                continue
+            return None, f"anchor Namespace {ns!r} unreadable: {str(doc)[:200]}"
+        uid = (doc.get("metadata") or {}).get("uid") if isinstance(doc, dict) else None
+        if not isinstance(uid, str) or not uid:
+            return None, f"anchor Namespace {ns!r} has no metadata.uid"
+        anchors[ns] = uid
+    if not anchors:
+        return None, f"none of the anchor Namespaces {list(IDENTITY_ANCHOR_NAMESPACES)} exists"
+    return {"endpoint": normalize_endpoint(url), "anchor_uids": anchors}, ""
+
+
+def identity_key(ident: Any) -> Optional[str]:
+    """Canonical string of a ``{"source": .., "target": ..}`` identity pair, or
+    None unless BOTH sides are known."""
+    if not isinstance(ident, dict):
+        return None
+    src, tgt = ident.get("source"), ident.get("target")
+    if not isinstance(src, dict) or not isinstance(tgt, dict) or not src or not tgt:
+        return None
+    return json.dumps({"source": src, "target": tgt}, sort_keys=True, separators=(",", ":"))
+
+
+def identity_pin_path(state_dir: Optional[str]) -> Optional[str]:
+    return os.path.join(state_dir, IDENTITY_PIN_FILE) if state_dir else None
+
+
+def read_identity_pin(state_dir: Optional[str]) -> tuple[Optional[dict[str, Any]], str]:
+    path = identity_pin_path(state_dir)
+    if path is None:
+        return None, "no --state-dir: cannot locate the cluster identity pin"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except FileNotFoundError:
+        return None, f"{path} missing: run `preflight` to pin the source/target cluster identities"
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return None, f"{path} unreadable: {exc}"
+    if not isinstance(doc, dict) or doc.get("schema") != IDENTITY_SCHEMA or identity_key(doc) is None:
+        return None, f"{path} is not a valid {IDENTITY_SCHEMA} pin"
+    return doc, ""
+
+
+def write_identity_pin(state_dir: str, ident: dict[str, Any], now: float) -> str:
+    path = identity_pin_path(state_dir)
+    if path is None or identity_key(ident) is None:
+        raise SoakError("internal: refusing to pin an incomplete cluster identity")
+    doc = {"schema": IDENTITY_SCHEMA, "pinned_at": iso(now), "source": ident["source"], "target": ident["target"]}
+    _write_new_or_replace(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def _parse_uint(raw: Any) -> Optional[int]:
+    """ASCII-decimal non-negative integer or None (`str.isdigit` also admits
+    e.g. superscripts that `int()` rejects)."""
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,19}", raw):
+        return int(raw)
+    return None
 
 
 def merge_slo(base: dict[str, Any], overrides: Optional[dict[str, Any]], kv: Iterable[str] = ()) -> dict[str, Any]:
@@ -649,6 +831,12 @@ def _add_mirror_shape(p: argparse.ArgumentParser) -> None:
                    help="operator attestation forwarded as --exclusive-passive-target")
 
 
+def _add_allow_writable(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--allow-writable-source-credentials", action="store_true", default=False,
+                   help="downgrade writable/unverifiable source credentials from refusal to warning "
+                        "(config: JSON boolean true only)")
+
+
 def _add_state(p: argparse.ArgumentParser) -> None:
     p.add_argument("--state-dir", default=None, help="harness state dir (ledger, forensics)")
     p.add_argument("--target-wal-dir", default=None, help="local path of the target WAL (<data-dir>/store/wal)")
@@ -663,15 +851,23 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target(pf)
     _add_mirror_shape(pf)
     _add_state(pf)
-    pf.add_argument("--allow-writable-source-credentials", action="store_true", default=False,
-                    help="downgrade writable source credentials from refusal to warning")
+    _add_allow_writable(pf)
     pf.add_argument("--run-as-user", default="rk-shadow")
+
+    sv = sub.add_parser("start-verified",
+                        help="(systemd ExecStart) re-verify clusters + credentials, then exec rk-shadow-mirror")
+    _add_common(sv)
+    _add_target(sv)
+    _add_mirror_shape(sv)
+    _add_state(sv)
+    _add_allow_writable(sv)
 
     ru = sub.add_parser("render-unit", help="render the hardened systemd unit(s)")
     _add_common(ru)
     _add_target(ru)
     _add_mirror_shape(ru)
     _add_state(ru)
+    _add_allow_writable(ru)
     ru.add_argument("--run-as-user", default="rk-shadow")
     ru.add_argument("--run-as-group", default=None)
     ru.add_argument("--mirror-unit", default="rk-shadow-mirror.service")
@@ -685,7 +881,8 @@ def build_parser() -> argparse.ArgumentParser:
     ru.add_argument("--health-interval", default="5min")
     ru.add_argument("--soak-config-path", default=None,
                     help="config path the health service passes to check-health --config")
-    ru.add_argument("--python", default="/usr/bin/python3")
+    ru.add_argument("--python", default="/usr/bin/python3",
+                    help="interpreter for the start-verified wrapper and the health service")
 
     ch = sub.add_parser("check-health", help="sample health, evaluate SLOs, append ledger")
     _add_common(ch)
@@ -744,15 +941,64 @@ def _all_dests(parser: argparse.ArgumentParser) -> dict[str, set[str]]:
     return out
 
 
+def _subparsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    for action in parser._actions:  # noqa: SLF001
+        if isinstance(action, argparse._SubParsersAction):  # noqa: SLF001
+            return dict(action.choices)
+    return {}
+
+
+def validate_config_types(parser: argparse.ArgumentParser, cfg: dict[str, Any]) -> None:
+    """Strict JSON typing of `--config` values (argparse never type-checks
+    `set_defaults`). Above all, every switch (`exclusive_passive_target`,
+    `allow_writable_source_credentials`, `verify_drift`, ...) must be a real
+    JSON boolean: the string ``"false"`` or the integer ``1`` is truthy in
+    Python and would silently flip a safety switch."""
+    actions: dict[str, argparse.Action] = {}
+    for sp in _subparsers(parser).values():
+        for a in sp._actions:  # noqa: SLF001
+            actions.setdefault(a.dest, a)
+    for key, val in cfg.items():
+        a = actions.get(key)
+        if a is None:
+            continue
+        if isinstance(a, (argparse._StoreTrueAction, argparse._StoreFalseAction)):  # noqa: SLF001
+            ok, want = isinstance(val, bool), "a JSON boolean (true/false)"
+        elif isinstance(a, argparse._AppendAction):  # noqa: SLF001
+            ok, want = isinstance(val, list) and all(isinstance(x, str) for x in val), "a list of strings"
+        elif a.type is int:
+            ok, want = isinstance(val, int) and not isinstance(val, bool), "a JSON integer"
+        elif a.type is float:
+            ok, want = isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val), \
+                "a JSON number"
+        else:
+            ok, want = val is None or isinstance(val, str), "a string or null"
+        if ok and a.choices is not None and val not in a.choices:
+            ok, want = False, f"one of {sorted(a.choices)}"
+        if not ok:
+            raise SoakError(f"config key {key!r} must be {want}, got {type(val).__name__} {val!r}")
+
+
+def _strict_bool(ns: argparse.Namespace, key: str) -> bool:
+    """A safety switch is on only when it is literally ``True``."""
+    val = getattr(ns, key, False)
+    if not isinstance(val, bool):
+        raise SoakError(f"{key} must be a boolean, got {type(val).__name__} {val!r}")
+    return val
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = build_parser()
     cfg = load_config(_config_path(argv))
     slo_cfg = cfg.pop("slo", None)
+    if slo_cfg is not None and not isinstance(slo_cfg, dict):
+        raise SoakError("config key 'slo' must be a JSON object")
     dests = _all_dests(parser)
     known = set().union(*dests.values())
     unknown = sorted(set(cfg) - known)
     if unknown:
         raise SoakError(f"unknown --config keys: {unknown}")
+    validate_config_types(parser, cfg)
     if argv and argv[0] in dests:
         sp = None
         for action in parser._actions:  # noqa: SLF001
@@ -872,25 +1118,81 @@ def check_identities(src: ReadOnlyKubectl, tgt: ReadOnlyKubectl) -> list[Check]:
     return checks
 
 
+def effective_source_grants(src: ReadOnlyKubectl) -> tuple[list[str], list[str], int]:
+    """Every effective source RBAC rule, cluster-wide AND per namespace.
+
+    `kubectl auth can-i <verb> '*.*' --all-namespaces` answers "may it <verb>
+    EVERYTHING everywhere?" and says ``no`` for an identity that can patch the
+    ConfigMaps of one namespace. So this lists the namespaces and runs one
+    SelfSubjectRulesReview per namespace (`auth can-i --list`; its result
+    contains the cluster-wide bindings too), rejecting any rule outside the
+    read-only allowlist. Returns ``(writable, unverifiable, namespaces)``;
+    an unlistable namespace set, a failed or unparseable review, or a review
+    kubectl flags as incomplete is *unverifiable* (fail-closed)."""
+    writable: list[str] = []
+    unverifiable: list[str] = []
+    ok, doc = src.get_raw_json("/api/v1/namespaces")
+    items = doc.get("items") if ok and isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        return writable, [f"cannot list source namespaces: {str(doc)[:200]}"], 0
+    names = []
+    for item in items:
+        name = (item.get("metadata") or {}).get("name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name:
+            return writable, ["source namespace list holds an item without metadata.name"], 0
+        names.append(name)
+    if not names:
+        return writable, ["source namespace list is empty: cannot evaluate namespace-scoped grants"], 0
+    for ns in sorted(set(names)):
+        rc, out, err = src.can_i_list(ns)
+        if rc != 0:
+            unverifiable.append(f"{ns}: `auth can-i --list` exited {rc}: {(err or out).strip()[:200]}")
+            continue
+        if "incomplete" in (err or "").lower():
+            unverifiable.append(f"{ns}: rules evaluation incomplete: {err.strip()[:200]}")
+            continue
+        rows, perr = parse_can_i_list(out)
+        if rows is None:
+            unverifiable.append(f"{ns}: {perr}")
+            continue
+        for resource, urls, rnames, verbs in rows:
+            bad = disallowed_verbs(resource, urls, verbs)
+            if bad:
+                subject = resource or " ".join(urls)
+                scope = f"[{' '.join(rnames)}]" if rnames else ""
+                writable.append(f"{ns}: {sorted(bad)} on {subject}{scope}")
+    return writable, unverifiable, len(set(names))
+
+
 def check_source_readonly(src: ReadOnlyKubectl, allow_writable: bool) -> list[Check]:
+    if not isinstance(allow_writable, bool):
+        raise SoakError(f"allow_writable_source_credentials must be a boolean, got {allow_writable!r}")
     checks = []
-    writable = []
-    unknown = []
+    writable: list[str] = []
+    unknown: list[str] = []
     for verb in SOURCE_FORBIDDEN_VERBS:
         ans, detail = src.can_i(verb)
         if ans is True:
-            writable.append(verb)
+            writable.append(f"*: {verb!r} on '*.*'")
         elif ans is None:
-            unknown.append(f"{verb}: {detail}")
-    if unknown:
-        checks.append(Check("source_credentials_readonly", False, f"cannot evaluate source RBAC: {unknown}"))
-    elif writable:
-        msg = f"source credentials may {writable} '*.*' (use a get/list/watch-only ServiceAccount)"
+            unknown.append(f"can-i {verb}: {detail}")
+    rule_writable, rule_unknown, n_ns = effective_source_grants(src)
+    writable += rule_writable
+    unknown += rule_unknown
+    if writable or unknown:
+        parts = []
+        if writable:
+            parts.append(f"source credentials hold non-read grants {writable[:20]}"
+                         + (f" (+{len(writable) - 20} more)" if len(writable) > 20 else ""))
+        if unknown:
+            parts.append(f"cannot verify source RBAC {unknown[:10]}")
+        msg = "; ".join(parts) + " (use a get/list/watch-only ServiceAccount)"
         checks.append(Check("source_credentials_readonly", allow_writable,
                             msg + ("; allowed by --allow-writable-source-credentials" if allow_writable else "; refusing"),
                             warning=allow_writable))
     else:
-        checks.append(Check("source_credentials_readonly", True, "all mutating verbs denied"))
+        checks.append(Check("source_credentials_readonly", True,
+                            f"only get/list/watch granted (cluster-wide + {n_ns} namespaces)"))
     missing = [v for v in SOURCE_REQUIRED_VERBS if src.can_i(v)[0] is not True]
     checks.append(Check("source_credentials_can_read", not missing,
                         f"missing {missing} on '*.*'" if missing else "get/list/watch allowed"))
@@ -920,7 +1222,7 @@ def mirror_flag_args(ns: argparse.Namespace, mode: str) -> list[str]:
         "--reconcile-interval-secs", str(ns.reconcile_interval_secs),
         "--status-addr", ns.status_addr,
     ]
-    if ns.exclusive_passive_target:
+    if _strict_bool(ns, "exclusive_passive_target"):
         args.append("--exclusive-passive-target")
     return args
 
@@ -949,16 +1251,35 @@ def check_mirror_binary(env: Env, path: Optional[str], needed: set[str]) -> list
     return checks
 
 
-def check_dir_space(env: Env, name: str, path: Optional[str], min_free: int, must_write: bool) -> Check:
+def free_space_problem(env: Env, path: str, min_free: float, min_pct: float) -> tuple[Optional[int], str]:
+    """statvfs (`shutil.disk_usage`) of `path` against a byte AND a percent
+    floor. Returns ``(free_bytes or None, problem or "")``."""
+    try:
+        du = env.disk_usage(path)
+        free, total = int(du.free), int(du.total)
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
+        return None, f"statvfs({path}) failed: {exc}"
+    if total <= 0 or free < 0:
+        return None, f"statvfs({path}) reported total={total} free={free}"
+    pct = 100.0 * free / total
+    if free < min_free:
+        return free, f"{path} has {free} bytes free, need >= {int(min_free)}"
+    if pct < min_pct:
+        return free, f"{path} has {pct:.2f}% free, need >= {min_pct:g}%"
+    return free, ""
+
+
+def check_dir_space(env: Env, name: str, path: Optional[str], min_free: int, must_write: bool,
+                    min_pct: float = 0.0) -> Check:
     if not path:
         return Check(name, False, "not configured")
     if not os.path.isdir(path):
         return Check(name, False, f"{path} does not exist (create it, owned by the service user)")
     if must_write and not os.access(path, os.W_OK):
         return Check(name, False, f"{path} is not writable")
-    free = env.disk_usage(path).free
-    if free < min_free:
-        return Check(name, False, f"{path} has {free} bytes free, need >= {min_free}")
+    free, problem = free_space_problem(env, path, min_free, min_pct)
+    if problem:
+        return Check(name, False, problem)
     return Check(name, True, f"{free} bytes free")
 
 
@@ -979,9 +1300,13 @@ def _require(ns: argparse.Namespace, *keys: str) -> None:
         raise SoakError("missing required option(s): " + ", ".join("--" + k.replace("_", "-") for k in missing))
 
 
-def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
-    _require(ns, "source_kubeconfig", "target_kubeconfig", "mirror_bin", "state_dir")
-    slo = merge_slo(DEFAULT_SLO, ns.slo_config, ns.slo)
+def cluster_gate(ns: argparse.Namespace, env: Env) -> tuple[list[Check], Optional[dict[str, Any]]]:
+    """The cluster-facing safety gate shared by `preflight` and
+    `start-verified` (i.e. run again before EVERY mirror start/restart):
+    kubeconfig files, loopback status bind, source != target (file+context,
+    endpoint, anchor uids), target is RustKube / source is not, source
+    credentials read-only in every namespace, and both cluster identities.
+    Returns ``(checks, {"source": .., "target": ..} or None)``."""
     checks: list[Check] = []
     bad = _placeholder_paths(ns, ("source_kubeconfig", "target_kubeconfig", "mirror_bin", "state_dir",
                                   "target_wal_dir", "source_context", "target_context"))
@@ -996,20 +1321,34 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
             checks.append(Check(f"{key}_file", True, "ok"))
     checks.append(Check("status_addr_loopback", is_loopback_hostport(ns.status_addr),
                         f"--status-addr {ns.status_addr} must be a loopback ip:port"))
+    if not all(c.ok for c in checks if c.name.endswith("_kubeconfig_file")) or bad:
+        return checks, None
+    src = ReadOnlyKubectl(env, ns.kubectl, ns.source_kubeconfig, ns.source_context)
+    tgt = ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context)
+    distinct = check_distinct_clusters(src, tgt)
+    checks += distinct
+    if not all(c.ok for c in distinct):
+        return checks, None
+    checks += check_identities(src, tgt)
+    checks += check_source_readonly(src, _strict_bool(ns, "allow_writable_source_credentials"))
+    s_id, s_err = cluster_identity(src)
+    t_id, t_err = cluster_identity(tgt)
+    ident = {"source": s_id, "target": t_id} if s_id is not None and t_id is not None else None
+    checks.append(Check("cluster_identity", ident is not None,
+                        identity_key(ident) or f"source: {s_err or 'ok'}; target: {t_err or 'ok'}"))
+    return checks, ident
+
+
+def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
+    _require(ns, "source_kubeconfig", "target_kubeconfig", "mirror_bin", "state_dir")
+    slo = merge_slo(DEFAULT_SLO, ns.slo_config, ns.slo)
+    checks, ident = cluster_gate(ns, env)
     user_ok = ns.run_as_user not in ("root", "0") and bool(ns.run_as_user)
     checks.append(Check("run_as_non_root", user_ok, f"run-as user {ns.run_as_user!r}"))
-
-    files_ok = all(c.ok for c in checks if c.name.endswith("_kubeconfig_file"))
-    if files_ok:
-        src = ReadOnlyKubectl(env, ns.kubectl, ns.source_kubeconfig, ns.source_context)
+    if ident is not None:
         tgt = ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context)
-        distinct = check_distinct_clusters(src, tgt)
-        checks += distinct
-        if all(c.ok for c in distinct):
-            checks += check_identities(src, tgt)
-            checks += check_source_readonly(src, ns.allow_writable_source_credentials)
-            ok, body = tgt.get_raw("/readyz")
-            checks.append(Check("target_readyz", ok and body.strip().startswith("ok"), body.strip()[:200]))
+        ok, body = tgt.get_raw("/readyz")
+        checks.append(Check("target_readyz", ok and body.strip().startswith("ok"), body.strip()[:200]))
     try:
         needed = used_mirror_flags(mirror_flag_args(ns, "mirror")) | used_mirror_flags(mirror_flag_args(ns, "verify"))
         unknown = sorted(needed - set(MIRROR_ALL_FLAGS))
@@ -1017,17 +1356,78 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
         checks += check_mirror_binary(env, ns.mirror_bin, needed)
     except SoakError as exc:
         checks.append(Check("mirror_flags_valid", False, str(exc)))
-    checks.append(check_dir_space(env, "state_dir_space", ns.state_dir, int(slo["min_state_free_bytes"]), True))
+    checks.append(check_dir_space(env, "state_dir_space", ns.state_dir, int(slo["min_state_free_bytes"]), True,
+                                  float(slo["min_state_free_pct"])))
     if ns.target_wal_dir:
-        c = check_dir_space(env, "target_wal_space", ns.target_wal_dir, int(slo["min_wal_free_bytes"]), False)
+        c = check_dir_space(env, "target_wal_space", ns.target_wal_dir, int(slo["min_wal_free_bytes"]), False,
+                            float(slo["min_wal_free_pct"]))
         checks.append(c)
         if c.ok:
             size = dir_size(ns.target_wal_dir)
             checks.append(Check("target_wal_size", size <= slo["max_wal_bytes"], f"{size} bytes"))
     ok = all(c.ok for c in checks)
+    pin_path = None
+    if ok and ident is not None:
+        # Re-pinned ONLY by an all-green preflight: the operator attests this
+        # (source, target) pair; every mirror start and every soak sample is
+        # then bound to it.
+        try:
+            pin_path = write_identity_pin(ns.state_dir, ident, env.now())
+        except OSError as exc:
+            checks.append(Check("identity_pin_written", False, f"cannot write identity pin: {exc}"))
+            ok = False
     env.out(json.dumps({"schema": PREFLIGHT_SCHEMA, "ok": ok, "mirror_contract": MIRROR_CONTRACT_COMMIT,
+                        "identity": ident, "identity_pin": pin_path,
                         "checks": [c.as_dict() for c in checks]}, indent=2, sort_keys=True) + "\n")
     return EXIT_OK if ok else EXIT_FAIL
+
+
+def cmd_start_verified(ns: argparse.Namespace, env: Env) -> int:
+    """systemd `ExecStart=` of the mirror unit: re-runs the cluster gate with
+    the service's own effective arguments, requires the live (source, target)
+    identities to equal the preflight pin, re-checks the binary's flag
+    contract, and only then `execv`s `rk-shadow-mirror mirror ...` (same PID,
+    so systemd supervises the mirror). Every start AND every automatic restart
+    goes through here: a kubeconfig edited after preflight can never redirect
+    the mirror to another cluster.
+
+    Exit 2 (``RestartPreventExitStatus=2``: systemd stops retrying) on an
+    identity mismatch, missing pin or bad config; exit 1 (retried) on any
+    other failed check, e.g. an unreachable API server."""
+    _require(ns, "source_kubeconfig", "target_kubeconfig", "mirror_bin", "state_dir")
+    checks, ident = cluster_gate(ns, env)
+    argv = [ns.mirror_bin] + mirror_flag_args(ns, "mirror")
+    needed = used_mirror_flags(argv[1:])
+    checks.append(Check("harness_flags_known", needed <= set(MIRROR_ALL_FLAGS),
+                        f"unknown {sorted(needed - set(MIRROR_ALL_FLAGS))}"))
+    checks += check_mirror_binary(env, ns.mirror_bin, needed)
+    pin, perr = read_identity_pin(ns.state_dir)
+    pin_ok = False
+    if pin is None:
+        checks.append(Check("identity_pin_match", False, perr))
+    elif ident is None:
+        checks.append(Check("identity_pin_match", False, "live cluster identity unavailable"))
+    else:
+        pin_ok = identity_key(pin) == identity_key(ident)
+        checks.append(Check("identity_pin_match", pin_ok,
+                            "live source/target identities equal the preflight pin" if pin_ok else
+                            f"live identity {identity_key(ident)} != pinned {identity_key(pin)}; refusing "
+                            "(re-run preflight only if this cluster change is intended)"))
+    ok = all(c.ok for c in checks)
+    env.out(json.dumps({"schema": PREFLIGHT_SCHEMA, "mode": "start-verified", "ok": ok,
+                        "exec": argv if ok else None, "checks": [c.as_dict() for c in checks]},
+                       sort_keys=True) + "\n")
+    if not ok:
+        hard = pin is None or (ident is not None and not pin_ok) or any(
+            not c.ok for c in checks if c.name == "no_placeholders")
+        env.log("refusing to start rk-shadow-mirror: " + "; ".join(f"{c.name}: {c.detail}" for c in checks if not c.ok))
+        return EXIT_USAGE if hard else EXIT_FAIL
+    try:
+        env.exec_replace(ns.mirror_bin, argv)
+    except OSError as exc:
+        env.log(f"exec {ns.mirror_bin} failed: {exc}")
+        return EXIT_FAIL
+    return EXIT_OK  # only reachable with a test double for execv
 
 
 # ---------------------------------------------------------------------------
@@ -1049,10 +1449,37 @@ def _validate_unit_name(name: str, suffix: str) -> None:
         raise SoakError(f"invalid unit name {name!r}")
 
 
+def start_verified_argv(ns: argparse.Namespace) -> list[str]:
+    """`ExecStart=` argv: the `start-verified` wrapper with EXACTLY the
+    service's effective mirror arguments (no config-file indirection), so
+    what is verified is what gets exec'd."""
+    argv = [ns.python, os.path.abspath(__file__), "start-verified", "--kubectl", ns.kubectl,
+            "--source-kubeconfig", ns.source_kubeconfig, "--target-kubeconfig", ns.target_kubeconfig,
+            "--mirror-bin", ns.mirror_bin, "--state-dir", ns.state_dir]
+    if ns.source_context:
+        argv += ["--source-context", ns.source_context]
+    if ns.target_context:
+        argv += ["--target-context", ns.target_context]
+    for pat in ns.exclude_gvr or []:
+        argv += ["--exclude-gvr", pat]
+    for pat in ns.include_gvr or []:
+        argv += ["--include-gvr", pat]
+    argv += ["--max-concurrency", str(ns.max_concurrency), "--list-page-size", str(ns.list_page_size),
+             "--reconcile-interval-secs", str(ns.reconcile_interval_secs), "--status-addr", ns.status_addr]
+    if _strict_bool(ns, "exclusive_passive_target"):
+        argv.append("--exclusive-passive-target")
+    if _strict_bool(ns, "allow_writable_source_credentials"):
+        argv.append("--allow-writable-source-credentials")
+    return argv
+
+
 def render_mirror_unit(ns: argparse.Namespace) -> str:
-    _require(ns, "mirror_bin", "source_kubeconfig", "target_kubeconfig")
+    _require(ns, "mirror_bin", "source_kubeconfig", "target_kubeconfig", "state_dir")
     if not os.path.isabs(ns.mirror_bin):
         raise SoakError("--mirror-bin must be absolute")
+    for key in ("state_dir", "python"):
+        if not os.path.isabs(getattr(ns, key)):
+            raise SoakError(f"--{key.replace('_', '-')} must be absolute")
     for key in ("source_kubeconfig", "target_kubeconfig"):
         if not os.path.isabs(getattr(ns, key)):
             raise SoakError(f"--{key.replace('_', '-')} must be absolute")
@@ -1074,21 +1501,25 @@ def render_mirror_unit(ns: argparse.Namespace) -> str:
             raise SoakError(f"invalid --{key.replace('_', '-')}")
     if ns.limit_nofile < 1024 or ns.tasks_max < 16:
         raise SoakError("--limit-nofile must be >= 1024 and --tasks-max >= 16")
-    argv = [ns.mirror_bin] + mirror_flag_args(ns, "mirror")
-    unknown = sorted(used_mirror_flags(argv[1:]) - set(MIRROR_ALL_FLAGS))
+    mirror_argv = [ns.mirror_bin] + mirror_flag_args(ns, "mirror")
+    unknown = sorted(used_mirror_flags(mirror_argv[1:]) - set(MIRROR_ALL_FLAGS))
     if unknown:
         raise SoakError(f"internal: unknown mirror flags {unknown}")
-    exec_start = " \\\n    ".join(systemd_quote(a) for a in argv)
+    exec_start = " \\\n    ".join(systemd_quote(a) for a in start_verified_argv(ns))
     ro_paths = " ".join(systemd_quote(p) for p in (ns.source_kubeconfig, ns.target_kubeconfig))
     group = f"Group={ns.run_as_group}\n" if ns.run_as_group else ""
     here = os.path.abspath(__file__)
     doc_line = f"Documentation=file://{here}\n" if _SYSTEMD_SAFE.match(here) else ""
-    isolation = ("exclusive-passive (operator attested)" if ns.exclusive_passive_target
+    isolation = ("exclusive-passive (operator attested)" if _strict_bool(ns, "exclusive_passive_target")
                  else "unverified (cross-object CRD child writes and excluded cascades held fail-closed)")
     return f"""# Generated by tools/shadow-soak/shadow_soak.py render-unit - do not hand-edit.
 # rk-shadow-mirror contract: {MIRROR_CONTRACT_COMMIT}; target isolation: {isolation}.
 # Mutating continuous mode: the target is overwritten/pruned to equal the source;
 # the source is only ever read (GET list/watch).
+# ExecStart runs `shadow_soak.py start-verified`, which re-verifies source/target
+# cluster identity (against the preflight pin {IDENTITY_PIN_FILE}), the RustKube
+# target /version and read-only source RBAC on EVERY start and restart, then
+# execs: {' '.join(mirror_argv)}
 [Unit]
 Description=rk-shadow-mirror K3s to RustKube shadow soak (read-only source)
 {doc_line}After=network-online.target
@@ -1099,7 +1530,8 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User={ns.run_as_user}
-{group}ExecStart={exec_start}
+{group}Environment=KUBECACHEDIR=/tmp/kubectl-cache
+ExecStart={exec_start}
 KillSignal=SIGTERM
 TimeoutStopSec=60
 Restart=on-failure
@@ -1212,7 +1644,7 @@ def cmd_render_unit(ns: argparse.Namespace, env: Env) -> int:
         _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.service"), service)
         _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.timer"), timer)
         env.log(f"wrote health service + timer into {ns.health_timer_dir}")
-    if not ns.exclusive_passive_target:
+    if not _strict_bool(ns, "exclusive_passive_target"):
         env.log("note: rendered WITHOUT --exclusive-passive-target (TargetIsolation::Unverified)")
     return EXIT_OK
 
@@ -1226,16 +1658,23 @@ def _systemctl(scope: str) -> list[str]:
     return ["systemctl", "--user"] if scope == "user" else ["systemctl"]
 
 
-def systemd_show(env: Env, scope: str, unit: str, props: Iterable[str]) -> dict[str, str]:
-    rc, out, _ = env.run(_systemctl(scope) + ["show", unit, "--no-pager"] + [f"--property={p}" for p in props], 15.0)
+def systemd_show(env: Env, scope: str, unit: str, props: Iterable[str]) -> tuple[Optional[dict[str, str]], str]:
+    """``(properties, "")`` or ``(None, reason)`` when `systemctl show` fails
+    or omits a requested property - callers must treat None as a failed probe,
+    never as "no data"."""
+    wanted = list(props)
+    rc, out, err = env.run(_systemctl(scope) + ["show", unit, "--no-pager"] + [f"--property={p}" for p in wanted], 15.0)
     if rc != 0:
-        return {}
+        return None, f"`systemctl show {unit}` exited {rc}: {(err or out).strip()[:200]}"
     res = {}
     for line in out.splitlines():
         k, sep, v = line.partition("=")
         if sep:
             res[k.strip()] = v.strip()
-    return res
+    missing = [p for p in wanted if p not in res]
+    if missing:
+        return None, f"`systemctl show {unit}` omitted {missing}"
+    return res, ""
 
 
 def read_proc_stats(env: Env, pid: int) -> tuple[Optional[int], Optional[int], str]:
@@ -1257,13 +1696,18 @@ def read_proc_stats(env: Env, pid: int) -> tuple[Optional[int], Optional[int], s
     return rss, fds, note
 
 
-def drift_keys(report: Any) -> set[str]:
-    keys: set[str] = set()
+def drift_keys(report: Any) -> dict[str, set[str]]:
+    """Drifted objects keyed ONLY by ``gvr|namespace|name``, each with the set
+    of difference kinds seen. The kind must not be part of the key: an object
+    `missing` on pass 1 and `content_mismatch` on pass 2 is the SAME object
+    drifting persistently, not two transient differences."""
+    keys: dict[str, set[str]] = {}
     for d in (report or {}).get("diffs", []) if isinstance(report, dict) else []:
         if isinstance(d, dict):
             detail = d.get("detail") or {}
             kind = detail.get("kind", "?") if isinstance(detail, dict) else "?"
-            keys.add(f"{d.get('gvr', '')}|{d.get('namespace', '')}|{d.get('name', '')}|{kind}")
+            obj = f"{d.get('gvr', '')}|{d.get('namespace', '')}|{d.get('name', '')}"
+            keys.setdefault(obj, set()).add(str(kind))
     return keys
 
 
@@ -1376,17 +1820,49 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
     else:
         violate("target_unmonitored", "--target-kubeconfig not set")
 
+    # -- cluster identities: every sample is bound to (source, target); the
+    # report resets the healthy streak whenever the pair changes.
+    s_id = t_id = None
+    s_err = t_err = "kubeconfig not set"
+    if ns.source_kubeconfig:
+        s_id, s_err = cluster_identity(ReadOnlyKubectl(env, ns.kubectl, ns.source_kubeconfig, ns.source_context))
+    if ns.target_kubeconfig:
+        t_id, t_err = cluster_identity(ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context))
+    rec["identity"] = {"source": s_id, "target": t_id}
+    cur_key = identity_key(rec["identity"])
+    if cur_key is None:
+        violate("cluster_identity_unknown", f"source: {s_err or 'ok'}; target: {t_err or 'ok'}")
+    else:
+        pin, perr = read_identity_pin(ns.state_dir)
+        if pin is None:
+            violate("cluster_identity_unpinned", perr)
+        elif identity_key(pin) != cur_key:
+            violate("cluster_identity_mismatch", f"live {cur_key} != preflight pin {identity_key(pin)}")
+        prev_key = identity_key(prior[-1].get("identity")) if prior else None
+        if prev_key is not None and prev_key != cur_key:
+            violate("cluster_identity_changed", "source/target identity differs from the previous sample")
+
     # -- process (RSS / FDs / restarts)
     pid = ns.mirror_pid
     if ns.mirror_unit:
-        props = systemd_show(env, ns.systemd_scope, ns.mirror_unit, ("MainPID", "NRestarts", "ActiveState"))
-        rec["process"]["unit_active_state"] = props.get("ActiveState")
-        if props.get("NRestarts", "").isdigit():
-            rec["process"]["n_restarts"] = int(props["NRestarts"])
-        if pid is None and props.get("MainPID", "0").isdigit() and int(props["MainPID"]) > 0:
-            pid = int(props["MainPID"])
-        if props.get("ActiveState") not in (None, "active"):
-            violate("mirror_unit_inactive", f"{ns.mirror_unit} ActiveState={props.get('ActiveState')}")
+        props, perr = systemd_show(env, ns.systemd_scope, ns.mirror_unit, ("MainPID", "NRestarts", "ActiveState"))
+        if props is None:
+            # A failed probe is an explicit unhealthy sample (recorded in the
+            # ledger below), never a silently skipped one.
+            rec["process"]["unit_probe_error"] = perr
+            violate("mirror_unit_probe", perr)
+        else:
+            rec["process"]["unit_active_state"] = props["ActiveState"]
+            n_restarts = _parse_uint(props["NRestarts"])
+            if n_restarts is not None:
+                rec["process"]["n_restarts"] = n_restarts
+            main_pid = _parse_uint(props["MainPID"])
+            if main_pid is None:
+                violate("mirror_unit_probe", f"{ns.mirror_unit} MainPID={props['MainPID']!r} is not a PID")
+            elif pid is None and main_pid > 0:
+                pid = main_pid
+            if props["ActiveState"] != "active":
+                violate("mirror_unit_inactive", f"{ns.mirror_unit} ActiveState={props['ActiveState']!r}")
     rss = fds = None
     if pid:
         rss, fds, note = read_proc_stats(env, pid)
@@ -1400,27 +1876,40 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
     if fds is not None and fds > slo["max_open_fds"]:
         violate("open_fds", f"{fds} open fds > {slo['max_open_fds']}")
 
-    # -- storage
-    wal_bytes = None
+    # -- storage: the WAL size must be MEASURED (never "unknown = fine") and
+    # free space is statvfs-checked in bytes and percent.
+    wal_bytes: Optional[int] = None
+    wal_source = None
     if ns.target_wal_dir:
         if os.path.isdir(ns.target_wal_dir):
-            wal_bytes = dir_size(ns.target_wal_dir)
-            free = env.disk_usage(ns.target_wal_dir).free
-            rec["storage"].update({"wal_bytes": wal_bytes, "wal_free_bytes": free})
-            if free < slo["min_wal_free_bytes"]:
-                violate("wal_free", f"{free} bytes free < {slo['min_wal_free_bytes']}")
+            wal_bytes, wal_source = dir_size(ns.target_wal_dir), "target_wal_dir"
+            free, problem = free_space_problem(env, ns.target_wal_dir, slo["min_wal_free_bytes"],
+                                               slo["min_wal_free_pct"])
+            rec["storage"]["wal_free_bytes"] = free
+            if problem:
+                violate("wal_free", problem)
         else:
-            violate("wal_unmonitored", f"{ns.target_wal_dir} missing")
+            violate("wal_dir_missing", f"{ns.target_wal_dir} missing")
     if wal_bytes is None:
-        wal_bytes_f = (rec["target"].get("storage") or {}).get("apiserver_storage_db_total_size_in_bytes")
-        wal_bytes = int(wal_bytes_f) if wal_bytes_f is not None else None
-    if wal_bytes is not None and wal_bytes > slo["max_wal_bytes"]:
+        metric = (rec["target"].get("storage") or {}).get("apiserver_storage_db_total_size_in_bytes")
+        if isinstance(metric, (int, float)) and not isinstance(metric, bool) and math.isfinite(metric) \
+                and metric >= 0:
+            wal_bytes, wal_source = int(metric), "apiserver_storage_db_total_size_in_bytes"
+    rec["storage"].update({"wal_bytes": wal_bytes, "wal_source": wal_source})
+    if wal_bytes is None:
+        if slo["require_wal_probe"]:
+            violate("wal_unmonitored", "no measurable WAL size: set --target-wal-dir or expose a valid "
+                                       "apiserver_storage_db_total_size_in_bytes on the target /metrics")
+    elif wal_bytes > slo["max_wal_bytes"]:
         violate("wal_size", f"{wal_bytes} > {slo['max_wal_bytes']}")
-    if ns.state_dir and os.path.isdir(ns.state_dir):
-        sfree = env.disk_usage(ns.state_dir).free
+    state_path = ns.state_dir or (os.path.dirname(os.path.abspath(ns.ledger_out)) if ns.ledger_out else None)
+    if not state_path or not os.path.isdir(state_path):
+        violate("state_free_unmonitored", f"state dir {state_path!r} missing: free space unmeasurable")
+    else:
+        sfree, problem = free_space_problem(env, state_path, slo["min_state_free_bytes"], slo["min_state_free_pct"])
         rec["storage"]["state_free_bytes"] = sfree
-        if sfree < slo["min_state_free_bytes"]:
-            violate("state_free", f"{sfree} < {slo['min_state_free_bytes']}")
+        if problem:
+            violate("state_free", problem)
 
     # -- drift (read-only verify, retried once to separate lag from drift)
     last_verify = max((float(p["ts"]) for p in prior if (p.get("drift") or {}).get("checked") is True),
@@ -1436,21 +1925,25 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
                 rec["drift"] = {"checked": False, "error": err}
             else:
                 k1 = drift_keys(first)
-                persistent = k1
+                k2: dict[str, set[str]] = {}
+                persistent = set(k1)
                 if len(k1) > slo["max_persistent_drift_objects"]:
                     env.sleep(float(slo["verify_retry_secs"]))
                     second, err = run_verify(env, ns, slo["verify_timeout_secs"])
                     if second is None:
                         violate("drift_verify", err)
                     else:
-                        persistent = k1 & drift_keys(second)
+                        k2 = drift_keys(second)
+                        persistent = set(k1) & set(k2)
                 rec["drift"] = {
                     "checked": True,
                     "checked_gvrs": first.get("checked_gvrs"),
                     "checked_source_objects": first.get("checked_source_objects"),
-                    "transient_objects": len(k1 - persistent),
+                    "transient_objects": len(set(k1) - persistent),
                     "persistent_objects": len(persistent),
-                    "persistent_sample": sorted(persistent)[:20],
+                    "persistent_sample": [
+                        {"object": obj, "pass1_kinds": sorted(k1.get(obj, ())), "pass2_kinds": sorted(k2.get(obj, ()))}
+                        for obj in sorted(persistent)[:20]],
                 }
                 if len(persistent) > slo["max_persistent_drift_objects"]:
                     violate("persistent_drift", f"{len(persistent)} objects differ across two verify passes")
@@ -1515,7 +2008,14 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
 def cmd_check_health(ns: argparse.Namespace, env: Env) -> int:
     ledger_path = _ledger_path(ns)
     prior = read_ledger(ledger_path).records
-    rec = evaluate_health(ns, env, prior)
+    try:
+        rec = evaluate_health(ns, env, prior)
+    except SoakError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a crashed probe is an UNHEALTHY sample, never a dropped one
+        now = env.now()
+        rec = {"schema": LEDGER_SCHEMA, "ts": now, "time": iso(now), "healthy": False,
+               "violations": [{"slo": "probe_exception", "detail": f"{type(exc).__name__}: {exc}"[:500]}]}
     append_ledger(ledger_path, rec)
     env.out(json.dumps(rec, indent=2, sort_keys=True) + "\n")
     if not rec["healthy"]:
@@ -1545,13 +2045,19 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
     unknown_secs = 0.0
     gaps = 0
     clock_breaks = 0
+    identity_changes = 0
+    skew = float(slo["max_clock_skew_secs"])
+    future = [float(r["ts"]) for r in recs if float(r["ts"]) > now + skew]
     streak_start: Optional[float] = None
     longest = 0.0
     violation_counts: dict[str, int] = {}
     healthy_count = 0
     for i, rec in enumerate(recs):
         ts = float(rec["ts"])
-        healthy = rec.get("healthy") is True and not rec.get("violations")
+        # A sample counts only when it is bound to a known (source, target)
+        # identity pair (see `cluster_identity`).
+        healthy = rec.get("healthy") is True and not rec.get("violations") and \
+            identity_key(rec.get("identity")) is not None
         if healthy:
             healthy_count += 1
         for v in rec.get("violations") or []:
@@ -1560,7 +2066,14 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
         if i > 0:
             prev_ts = float(recs[i - 1]["ts"])
             gap = ts - prev_ts
-            prev_healthy = recs[i - 1].get("healthy") is True and not recs[i - 1].get("violations")
+            prev_key = identity_key(recs[i - 1].get("identity"))
+            prev_healthy = recs[i - 1].get("healthy") is True and not recs[i - 1].get("violations") and \
+                prev_key is not None
+            if identity_key(rec.get("identity")) != prev_key:
+                # Different source or target cluster (or a reused state dir):
+                # soak time never carries across the change.
+                identity_changes += 1
+                broken = True
             if gap <= 0:
                 clock_breaks += 1
                 broken = True
@@ -1568,7 +2081,7 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
                 gaps += 1
                 unknown_secs += gap
                 broken = True
-            elif prev_healthy:
+            elif prev_healthy and not broken:
                 healthy_secs += gap
         if not healthy or broken:
             if streak_start is not None and i > 0:
@@ -1631,6 +2144,9 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
         "unknown_gap_secs": unknown_secs,
         "monitoring_gaps": gaps,
         "clock_regressions": clock_breaks,
+        "identity_changes": identity_changes,
+        "current_identity": (json.loads(identity_key(recs[-1].get("identity")) or "null")),
+        "future_samples": len(future),
         "uptime_pct": round(100.0 * healthy_secs / observed, 4) if observed > 0 else 0.0,
         "current_healthy_streak_secs": current,
         "current_healthy_streak_start": iso(streak_start) if streak_start is not None else None,
@@ -1673,6 +2189,9 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
         reasons.append(f"{ledger.malformed_lines} malformed ledger lines")
     if stale and not allow_stale:
         reasons.append(f"last sample is {stale_secs:.0f}s old (> {max_gap:.0f}s): monitoring stopped")
+    if future:
+        reasons.append(f"{len(future)} ledger samples are dated after now + {skew:g}s clock-skew tolerance "
+                       f"(latest {iso(max(future))}): untrustworthy timestamps")
     if reasons:
         verdict = "FAIL"
     elif current >= target_secs and drift_ok:
@@ -1706,19 +2225,28 @@ def cmd_soak_report(ns: argparse.Namespace, env: Env) -> int:
 # ---------------------------------------------------------------------------
 
 
-def find_mirror_writers(env: Env) -> list[dict[str, Any]]:
+def find_mirror_writers(env: Env) -> tuple[list[dict[str, Any]], list[str]]:
     """Running `rk-shadow-mirror` processes in a mutating mode (anything but
-    `verify` / `--verify` / `--help`)."""
-    found = []
+    `verify` / `--verify` / `--help`), plus visibility errors.
+
+    Only a PID that vanished mid-scan (ENOENT/ESRCH/ENOTDIR) is skipped; a
+    failed `/proc` enumeration or an unreadable `/proc/<pid>/cmdline`
+    (EACCES/EPERM/anything else) is returned as an error, so the caller can
+    never certify "zero writers" from incomplete visibility."""
+    found: list[dict[str, Any]] = []
+    errors: list[str] = []
     try:
         pids = [p for p in os.listdir(env.proc_root) if p.isdigit()]
-    except OSError:
-        return found
+    except OSError as exc:
+        return found, [f"cannot enumerate {env.proc_root}: {exc}"]
     for pid in pids:
         try:
             with open(os.path.join(env.proc_root, pid, "cmdline"), "rb") as fh:
                 argv = [a.decode("utf-8", "replace") for a in fh.read().split(b"\0") if a]
-        except OSError:
+        except OSError as exc:
+            if exc.errno in VANISHED_PID_ERRNOS:
+                continue
+            errors.append(f"{env.proc_root}/{pid}/cmdline unreadable: {exc}")
             continue
         if not argv or os.path.basename(argv[0]) != "rk-shadow-mirror":
             continue
@@ -1726,20 +2254,32 @@ def find_mirror_writers(env: Env) -> list[dict[str, Any]]:
         if (rest[:1] == ["verify"]) or "--verify" in rest or any(a in ("-h", "--help", "help") for a in rest[:1]):
             continue
         found.append({"pid": int(pid), "argv": argv})
-    return found
+    return found, errors
 
 
 def target_fingerprint(tgt: ReadOnlyKubectl, paths: Iterable[str]) -> tuple[Optional[str], str]:
+    """Fingerprint of the target collections, or ``(None, reason)``.
+
+    Every LIST must succeed (a 404 or any error fails closed: an absent
+    collection proves nothing) and carry a collection
+    ``metadata.resourceVersion``, which is hashed too: a create+delete inside
+    the quiet window leaves the item set unchanged but advances it."""
     h = hashlib.sha256()
     count = 0
     for path in paths:
         ok, doc = tgt.get_raw_json(path)
         if not ok or not isinstance(doc, dict):
-            if isinstance(doc, str) and ("NotFound" in doc or "404" in doc or "the server could not find" in doc):
-                h.update(f"{path}|absent\n".encode())
-                continue
-            return None, f"{path}: {str(doc)[:200]}"
-        for item in doc.get("items") or []:
+            return None, f"{path}: LIST failed: {str(doc)[:200]}"
+        items = doc.get("items")
+        if not isinstance(items, list):
+            return None, f"{path}: LIST response has no items list"
+        crv = (doc.get("metadata") or {}).get("resourceVersion") if isinstance(doc.get("metadata"), dict) else None
+        if not isinstance(crv, str) or not crv:
+            return None, f"{path}: LIST response has no collection metadata.resourceVersion"
+        h.update(f"{path}|collection-rv|{crv}\n".encode())
+        for item in items:
+            if not isinstance(item, dict):
+                return None, f"{path}: non-object item in LIST response"
             md = item.get("metadata") or {}
             h.update(f"{path}|{md.get('namespace', '')}|{md.get('name', '')}|{md.get('uid', '')}|"
                      f"{md.get('resourceVersion', '')}\n".encode())
@@ -1802,11 +2342,13 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
         rc, out, err = env.run(sysctl + ["disable", ns.mirror_unit], 60.0)
         steps.append(Check("systemctl_disable", rc == 0, (err or out).strip()[:300]))
     # 3. no writers left
-    props = systemd_show(env, ns.systemd_scope, ns.mirror_unit, ("ActiveState", "MainPID"))
+    props, perr = systemd_show(env, ns.systemd_scope, ns.mirror_unit, ("ActiveState", "MainPID"))
+    props = props or {}
     inactive = props.get("ActiveState") in ("inactive", "failed") and props.get("MainPID", "0") in ("0", "")
-    steps.append(Check("unit_inactive", inactive, json.dumps(props, sort_keys=True)))
-    writers = find_mirror_writers(env)
-    steps.append(Check("no_mirror_writer_processes", not writers, json.dumps(writers)[:500]))
+    steps.append(Check("unit_inactive", inactive, perr or json.dumps(props, sort_keys=True)))
+    writers, proc_errors = find_mirror_writers(env)
+    steps.append(Check("no_mirror_writer_processes", not writers and not proc_errors,
+                       json.dumps({"writers": writers, "visibility_errors": proc_errors})[:800]))
     host, port = url_hostport(readyz_url)
     port_open = env.tcp_open(host, port, 2.0)
     steps.append(Check("status_port_closed", not port_open, f"{host}:{port} {'open' if port_open else 'closed'}"))
@@ -1859,6 +2401,7 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
 
 COMMANDS: dict[str, Callable[[argparse.Namespace, Env], int]] = {
     "preflight": cmd_preflight,
+    "start-verified": cmd_start_verified,
     "render-unit": cmd_render_unit,
     "check-health": cmd_check_health,
     "soak-report": cmd_soak_report,
