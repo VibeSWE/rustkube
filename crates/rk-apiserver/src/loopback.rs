@@ -184,11 +184,15 @@ where
         let impersonated: Identity;
         let identity = match ctx.impersonate.as_ref() {
             None => &ctx.identity,
-            Some(target) => {
-                let req = ImpersonationRequest::from_identity(target);
-                match self.pipeline.impersonate_fresh(&ctx.identity, &req).await {
-                    Ok(i) => {
-                        impersonated = i;
+            Some(target_id) => {
+                let req = ImpersonationRequest::from_identity(target_id);
+                match self
+                    .pipeline
+                    .impersonate_for_request(&ctx.identity, &req, method, target)
+                    .await
+                {
+                    Ok(o) => {
+                        impersonated = o.identity;
                         &impersonated
                     }
                     Err(e) => return RestReply::Response(error_response(accept, &e)),

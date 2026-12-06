@@ -97,13 +97,17 @@ pub struct AuditRecord {
     pub duration_us: u64,
     /// Optional denial or failure reason.
     pub reason: String,
+    /// KEP-5284 constrained impersonation verb (`"impersonate:user-info"`,
+    /// `"impersonate:serviceaccount"`, `"impersonate:arbitrary-node"`,
+    /// `"impersonate:associated-node"`, or `""` for non-impersonated / legacy).
+    pub impersonation_constraint: String,
 }
 
 impl AuditRecord {
     /// Encodes this record as one compact JSON line (no trailing newline).
     #[must_use]
     pub fn to_json_line(&self) -> String {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "seq": self.seq,
             "timestampUnixMs": self.timestamp_unix_ms,
             "user": {
@@ -123,6 +127,16 @@ impl AuditRecord {
             "durationUs": self.duration_us,
             "reason": self.reason,
         });
+        if !self.impersonation_constraint.is_empty() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "authenticationMetadata".to_owned(),
+                    serde_json::json!({
+                        "impersonationConstraint": self.impersonation_constraint,
+                    }),
+                );
+            }
+        }
         v.to_string()
     }
 }
@@ -158,6 +172,8 @@ pub struct AuditCompletion {
     pub duration: Duration,
     /// Denial / error detail.
     pub reason: String,
+    /// KEP-5284 `AuthenticationMetadata.ImpersonationConstraint` (`""` if none).
+    pub impersonation_constraint: String,
 }
 
 /// Captured authorization step within a tracked HTTPS or Loopback request.
@@ -175,6 +191,26 @@ pub(crate) struct CapturedAuthz {
     pub(crate) path: String,
     pub(crate) decision: AuditDecision,
     pub(crate) reason: String,
+    pub(crate) impersonation_constraint: String,
+}
+
+fn is_impersonation_verb(verb: &str) -> bool {
+    verb == "impersonate" || verb.starts_with("impersonate:") || verb.starts_with("impersonate-on:")
+}
+
+/// Records the KEP-5284 `impersonationConstraint` (`"impersonate:<mode>"` or
+/// `""`) on the active per-request audit capture scope.
+pub(crate) fn record_impersonation_constraint(constraint: &str) {
+    if constraint.is_empty() {
+        return;
+    }
+    let _captured = REQUEST_AUTHZ_CAPTURE
+        .try_with(|slot| {
+            if let Some(existing) = slot.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                constraint.clone_into(&mut existing.impersonation_constraint);
+            }
+        })
+        .is_ok();
 }
 
 tokio::task_local! {
@@ -214,27 +250,39 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                         path: attrs.path.to_owned(),
                         decision: dec,
                         reason,
+                        impersonation_constraint: String::new(),
                     });
                 }
-                Some(existing)
-                    if existing.verb == "impersonate"
-                        && existing.decision == AuditDecision::Allow =>
-                {
-                    // Impersonation succeeded: record the actual impersonated request.
-                    *existing = CapturedAuthz {
-                        username: attrs.identity.username.clone(),
-                        groups: attrs.identity.groups.clone(),
-                        verb: attrs.verb.to_owned(),
-                        resource_request: attrs.resource_request,
-                        api_group: attrs.api_group.to_owned(),
-                        resource: attrs.resource.to_owned(),
-                        subresource: attrs.subresource.to_owned(),
-                        namespace: attrs.namespace.to_owned(),
-                        name: attrs.name.to_owned(),
-                        path: attrs.path.to_owned(),
-                        decision: dec,
-                        reason,
+                Some(existing) if is_impersonation_verb(&existing.verb) => {
+                    let next_is_imp = is_impersonation_verb(attrs.verb);
+                    let replace = if next_is_imp {
+                        // Advance through impersonation checks while allowed,
+                        // or when a fallback mode (e.g. legacy after constrained
+                        // denial) succeeds. Keep the first failing mode's denial
+                        // when all modes fail.
+                        existing.decision == AuditDecision::Allow || dec == AuditDecision::Allow
+                    } else {
+                        // Impersonation succeeded: record the actual impersonated request.
+                        existing.decision == AuditDecision::Allow
                     };
+                    if replace {
+                        let constraint = core::mem::take(&mut existing.impersonation_constraint);
+                        *existing = CapturedAuthz {
+                            username: attrs.identity.username.clone(),
+                            groups: attrs.identity.groups.clone(),
+                            verb: attrs.verb.to_owned(),
+                            resource_request: attrs.resource_request,
+                            api_group: attrs.api_group.to_owned(),
+                            resource: attrs.resource.to_owned(),
+                            subresource: attrs.subresource.to_owned(),
+                            namespace: attrs.namespace.to_owned(),
+                            name: attrs.name.to_owned(),
+                            path: attrs.path.to_owned(),
+                            decision: dec,
+                            reason,
+                            impersonation_constraint: constraint,
+                        };
+                    }
                 }
                 Some(existing) => {
                     // Optional RBAC escalation shortcut probes (`escalate` / `bind`) run
@@ -408,6 +456,7 @@ impl AuditSink {
             status_code: item.status_code,
             duration_us,
             reason: item.reason,
+            impersonation_constraint: item.impersonation_constraint,
         };
 
         let mut write_err_msg: Option<String> = None;
@@ -457,6 +506,7 @@ impl AuditSink {
             status_code,
             duration: Duration::ZERO,
             reason,
+            impersonation_constraint: String::new(),
         });
     }
 
@@ -615,6 +665,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason,
+                    impersonation_constraint: c.impersonation_constraint,
                 }
             }
             None => {
@@ -634,6 +685,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason: err_reason,
+                    impersonation_constraint: String::new(),
                 }
             }
         };
@@ -682,9 +734,13 @@ impl AuditingLoopback {
             None => &ctx.identity,
             Some(target_id) => {
                 let req = ImpersonationRequest::from_identity(target_id);
-                match pipeline.impersonate_fresh(&ctx.identity, &req).await {
-                    Ok(i) => {
-                        impersonated = i;
+                match pipeline
+                    .impersonate_for_request(&ctx.identity, &req, method, target)
+                    .await
+                {
+                    Ok(o) => {
+                        record_impersonation_constraint(o.constraint);
+                        impersonated = o.identity;
                         &impersonated
                     }
                     Err(e) => return RestReply::Response(error_response(accept, &e)),
@@ -743,6 +799,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason,
+                    impersonation_constraint: c.impersonation_constraint,
                 }
             }
             None => {
@@ -762,6 +819,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason: err_reason,
+                    impersonation_constraint: String::new(),
                 }
             }
         };

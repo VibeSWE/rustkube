@@ -459,6 +459,18 @@ fn rbac_writes_cannot_escalate() {
         req(&a, Method::Post, ROLES, role("secret-reader", "secrets")).0,
         201
     );
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            CROLES,
+            json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+                   "metadata": {"name": "cluster-admin"},
+                   "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]})
+        )
+        .0,
+        201
+    );
     let b = binding("RoleBinding", "esc", "Role", "secret-reader", "alice");
     let (c, o) = req_as(&a, &alice, Method::Post, RBS, &b, JSON);
     assert_eq!(c, 403, "{o}");
@@ -485,6 +497,162 @@ fn rbac_writes_cannot_escalate() {
         )
         .0,
         201
+    );
+}
+
+/// RB3 regression: invalid `roleRef` on RoleBinding / ClusterRoleBinding
+/// create returns `422 Invalid` with `details.causes` (even for
+/// `system:masters`), and binding a missing Role / ClusterRole as a non-admin
+/// returns `404 NotFound` matching upstream `policybased/storage.go`.
+#[test]
+fn rb3_invalid_role_ref_returns_422_and_missing_role_returns_404() {
+    let a = api().with_authorizer(Rules(vec![
+        ("system:admin", "*", "*", "*"),
+        ("alice", "create", "rolebindings", "*"),
+        ("alice", "create", "clusterrolebindings", "*"),
+        ("alice", "update", "rolebindings", "*"),
+        ("alice", "get", "rolebindings", "*"),
+    ]));
+    // Admin invalid roleRef cases (O3, O4, O5, O5b, O17) -> 422 Invalid with causes.
+    let invalid_cases = [
+        (
+            RBS,
+            "RoleBinding",
+            "rb-k",
+            "rbac.authorization.k8s.io",
+            "Foo",
+            "view",
+            "roleRef.kind",
+            "FieldValueNotSupported",
+        ),
+        (
+            RBS,
+            "RoleBinding",
+            "rb-g",
+            "rbac",
+            "ClusterRole",
+            "view",
+            "roleRef.apiGroup",
+            "FieldValueNotSupported",
+        ),
+        (
+            RBS,
+            "RoleBinding",
+            "rb-n",
+            "rbac.authorization.k8s.io",
+            "ClusterRole",
+            "",
+            "roleRef.name",
+            "FieldValueRequired",
+        ),
+        (
+            RBS,
+            "RoleBinding",
+            "rb-n2",
+            "rbac.authorization.k8s.io",
+            "ClusterRole",
+            "view/x",
+            "roleRef.name",
+            "FieldValueInvalid",
+        ),
+        (
+            CRBS,
+            "ClusterRoleBinding",
+            "crb-r",
+            "rbac.authorization.k8s.io",
+            "Role",
+            "view",
+            "roleRef.kind",
+            "FieldValueNotSupported",
+        ),
+    ];
+    for (path, kind, name, group, role_kind, role_name, field, cause_reason) in invalid_cases {
+        let body = json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": kind,
+            "metadata": {"name": name},
+            "roleRef": {"apiGroup": group, "kind": role_kind, "name": role_name},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        });
+        let (code, o) = req(&a, Method::Post, path, body);
+        assert_eq!(code, 422, "{name}: {o}");
+        assert_eq!(o["reason"], "Invalid", "{name}: {o}");
+        assert_eq!(o["details"]["kind"], kind, "{name}: {o}");
+        let causes = o["details"]["causes"].as_array().expect("causes");
+        assert!(
+            causes
+                .iter()
+                .any(|c| c["field"] == field && c["reason"] == cause_reason),
+            "{name}: expected ({field}, {cause_reason}) in {o}"
+        );
+    }
+
+    // O4b: empty roleRef.apiGroup defaults to rbac.authorization.k8s.io -> 201.
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        RBS,
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "rb-g2"},
+            "roleRef": {"apiGroup": "", "kind": "ClusterRole", "name": "view"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+    );
+    assert_eq!(code, 201, "{o}");
+    assert_eq!(o["roleRef"]["apiGroup"], "rbac.authorization.k8s.io");
+
+    // E6b: system:masters binding a non-existent Role succeeds (201).
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        RBS,
+        binding("RoleBinding", "b-nope-admin", "Role", "nope", "eve"),
+    );
+    assert_eq!(code, 201, "{o}");
+
+    // E6: non-admin binding a non-existent Role returns 404 NotFound with
+    // upstream's binding GroupResource and referenced role name.
+    let alice = Identity::new("alice");
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &binding("RoleBinding", "b-nope", "Role", "nope", "eve"),
+        JSON,
+    );
+    assert_eq!(code, 404, "{o}");
+    assert_eq!(o["reason"], "NotFound", "{o}");
+    assert_eq!(
+        o["message"], "rolebindings.rbac.authorization.k8s.io \"nope\" not found",
+        "{o}"
+    );
+    assert_eq!(o["details"]["name"], "nope", "{o}");
+    assert_eq!(o["details"]["group"], "rbac.authorization.k8s.io", "{o}");
+    assert_eq!(o["details"]["kind"], "rolebindings", "{o}");
+
+    // Non-admin ClusterRoleBinding to a missing ClusterRole -> 404 NotFound.
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        CRBS,
+        &binding(
+            "ClusterRoleBinding",
+            "crb-nope",
+            "ClusterRole",
+            "nope-cr",
+            "eve",
+        ),
+        JSON,
+    );
+    assert_eq!(code, 404, "{o}");
+    assert_eq!(o["reason"], "NotFound", "{o}");
+    assert_eq!(
+        o["message"], "clusterrolebindings.rbac.authorization.k8s.io \"nope-cr\" not found",
+        "{o}"
     );
 }
 
