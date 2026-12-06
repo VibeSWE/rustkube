@@ -1119,7 +1119,7 @@ async fn finding_4_namespace_reuse_incomplete_listing_gc_and_legacy_core() {
 
     // --- (2) Incomplete listing holds namespace finalization --------------
     let ns_role_path =
-        "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:controller:namespace-controller";
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:rk-namespace-controller";
     let (code, saved_ns_role) = admin.get(ns_role_path).await;
     assert_eq!(code, 200, "{saved_ns_role}");
     // Strip the wildcard rule so listing `f4.example.com/v1/widgets` gets 403.

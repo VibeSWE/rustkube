@@ -13,18 +13,25 @@ use rk_authz::bootstrap::{
 use rustkube_server_single::authz::{
     BINDING_APISERVER_KUBELET_CLIENT, KEY_KUBELET_CLIENT_RBAC_MIGRATION,
     KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER, KEY_RBAC_MIGRATION_MARKER,
-    KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES, LEGACY_ROLE_NODE_CONTROLLER,
+    KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES, KEY_RBAC_V9_PRESERVED_LEGACY_CONTROLLER_ROLES,
+    LEGACY_ROLE_GARBAGE_COLLECTOR, LEGACY_ROLE_NAMESPACE_CONTROLLER, LEGACY_ROLE_NODE_CONTROLLER,
     LEGACY_ROLE_SA_CONTROLLER, MIGRATION_V1_CONTROLLER_ROLES, MIGRATION_V1_KUBELET_CLIENT,
-    MIGRATION_V4_CONTROLLER_MANAGER, MIGRATION_V5_WORKLOAD_CONTROLLERS,
-    ROLE_CLUSTERROLE_AGGREGATION, ROLE_CONTROLLER_MANAGER, ROLE_DAEMONSET_CONTROLLER,
-    ROLE_NODE_CONTROLLER, ROLE_SA_CONTROLLER, USER_NODE_CONTROLLER, USER_SA_CONTROLLER,
-    clusterrole_aggregation_identity, controller_manager_cluster_role,
-    controller_manager_cluster_role_v4, legacy_node_controller_cluster_role,
+    MIGRATION_V4_CONTROLLER_MANAGER, MIGRATION_V8_WORKLOAD_CONTROLLERS,
+    MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES, ROLE_CLUSTERROLE_AGGREGATION,
+    ROLE_CONTROLLER_MANAGER, ROLE_GARBAGE_COLLECTOR, ROLE_NAMESPACE_CONTROLLER,
+    ROLE_NODE_CONTROLLER, ROLE_SA_CONTROLLER, USER_GARBAGE_COLLECTOR, USER_NAMESPACE_CONTROLLER,
+    USER_NODE_CONTROLLER, USER_SA_CONTROLLER, clusterrole_aggregation_identity,
+    controller_manager_cluster_role, garbage_collector_cluster_role,
+    garbage_collector_cluster_role_binding, legacy_node_controller_cluster_role,
     legacy_node_controller_cluster_role_binding, legacy_sa_controller_cluster_role,
-    legacy_sa_controller_cluster_role_binding, node_controller_cluster_role,
-    serviceaccount_controller_identity, workload_controller_cluster_roles,
+    legacy_sa_controller_cluster_role_binding, legacy_v6_garbage_collector_cluster_role,
+    legacy_v6_garbage_collector_cluster_role_binding, legacy_v6_namespace_controller_cluster_role,
+    legacy_v6_namespace_controller_cluster_role_binding, namespace_controller_cluster_role,
+    namespace_controller_cluster_role_binding, node_controller_cluster_role,
+    serviceaccount_controller_identity,
 };
 use rustkube_server_single::controllers::run_clusterrole_aggregation_controller_with_reporter;
+use rustkube_server_single::rbac_migration::controller_manager_rules_v4;
 
 fn admin() -> RequestContext {
     RequestContext::new(Identity::default())
@@ -71,8 +78,7 @@ async fn put_cr(remote: &RemoteClient, cr: ClusterRole) {
 }
 
 async fn put_crb(remote: &RemoteClient, crb: ClusterRoleBinding) {
-    remote
-        .update_typed(&admin(), &CrbObj(crb), &UpdateOptions::default())
+    Box::pin(remote.update_typed(&admin(), &CrbObj(crb), &UpdateOptions::default()))
         .await
         .unwrap();
 }
@@ -1199,25 +1205,31 @@ async fn rb2_p2_a_invalid_aggregation_selector_is_reported_and_retried() {
     h.shutdown().await.unwrap();
 }
 
-/// Stacked rebase invariant (W2-6 + W2-7 + wave5): booting on top of a v4-era
-/// store applies `v5-workload-controllers`, `v1-upstream-controller-roles`, and
-/// `v1-kubelet-client` exactly once without colliding; subsequent restarts run
-/// W2-7's every-start union reconcile for existing `system:controller:*` roles
-/// without undoing W2-6's controller-manager role migration or re-running any
-/// one-time migration.
+/// Stacked rebase invariant (wave5 V8 + W2-7 V9 + controller-roles): booting
+/// on top of a v4-era store applies V5..V8 (upgrading `system:rk-controller-manager`),
+/// V9 (`v9-private-controller-identities` for private GC/Namespace roles),
+/// `v1-upstream-controller-roles`, and `v1-kubelet-client` exactly once without
+/// colliding; subsequent restarts run W2-7's every-start union reconcile for
+/// upstream `system:controller:*` roles without undoing V8/V9 or recreating
+/// operator-deleted private `system:rk-*` grants.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rb1_cd2_v4_store_applies_both_migrations_exactly_once() {
     let dir = TempDir::new().unwrap();
     let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
 
-    // 1. Rewind to a v4-era store (before W2-6 v5 per-controller workload RBAC,
+    // 1. Rewind to a v4-era store (before wave5 V5..V8, W2-7 V9 private GC/NS,
     //    W2-7 controller-roles, and wave5 kubelet-client migrations).
     let mut cm = get_cr(&remote, ROLE_CONTROLLER_MANAGER).await.unwrap();
-    cm.rules = controller_manager_cluster_role_v4().rules;
+    cm.rules = Some(controller_manager_rules_v4());
     put_cr(&remote, cm).await;
-    for wr in workload_controller_cluster_roles() {
-        delete_rbac(&remote, &wr.metadata.name).await;
+    for name in [
+        ROLE_GARBAGE_COLLECTOR,
+        ROLE_NAMESPACE_CONTROLLER,
+        LEGACY_ROLE_GARBAGE_COLLECTOR,
+        LEGACY_ROLE_NAMESPACE_CONTROLLER,
+    ] {
+        delete_rbac(&remote, name).await;
     }
     h.store()
         .txn(TxnRequest::put(
@@ -1278,29 +1290,29 @@ async fn rb1_cd2_v4_store_applies_both_migrations_exactly_once() {
         .unwrap();
     h.shutdown().await.unwrap();
 
-    // 2. Upgrade boot: all three migrations apply cleanly and record their markers.
+    // 2. Upgrade boot: all migrations apply cleanly and record their markers.
     let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
     let cm_after_upgrade = get_cr(&remote, ROLE_CONTROLLER_MANAGER).await.unwrap();
     assert_eq!(
         cm_after_upgrade.rules,
         controller_manager_cluster_role().rules,
-        "W2-6 v4->v5 migration preserves system:rk-controller-manager at v4"
+        "wave5 v4->v8 migration upgrades system:rk-controller-manager to v8 rules"
     );
     let cm_rv = cm_after_upgrade.metadata.resource_version.clone();
-    let mut workload_rvs = BTreeMap::new();
-    for wr in workload_controller_cluster_roles() {
-        let cr = get_cr(&remote, &wr.metadata.name)
-            .await
-            .unwrap_or_else(|| panic!("W2-6 v4->v5 migration must create {}", wr.metadata.name));
-        assert_eq!(cr.rules, wr.rules, "rules of {}", wr.metadata.name);
-        assert!(
-            get_crb(&remote, &wr.metadata.name).await.is_some(),
-            "W2-6 v4->v5 migration must create binding {}",
-            wr.metadata.name
-        );
-        workload_rvs.insert(wr.metadata.name, cr.metadata.resource_version);
-    }
+    let gc_cr = get_cr(&remote, ROLE_GARBAGE_COLLECTOR)
+        .await
+        .expect("V9 migration must create private system:rk-generic-garbage-collector");
+    assert_eq!(gc_cr.rules, garbage_collector_cluster_role().rules);
+    assert!(get_crb(&remote, ROLE_GARBAGE_COLLECTOR).await.is_some());
+    let gc_rv = gc_cr.metadata.resource_version.clone();
+    let ns_cr = get_cr(&remote, ROLE_NAMESPACE_CONTROLLER)
+        .await
+        .expect("V9 migration must create private system:rk-namespace-controller");
+    assert_eq!(ns_cr.rules, namespace_controller_cluster_role().rules);
+    assert!(get_crb(&remote, ROLE_NAMESPACE_CONTROLLER).await.is_some());
+    let ns_rv = ns_cr.metadata.resource_version.clone();
+
     assert!(get_cr(&remote, ROLE_NODE_CONTROLLER).await.is_some());
     assert!(get_cr(&remote, ROLE_SA_CONTROLLER).await.is_some());
     assert!(
@@ -1333,7 +1345,7 @@ async fn rb1_cd2_v4_store_applies_both_migrations_exactly_once() {
     );
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V5_WORKLOAD_CONTROLLERS.to_vec())
+        Some(MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES.to_vec())
     );
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER).await,
@@ -1346,7 +1358,7 @@ async fn rb1_cd2_v4_store_applies_both_migrations_exactly_once() {
     h.shutdown().await.unwrap();
 
     // 3. Steady restart (no admin edits): resourceVersion of controller-manager
-    //    is untouched (applied exactly once; union reconcile does not touch it).
+    //    and private V9 roles is untouched (applied exactly once).
     let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
     let cm_after_restart = get_cr(&remote, ROLE_CONTROLLER_MANAGER).await.unwrap();
@@ -1354,23 +1366,34 @@ async fn rb1_cd2_v4_store_applies_both_migrations_exactly_once() {
         cm_after_restart.metadata.resource_version, cm_rv,
         "steady restart must not rewrite system:rk-controller-manager"
     );
-    for (name, rv) in &workload_rvs {
-        let cr = get_cr(&remote, name).await.unwrap();
-        assert_eq!(
-            &cr.metadata.resource_version, rv,
-            "steady restart must not rewrite {name}"
-        );
-    }
+    assert_eq!(
+        get_cr(&remote, ROLE_GARBAGE_COLLECTOR)
+            .await
+            .unwrap()
+            .metadata
+            .resource_version,
+        gc_rv,
+        "steady restart must not rewrite system:rk-generic-garbage-collector"
+    );
+    assert_eq!(
+        get_cr(&remote, ROLE_NAMESPACE_CONTROLLER)
+            .await
+            .unwrap()
+            .metadata
+            .resource_version,
+        ns_rv,
+        "steady restart must not rewrite system:rk-namespace-controller"
+    );
 
     // 4. Admin edits + deletions: prove one-time migrations never re-run while
     //    every-start union reconcile still heals existing upstream controller roles
-    //    without undoing W2-6's per-controller or controller-manager roles.
+    //    without undoing V8's controller-manager or V9's private GC/NS roles.
     let mut cm_custom = cm_after_restart;
     cm_custom.rules.as_mut().unwrap().pop();
     let expected_custom_cm_rules = cm_custom.rules.clone();
     put_cr(&remote, cm_custom).await;
 
-    delete_rbac(&remote, ROLE_DAEMONSET_CONTROLLER).await;
+    delete_rbac(&remote, ROLE_GARBAGE_COLLECTOR).await;
     delete_rbac(&remote, "system:controller:daemon-set-controller").await;
     delete_rbac(&remote, ROLE_SA_CONTROLLER).await;
     let _deleted = remote
@@ -1402,8 +1425,8 @@ async fn rb1_cd2_v4_store_applies_both_migrations_exactly_once() {
         "admin edit to system:rk-controller-manager survives every-start reconcile"
     );
     assert!(
-        get_cr(&remote, ROLE_DAEMONSET_CONTROLLER).await.is_none(),
-        "deleted private system:rk-daemon-set-controller is not recreated after v5 migration"
+        get_cr(&remote, ROLE_GARBAGE_COLLECTOR).await.is_none(),
+        "deleted private system:rk-generic-garbage-collector is not recreated after V9 migration"
     );
     assert!(
         get_cr(&remote, "system:controller:daemon-set-controller")
@@ -1437,7 +1460,7 @@ async fn rb1_cd2_v4_store_applies_both_migrations_exactly_once() {
     );
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V5_WORKLOAD_CONTROLLERS.to_vec())
+        Some(MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES.to_vec())
     );
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER).await,
@@ -2866,5 +2889,598 @@ async fn rb1_r7_p1_shipped_audit_log_records_atomic_legacy_pair_deletes() {
             }
         }
     }
+    h.shutdown().await.unwrap();
+}
+
+/// Exercises BOTH the in-process garbage collector (deletes a dependent
+/// ConfigMap after its owner ConfigMap is deleted) AND the in-process
+/// Namespace controller (empties and finalizes a Namespace containing a
+/// ConfigMap) over real mTLS HTTPS, asserting ZERO 403/deny audit records for
+/// `USER_GARBAGE_COLLECTOR` or `USER_NAMESPACE_CONTROLLER`.
+async fn prove_gc_and_namespace_controllers_work(
+    h: &rustkube_server_single::ServerHandle,
+    audit_log_path: &std::path::Path,
+    tag: &str,
+) {
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // 1. Live GC cascade: owner ConfigMap -> dependent ConfigMap.
+    let owner_name = format!("r8-gc-owner-{tag}");
+    let dep_name = format!("r8-gc-dep-{tag}");
+    let owner_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": owner_name, "namespace": "default" },
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        h.local_addr(),
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        creds,
+        &owner_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create owner ConfigMap: {body}");
+    let owner_uid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let dep_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": dep_name,
+            "namespace": "default",
+            "ownerReferences": [{
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "name": owner_name,
+                "uid": owner_uid,
+            }],
+        },
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        h.local_addr(),
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        creds,
+        &dep_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create dependent ConfigMap: {body}");
+
+    let delete_opts = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "DeleteOptions",
+        "propagationPolicy": "Background",
+    })
+    .to_string();
+    let (code, body) = raw_https_method_body(
+        h.local_addr(),
+        "DELETE",
+        &format!("/api/v1/namespaces/default/configmaps/{owner_name}"),
+        &kc.ca_cert_pem,
+        creds,
+        "application/json",
+        &delete_opts,
+    )
+    .await;
+    assert_eq!(code, 200, "delete owner ConfigMap: {body}");
+
+    let dep_path = format!("/api/v1/namespaces/default/configmaps/{dep_name}");
+    wait_until("GC deletes dependent ConfigMap", || async {
+        raw_https_get(h.local_addr(), &dep_path, &kc.ca_cert_pem, creds)
+            .await
+            .0
+            == 404
+    })
+    .await;
+
+    // 2. Live Namespace finalization: Namespace with a ConfigMap inside it.
+    let ns_name = format!("r8-ns-{tag}");
+    let ns_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": { "name": ns_name },
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        h.local_addr(),
+        "/api/v1/namespaces",
+        &kc.ca_cert_pem,
+        creds,
+        &ns_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create namespace {ns_name}: {body}");
+
+    let cm_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "inside", "namespace": ns_name },
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        h.local_addr(),
+        &format!("/api/v1/namespaces/{ns_name}/configmaps"),
+        &kc.ca_cert_pem,
+        creds,
+        &cm_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create ConfigMap in {ns_name}: {body}");
+
+    let ns_path = format!("/api/v1/namespaces/{ns_name}");
+    let (code, body) = raw_https_request(
+        h.local_addr(),
+        "DELETE",
+        &ns_path,
+        &kc.ca_cert_pem,
+        creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "delete namespace {ns_name}: {body}");
+
+    wait_until("Namespace controller finalizes namespace", || async {
+        raw_https_get(h.local_addr(), &ns_path, &kc.ca_cert_pem, creds)
+            .await
+            .0
+            == 404
+    })
+    .await;
+
+    // 3. Zero 403 / deny audit records for either private controller identity.
+    let raw_log = std::fs::read_to_string(audit_log_path).expect("audit log written");
+    let denials: Vec<serde_json::Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| {
+            let user = e["user"]["username"].as_str().unwrap_or("");
+            (user == USER_GARBAGE_COLLECTOR || user == USER_NAMESPACE_CONTROLLER)
+                && (e["statusCode"] == 403 || e["decision"] == "deny")
+        })
+        .collect();
+    assert!(
+        denials.is_empty(),
+        "in-process GC/Namespace controllers must have zero 403/deny records: {denials:?}"
+    );
+}
+
+/// R8 Step 6.1: a v8-marker store with untouched wave5 V6 `User`-bound pairs
+/// (`system:controller:generic-garbage-collector`,
+/// `system:controller:namespace-controller`) migrates cleanly via
+/// `MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES`:
+/// - private `system:rk-*` pairs are created with exact V6 rules (no extra rules);
+/// - untouched legacy V6 pairs are atomically deleted with attributed
+///   `system:rk-bootstrap` delete audit events;
+/// - upstream `system:controller:*` reconcile to exact upstream `ServiceAccount`
+///   bindings (41/41 parity);
+/// - live GC deletes a dependent and the Namespace controller finalizes a
+///   namespace with zero 403s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r8_v8_store_migrates_untouched_v6_pairs_and_controllers_work() {
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    // Rewind to a v8-marker store holding untouched wave5 V6 User-bound pairs.
+    for (legacy_name, legacy_role, legacy_binding, priv_name) in [
+        (
+            LEGACY_ROLE_GARBAGE_COLLECTOR,
+            legacy_v6_garbage_collector_cluster_role(),
+            legacy_v6_garbage_collector_cluster_role_binding(),
+            ROLE_GARBAGE_COLLECTOR,
+        ),
+        (
+            LEGACY_ROLE_NAMESPACE_CONTROLLER,
+            legacy_v6_namespace_controller_cluster_role(),
+            legacy_v6_namespace_controller_cluster_role_binding(),
+            ROLE_NAMESPACE_CONTROLLER,
+        ),
+    ] {
+        delete_rbac(&remote, priv_name).await;
+        delete_rbac(&remote, legacy_name).await;
+        remote
+            .create_typed(&admin(), &CrObj(legacy_role), &CreateOptions::default())
+            .await
+            .unwrap();
+        remote
+            .create_typed(&admin(), &CrbObj(legacy_binding), &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V8_WORKLOAD_CONTROLLERS.to_vec(),
+        ))
+        .await
+        .unwrap();
+    let _ignored = h
+        .store()
+        .txn(TxnRequest::delete(
+            KEY_RBAC_V9_PRESERVED_LEGACY_CONTROLLER_ROLES,
+            None,
+        ))
+        .await;
+    h.shutdown().await.unwrap();
+
+    // Upgrade boot with `--audit-log` and controllers enabled.
+    let audit_log_path = dir.path().join("r8-v9-audit.jsonl");
+    let mut cfg = durable(&dir);
+    cfg.enable_controllers = true;
+    cfg.audit_log_path = Some(audit_log_path.clone());
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES.to_vec())
+    );
+    assert_eq!(
+        get_cr(&remote, ROLE_GARBAGE_COLLECTOR).await.unwrap().rules,
+        garbage_collector_cluster_role().rules
+    );
+    assert_eq!(
+        get_crb(&remote, ROLE_GARBAGE_COLLECTOR)
+            .await
+            .unwrap()
+            .subjects,
+        garbage_collector_cluster_role_binding().subjects
+    );
+    assert_eq!(
+        get_cr(&remote, ROLE_NAMESPACE_CONTROLLER)
+            .await
+            .unwrap()
+            .rules,
+        namespace_controller_cluster_role().rules
+    );
+    assert_eq!(
+        get_crb(&remote, ROLE_NAMESPACE_CONTROLLER)
+            .await
+            .unwrap()
+            .subjects,
+        namespace_controller_cluster_role_binding().subjects
+    );
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("generic-garbage-collector")]
+    );
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_NAMESPACE_CONTROLLER)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("namespace-controller")]
+    );
+
+    // Verify all 4 attributed delete audit events for the atomic V6 deletes.
+    let raw_log = std::fs::read_to_string(&audit_log_path).expect("audit log written");
+    let entries: Vec<serde_json::Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for legacy in [
+        LEGACY_ROLE_GARBAGE_COLLECTOR,
+        LEGACY_ROLE_NAMESPACE_CONTROLLER,
+    ] {
+        for resource in ["clusterroles", "clusterrolebindings"] {
+            let expected_path = format!("/apis/rbac.authorization.k8s.io/v1/{resource}/{legacy}");
+            assert!(
+                entries.iter().any(|e| {
+                    e["user"]["username"] == "system:rk-bootstrap"
+                        && e["verb"] == "delete"
+                        && e["apiGroup"] == "rbac.authorization.k8s.io"
+                        && e["resource"] == resource
+                        && e["name"] == legacy
+                        && e["path"] == expected_path
+                        && e["decision"] == "allow"
+                        && e["statusCode"] == 200
+                }),
+                "missing V9 atomic delete audit record for {resource}/{legacy}"
+            );
+        }
+    }
+
+    // Live GC dependent deletion + live Namespace finalization with zero 403s.
+    Box::pin(prove_gc_and_namespace_controllers_work(
+        &h,
+        &audit_log_path,
+        "v8-untouched",
+    ))
+    .await;
+    h.shutdown().await.unwrap();
+}
+
+/// R8 Step 6.2: a customized wave5 V6 pair is classified as `PreservedCustom`
+/// (untouched across upgrade + steady restarts), while the in-process GC and
+/// Namespace controllers STILL work through their private `system:rk-*`
+/// identities with zero 403s; once the admin deletes both customized legacy
+/// objects, the persisted V9 skip entry expires and Wave 6 recreates upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r8_customized_v6_pair_preserved_and_controllers_work() {
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    // Rewind to V8 with customized V6 GC role (extra rule) and customized V6
+    // Namespace binding (extra subject); private `system:rk-*` absent.
+    for name in [
+        ROLE_GARBAGE_COLLECTOR,
+        ROLE_NAMESPACE_CONTROLLER,
+        LEGACY_ROLE_GARBAGE_COLLECTOR,
+        LEGACY_ROLE_NAMESPACE_CONTROLLER,
+    ] {
+        delete_rbac(&remote, name).await;
+    }
+    let mut custom_gc_role = legacy_v6_garbage_collector_cluster_role();
+    custom_gc_role
+        .rules
+        .as_mut()
+        .unwrap()
+        .push(rule(&["get"], "example.com", &["widgets"], &[]));
+    let expected_gc_rules = custom_gc_role.rules.clone();
+    remote
+        .create_typed(&admin(), &CrObj(custom_gc_role), &CreateOptions::default())
+        .await
+        .unwrap();
+    remote
+        .create_typed(
+            &admin(),
+            &CrbObj(legacy_v6_garbage_collector_cluster_role_binding()),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    remote
+        .create_typed(
+            &admin(),
+            &CrObj(legacy_v6_namespace_controller_cluster_role()),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut custom_ns_binding = legacy_v6_namespace_controller_cluster_role_binding();
+    custom_ns_binding.subjects.push(Subject {
+        kind: "User".to_owned(),
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        name: "custom-ns-operator".to_owned(),
+        namespace: String::new(),
+    });
+    let expected_ns_subjects = custom_ns_binding.subjects.clone();
+    remote
+        .create_typed(
+            &admin(),
+            &CrbObj(custom_ns_binding),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V8_WORKLOAD_CONTROLLERS.to_vec(),
+        ))
+        .await
+        .unwrap();
+    let _ignored = h
+        .store()
+        .txn(TxnRequest::delete(
+            KEY_RBAC_V9_PRESERVED_LEGACY_CONTROLLER_ROLES,
+            None,
+        ))
+        .await;
+    h.shutdown().await.unwrap();
+
+    // Upgrade boot + steady restart: customized V6 pairs stay untouched AND
+    // private `system:rk-*` controllers work with zero 403s.
+    let audit_log_path = dir.path().join("r8-custom-audit.jsonl");
+    for (boot_idx, tag) in [(0, "custom-upgrade"), (1, "custom-restart")] {
+        let mut cfg = durable(&dir);
+        cfg.enable_controllers = true;
+        cfg.audit_log_path = Some(audit_log_path.clone());
+        let h = SingleNodeServer::start(cfg).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+        assert_eq!(
+            stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+            Some(MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES.to_vec())
+        );
+        assert_eq!(
+            get_cr(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+                .await
+                .unwrap()
+                .rules,
+            expected_gc_rules,
+            "boot {boot_idx}: customized V6 GC role preserved untouched"
+        );
+        assert_eq!(
+            get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+                .await
+                .unwrap()
+                .subjects,
+            legacy_v6_garbage_collector_cluster_role_binding().subjects,
+            "boot {boot_idx}: peer V6 GC binding preserved untouched"
+        );
+        assert_eq!(
+            get_crb(&remote, LEGACY_ROLE_NAMESPACE_CONTROLLER)
+                .await
+                .unwrap()
+                .subjects,
+            expected_ns_subjects,
+            "boot {boot_idx}: customized V6 Namespace binding preserved untouched"
+        );
+        assert!(get_cr(&remote, ROLE_GARBAGE_COLLECTOR).await.is_some());
+        assert!(get_crb(&remote, ROLE_GARBAGE_COLLECTOR).await.is_some());
+        assert!(get_cr(&remote, ROLE_NAMESPACE_CONTROLLER).await.is_some());
+        assert!(get_crb(&remote, ROLE_NAMESPACE_CONTROLLER).await.is_some());
+
+        Box::pin(prove_gc_and_namespace_controllers_work(
+            &h,
+            &audit_log_path,
+            tag,
+        ))
+        .await;
+
+        if boot_idx == 1 {
+            // Admin deletes both customized legacy pairs -> next boot expires
+            // V9 preserved skip entries and Wave 6 recreates upstream defaults.
+            delete_rbac(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR).await;
+            delete_rbac(&remote, LEGACY_ROLE_NAMESPACE_CONTROLLER).await;
+        }
+        h.shutdown().await.unwrap();
+    }
+
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_V9_PRESERVED_LEGACY_CONTROLLER_ROLES).await,
+        None,
+        "expired V9 preserved-legacy key must be deleted once both legacy pairs are gone"
+    );
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("generic-garbage-collector")]
+    );
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_NAMESPACE_CONTROLLER)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("namespace-controller")]
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R8 Step 6.3: crash at BOTH V9 migration boundaries (boundary 1: private
+/// `system:rk-*` created before atomic V6 delete; boundary 2: private
+/// `system:rk-*` created and V6 pairs deleted before committing V9 marker)
+/// converges cleanly on restart to V9 + upstream 41/41 bindings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r8_v9_crash_boundaries_converge_on_restart() {
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    // Boundary 1: private `system:rk-*` already created, untouched V6 pairs
+    // still present, marker still at V8 (crash before atomic legacy delete).
+    for (legacy_name, legacy_role, legacy_binding) in [
+        (
+            LEGACY_ROLE_GARBAGE_COLLECTOR,
+            legacy_v6_garbage_collector_cluster_role(),
+            legacy_v6_garbage_collector_cluster_role_binding(),
+        ),
+        (
+            LEGACY_ROLE_NAMESPACE_CONTROLLER,
+            legacy_v6_namespace_controller_cluster_role(),
+            legacy_v6_namespace_controller_cluster_role_binding(),
+        ),
+    ] {
+        delete_rbac(&remote, legacy_name).await;
+        remote
+            .create_typed(&admin(), &CrObj(legacy_role), &CreateOptions::default())
+            .await
+            .unwrap();
+        remote
+            .create_typed(&admin(), &CrbObj(legacy_binding), &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V8_WORKLOAD_CONTROLLERS.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES.to_vec())
+    );
+    assert!(get_cr(&remote, ROLE_GARBAGE_COLLECTOR).await.is_some());
+    assert!(get_cr(&remote, ROLE_NAMESPACE_CONTROLLER).await.is_some());
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("generic-garbage-collector")]
+    );
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_NAMESPACE_CONTROLLER)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("namespace-controller")]
+    );
+
+    // Boundary 2: private `system:rk-*` exist, legacy V6 pairs already
+    // atomically deleted, crash BEFORE committing V9 marker (still V8).
+    delete_rbac(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR).await;
+    delete_rbac(&remote, LEGACY_ROLE_NAMESPACE_CONTROLLER).await;
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V8_WORKLOAD_CONTROLLERS.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let audit_log_path = dir.path().join("r8-crash2-audit.jsonl");
+    let mut cfg = durable(&dir);
+    cfg.enable_controllers = true;
+    cfg.audit_log_path = Some(audit_log_path.clone());
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES.to_vec())
+    );
+    assert!(get_cr(&remote, ROLE_GARBAGE_COLLECTOR).await.is_some());
+    assert!(get_crb(&remote, ROLE_GARBAGE_COLLECTOR).await.is_some());
+    assert!(get_cr(&remote, ROLE_NAMESPACE_CONTROLLER).await.is_some());
+    assert!(get_crb(&remote, ROLE_NAMESPACE_CONTROLLER).await.is_some());
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("generic-garbage-collector")]
+    );
+    assert_eq!(
+        get_crb(&remote, LEGACY_ROLE_NAMESPACE_CONTROLLER)
+            .await
+            .unwrap()
+            .subjects,
+        vec![sa("namespace-controller")]
+    );
+    Box::pin(prove_gc_and_namespace_controllers_work(
+        &h,
+        &audit_log_path,
+        "crash-b2",
+    ))
+    .await;
     h.shutdown().await.unwrap();
 }

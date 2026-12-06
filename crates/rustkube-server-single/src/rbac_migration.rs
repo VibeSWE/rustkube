@@ -53,24 +53,39 @@
 //! * A crash between a row's steps and its marker re-runs that row; every
 //!   step is idempotent.
 
+use std::collections::BTreeSet;
+
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule};
 use rk_client_api::{
     CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
 };
 use rk_raft_store::RaftStore;
+use rk_store_api::Revision;
 
+use crate::audit::AuditingLoopback;
 use crate::authz::{
+    LEGACY_ROLE_GARBAGE_COLLECTOR, LEGACY_ROLE_NAMESPACE_CONTROLLER,
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
     MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
-    MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS, ROLE_CONTROLLER_MANAGER,
-    controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, garbage_collector_cluster_role,
-    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
-    namespace_controller_cluster_role_binding, read_rbac_migration_marker,
+    MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS,
+    MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES, ROLE_CONTROLLER_MANAGER, cas_rbac_migration_marker,
+    cas_rbac_migration_marker_with_v9_preserved,
+    cas_v9_preserved_legacy_controller_roles_with_marker_check, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
+    legacy_v6_garbage_collector_cluster_role, legacy_v6_garbage_collector_cluster_role_binding,
+    legacy_v6_namespace_controller_cluster_role,
+    legacy_v6_namespace_controller_cluster_role_binding, namespace_controller_cluster_role,
+    namespace_controller_cluster_role_binding, read_rbac_migration_marker_with_rev,
+    read_v9_preserved_legacy_controller_roles, read_v9_preserved_legacy_controller_roles_with_rev,
     storage_protection_cluster_role, storage_protection_cluster_role_binding,
-    write_rbac_migration_marker,
 };
-use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj};
+use crate::bootstrap::{
+    ClusterRoleBindingObj, ClusterRoleObj, ExactInstallOutcome, LegacyPairDecision,
+    delete_observed_legacy_pair_atomic, ensure_exact_role_and_binding_pair, get_cluster_role,
+    get_cluster_role_binding, is_exact_shipped_legacy_binding, is_exact_shipped_legacy_role,
+    is_exact_upstream_controller_binding, is_exact_upstream_controller_role,
+};
 use crate::error::{ServerError, err_bootstrap};
 
 /// One step of a [`Row`] (see the module documentation).
@@ -101,6 +116,23 @@ pub enum Step {
         role: &'static str,
         /// Idempotent rule-wise edit.
         edit: fn(&mut Vec<PolicyRule>) -> bool,
+    },
+    /// Migrates a wave5 V6 `User`-bound `system:controller:*` identity to its
+    /// private `system:rk-*` counterpart using exact-match classification,
+    /// `PreservedCustom` persistence (while still ensuring the private pair so
+    /// the in-process controller keeps working), and atomic `BatchTxnRequest`
+    /// deletion with commit-only audit events.
+    MigratePrivateControllerIdentity {
+        /// Legacy `system:controller:*` object name.
+        legacy: &'static str,
+        /// Frozen wave5 V6 `ClusterRole`.
+        legacy_role: fn() -> ClusterRole,
+        /// Frozen wave5 V6 `User`-bound `ClusterRoleBinding`.
+        legacy_binding: fn() -> ClusterRoleBinding,
+        /// Target private `system:rk-*` `ClusterRole`.
+        desired_role: fn() -> ClusterRole,
+        /// Target private `system:rk-*` `ClusterRoleBinding`.
+        desired_binding: fn() -> ClusterRoleBinding,
     },
 }
 
@@ -144,19 +176,19 @@ pub const MIGRATIONS: &[Row] = &[
             to: controller_manager_rules_v5,
         }],
     },
-    // The garbage collector and the Namespace controller act on EVERY
-    // served resource (custom resources included) under their own
-    // identities, with upstream's `system:controller:*` rules.
+    // The garbage collector and the Namespace controller originally acted under
+    // wave5 V6 `User`-bound `system:controller:*` identities (frozen historical
+    // grant; migrated to private `system:rk-*` identities by V9 below).
     Row {
         marker: MIGRATION_V6_CONTROLLER_IDENTITIES,
         steps: &[
             Step::Grant {
-                role: garbage_collector_cluster_role,
-                binding: garbage_collector_cluster_role_binding,
+                role: legacy_v6_garbage_collector_cluster_role,
+                binding: legacy_v6_garbage_collector_cluster_role_binding,
             },
             Step::Grant {
-                role: namespace_controller_cluster_role,
-                binding: namespace_controller_cluster_role_binding,
+                role: legacy_v6_namespace_controller_cluster_role,
+                binding: legacy_v6_namespace_controller_cluster_role_binding,
             },
         ],
     },
@@ -180,6 +212,29 @@ pub const MIGRATIONS: &[Row] = &[
             from: controller_manager_rules_v5,
             to: controller_manager_rules_v8,
         }],
+    },
+    // Move the in-process garbage collector and Namespace controller out of
+    // upstream's `system:controller:*` namespace into private `system:rk-*`
+    // identities so upstream's `ServiceAccount`-bound defaults reconcile at
+    // 41/41 parity while customized V6 pairs stay preserved untouched.
+    Row {
+        marker: MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES,
+        steps: &[
+            Step::MigratePrivateControllerIdentity {
+                legacy: LEGACY_ROLE_GARBAGE_COLLECTOR,
+                legacy_role: legacy_v6_garbage_collector_cluster_role,
+                legacy_binding: legacy_v6_garbage_collector_cluster_role_binding,
+                desired_role: garbage_collector_cluster_role,
+                desired_binding: garbage_collector_cluster_role_binding,
+            },
+            Step::MigratePrivateControllerIdentity {
+                legacy: LEGACY_ROLE_NAMESPACE_CONTROLLER,
+                legacy_role: legacy_v6_namespace_controller_cluster_role,
+                legacy_binding: legacy_v6_namespace_controller_cluster_role_binding,
+                desired_role: namespace_controller_cluster_role,
+                desired_binding: namespace_controller_cluster_role_binding,
+            },
+        ],
     },
 ];
 
@@ -505,28 +560,318 @@ pub fn position(marker: Option<&[u8]>) -> Position {
     }
 }
 
+/// Loads persisted V9 preserved-legacy controller names and expires any entry
+/// whose legacy `ClusterRole` AND `ClusterRoleBinding` are both now absent.
+async fn load_and_expire_v9_preserved_legacy_roles<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    store: &RaftStore,
+    marker_rev: Revision,
+) -> Result<Result<BTreeSet<String>, Option<(Vec<u8>, Revision)>>, ServerError> {
+    let (preserved, preserved_rev) =
+        read_v9_preserved_legacy_controller_roles_with_rev(store).await?;
+    if preserved.is_empty() {
+        return Ok(Ok(preserved));
+    }
+    let mut still_preserved = BTreeSet::new();
+    for name in &preserved {
+        let role_exists = get_cluster_role(client, ctx, name).await?.is_some();
+        let binding_exists = get_cluster_role_binding(client, ctx, name).await?.is_some();
+        if role_exists || binding_exists {
+            still_preserved.insert(name.clone());
+        }
+    }
+    if still_preserved == preserved {
+        return Ok(Ok(still_preserved));
+    }
+    match cas_v9_preserved_legacy_controller_roles_with_marker_check(
+        store,
+        marker_rev,
+        preserved_rev,
+        &still_preserved,
+    )
+    .await?
+    {
+        Ok(()) => Ok(Ok(still_preserved)),
+        Err(current) => Ok(Err(current)),
+    }
+}
+
+/// Migrates one wave5 V6 `User`-bound `system:controller:*` identity to its
+/// private `system:rk-*` counterpart.
+///
+/// Unlike legacy `node-controller`/`serviceaccount-controller`, wave5 V6's
+/// `ClusterRole` rules already match upstream v1.37.3 verbatim — only the
+/// `ClusterRoleBinding` differs (`User` vs upstream `ServiceAccount`).
+/// Therefore:
+/// - **Customised V6 pair** (`role_is_custom || binding_is_custom`): leave BOTH
+///   legacy objects untouched (`PreservedCustom` -> persisted skip set for
+///   Wave 6) AND still install/verify the private `system:rk-*` pair so the
+///   in-process controller continues operating with no 403.
+/// - **Exact untouched V6 pair** (`role_is_exact_v6 && binding_is_exact_v6`):
+///   verify/install the exact private `system:rk-*` pair first, then atomically
+///   delete BOTH legacy objects in one `ExpectRev::Exact` `BatchTxnRequest`
+///   via [`delete_observed_legacy_pair_atomic`] (re-reading and reclassifying
+///   on conflict; emitting attributed `delete` audit events only on commit).
+/// - **Already-upstream pair** (`role_is_exact_v6 && binding_is_exact_upstream`,
+///   e.g. fresh bootstrap where Wave 2/3 created upstream defaults): leave
+///   upstream untouched and verify/install the exact private `system:rk-*` pair.
+/// - **Dangling V6 binding** (`!role_is_exact_v6 && binding_is_exact_v6`):
+///   never bind to a missing source role (`DestinationConflict`).
+/// - **Operator-deleted V6 binding/pair** (`existing_binding.is_none()`, or
+///   post-delete crash recovery before V9 marker commit): leave any existing
+///   private pair intact and do not resurrect an operator-revoked grant.
+struct V6ControllerPair<'a> {
+    legacy: &'a str,
+    legacy_role: &'a ClusterRole,
+    legacy_binding: &'a ClusterRoleBinding,
+    desired_role: &'a ClusterRole,
+    desired_binding: &'a ClusterRoleBinding,
+}
+
+async fn migrate_v6_private_controller_pair<C: RkClient>(
+    client: &C,
+    audit_client: Option<&AuditingLoopback>,
+    ctx: &RequestContext,
+    store: &RaftStore,
+    pair: &V6ControllerPair<'_>,
+) -> Result<LegacyPairDecision, ServerError> {
+    let legacy = pair.legacy;
+    for _ in 0..MAX_RETRIES {
+        let existing_role = get_cluster_role(client, ctx, legacy).await?;
+        let existing_binding = get_cluster_role_binding(client, ctx, legacy).await?;
+
+        let role_is_exact_v6 = existing_role
+            .as_ref()
+            .is_some_and(|r| is_exact_shipped_legacy_role(r, pair.legacy_role));
+        let binding_is_exact_v6 = existing_binding
+            .as_ref()
+            .is_some_and(|b| is_exact_shipped_legacy_binding(b, pair.legacy_binding));
+        let binding_is_exact_upstream = existing_binding
+            .as_ref()
+            .is_some_and(is_exact_upstream_controller_binding);
+
+        let role_is_custom = existing_role
+            .as_ref()
+            .is_some_and(|r| !role_is_exact_v6 && !is_exact_upstream_controller_role(r));
+        let binding_is_custom = existing_binding
+            .as_ref()
+            .is_some_and(|_| !binding_is_exact_v6 && !binding_is_exact_upstream);
+
+        if role_is_custom || binding_is_custom {
+            // Customized V6 pair: preserve both legacy objects untouched AND
+            // ensure the private `system:rk-*` pair so the in-process
+            // controller continues operating with no 403.
+            if ensure_exact_role_and_binding_pair(
+                client,
+                ctx,
+                pair.desired_role,
+                pair.desired_binding,
+            )
+            .await?
+                != ExactInstallOutcome::Verified
+            {
+                return Ok(LegacyPairDecision::DestinationConflict);
+            }
+            return Ok(LegacyPairDecision::PreservedCustom);
+        }
+
+        if role_is_exact_v6 && binding_is_exact_v6 {
+            if ensure_exact_role_and_binding_pair(
+                client,
+                ctx,
+                pair.desired_role,
+                pair.desired_binding,
+            )
+            .await?
+                != ExactInstallOutcome::Verified
+            {
+                return Ok(LegacyPairDecision::DestinationConflict);
+            }
+            if let (Some(role_existing), Some(binding_existing)) =
+                (existing_role.as_ref(), existing_binding.as_ref())
+            {
+                if delete_observed_legacy_pair_atomic(
+                    audit_client,
+                    ctx,
+                    store,
+                    legacy,
+                    &role_existing.metadata,
+                    &binding_existing.metadata,
+                )
+                .await?
+                .is_none()
+                {
+                    continue;
+                }
+            }
+            return Ok(LegacyPairDecision::Migrated);
+        }
+
+        if role_is_exact_v6 && binding_is_exact_upstream {
+            if ensure_exact_role_and_binding_pair(
+                client,
+                ctx,
+                pair.desired_role,
+                pair.desired_binding,
+            )
+            .await?
+                != ExactInstallOutcome::Verified
+            {
+                return Ok(LegacyPairDecision::DestinationConflict);
+            }
+            return Ok(LegacyPairDecision::Migrated);
+        }
+
+        if !role_is_exact_v6 && binding_is_exact_v6 {
+            // Legacy source role missing while legacy V6 User binding remains:
+            // never create a private binding whose effect exceeds the source.
+            return Ok(LegacyPairDecision::DestinationConflict);
+        }
+
+        // Remaining cases: operator deleted the V6 binding/pair before V9 (or
+        // crash recovery right after V9 created the private pair and deleted
+        // the legacy V6 pair). Leave the private pair as-is without resurrecting
+        // an operator-revoked grant.
+        return Ok(LegacyPairDecision::Migrated);
+    }
+    Ok(LegacyPairDecision::DestinationConflict)
+}
+
 /// Applies every row of [`MIGRATIONS`] after the store's marker (see the
-/// module documentation for the guarantees).
+/// module documentation for the guarantees) and returns the set of wave5 V6
+/// legacy controller names that Wave 6 MUST skip (customised V6 pairs preserved
+/// untouched or blocked by a destination conflict).
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure; the failed row's marker is
 /// not recorded.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run<C: RkClient>(
     client: &C,
+    audit_client: Option<&AuditingLoopback>,
     ctx: &RequestContext,
     store: &RaftStore,
-) -> Result<(), ServerError> {
-    let marker = read_rbac_migration_marker(store).await?;
-    let Position::Next(start) = position(marker.as_deref()) else {
-        return Ok(());
-    };
-    for row in MIGRATIONS.iter().skip(start) {
-        for step in row.steps {
-            apply(client, ctx, step).await?;
+) -> Result<BTreeSet<String>, ServerError> {
+    let mut observed = read_rbac_migration_marker_with_rev(store).await?;
+    for _ in 0..MAX_RETRIES {
+        let pos = position(observed.as_ref().map(|(v, _)| v.as_slice()));
+        let Position::Next(start) = pos else {
+            // Unknown newer marker: never touch objects or rewrite the marker;
+            // still honour any persisted V9 preserved-legacy skip names.
+            return read_v9_preserved_legacy_controller_roles(store).await;
+        };
+        if start == MIGRATIONS.len() {
+            let Some((_, marker_rev)) = observed else {
+                return Ok(BTreeSet::new());
+            };
+            match load_and_expire_v9_preserved_legacy_roles(client, ctx, store, marker_rev).await? {
+                Ok(skip) => return Ok(skip),
+                Err(current) => {
+                    observed = current;
+                    continue;
+                }
+            }
         }
-        write_rbac_migration_marker(store, row.marker).await?;
+
+        let mut current_rev = observed.as_ref().map(|(_, rev)| *rev);
+        let mut restart_loop = false;
+        let mut skip_wave6 = BTreeSet::new();
+
+        for row in MIGRATIONS.iter().skip(start) {
+            let mut preserved_custom = BTreeSet::new();
+            let mut had_destination_conflict = false;
+            let mut has_private_migration = false;
+
+            for step in row.steps {
+                match *step {
+                    Step::MigratePrivateControllerIdentity {
+                        legacy,
+                        legacy_role,
+                        legacy_binding,
+                        desired_role,
+                        desired_binding,
+                    } => {
+                        has_private_migration = true;
+                        let lr = legacy_role();
+                        let lb = legacy_binding();
+                        let dr = desired_role();
+                        let db = desired_binding();
+                        let pair = V6ControllerPair {
+                            legacy,
+                            legacy_role: &lr,
+                            legacy_binding: &lb,
+                            desired_role: &dr,
+                            desired_binding: &db,
+                        };
+                        match Box::pin(migrate_v6_private_controller_pair(
+                            client,
+                            audit_client,
+                            ctx,
+                            store,
+                            &pair,
+                        ))
+                        .await?
+                        {
+                            LegacyPairDecision::Migrated => {}
+                            LegacyPairDecision::PreservedCustom => {
+                                skip_wave6.insert(legacy.to_owned());
+                                preserved_custom.insert(legacy.to_owned());
+                            }
+                            LegacyPairDecision::DestinationConflict => {
+                                skip_wave6.insert(legacy.to_owned());
+                                had_destination_conflict = true;
+                            }
+                        }
+                    }
+                    _ => apply(client, ctx, step).await?,
+                }
+            }
+
+            if has_private_migration {
+                if had_destination_conflict {
+                    // Leave the V9 marker uncommitted so the next boot retries
+                    // cleanly once the conflicting destination object is resolved.
+                    return Ok(skip_wave6);
+                }
+                match cas_rbac_migration_marker_with_v9_preserved(
+                    store,
+                    current_rev,
+                    row.marker,
+                    &preserved_custom,
+                )
+                .await?
+                {
+                    Ok(rev) => {
+                        current_rev = Some(rev);
+                    }
+                    Err(current) => {
+                        observed = current;
+                        restart_loop = true;
+                        break;
+                    }
+                }
+            } else {
+                match cas_rbac_migration_marker(store, current_rev, row.marker).await? {
+                    Ok(rev) => {
+                        current_rev = Some(rev);
+                    }
+                    Err(current) => {
+                        observed = current;
+                        restart_loop = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !restart_loop {
+            return Ok(skip_wave6);
+        }
     }
-    Ok(())
+    Err(err_bootstrap(
+        "compare-and-swap RBAC migration marker: too many concurrent conflicts",
+    ))
 }
 
 async fn apply<C: RkClient>(
@@ -566,6 +911,7 @@ async fn apply<C: RkClient>(
             })
             .await?;
         }
+        Step::MigratePrivateControllerIdentity { .. } => {}
     }
     Ok(())
 }
@@ -663,9 +1009,10 @@ mod tests {
                 b"v6-controller-identities",
                 b"v7-storage-protection",
                 b"v8-workload-controllers",
+                MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES,
             ]
         );
-        assert_eq!(latest_marker(), b"v8-workload-controllers");
+        assert_eq!(latest_marker(), MIGRATION_V9_PRIVATE_CONTROLLER_IDENTITIES);
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
         assert_eq!(position(Some(b"v5-controller-manager")), Position::Next(3));
@@ -673,7 +1020,7 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v9-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v99-from-the-future")), Position::Unknown);
         assert_eq!(position(Some(b"")), Position::Unknown);
 
         let mut last: std::collections::BTreeMap<&str, Vec<PolicyRule>> =

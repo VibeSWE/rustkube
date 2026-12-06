@@ -1820,12 +1820,14 @@ async fn run_post_bootstrap_rbac_migrations<C: RkClient>(
     // Wave 5: one-time RBAC migrations for clusters bootstrapped by older
     // servers (before the in-process controller manager existed, before R2
     // narrowed `ClusterRole/system:rk-bootstrap`, before the API server's
-    // kubelet client dropped `O=system:masters`, or before upstream controller
+    // kubelet client dropped `O=system:masters`, before wave5 V6 GC/Namespace
+    // moved to private `system:rk-*` identities, or before upstream controller
     // RBAC + clusterrole-aggregation existed).
-    crate::rbac_migration::run(client, ctx, store).await?;
+    let mut skip_controller_names =
+        crate::rbac_migration::run(client, audit_client, ctx, store).await?;
     migrate_r1_bootstrap_cluster_role(client, ctx, store, needs_full_bootstrap).await?;
     migrate_kubelet_client_rbac(client, ctx, store, needs_full_bootstrap).await?;
-    let skip_controller_names = migrate_controller_roles(client, audit_client, ctx, store).await?;
+    skip_controller_names.extend(migrate_controller_roles(client, audit_client, ctx, store).await?);
 
     // Wave 6: every normal start creates absent upstream controller defaults
     // and union-reconciles existing ones; `UpgradePreMarker` recovery keeps
@@ -1954,7 +1956,7 @@ fn normalized_map(m: &Option<BTreeMap<String, String>>) -> Option<&BTreeMap<Stri
 /// labels, annotations, finalizers, ownerReferences, deletionTimestamp).
 /// Any metadata-only customisation (`autoupdate: "false"`, extra/aggregation
 /// labels, custom annotations, finalizers, etc.) returns `false`.
-fn is_exact_shipped_legacy_role(existing: &ClusterRole, expected: &ClusterRole) -> bool {
+pub(crate) fn is_exact_shipped_legacy_role(existing: &ClusterRole, expected: &ClusterRole) -> bool {
     existing.metadata.name == expected.metadata.name
         && existing.metadata.namespace == expected.metadata.namespace
         && normalized_map(&existing.metadata.labels) == normalized_map(&expected.metadata.labels)
@@ -1972,7 +1974,7 @@ fn is_exact_shipped_legacy_role(existing: &ClusterRole, expected: &ClusterRole) 
 /// non-server-assigned field (name, namespace, subjects, roleRef, labels,
 /// annotations, finalizers, ownerReferences, deletionTimestamp). Any
 /// metadata-only or subject/roleRef customisation returns `false`.
-fn is_exact_shipped_legacy_binding(
+pub(crate) fn is_exact_shipped_legacy_binding(
     existing: &ClusterRoleBinding,
     expected: &ClusterRoleBinding,
 ) -> bool {
@@ -1990,7 +1992,7 @@ fn is_exact_shipped_legacy_binding(
 
 /// True iff `existing` is already the upstream bootstrap `ClusterRole` for its
 /// name (e.g. installed by Wave 6 before a crash or by an operator).
-fn is_exact_upstream_controller_role(existing: &ClusterRole) -> bool {
+pub(crate) fn is_exact_upstream_controller_role(existing: &ClusterRole) -> bool {
     rbac_bootstrap::controller_roles()
         .iter()
         .find(|cr| cr.metadata.name == existing.metadata.name)
@@ -1999,7 +2001,7 @@ fn is_exact_upstream_controller_role(existing: &ClusterRole) -> bool {
 
 /// True iff `existing` is already the upstream bootstrap `ClusterRoleBinding`
 /// for its name (bound to `ServiceAccount kube-system/<controller>`).
-fn is_exact_upstream_controller_binding(existing: &ClusterRoleBinding) -> bool {
+pub(crate) fn is_exact_upstream_controller_binding(existing: &ClusterRoleBinding) -> bool {
     rbac_bootstrap::controller_role_bindings()
         .iter()
         .find(|crb| crb.metadata.name == existing.metadata.name)
@@ -2030,7 +2032,7 @@ fn classify_controller_roles_marker(raw: Option<&[u8]>) -> ControllerRolesMigrat
 /// Outcome of verifying/installing one or a pair of destination RBAC objects
 /// with exact expected content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExactInstallOutcome {
+pub(crate) enum ExactInstallOutcome {
     /// Destination object(s) exist with EXACTLY the expected content.
     Verified,
     /// A pre-existing destination object differs from expected (or disappeared
@@ -2041,7 +2043,7 @@ enum ExactInstallOutcome {
 
 /// Migration decision for one legacy `system:controller:*` pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LegacyPairDecision {
+pub(crate) enum LegacyPairDecision {
     /// Untouched legacy objects (if any) migrated cleanly to `system:rk-*`
     /// and deleted; Wave 6 may reconcile the upstream default at this name.
     Migrated,
@@ -2056,7 +2058,7 @@ enum LegacyPairDecision {
     DestinationConflict,
 }
 
-async fn get_cluster_role<C: RkClient>(
+pub(crate) async fn get_cluster_role<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     name: &str,
@@ -2071,7 +2073,7 @@ async fn get_cluster_role<C: RkClient>(
     }
 }
 
-async fn get_cluster_role_binding<C: RkClient>(
+pub(crate) async fn get_cluster_role_binding<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     name: &str,
@@ -2229,7 +2231,7 @@ async fn ensure_exact_cluster_role_binding<C: RkClient>(
 /// namespace) other than the exact `desired_binding` already references it,
 /// and never creates the role if a conflicting binding at `desired_binding`'s
 /// name already exists.
-async fn ensure_exact_role_and_binding_pair<C: RkClient>(
+pub(crate) async fn ensure_exact_role_and_binding_pair<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     desired_role: &ClusterRole,
@@ -2464,7 +2466,7 @@ fn parse_observed_rev(meta: &ObjectMeta, kind: &str, name: &str) -> Result<Revis
 ///
 /// Returns `Ok(Some(commit_rev))` on commit, or `Ok(None)` on precondition
 /// conflict so the caller re-reads and reclassifies the pair.
-async fn delete_observed_legacy_pair_atomic(
+pub(crate) async fn delete_observed_legacy_pair_atomic(
     audit_client: Option<&AuditingLoopback>,
     ctx: &RequestContext,
     store: &RaftStore,

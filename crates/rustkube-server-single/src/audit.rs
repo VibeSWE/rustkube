@@ -815,6 +815,7 @@ impl AuditingLoopback {
             path: path.to_owned(),
             decision: AuditDecision::Allow,
             reason: String::new(),
+            access_review: None,
         };
         for (target, path, captured) in [
             (&role_target, &role_path, role_captured),
