@@ -39,15 +39,23 @@ Modes:
   debugger runs in the host PID / network / IPC namespaces with the host
   root at `/host`, and `kubectl debug -it --target` attaches over a real
   PTY: a fresh nonce typed after attach is echoed back by the debugger
-  (impossible through kubectl's log fallback), together with the target's
-  processes. Only this mode can report `PASS`, and only when all three
+  (impossible through kubectl's log fallback) together with the live
+  `interactive` container's own `/proc/self/ns/pid` — which must be the
+  target container's PID namespace (read from the host's `/proc`), not the
+  host's — and the target's slot-unique marker process. Only this mode can report `PASS`, and only when all three
   required kubectl slots (1.36, 1.37, 1.38) ran; fewer slots report
   `PARTIAL-PASS` (`counts_for_gate: false`).
 
-Teardown is verified: an early / non-zero / forced server exit, a cgroup or
-runtime-dir cleanup error, a mount surviving beneath the run directory, or
-a run directory that still exists after removal is a failure (`FAIL`).
-SIGTERM / SIGINT to the harness run the same verified teardown.
+Teardown is verified: an early / non-zero / forced server exit, a process
+left in the server's group, a managed-runtime process (its anchor leads its
+OWN process group) outliving the server, a cgroup or runtime-dir cleanup
+error, a mount surviving beneath the run directory, a run directory whose
+entry no longer names the pinned `(st_dev, st_ino)` (never removed then),
+or one that still exists after removal is a failure (`FAIL`). Survivors are
+terminated and reaped; the runtime dir is never removed while one lives.
+SIGTERM / SIGINT to the harness run the same verified teardown; they are
+deferred across child creation + registration and across the teardown, so
+no child is ever orphaned.
 
 Runtime verdicts never rely on Python `assert` (safe under
 `PYTHONOPTIMIZE=1` / `-OO`). The JSON report goes to stdout (and
@@ -57,6 +65,7 @@ Runtime verdicts never rely on Python `assert` (safe under
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import importlib.util
 import json
@@ -66,14 +75,14 @@ import pty
 import re
 import secrets
 import select
-import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
@@ -105,23 +114,30 @@ TARGET_CONTAINER = "app"
 # every program runs under its real applet name (BusyBox dispatches applets
 # by argv[0], so `exec -a <marker> sleep` exits 127 "applet not found").
 # `sleep` is not the script's last command, so `sh` never execs it away.
-TARGET_MARKER = "rk-kdebug-target"
+# The marker is unique per slot namespace AND per run (see [`target_marker`],
+# Astra R2 #8): the target pods of earlier slots keep running, so a fixed
+# marker would also be visible from a debugger in the wrong slot's pod.
+TARGET_MARKER_PREFIX = "rk-kdebug-target"
 TARGET_SLEEP_S = 100000
 # `kubectl debug -it --target`: the debugger reports whether its stdin is a
-# TTY, then echoes every line it reads (after listing processes) until the
-# quit token. The echo of a fresh nonce sent over the PTY after attach can
-# only come from a live interactive attach, never from kubectl's
-# log-streaming fallback.
+# TTY and its OWN PID namespace (`readlink /proc/self/ns/pid`), then echoes
+# every line it reads (after listing processes) — bound to that TTY flag
+# and namespace — until the quit token. The echo of a fresh nonce sent over
+# the PTY after attach can only come from a live interactive attach, never
+# from kubectl's log-streaming fallback; the namespace it carries is the
+# live `interactive` container's, compared against the target container's.
 ATTACH_PREFIX = "ATTACH_ECHO:"
 ATTACH_QUIT = "rk-kdebug-quit"
 ATTACH_SCRIPT = (
     "if [ -t 0 ]; then t=tty; else t=notty; fi; "
+    "n=$(readlink /proc/self/ns/pid); "
     "while IFS= read -r tok; do "
     f'case "$tok" in *{ATTACH_QUIT}*) exit 0;; esac; '
     "ps -o pid,args; "
-    f'printf "{ATTACH_PREFIX}%s:%s\\n" "$tok" "$t"; '
+    f'printf "{ATTACH_PREFIX}%s:%s:%s\\n" "$tok" "$t" "$n"; '
     "done"
 )
+PIDNS_RE = re.compile(r"pid:\[\d+\]")
 ATTACH_FALLBACK_TEXT = "falling back to streaming logs"
 EPHEMERAL_VERBS = ["get", "patch", "update"]
 CONTAINER_ID_PREFIX = "rustkube://"
@@ -155,18 +171,45 @@ class HarnessInterrupted(BaseException):
         self.signum = signum
 
 
+HARNESS_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+class SignalState:
+    """Shared by the handler of [`install_signal_handlers`] and every
+    [`Deferred`] critical section (Astra R2 #7)."""
+
+    def __init__(self) -> None:
+        self.depth = 0  # open `Deferred` sections
+        self.interrupted: int | None = None  # the first SIGTERM / SIGINT
+        self.pending: int | None = None  # deferred, not yet raised
+
+
+SIG_STATE = SignalState()
+
+
 def install_signal_handlers() -> Callable[[], None]:
-    """Turn SIGTERM / SIGINT into [`HarnessInterrupted`]; later signals are
-    ignored so they cannot cut the teardown short. Returns a restorer."""
-    sigs = (signal.SIGTERM, signal.SIGINT)
-    previous = {s: signal.getsignal(s) for s in sigs}
+    """The FIRST SIGTERM / SIGINT becomes [`HarnessInterrupted`]: raised at
+    once, or — inside a [`Deferred`] section (child creation + registration,
+    teardown and reaping) — recorded and raised only when the outermost
+    section ends, so a signal can never fall between `Popen` and the
+    registration of the child it created. Later signals are only noted:
+    they never cut the teardown short. Dispositions stay a Python handler
+    (never `SIG_IGN`, which children would inherit across `exec`). Returns
+    a restorer."""
+    global SIG_STATE
+    previous = {s: signal.getsignal(s) for s in HARNESS_SIGNALS}
+    state = SIG_STATE = SignalState()
 
     def handler(signum: int, _frame: Any) -> None:
-        for s in sigs:
-            signal.signal(s, signal.SIG_IGN)
+        if state.interrupted is not None:
+            return  # already interrupted: the verified teardown runs
+        state.interrupted = signum
+        if state.depth > 0:
+            state.pending = signum
+            return
         raise HarnessInterrupted(signum)
 
-    for s in sigs:
+    for s in HARNESS_SIGNALS:
         signal.signal(s, handler)
 
     def restore() -> None:
@@ -174,6 +217,57 @@ def install_signal_handlers() -> Callable[[], None]:
             signal.signal(s, h)
 
     return restore
+
+
+class Deferred:
+    """Critical section: a SIGTERM / SIGINT arriving inside is held. With
+    `raise_pending` the outermost section raises it as
+    [`HarnessInterrupted`] on exit (after the body registered whatever it
+    created); without, it stays in [`SIG_STATE`] for the caller."""
+
+    def __init__(self, raise_pending: bool = True) -> None:
+        self.raise_pending = raise_pending
+        self.state = SIG_STATE
+
+    def __enter__(self) -> Deferred:
+        self.state = SIG_STATE
+        self.state.depth += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        st = self.state
+        st.depth -= 1
+        if st.depth == 0 and self.raise_pending and st.pending is not None:
+            signum, st.pending = st.pending, None
+            raise HarnessInterrupted(signum) from exc
+        return False
+
+
+def shielded(fn: Callable[[], Any]) -> Any:
+    """Runs `fn` (the teardown) to completion inside a [`Deferred`] section
+    that never raises. A first signal landing before the section is open
+    (the only point where it can still raise) is caught and `fn` is simply
+    started again — nothing ran yet. The interruption stays recorded in
+    [`SIG_STATE`]."""
+    while True:
+        try:
+            with Deferred(raise_pending=False):
+                return fn()
+        except HarnessInterrupted:
+            continue
+
+
+def set_child_subreaper() -> bool:
+    """`PR_SET_CHILD_SUBREAPER`: processes orphaned below the harness (the
+    managed runtime after a forced server kill) re-parent to it, so their
+    exits are observed and reaped here. Best effort (`False` if refused)."""
+    try:
+        import ctypes  # noqa: PLC0415
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        return int(libc.prctl(36, 1, 0, 0, 0)) == 0  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        return False
 
 
 def check(condition: bool, message: str) -> None:
@@ -399,9 +493,20 @@ def counts_for_gate(v: str) -> bool:
     return v == VERDICT_PASS
 
 
-def target_command(seconds: int = TARGET_SLEEP_S) -> list[str]:
-    """The target container's command (see [`TARGET_MARKER`])."""
-    return ["sh", "-c", f"sleep {int(seconds)}; exit 0", TARGET_MARKER]
+def target_marker(ns: str, run_nonce: str) -> str:
+    """The target process marker of slot namespace `ns` in this run: unique
+    per slot (earlier slots' target pods keep running) and per run."""
+    check(re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", ns) is not None, f"bad namespace {ns!r}")
+    check(re.fullmatch(r"[0-9a-f]{8,}", run_nonce) is not None, f"bad run nonce {run_nonce!r}")
+    return f"{TARGET_MARKER_PREFIX}-{ns}-{run_nonce}"
+
+
+def target_command(marker: str, seconds: int = TARGET_SLEEP_S) -> list[str]:
+    """The target container's command: `marker` is `$0` of the long-lived
+    BusyBox `sh` (see [`TARGET_MARKER_PREFIX`])."""
+    check(marker.startswith(TARGET_MARKER_PREFIX + "-") and re.fullmatch(r"[-0-9a-z]+", marker) is not None,
+          f"bad target marker {marker!r}")  # fmt: skip
+    return ["sh", "-c", f"sleep {int(seconds)}; exit 0", marker]
 
 
 def attach_debug_args(ns: str, container: str) -> list[str]:
@@ -413,22 +518,49 @@ def attach_debug_args(ns: str, container: str) -> list[str]:
     ]  # fmt: skip
 
 
-def attach_problems(output: str, nonce: str) -> list[str]:
+def attach_echoes(output: str, nonce: str) -> list[tuple[str, str]]:
+    """`(tty|notty, pid-namespace link)` of every [`ATTACH_SCRIPT`] echo of
+    `nonce` in a PTY transcript."""
+    rx = re.compile(re.escape(f"{ATTACH_PREFIX}{nonce}:") + r"(tty|notty)\b(?::([^\s:]*(?::\[\d+\])?))?")
+    return [(m.group(1), m.group(2) or "") for m in rx.finditer(output)]
+
+
+def attach_problems(output: str, nonce: str, marker: str, target_pidns: str, host_pidns: str) -> list[str]:
     """The PTY transcript of an interactive attach must carry the debugger's
-    echo of `nonce` from a TTY stdin and the target's processes (shared
-    PID namespace); kubectl's log fallback (static output, no stdin) fails."""
+    echo of `nonce` from a TTY stdin, reporting the live `interactive`
+    container's own PID namespace, which must be exactly the target
+    container's (`target_pidns`, read from the host's `/proc`) and NOT the
+    host's (`host_pidns`); and the target's unique `marker` process must be
+    visible. kubectl's log fallback (static output, no stdin) fails."""
     out = []
     if not re.fullmatch(r"[0-9a-f]{16,}", nonce):
         out.append(f"attach nonce {nonce!r} is not a fresh random token")
-    if f"{ATTACH_PREFIX}{nonce}:tty" not in output:
-        if f"{ATTACH_PREFIX}{nonce}:notty" in output:
+    echoes = attach_echoes(output, nonce)
+    tty = [ns for t, ns in echoes if t == "tty"]
+    if not tty:
+        if echoes:
             out.append("the debugger's stdin was not a TTY (kubectl debug -t did not allocate one)")
         else:
             out.append(f"the debugger never echoed the nonce sent over the PTY (no {ATTACH_PREFIX}{nonce}:tty)")
+    if not PIDNS_RE.fullmatch(target_pidns or ""):
+        out.append(f"target container PID namespace {target_pidns!r} unknown")
+    if not PIDNS_RE.fullmatch(host_pidns or ""):
+        out.append(f"host PID namespace {host_pidns!r} unknown")
+    elif target_pidns == host_pidns:
+        out.append(f"the target container runs in the host PID namespace {host_pidns}")
+    for got in sorted(set(tty)):
+        if not PIDNS_RE.fullmatch(got):
+            out.append(f"the interactive debugger did not report its PID namespace (got {got!r})")
+        elif got == host_pidns:
+            out.append(f"the interactive debugger runs in the host PID namespace {got}")
+        elif got != target_pidns:
+            out.append(f"the interactive debugger's PID namespace {got} is not the target container's {target_pidns}")
     if ATTACH_FALLBACK_TEXT in output:
         out.append("kubectl fell back to streaming logs instead of attaching")
-    if TARGET_MARKER not in output:
-        out.append(f"target process {TARGET_MARKER} not visible from the attached debugger")
+    if not marker.startswith(TARGET_MARKER_PREFIX + "-"):
+        out.append(f"target marker {marker!r} is not a per-slot marker")
+    elif marker not in output:
+        out.append(f"target process {marker} not visible from the attached debugger")
     return out
 
 
@@ -456,30 +588,209 @@ def read_self_mounts() -> str:
     return pathlib.Path("/proc/self/mounts").read_text(encoding="utf-8", errors="replace")
 
 
+DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def parent_trust_problems(mode: int, uid: int, euid: int) -> list[str]:
+    """A parent the run may create its private directory in: a directory
+    owned by us or root, not group/other-writable unless sticky (`/tmp`) —
+    nobody else can then rename, replace or remove our entry in it."""
+    out = []
+    if not stat.S_ISDIR(mode):
+        out.append("not a directory")
+    if uid not in (euid, 0):
+        out.append(f"owned by uid {uid} (neither us nor root)")
+    if mode & (stat.S_IWGRP | stat.S_IWOTH) and not mode & stat.S_ISVTX:
+        out.append(f"group/other-writable without the sticky bit (mode {stat.S_IMODE(mode):o})")
+    return out
+
+
+class PinnedDir:
+    """A private (`0700`) directory created by this run and pinned at
+    creation (Astra R2 #5): the trusted parent is opened `O_DIRECTORY`, the
+    entry is created with `mkdirat` (never reused) and re-opened
+    `O_DIRECTORY | O_NOFOLLOW` through the parent fd, and its
+    `(st_dev, st_ino)` is recorded. Both fds stay open for the run.
+
+    Cleanup ([`remove_dir_verified`]) re-checks the entry WITHOUT following
+    symlinks against the pinned identity (and that the pathname every other
+    party uses still names it) and refuses when it was swapped; removal then
+    goes only through the pinned fds (`unlinkat` / `rmdirat`, never
+    descending a symlink or a different filesystem), so a swapped entry can
+    never redirect it outside the run."""
+
+    def __init__(self, parent: str, parent_fd: int, name: str, fd: int) -> None:
+        self.parent, self.parent_fd, self.name, self.fd = parent, parent_fd, name, fd
+        pst, st = os.fstat(parent_fd), os.fstat(fd)
+        self.parent_id = (pst.st_dev, pst.st_ino)
+        self.dev, self.ino = st.st_dev, st.st_ino
+        self.removed = False
+
+    @property
+    def path(self) -> str:
+        return os.path.join(self.parent, self.name)
+
+    def __fspath__(self) -> str:
+        return self.path
+
+    def __repr__(self) -> str:
+        return f"PinnedDir({self.path!r}, dev={self.dev}, ino={self.ino})"
+
+    @classmethod
+    def create(cls, parent: str | os.PathLike[str], prefix: str) -> PinnedDir:
+        real = os.path.realpath(parent)
+        pfd = os.open(real, DIR_OPEN_FLAGS)
+        try:
+            pst = os.fstat(pfd)
+            problems = parent_trust_problems(pst.st_mode, pst.st_uid, os.geteuid())
+            check(not problems, f"untrusted parent {real} for the run directory: {'; '.join(problems)}")
+            for _ in range(64):
+                name = prefix + secrets.token_hex(6)
+                try:
+                    os.mkdir(name, 0o700, dir_fd=pfd)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise VerificationError(f"cannot create a fresh {prefix}* directory in {real}")
+            fd = os.open(name, DIR_OPEN_FLAGS, dir_fd=pfd)
+            try:
+                os.fchmod(fd, 0o700)
+                st = os.fstat(fd)
+                check(st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700, f"{real}/{name} is not ours / 0700")
+                return cls(real, pfd, name, fd)
+            except BaseException:
+                os.close(fd)
+                raise
+        except BaseException:
+            os.close(pfd)
+            raise
+
+    def identity_problems(self) -> list[str]:
+        """`[]` while the directory entry (looked up through the pinned parent
+        fd, no symlink follow) and the canonical pathname both still name the
+        pinned `(st_dev, st_ino)`."""
+        want = (self.dev, self.ino)
+        try:
+            st = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return [f"{self.path}: the directory entry is gone (pinned {want})"]
+        if stat.S_ISLNK(st.st_mode):
+            return [f"{self.path} was replaced by a symlink (to {os.readlink(self.name, dir_fd=self.parent_fd)!r})"]
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != want:
+            return [f"{self.path} was replaced: entry is {(st.st_dev, st.st_ino)}, pinned {want}"]
+        out = []
+        try:
+            pst = os.stat(self.parent)
+            if (pst.st_dev, pst.st_ino) != self.parent_id:
+                out.append(f"{self.parent} no longer names the pinned parent directory")
+            lst = os.lstat(self.path)
+            if (lst.st_dev, lst.st_ino) != want or os.path.realpath(self.path) != self.path:
+                out.append(f"the pathname {self.path} no longer names the pinned directory")
+        except OSError as e:
+            out.append(f"cannot re-check {self.path}: {e}")
+        return out
+
+    def entry_exists(self) -> bool:
+        try:
+            os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def remove_tree(self) -> None:
+        """Empties the pinned directory through its fd, then removes the
+        entry (re-verified first) from the pinned parent."""
+        remove_contents_at(self.fd, self.dev)
+        problems = self.identity_problems()
+        if problems:
+            raise OSError(errno.ESTALE, "; ".join(problems))
+        os.rmdir(self.name, dir_fd=self.parent_fd)
+
+    def close(self) -> None:
+        for fd in (self.fd, self.parent_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fd = self.parent_fd = -1
+
+
+def remove_contents_at(dfd: int, dev: int) -> None:
+    """Removes everything inside the directory `dfd` with `*at` calls only:
+    a symlink is unlinked (never followed), a subdirectory is opened
+    `O_NOFOLLOW` and must be the entry just seen and on the same filesystem
+    `dev` (a mount point is never descended). Lists through a FRESH
+    `openat(dfd, ".")` each pass (a long-lived directory fd can serve a
+    stale first `getdents`, e.g. on btrfs) until a pass finds nothing."""
+    for _ in range(64):
+        lfd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dfd)
+        try:
+            with os.scandir(lfd) as it:
+                names = [e.name for e in it]
+        finally:
+            os.close(lfd)
+        if not names:
+            return
+        remove_entries_at(dfd, dev, names)
+
+
+def remove_entries_at(dfd: int, dev: int, names: list[str]) -> None:
+    for name in names:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(name, dir_fd=dfd)
+            continue
+        if st.st_dev != dev:
+            raise OSError(errno.EXDEV, f"{name!r} is on another filesystem (a mount point); not descending")
+        cfd = os.open(name, DIR_OPEN_FLAGS, dir_fd=dfd)
+        try:
+            cst = os.fstat(cfd)
+            if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(errno.ESTALE, f"{name!r} changed while being removed")
+            remove_contents_at(cfd, dev)
+        finally:
+            os.close(cfd)
+        os.rmdir(name, dir_fd=dfd)
+
+
 def remove_dir_verified(
-    path: pathlib.Path | str,
+    d: PinnedDir,
     what: str,
     read_mounts: Callable[[], str] = read_self_mounts,
-    rmtree: Callable[[str], None] = shutil.rmtree,
+    remove_tree: Callable[[], None] | None = None,
+    guard: Callable[[], list[str]] | None = None,
 ) -> list[str]:
-    """Removes `path` (resolved with `realpath` first) unless a mount
-    survives beneath it; `[]` only when the directory is really gone."""
-    real = os.path.realpath(path)
-    if not os.path.lexists(real):
+    """Removes the pinned directory `d`. Refused (nothing is touched) when
+    its entry no longer names the pinned `(st_dev, st_ino)` (e.g. swapped
+    for a symlink to an unrelated directory), when `guard` reports problems
+    (e.g. managed-runtime processes still alive), or when a mount survives
+    beneath it. `[]` only when the directory is really gone."""
+    if d.removed:
         return []
+    problems = d.identity_problems()
+    if problems:
+        return [f"{what}: {p}; refusing to remove anything" for p in problems]
+    if guard is not None:
+        blocked = guard()
+        if blocked:
+            return [f"{what}: {b}; refusing to remove {d.path}" for b in blocked]
     try:
-        left = mounts_under(real, read_mounts())
+        left = mounts_under(d.path, read_mounts())
     except OSError as e:
-        return [f"{what}: cannot read /proc/self/mounts ({e}); refusing to remove {real}"]
+        return [f"{what}: cannot read /proc/self/mounts ({e}); refusing to remove {d.path}"]
     if left:
-        return [f"{what}: mounts survive beneath {real}: {left}; refusing to remove it"]
+        return [f"{what}: mounts survive beneath {d.path}: {left}; refusing to remove it"]
     failures = []
     try:
-        rmtree(real)
+        (remove_tree or d.remove_tree)()
     except OSError as e:
-        failures.append(f"{what}: removing {real} failed: {e}")
-    if os.path.lexists(real) or os.path.exists(path):
-        failures.append(f"{what}: {real} still exists after removal")
+        failures.append(f"{what}: removing {d.path} failed: {e}")
+    if d.entry_exists():
+        failures.append(f"{what}: {d.path} still exists after removal")
+    else:
+        d.removed = True
+        d.close()
     return failures
 
 
@@ -538,6 +849,337 @@ def wait_until(desc: str, timeout: float, interval: float, fn: Callable[[], Any]
         time.sleep(interval)
 
 
+class ProcStat(NamedTuple):
+    """The `/proc/<pid>/stat` fields the harness pins processes by."""
+
+    pid: int
+    state: str
+    ppid: int
+    pgid: int
+    starttime: int  # clock ticks since boot: (pid, starttime) never repeats
+
+
+def parse_proc_stat(pid: int, text: str) -> ProcStat | None:
+    """`/proc/<pid>/stat` (`comm` may contain spaces / parens: split after
+    the LAST `)`)."""
+    rest = text[text.rfind(")") + 1:].split()
+    if len(rest) < 20:
+        return None
+    try:
+        return ProcStat(pid, rest[0], int(rest[1]), int(rest[2]), int(rest[19]))
+    except ValueError:
+        return None
+
+
+def read_proc_stat(pid: int, proc_root: str = "/proc") -> ProcStat | None:
+    try:
+        text = pathlib.Path(proc_root, str(pid), "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return parse_proc_stat(pid, text)
+
+
+def proc_alive(st: ProcStat | None) -> bool:
+    """Running or stopped, not a zombie (`Z`) / dead (`X`) entry."""
+    return st is not None and st.state not in ("Z", "X", "x")
+
+
+def proc_cmdline(pid: int, proc_root: str = "/proc") -> list[str]:
+    try:
+        raw = pathlib.Path(proc_root, str(pid), "cmdline").read_bytes()
+    except OSError:
+        return []
+    return [a.decode("utf-8", errors="replace") for a in raw.split(b"\0") if a]
+
+
+def proc_cgroup(pid: int, proc_root: str = "/proc") -> str:
+    """The cgroup v2 path (`0::<path>`) of `pid`, `""` if unknown."""
+    try:
+        text = pathlib.Path(proc_root, str(pid), "cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:].strip()
+    return ""
+
+
+def all_pids(proc_root: str = "/proc") -> list[int]:
+    try:
+        return [int(n) for n in os.listdir(proc_root) if n.isdigit()]
+    except OSError:
+        return []
+
+
+def try_reap(pid: int) -> None:
+    """Reaps `pid` if it is OUR exited child (e.g. re-parented to the
+    harness as [`set_child_subreaper`]); a no-op otherwise."""
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
+class Pinned:
+    """A process pinned by `(pid, starttime)` plus a `pidfd` (signals go
+    through the pidfd: a recycled pid is never hit)."""
+
+    def __init__(self, st: ProcStat, pidfd: int | None, argv: list[str]) -> None:
+        self.st, self.pidfd, self.argv = st, pidfd, argv
+
+    @classmethod
+    def open(cls, pid: int, proc_root: str = "/proc") -> Pinned | None:
+        st = read_proc_stat(pid, proc_root)
+        if not proc_alive(st):
+            return None
+        pidfd = None
+        if proc_root == "/proc" and hasattr(os, "pidfd_open"):
+            try:
+                pidfd = os.pidfd_open(pid)
+            except OSError:
+                return None  # exited meanwhile
+            again = read_proc_stat(pid, proc_root)
+            if again is None or again.starttime != st.starttime:  # type: ignore[union-attr]
+                os.close(pidfd)
+                return None
+        return cls(st, pidfd, proc_cmdline(pid, proc_root))  # type: ignore[arg-type]
+
+    def current(self, proc_root: str = "/proc") -> ProcStat | None:
+        st = read_proc_stat(self.st.pid, proc_root)
+        return st if st is not None and st.starttime == self.st.starttime else None
+
+    def alive(self, proc_root: str = "/proc") -> bool:
+        return proc_alive(self.current(proc_root))
+
+    def signal(self, sig: int) -> None:
+        try:
+            if self.pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                signal.pidfd_send_signal(self.pidfd, sig)
+            elif self.alive():
+                os.kill(self.st.pid, sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+    def close(self) -> None:
+        if self.pidfd is not None:
+            try:
+                os.close(self.pidfd)
+            except OSError:
+                pass
+            self.pidfd = None
+
+    def describe(self) -> str:
+        return f"pid {self.st.pid} (pgid {self.st.pgid}) {' '.join(self.argv)[:160]!r}"
+
+
+def runtime_member_matches(argv: list[str], cgroup: str, rt_dir: str, cgroup_rel: str | None) -> bool:
+    """Whether a process belongs to this run's managed runtime: its argv
+    carries `--run-dir <rt_dir>` (`rustkube-anchor -- rustkube-rt --run-dir
+    ...` and every rt generation; `rt_dir` is the run's private, freshly
+    created runtime dir), or its cgroup is the run's `--rt-cgroup-parent`
+    (`cgroup_rel`, relative to the cgroup2 root) or beneath it."""
+    if any(a == "--run-dir" and b == rt_dir for a, b in zip(argv, argv[1:])):
+        return True
+    if cgroup_rel:
+        rel = cgroup_rel.rstrip("/")
+        return cgroup == rel or cgroup.startswith(rel + "/")
+    return False
+
+
+class ManagedRuntimeWatch:
+    """The managed runtime of `--spawn-runtime` lives OUTSIDE the server's
+    process group: `rustkube-anchor` is spawned as the leader of its own
+    group (`process_group(0)` in `crates/rustkube-server-single/src/
+    managed_rt.rs`), inherited by every `rustkube-rt` generation, and the
+    containers live in the run's cgroup. Killing the server's group (a
+    forced stop) therefore never reaches it (Astra R2 #6).
+
+    The watch pins every member — a process [`runtime_member_matches`], or
+    in the process group of a pinned member — by `(pid, starttime)` and a
+    pidfd, before the server is stopped and again after; whatever outlives
+    the server is terminated (`SIGTERM` to every member and group, then
+    `SIGKILL` + `cgroup.kill`), observed to exit, and reaped when it was
+    re-parented to the harness. [`ManagedRuntimeWatch.alive_problems`] guards
+    the runtime dir's removal."""
+
+    def __init__(
+        self,
+        matches: Callable[[list[str], str], bool],
+        cgroups: list[pathlib.Path] | tuple[pathlib.Path, ...] = (),
+        proc_root: str = "/proc",
+        grace: float = 5.0,
+        confirm: float = 10.0,
+    ) -> None:
+        self.matches, self.cgroups, self.proc_root = matches, list(cgroups), proc_root
+        self.grace, self.confirm = grace, confirm
+        self.pinned: dict[int, Pinned] = {}
+        self.ever: dict[int, str] = {}  # pid -> description (report)
+        self.terminated: list[str] = []
+
+    def scan(self) -> list[Pinned]:
+        """Pins every new member; drops (and reaps) exited ones; returns
+        the live members."""
+        groups = {p.st.pgid for p in self.pinned.values() if p.alive(self.proc_root)} - self.foreign_groups()
+        for pid in all_pids(self.proc_root):
+            if pid == os.getpid():
+                continue
+            known = self.pinned.get(pid)
+            st = read_proc_stat(pid, self.proc_root)
+            if not proc_alive(st):
+                continue
+            if known is not None and known.st.starttime == st.starttime:  # type: ignore[union-attr]
+                continue
+            member = st.pgid in groups or self.matches(proc_cmdline(pid, self.proc_root), proc_cgroup(pid, self.proc_root))  # type: ignore[union-attr]
+            if not member:
+                continue
+            p = Pinned.open(pid, self.proc_root)
+            if p is None:
+                continue
+            if known is not None:
+                known.close()
+            self.pinned[pid] = p
+            self.ever.setdefault(pid, p.describe())
+        live = []
+        for pid, p in list(self.pinned.items()):
+            if p.alive(self.proc_root):
+                live.append(p)
+            else:
+                try_reap(pid)
+                p.close()
+                del self.pinned[pid]
+        return live
+
+    def signal_all(self, sig: int) -> None:
+        live = self.scan()
+        for p in live:
+            p.signal(sig)
+        # A live, identity-verified member holds its pgid: the group cannot
+        # have been recycled.
+        for pgid in sorted({p.st.pgid for p in live if p.alive(self.proc_root)} - self.foreign_groups()):
+            try:
+                os.killpg(pgid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    @staticmethod
+    def foreign_groups() -> set[int]:
+        """Process groups never signalled as a whole: the harness's own
+        (and init's / the kernel's)."""
+        return {0, 1, os.getpgrp()}
+
+    def kill_cgroups(self) -> None:
+        for cg in self.cgroups:
+            try:
+                (cg / "cgroup.kill").write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+
+    def wait_gone(self, timeout: float, resignal: int | None = None) -> bool:
+        end = time.monotonic() + timeout
+        while True:
+            live = self.scan()
+            if not live:
+                return True
+            if time.monotonic() >= end:
+                return False
+            if resignal is not None:
+                self.signal_all(resignal)
+            time.sleep(0.05)
+
+    def terminate(self) -> list[str]:
+        """`SIGTERM`, then (past `grace`) `SIGKILL` + `cgroup.kill`, until no
+        member is alive; a member that survives `confirm` is a failure."""
+        live = self.scan()
+        if not live:
+            return []
+        self.terminated += [p.describe() for p in live]
+        self.signal_all(signal.SIGTERM)
+        if not self.wait_gone(self.grace):
+            self.kill_cgroups()
+            self.signal_all(signal.SIGKILL)
+            self.wait_gone(self.confirm, resignal=signal.SIGKILL)
+        left = self.scan()
+        return [f"managed runtime process survived SIGKILL: {p.describe()}" for p in left]
+
+    def alive_problems(self) -> list[str]:
+        return [f"managed runtime process still alive: {p.describe()}" for p in self.scan()]
+
+    def report(self) -> dict[str, Any]:
+        return {"pinned": sorted(self.ever.values()), "terminated": list(self.terminated)}
+
+    def close(self) -> None:
+        for p in self.pinned.values():
+            p.close()
+        self.pinned.clear()
+
+
+# Every child the harness starts (see [`spawn`]): `(proc, own_group)`.
+CHILDREN: list[tuple[subprocess.Popen[Any], bool]] = []
+
+
+def spawn(argv: list[str], register: Callable[[subprocess.Popen[Any]], None] | None = None, **kw: Any) -> subprocess.Popen[Any]:
+    """`Popen` + registration inside one [`Deferred`] section: a SIGTERM /
+    SIGINT arriving while the child is being created is raised only after
+    it is registered (in [`CHILDREN`] and through `register`, e.g.
+    `Server.proc`), so teardown always sees it (Astra R2 #7)."""
+    with Deferred():
+        proc = subprocess.Popen(argv, **kw)
+        CHILDREN.append((proc, bool(kw.get("start_new_session") or kw.get("process_group") == 0)))
+        if register is not None:
+            register(proc)
+    return proc
+
+
+def forget_child(proc: subprocess.Popen[Any]) -> None:
+    CHILDREN[:] = [(p, g) for p, g in CHILDREN if p is not proc]
+
+
+def kill_child(proc: subprocess.Popen[Any], own_group: bool) -> int:
+    """SIGKILLs (the group of) a still-unreaped child, then reaps it."""
+    if proc.returncode is None:
+        try:
+            if own_group:
+                os.killpg(proc.pid, signal.SIGKILL)  # unreaped leader: pgid not recyclable
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+    rc = proc.wait()
+    forget_child(proc)
+    return rc
+
+
+def reap_children() -> list[str]:
+    """Teardown's last step: every registered child still alive is killed
+    and reaped — a failure, since every check waits for its own children."""
+    failures = []
+    for proc, own_group in list(CHILDREN):
+        if proc.poll() is None:
+            failures.append(f"child {proc.pid} ({' '.join(map(str, proc.args))[:120]!r}) still running at teardown; killed")
+            kill_child(proc, own_group)
+        forget_child(proc)
+    return failures
+
+
+def run_child(
+    argv: list[str], timeout: float, env: dict[str, str] | None = None, input: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """`subprocess.run(capture_output=True, text=True)` through [`spawn`]:
+    on a timeout or an interrupt the child is killed and reaped before the
+    exception propagates."""
+    proc = spawn(
+        argv, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )  # fmt: skip
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        shielded(lambda: kill_child(proc, False))
+        raise
+    forget_child(proc)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 class Kubectl:
     """One pinned kubectl binary bound to the run's kubeconfig / cache dir."""
 
@@ -554,10 +1196,7 @@ class Kubectl:
         return env
 
     def run(self, *args: str, timeout: float = 60.0, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            self.argv(*args), input=stdin, capture_output=True, text=True, timeout=timeout, env=self.env(),
-            stdin=None if stdin is not None else subprocess.DEVNULL,
-        )  # fmt: skip
+        return run_child(self.argv(*args), timeout, env=self.env(), input=stdin)
 
     def ok(self, *args: str, timeout: float = 60.0) -> str:
         r = self.run(*args, timeout=timeout)
@@ -577,20 +1216,22 @@ class PtySession:
     `kubectl debug -it` needs to see a real terminal."""
 
     def __init__(self, argv: list[str], env: dict[str, str] | None = None) -> None:
+        self.master: int | None = None
+        self.buf = bytearray()
+        self.rc: int | None = None
+        self.killed = False
         master, slave = pty.openpty()
+        self.master = master
         try:
-            self.proc = subprocess.Popen(
+            self.proc = spawn(
                 argv, stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True, close_fds=True,
             )  # fmt: skip
         except BaseException:
             os.close(master)
+            self.master = None
             raise
         finally:
             os.close(slave)
-        self.master: int | None = master
-        self.buf = bytearray()
-        self.rc: int | None = None
-        self.killed = False
 
     def pump(self, wait: float) -> bool:
         """Reads what is available within `wait`; `False` at EOF."""
@@ -645,6 +1286,7 @@ class PtySession:
             except ProcessLookupError:
                 pass
         self.rc = self.proc.wait()
+        forget_child(self.proc)
         while self.master is not None and select.select([self.master], [], [], 0)[0]:
             if not self.pump(0.0):
                 break
@@ -689,22 +1331,52 @@ def load_coredns_stock() -> Any:
     return mod
 
 
+def peek_exit(proc: subprocess.Popen[Any]) -> str | None:
+    """How a child exited, WITHOUT reaping it (`waitid(WNOWAIT)`): while the
+    exited leader stays a zombie its pid — the id of its process group —
+    cannot be recycled, so the group can still be swept safely. `None`
+    while it runs."""
+    if proc.returncode is not None:
+        return f"status {proc.returncode}"
+    try:
+        r = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:  # reaped elsewhere
+        proc.poll()
+        return f"status {proc.returncode}"
+    if r is None or r.si_pid == 0:
+        return None
+    return f"status {r.si_status}" if r.si_code == os.CLD_EXITED else f"signal {r.si_status}"
+
+
+def wait_exit_unreaped(proc: subprocess.Popen[Any], timeout: float) -> bool:
+    end = time.monotonic() + timeout
+    while peek_exit(proc) is None:
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 class Server:
     """The shipped `rustkube-server-single server --single-node`."""
 
-    def __init__(self, args: argparse.Namespace, run_dir: pathlib.Path) -> None:
+    def __init__(self, args: argparse.Namespace, run_dir: pathlib.Path | str) -> None:
         self.args = args
-        self.run_dir = run_dir
+        self.run_dir = pathlib.Path(run_dir)
         self.bin_dir = pathlib.Path(args.bin_dir).resolve()
         self.binary = self.bin_dir / SERVER_BIN
-        self.data_dir = run_dir / "data"
+        self.data_dir = self.run_dir / "data"
         self.kubeconfig = self.data_dir / "admin.kubeconfig"
-        self.log_path = run_dir / "server.log"
+        self.log_path = self.run_dir / "server.log"
         self.proc: subprocess.Popen[bytes] | None = None
+        self.proc_start: int | None = None  # starttime of the server pid
+        # The managed runtime (own process group; `--spawn-runtime` only).
+        self.runtime: ManagedRuntimeWatch | None = None
         # Cleanup steps; each returns its failures (`[]` when clean).
         self.cleanup: list[Callable[[], list[str]]] = []
         self.info: dict[str, Any] = {}
         self.stop_timeout = SERVER_STOP_TIMEOUT_S
+        self.kill_confirm = 10.0
 
     def argv(self) -> list[str]:
         api_port, metrics_port = pick_free_port(), pick_free_port()
@@ -721,54 +1393,137 @@ class Server:
     def mode_args(self) -> list[str]:
         return ["--fake-runtime", "--no-proxy"]
 
+    def register(self, proc: subprocess.Popen[Any]) -> None:
+        """Runs inside [`spawn`]'s [`Deferred`] section, right after `Popen`."""
+        self.proc = proc
+        st = read_proc_stat(proc.pid)
+        self.proc_start = st.starttime if st is not None else None
+        self.info["pid"] = proc.pid
+
     def start(self) -> None:
         check(self.binary.is_file() and os.access(self.binary, os.X_OK), f"missing release binary {self.binary}")
         argv = self.argv() + self.mode_args()
-        version = subprocess.run([str(self.binary), "--version"], capture_output=True, text=True, timeout=10)
+        version = run_child([str(self.binary), "--version"], 10)
         self.info.update(
             binary=str(self.binary), binary_sha256=sha256_file(self.binary),
             version=version.stdout.strip(), argv=argv[1:],
         )  # fmt: skip
         log(f"starting {' '.join(argv)}")
         with open(self.log_path, "wb") as fh:
-            self.proc = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+            spawn(argv, register=self.register, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
 
     def alive(self) -> None:
-        if self.proc is not None and self.proc.poll() is not None:
-            tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
-            raise VerificationError(f"server exited with {self.proc.returncode}:\n{tail}")
+        if self.proc is not None:
+            how = peek_exit(self.proc)
+            if how is not None:
+                tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                raise VerificationError(f"server exited with {how}:\n{tail}")
+
+    def group_members(self) -> list[Pinned]:
+        """Live processes left in the server's process group (pgid == its
+        pid), other than the server itself."""
+        leader = self.proc.pid if self.proc is not None else -1
+        out = []
+        for pid in all_pids():
+            st = read_proc_stat(pid)
+            if pid == leader or st is None or st.pgid != leader or not proc_alive(st):
+                continue
+            if self.proc_start is not None and st.starttime < self.proc_start:
+                continue  # older than the server: not its group
+            p = Pinned.open(pid)
+            if p is not None:
+                out.append(p)
+        return out
+
+    def sweep_group(self, forced: bool) -> list[str]:
+        """Kills whatever the server left in its own process group (while
+        the exited leader is still unreaped, `killpg` cannot hit a recycled
+        group); a straggler after a clean exit is a failure."""
+        left = self.group_members()
+        if not left:
+            return []
+        failures = [] if forced else [f"server left {len(left)} process(es) in its process group: " + "; ".join(p.describe() for p in left)]
+        end = time.monotonic() + self.kill_confirm
+        while left and time.monotonic() < end:
+            for p in left:
+                p.signal(signal.SIGKILL)
+            if self.proc is not None and self.proc.returncode is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
+            for p in left:
+                try_reap(p.st.pid)
+                p.close()
+            left = self.group_members()
+        failures += [f"server process-group member survived SIGKILL: {p.describe()}" for p in left]
+        for p in left:
+            p.close()
+        return failures
+
+    def stop_server(self) -> list[str]:
+        proc = self.proc
+        if proc is None:
+            return []
+        failures: list[str] = []
+        if peek_exit(proc) is not None:
+            how = "exited-early"
+        else:
+            os.kill(proc.pid, signal.SIGTERM)  # unreaped: still our child
+            if wait_exit_unreaped(proc, self.stop_timeout):
+                how = "sigterm"
+            else:
+                how = "sigkill"
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                wait_exit_unreaped(proc, self.kill_confirm)
+        failures += self.sweep_group(forced=how == "sigkill")
+        rc = proc.wait()
+        forget_child(proc)
+        self.info["exit"] = {"how": how, "rc": rc}
+        if how == "exited-early":
+            failures.insert(0, f"server exited before teardown with status {rc}")
+        elif how == "sigterm" and rc != 0:
+            failures.insert(0, f"server exited with status {rc} after SIGTERM")
+        elif how == "sigkill":
+            failures.insert(0, f"server ignored SIGTERM for {self.stop_timeout:g}s and was SIGKILLed (status {rc})")
+        return failures
 
     def stop(self) -> list[str]:
-        """SIGTERM the server and run the cleanup steps. Returns every
-        teardown failure: an exit before teardown, a non-zero exit status, a
-        forced SIGKILL, or a failed cleanup step."""
+        """Stops the server, then the managed runtime it may have left
+        behind, then runs the cleanup steps. Returns every teardown failure:
+        an exit before teardown, a non-zero exit status, a forced SIGKILL,
+        a process left in the server's group, a managed-runtime process
+        outliving the server (Astra R2 #6: its anchor leads its OWN process
+        group, which a forced stop of the server's group never reaches), or
+        a failed cleanup step (the runtime dir is never removed while a
+        managed-runtime process is alive)."""
         failures: list[str] = []
-        if self.proc is not None:
-            rc = self.proc.poll()
-            if rc is not None:
-                self.info["exit"] = {"how": "exited-early", "rc": rc}
-                failures.append(f"server exited before teardown with status {rc}")
-            else:
-                self.proc.send_signal(signal.SIGTERM)
-                try:
-                    rc = self.proc.wait(timeout=self.stop_timeout)
-                    self.info["exit"] = {"how": "sigterm", "rc": rc}
-                    if rc != 0:
-                        failures.append(f"server exited with status {rc} after SIGTERM")
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(self.proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    rc = self.proc.wait()
-                    self.info["exit"] = {"how": "sigkill", "rc": rc}
-                    failures.append(f"server ignored SIGTERM for {self.stop_timeout:g}s and was SIGKILLed (status {rc})")
+        rt = self.runtime
+        if rt is not None:
+            rt.scan()  # pin the runtime while the server still owns it
+        failures += self.stop_server()
+        if rt is not None:
+            survivors = rt.scan()
+            if survivors:
+                how = (self.info.get("exit") or {}).get("how", "not started")
+                failures.append(
+                    f"managed runtime outlived the server ({how}); terminating its process groups: "
+                    + "; ".join(p.describe() for p in survivors)
+                )
+                failures += rt.terminate()
+            self.info["managed_runtime"] = rt.report()
         for step in reversed(self.cleanup):
             try:
                 failures += step()
             except Exception as e:  # noqa: BLE001 — any cleanup error is a teardown failure
                 failures.append(f"cleanup step failed: {e!r}")
         self.cleanup.clear()
+        if rt is not None:
+            rt.close()
         self.info["teardown_failures"] = list(failures)
         for f in failures:
             log(f"teardown FAIL: {f}")
@@ -783,20 +1538,27 @@ class RealServer(Server):
         for b in REAL_EXTRA_BINS:
             check((self.bin_dir / b).is_file(), f"missing release binary {self.bin_dir / b}")
         cds = load_coredns_stock()
-        rt_dir = pathlib.Path(tempfile.mkdtemp(prefix="rk-kdebug-rt-", dir="/run"))
-        os.chmod(rt_dir, 0o700)
-        self.cleanup.append(lambda: remove_dir_verified(rt_dir, "runtime dir"))
-        cg = pathlib.Path(self.args.cgroup_root) / f"rk-kdebug-{os.getpid()}"
-        cg.mkdir()
-        self.cleanup.append(lambda: remove_cgroup_tree(cg))
-        self.info["cgroup_parent"] = str(cg)
+        cgroup_root = pathlib.Path(self.args.cgroup_root)
+        cg = cgroup_root / f"rk-kdebug-{os.getpid()}"
+        cgroup_rel = "/" + str(cg.relative_to(cgroup_root))
+        # Cleanup runs in reverse: the cgroup first, the runtime dir last —
+        # never while a managed-runtime process is alive.
+        with Deferred():
+            rt_dir = PinnedDir.create("/run", "rk-kdebug-rt-")
+            watch = ManagedRuntimeWatch(lambda argv, cgp: runtime_member_matches(argv, cgp, rt_dir.path, cgroup_rel), cgroups=[cg])
+            self.runtime = watch
+            self.cleanup.append(lambda: remove_dir_verified(rt_dir, "runtime dir", guard=watch.alive_problems))
+        with Deferred():
+            cg.mkdir()
+            self.cleanup.append(lambda: remove_cgroup_tree(cg))
+        self.info.update(cgroup_parent=str(cg), runtime_dir=rt_dir.path)
         cni_bin = cds.ensure_cni_plugins(self.run_dir, pathlib.Path(self.args.cni_bin_dir) if self.args.cni_bin_dir else None)
         cni_conf, _ = cds.write_cni_config(self.run_dir)
         return [
             "--spawn-runtime", "--no-proxy",
             "--node-ip", cds.detect_host_ipv4(),
             "--pod-cidr", cds.DEFAULT_POD_CIDR,
-            "--runtime-socket", str(rt_dir / "rt.sock"),
+            "--runtime-socket", os.path.join(rt_dir.path, "rt.sock"),
             "--runtime-bin-dir", str(self.bin_dir),
             "--rt-cgroup-parent", str(cg),
             "--cni-conf-dir", str(cni_conf),
@@ -809,7 +1571,7 @@ class RealServer(Server):
 # ---------------------------------------------------------------------------
 
 
-def target_pod(ns: str) -> dict[str, Any]:
+def target_pod(ns: str, marker: str) -> dict[str, Any]:
     probe = {"exec": {"command": ["true"]}, "periodSeconds": 30}
     return {
         "apiVersion": "v1", "kind": "Pod",
@@ -818,7 +1580,7 @@ def target_pod(ns: str) -> dict[str, Any]:
             "terminationGracePeriodSeconds": 1,
             "containers": [{
                 "name": TARGET_CONTAINER, "image": DEBUG_IMAGE,
-                "command": target_command(),
+                "command": target_command(marker),
                 "readinessProbe": probe,
             }],
         },
@@ -832,6 +1594,8 @@ class Gate:
         self.checks: list[dict[str, Any]] = []
         self.failures: list[str] = []
         self.completed_slots: list[str] = []
+        self.run_nonce = secrets.token_hex(6)
+        self.markers: dict[str, str] = {}  # slot namespace -> target marker
 
     def record(self, slot: str, name: str, fn: Callable[[], Any]) -> Any:
         t0 = time.monotonic()
@@ -883,14 +1647,16 @@ class Gate:
 
         self.record(slot, "discovery serves pods/ephemeralcontainers", discovery)
 
+        marker = self.markers[ns] = target_marker(ns, self.run_nonce)
+
         def setup() -> dict[str, Any]:
             k.ok("create", "namespace", ns)
             wait_until(f"{ns}/default ServiceAccount", 30.0, 0.25, lambda: k.run("get", "sa", "-n", ns, "default").returncode == 0)
             manifest = self.run_dir / f"target-{ns}.json"
-            manifest.write_text(json.dumps(target_pod(ns)), encoding="utf-8")
+            manifest.write_text(json.dumps(target_pod(ns, marker)), encoding="utf-8")
             k.ok("apply", "-f", str(manifest))
             p = self.wait_running(k, ns, "target", timeout)
-            return {"uid": p["metadata"]["uid"], "generation": p["metadata"].get("generation")}
+            return {"uid": p["metadata"]["uid"], "generation": p["metadata"].get("generation"), "marker": marker}
 
         base = self.record(slot, "target pod Running", setup)
         if base is None:
@@ -996,6 +1762,7 @@ class Gate:
 
     def run_node_local_checks(self, slot: str, k: Kubectl, ns: str, node: dict[str, Any] | None) -> None:
         timeout = self.args.pod_timeout
+        marker = self.markers[ns]
 
         def ephemeral_running() -> dict[str, Any]:
             def up() -> dict[str, Any] | None:
@@ -1003,15 +1770,23 @@ class Gate:
                 return p if status_running(p, "debugger", ephemeral=True) else None
 
             p = wait_until("ephemeral container debugger running", timeout, 1.0, up)
-            tgt = self.ns_links(p, TARGET_CONTAINER, False)
+            tpid = self.target_pid(p, marker)
+            tgt = proc_ns_links(tpid)
             dbg = self.ns_links(p, "debugger", True)
             problems = namespace_problems("debugger vs target", dbg, {"pid": tgt["pid"]})
+            if tgt["pid"] == host_ns()["pid"]:
+                problems.append("the target container runs in the host PID namespace")
             check(not problems, "; ".join(problems))
             return {"pid_ns": dbg["pid"]}
 
         self.record(slot, "ephemeral container runs in the target's PID namespace", ephemeral_running)
 
         def interactive() -> dict[str, Any]:
+            # The intended target: THIS slot's target pod's `app` container,
+            # found in the host's /proc by its pod UID / container ID and
+            # carrying this slot's unique marker.
+            tpid = self.target_pid(self.pod(k, ns, "target"), marker)
+            target_pidns, host_pidns = proc_ns_links(tpid)["pid"], host_ns()["pid"]
             nonce = secrets.token_hex(16)
             session = PtySession(k.argv(*attach_debug_args(ns, "interactive")), k.env())
             try:
@@ -1019,13 +1794,20 @@ class Gate:
             finally:
                 rc = session.close(30.0)
             transcript = session.text()
-            problems = attach_problems(transcript, nonce)
+            # The live `interactive` container's own PID namespace, as it
+            # printed it over the TTY, against the target container's.
+            problems = attach_problems(transcript, nonce, marker, target_pidns, host_pidns)
+            if proc_ns_links(tpid)["pid"] != target_pidns or self.target_pid(self.pod(k, ns, "target"), marker) != tpid:
+                problems.append("the target container's process changed during the attach")
             if not echoed:
                 problems.append("timed out waiting for the nonce echo")
             if session.killed or rc != 0:
                 problems.append(f"kubectl debug -it exited with {rc} (killed={session.killed})")
             check(not problems, "; ".join(problems) + f"; transcript tail: {transcript[-2000:]!r}")
-            return {"nonce_echoed": True, "tty": True, "transcript_tail": transcript.strip().splitlines()[-6:]}
+            return {
+                "nonce_echoed": True, "tty": True, "pid_ns": target_pidns, "host_pid_ns": host_pidns,
+                "marker": marker, "transcript_tail": transcript.strip().splitlines()[-6:],
+            }  # fmt: skip
 
         self.record(slot, "debug -it --target attaches a TTY: nonce echo + target's processes", interactive)
 
@@ -1036,6 +1818,8 @@ class Gate:
             problems = namespace_problems("copy dbg vs app", b, {"pid": a["pid"]})
             if a["pid"] == host_ns()["pid"]:
                 problems.append("copy runs in the host PID namespace")
+            if a["pid"] == proc_ns_links(self.target_pid(self.pod(k, ns, "target"), marker))["pid"]:
+                problems.append("copy shares the source pod's PID namespace")
             check(not problems, "; ".join(problems))
             return {"pid_ns": a["pid"]}
 
@@ -1073,6 +1857,13 @@ class Gate:
     def ns_links(self, pod: dict[str, Any], container: str, ephemeral: bool) -> dict[str, str]:
         return proc_ns_links(self.container_pid(pod, container, ephemeral))
 
+    def target_pid(self, pod: dict[str, Any], marker: str) -> int:
+        """Host pid of `pod`'s target container, which must be running this
+        slot's unique `marker`."""
+        pid = self.container_pid(pod, TARGET_CONTAINER, False)
+        check(marker in proc_cmdline(pid), f"target container pid {pid} does not run marker {marker}: {proc_cmdline(pid)}")
+        return pid
+
 
 def proc_ns_links(pid: int | str) -> dict[str, str]:
     return {kind: os.readlink(f"/proc/{pid}/ns/{kind}") for kind in ("pid", "net", "ipc")}
@@ -1082,41 +1873,33 @@ def host_ns() -> dict[str, str]:
     return proc_ns_links(1)
 
 
-def shielded(fn: Callable[[], Any]) -> Any:
-    """Runs `fn` (the teardown) with SIGTERM / SIGINT ignored, so a second
-    signal cannot cut it short; the previous handlers are restored after."""
-    sigs = (signal.SIGTERM, signal.SIGINT)
-    try:
-        previous = {s: signal.signal(s, signal.SIG_IGN) for s in sigs}
-    except ValueError:  # not the main thread: signals cannot reach us here
-        return fn()
-    try:
-        return fn()
-    finally:
-        for s, h in previous.items():
-            signal.signal(s, h)
-
-
-def teardown(server: Server, run_dir: pathlib.Path, keep: bool, failures: list[str]) -> dict[str, Any]:
-    """Verified teardown: stops the server (see [`Server.stop`]), checks no
-    mount survives beneath `realpath(run_dir)` and — on a clean run without
-    `--keep` — removes `run_dir`, reporting `run_dir_removed: true` only when
-    it is really gone. Every problem is appended to `failures` (→ `FAIL`)."""
+def teardown(server: Server, run_dir: PinnedDir, keep: bool, failures: list[str]) -> dict[str, Any]:
+    """Verified teardown: stops the server and its managed runtime (see
+    [`Server.stop`]), kills and reaps any other child still alive, checks
+    the run directory is still the pinned one (Astra R2 #5: a swapped entry
+    is never touched) with no mount surviving beneath it and — on a clean
+    run without `--keep` — removes it through its pinned fds, reporting
+    `run_dir_removed: true` only when it is really gone. Every problem is
+    appended to `failures` (→ `FAIL`)."""
     out: dict[str, Any] = {"run_dir_removed": False}
     failures += [f"teardown: {f}" for f in server.stop()]
+    failures += [f"teardown: {f}" for f in reap_children()]
     out["server"] = server.info
-    real = os.path.realpath(run_dir)
-    try:
-        left = mounts_under(real, read_self_mounts())
-    except OSError as e:
-        left = []
-        failures.append(f"teardown: cannot read /proc/self/mounts: {e}")
-    if left:
-        failures.append(f"teardown: mounts survive beneath {real}: {left}")
+    ident = run_dir.identity_problems()
+    if ident:
+        failures += [f"teardown: run dir: {p}; refusing to remove anything" for p in ident]
+    else:
+        try:
+            left = mounts_under(run_dir.path, read_self_mounts())
+        except OSError as e:
+            left = []
+            failures.append(f"teardown: cannot read /proc/self/mounts: {e}")
+        if left:
+            failures.append(f"teardown: mounts survive beneath {run_dir.path}: {left}")
     if not failures and not keep:
         removal = remove_dir_verified(run_dir, "run dir")
         failures += [f"teardown: {f}" for f in removal]
-        out["run_dir_removed"] = not removal and not os.path.exists(run_dir)
+        out["run_dir_removed"] = not removal and run_dir.removed
     return out
 
 
@@ -1126,46 +1909,64 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     for slot in slots:
         path, version = resolve_kubectl(slot)
         kubectls[slot] = (path, version)
-    run_dir = pathlib.Path(tempfile.mkdtemp(prefix="rk-kdebug-", dir=args.work_dir))
-    server = (RealServer if args.node_local else Server)(args, run_dir)
-    gate = Gate(args, server, run_dir)
-    report: dict[str, Any] = {"gate": GATE, "mode": gate.mode, "run_dir": str(run_dir), "kubectl": {}}
+    failures: list[str] = []
+    report: dict[str, Any] = {"gate": GATE, "mode": "node-local" if args.node_local else "fake-runtime", "kubectl": {}}
+    run_dir: PinnedDir | None = None
+    server: Server | None = None
+    gate: Gate | None = None
     t0 = time.monotonic()
     try:
-        server.start()
-        first = next(iter(kubectls.values()))[0]
-        gate.wait_ready(Kubectl(first, server.kubeconfig, run_dir / "kcache", "probe"))
-        for slot, (path, version) in kubectls.items():
-            report["kubectl"][slot] = {"version": version, "sha256": sha256_file(path)}
-            k = Kubectl(path, server.kubeconfig, run_dir / f"kcache-{slot}", slot)
-            client = k.run("version", "--client", "-o", "json")
-            got = json.loads(client.stdout)["clientVersion"]["gitVersion"] if client.returncode == 0 else None
-            check(got == version, f"kubectl slot {slot} reports {got!r}, pinned {version!r}")
-            log(f"== kubectl {version} ==")
-            gate.run_slot(slot, k)
-            gate.completed_slots.append(slot)
-    except (VerificationError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, OSError) as e:
-        gate.failures.append(f"setup: {e}")
-        log(f"FAIL setup: {e}")
-    except HarnessInterrupted as e:
-        gate.failures.append(f"interrupted by {e}")
-        report["interrupted"] = e.signum
-        log(f"FAIL interrupted by {e}; tearing down")
+        try:
+            with Deferred():
+                run_dir = PinnedDir.create(args.work_dir or tempfile.gettempdir(), "rk-kdebug-")
+                report["run_dir"] = run_dir.path
+                server = (RealServer if args.node_local else Server)(args, run_dir.path)
+                gate = Gate(args, server, pathlib.Path(run_dir.path))
+                gate.failures = failures
+            rd = pathlib.Path(run_dir.path)
+            server.start()
+            first = next(iter(kubectls.values()))[0]
+            gate.wait_ready(Kubectl(first, server.kubeconfig, rd / "kcache", "probe"))
+            for slot, (path, version) in kubectls.items():
+                report["kubectl"][slot] = {"version": version, "sha256": sha256_file(path)}
+                k = Kubectl(path, server.kubeconfig, rd / f"kcache-{slot}", slot)
+                client = k.run("version", "--client", "-o", "json")
+                got = json.loads(client.stdout)["clientVersion"]["gitVersion"] if client.returncode == 0 else None
+                check(got == version, f"kubectl slot {slot} reports {got!r}, pinned {version!r}")
+                log(f"== kubectl {version} ==")
+                gate.run_slot(slot, k)
+                gate.completed_slots.append(slot)
+        except (VerificationError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, OSError) as e:
+            failures.append(f"setup: {e}")
+            log(f"FAIL setup: {e}")
+    except HarnessInterrupted:
+        pass  # recorded in SIG_STATE (also when raised inside the handler above)
     finally:
-        report.update(shielded(lambda: teardown(server, run_dir, args.keep, gate.failures)))
-    v = verdict(gate.mode, gate.failures, gate.completed_slots)
+        if server is not None and run_dir is not None:
+            report.update(shielded(lambda: teardown(server, run_dir, args.keep, failures)))
+        elif run_dir is not None:
+            failures += shielded(lambda: remove_dir_verified(run_dir, "run dir"))
+    signum = SIG_STATE.interrupted
+    if signum is not None:
+        name = signal.Signals(signum).name
+        failures.append(f"interrupted by {name}")
+        report["interrupted"] = signum
+        log(f"FAIL interrupted by {name}; torn down")
+    mode = gate.mode if gate is not None else report["mode"]
+    completed = gate.completed_slots if gate is not None else []
+    v = verdict(mode, failures, completed)
     report.update(
-        checks=gate.checks, failures=gate.failures, verdict=v, counts_for_gate=counts_for_gate(v),
-        required_slots=list(REQUIRED_SLOTS), completed_slots=list(gate.completed_slots),
+        checks=gate.checks if gate is not None else [], failures=failures, verdict=v, counts_for_gate=counts_for_gate(v),
+        required_slots=list(REQUIRED_SLOTS), completed_slots=list(completed),
         elapsed_s=round(time.monotonic() - t0, 1),
     )  # fmt: skip
-    if gate.mode == "fake-runtime":
+    if mode == "fake-runtime":
         report["not_proven"] = [
             "container start-up of ephemeral / copy / node debugger containers (fake runtime runs nothing)",
             "debug -it --target attach and PID-namespace visibility (needs --node-local)",
         ]
     elif v == VERDICT_PARTIAL_PASS:
-        missing = sorted(set(REQUIRED_SLOTS) - set(gate.completed_slots))
+        missing = sorted(set(REQUIRED_SLOTS) - set(completed))
         report["not_proven"] = [f"kubectl slots {missing} were not run (PASS needs all of {list(REQUIRED_SLOTS)})"]
     return report
 
@@ -1197,6 +1998,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try:
             args = parse_args(argv)
+            if not set_child_subreaper():
+                log("warning: PR_SET_CHILD_SUBREAPER refused; orphans are reaped by init")
             report = run(args)
         except VerificationError as e:
             log(f"FAIL: {e}")
