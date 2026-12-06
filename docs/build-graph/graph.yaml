@@ -2245,8 +2245,7 @@
   depends_on:
   - rk-raft-store-ha
   - rk-controller-runtime
-  soft_after:
-  - dogfood-shadow-control-plane
+  soft_after: []
   deliverable: Scripted fault injection on the 3-voter cluster plus the DST lease-fencing scenarios against the real store.
   exit_criteria:
   - any single node kill tolerated with no lost acknowledged write
@@ -2265,9 +2264,9 @@
   status: todo
   depends_on:
   - rk-raft-store-ha
+  - rustkube-server-ha
   - test-ha-chaos
   - rustkube-agent-join
-  - dogfood-shadow-control-plane
   - test-etcd-robustness-k8s
   soft_after: []
   deliverable: Converged 3-voter cluster on the mini PCs (control plane only) with test-node/VM agents joined and Lease-fenced scheduler/controllers.
@@ -2275,12 +2274,14 @@
   - chaos gate green
   - leader failover under 5s
   - rolling binary upgrade of all three voters without API downtime
+  - '3-voter shadow control plane has run ≥ 7 consecutive days against the live K3s write stream with object-set diff empty and no data-loss or quorum incident.'
   effort: M
   dogfood: homelab-cluster
   proposed_by:
   - fable
   - neon
   - astra
+  notes: 'HA correctness is proven by its own gates plus 7 days of shadow; the 30-day soak protects homelab data before cutover.'
 - id: rk-controllers-workloads
   kind: crate
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
@@ -3219,6 +3220,7 @@
   - test-release-artifact-qualify
   - test-e2e-disruptive
   - tool-apiserver-linearizability-checker
+  - dogfood-shadow-control-plane
   soft_after:
   - dogfood-controller-swap-k3s
   - test-kubectl-top
