@@ -41,8 +41,8 @@ use rk_api_meta::validation::{ErrorList, FieldPath};
 use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
 use rk_client_api::Identity;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListPage, Revision, StoreError,
-    TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
+    Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
 };
 use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 
@@ -1879,10 +1879,15 @@ impl<S: KvStore> ApiPipeline<S> {
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let is_continuation = start_from.is_some();
+        // Upstream requires an active snapshot/lease only for positive-RV
+        // continuations (`continueRV > 0`). Negative-RV (`rv < 0`) inconsistent
+        // continuations and fresh lists never require a lease
+        // (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428-438`).
+        let require_lease = at.is_some() && is_continuation;
         let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
         let mut fresh_retries = 0u8;
-        let (pinned, cont, items) = 'fresh: loop {
-            let mut start_after = start_from.clone();
+        let (pinned, cont, remaining, items) = 'fresh: loop {
+            let mut cursor = start_from.clone();
             // The revision every read of this LIST is pinned at. A fresh
             // (`at = None`) LIST over a kind with a legacy prefix pins the
             // primary read at the legacy probe's snapshot revision even when
@@ -1891,14 +1896,15 @@ impl<S: KvStore> ApiPipeline<S> {
             // returned `resourceVersion` (a watch resumed from it sees it).
             let mut snapshot = at;
             if let Some(legacy_prefix) = legacy_prefix.as_deref() {
-                let start_rel = start_after.as_deref().map(|b| rel_key(b, &prefix));
+                let start_rel = cursor.as_deref().map(|b| rel_key(b, &prefix));
                 let legacy_start = start_rel
                     .as_deref()
                     .map(|r| format!("{legacy_prefix}{r}").into_bytes());
                 let continue_rel = is_continuation.then_some(start_rel.as_deref()).flatten();
+                let opts = list_opts(legacy_start.as_deref(), limit, at, require_lease);
                 let probe = self
                     .store
-                    .list_page(legacy_prefix.as_bytes(), legacy_start.as_deref(), limit, at)
+                    .list_page_opts(legacy_prefix.as_bytes(), opts)
                     .await
                     .map_err(|e| list_store_error::<K>(&e, continue_rel))?;
                 if !probe.entries.is_empty() {
@@ -1912,6 +1918,7 @@ impl<S: KvStore> ApiPipeline<S> {
                             probe,
                             &sel,
                             limit,
+                            require_lease,
                         )
                         .await;
                     match merged {
@@ -1924,31 +1931,20 @@ impl<S: KvStore> ApiPipeline<S> {
             let mut items: Vec<K> = Vec::new();
             let mut pinned = snapshot;
             let mut cont: Option<String> = None;
-            let mut first_page = true;
+            let mut remaining: Option<u64> = None;
             loop {
                 let page_limit = if limit == 0 {
                     0
                 } else {
                     (limit - items.len()).max(1)
                 };
-                let page = match self
-                    .store
-                    .list_page(
-                        prefix.as_bytes(),
-                        start_after.as_deref(),
-                        page_limit,
-                        pinned,
-                    )
-                    .await
-                {
+                let opts = list_opts(cursor.as_deref(), page_limit, pinned, require_lease);
+                let page = match self.store.list_page_opts(prefix.as_bytes(), opts).await {
                     Ok(page) => page,
-                    // The probe revision was compacted between the two
-                    // reads of a fresh LIST: re-probe at a newer head.
+                    // The probe/page revision of a fresh or rv<0 LIST was
+                    // compacted concurrently: re-probe at a newer head.
                     Err(StoreError::Compacted { .. })
-                        if first_page
-                            && at.is_none()
-                            && snapshot.is_some()
-                            && fresh_retries < FRESH_LIST_RETRIES =>
+                        if at.is_none() && fresh_retries < FRESH_LIST_RETRIES =>
                     {
                         fresh_retries += 1;
                         continue 'fresh;
@@ -1957,56 +1953,47 @@ impl<S: KvStore> ApiPipeline<S> {
                         return Err(list_page_error::<K>(
                             &e,
                             is_continuation,
-                            start_after.as_deref(),
+                            cursor.as_deref(),
                             &prefix,
                         ));
                     }
                 };
-                first_page = false;
                 pinned = Some(page.rev);
-                let mut last_key: Option<Bytes> = None;
-                let n = page.entries.len();
-                for (i, e) in page.entries.iter().enumerate() {
-                    let mut obj = decode_stored::<K>(e)?;
-                    last_key = Some(e.key.clone());
-                    if sel.matches(&obj) {
-                        clear_type_meta(&mut obj);
-                        items.push(obj);
-                        if limit > 0 && items.len() >= limit {
-                            if i + 1 < n || page.continue_after.is_some() {
-                                cont = Some(rel_key(&e.key, &prefix));
-                            }
-                            break;
-                        }
-                    }
-                }
+                let last_key = collect_list_page(
+                    &page,
+                    &prefix,
+                    &sel,
+                    limit,
+                    &mut items,
+                    &mut cont,
+                    &mut remaining,
+                )?;
                 if cont.is_some()
                     || page.continue_after.is_none()
                     || (limit > 0 && items.len() >= limit)
                 {
                     break;
                 }
-                start_after = page
+                cursor = page
                     .continue_after
-                    .map(|b| b.to_vec())
-                    .or_else(|| last_key.map(|b| b.to_vec()));
+                    .as_deref()
+                    .or(last_key.as_deref())
+                    .map(advance_cursor);
             }
-            break 'fresh (pinned, cont, items);
+            break 'fresh (pinned, cont, remaining, items);
         };
         let count_remaining = sel.is_everything() && !(legacy_prefix.is_some() && is_continuation);
-        let meta = self
-            .finish_list_meta(&prefix, pinned, cont, count_remaining)
-            .await?;
+        let meta = self.finish_list_meta(pinned, cont, remaining, count_remaining);
         Ok((meta, items))
     }
 
-    async fn finish_list_meta(
+    fn finish_list_meta(
         &self,
-        prefix: &str,
         pinned: Option<Revision>,
         cont: Option<String>,
+        remaining: Option<u64>,
         count_remaining: bool,
-    ) -> ApiResult<ListMeta> {
+    ) -> ListMeta {
         let rev = pinned.unwrap_or_else(|| self.store.current_revision());
         let mut meta = ListMeta {
             resource_version: rv_string(rev),
@@ -2014,11 +2001,13 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         if let Some(start) = cont {
             if count_remaining {
-                meta.remaining_item_count = self.count_after(prefix, &start, rev).await?;
+                meta.remaining_item_count = remaining
+                    .filter(|&n| n <= REMAINING_COUNT_BUDGET as u64)
+                    .and_then(|n| i64::try_from(n).ok());
             }
             meta.continue_ = encode_continue(rev, &start);
         }
-        Ok(meta)
+        meta
     }
 
     /// Upgrade-safe bounded two-way sorted merge `LIST` across the unified
@@ -2026,7 +2015,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// at a single pinned revision `rev` (primary keys always win over
     /// shadowed legacy keys).
     ///
-    /// Both prefixes seek directly from `start_after_rel` and fetch bounded
+    /// Both prefixes seek directly from `start_rel` and fetch bounded
     /// chunks (`limit` at a time, refilling only as shadowed duplicates or
     /// selector misses consume entries), avoiding `O(N^2)` full-prefix rescans
     /// under paginated traversal.
@@ -2036,13 +2025,15 @@ impl<S: KvStore> ApiPipeline<S> {
         prefix: &str,
         legacy_prefix: &str,
         rev: Revision,
-        start_after_rel: Option<&str>,
+        start_rel: Option<&str>,
         legacy_probe: ListPage,
         sel: &Selectors,
         limit: usize,
+        require_lease: bool,
     ) -> Result<(ListMeta, Vec<K>), MergedListError> {
-        let mut primary_cur = PrefixCursor::new(prefix, rev, start_after_rel);
-        let mut legacy_cur = PrefixCursor::from_page(legacy_prefix, rev, legacy_probe);
+        let mut primary_cur = PrefixCursor::new(prefix, rev, start_rel, require_lease);
+        let mut legacy_cur =
+            PrefixCursor::from_page(legacy_prefix, rev, legacy_probe, require_lease);
         let mut items = Vec::new();
         let mut cont: Option<String> = None;
 
@@ -2090,18 +2081,23 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
 
-        // If we are issuing a fresh continue token on page 1 and neither
-        // prefix individually exceeded `limit` (e.g. 1 primary + 1 legacy with
-        // `limit=1`), pin `rev` via a limit-1 read on their common prefix so
-        // store-side snapshot leases are created before page 2 resumes.
-        if start_after_rel.is_none()
-            && cont.is_some()
-            && !primary_cur.saw_more
-            && !legacy_cur.saw_more
-        {
+        // If we are issuing a fresh continue token (page 1 or rv<0 recovery)
+        // and neither prefix individually exceeded `limit` (e.g. 1 primary +
+        // 1 legacy with `limit=1`), pin `rev` via a limit-1 read on their
+        // common prefix so store-side snapshot leases are created before the
+        // next positive-RV page resumes.
+        if !require_lease && cont.is_some() && !primary_cur.saw_more && !legacy_cur.saw_more {
             let common = common_prefix(prefix, legacy_prefix);
             self.store
-                .list_page(common.as_bytes(), None, 1, Some(rev))
+                .list_page_opts(
+                    common.as_bytes(),
+                    ListPageOpts {
+                        bound: ListBound::Prefix,
+                        limit: 1,
+                        at: Some(rev),
+                        require_lease: false,
+                    },
+                )
                 .await?;
         }
 
@@ -2113,32 +2109,6 @@ impl<S: KvStore> ApiPipeline<S> {
             meta.continue_ = encode_continue(rev, &start);
         }
         Ok((meta, items))
-    }
-
-    /// Objects after `rel` at `rev`, counted with one read bounded by
-    /// [`REMAINING_COUNT_BUDGET`]; `None` (field omitted) past the budget.
-    pub(crate) async fn count_after(
-        &self,
-        prefix: &str,
-        rel: &str,
-        rev: Revision,
-    ) -> ApiResult<Option<i64>> {
-        let key = format!("{prefix}{rel}");
-        let page = self
-            .store
-            .list_page(
-                prefix.as_bytes(),
-                Some(key.as_bytes()),
-                REMAINING_COUNT_BUDGET + 1,
-                Some(rev),
-            )
-            .await
-            .map_err(|e| ApiError::store(gr("", ""), "", &e))?;
-        let n = page.entries.len();
-        if n > REMAINING_COUNT_BUDGET || page.continue_after.is_some() {
-            return Ok(None);
-        }
-        Ok(i64::try_from(n).ok())
     }
 
     pub(crate) async fn list_start(
@@ -2248,7 +2218,60 @@ pub const CONTINUE_EXPIRED: &str = "The provided continue parameter is too old t
 
 /// Re-probes a fresh dual-prefix `LIST` whose probe revision was compacted
 /// before the primary read could be pinned at it.
-const FRESH_LIST_RETRIES: u8 = 3;
+pub(crate) const FRESH_LIST_RETRIES: u8 = 3;
+
+fn list_opts(
+    cursor: Option<&[u8]>,
+    limit: usize,
+    at: Option<Revision>,
+    require_lease: bool,
+) -> ListPageOpts<'_> {
+    ListPageOpts {
+        bound: cursor.map_or(ListBound::Prefix, ListBound::From),
+        limit,
+        at,
+        require_lease,
+    }
+}
+
+fn advance_cursor(key: &[u8]) -> Vec<u8> {
+    let mut next = key.to_vec();
+    next.push(0);
+    next
+}
+
+fn collect_list_page<K: ApiKind>(
+    page: &ListPage,
+    prefix: &str,
+    sel: &Selectors,
+    limit: usize,
+    items: &mut Vec<K>,
+    cont: &mut Option<String>,
+    remaining: &mut Option<u64>,
+) -> ApiResult<Option<Bytes>> {
+    let mut last_key: Option<Bytes> = None;
+    let n = page.entries.len();
+    for (i, e) in page.entries.iter().enumerate() {
+        let mut obj = decode_stored::<K>(e)?;
+        last_key = Some(e.key.clone());
+        if sel.matches(&obj) {
+            clear_type_meta(&mut obj);
+            items.push(obj);
+            if limit > 0 && items.len() >= limit {
+                if i + 1 < n || page.continue_after.is_some() {
+                    *cont = Some(rel_key(&e.key, prefix));
+                    // Computed from the same snapshot read — no second leased read
+                    // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:843`).
+                    *remaining = page
+                        .remaining_item_count
+                        .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                }
+                break;
+            }
+        }
+    }
+    Ok(last_key)
+}
 
 fn list_page_error<K: ApiKind>(
     e: &StoreError,
@@ -2359,40 +2382,46 @@ impl From<StoreError> for MergedListError {
 struct PrefixCursor {
     prefix: String,
     rev: Revision,
-    start_after: Option<Vec<u8>>,
+    start_from: Option<Vec<u8>>,
+    require_lease: bool,
     buf: VecDeque<(String, KvEntry)>,
     exhausted: bool,
     saw_more: bool,
 }
 
 impl PrefixCursor {
-    fn new(prefix: &str, rev: Revision, start_after_rel: Option<&str>) -> Self {
+    fn new(prefix: &str, rev: Revision, start_rel: Option<&str>, require_lease: bool) -> Self {
         Self {
             prefix: prefix.to_owned(),
             rev,
-            start_after: start_after_rel.map(|r| format!("{prefix}{r}").into_bytes()),
+            start_from: start_rel.map(|r| format!("{prefix}{r}").into_bytes()),
+            require_lease,
             buf: VecDeque::new(),
             exhausted: false,
             saw_more: false,
         }
     }
 
-    fn from_page(prefix: &str, rev: Revision, page: ListPage) -> Self {
+    fn from_page(prefix: &str, rev: Revision, page: ListPage, require_lease: bool) -> Self {
         let saw_more = page.continue_after.is_some();
-        let last_key = page.entries.last().map(|e| e.key.to_vec());
         let buf = page
             .entries
             .into_iter()
             .map(|e| (rel_key(&e.key, prefix), e))
             .collect();
-        let (start_after, exhausted) = match page.continue_after {
-            Some(k) => (Some(k.to_vec()), false),
-            None => (last_key, true),
+        let (start_from, exhausted) = match page.continue_after {
+            Some(k) => {
+                let mut next = k.to_vec();
+                next.push(0);
+                (Some(next), false)
+            }
+            None => (None, true),
         };
         Self {
             prefix: prefix.to_owned(),
             rev,
-            start_after,
+            start_from,
+            require_lease,
             buf,
             exhausted,
             saw_more,
@@ -2408,25 +2437,34 @@ impl PrefixCursor {
             return Ok(());
         }
         let page = store
-            .list_page(
+            .list_page_opts(
                 self.prefix.as_bytes(),
-                self.start_after.as_deref(),
-                batch_size,
-                Some(self.rev),
+                ListPageOpts {
+                    bound: self
+                        .start_from
+                        .as_deref()
+                        .map_or(ListBound::Prefix, ListBound::From),
+                    limit: batch_size,
+                    at: Some(self.rev),
+                    require_lease: self.require_lease,
+                },
             )
             .await?;
         if page.continue_after.is_some() {
             self.saw_more = true;
         }
-        let last_key = page.entries.last().map(|e| e.key.to_vec());
         for e in page.entries {
             let rel = rel_key(&e.key, &self.prefix);
             self.buf.push_back((rel, e));
         }
         match page.continue_after {
-            Some(k) => self.start_after = Some(k.to_vec()),
+            Some(k) => {
+                let mut next = k.to_vec();
+                next.push(0);
+                self.start_from = Some(next);
+            }
             None => {
-                self.start_after = last_key;
+                self.start_from = None;
                 self.exhausted = true;
             }
         }
@@ -2460,28 +2498,36 @@ fn merge_primary_and_legacy(
     merged
 }
 
-fn encode_continue_rv(rv: impl core::fmt::Display, rel_key: &str) -> String {
-    let mut start = String::with_capacity(rel_key.len() + 1);
-    start.push_str(rel_key);
-    start.push('\u{0}');
-    let start = serde_json::Value::String(start).to_string();
+fn encode_continue_raw(rv: impl core::fmt::Display, start_key: &str) -> String {
+    let start = serde_json::Value::String(start_key.to_owned()).to_string();
     let json = format!(r#"{{"v":"meta.k8s.io/v1","rv":{rv},"start":{start}}}"#);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
 }
 
-/// Opaque `continue` token (`storage.EncodeContinue`,
-/// `staging/src/k8s.io/apiserver/pkg/storage/continue.go:83-93`).
+/// Opaque `continue` token (`storage.PrepareContinueToken` / `storage.EncodeContinue`,
+/// `staging/src/k8s.io/apiserver/pkg/storage/continue.go:83-108`).
+///
+/// Appends a trailing `\u{0000}` to `last_rel_key` so an inclusive seek
+/// (`key >= start`) begins strictly after the last returned item.
 #[must_use]
-pub fn encode_continue(rev: Revision, rel_key: &str) -> String {
-    encode_continue_rv(rev.get(), rel_key)
+pub fn encode_continue(rev: Revision, last_rel_key: &str) -> String {
+    let mut start = String::with_capacity(last_rel_key.len() + 1);
+    start.push_str(last_rel_key);
+    start.push('\u{0}');
+    encode_continue_raw(rev.get(), &start)
 }
 
 /// Resumable inconsistent `continue` token (`rv = -1`) returned in
 /// `Status.metadata.continue` when a paginated continuation is compacted
 /// (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/errors.go:77-89`).
+///
+/// Preserves `start_key` verbatim (including any trailing `\u{0000}`, or its
+/// absence for a clean inclusive cursor) — matching upstream
+/// `storage.EncodeContinue(continueKey, keyPrefix, -1)`.
 #[must_use]
-pub fn encode_inconsistent_continue(rel_key: &str) -> String {
-    encode_continue_rv(-1_i64, rel_key)
+pub fn encode_inconsistent_continue(start_key: &str) -> String {
+    let start = if start_key.is_empty() { "/" } else { start_key };
+    encode_continue_raw(-1_i64, start)
 }
 
 /// Mirrors Go's `path.Clean` path-traversal guard in `storage.DecodeContinue`
@@ -2531,9 +2577,11 @@ pub fn decode_continue(token: &str) -> ApiResult<(Option<Revision>, String)> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("encoded start key empty (version meta.k8s.io/v1)"))?;
     let cleaned = clean_continue_start(raw_start).ok_or_else(|| bad(raw_start))?;
-    let start = cleaned.strip_suffix('\u{0}').unwrap_or(cleaned);
+    // Preserve any trailing `\u{0000}` verbatim so inclusive seek
+    // (`cacher/store/store_btree.go:264`) distinguishes a NUL-terminated cursor
+    // (strictly after the last item) from a clean cursor (starting at that item).
     let rev = u64::try_from(rv).ok().map(Revision);
-    Ok((rev, start.to_owned()))
+    Ok((rev, cleaned.to_owned()))
 }
 
 /// `rest.EnsureObjectNamespaceMatchesRequestNamespace`.
@@ -2912,21 +2960,27 @@ mod tests {
         let t = encode_continue(Revision(1_000_000_000_042), "ns/b");
         assert_eq!(
             decode_continue(&t).unwrap(),
-            (Some(Revision(1_000_000_000_042)), "ns/b".to_owned())
+            (Some(Revision(1_000_000_000_042)), "ns/b\0".to_owned())
         );
         assert!(decode_continue("!!").is_err());
         let evil = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(r#"{"v":"meta.k8s.io/v1","rv":5,"start":"../x"}"#);
         assert!(decode_continue(&evil).is_err());
 
-        // LS1: rv = -1 inconsistent continue token + upstream leading-slash start key.
-        let inc = encode_inconsistent_continue("c02");
-        assert_eq!(decode_continue(&inc).unwrap(), (None, "c02".to_owned()));
+        // LS1: rv = -1 inconsistent continue token + upstream leading-slash start key;
+        // NUL-terminated and clean cursors stay distinct.
+        let inc = encode_inconsistent_continue("c02\0");
+        assert_eq!(decode_continue(&inc).unwrap(), (None, "c02\0".to_owned()));
+        let clean_inc = encode_inconsistent_continue("default");
+        assert_eq!(
+            decode_continue(&clean_inc).unwrap(),
+            (None, "default".to_owned())
+        );
         let upstream_inc = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode("{\"v\":\"meta.k8s.io/v1\",\"rv\":-1,\"start\":\"/c02\\u0000\"}");
         assert_eq!(
             decode_continue(&upstream_inc).unwrap(),
-            (None, "c02".to_owned())
+            (None, "c02\0".to_owned())
         );
         let root = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(r#"{"v":"meta.k8s.io/v1","rv":1,"start":"/"}"#);

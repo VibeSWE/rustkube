@@ -12,8 +12,8 @@ use std::task::Wake;
 
 use bytes::Bytes;
 use rk_store_api::{
-    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
-    TxnOutcome, TxnRequest, WatchCursor, WatchEvent, WriteOp,
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, ListPageOpts, Revision,
+    StoreError, TxnOutcome, TxnRequest, WatchCursor, WatchEvent, WriteOp,
 };
 
 use crate::config::EncryptionConfig;
@@ -713,6 +713,20 @@ impl<S: KvStore> EncryptedKvStore<S> {
         Ok(page)
     }
 
+    /// Paginated range read with explicit cursor/lease options and typed crypto errors.
+    pub async fn list_page_opts_typed(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, EncStoreError> {
+        let cfg = self.config();
+        let mut page = self.inner.list_page_opts(prefix, opts).await?;
+        for e in &mut page.entries {
+            cfg.decrypt_in_place(e)?;
+        }
+        Ok(page)
+    }
+
     /// Single-key transaction with typed crypto errors.
     ///
     /// Every returned entry (`prev`, `current`, conflict `current`) goes through the
@@ -821,6 +835,16 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
         at: Option<Revision>,
     ) -> Result<ListPage, StoreError> {
         self.list_page_typed(prefix, start_after, limit, at)
+            .await
+            .map_err(EncStoreError::into_store_error)
+    }
+
+    async fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, StoreError> {
+        self.list_page_opts_typed(prefix, opts)
             .await
             .map_err(EncStoreError::into_store_error)
     }

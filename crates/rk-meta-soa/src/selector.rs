@@ -168,6 +168,18 @@ fn valid_key(s: &str) -> bool {
     }
 }
 
+/// Upstream `isWhitespace` (`staging/src/k8s.io/apimachinery/pkg/labels/selector.go:517-519`):
+/// only ASCII space, tab, CR, and LF are delimiters (not NBSP `\u{00a0}` or other Unicode spaces).
+#[inline]
+fn is_k8s_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+#[inline]
+fn trim_k8s_ws(s: &str) -> &str {
+    s.trim_matches(is_k8s_whitespace)
+}
+
 fn valid_value(s: &str) -> bool {
     s.is_empty() || valid_label_segment(s)
 }
@@ -178,8 +190,10 @@ impl LabelSelector {
         Self::default()
     }
 
-    /// Build from requirements.
-    pub fn new(requirements: Vec<Requirement>) -> Self {
+    /// Build from requirements, sorted stably by key like upstream `sort.Sort(ByKey(...))`
+    /// (`staging/src/k8s.io/apimachinery/pkg/labels/selector.go:152-158,415,928`).
+    pub fn new(mut requirements: Vec<Requirement>) -> Self {
+        requirements.sort_by(|a, b| a.key.cmp(&b.key));
         LabelSelector { requirements }
     }
 
@@ -205,13 +219,15 @@ impl LabelSelector {
             return Err(err_unbalanced('(', input));
         }
         parts.push(&input[start..]);
-        if parts.len() == 1 && parts.first().is_some_and(|p| p.trim().is_empty()) {
+        if parts.len() == 1 && parts.first().is_some_and(|p| trim_k8s_ws(p).is_empty()) {
             return Ok(Self::everything());
         }
         let mut reqs = Vec::with_capacity(parts.len());
         for raw in parts {
-            reqs.push(Self::parse_requirement(raw.trim())?);
+            reqs.push(Self::parse_requirement(trim_k8s_ws(raw))?);
         }
+        // Upstream `parse` sorts requirements by key (`selector.go:928`).
+        reqs.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(LabelSelector { requirements: reqs })
     }
 
@@ -222,7 +238,7 @@ impl LabelSelector {
             if close != s.len() - 1 {
                 return Err(err());
             }
-            let mut head = s[..open].split_whitespace();
+            let mut head = s[..open].split(is_k8s_whitespace).filter(|t| !t.is_empty());
             let key = head.next().ok_or_else(err)?;
             let op = match head.next() {
                 Some("in") => Op::In,
@@ -232,7 +248,7 @@ impl LabelSelector {
             if head.next().is_some() || !valid_key(key) {
                 return Err(err());
             }
-            let values: Vec<&str> = s[open + 1..close].split(',').map(str::trim).collect();
+            let values: Vec<&str> = s[open + 1..close].split(',').map(trim_k8s_ws).collect();
             // Upstream `labels.Parse` treats `key in ()` as the set `{""}`.
             if values.iter().any(|v| !valid_value(v)) {
                 return Err(err());
@@ -240,7 +256,7 @@ impl LabelSelector {
             return Ok(Requirement::new(key, op, values));
         }
         if let Some(rest) = s.strip_prefix('!') {
-            let key = rest.trim();
+            let key = trim_k8s_ws(rest);
             return if valid_key(key) {
                 Ok(Requirement::new(
                     key,
@@ -268,7 +284,7 @@ impl LabelSelector {
                 Err(err())
             };
         };
-        let (key, value) = (key.trim(), value.trim());
+        let (key, value) = (trim_k8s_ws(key), trim_k8s_ws(value));
         if !valid_key(key) {
             return Err(err());
         }
@@ -491,27 +507,55 @@ mod tests {
         let contra = LabelSelector::parse("!num,num>1").unwrap();
         assert!(!contra.matches_pairs(&[("num", "5")]));
         assert!(!contra.matches_pairs(&[("other", "5")]));
+
+        // Canonical String() sorts requirements by key like upstream `selector.go:928`.
+        assert_eq!(
+            LabelSelector::parse("z>3,a<6").unwrap().to_string(),
+            "a<6,z>3"
+        );
+        assert_eq!(
+            LabelSelector::parse("z>3,m=1,a<6").unwrap().to_string(),
+            "a<6,m=1,z>3"
+        );
+        assert_eq!(
+            LabelSelector::parse("num\t>\n3\r").unwrap().to_string(),
+            "num>3"
+        );
     }
 
     #[test]
     fn reject_invalid_gt_lt() {
-        // Non-integer values return upstream's integer error phrase.
-        for bad in [
-            "num>abc",
-            "num>1.5",
-            "num>",
-            "num<xyz",
-            "num>99999999999999999999",
+        // Non-integer values return upstream's exact inner field.Invalid message.
+        for (bad, val) in [
+            ("num>abc", "abc"),
+            ("num>1.5", "1.5"),
+            ("num>", ""),
+            ("num<xyz", "xyz"),
+            ("num>99999999999999999999", "99999999999999999999"),
+            // Upstream `isWhitespace` (`selector.go:517`) only skips ' ', '\t', '\r', '\n';
+            // non-breaking space U+00A0 is part of the value and rejected.
+            ("num>\u{00a0}3", "\u{00a0}3"),
         ] {
             let err = LabelSelector::parse(bad).unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("for 'Gt', 'Lt' operators, the value must be an integer"),
-                "{bad}: {err}"
+            assert_eq!(
+                err.0,
+                format!(
+                    "values[0]: Invalid value: {val:?}: for 'Gt', 'Lt' operators, the value must be an integer"
+                ),
+                "{bad}"
             );
         }
-        // Negative values fail Kubernetes label value validation (`-` is not alnum).
-        for bad in ["num>-1", "num gt 3", "num>=3", "num<=3", "!num>1"] {
+        // Negative values fail Kubernetes label value validation (`-` is not alnum);
+        // non-ASCII whitespace around keys/operators is also rejected.
+        for bad in [
+            "num>-1",
+            "num gt 3",
+            "num>=3",
+            "num<=3",
+            "!num>1",
+            "num\u{00a0}>3",
+            "\u{00a0}",
+        ] {
             assert!(LabelSelector::parse(bad).is_err(), "{bad}");
         }
     }
