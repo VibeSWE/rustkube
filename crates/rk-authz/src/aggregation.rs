@@ -149,6 +149,84 @@ pub fn aggregate_cluster_roles(roles: &[ClusterRole]) -> Vec<Vec<PolicyRule>> {
         .collect()
 }
 
+/// Field manager of every aggregation write (upstream
+/// `applyClusterRoles`, `clusterroleaggregation_controller.go:139`).
+pub const AGGREGATION_FIELD_MANAGER: &str = "clusterrole-aggregation-controller";
+
+/// `equality.Semantic.DeepEqual` over two rule lists (`nil` == empty, at the
+/// list and at every field; order significant).
+#[must_use]
+pub fn rules_semantic_eq(a: &[PolicyRule], b: &[PolicyRule]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| semantic_rule_eq(x, y))
+}
+
+/// Outcome of [`sync_cluster_role`] for one `ClusterRole`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggregationSync {
+    /// No `aggregationRule`: the controller ignores the role.
+    NotAggregated,
+    /// A selector failed `LabelSelectorAsSelector`: upstream returns the
+    /// error (requeue with backoff) and writes nothing.
+    InvalidSelector,
+    /// The stored rules already equal the aggregate: nothing to write.
+    UpToDate,
+    /// The rules the controller server-side-applies (field manager
+    /// [`AGGREGATION_FIELD_MANAGER`], `force: true`) onto `.rules`.
+    Apply(Vec<PolicyRule>),
+}
+
+/// Port of the upstream clusterrole-aggregation controller's
+/// `syncClusterRole` (`pkg/controller/clusterroleaggregation/
+/// clusterroleaggregation_controller.go:85-133`) for `target` against the
+/// informer view `roles` (every stored `ClusterRole`):
+///
+/// for each `clusterRoleSelectors` entry in order, the roles it selects
+/// sorted by name (`byName`), skipping `target` itself, contribute their
+/// **stored** rules in order, each appended unless an
+/// `equality.Semantic.DeepEqual` rule is already present (`ruleExists`,
+/// `:162-169`); the result is applied only when it is not semantically equal
+/// to `target`'s stored rules (`:127-129`).
+///
+/// Unlike [`aggregate_cluster_roles`] (the authorizer's converged view),
+/// this is one controller step: nested aggregations converge because every
+/// `ClusterRole` add / update / delete re-enqueues every aggregated role
+/// (`enqueue`, `:221-243`).
+#[must_use]
+pub fn sync_cluster_role(roles: &[ClusterRole], target: &ClusterRole) -> AggregationSync {
+    let Some(rule) = target.aggregation_rule.as_ref() else {
+        return AggregationSync::NotAggregated;
+    };
+    let mut by_name: Vec<&ClusterRole> = roles.iter().collect();
+    by_name.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    let mut out: Vec<PolicyRule> = Vec::new();
+    for selector in &rule.cluster_role_selectors {
+        if selector.validate().is_err() {
+            return AggregationSync::InvalidSelector;
+        }
+        for candidate in &by_name {
+            let labels = candidate.metadata.labels.as_ref().unwrap_or(&EMPTY_LABELS);
+            match selector.matches(labels) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return AggregationSync::InvalidSelector,
+            }
+            if candidate.metadata.name == target.metadata.name {
+                continue;
+            }
+            for r in candidate.rules.as_deref().unwrap_or_default() {
+                if !out.iter().any(|have| semantic_rule_eq(have, r)) {
+                    out.push(r.clone());
+                }
+            }
+        }
+    }
+    if rules_semantic_eq(&out, target.rules.as_deref().unwrap_or_default()) {
+        AggregationSync::UpToDate
+    } else {
+        AggregationSync::Apply(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +359,107 @@ mod tests {
         let eff2 = aggregate_cluster_roles(&more);
         assert_eq!(eff2[2], eff[0]);
         assert_eq!(eff2[1], eff[1]);
+    }
+
+    /// RB2: one controller step uses the candidates' STORED rules in
+    /// selector-then-name order with semantic dedupe, and converges to the
+    /// authorizer's view when re-run until quiescent (upstream re-enqueue).
+    #[test]
+    fn controller_step_matches_upstream_and_converges() {
+        let mut roles = vec![
+            role("admin", &[], vec![], Some("to-admin")),
+            role("edit", &[("to-admin", "true")], vec![], Some("to-edit")),
+            role("view", &[("to-edit", "true")], vec![], Some("to-view")),
+            role(
+                "z-view-rules",
+                &[("to-view", "true")],
+                vec![rule("get", "pods"), rule("get", "pods")],
+                None,
+            ),
+            role(
+                "a-edit-rules",
+                &[("to-edit", "true")],
+                vec![rule("create", "pods"), rule("get", "pods")],
+                None,
+            ),
+            role("plain", &[], vec![rule("get", "x")], None),
+        ];
+        roles[0].rules = None;
+        assert_eq!(
+            sync_cluster_role(&roles, &roles[5]),
+            AggregationSync::NotAggregated
+        );
+        // view: only the leaf, deduplicated.
+        assert_eq!(
+            sync_cluster_role(&roles, &roles[2]),
+            AggregationSync::Apply(vec![rule("get", "pods")])
+        );
+        // edit from STORED view rules (still empty): only a-edit-rules.
+        assert_eq!(
+            sync_cluster_role(&roles, &roles[1]),
+            AggregationSync::Apply(vec![rule("create", "pods"), rule("get", "pods")])
+        );
+        // Drive to quiescence like the re-enqueueing controller.
+        for _ in 0..8 {
+            let snapshot = roles.clone();
+            for r in &mut roles {
+                if let AggregationSync::Apply(new) = sync_cluster_role(&snapshot, r) {
+                    r.rules = Some(new);
+                }
+            }
+        }
+        let converged = aggregate_cluster_roles(&roles);
+        for (r, eff) in roles.iter().zip(&converged) {
+            assert_eq!(
+                sync_cluster_role(&roles, r),
+                if r.aggregation_rule.is_some() {
+                    AggregationSync::UpToDate
+                } else {
+                    AggregationSync::NotAggregated
+                }
+            );
+            assert!(rules_semantic_eq(
+                r.rules.as_deref().unwrap_or_default(),
+                eff
+            ));
+        }
+        // An empty aggregate equals `rules: null` (no write).
+        let lonely = role("lonely", &[], vec![], Some("nobody"));
+        let mut lonely_nil = lonely.clone();
+        lonely_nil.rules = None;
+        assert_eq!(
+            sync_cluster_role(core::slice::from_ref(&lonely), &lonely_nil),
+            AggregationSync::UpToDate
+        );
+        // A newly labelled role is picked up on the next step.
+        roles.push(role(
+            "widgets-view",
+            &[("to-view", "true")],
+            vec![rule("get", "widgets")],
+            None,
+        ));
+        assert_eq!(
+            sync_cluster_role(&roles, &roles[2]),
+            AggregationSync::Apply(vec![rule("get", "widgets"), rule("get", "pods")])
+        );
+    }
+
+    #[test]
+    fn controller_step_invalid_selector_writes_nothing() {
+        let mut bad = role("bad", &[], vec![rule("get", "kept")], Some("x"));
+        if let Some(agg) = bad.aggregation_rule.as_mut() {
+            agg.cluster_role_selectors[0].match_expressions.push(
+                rk_api_meta::LabelSelectorRequirement {
+                    key: "k".into(),
+                    operator: "Bogus".into(),
+                    values: vec![],
+                },
+            );
+        }
+        assert_eq!(
+            sync_cluster_role(&[bad.clone()], &bad),
+            AggregationSync::InvalidSelector
+        );
     }
 
     #[test]

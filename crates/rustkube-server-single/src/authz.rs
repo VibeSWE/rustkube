@@ -10,9 +10,23 @@
 //!   (`namespaces`, `serviceaccounts`, `services`).
 //! * `system:rk-rbac-syncer` — read-only `get/list/watch` on the four
 //!   `rbac.authorization.k8s.io` resources only.
-//! * `system:controller:node-controller` — `nodes`, `nodes/status`, `events` only.
-//! * `system:controller:serviceaccount-controller` — `get/list/watch` on
+//! * `system:controller:node-controller` (User, via
+//!   `ClusterRole/system:rk-node-controller`) — `nodes`, `nodes/status`,
+//!   `events` only.
+//! * `system:controller:serviceaccount-controller` (User, via
+//!   `ClusterRole/system:rk-serviceaccount-controller`) — `get/list/watch` on
 //!   `namespaces` and `get/list/watch/create` on `serviceaccounts` only.
+//! * `system:rk-clusterrole-aggregation-controller` — exactly upstream's
+//!   `system:controller:clusterrole-aggregation-controller` grant
+//!   (`escalate get list watch update patch` on `clusterroles`).
+//!
+//! The upstream per-controller `system:controller:*` `ClusterRole`s and their
+//! `ServiceAccount kube-system/<controller>` bindings
+//! ([`rk_authz::bootstrap::controller_roles`]) are created once and
+//! union-reconciled at every start
+//! for real upstream components (e.g. `kube-controller-manager
+//! --use-service-account-credentials`); RustKube's in-process controllers
+//! keep their own `system:rk-*` roles, so the two never share an object.
 //! * `system:node:<node-name>` — unrestricted cluster-wide `secrets` /
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
 //!   stripped from `ClusterRole/system:node` (as is `serviceaccounts`); the
@@ -281,6 +295,57 @@ pub async fn read_rbac_migration_marker_with_rev(
         .map_err(|e| err_storage(format!("read RBAC migration marker: {e}")))
 }
 
+/// Server-private key recording the one-time move of the in-process
+/// controllers' roles out of upstream's `system:controller:` namespace and
+/// the grant of the in-process clusterrole-aggregation controller (a key of
+/// its own, so it composes with the linear [`KEY_RBAC_MIGRATION_MARKER`]
+/// chain).
+pub const KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER: &[u8] =
+    b"/registry/rustkube.internal/single-node-rbac-controller-roles-migration";
+/// Migration marker: [`LEGACY_ROLE_NODE_CONTROLLER`] /
+/// [`LEGACY_ROLE_SA_CONTROLLER`] were carried over to [`ROLE_NODE_CONTROLLER`]
+/// / [`ROLE_SA_CONTROLLER`] and [`ROLE_CLUSTERROLE_AGGREGATION`] was granted
+/// once. Present ⇒ never re-applied (administrator deletions stand).
+pub const MIGRATION_V1_CONTROLLER_ROLES: &[u8] = b"v1-upstream-controller-roles";
+
+/// Reads [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`] (`None` when never
+/// written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_rbac_controller_roles_marker(
+    store: &RaftStore,
+) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read RBAC controller-roles migration marker: {e}")))
+}
+
+/// Persists `payload` under [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_rbac_controller_roles_marker(
+    store: &RaftStore,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(
+            KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER,
+            payload.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write RBAC controller-roles migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing RBAC controller-roles migration marker",
+        )),
+    }
+}
+
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
 /// # Errors
@@ -391,13 +456,27 @@ pub async fn write_bootstrap_rbac_migration_marker(
 
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
-/// ClusterRole / ClusterRoleBinding name for the node lifecycle controller.
-pub const ROLE_NODE_CONTROLLER: &str = "system:controller:node-controller";
+/// ClusterRole / ClusterRoleBinding name for the node lifecycle controller
+/// (outside upstream's `system:controller:` names, whose
+/// `system:controller:node-controller` binds `ServiceAccount
+/// kube-system/node-controller` with different rules).
+pub const ROLE_NODE_CONTROLLER: &str = "system:rk-node-controller";
+/// Name the node lifecycle controller's role / binding had before the
+/// upstream controller roles were bootstrapped (migrated once).
+pub const LEGACY_ROLE_NODE_CONTROLLER: &str = "system:controller:node-controller";
 
 /// Username of the in-process default ServiceAccount controller.
 pub const USER_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
 /// ClusterRole / ClusterRoleBinding name for the default ServiceAccount controller.
-pub const ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+pub const ROLE_SA_CONTROLLER: &str = "system:rk-serviceaccount-controller";
+/// Name the default ServiceAccount controller's role / binding had before
+/// the upstream controller roles were bootstrapped (migrated once).
+pub const LEGACY_ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+
+/// Username of the in-process clusterrole-aggregation controller.
+pub const USER_CLUSTERROLE_AGGREGATION: &str = "system:rk-clusterrole-aggregation-controller";
+/// ClusterRole / ClusterRoleBinding name for the clusterrole-aggregation controller.
+pub const ROLE_CLUSTERROLE_AGGREGATION: &str = "system:rk-clusterrole-aggregation-controller";
 
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
@@ -480,6 +559,12 @@ pub fn node_controller_identity() -> Identity {
 #[must_use]
 pub fn serviceaccount_controller_identity() -> Identity {
     Identity::new(USER_SA_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process clusterrole-aggregation controller.
+#[must_use]
+pub fn clusterrole_aggregation_identity() -> Identity {
+    Identity::new(USER_CLUSTERROLE_AGGREGATION).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 /// Least-privilege identity for the in-process core controller manager.
@@ -581,7 +666,8 @@ pub fn node_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:node-controller")`.
+/// Returns the `ClusterRoleBinding` [`ROLE_NODE_CONTROLLER`] binding
+/// `User("system:controller:node-controller")`.
 #[must_use]
 pub fn node_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_NODE_CONTROLLER, USER_NODE_CONTROLLER)
@@ -623,10 +709,37 @@ pub fn sa_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:serviceaccount-controller")`.
+/// Returns the `ClusterRoleBinding` [`ROLE_SA_CONTROLLER`] binding
+/// `User("system:controller:serviceaccount-controller")`.
 #[must_use]
 pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
+}
+
+/// Returns the `ClusterRole` of the in-process clusterrole-aggregation
+/// controller: exactly upstream's
+/// `system:controller:clusterrole-aggregation-controller` rule
+/// (`controller_policy.go:84-89`: it must be able to write any rule, hence
+/// `escalate`).
+#[must_use]
+pub fn clusterrole_aggregation_cluster_role() -> ClusterRole {
+    let rules = rbac_bootstrap::controller_roles()
+        .into_iter()
+        .find(|cr| cr.metadata.name == "system:controller:clusterrole-aggregation-controller")
+        .and_then(|cr| cr.rules);
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CLUSTERROLE_AGGREGATION),
+        rules,
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the `ClusterRoleBinding` binding
+/// `User("system:rk-clusterrole-aggregation-controller")`.
+#[must_use]
+pub fn clusterrole_aggregation_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_CLUSTERROLE_AGGREGATION, USER_CLUSTERROLE_AGGREGATION)
 }
 
 /// Returns the read-only `ClusterRole` for the live RBAC snapshot syncer:
@@ -1492,8 +1605,13 @@ pub fn strip_r1_bootstrap_role_grants(rules: &mut Vec<PolicyRule>) -> bool {
 ///   as `persistentvolumeclaims/status`) stripped from `system:node` (enforced
 ///   instead by the graph-backed Node authorizer per Pod binding);
 /// * dedicated least-privilege roles for `system:controller:node-controller`,
-///   `system:controller:serviceaccount-controller`, `system:rk-rbac-syncer`,
+///   `system:controller:serviceaccount-controller`,
+///   `system:rk-clusterrole-aggregation-controller`, `system:rk-rbac-syncer`,
 ///   and `system:rk-bootstrap`.
+///
+/// The upstream `system:controller:*` roles are NOT here: they are
+/// created once and union-reconciled at every start
+/// (`crate::bootstrap::reconcile_upstream_controller_rbac`).
 #[must_use]
 pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     let mut roles = rbac_bootstrap::cluster_roles();
@@ -1510,6 +1628,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(bootstrap_cluster_role());
     roles.push(controller_manager_cluster_role());
     roles.extend(workload_controller_cluster_roles());
+    roles.push(clusterrole_aggregation_cluster_role());
     roles
 }
 
@@ -1562,6 +1681,7 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(controller_manager_cluster_role_binding());
     bindings.extend(workload_controller_cluster_role_bindings());
     bindings.push(apiserver_kubelet_client_cluster_role_binding());
+    bindings.push(clusterrole_aggregation_cluster_role_binding());
     bindings
 }
 
@@ -1659,6 +1779,13 @@ impl BootstrapPhaseAuthorizer {
                 "create" | "get" | "list" | "update",
             )
             | ("rbac.authorization.k8s.io", "clusterroles" | "roles", "bind" | "escalate") => true,
+            // Upstream bootstrap-policy reconciliation recreates a
+            // `ClusterRoleBinding` whose immutable `roleRef` changed, and
+            // the one-time controller-role migration removes the untouched
+            // legacy RustKube objects (both precondition-guarded).
+            ("rbac.authorization.k8s.io", "clusterroles" | "clusterrolebindings", "delete") => {
+                attrs.request.namespace.is_empty() && !res.name.is_empty()
+            }
             _ => false,
         }
     }

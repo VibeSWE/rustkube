@@ -7,7 +7,11 @@
 //! and the `rbac.authorization.kubernetes.io/autoupdate: "true"` annotation.
 //! `admin` / `edit` / `view` are aggregated (`aggregate-to-*` labels) exactly
 //! as upstream, so they only gain rules once [`crate::aggregation`] runs.
-//! Per-controller `system:controller:*` roles are out of scope here.
+//! The per-controller `system:controller:*` roles and their `ServiceAccount`
+//! bindings (`controller_policy.go`) live in [`controller_roles`] /
+//! [`controller_role_bindings`].
+
+mod controller;
 
 use std::collections::BTreeMap;
 
@@ -34,6 +38,8 @@ const POLICY: &str = "policy";
 const RBAC: &str = "rbac.authorization.k8s.io";
 const RESOURCE: &str = "resource.k8s.io";
 const STORAGE: &str = "storage.k8s.io";
+
+pub use controller::{CONTROLLER_ROLE_PREFIX, controller_role_bindings, controller_roles};
 
 const READ: &[&str] = &["get", "list", "watch"];
 const READ_UPDATE: &[&str] = &["get", "list", "watch", "update", "patch"];
@@ -1099,6 +1105,101 @@ mod tests {
             assert!(sorted(&r.resource_names), "{r:?}");
             assert!(sorted(&r.non_resource_urls), "{r:?}");
         }
+    }
+
+    /// RB1: upstream `ControllerRoles()` / `ControllerRoleBindings()`
+    /// (`testdata/controller-roles.yaml` / `controller-role-bindings.yaml`,
+    /// default gates): 41 roles, 187 rules, each bound to its
+    /// `kube-system` ServiceAccount, all labelled and auto-updated.
+    #[test]
+    fn controller_roles_match_upstream_golden() {
+        let crs = controller_roles();
+        assert_eq!(crs.len(), 41);
+        assert_eq!(
+            crs.iter()
+                .map(|c| c.rules.as_ref().map_or(0, Vec::len))
+                .sum::<usize>(),
+            187
+        );
+        let crbs = controller_role_bindings();
+        assert_eq!(crbs.len(), 41);
+        for (cr, crb) in crs.iter().zip(&crbs) {
+            let name = cr.metadata.name.as_str();
+            assert!(name.starts_with(CONTROLLER_ROLE_PREFIX), "{name}");
+            assert_eq!(crb.metadata.name, name);
+            assert_eq!(crb.role_ref.kind, "ClusterRole");
+            assert_eq!(crb.role_ref.name, name);
+            let sa = &name[CONTROLLER_ROLE_PREFIX.len()..];
+            assert_eq!(crb.subjects, vec![service_account("kube-system", sa)]);
+            for meta in [&cr.metadata, &crb.metadata] {
+                assert_eq!(
+                    meta.labels
+                        .as_ref()
+                        .unwrap()
+                        .get(BOOTSTRAPPING_LABEL)
+                        .map(String::as_str),
+                    Some("rbac-defaults")
+                );
+                assert_eq!(
+                    meta.annotations
+                        .as_ref()
+                        .unwrap()
+                        .get(AUTOUPDATE_ANNOTATION)
+                        .map(String::as_str),
+                    Some("true")
+                );
+            }
+        }
+        assert!(
+            crs.windows(2)
+                .all(|w| matches!(w, [a, b] if a.metadata.name < b.metadata.name)),
+            "sorted by name, unique"
+        );
+        assert!(
+            cluster_roles()
+                .iter()
+                .all(|c| !c.metadata.name.starts_with(CONTROLLER_ROLE_PREFIX)),
+            "controller roles are not part of ClusterRoles()"
+        );
+        let find = |n: &str| {
+            crs.iter()
+                .find(|c| c.metadata.name == format!("{CONTROLLER_ROLE_PREFIX}{n}"))
+                .and_then(|c| c.rules.clone())
+                .unwrap()
+        };
+        // controller_policy.go:322-333 (node-controller).
+        assert_eq!(
+            find("node-controller"),
+            vec![
+                rule(
+                    &["delete", "get", "list", "patch", "update", "watch"],
+                    &[LEGACY],
+                    &["nodes"]
+                ),
+                rule(&["patch", "update"], &[LEGACY], &["nodes/status"]),
+                rule(&["patch", "update"], &[LEGACY], &["pods/status"]),
+                rule(&["delete", "get", "list", "watch"], &[LEGACY], &["pods"]),
+                rule(READ, &[COORDINATION], &["leases"]),
+                events_rule(),
+            ]
+        );
+        // controller_policy.go:84-89 (clusterrole-aggregation-controller).
+        assert_eq!(
+            find("clusterrole-aggregation-controller"),
+            vec![rule(
+                &["escalate", "get", "list", "patch", "update", "watch"],
+                &[RBAC],
+                &["clusterroles"]
+            )]
+        );
+        // controller_policy.go:115-127 (deployment-controller) creates ReplicaSets.
+        assert!(find("deployment-controller").iter().any(|r| {
+            r.resources == sv(&["replicasets"])
+                && r.verbs
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(&"create".to_owned())
+        }));
     }
 
     #[test]
