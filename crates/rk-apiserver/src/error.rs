@@ -188,6 +188,18 @@ impl ApiError {
         boxed(Status::expired(msg.as_ref()))
     }
 
+    /// `errors.NewResourceExpired` (410 `Expired`) carrying a resumable
+    /// inconsistent `continue` token (`rv = -1`) in `Status.metadata.continue`
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/errors.go:77-89`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn expired_with_continue(msg: impl AsRef<str>, continue_token: String) -> Self {
+        let mut s = Status::expired(msg.as_ref());
+        s.metadata.continue_ = continue_token;
+        boxed(s)
+    }
+
     /// `errors.NewGone` (410 `Gone`).
     #[cold]
     #[inline(never)]

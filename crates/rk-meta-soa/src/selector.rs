@@ -1,9 +1,10 @@
-//! Kubernetes label selectors (`=`, `==`, `!=`, `in`, `notin`, `exists`, `!exists`)
+//! Kubernetes label selectors (`=`, `==`, `!=`, `in`, `notin`, `>`, `<`, `exists`, `!exists`)
 //! and the 64-bit label Bloom filter used to pre-filter [`crate::HotMetaRow`]s.
 //!
-//! Semantics follow `k8s.io/apimachinery/pkg/labels`: requirements are ANDed,
-//! `!=` / `notin` / `!key` match when the key is absent, and an empty selector
-//! matches everything.
+//! Semantics follow `k8s.io/apimachinery/pkg/labels` (`staging/src/k8s.io/apimachinery/pkg/labels/selector.go`):
+//! requirements are ANDed, `!=` / `notin` / `!key` match when the key is absent,
+//! `>` / `<` require the key to exist and both the label value and selector value
+//! to parse as base-10 64-bit signed integers, and an empty selector matches everything.
 
 use std::fmt;
 
@@ -22,6 +23,10 @@ pub enum Op {
     Exists,
     /// `!key`
     DoesNotExist,
+    /// `key>N` (`selection.GreaterThan`, `staging/src/k8s.io/apimachinery/pkg/labels/selector.go:206-214,265-293`)
+    Gt,
+    /// `key<N` (`selection.LessThan`, `staging/src/k8s.io/apimachinery/pkg/labels/selector.go:206-214,265-293`)
+    Lt,
 }
 
 /// One selector requirement.
@@ -53,12 +58,33 @@ impl Requirement {
     }
 
     /// Evaluate against the label value for `self.key` (`None` = absent).
+    ///
+    /// Follows `Requirement.Matches` (`staging/src/k8s.io/apimachinery/pkg/labels/selector.go:247-297`).
     pub fn matches_value(&self, value: Option<&str>) -> bool {
         match self.op {
             Op::Eq | Op::In => value.is_some_and(|v| self.values.iter().any(|x| x == v)),
             Op::NotEq | Op::NotIn => value.is_none_or(|v| !self.values.iter().any(|x| x == v)),
             Op::Exists => value.is_some(),
             Op::DoesNotExist => value.is_none(),
+            Op::Gt | Op::Lt => {
+                let Some(v) = value else {
+                    return false;
+                };
+                let Ok(ls_val) = v.parse::<i64>() else {
+                    return false;
+                };
+                let [raw] = self.values.as_slice() else {
+                    return false;
+                };
+                let Ok(r_val) = raw.parse::<i64>() else {
+                    return false;
+                };
+                if self.op == Op::Gt {
+                    ls_val > r_val
+                } else {
+                    ls_val < r_val
+                }
+            }
         }
     }
 }
@@ -74,6 +100,8 @@ pub struct LabelSelector {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectorParseError(pub String);
 
+const _: () = assert!(core::mem::size_of::<SelectorParseError>() <= 24);
+
 impl fmt::Display for SelectorParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "invalid label selector: {}", self.0)
@@ -86,6 +114,14 @@ impl std::error::Error for SelectorParseError {}
 #[inline(never)]
 fn err_unbalanced(ch: char, input: &str) -> SelectorParseError {
     SelectorParseError(format!("unbalanced '{ch}' in {input:?}"))
+}
+
+#[cold]
+#[inline(never)]
+fn err_non_integer(value: &str) -> SelectorParseError {
+    SelectorParseError(format!(
+        "values[0]: Invalid value: {value:?}: for 'Gt', 'Lt' operators, the value must be an integer"
+    ))
 }
 
 fn is_alnum(b: u8) -> bool {
@@ -221,6 +257,10 @@ impl LabelSelector {
             (k, Op::Eq, v)
         } else if let Some((k, v)) = s.split_once('=') {
             (k, Op::Eq, v)
+        } else if let Some((k, v)) = s.split_once('>') {
+            (k, Op::Gt, v)
+        } else if let Some((k, v)) = s.split_once('<') {
+            (k, Op::Lt, v)
         } else {
             return if valid_key(s) {
                 Ok(Requirement::new(s, Op::Exists, Vec::<String>::new()))
@@ -229,7 +269,13 @@ impl LabelSelector {
             };
         };
         let (key, value) = (key.trim(), value.trim());
-        if !valid_key(key) || !valid_value(value) {
+        if !valid_key(key) {
+            return Err(err());
+        }
+        if matches!(op, Op::Gt | Op::Lt) && value.parse::<i64>().is_err() {
+            return Err(err_non_integer(value));
+        }
+        if !valid_value(value) {
             return Err(err());
         }
         Ok(Requirement::new(key, op, [value]))
@@ -271,7 +317,7 @@ impl LabelSelector {
                         mask |= bloom_pair_bits(&r.key, val);
                     }
                 }
-                Op::Exists => mask |= bloom_key_bit(&r.key),
+                Op::Exists | Op::Gt | Op::Lt => mask |= bloom_key_bit(&r.key),
                 _ => {}
             }
         }
@@ -304,6 +350,18 @@ impl fmt::Display for LabelSelector {
                 Op::NotIn => write!(f, "{} notin ({})", r.key, r.values.join(","))?,
                 Op::Exists => write!(f, "{}", r.key)?,
                 Op::DoesNotExist => write!(f, "!{}", r.key)?,
+                Op::Gt => write!(
+                    f,
+                    "{}>{}",
+                    r.key,
+                    r.values.first().map_or("", String::as_str)
+                )?,
+                Op::Lt => write!(
+                    f,
+                    "{}<{}",
+                    r.key,
+                    r.values.first().map_or("", String::as_str)
+                )?,
             }
         }
         Ok(())
@@ -399,5 +457,62 @@ mod tests {
         assert!(LabelSelector::parse("a=b c").is_err());
         let round = LabelSelector::parse(&s.to_string()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn parse_and_match_gt_lt() {
+        let gt = LabelSelector::parse("num>3").unwrap();
+        assert_eq!(gt.requirements.len(), 1);
+        assert_eq!(gt.requirements[0].op, Op::Gt);
+        assert_eq!(gt.to_string(), "num>3");
+        assert_eq!(LabelSelector::parse(&gt.to_string()).unwrap(), gt);
+        assert!(!gt.matches_pairs(&[("num", "1")]));
+        assert!(!gt.matches_pairs(&[("num", "3")]));
+        assert!(gt.matches_pairs(&[("num", "5")]));
+        assert!(gt.matches_pairs(&[("num", "10")]));
+        assert!(!gt.matches_pairs(&[("num", "abc")]));
+        assert!(!gt.matches_pairs(&[("other", "10")]));
+        assert!(bloom_may_match(
+            label_bloom(&[("num", "10")]),
+            gt.required_bloom()
+        ));
+
+        let range = LabelSelector::parse("num > 3, num<6 ").unwrap();
+        assert_eq!(range.requirements.len(), 2);
+        assert_eq!(range.requirements[0].op, Op::Gt);
+        assert_eq!(range.requirements[1].op, Op::Lt);
+        assert!(!range.matches_pairs(&[("num", "1")]));
+        assert!(range.matches_pairs(&[("num", "5")]));
+        assert!(!range.matches_pairs(&[("num", "6")]));
+        assert!(!range.matches_pairs(&[("num", "10")]));
+        assert!(!range.matches_pairs(&[("num", "abc")]));
+
+        // `!num,num>1` is syntactically valid and matches nothing.
+        let contra = LabelSelector::parse("!num,num>1").unwrap();
+        assert!(!contra.matches_pairs(&[("num", "5")]));
+        assert!(!contra.matches_pairs(&[("other", "5")]));
+    }
+
+    #[test]
+    fn reject_invalid_gt_lt() {
+        // Non-integer values return upstream's integer error phrase.
+        for bad in [
+            "num>abc",
+            "num>1.5",
+            "num>",
+            "num<xyz",
+            "num>99999999999999999999",
+        ] {
+            let err = LabelSelector::parse(bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("for 'Gt', 'Lt' operators, the value must be an integer"),
+                "{bad}: {err}"
+            );
+        }
+        // Negative values fail Kubernetes label value validation (`-` is not alnum).
+        for bad in ["num>-1", "num gt 3", "num>=3", "num<=3", "!num>1"] {
+            assert!(LabelSelector::parse(bad).is_err(), "{bad}");
+        }
     }
 }

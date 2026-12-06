@@ -52,6 +52,22 @@ impl FieldSelector {
         Ok(())
     }
 
+    /// Rejects unsupported labels and applies kind-specific field-label
+    /// conversions (`scheme.AddFieldLabelConversionFunc`, e.g. Pod `spec.host`
+    /// -> `spec.nodeName`, `pkg/apis/core/v1/conversion.go:34-55`).
+    pub fn convert_and_check<K: ApiKind>(&mut self) -> ApiResult<()> {
+        for t in &mut self.terms {
+            if !K::DEF.supports_field(&t.field) {
+                return Err(unknown_field_selector::<K>(&t.field));
+            }
+            if let Some(converted) = K::convert_field_label(&t.field) {
+                t.field.clear();
+                t.field.push_str(converted);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `obj` matches.
     pub fn matches<K: ApiKind>(&self, obj: &K) -> bool {
         self.terms.iter().all(|t| {
@@ -176,8 +192,8 @@ impl Selectors {
                 .map_err(|e| ApiError::bad_request(format!("unable to parse requirement: {e}")))?;
             (!sel.is_everything()).then_some(sel)
         };
-        let fields = FieldSelector::parse(field)?;
-        fields.check_supported::<K>()?;
+        let mut fields = FieldSelector::parse(field)?;
+        fields.convert_and_check::<K>()?;
         Ok(Self { labels, fields })
     }
 
@@ -253,5 +269,46 @@ mod tests {
             node_err.message(),
             "\"spec.bogus\" is not a known field selector: only \"metadata.name\", \"spec.unschedulable\""
         );
+    }
+
+    #[test]
+    fn pod_field_selector_spec_host_and_pod_ips() {
+        let mut p1 = Pod::default();
+        p1.metadata.name = "p1".into();
+        p1.spec.node_name = "node-x".into();
+        p1.status.pod_ips = vec![rk_api_core::PodIP {
+            ip: "10.0.0.1".into(),
+        }];
+
+        let mut p2 = Pod::default();
+        p2.metadata.name = "p2".into();
+
+        // Legacy `spec.host` alias converts to `spec.nodeName` and matches identically.
+        let sel_host = Selectors::parse::<Pod>("", "spec.host=node-x").unwrap();
+        assert_eq!(sel_host.fields.terms[0].field, "spec.nodeName");
+        assert!(sel_host.matches(&p1));
+        assert!(!sel_host.matches(&p2));
+
+        let sel_empty_host = Selectors::parse::<Pod>("", "spec.host=").unwrap();
+        assert!(!sel_empty_host.matches(&p1));
+        assert!(sel_empty_host.matches(&p2));
+
+        // `status.podIP` falls back to `status.podIPs[0].ip` (upstream ToSelectableFields).
+        let sel_ip = Selectors::parse::<Pod>("", "status.podIP=10.0.0.1").unwrap();
+        assert!(sel_ip.matches(&p1));
+        assert!(!sel_ip.matches(&p2));
+
+        // `status.podIPs` is accepted and unset in ToSelectableFields (`""` only).
+        let sel_ips_empty = Selectors::parse::<Pod>("", "status.podIPs=").unwrap();
+        assert!(sel_ips_empty.matches(&p1));
+        assert!(sel_ips_empty.matches(&p2));
+
+        let sel_ips_val = Selectors::parse::<Pod>("", "status.podIPs=10.0.0.1").unwrap();
+        assert!(!sel_ips_val.matches(&p1));
+        assert!(!sel_ips_val.matches(&p2));
+
+        let sel_ips_ne = Selectors::parse::<Pod>("", "status.podIPs!=10.0.0.1").unwrap();
+        assert!(sel_ips_ne.matches(&p1));
+        assert!(sel_ips_ne.matches(&p2));
     }
 }
