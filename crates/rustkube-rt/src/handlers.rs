@@ -302,6 +302,54 @@ impl Rt {
         self.after_flow(i, flow);
     }
 
+    /// Queues an exec response (+ fds) on connection `i` with runtime-side kill
+    /// ownership: if sending fails or the connection drops before handoff
+    /// completes (and, for `owned`, before [`Request::ExecAck`] arrives), the
+    /// exec'd process is immediately `SIGKILL`ed via its pidfd.
+    fn reply_exec(
+        &mut self,
+        i: usize,
+        req_id: u32,
+        resp: Response,
+        fds: Vec<OwnedFd>,
+        owned: bool,
+    ) {
+        let guard = match fds.first().map(OwnedFd::try_clone) {
+            Some(Ok(pidfd)) => crate::server::ExecGuard::new(pidfd),
+            _ => {
+                if let Some(pidfd) = fds.first() {
+                    let _ =
+                        rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL);
+                }
+                return self.reply_result(
+                    i,
+                    req_id,
+                    Err(api_err(ErrorCode::Internal, "dup exec pidfd failed")),
+                );
+            }
+        };
+        let handoff = if owned {
+            crate::server::ExecHandoff::UntilAck {
+                req_id,
+                guard,
+                timeout: crate::server::EXEC_ACK_TIMEOUT,
+            }
+        } else {
+            crate::server::ExecHandoff::UntilSent(guard)
+        };
+        let flow = match self.conns.get_mut(i) {
+            Some(c) => c.send_exec(
+                &Frame::Response { req_id, resp },
+                fds,
+                handoff,
+                &mut self.scratch,
+            ),
+            // Connection already closed: dropping `handoff` SIGKILLs the exec process.
+            None => return,
+        };
+        self.after_flow(i, flow);
+    }
+
     fn reply_raw(&mut self, i: usize, frames: Vec<Vec<u8>>) {
         for f in frames {
             let flow = match self.conns.get_mut(i) {
@@ -392,11 +440,31 @@ impl Rt {
                 self.reply_result(i, req_id, r);
             }
             Request::Exec { id, argv, tty } => match self.exec(id, argv, tty) {
-                Ok((pid, fds)) => self.reply(i, req_id, Response::Exec { pid, tty }, fds),
+                Ok((pid, fds)) => {
+                    self.reply_exec(i, req_id, Response::Exec { pid, tty }, fds, false);
+                }
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
-            Request::Attach(id) => match self.attach(&id) {
-                Ok(fds) => self.reply(i, req_id, Response::Ok, fds.into()),
+            Request::ExecOwned { id, argv, tty } => match self.exec(id, argv, tty) {
+                Ok((pid, fds)) => {
+                    self.reply_exec(i, req_id, Response::Exec { pid, tty }, fds, true);
+                }
+                Err(e) => self.reply_result(i, req_id, Err(e)),
+            },
+            Request::ExecAck { exec_req_id } => {
+                if let Some(c) = self.conns.get_mut(i) {
+                    c.ack_exec(exec_req_id);
+                }
+                self.reply(i, req_id, Response::Ok, Vec::new());
+            }
+            Request::Attach(id) => match self.attach_legacy(&id) {
+                Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
+                Err(e) => self.reply_result(i, req_id, Err(e)),
+            },
+            Request::AttachStreams { id, stdin } => match self.attach_streams(&id, stdin) {
+                Ok((fds, has_stdin)) => {
+                    self.reply(i, req_id, Response::Attach { has_stdin }, fds);
+                }
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
             Request::SubscribeEvents { from_seq } => self.subscribe(i, req_id, from_seq),

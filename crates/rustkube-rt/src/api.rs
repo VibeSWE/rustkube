@@ -194,6 +194,10 @@ pub struct ContainerSpec {
     pub log_path: String,
     /// Host-to-container bind mounts (applied only in `--isolation full` with a rootfs).
     pub mounts: Vec<MountSpec>,
+    /// Keep container stdin open via a pipe (otherwise `/dev/null`).
+    pub stdin: bool,
+    /// Close container stdin after the first attach session disconnects (effective with `stdin`).
+    pub stdin_once: bool,
 }
 
 /// Container lifecycle state.
@@ -425,12 +429,39 @@ pub enum Request {
     Snapshot,
     /// Re-`execve` rt in place (zero-downtime upgrade; containers untouched).
     Reexec,
-    /// Attach to a running container's output: answered with `Ok` +
-    /// `SCM_RIGHTS[stdout pipe read end, stderr pipe read end]` carrying each
-    /// stream's raw bytes from now on (a reader that falls behind by more than the
-    /// pipe buffer is detached, never blocking rt). An rt predating the split
-    /// answers with one pipe carrying both streams.
+    /// Legacy attach to a running container's output: answered with `Ok` +
+    /// `SCM_RIGHTS[merged_r]` (1 pipe carrying both stdout and stderr). Preserved
+    /// so older single-FD clients never lose stderr when talking to an upgraded rt.
     Attach(ContainerId),
+    /// Split-stream attach to a running container: answered with
+    /// [`Response::Attach`] + `SCM_RIGHTS[stdout_r, stderr_r]` (or
+    /// `[stdout_r, stderr_r, stdin_w]` when `stdin` was requested and the
+    /// container has an open stdin pipe).
+    AttachStreams {
+        /// Target container.
+        id: ContainerId,
+        /// Request the container's stdin write end (`stdin: true` containers).
+        stdin: bool,
+    },
+    /// Run a process inside a running container (`setns`) with explicit handoff
+    /// ownership: rt retains a `SIGKILL` guard on the exec'd `pidfd` until the
+    /// client acknowledges receipt via [`Request::ExecAck`], killing the process
+    /// immediately if the reply fails, the connection drops, or the ack times out.
+    ExecOwned {
+        /// Target container.
+        id: ContainerId,
+        /// argv.
+        argv: Vec<String>,
+        /// Allocate a pty.
+        tty: bool,
+    },
+    /// Client acknowledgement that it received the fds for an earlier
+    /// [`Request::ExecOwned`] (`exec_req_id`) and took over kill ownership;
+    /// answered with `Response::Ok`.
+    ExecAck {
+        /// Request id of the acknowledged [`Request::ExecOwned`].
+        exec_req_id: u32,
+    },
 }
 
 /// rt response.
@@ -507,6 +538,12 @@ pub enum Response {
     SnapshotEnd {
         /// Head seq at snapshot time.
         head_seq: u64,
+    },
+    /// Split-stream [`Request::AttachStreams`] answer: carries
+    /// `SCM_RIGHTS[stdout_r, stderr_r]` (plus `stdin_w` as FD 2 iff `has_stdin`).
+    Attach {
+        /// Whether FD 2 is the container's stdin pipe write end.
+        has_stdin: bool,
     },
 }
 
@@ -589,11 +626,15 @@ fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
 }
 
 /// Encodes a container spec (also used by the journal): the base fields,
-/// then the trailing mount table in its most compact released layout
-/// ([`enc_mounts_tail`]).
+/// then the trailing extension in its most compact released layout
+/// ([`enc_mounts_tail`] when `!stdin && !stdin_once`, else [`enc_spec_tail_v2`]).
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    enc_mounts_tail(w, &s.mounts);
+    if s.stdin || s.stdin_once {
+        enc_spec_tail_v2(w, s);
+    } else {
+        enc_mounts_tail(w, &s.mounts);
+    }
 }
 
 /// P1-5: `true` for a **non-empty** mount table made only of path-only
@@ -643,6 +684,24 @@ pub fn enc_mounts_tail(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 
 /// Version tag of the trailing mount table (see [`dec_container_spec`]).
 pub const MOUNTS_WIRE_V1: u8 = 1;
+/// Version tag of the v2 container-spec tail carrying stdin flags + mounts.
+pub const SPEC_TAIL_WIRE_V2: u8 = 2;
+/// [`SPEC_TAIL_WIRE_V2`] flag bit: container has `stdin: true`.
+const SPEC_FLAG_STDIN: u8 = 1 << 0;
+/// [`SPEC_TAIL_WIRE_V2`] flag bit: container has `stdinOnce: true`.
+const SPEC_FLAG_STDIN_ONCE: u8 = 1 << 1;
+const SPEC_FLAG_MASK: u8 = SPEC_FLAG_STDIN | SPEC_FLAG_STDIN_ONCE;
+
+/// Decoded container-spec tail fields (mounts + optional stdin flags).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SpecTail {
+    /// Bind mounts.
+    pub mounts: Vec<MountSpec>,
+    /// Container `stdin`.
+    pub stdin: bool,
+    /// Container `stdinOnce`.
+    pub stdin_once: bool,
+}
 
 /// Container spec fields up to `log_path` (the pre-mount wire format, still
 /// what base-format journals and requests carry).
@@ -677,6 +736,24 @@ fn enc_container_spec_fields(w: &mut Writer<'_>, s: &ContainerSpec) {
 /// Encodes the versioned mount table (`MOUNTS_WIRE_V1`, count, entries).
 pub fn enc_mounts(w: &mut Writer<'_>, mounts: &[MountSpec]) {
     w.u8(MOUNTS_WIRE_V1);
+    enc_mount_entries(w, mounts);
+}
+
+/// Encodes the v2 container-spec tail (`SPEC_TAIL_WIRE_V2`, stdin flags, mounts).
+pub fn enc_spec_tail_v2(w: &mut Writer<'_>, s: &ContainerSpec) {
+    let mut flags = 0u8;
+    if s.stdin {
+        flags |= SPEC_FLAG_STDIN;
+    }
+    if s.stdin_once {
+        flags |= SPEC_FLAG_STDIN_ONCE;
+    }
+    w.u8(SPEC_TAIL_WIRE_V2);
+    w.u8(flags);
+    enc_mount_entries(w, &s.mounts);
+}
+
+fn enc_mount_entries(w: &mut Writer<'_>, mounts: &[MountSpec]) {
     let nm = w.len(mounts.len());
     for m in mounts.iter().take(nm) {
         w.str(&m.source_root);
@@ -821,6 +898,21 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             w.u8(16);
             enc_id(w, id);
         }
+        Request::AttachStreams { id, stdin } => {
+            w.u8(17);
+            enc_id(w, id);
+            w.bool(*stdin);
+        }
+        Request::ExecOwned { id, argv, tty } => {
+            w.u8(18);
+            enc_id(w, id);
+            enc_strs(w, argv);
+            w.bool(*tty);
+        }
+        Request::ExecAck { exec_req_id } => {
+            w.u8(19);
+            w.u32(*exec_req_id);
+        }
     }
 }
 
@@ -901,6 +993,10 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
         Response::SnapshotEnd { head_seq } => {
             w.u8(11);
             w.u64(*head_seq);
+        }
+        Response::Attach { has_stdin } => {
+            w.u8(12);
+            w.bool(*has_stdin);
         }
     }
 }
@@ -986,8 +1082,69 @@ fn dec_sandbox_spec(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
 /// Malformed input or an unknown mount-table version.
 pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
     let mut spec = dec_container_spec_base(r)?;
-    spec.mounts = dec_mounts_tail(r.take_rest())?;
+    let tail = dec_spec_tail(r.take_rest())?;
+    spec.mounts = tail.mounts;
+    spec.stdin = tail.stdin;
+    spec.stdin_once = tail.stdin_once;
     Ok(spec)
+}
+
+/// Decodes the trailing extension of a [`ContainerSpec`] in every layout a
+/// released rt ever wrote: empty (`722d2ae`), [`MOUNTS_WIRE_V1`] (`12500f7`+),
+/// [`SPEC_TAIL_WIRE_V2`] (stdin flags + mounts), or untagged `127db85` legacy
+/// mounts.
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
+    if tail.is_empty() {
+        return Ok(SpecTail::default());
+    }
+    match dec_exact(tail, dec_spec_tail_v2) {
+        Ok(t) => Ok(t),
+        Err(v2_err) => match dec_exact(tail, dec_mounts) {
+            Ok(mounts) => Ok(SpecTail {
+                mounts,
+                stdin: false,
+                stdin_once: false,
+            }),
+            Err(v1_err) => dec_exact(tail, dec_mounts_legacy)
+                .map(|mounts| SpecTail {
+                    mounts,
+                    stdin: false,
+                    stdin_once: false,
+                })
+                .map_err(|_| {
+                    if tail.first() == Some(&SPEC_TAIL_WIRE_V2) {
+                        v2_err
+                    } else {
+                        v1_err
+                    }
+                }),
+        },
+    }
+}
+
+/// Decodes a [`SPEC_TAIL_WIRE_V2`] tail (version byte, non-zero stdin flags,
+/// mounts).
+///
+/// # Errors
+/// Malformed input, unknown version/flags, or zero flags (canonical V2 is
+/// emitted only when `stdin || stdin_once`).
+pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
+    if r.u8()? != SPEC_TAIL_WIRE_V2 {
+        return Err(DecodeError("spec tail version"));
+    }
+    let flags = r.u8()?;
+    if flags == 0 || (flags & !SPEC_FLAG_MASK) != 0 {
+        return Err(DecodeError("spec tail flags"));
+    }
+    let mounts = dec_mount_entries(r)?;
+    Ok(SpecTail {
+        mounts,
+        stdin: (flags & SPEC_FLAG_STDIN) != 0,
+        stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
+    })
 }
 
 /// Runs `f` over `tail` and requires it to consume **every** byte.
@@ -1098,6 +1255,8 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         cpu_period_us: r.u32()?,
         log_path: r.string()?,
         mounts: Vec::new(),
+        stdin: false,
+        stdin_once: false,
     })
 }
 
@@ -1109,6 +1268,10 @@ pub fn dec_mounts(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
     if r.u8()? != MOUNTS_WIRE_V1 {
         return Err(DecodeError("mount table version"));
     }
+    dec_mount_entries(r)
+}
+
+fn dec_mount_entries(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
     // Minimum entry: 3 empty strings (4-byte lengths) + 2 bools + opt tag.
     let nm = r.len(15)?;
     let mut mounts = Vec::with_capacity(nm);
@@ -1253,6 +1416,18 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
         14 => Request::Snapshot,
         15 => Request::Reexec,
         16 => Request::Attach(dec_id(r)?),
+        17 => Request::AttachStreams {
+            id: dec_id(r)?,
+            stdin: r.bool()?,
+        },
+        18 => Request::ExecOwned {
+            id: dec_id(r)?,
+            argv: dec_strs(r)?,
+            tty: r.bool()?,
+        },
+        19 => Request::ExecAck {
+            exec_req_id: r.u32()?,
+        },
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -1309,6 +1484,9 @@ fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
             containers: dec_list(r, dec_status)?,
         },
         11 => Response::SnapshotEnd { head_seq: r.u64()? },
+        12 => Response::Attach {
+            has_stdin: r.bool()?,
+        },
         _ => return Err(DecodeError("response op")),
     })
 }
@@ -1367,28 +1545,33 @@ pub(crate) mod strategies {
             proptest::collection::vec("[A-Z]{1,4}=.{0,6}", 0..4),
             proptest::collection::vec(any::<u32>(), 0..3),
             any::<(bool, bool, u32, u32, u64, u64, u32, u32, u32)>(),
+            any::<(bool, bool)>(),
         )
-            .prop_map(|(id, pod_uid, name, argv, env, groups, t)| ContainerSpec {
-                id,
-                pod_uid,
-                name,
-                argv,
-                env,
-                working_dir: "/w".into(),
-                rootfs: String::new(),
-                readonly_rootfs: t.0,
-                uid: t.2,
-                gid: t.3,
-                groups,
-                no_new_privs: t.1,
-                capabilities: t.4,
-                memory_max: t.5,
-                pids_max: t.6,
-                cpu_quota_us: t.7,
-                cpu_period_us: t.8,
-                log_path: "/var/log/pods/x/0.log".into(),
-                mounts: Vec::new(),
-            })
+            .prop_map(
+                |(id, pod_uid, name, argv, env, groups, t, st)| ContainerSpec {
+                    id,
+                    pod_uid,
+                    name,
+                    argv,
+                    env,
+                    working_dir: "/w".into(),
+                    rootfs: String::new(),
+                    readonly_rootfs: t.0,
+                    uid: t.2,
+                    gid: t.3,
+                    groups,
+                    no_new_privs: t.1,
+                    capabilities: t.4,
+                    memory_max: t.5,
+                    pids_max: t.6,
+                    cpu_quota_us: t.7,
+                    cpu_period_us: t.8,
+                    log_path: "/var/log/pods/x/0.log".into(),
+                    mounts: Vec::new(),
+                    stdin: st.0,
+                    stdin_once: st.1,
+                },
+            )
     }
 
     pub(crate) fn event_kind() -> impl Strategy<Value = EventKind> {
@@ -1458,12 +1641,20 @@ pub(crate) mod strategies {
             proptest::option::of(pod()).prop_map(Request::ListContainers),
             id().prop_map(Request::ContainerStatus),
             id().prop_map(Request::Attach),
+            (id(), any::<bool>()).prop_map(|(id, stdin)| Request::AttachStreams { id, stdin }),
             (
                 id(),
                 proptest::collection::vec(".{0,6}", 0..3),
                 any::<bool>()
             )
                 .prop_map(|(id, argv, tty)| Request::Exec { id, argv, tty }),
+            (
+                id(),
+                proptest::collection::vec(".{0,6}", 0..3),
+                any::<bool>()
+            )
+                .prop_map(|(id, argv, tty)| Request::ExecOwned { id, argv, tty }),
+            any::<u32>().prop_map(|exec_req_id| Request::ExecAck { exec_req_id }),
             any::<u64>().prop_map(|from_seq| Request::SubscribeEvents { from_seq }),
             (pod(), any::<u32>())
                 .prop_map(|(pod_uid, grace_ms)| Request::StopSandbox { pod_uid, grace_ms }),
@@ -1497,6 +1688,7 @@ pub(crate) mod strategies {
                 }
             }),
             any::<u64>().prop_map(|head_seq| Response::SnapshotEnd { head_seq }),
+            any::<bool>().prop_map(|has_stdin| Response::Attach { has_stdin }),
         ]
     }
 }
@@ -1654,6 +1846,8 @@ pub(crate) mod pre_mount_fixtures {
             cpu_period_us: 0,
             log_path: "/var/log/pods/pod-1/ctr-1.log".into(),
             mounts: Vec::new(),
+            stdin: false,
+            stdin_once: false,
         }
     }
 }

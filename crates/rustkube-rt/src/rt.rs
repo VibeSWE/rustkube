@@ -604,6 +604,7 @@ impl Rt {
                 msg.id,
                 msg.pid,
                 fds3,
+                None,
                 msg.status,
                 msg.flags & wire::flags::LOG_ERROR != 0,
                 true,
@@ -1021,6 +1022,13 @@ impl Rt {
                 (a, b) => a.or(b),
             };
         }
+        if let Some(d) = self
+            .conns
+            .next_exec_ack_deadline()
+            .map(|d| d.saturating_duration_since(now))
+        {
+            t = Some(t.map_or(d, |a| a.min(d)));
+        }
         t
     }
 
@@ -1081,7 +1089,14 @@ impl Rt {
     /// `log_incomplete` journal retries (running or done, rate-limited), finalizing
     /// drained containers, answering waiters, streaming events.
     pub(crate) fn tick(&mut self) {
+        let expired = self.conns.expire_exec_acks(Instant::now());
+        if expired > 0 {
+            emit!("RK rt exec_ack_expired count={expired}");
+        }
         for i in 0..self.slots.len() {
+            if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+                l.prune_dead_attach();
+            }
             self.stop_deadline(i);
             self.try_resolve(i);
             self.retry_log_persist(i);

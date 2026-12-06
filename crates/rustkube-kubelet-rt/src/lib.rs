@@ -312,6 +312,11 @@ fn release_pod_cgroup_at(
 
 /// Default receive timeout of a pooled request connection.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Receive timeout for launcher-backed calls (`StartContainer`, `Exec`):
+/// exceeds `rustkube_rt::rt::LAUNCH_TIMEOUT` (30 s) + `LAUNCHER_EXIT_TIMEOUT`
+/// (5 s) so a slow launch is never abandoned mid-flight by a shorter client
+/// timeout.
+pub const LAUNCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 /// Extra receive slack on top of the grace period for deferred stop replies.
 pub const STOP_SLACK: Duration = Duration::from_secs(30);
 /// Maximum exec-probe output kept (upstream `maxReadLength`).
@@ -623,6 +628,8 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_period_us: cfg.resources.cpu_period_us,
         log_path: cfg.log_path.clone(),
         mounts,
+        stdin: cfg.stdin,
+        stdin_once: cfg.stdin_once,
     })
 }
 
@@ -1367,7 +1374,7 @@ impl Inner {
 
     fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
         let mut session = self
-            .call(REQUEST_TIMEOUT, |c| c.exec(id, cmd, false))
+            .call(LAUNCH_REQUEST_TIMEOUT, |c| c.exec(id, cmd, false))
             .map_err(|e| rt_err("exec", &e))?;
         let mut stdio = std::mem::take(&mut session.stdio).into_iter();
         drop(stdio.next()); // stdin: EOF for the exec'd process
@@ -1479,7 +1486,7 @@ impl RtPodRuntime {
         let id = cid(id)?;
         self.blocking(move |i| {
             let mut session = i
-                .call(REQUEST_TIMEOUT, |c| c.exec(id, argv, tty))
+                .call(LAUNCH_REQUEST_TIMEOUT, |c| c.exec(id, argv, tty))
                 .map_err(|e| rt_err("exec", &e))?;
             let stdio = core::mem::take(&mut session.stdio);
             Ok(StreamingExec { stdio, session })
@@ -1494,9 +1501,18 @@ impl RtPodRuntime {
     /// # Errors
     /// An invalid id, or the runtime refusing the attach.
     pub async fn attach_output(&self, id: &str) -> Result<AttachStreams> {
+        self.attach_streams(id, false).await
+    }
+
+    /// Attaches to running container `id` (kubelet `/attach`), optionally
+    /// requesting the container's stdin pipe write end (`stdin: true`).
+    ///
+    /// # Errors
+    /// An invalid id, or the runtime refusing the attach.
+    pub async fn attach_streams(&self, id: &str, stdin: bool) -> Result<AttachStreams> {
         let id = cid(id)?;
         self.blocking(move |i| {
-            i.call(REQUEST_TIMEOUT, |c| c.attach(id))
+            i.call(REQUEST_TIMEOUT, |c| c.attach_streams(id, stdin))
                 .map_err(|e| rt_err("attach", &e))
         })
         .await
@@ -1627,7 +1643,7 @@ impl PodRuntime for RtPodRuntime {
     async fn start_container(&self, id: &str) -> Result<()> {
         let id = cid(id)?;
         self.blocking(move |i| {
-            i.call(REQUEST_TIMEOUT, |c| c.start_container(id))
+            i.call(LAUNCH_REQUEST_TIMEOUT, |c| c.start_container(id))
                 .map_err(|e| rt_err("start container", &e))
         })
         .await
@@ -1776,6 +1792,8 @@ mod tests {
         let mut cfg = container_cfg();
         cfg.security.capabilities = 1 << 12;
         cfg.security.no_new_privs = true;
+        cfg.stdin = true;
+        cfg.stdin_once = true;
         let spec = container_spec(&cfg).expect("spec");
         assert_eq!(spec.env, vec!["A=1".to_owned(), "B=x=y".to_owned()]);
         assert_eq!(spec.id.map(|i| i.as_str().to_owned()), Some(cfg.id.clone()));
@@ -1785,6 +1803,8 @@ mod tests {
         );
         assert_eq!(spec.capabilities, 1 << 12);
         assert!(spec.no_new_privs);
+        assert!(spec.stdin);
+        assert!(spec.stdin_once);
         assert!(
             spec.rootfs.is_empty(),
             "rootfs is filled after the overlay mount"

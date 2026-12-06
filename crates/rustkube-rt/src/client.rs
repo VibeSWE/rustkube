@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::api::{
@@ -35,13 +35,18 @@ pub struct VersionInfo {
     pub exit_info: String,
 }
 
-/// An `Attach` answer: the container's output from now on.
+/// An `Attach` answer: the container's streams from now on.
 #[derive(Debug)]
 pub struct AttachStreams {
+    /// Write end of the container's stdin pipe (`Some` iff stdin was requested
+    /// and the container was created with `stdin: true` and its stdin is still
+    /// open).
+    pub stdin: Option<OwnedFd>,
     /// Read end of the stdout pipe (both streams, merged, from an rt predating
     /// the split: then [`Self::stderr`] is `None`).
     pub stdout: OwnedFd,
-    /// Read end of the stderr pipe.
+    /// Read end of the stderr pipe (`None` when talking to an older rt that
+    /// supports only the legacy 1-FD merged `Attach`).
     pub stderr: Option<OwnedFd>,
 }
 
@@ -99,14 +104,28 @@ fn unexpected(r: &Response) -> io::Error {
     )
 }
 
+fn is_peer_drop(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
+}
+
 /// API client.
 #[derive(Debug)]
 pub struct Client {
     fd: OwnedFd,
+    path: Option<PathBuf>,
+    connect_timeout: Duration,
+    recv_timeout: Option<Duration>,
     next_id: u32,
     buf: Vec<u8>,
     scratch: Vec<u8>,
     events: VecDeque<Event>,
+    subscribed: bool,
+    legacy_attach: bool,
+    legacy_exec: bool,
+    exec_owned_confirmed: bool,
     /// `ResyncRequired{oldest, head}` pushed on the event stream.
     pub resync: Option<(u64, u64)>,
 }
@@ -134,24 +153,55 @@ impl Client {
             rustix::net::sockopt::Timeout::Send,
             Some(Duration::from_secs(10)),
         )?;
-        let c = Self {
+        let mut c = Self {
             fd,
+            path: Some(path.to_path_buf()),
+            connect_timeout: timeout,
+            recv_timeout: None,
             next_id: 1,
             buf: Vec::new(),
             scratch: Vec::new(),
             events: VecDeque::new(),
+            subscribed: false,
+            legacy_attach: false,
+            legacy_exec: false,
+            exec_owned_confirmed: false,
             resync: None,
         };
         c.set_timeout(Some(Duration::from_secs(10)))?;
         Ok(c)
     }
 
+    fn reconnect(&mut self) -> io::Result<()> {
+        let Some(path) = self.path.as_deref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cannot reconnect without socket path",
+            ));
+        };
+        let fd = transport::connect_timeout(path, self.connect_timeout)?;
+        rustix::net::sockopt::set_socket_timeout(
+            &fd,
+            rustix::net::sockopt::Timeout::Send,
+            Some(Duration::from_secs(10)),
+        )?;
+        rustix::net::sockopt::set_socket_timeout(
+            &fd,
+            rustix::net::sockopt::Timeout::Recv,
+            self.recv_timeout,
+        )?;
+        self.fd = fd;
+        self.buf.clear();
+        Ok(())
+    }
+
     /// Receive timeout (`None` = block forever).
     ///
     /// # Errors
     /// `setsockopt` failure.
-    pub fn set_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+    pub fn set_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
         rustix::net::sockopt::set_socket_timeout(&self.fd, rustix::net::sockopt::Timeout::Recv, t)?;
+        self.recv_timeout = t;
         Ok(())
     }
 
@@ -385,7 +435,10 @@ impl Client {
     /// See [`Self::call`].
     pub fn subscribe(&mut self, from_seq: u64) -> io::Result<u64> {
         match self.call(Request::SubscribeEvents { from_seq })? {
-            Response::Subscribed { head_seq, .. } => Ok(head_seq),
+            Response::Subscribed { head_seq, .. } => {
+                self.subscribed = true;
+                Ok(head_seq)
+            }
             Response::ResyncRequired {
                 oldest_seq,
                 head_seq,
@@ -470,7 +523,9 @@ impl Client {
         }
     }
 
-    /// `Exec`.
+    /// `Exec` (negotiates [`Request::ExecOwned`] + [`Request::ExecAck`] so rt
+    /// kills any process whose reply was lost; falls back transparently to
+    /// legacy [`Request::Exec`] against an older rt).
     ///
     /// # Errors
     /// See [`Self::call`].
@@ -480,6 +535,49 @@ impl Client {
         argv: Vec<String>,
         tty: bool,
     ) -> io::Result<ExecSession> {
+        if !self.legacy_exec {
+            let req_id = self.send(Request::ExecOwned {
+                id,
+                argv: argv.clone(),
+                tty,
+            })?;
+            match self.response(req_id) {
+                Ok((Response::Exec { pid, .. }, fds)) => {
+                    self.exec_owned_confirmed = true;
+                    let mut it = fds.into_iter();
+                    let pidfd = it
+                        .next()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no pidfd"))?;
+                    if let Err(e) = self.call_ok(Request::ExecAck {
+                        exec_req_id: req_id,
+                    }) {
+                        let _ = rustix::process::pidfd_send_signal(
+                            &pidfd,
+                            rustix::process::Signal::KILL,
+                        );
+                        return Err(e);
+                    }
+                    return Ok(ExecSession {
+                        pid,
+                        pidfd,
+                        stdio: it.collect(),
+                    });
+                }
+                Ok((other, _)) => return Err(unexpected(&other)),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    self.legacy_exec = true;
+                }
+                Err(e)
+                    if !self.exec_owned_confirmed
+                        && !self.subscribed
+                        && is_peer_drop(&e)
+                        && self.reconnect().is_ok() =>
+                {
+                    self.legacy_exec = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let req_id = self.send(Request::Exec { id, argv, tty })?;
         match self.response(req_id)? {
             (Response::Exec { pid, .. }, fds) => {
@@ -497,23 +595,75 @@ impl Client {
         }
     }
 
-    /// `Attach`: read ends of pipes carrying the container's raw output.
+    /// `Attach` (output-only convenience wrapper around [`Self::attach_streams`]).
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn attach(&mut self, id: ContainerId) -> io::Result<AttachStreams> {
+        self.attach_streams(id, false)
+    }
+
+    /// Split-stream `Attach` (with optional container stdin when `stdin` is
+    /// `true`), falling back cleanly to legacy single-FD merged [`Request::Attach`]
+    /// when talking to an older rt.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn attach_streams(&mut self, id: ContainerId, stdin: bool) -> io::Result<AttachStreams> {
+        if !self.legacy_attach {
+            let req_id = self.send(Request::AttachStreams { id, stdin })?;
+            match self.response(req_id) {
+                Ok((Response::Attach { has_stdin }, fds)) => {
+                    let mut it = fds.into_iter();
+                    let stdout = it.next().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "no stdout fd")
+                    })?;
+                    let stderr = it.next().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "no stderr fd")
+                    })?;
+                    let stdin_fd = if has_stdin {
+                        Some(it.next().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "no stdin fd")
+                        })?)
+                    } else {
+                        None
+                    };
+                    return Ok(AttachStreams {
+                        stdin: stdin_fd,
+                        stdout,
+                        stderr: Some(stderr),
+                    });
+                }
+                Ok((other, _)) => return Err(unexpected(&other)),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    self.legacy_attach = true;
+                }
+                Err(e) if !self.subscribed && is_peer_drop(&e) && self.reconnect().is_ok() => {
+                    self.legacy_attach = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let merged = self.attach_legacy(id)?;
+        Ok(AttachStreams {
+            stdin: None,
+            stdout: merged,
+            stderr: None,
+        })
+    }
+
+    /// Legacy single-FD merged `Attach` (`Request::Attach(id)`): receives one
+    /// pipe read end carrying both stdout and stderr.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn attach_legacy(&mut self, id: ContainerId) -> io::Result<OwnedFd> {
         let req_id = self.send(Request::Attach(id))?;
         match self.response(req_id)? {
-            (Response::Ok, fds) => {
-                let mut it = fds.into_iter();
-                let stdout = it
-                    .next()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no fd"))?;
-                Ok(AttachStreams {
-                    stdout,
-                    stderr: it.next(),
-                })
-            }
+            (Response::Ok, fds) => fds
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no fd")),
             (other, _) => Err(unexpected(&other)),
         }
     }

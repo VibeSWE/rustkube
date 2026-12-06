@@ -839,6 +839,18 @@ async fn pump_pty(
         exit_res
     };
 
+    // Unrequested PTY output is still drained concurrently with exit (upstream
+    // `io.Discard`), never awaited for EOF: a process writing more than the PTY
+    // buffer never deadlocks, and a background child holding the slave cannot
+    // keep the session open.
+    let discard_io = (!opts.stdout).then(|| Arc::clone(&master_io));
+    let discard_fut = async move {
+        if let Some(fd) = discard_io {
+            drain_fd_ref(&fd).await;
+        }
+        core::future::pending::<()>().await;
+    };
+
     let stdin_queue = Arc::new(PtyStdinQueue::new(max_ws_message));
     let ctrl_queue = Arc::clone(&stdin_queue);
     let ctrl_io = Arc::clone(&master_io);
@@ -909,6 +921,7 @@ async fn pump_pty(
     };
 
     tokio::pin!(done_fut);
+    tokio::pin!(discard_fut);
     tokio::pin!(ctrl_fut);
     tokio::pin!(resize_fut);
     tokio::pin!(writer_fut);
@@ -919,6 +932,7 @@ async fn pump_pty(
     loop {
         tokio::select! {
             exit_res = &mut done_fut => return exit_res,
+            () = &mut discard_fut => {}
             () = &mut resize_fut, if resize_active => {
                 resize_active = false;
             }
@@ -1054,11 +1068,16 @@ async fn pump_pipes(
     }
 }
 
+/// Reads `fd` to EOF, discarding every byte.
+async fn drain_fd_ref(fd: &FdIo) {
+    let mut buf = vec![0u8; IO_CHUNK_BYTES];
+    while matches!(fd.read(&mut buf).await, Ok(n) if n > 0) {}
+}
+
 /// Reads `fd` (if any) to EOF, discarding every byte.
 async fn drain_fd(fd: Option<FdIo>) {
     if let Some(fd) = fd {
-        let mut buf = vec![0u8; IO_CHUNK_BYTES];
-        while matches!(fd.read(&mut buf).await, Ok(n) if n > 0) {}
+        drain_fd_ref(&fd).await;
     }
 }
 
@@ -1421,5 +1440,62 @@ mod tests {
             .expect("server task did not finish")
             .unwrap()
             .unwrap();
+    }
+
+    /// R2 P1-1: a valid TTY session with `stdin=true, stdout=false` whose
+    /// process floods far more than the kernel PTY buffer neither deadlocks
+    /// nor forwards any output: the PTY master is drained and discarded
+    /// concurrently with process exit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrequested_pty_output_flood_is_drained_not_deadlocking() {
+        use rustix::pty::OpenptFlags;
+
+        let master =
+            rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+                .expect("openpt");
+        rustix::pty::grantpt(&master).expect("grantpt");
+        rustix::pty::unlockpt(&master).expect("unlockpt");
+        let slave = rustix::pty::ioctl_tiocgptpeer(
+            &master,
+            OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+        )
+        .expect("tiocgptpeer");
+        let slave_out = slave.try_clone().expect("clone slave stdout");
+        let slave_err = slave.try_clone().expect("clone slave stderr");
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("head -c 262144 /dev/zero | tr '\\0' 'A'; exit 7")
+            .stdin(std::process::Stdio::from(slave))
+            .stdout(std::process::Stdio::from(slave_out))
+            .stderr(std::process::Stdio::from(slave_err))
+            .spawn()
+            .expect("spawn sh on pty");
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            let status = tokio::task::spawn_blocking(move || child.wait())
+                .await
+                .expect("join")
+                .expect("wait");
+            Ok(status.code().unwrap_or(-1))
+        });
+        let (tx, mut out_rx) = mpsc::channel(1024);
+        let (_stdin_tx, stdin_rx) = mpsc::channel(1);
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: false,
+            stderr: false,
+            tty: true,
+        };
+        let code = tokio::time::timeout(
+            Duration::from_secs(30),
+            pump_pty(master, opts, exit, &tx, stdin_rx, None, None, 1 << 20),
+        )
+        .await
+        .expect("a tty+stdin-only exec flooding the PTY must not deadlock")
+        .expect("exit");
+        assert_eq!(code, 7);
+        drop(tx);
+        if let Some(msg) = out_rx.recv().await {
+            panic!("unrequested PTY output leaked: {msg:?}");
+        }
     }
 }

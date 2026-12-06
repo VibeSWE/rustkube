@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import http.server
 import json
 import os
@@ -61,8 +62,10 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKEW_DIR = SCRIPT_DIR.parent / "kubectl-skew-harness"
@@ -116,6 +119,41 @@ MODES = ("websocket", "spdy")
 
 class GateFailure(Exception):
     pass
+
+
+class GateInterrupted(BaseException):
+    """Raised on SIGTERM/SIGINT so `finally:` teardown and `WorkDir.__exit__`
+    always run before the process exits."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = str(signum)
+        super().__init__(f"interrupted by {name} ({signum})")
+
+
+@contextlib.contextmanager
+def install_signal_handlers() -> Iterator[None]:
+    """Convert SIGTERM and SIGINT into `GateInterrupted` so cleanup always runs."""
+    prev: dict[int, Any] = {}
+
+    def handle(signum: int, _frame: Any) -> None:
+        # Mask repeated termination signals while teardown executes so cleanup
+        # finishes killing the server process group and removing the work dir.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise GateInterrupted(signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        prev[sig] = signal.getsignal(sig)
+        signal.signal(sig, handle)
+    try:
+        yield
+    finally:
+        for sig, old in prev.items():
+            signal.signal(sig, old)
 
 
 def check(cond: bool, msg: str) -> None:
@@ -333,10 +371,13 @@ class WorkDir:
         return self.path
 
     def __exit__(self, *_exc: Any) -> None:
-        if self.owned:
-            shutil.rmtree(self.path, ignore_errors=True)
+        if self.owned and self.path.exists():
+            try:
+                shutil.rmtree(self.path)
+            except OSError as e:
+                raise GateFailure(f"could not remove owned work dir {self.path}: {e}") from e
             if self.path.exists():
-                log(f"could not remove work dir {self.path}")
+                raise GateFailure(f"owned work dir still exists after removal: {self.path}")
 
 
 def openssl(*argv: str) -> None:
@@ -554,8 +595,9 @@ class Gate:
                "--no-metrics", "--no-proxy", "--node-name", NODE_NAME, "--node-ip", self.node_ip,
                "--kubeconfig", str(self.kubeconfig), "--proxy-backend-ca", str(self.backend_ca[0])]
         log(f"starting {' '.join(cmd)}")
-        self.server = subprocess.Popen(cmd, stdout=self.server_log.open("wb"), stderr=subprocess.STDOUT,
-                                       start_new_session=True)
+        with self.server_log.open("wb") as log_fp:
+            self.server = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
 
         def ready() -> bool:
             check(self.server is not None and self.server.poll() is None, "server exited during start-up")
@@ -592,9 +634,15 @@ class Gate:
             if p.poll() is None:
                 p.kill()
                 p.wait()
-        if self.server is not None and self.server.poll() is None:
-            os.killpg(self.server.pid, signal.SIGKILL)
-            self.server.wait()
+        if self.server is not None:
+            # Kill the entire process group (even if the leader already exited
+            # and left grandchildren behind in its session) and reap the server.
+            try:
+                os.killpg(self.server.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if self.server.poll() is None:
+                self.server.wait()
         if self.backend is not None:
             self.backend.close()
         for listener in self.listeners:
@@ -1329,6 +1377,109 @@ class SelfTest(unittest.TestCase):
         finally:
             shutil.rmtree(keep)
 
+    def test_work_dir_removal_failure_is_fatal(self) -> None:
+        created: Path | None = None
+        try:
+            with self.assertRaises(GateFailure) as ctx:
+                with mock.patch.object(shutil, "rmtree", side_effect=PermissionError("denied")):
+                    with WorkDir(None) as work:
+                        created = work
+                        (work / "admin.key").write_text("secret")
+            self.assertIn("could not remove owned work dir", str(ctx.exception))
+        finally:
+            if created is not None and created.exists():
+                shutil.rmtree(created)
+
+    def test_sigterm_cancels_gate_and_cleans_up_server_and_workdir(self) -> None:
+        def pid_alive(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        helper_dir = Path(tempfile.mkdtemp(prefix="rk-np-gate-sigterm-"))
+        ready_file = helper_dir / "ready.json"
+        fake_kubectl = helper_dir / "fake-kubectl.py"
+        fake_server = helper_dir / "fake-server.py"
+        fake_kubectl.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if 'version' in sys.argv:\n"
+            f"    print(json.dumps({{'clientVersion': {{'gitVersion': {KUBECTL_VERSION!r}}}}}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        fake_server.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, subprocess, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "data_dir = pathlib.Path(args[args.index('--data-dir') + 1])\n"
+            "work_dir = data_dir.parent\n"
+            "(work_dir / 'dummy.key').write_text('secret')\n"
+            "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"pathlib.Path({str(ready_file)!r}).write_text(json.dumps({{\n"
+            "    'server_pid': os.getpid(),\n"
+            "    'grandchild_pid': grandchild.pid,\n"
+            "    'work_dir': str(work_dir),\n"
+            "}))\n"
+            "time.sleep(60)\n"
+        )
+        os.chmod(fake_kubectl, 0o700)
+        os.chmod(fake_server, 0o700)
+        proc: subprocess.Popen[str] | None = None
+        server_pid: int | None = None
+        grandchild_pid: int | None = None
+        work_dir: Path | None = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()),
+                 "--server-bin", str(fake_server),
+                 "--kubectl", str(fake_kubectl),
+                 "--node-ip", "127.0.0.1"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            info = wait_until(
+                "fake server start",
+                15,
+                lambda: json.loads(ready_file.read_text()) if ready_file.exists() else None,
+                0.05,
+            )
+            server_pid = int(info["server_pid"])
+            grandchild_pid = int(info["grandchild_pid"])
+            work_dir = Path(info["work_dir"])
+            self.assertTrue(pid_alive(server_pid))
+            self.assertTrue(pid_alive(grandchild_pid))
+            self.assertTrue(work_dir.exists())
+
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=15)
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            # Server process group and owned temp directory must both be gone.
+            wait_until("server dead", 5, lambda: not pid_alive(server_pid), 0.05)
+            wait_until("grandchild dead", 5, lambda: not pid_alive(grandchild_pid), 0.05)
+            self.assertFalse(work_dir.exists(), f"owned work dir leaked: {work_dir}")
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            for pid in (server_pid, grandchild_pid):
+                if pid is not None and pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if work_dir is not None and work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
+            shutil.rmtree(helper_dir, ignore_errors=True)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1346,13 +1497,23 @@ def main(argv: list[str] | None = None) -> int:
     if not args.server_bin:
         ap.error("--server-bin is required")
     started = time.monotonic()
-    with WorkDir(args.work_dir) as work:
-        gate = Gate(args, work)
+    gate: Gate | None = None
+    with install_signal_handlers():
         try:
-            gate.run()
+            with WorkDir(args.work_dir) as work:
+                gate = Gate(args, work)
+                gate.run()
+        except GateInterrupted as e:
+            done = len(gate.checks) if gate is not None else 0
+            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {e}")
+            return 128 + e.signum
         except (GateFailure, subprocess.CalledProcessError, OSError) as e:
-            print(f"apiserver-node-proxy gate: FAIL after {len(gate.checks)} checks: {e}")
+            done = len(gate.checks) if gate is not None else 0
+            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {e}")
             return 1
+    if gate is None:
+        print("apiserver-node-proxy gate: FAIL, gate never initialized")
+        return 1
     problems = verdict_problems(gate.checks)
     if problems:
         print(f"apiserver-node-proxy gate: FAIL, incomplete run: {problems}")

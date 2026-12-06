@@ -233,6 +233,8 @@ pub struct LaunchSpec {
     pub volume_root_ident: Option<(u64, u64)>,
     /// Bind mounts (the [`crate::api::MountSpec`] confinement contract).
     pub mounts: Vec<LaunchMount>,
+    /// Attach container fd 0 to a stdin pipe handed back to rt (`container`/`init` only).
+    pub stdin: bool,
     /// Allocate a pty (`exec` only).
     pub tty: bool,
     /// Sandbox hostname (`sandbox` only).
@@ -387,6 +389,7 @@ impl LaunchSpec {
             }
             "--readonly-rootfs" => self.readonly_rootfs = true,
             "--no-new-privs" => self.no_new_privs = true,
+            "--stdin" => self.stdin = true,
             "--tty" => self.tty = true,
             _ => return Err(bad("unknown launcher argument")),
         }
@@ -477,6 +480,7 @@ impl LaunchSpec {
         for (k, on) in [
             ("--readonly-rootfs", self.readonly_rootfs),
             ("--no-new-privs", self.no_new_privs),
+            ("--stdin", self.stdin),
             ("--tty", self.tty),
         ] {
             if on {
@@ -624,6 +628,10 @@ fn await_commit(sock: BorrowedFd<'_>, id: ContainerId, pid: i32) -> io::Result<(
 /// Record rt (to the launcher) and the launcher (to `init`) use to hand over
 /// the pinned `--volume-root` fd (`SCM_RIGHTS`, exactly one fd, matching id).
 pub const VOLUME_ROOT_HANDOFF: wire::Op = wire::Op::Entry;
+
+/// Record the launcher uses to hand the container's stdin pipe read end to
+/// `init` over the status socket (`SCM_RIGHTS`, exactly one fd, matching id).
+pub const STDIN_HANDOFF: wire::Op = wire::Op::Store;
 
 /// Prefix of a launcher setup-error report: a raw `SOCK_SEQPACKET` datagram
 /// (never a [`wire::Msg`], whose `RKA` magic it cannot match) sent on the
@@ -780,6 +788,29 @@ pub fn receive_volume_root(
     }
 }
 
+/// Receives the container's stdin pipe read end ([`STDIN_HANDOFF`]) on `sock`.
+///
+/// # Errors
+/// Timeout, EOF, or a foreign / fd-less record.
+fn receive_stdin(sock: BorrowedFd<'_>, id: ContainerId) -> io::Result<OwnedFd> {
+    if !wait_readable(Some(sock), INIT_STATUS_TIMEOUT_SECS * 1000) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "no container stdin pipe handed over",
+        ));
+    }
+    match wire::recv(sock)? {
+        Some((m, mut fds)) if m.op == STDIN_HANDOFF && m.id == id && fds.count() == 1 => fds
+            .take1()
+            .ok_or_else(|| bad("container stdin pipe fd missing")),
+        Some(_) => Err(bad("unexpected record instead of container stdin pipe")),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "control socket closed before container stdin pipe",
+        )),
+    }
+}
+
 /// Encodes a [`LAUNCH_ERROR_MAGIC`] report for `err` (bounded, valid UTF-8).
 #[must_use]
 pub fn encode_launch_error(err: &str) -> Vec<u8> {
@@ -910,9 +941,15 @@ fn launch_payload(
     let cloexec = rustix::pipe::PipeFlags::CLOEXEC;
     let (out_r, out_w) = rustix::pipe::pipe_with(cloexec)?;
     let (err_r, err_w) = rustix::pipe::pipe_with(cloexec)?;
+    let (in_r, in_w) = if spec.stdin {
+        let (r, w) = rustix::pipe::pipe_with(cloexec)?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
     // `init`'s status channel: a `SOCK_SEQPACKET` pair (EOF exactly when the
     // payload `execve` closed init's `CLOEXEC` end), which also carries the
-    // pinned `--volume-root` fd to `init` (`SCM_RIGHTS`).
+    // pinned `--volume-root` fd and optional stdin read end to `init` (`SCM_RIGHTS`).
     let (st_r, st_w) = rustix::net::socketpair(
         rustix::net::AddressFamily::UNIX,
         rustix::net::SocketType::SEQPACKET,
@@ -939,6 +976,12 @@ fn launch_payload(
             return Err(kill_child(&mut child, e));
         }
     }
+    if let Some(in_r) = in_r {
+        let handoff = Msg::for_id(STDIN_HANDOFF, id, 0);
+        if let Err(e) = wire::send(&st_r, &handoff, &[in_r.as_fd()]) {
+            return Err(kill_child(&mut child, e));
+        }
+    }
     if let Err(e) = read_init_status(&st_r) {
         return Err(kill_child(&mut child, e));
     }
@@ -947,10 +990,19 @@ fn launch_payload(
         aux: f,
         ..Msg::for_id(Op::Launched, id, raw_pid)
     };
-    if let Err(e) = wire::send(sock, &msg, &[pidfd.as_fd(), out_r.as_fd(), err_r.as_fd()]) {
+    let sent = if let Some(in_w) = in_w.as_ref() {
+        wire::send(
+            sock,
+            &msg,
+            &[pidfd.as_fd(), out_r.as_fd(), err_r.as_fd(), in_w.as_fd()],
+        )
+    } else {
+        wire::send(sock, &msg, &[pidfd.as_fd(), out_r.as_fd(), err_r.as_fd()])
+    };
+    if let Err(e) = sent {
         return Err(kill_child(&mut child, e));
     }
-    drop((out_r, err_r)); // rt owns the read ends now
+    drop((out_r, err_r, in_w)); // rt owns the pipe ends now
     // Uncommitted until rt's ACK: rt dying here must not leave an untracked payload.
     if let Err(e) = await_commit(sock, id, raw_pid) {
         return Err(kill_child(&mut child, e));
@@ -2575,15 +2627,24 @@ pub fn run_init(spec: &LaunchSpec) -> u8 {
             };
             build_mounts(spec, vroot.as_ref())?;
         }
-        let devnull = step(
-            "open /dev/null",
-            rustix::fs::open(
-                "/dev/null",
-                rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            ),
-        )?;
-        step("stdin=/dev/null", rustix::stdio::dup2_stdin(&devnull))?;
+        if spec.stdin {
+            let id = spec.id.ok_or_else(|| bad("missing --id"))?;
+            let st = status
+                .as_ref()
+                .ok_or_else(|| bad("no launcher status channel"))?;
+            let in_r = receive_stdin(st.as_fd(), id)?;
+            step("stdin=pipe", rustix::stdio::dup2_stdin(&in_r))?;
+        } else {
+            let devnull = step(
+                "open /dev/null",
+                rustix::fs::open(
+                    "/dev/null",
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                ),
+            )?;
+            step("stdin=/dev/null", rustix::stdio::dup2_stdin(&devnull))?;
+        }
         if let Some(w) = &spec.workdir {
             step("chdir workdir", rustix::process::chdir(w))?;
         }

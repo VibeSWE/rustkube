@@ -436,22 +436,25 @@ async fn rt_attach(
     c: &ContainerInfo,
     req: &StreamRequest,
 ) -> Result<ProcessIo, BackendError> {
-    // The container's stdin is `/dev/null` (see the module docs): attached
-    // input is accepted and discarded, as containerd does for a container
-    // without `stdin: true`.
-    let stdin = if req.stdin {
-        let (sink, theirs) = stream_pair()?;
-        Some((sink, theirs))
-    } else {
-        None
-    };
     let out = rt
-        .attach_output(&c.id)
+        .attach_streams(&c.id, req.stdin)
         .await
         .map_err(|e| runtime_error(&e))?;
+    // When the container was started with `stdin: true` (and its stdin has not
+    // yet been closed by `stdinOnce`), the runtime hands back the write end of
+    // the container's stdin pipe. Otherwise (container `stdin: false`, closed
+    // `stdinOnce`, or an older runtime), accept and discard attached input as
+    // containerd does for a container without an open stdin.
+    let (sink, stdin) = if !req.stdin {
+        (None, None)
+    } else if let Some(fd) = out.stdin {
+        (None, Some(fd))
+    } else {
+        let (sink, theirs) = stream_pair()?;
+        (Some(sink), Some(theirs))
+    };
     let rt = Arc::clone(rt);
     let (pod_uid, id) = (c.pod_uid.clone(), c.id.clone());
-    let (sink, stdin) = stdin.map_or((None, None), |(a, b)| (Some(a), Some(b)));
     let exit = Box::pin(async move {
         let watch = async {
             loop {
@@ -1114,6 +1117,14 @@ mod tests {
             pub(super) children: Vec<Child>,
             /// Attach pipe write ends (kept open).
             pub(super) attach_writers: Vec<OwnedFd>,
+            /// Optional container stdin pipe write end (`stdin: true`).
+            pub(super) container_stdin: Option<OwnedFd>,
+            /// Mirrors `stdinOnce` for `container_stdin`.
+            pub(super) container_stdin_once: bool,
+            /// Simulate a pre-upgrade `rustkube-rt` that rejects unknown op `17`
+            /// (`AttachStreams`) by dropping the connection, and answers legacy
+            /// `Attach` with 1 merged FD.
+            pub(super) legacy_attach_only: bool,
         }
 
         pub(super) struct FakeRt {
@@ -1189,7 +1200,9 @@ mod tests {
                 let Ok(Frame::Request { req_id, req }) = api::decode_frame(&buf[..n]) else {
                     return;
                 };
-                let (resp, fds) = answer(req, st);
+                let Some((resp, fds)) = answer(req, st) else {
+                    return;
+                };
                 assert!(api::encode_frame(
                     &mut out,
                     &Frame::Response { req_id, resp }
@@ -1201,8 +1214,8 @@ mod tests {
             }
         }
 
-        fn answer(req: Request, st: &Mutex<State>) -> (Response, Vec<OwnedFd>) {
-            match req {
+        fn answer(req: Request, st: &Mutex<State>) -> Option<(Response, Vec<OwnedFd>)> {
+            Some(match req {
                 Request::ListSandboxes => {
                     let list = st.lock().unwrap().sandboxes.clone();
                     (Response::Sandboxes { list, more: false }, Vec::new())
@@ -1218,7 +1231,7 @@ mod tests {
                         .collect();
                     (Response::Containers { list, more: false }, Vec::new())
                 }
-                Request::Exec { argv, .. } => {
+                Request::Exec { argv, .. } | Request::ExecOwned { argv, .. } => {
                     let mut child = Command::new(&argv[0])
                         .args(&argv[1..])
                         .stdin(Stdio::piped())
@@ -1254,13 +1267,38 @@ mod tests {
                         fds,
                     )
                 }
-                Request::Attach(_) => {
+                Request::ExecAck { .. } => (Response::Ok, Vec::new()),
+                Request::AttachStreams { stdin, .. } => {
+                    let mut g = st.lock().unwrap();
+                    if g.legacy_attach_only {
+                        return None;
+                    }
                     let (out_r, out_w) = rustix::pipe::pipe().unwrap();
                     let (err_r, err_w) = rustix::pipe::pipe().unwrap();
                     rustix::io::write(&out_w, b"attach-stdout\n").unwrap();
                     rustix::io::write(&err_w, b"attach-stderr\n").unwrap();
-                    st.lock().unwrap().attach_writers.extend([out_w, err_w]);
-                    (Response::Ok, vec![out_r, err_r])
+                    g.attach_writers.extend([out_w, err_w]);
+                    let stdin_fd = if stdin {
+                        if g.container_stdin_once {
+                            g.container_stdin.take()
+                        } else {
+                            g.container_stdin.as_ref().map(|f| f.try_clone().unwrap())
+                        }
+                    } else {
+                        None
+                    };
+                    let has_stdin = stdin_fd.is_some();
+                    let mut fds = vec![out_r, err_r];
+                    if let Some(fd) = stdin_fd {
+                        fds.push(fd);
+                    }
+                    (Response::Attach { has_stdin }, fds)
+                }
+                Request::Attach(_) => {
+                    let (merged_r, merged_w) = rustix::pipe::pipe().unwrap();
+                    rustix::io::write(&merged_w, b"attach-stdout\nattach-stderr\n").unwrap();
+                    st.lock().unwrap().attach_writers.push(merged_w);
+                    (Response::Ok, vec![merged_r])
                 }
                 other => (
                     Response::Error {
@@ -1269,7 +1307,7 @@ mod tests {
                     },
                     Vec::new(),
                 ),
-            }
+            })
         }
     }
 
@@ -1521,6 +1559,113 @@ mod tests {
         }
         assert!(!session.is_finished());
         session.abort();
+    }
+
+    /// R2 P1-4: production attach delivers attached stdin bytes directly into a
+    /// container started with `stdin: true` — keeping stdin open across attaches
+    /// for `stdinOnce: false` and closing it (EOF) on first disconnect for
+    /// `stdinOnce: true`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rt_attach_delivers_stdin_for_stdin_containers() {
+        let (rt, backend) = rt_backend("x");
+        let req = StreamRequest {
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            ..StreamRequest::default()
+        };
+
+        // stdin: true, stdinOnce: false -> stays open across two attach sessions.
+        let (in_r, in_w) = rustix::pipe::pipe().unwrap();
+        {
+            let mut g = rt.state.lock().unwrap();
+            g.container_stdin = Some(in_w);
+            g.container_stdin_once = false;
+        }
+        let in_r = FdStream::new(in_r).unwrap();
+        let mut buf = [0_u8; 64];
+
+        let io1 = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        let ProcessStdio::Pipes {
+            stdin: Some(stdin1),
+            ..
+        } = io1.stdio
+        else {
+            panic!("expected pipes with stdin");
+        };
+        rustix::io::write(&stdin1, b"first\n").unwrap();
+        drop(stdin1);
+        drop(io1.exit);
+        let n = in_r.read(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..n).unwrap(), b"first\n");
+
+        let io2 = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        let ProcessStdio::Pipes {
+            stdin: Some(stdin2),
+            ..
+        } = io2.stdio
+        else {
+            panic!("expected pipes with stdin on second attach");
+        };
+        rustix::io::write(&stdin2, b"second\n").unwrap();
+        drop(stdin2);
+        drop(io2.exit);
+        let n = in_r.read(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..n).unwrap(), b"second\n");
+
+        // stdin: true, stdinOnce: true -> EOF immediately after first attach disconnects.
+        let (once_r, once_w) = rustix::pipe::pipe().unwrap();
+        {
+            let mut g = rt.state.lock().unwrap();
+            g.container_stdin = Some(once_w);
+            g.container_stdin_once = true;
+        }
+        let once_r = FdStream::new(once_r).unwrap();
+        let io3 = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        let ProcessStdio::Pipes {
+            stdin: Some(stdin3),
+            ..
+        } = io3.stdio
+        else {
+            panic!("expected pipes with stdin");
+        };
+        rustix::io::write(&stdin3, b"only-once\n").unwrap();
+        let n = once_r.read(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..n).unwrap(), b"only-once\n");
+        drop(stdin3);
+        drop(io3.exit);
+        let eof = tokio::time::timeout(Duration::from_secs(5), once_r.read(&mut buf))
+            .await
+            .expect("stdinOnce must deliver EOF after first attach disconnects")
+            .unwrap();
+        assert_eq!(eof, 0);
+    }
+
+    /// R2 P1-5: a new client talking to an older runtime (that rejects
+    /// `AttachStreams` by dropping the connection) falls back cleanly to legacy
+    /// 1-FD merged `Attach` and receives both stdout and stderr.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rt_attach_falls_back_to_legacy_single_fd_runtime() {
+        let (rt, backend) = rt_backend("x");
+        rt.state.lock().unwrap().legacy_attach_only = true;
+        let req = StreamRequest {
+            stdout: true,
+            stderr: true,
+            ..StreamRequest::default()
+        };
+        let ProcessIo { stdio, exit } = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        drop(exit);
+        let ProcessStdio::Pipes {
+            stdin: None,
+            stdout: Some(stdout),
+            stderr: None,
+        } = stdio
+        else {
+            panic!("legacy fallback must return single merged stdout fd: {stdio:?}");
+        };
+        let mut buf = [0_u8; 64];
+        let n = rustix::io::read(&stdout, &mut buf).unwrap();
+        assert_eq!(buf.get(..n).unwrap(), b"attach-stdout\nattach-stderr\n");
     }
 
     /// R1 P1-6 (`--fake-runtime`): dropping a simulated session's exit future

@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use crate::api::{self, Frame, Response};
 use crate::journal::Journal;
@@ -27,6 +28,57 @@ pub const MAX_CONNS: usize = 64;
 pub const MAX_OUT_BYTES: usize = 8 * 1024 * 1024;
 /// Event streaming pauses while more than this is queued (resumes on `EPOLLOUT`).
 pub const EVENT_HIGH_WATER: usize = 256 * 1024;
+/// How long an `ExecOwned` reply waits after `sendmsg` for [`crate::api::Request::ExecAck`]
+/// before rt concludes the reply was lost and `SIGKILL`s the exec process.
+pub const EXEC_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runtime-side kill ownership of an exec'd process until its reply is
+/// delivered (and, for `ExecOwned`, acknowledged by the client). Dropping an
+/// armed guard immediately `SIGKILL`s the process through its pidfd.
+#[derive(Debug)]
+pub struct ExecGuard {
+    pidfd: Option<OwnedFd>,
+}
+
+impl ExecGuard {
+    /// Arms a kill-on-drop guard for `pidfd`.
+    #[must_use]
+    pub fn new(pidfd: OwnedFd) -> Self {
+        Self { pidfd: Some(pidfd) }
+    }
+
+    /// Releases ownership without killing the process.
+    pub fn disarm(&mut self) {
+        self.pidfd = None;
+    }
+}
+
+impl Drop for ExecGuard {
+    fn drop(&mut self) {
+        if let Some(pidfd) = self.pidfd.take() {
+            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// Kill-ownership handoff policy attached to an outgoing `Response::Exec` frame.
+#[derive(Debug)]
+pub enum ExecHandoff {
+    /// Legacy `Request::Exec`: kill if `sendmsg` fails or the connection drops
+    /// before `sendmsg`; disarmed as soon as `sendmsg` succeeds.
+    UntilSent(ExecGuard),
+    /// `Request::ExecOwned`: retain kill ownership even after `sendmsg` succeeds
+    /// until `Request::ExecAck { exec_req_id }` arrives on this connection (or
+    /// the connection closes / `timeout` elapses).
+    UntilAck {
+        /// Request id of the `ExecOwned` call.
+        req_id: u32,
+        /// Armed pidfd guard.
+        guard: ExecGuard,
+        /// Ack deadline window after `sendmsg` succeeds.
+        timeout: Duration,
+    },
+}
 
 /// `SO_PEERCRED` uid admission.
 #[must_use]
@@ -38,6 +90,7 @@ pub fn uid_allowed(uid: u32, allowed: &[u32]) -> bool {
 struct Outgoing {
     bytes: Box<[u8]>,
     fds: Vec<OwnedFd>,
+    handoff: Option<ExecHandoff>,
 }
 
 /// One kubelet connection.
@@ -49,6 +102,8 @@ pub struct Conn {
     pub peer: (u32, i32),
     out: VecDeque<Outgoing>,
     out_bytes: usize,
+    /// `ExecOwned` replies already sent on the socket, awaiting client `ExecAck`.
+    pending_exec_acks: Vec<(u32, ExecGuard, Instant)>,
     /// Next event seq to stream (`Some` once subscribed).
     pub next_seq: Option<u64>,
     /// `EPOLLOUT` currently requested.
@@ -75,6 +130,7 @@ impl Conn {
             peer,
             out: VecDeque::new(),
             out_bytes: 0,
+            pending_exec_acks: Vec::new(),
             next_seq: None,
             want_out: false,
         }
@@ -92,13 +148,68 @@ impl Conn {
         self.push_raw(scratch.as_slice().into(), fds)
     }
 
+    /// Queues an exec response frame (+ fds) with kill-on-drop `handoff`
+    /// protection and tries to flush.
+    pub fn send_exec(
+        &mut self,
+        frame: &Frame,
+        fds: Vec<OwnedFd>,
+        handoff: ExecHandoff,
+        scratch: &mut Vec<u8>,
+    ) -> Flow {
+        api::encode_frame(scratch, frame);
+        self.push_raw_with_handoff(scratch.as_slice().into(), fds, Some(handoff))
+    }
+
+    /// Disarms kill ownership for a sent `ExecOwned` response once the client
+    /// acknowledges receipt via `Request::ExecAck`.
+    pub fn ack_exec(&mut self, exec_req_id: u32) -> bool {
+        if let Some(pos) = self
+            .pending_exec_acks
+            .iter()
+            .position(|(id, _, _)| *id == exec_req_id)
+        {
+            let (_, mut guard, _) = self.pending_exec_acks.swap_remove(pos);
+            guard.disarm();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Earliest `ExecAck` deadline on this connection, if any.
+    #[must_use]
+    pub fn next_exec_ack_deadline(&self) -> Option<Instant> {
+        self.pending_exec_acks.iter().map(|(_, _, d)| *d).min()
+    }
+
+    /// Kills (drops) any unacknowledged `ExecOwned` whose deadline passed.
+    pub fn expire_exec_acks(&mut self, now: Instant) -> usize {
+        let before = self.pending_exec_acks.len();
+        self.pending_exec_acks.retain(|(_, _, d)| *d > now);
+        before.saturating_sub(self.pending_exec_acks.len())
+    }
+
     /// Queues an already-encoded frame and tries to flush.
     pub fn push_raw(&mut self, bytes: Box<[u8]>, fds: Vec<OwnedFd>) -> Flow {
+        self.push_raw_with_handoff(bytes, fds, None)
+    }
+
+    fn push_raw_with_handoff(
+        &mut self,
+        bytes: Box<[u8]>,
+        fds: Vec<OwnedFd>,
+        handoff: Option<ExecHandoff>,
+    ) -> Flow {
         if self.out_bytes + bytes.len() > MAX_OUT_BYTES {
             return Flow::Drop;
         }
         self.out_bytes += bytes.len();
-        self.out.push_back(Outgoing { bytes, fds });
+        self.out.push_back(Outgoing {
+            bytes,
+            fds,
+            handoff,
+        });
         self.flush()
     }
 
@@ -110,6 +221,21 @@ impl Conn {
                 Ok(()) => {
                     if let Some(o) = self.out.pop_front() {
                         self.out_bytes -= o.bytes.len();
+                        match o.handoff {
+                            None => {}
+                            Some(ExecHandoff::UntilSent(mut guard)) => guard.disarm(),
+                            Some(ExecHandoff::UntilAck {
+                                req_id,
+                                guard,
+                                timeout,
+                            }) => {
+                                self.pending_exec_acks.push((
+                                    req_id,
+                                    guard,
+                                    Instant::now() + timeout,
+                                ));
+                            }
+                        }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Flow::Blocked,
@@ -201,6 +327,26 @@ impl Conns {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Earliest `ExecAck` deadline across all open connections.
+    #[must_use]
+    pub fn next_exec_ack_deadline(&self) -> Option<Instant> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter_map(Conn::next_exec_ack_deadline)
+            .min()
+    }
+
+    /// Expires (kills) all overdue unacknowledged `ExecOwned` replies across
+    /// every connection; returns how many were expired.
+    pub fn expire_exec_acks(&mut self, now: Instant) -> usize {
+        self.slots
+            .iter_mut()
+            .flatten()
+            .map(|c| c.expire_exec_acks(now))
+            .sum()
     }
 }
 
@@ -330,5 +476,114 @@ mod tests {
         let (a, _b) = pair();
         assert_eq!(t.insert(Conn::new(a, (0, 0))), Some(3));
         assert_eq!(t.len(), MAX_CONNS);
+    }
+
+    fn spawn_sleeper() -> (std::process::Child, OwnedFd) {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+        (child, pidfd)
+    }
+
+    /// R2 P1-3: runtime-side kill ownership kills an exec process whenever
+    /// `sendmsg` fails (`Flow::Drop`), the connection drops before `ExecAck`,
+    /// or `ExecAck` expires — and disarms cleanly once `ExecAck` arrives.
+    #[test]
+    fn exec_guard_kills_on_lost_reply_and_disarms_on_ack() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let exec_frame = |req_id: u32, pid: i32| Frame::Response {
+            req_id,
+            resp: Response::Exec { pid, tty: false },
+        };
+        let mut scratch = Vec::new();
+
+        // 1. Peer already closed -> send_exec returns Flow::Drop -> drop(conn) SIGKILLs.
+        let (mut child, pidfd) = spawn_sleeper();
+        let (a, b) = pair();
+        drop(b);
+        let mut c = Conn::new(a, (0, 1));
+        let guard = ExecGuard::new(pidfd.try_clone().unwrap());
+        let flow = c.send_exec(
+            &exec_frame(1, i32::try_from(child.id()).unwrap()),
+            vec![pidfd],
+            ExecHandoff::UntilSent(guard),
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Drop);
+        drop(c);
+        let st = child.wait().unwrap();
+        assert_eq!(st.signal(), Some(9));
+
+        // 2. Reply sent into kernel buffer, then client closes without ExecAck -> SIGKILL.
+        let (mut child, pidfd) = spawn_sleeper();
+        let (a, b) = pair();
+        let mut c = Conn::new(a, (0, 1));
+        let guard = ExecGuard::new(pidfd.try_clone().unwrap());
+        let flow = c.send_exec(
+            &exec_frame(2, i32::try_from(child.id()).unwrap()),
+            vec![pidfd],
+            ExecHandoff::UntilAck {
+                req_id: 2,
+                guard,
+                timeout: EXEC_ACK_TIMEOUT,
+            },
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Drained);
+        assert!(c.next_exec_ack_deadline().is_some());
+        drop(b);
+        drop(c);
+        let st = child.wait().unwrap();
+        assert_eq!(st.signal(), Some(9));
+
+        // 3. Reply sent, ExecAck deadline expires -> expire_exec_acks SIGKILLs.
+        let (mut child, pidfd) = spawn_sleeper();
+        let (a, _b) = pair();
+        let mut c = Conn::new(a, (0, 1));
+        let guard = ExecGuard::new(pidfd.try_clone().unwrap());
+        let flow = c.send_exec(
+            &exec_frame(3, i32::try_from(child.id()).unwrap()),
+            vec![pidfd],
+            ExecHandoff::UntilAck {
+                req_id: 3,
+                guard,
+                timeout: Duration::ZERO,
+            },
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Drained);
+        assert_eq!(
+            c.expire_exec_acks(Instant::now() + Duration::from_millis(1)),
+            1
+        );
+        let st = child.wait().unwrap();
+        assert_eq!(st.signal(), Some(9));
+
+        // 4. Reply sent and ExecAck received -> disarmed, process stays alive after Conn drop.
+        let (mut child, pidfd) = spawn_sleeper();
+        let (a, _b) = pair();
+        let mut c = Conn::new(a, (0, 1));
+        let guard = ExecGuard::new(pidfd.try_clone().unwrap());
+        let flow = c.send_exec(
+            &exec_frame(4, i32::try_from(child.id()).unwrap()),
+            vec![pidfd],
+            ExecHandoff::UntilAck {
+                req_id: 4,
+                guard,
+                timeout: EXEC_ACK_TIMEOUT,
+            },
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Drained);
+        assert!(c.ack_exec(4));
+        assert!(c.next_exec_ack_deadline().is_none());
+        drop(c);
+        assert!(child.try_wait().unwrap().is_none());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
