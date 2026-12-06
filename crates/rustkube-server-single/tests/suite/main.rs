@@ -12668,6 +12668,7 @@ async fn audit_batch3_json_patch_root_and_limitrange_defaults_validation() {
     verify_w11_limitrange_validation(addr, &kc.ca_cert_pem, auth).await;
 
     handle.shutdown().await.unwrap();
+}
 
 /// RB3 + RB4 shipped-server regression: verifies invalid `roleRef` returns 422
 /// Invalid, non-admin binding a missing Role returns 404 NotFound, and KEP-5284
