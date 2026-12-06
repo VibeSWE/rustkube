@@ -2730,6 +2730,26 @@
   proposed_by:
   - coordinator
   notes: Conformance root-cause C.4; hard prerequisite for conformance-70.
+- id: rk-kubelet-stats-summary
+  kind: crate
+  title: Kubelet /stats/summary endpoint (stats/v1alpha1) with nodes/stats SAR authz
+  phase: 2
+  track: '07'
+  status: todo
+  depends_on:
+  - rk-kubelet-core
+  soft_after: []
+  deliverable: Serve upstream `stats/v1alpha1` Summary on kubelet `:10250` (`/stats/summary`) with `nodes/stats` SubjectAccessReview authorization for OpenTelemetry collector `kubeletstats` receiver compatibility.
+  exit_criteria:
+  - an upstream `stats/v1alpha1` Summary shape served on :10250
+  - '`nodes/stats` SAR authz'
+  - a release-binary proof
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - supervisor
+  owner: audit2
+  notes: Homelab OpenTelemetry collector reads `/stats/summary` via the `kubeletstats` receiver; owned by audit2.
 - id: rk-proxy-nft-getgen-e1
   kind: crate
   title: Confirm nftables netlink batch commit via NFT_MSG_GETGEN (kernels < 6.10)
@@ -3221,6 +3241,7 @@
   - test-e2e-disruptive
   - tool-apiserver-linearizability-checker
   - dogfood-shadow-control-plane
+  - rk-kubelet-stats-summary
   soft_after:
   - dogfood-controller-swap-k3s
   - test-kubectl-top
