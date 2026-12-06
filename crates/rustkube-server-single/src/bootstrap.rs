@@ -9,10 +9,13 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
+use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_api_core::{Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_api_meta::{IntOrString, ObjectMeta};
+use rk_api_meta::{IntOrString, ObjectMeta, Time};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding, Subject};
 use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
@@ -21,19 +24,20 @@ use rk_client_api::{
     Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
 };
 use rk_raft_store::RaftStore;
+use rk_store_api::{BatchOp, BatchTxnRequest, ExpectRev, KvStore as _, StoreError, TxnReturnFlags};
 use tokio::task::JoinSet;
 
 use crate::authz::{
     BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION, BootstrapPlan,
     MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V4_CONTROLLER_MANAGER,
-    MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_MANAGER, ROLE_BOOTSTRAP,
-    ROLE_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
-    ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
-    controller_manager_rest_cluster_role_binding, controller_manager_rest_cluster_role_r1,
-    expected_csr_autoapprove_target_role, narrow_r1_service_account_rules,
-    node_autoapprove_bootstrap_cluster_role_binding,
+    MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_MANAGER, PREFIX_CLUSTERROLEBINDINGS,
+    PREFIX_CLUSTERROLES, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+    ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings,
+    bootstrap_cluster_roles, bootstrap_identity, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
+    controller_manager_rest_cluster_role_r1, expected_csr_autoapprove_target_role,
+    narrow_r1_service_account_rules, node_autoapprove_bootstrap_cluster_role_binding,
     node_autoapprove_rotation_cluster_role_binding, rbac_syncer_identity,
     read_rbac_migration_marker, strip_node_scoped_resources, write_bootstrap_marker,
     write_rbac_migration_marker,
@@ -516,20 +520,21 @@ pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions 
 ///   core role in place without recreating deleted core objects, then runs the
 ///   v6 rest/CSR migration;
 /// * **`v4` marker** (or an interrupted R1 migration that wrote the R1 rest
-///   role before recording `v5`) — creates or upgrades an exact stock R1
+///   role before recording `v5`) — durably proven to predate `v5` and the CSR
+///   auto-approval grants: creates or upgrades an exact stock R1
 ///   [`ROLE_CONTROLLER_MANAGER_REST`] role in place (`resourceVersion`-guarded)
 ///   and creates its binding if absent (refusing conflicting admin-customized
 ///   objects), then creates each missing CSR auto-approval binding ONLY after
-///   verifying its referenced `ClusterRole` still carries its exact stock rules
-///   with no `aggregationRule`;
+///   atomically verifying (`mod_rev`-fenced) its referenced `ClusterRole` still
+///   carries its exact stock rules with no `aggregationRule`;
 /// * **`v5` marker** (R1 / R1-fixes / R2 -> R3+ upgrade) — never recreates an
 ///   admin-deleted [`ROLE_CONTROLLER_MANAGER_REST`] role or binding and never
 ///   overwrites an admin-customized role; upgrades ONLY an exact untouched R1
 ///   rest role in place (`resourceVersion`-guarded) to add `endpoints` and
-///   `replicationcontrollers/status`, and installs missing CSR auto-approval
-///   bindings ONLY when an untouched pre-CSR R1 rest role was upgraded AND
-///   neither CSR auto-approval binding already existed (so an operator's
-///   revocation on R1-fixes or R2 is never restored).
+///   `replicationcontrollers/status`, and **never** recreates absent CSR
+///   auto-approval bindings (because `v5` was shared by both pre-CSR R1 and
+///   post-CSR R1-fixes/R2, so without durable pre-grant history both absences
+///   must be preserved as operator revocations).
 ///
 /// THEN [`MIGRATION_V6_CONTROLLER_MANAGER`] is committed. Once committed,
 /// nothing is ever recreated or rewritten, so an admin who later deletes or
@@ -563,9 +568,10 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
             }
         }
         // `v6`: migrate `rk-controllers-rest` grants (including R1 -> R2
-        // stores that already recorded `v5` and interrupted R1 migrations) and
-        // the revocable CSR auto-approval bindings.
-        migrate_v6_rest_rbac(client, ctx, already_v5).await?;
+        // stores that already recorded `v5` and interrupted pre-v5 migrations)
+        // and, ONLY on durably pre-v5 stores, the revocable CSR auto-approval
+        // bindings.
+        migrate_v6_rest_rbac(client, store, ctx, already_v5).await?;
     }
     write_rbac_migration_marker(store, MIGRATION_V6_CONTROLLER_MANAGER).await
 }
@@ -582,35 +588,8 @@ fn is_csr_autoapprove_binding(name: &str) -> bool {
     )
 }
 
-async fn any_csr_autoapprove_binding_exists<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-) -> Result<bool, ServerError> {
-    for name in [
-        BINDING_NODE_AUTOAPPROVE_ROTATION,
-        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
-    ] {
-        match client
-            .get_typed::<ClusterRoleBindingObj>(
-                ctx,
-                NamespaceScope::Cluster,
-                name,
-                &GetOptions::default(),
-            )
-            .await
-        {
-            Ok(_) => return Ok(true),
-            Err(e) if e.is_not_found() => {}
-            Err(e) => {
-                return Err(err_bootstrap(format!("get ClusterRoleBinding/{name}: {e}")));
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Migrates `system:rk-controller-manager:controllers-rest` and the revocable
-/// CSR auto-approval bindings under `v6`.
+/// Migrates `system:rk-controller-manager:controllers-rest` and (for durably
+/// pre-`v5` stores only) the revocable CSR auto-approval bindings under `v6`.
 ///
 /// When `already_v5` is `true` (a store that already completed `v5` under R1,
 /// R1-fixes, or R2):
@@ -621,46 +600,49 @@ async fn any_csr_autoapprove_binding_exists<C: RkClient>(
 /// * an **exact** untouched R1 role is upgraded in place (`resourceVersion`-
 ///   guarded) to include R2's `endpoints` + `replicationcontrollers/status`
 ///   grants;
-/// * CSR auto-approval bindings are created ONLY if the store positively
-///   upgraded an untouched R1 rest role AND neither CSR auto-approval binding
-///   already exists (proving the store predates R1-fixes/R2's CSR grants, so
-///   an operator's revocation of either binding on R1-fixes or R2 is never
-///   restored).
+/// * CSR auto-approval bindings are **never** created or recreated: `v5` was
+///   written by both pre-CSR R1 (`f28ebc48`) and post-CSR R1-fixes (`64ed21a6`)
+///   / R2 (`38d0881d`), so without durable pre-grant history an operator's
+///   revocation of one or both bindings must be strictly preserved.
 ///
-/// When `already_v5` is `false` (pre-v5 store or an interrupted R1 migration):
+/// When `already_v5` is `false` (durably pre-`v5` store: marker is `None`,
+/// `v3`, or `v4`, including an interrupted R1 migration):
 /// * an absent role or binding is created;
 /// * an **exact** untouched R1 role (from an interrupted R1 migration) is
 ///   upgraded in place (`resourceVersion`-guarded) before creating any missing
 ///   binding;
+/// * an already-upgraded exact R2 role (from an interrupted `v6` migration
+///   before `MIGRATION_V6_CONTROLLER_MANAGER` committed) is kept while any
+///   missing rest binding or CSR auto-approval binding is installed;
 /// * any other existing role rules, `aggregationRule`, or binding
 ///   `roleRef`/`subjects` is an administrator's conflict and fails closed
-///   without touching either object or recording the marker;
+///   without touching any object or recording the marker;
 /// * both CSR auto-approval bindings are installed via
-///   [`ensure_verified_csr_autoapprove_binding`].
+///   [`ensure_verified_csr_autoapprove_binding`] BEFORE `v6` is recorded, so
+///   interruption after the role write or after creating only one binding
+///   always resumes cleanly on restart.
 ///
-/// Whenever a CSR auto-approval `ClusterRoleBinding` is created, it is created
-/// ONLY after verifying the referenced `ClusterRole`'s live `rules` match the
-/// exact stock rules AND its `aggregationRule` is absent.
+/// Whenever a CSR auto-approval `ClusterRoleBinding` is created, creation is
+/// fenced atomically in `RaftStore::batch_txn` on the referenced
+/// `ClusterRole`'s exact verified `mod_rev` (exact stock `rules`, absent
+/// `aggregationRule`).
 async fn migrate_v6_rest_rbac<C: RkClient>(
     client: &C,
+    store: &RaftStore,
     ctx: &RequestContext,
     already_v5: bool,
 ) -> Result<(), ServerError> {
-    let install_csr_bindings = if already_v5 {
-        let upgraded_from_r1 = upgrade_r1_rest_role_in_place_if_stock(client, ctx).await?;
-        upgraded_from_r1 && !any_csr_autoapprove_binding_exists(client, ctx).await?
-    } else {
-        migrate_pre_v5_rest_role_and_binding(client, ctx).await?;
-        true
-    };
+    if already_v5 {
+        upgrade_r1_rest_role_in_place_if_stock(client, ctx).await?;
+        return Ok(());
+    }
 
-    if install_csr_bindings {
-        for desired in [
-            node_autoapprove_rotation_cluster_role_binding(),
-            node_autoapprove_bootstrap_cluster_role_binding(),
-        ] {
-            ensure_verified_csr_autoapprove_binding(client, ctx, desired).await?;
-        }
+    migrate_pre_v5_rest_role_and_binding(client, ctx).await?;
+    for desired in [
+        node_autoapprove_rotation_cluster_role_binding(),
+        node_autoapprove_bootstrap_cluster_role_binding(),
+    ] {
+        ensure_verified_csr_autoapprove_binding(store, &desired).await?;
     }
     Ok(())
 }
@@ -668,12 +650,11 @@ async fn migrate_v6_rest_rbac<C: RkClient>(
 /// R1 (`v5`) -> R2 (`v6`) upgrade of `ROLE_CONTROLLER_MANAGER_REST`: never
 /// recreates an admin-deleted role/binding and never overwrites a customized
 /// role; upgrades ONLY an exact untouched R1 role in place (`resourceVersion`-
-/// guarded). Returns `Ok(true)` iff an exact untouched R1 role was upgraded to
-/// R2.
+/// guarded).
 async fn upgrade_r1_rest_role_in_place_if_stock<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
-) -> Result<bool, ServerError> {
+) -> Result<(), ServerError> {
     let desired_role = controller_manager_rest_cluster_role();
     let r1_role = controller_manager_rest_cluster_role_r1();
     let role_name = desired_role.metadata.name.clone();
@@ -694,11 +675,11 @@ async fn upgrade_r1_rest_role_in_place_if_stock<C: RkClient>(
         };
         let Some(mut cr) = existing_role else {
             // Admin deleted the rest role after v5: preserve deletion.
-            return Ok(false);
+            return Ok(());
         };
         if cr.0.rules != r1_role.rules || cr.0.aggregation_rule.is_some() {
             // Already upgraded to R2 or customized by an admin: leave untouched.
-            return Ok(false);
+            return Ok(());
         }
         if cr.0.metadata.resource_version.is_empty() {
             return Err(err_bootstrap(format!(
@@ -710,7 +691,7 @@ async fn upgrade_r1_rest_role_in_place_if_stock<C: RkClient>(
             .update_typed(ctx, &cr, &UpdateOptions::default())
             .await
         {
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok(()),
             Err(e) if e.is_conflict() || e.is_not_found() => {}
             Err(e) => {
                 return Err(err_bootstrap(format!(
@@ -852,103 +833,215 @@ async fn migrate_pre_v5_rest_role_and_binding<C: RkClient>(
     )))
 }
 
+fn cluster_role_storage_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(PREFIX_CLUSTERROLES.len() + name.len());
+    key.extend_from_slice(PREFIX_CLUSTERROLES);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+fn cluster_role_binding_storage_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(PREFIX_CLUSTERROLEBINDINGS.len() + name.len());
+    key.extend_from_slice(PREFIX_CLUSTERROLEBINDINGS);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+fn storage_decode_options() -> rk_wire::DecodeOptions {
+    rk_wire::DecodeOptions {
+        validation: rk_wire::FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..rk_wire::DecodeOptions::default()
+    }
+}
+
+fn new_bootstrap_uid() -> String {
+    let mut b = [0_u8; 16];
+    if SystemRandom::new().fill(&mut b).is_err() {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0x9e37_79b9_7f4a_7c15_u64, |d| {
+                u64::from(d.subsec_nanos()) ^ d.as_secs()
+            });
+        let mut x = seed | 1;
+        for v in &mut b {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *v = u8::try_from(x & 0xff).unwrap_or(0);
+        }
+    }
+    if let Some(v) = b.get_mut(6) {
+        *v = (*v & 0x0f) | 0x40;
+    }
+    if let Some(v) = b.get_mut(8) {
+        *v = (*v & 0x3f) | 0x80;
+    }
+    let mut s = String::with_capacity(36);
+    for (i, byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        for nib in [byte >> 4, byte & 0x0f] {
+            s.push(char::from_digit(u32::from(nib), 16).unwrap_or('0'));
+        }
+    }
+    s
+}
+
+fn encode_stored_cluster_role_binding(desired: &ClusterRoleBinding) -> Result<Bytes, ServerError> {
+    let mut obj = desired.clone();
+    rk_api_rbac::defaults::apply_defaults_cluster_role_binding(&mut obj);
+    obj.type_meta = ClusterRoleBinding::type_meta();
+    obj.metadata.resource_version.clear();
+    obj.metadata.deletion_timestamp = None;
+    obj.metadata.deletion_grace_period_seconds = None;
+    obj.metadata.self_link.clear();
+    obj.metadata.uid = new_bootstrap_uid();
+    obj.metadata.creation_timestamp =
+        Time::from_system_time(SystemTime::now()).truncate_to_seconds();
+    let errs = rk_api_rbac::validation::validate_cluster_role_binding(&obj);
+    if !errs.is_empty() {
+        return Err(err_bootstrap(format!(
+            "invalid bootstrap ClusterRoleBinding/{}: {:?}",
+            obj.metadata.name, errs
+        )));
+    }
+    let mut out = Vec::with_capacity(512);
+    rk_wire::encode_protobuf(&obj, &mut out).map_err(|e| {
+        err_bootstrap(format!(
+            "encode ClusterRoleBinding/{} for storage: {e}",
+            obj.metadata.name
+        ))
+    })?;
+    Ok(Bytes::from(out))
+}
+
 /// Ensures a CSR auto-approval `ClusterRoleBinding` exists ONLY when its
 /// referenced target `ClusterRole` still carries its exact stock rules with no
-/// `aggregationRule`.
+/// `aggregationRule` at the exact storage revision where the binding commits.
+///
+/// The `ClusterRoleBinding` create is fenced atomically in a single
+/// [`RaftStore::batch_txn`] on `ExpectRev::Exact(verified_mod_rev)` for the
+/// target `ClusterRole` key and `ExpectRev::Absent` for the binding key. Any
+/// concurrent admin update (e.g. over HTTPS during degraded recovery) or
+/// deletion of the target `ClusterRole` between verification and commit aborts
+/// the transaction with `StoreError::Conflict`, causing a fresh read and
+/// re-verification rather than binding a widened or aggregated role.
 ///
 /// If an administrator modified the target `ClusterRole` (widened/changed rules
 /// or set `aggregationRule`) or deleted it, or created a custom binding with
 /// the same name, creation is skipped with a clear warning rather than
 /// widening access to all nodes or bootstrappers.
-async fn ensure_verified_csr_autoapprove_binding<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    desired: ClusterRoleBinding,
+async fn ensure_verified_csr_autoapprove_binding(
+    store: &RaftStore,
+    desired: &ClusterRoleBinding,
 ) -> Result<(), ServerError> {
-    let name = desired.metadata.name.clone();
-    let target_role_name = desired.role_ref.name.clone();
-    let Some(expected_role) = expected_csr_autoapprove_target_role(&target_role_name) else {
+    ensure_verified_csr_autoapprove_binding_with_hook(store, desired, || async {}).await
+}
+
+async fn ensure_verified_csr_autoapprove_binding_with_hook<F, Fut>(
+    store: &RaftStore,
+    desired: &ClusterRoleBinding,
+    mut before_commit: F,
+) -> Result<(), ServerError>
+where
+    F: FnMut() -> Fut,
+    Fut: core::future::Future<Output = ()>,
+{
+    const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
+        return_prev: false,
+        return_current: false,
+    };
+
+    let name = &desired.metadata.name;
+    let target_role_name = &desired.role_ref.name;
+    let Some(expected_rules) =
+        expected_csr_autoapprove_target_role(target_role_name).map(|cr| cr.rules)
+    else {
         log_migration_warning(&format!(
             "CSR auto-approval RBAC: skipping ClusterRoleBinding/{name}; unknown stock target ClusterRole/{target_role_name}"
         ));
         return Ok(());
     };
 
+    let binding_key = cluster_role_binding_storage_key(name);
+    let target_role_key = cluster_role_storage_key(target_role_name);
+    let decode_opts = storage_decode_options();
+
     for _ in 0..RBAC_REFRESH_MAX_RETRIES {
-        match client
-            .get_typed::<ClusterRoleBindingObj>(
-                ctx,
-                NamespaceScope::Cluster,
-                &name,
-                &GetOptions::default(),
-            )
+        let (existing_binding, _) = store
+            .get(&binding_key, None)
             .await
-        {
-            Ok(existing) => {
-                if existing.0.role_ref != desired.role_ref
-                    || existing.0.subjects != desired.subjects
-                {
-                    log_migration_warning(&format!(
-                        "CSR auto-approval RBAC: existing ClusterRoleBinding/{name} has custom roleRef or subjects; leaving it untouched"
-                    ));
-                }
+            .map_err(|e| err_bootstrap(format!("get ClusterRoleBinding/{name}: {e}")))?;
+        if let Some(entry) = existing_binding {
+            let mut existing =
+                rk_wire::decode_protobuf::<ClusterRoleBinding>(&entry.value, &decode_opts)
+                    .map_err(|e| err_bootstrap(format!("decode ClusterRoleBinding/{name}: {e}")))?;
+            rk_api_rbac::defaults::apply_defaults_cluster_role_binding(&mut existing);
+            if existing.role_ref != desired.role_ref || existing.subjects != desired.subjects {
+                log_migration_warning(&format!(
+                    "CSR auto-approval RBAC: existing ClusterRoleBinding/{name} has custom roleRef or subjects; leaving it untouched"
+                ));
+            }
+            return Ok(());
+        }
+
+        // Verify the referenced ClusterRole's live rules and absent
+        // aggregationRule and capture its exact storage `mod_rev` so the
+        // binding create is atomically fenced against concurrent admin edits.
+        let verified_mod_rev = {
+            let (target_entry, _) = store.get(&target_role_key, None).await.map_err(|e| {
+                err_bootstrap(format!(
+                    "get target ClusterRole/{target_role_name} for {name}: {e}"
+                ))
+            })?;
+            let Some(target_entry) = target_entry else {
+                log_migration_warning(&format!(
+                    "CSR auto-approval RBAC: skipping creation of ClusterRoleBinding/{name} because target ClusterRole/{target_role_name} does not exist"
+                ));
+                return Ok(());
+            };
+            let live_role =
+                rk_wire::decode_protobuf::<ClusterRole>(&target_entry.value, &decode_opts)
+                    .map_err(|e| {
+                        err_bootstrap(format!(
+                            "decode target ClusterRole/{target_role_name} for {name}: {e}"
+                        ))
+                    })?;
+            if live_role.aggregation_rule.is_some() || live_role.rules != expected_rules {
+                log_migration_warning(&format!(
+                    "CSR auto-approval RBAC: skipping creation of ClusterRoleBinding/{name} because target ClusterRole/{target_role_name} has custom rules or an aggregationRule"
+                ));
                 return Ok(());
             }
-            Err(e) if e.is_not_found() => {
-                // Verify the referenced ClusterRole's live rules and absent
-                // aggregationRule BEFORE creating the binding so widened or
-                // aggregated admin roles are never granted to all nodes or
-                // bootstrappers.
-                let live_role = match client
-                    .get_typed::<ClusterRoleObj>(
-                        ctx,
-                        NamespaceScope::Cluster,
-                        &target_role_name,
-                        &GetOptions::default(),
-                    )
-                    .await
-                {
-                    Ok(cr) => cr.0,
-                    Err(e) if e.is_not_found() => {
-                        log_migration_warning(&format!(
-                            "CSR auto-approval RBAC: skipping creation of ClusterRoleBinding/{name} because target ClusterRole/{target_role_name} does not exist"
-                        ));
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        return Err(err_bootstrap(format!(
-                            "get target ClusterRole/{target_role_name} for {name}: {e}"
-                        )));
-                    }
-                };
-                if live_role.aggregation_rule.is_some() || live_role.rules != expected_role.rules {
-                    log_migration_warning(&format!(
-                        "CSR auto-approval RBAC: skipping creation of ClusterRoleBinding/{name} because target ClusterRole/{target_role_name} has custom rules or an aggregationRule"
-                    ));
-                    return Ok(());
-                }
-                match client
-                    .create_typed(
-                        ctx,
-                        &ClusterRoleBindingObj(desired.clone()),
-                        &CreateOptions::default(),
-                    )
-                    .await
-                {
-                    Ok(_) => return Ok(()),
-                    Err(e) if e.is_already_exists() => continue,
-                    Err(e) => {
-                        return Err(err_bootstrap(format!(
-                            "create ClusterRoleBinding/{name}: {e}"
-                        )));
-                    }
-                }
+            target_entry.mod_rev
+        };
+
+        let encoded = encode_stored_cluster_role_binding(desired)?;
+        before_commit().await;
+
+        let req = BatchTxnRequest::new(vec![
+            BatchOp::check(
+                Bytes::copy_from_slice(&target_role_key),
+                ExpectRev::Exact(verified_mod_rev),
+            ),
+            BatchOp::put(Bytes::copy_from_slice(&binding_key), encoded)
+                .with_expect(ExpectRev::Absent),
+        ])
+        .with_return_flags(NO_RETURN);
+        match store.batch_txn(req).await {
+            Ok(_) => return Ok(()),
+            Err(StoreError::Conflict { .. }) => {}
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "create ClusterRoleBinding/{name}: {e}"
+                )));
             }
-            Err(e) => return Err(err_bootstrap(format!("get ClusterRoleBinding/{name}: {e}"))),
         }
     }
     Err(err_bootstrap(format!(
-        "v6 RBAC migration for ClusterRoleBinding/{name} kept encountering concurrent creates"
+        "v6 RBAC migration for ClusterRoleBinding/{name} kept encountering concurrent modifications"
     )))
 }
 
@@ -1387,17 +1480,22 @@ where
     // exists so deleted bootstrap bindings are never resurrected).
     let mut wave3 = JoinSet::new();
     for crb in bootstrap_cluster_role_bindings(&config.node_name) {
-        let c = client.clone();
-        let ctx = ctx.clone();
         if crb.metadata.name == "system:node" {
+            let c = client.clone();
+            let ctx = ctx.clone();
             wave3.spawn(async move {
                 reconcile_system_node_binding(&c, &ctx, crb, needs_full_bootstrap).await
             });
         } else if needs_full_bootstrap {
-            wave3.spawn(async move {
-                if is_csr_autoapprove_binding(&crb.metadata.name) {
-                    ensure_verified_csr_autoapprove_binding(&c, &ctx, crb).await
-                } else {
+            if is_csr_autoapprove_binding(&crb.metadata.name) {
+                let store = store.clone();
+                wave3.spawn(
+                    async move { ensure_verified_csr_autoapprove_binding(&store, &crb).await },
+                );
+            } else {
+                let c = client.clone();
+                let ctx = ctx.clone();
+                wave3.spawn(async move {
                     let name = crb.metadata.name.clone();
                     create_if_absent(
                         &c,
@@ -1406,8 +1504,8 @@ where
                         &format!("ClusterRoleBinding/{name}"),
                     )
                     .await
-                }
-            });
+                });
+            }
         }
     }
     if needs_full_bootstrap {
@@ -1562,7 +1660,9 @@ mod r4_csr_bootstrap_tests {
     use rk_api_rbac::{AggregationRule, PolicyRule};
     use rk_client_api::Identity;
     use rk_client_remote::RemoteClient;
-    use rk_store_api::{KvStore as _, TxnRequest};
+    use rk_store_api::TxnRequest;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::TempDir;
 
     const ROLE_NODECLIENT: &str =
@@ -1585,8 +1685,7 @@ mod r4_csr_bootstrap_tests {
     /// MUST NEVER recreate the revoked binding(s). Likewise an R1-fixes
     /// (`64ed21a6`) store (marker `v5`, R1 rest role, `rotation` still present
     /// after revoking `bootstrap`) upgrades the rest role without restoring
-    /// `bootstrap`, while a stock pre-CSR R1 (`f28ebc48`) store (marker `v5`,
-    /// exact R1 rest role, neither CSR binding present) installs both once.
+    /// `bootstrap`.
     #[allow(clippy::too_many_lines)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r4_p1_1_r2_v5_store_revoked_csr_autoapprove_binding_not_restored() {
@@ -1976,5 +2075,679 @@ mod r4_csr_bootstrap_tests {
             );
             h.shutdown().await.unwrap();
         }
+    }
+
+    /// Astra R4 P1-1: Upgrading an R1-fixes (`64ed21a6`) store (marker `v5`,
+    /// R1 `controllers-rest` role) where an operator revoked **BOTH** CSR
+    /// auto-approval bindings MUST upgrade the rest role to R2 while strictly
+    /// preserving BOTH CSR binding absences (never guessing and restoring
+    /// revoked bindings when durable pre-grant history is unavailable).
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r5_p1_1_r1_fixes_v5_store_both_revoked_csr_bindings_stay_absent() {
+        let ctx = RequestContext::new(Identity::apiserver());
+
+        // Case 1: Realistic R1-fixes sequence — R1 rest role + v5 marker
+        // recorded with both CSR bindings present, THEN operator revokes BOTH.
+        {
+            let dir = TempDir::new().unwrap();
+            let durable = || {
+                let mut cfg = ServerConfig::for_tests(dir.path());
+                cfg.storage = StorageMode::Durable;
+                cfg
+            };
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+            let mut role = remote
+                .get_typed::<ClusterRoleObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER_REST,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            role.0.rules = controller_manager_rest_cluster_role_r1().rules;
+            remote
+                .update_typed(&ctx, &role, &UpdateOptions::default())
+                .await
+                .unwrap();
+            h.store()
+                .txn(TxnRequest::put(
+                    KEY_RBAC_MIGRATION_MARKER,
+                    MIGRATION_V5_CONTROLLER_MANAGER.to_vec(),
+                ))
+                .await
+                .unwrap();
+            for b in [
+                BINDING_NODE_AUTOAPPROVE_ROTATION,
+                BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            ] {
+                remote
+                    .delete_typed::<ClusterRoleBindingObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        b,
+                        &DeleteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            h.shutdown().await.unwrap();
+
+            // Upgrade boot: rest role upgrades to R2, BOTH revoked CSR bindings
+            // stay absent, and v6 marker is recorded.
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            let upgraded = remote
+                .get_typed::<ClusterRoleObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER_REST,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                upgraded.0.rules,
+                controller_manager_rest_cluster_role().rules,
+                "exact untouched R1 rest role on v5 store must still upgrade to R2"
+            );
+            for b in [
+                BINDING_NODE_AUTOAPPROVE_ROTATION,
+                BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            ] {
+                assert!(
+                    remote
+                        .get_typed::<ClusterRoleBindingObj>(
+                            &ctx,
+                            NamespaceScope::Cluster,
+                            b,
+                            &GetOptions::default(),
+                        )
+                        .await
+                        .is_err(),
+                    "revoked CSR binding {b} on R1-fixes v5 store must stay absent after upgrade"
+                );
+            }
+            assert_eq!(
+                stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            );
+            h.shutdown().await.unwrap();
+        }
+
+        // Case 2: v5 marker written with R1 rest role and neither CSR binding
+        // present (no durable pre-grant history) -> BOTH absences preserved.
+        {
+            let dir = TempDir::new().unwrap();
+            let durable = || {
+                let mut cfg = ServerConfig::for_tests(dir.path());
+                cfg.storage = StorageMode::Durable;
+                cfg
+            };
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+            let mut role = remote
+                .get_typed::<ClusterRoleObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER_REST,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            role.0.rules = controller_manager_rest_cluster_role_r1().rules;
+            remote
+                .update_typed(&ctx, &role, &UpdateOptions::default())
+                .await
+                .unwrap();
+            for b in [
+                BINDING_NODE_AUTOAPPROVE_ROTATION,
+                BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            ] {
+                remote
+                    .delete_typed::<ClusterRoleBindingObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        b,
+                        &DeleteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            h.store()
+                .txn(TxnRequest::put(
+                    KEY_RBAC_MIGRATION_MARKER,
+                    MIGRATION_V5_CONTROLLER_MANAGER.to_vec(),
+                ))
+                .await
+                .unwrap();
+            h.shutdown().await.unwrap();
+
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            let upgraded = remote
+                .get_typed::<ClusterRoleObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER_REST,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                upgraded.0.rules,
+                controller_manager_rest_cluster_role().rules
+            );
+            for b in [
+                BINDING_NODE_AUTOAPPROVE_ROTATION,
+                BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            ] {
+                assert!(
+                    remote
+                        .get_typed::<ClusterRoleBindingObj>(
+                            &ctx,
+                            NamespaceScope::Cluster,
+                            b,
+                            &GetOptions::default(),
+                        )
+                        .await
+                        .is_err(),
+                    "v5 store without durable pre-grant history must preserve absent CSR binding {b}"
+                );
+            }
+            assert_eq!(
+                stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            );
+            h.shutdown().await.unwrap();
+        }
+    }
+
+    /// Astra R4 P1-2: Interrupting an eligible pre-`v5` upgrade at EITHER
+    /// (1) right after the first write (R2 `controllers-rest` role written,
+    /// rest binding and both CSR bindings still absent, marker still `v4`) OR
+    /// (2) after partial CSR binding creation (R2 role + rest binding + only
+    /// one CSR binding created, sibling CSR binding absent, marker still `v4`)
+    /// MUST resume on restart and install ALL missing eligible grants before
+    /// recording `MIGRATION_V6_CONTROLLER_MANAGER`.
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r5_p1_2_interrupted_eligible_upgrade_completes_all_grants_before_v6() {
+        let ctx = RequestContext::new(Identity::apiserver());
+
+        // Interruption point 1: crashed immediately after writing the R2
+        // `controllers-rest` ClusterRole (before creating its binding or either
+        // CSR auto-approval binding; marker still `v4`).
+        {
+            let dir = TempDir::new().unwrap();
+            let durable = || {
+                let mut cfg = ServerConfig::for_tests(dir.path());
+                cfg.storage = StorageMode::Durable;
+                cfg
+            };
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+            // Keep R2 `controllers-rest` ClusterRole in place; remove its
+            // binding and BOTH CSR bindings; rewind marker to pre-v5 (`v4`).
+            for b in [
+                ROLE_CONTROLLER_MANAGER_REST,
+                BINDING_NODE_AUTOAPPROVE_ROTATION,
+                BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            ] {
+                remote
+                    .delete_typed::<ClusterRoleBindingObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        b,
+                        &DeleteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            h.store()
+                .txn(TxnRequest::put(
+                    KEY_RBAC_MIGRATION_MARKER,
+                    MIGRATION_V4_CONTROLLER_MANAGER.to_vec(),
+                ))
+                .await
+                .unwrap();
+            h.shutdown().await.unwrap();
+
+            // Restart must install rest binding + BOTH CSR bindings + commit v6.
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            let role = remote
+                .get_typed::<ClusterRoleObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_CONTROLLER_MANAGER_REST,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(role.0.rules, controller_manager_rest_cluster_role().rules);
+            for b in [
+                ROLE_CONTROLLER_MANAGER_REST,
+                BINDING_NODE_AUTOAPPROVE_ROTATION,
+                BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            ] {
+                assert!(
+                    remote
+                        .get_typed::<ClusterRoleBindingObj>(
+                            &ctx,
+                            NamespaceScope::Cluster,
+                            b,
+                            &GetOptions::default(),
+                        )
+                        .await
+                        .is_ok(),
+                    "restart after first-write interruption must create missing binding {b}"
+                );
+            }
+            assert_eq!(
+                stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            );
+            h.shutdown().await.unwrap();
+        }
+
+        // Interruption point 2 (both orderings): crashed after creating R2 role
+        // + rest binding + ONLY ONE CSR binding (`rotation` or `bootstrap`),
+        // leaving the sibling CSR binding absent while marker is still `v4`.
+        for missing_binding in [
+            BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            BINDING_NODE_AUTOAPPROVE_ROTATION,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let durable = || {
+                let mut cfg = ServerConfig::for_tests(dir.path());
+                cfg.storage = StorageMode::Durable;
+                cfg
+            };
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+            remote
+                .delete_typed::<ClusterRoleBindingObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    missing_binding,
+                    &DeleteOptions::default(),
+                )
+                .await
+                .unwrap();
+            h.store()
+                .txn(TxnRequest::put(
+                    KEY_RBAC_MIGRATION_MARKER,
+                    MIGRATION_V4_CONTROLLER_MANAGER.to_vec(),
+                ))
+                .await
+                .unwrap();
+            h.shutdown().await.unwrap();
+
+            // Restart must install the remaining CSR binding before recording v6.
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            for b in [
+                ROLE_CONTROLLER_MANAGER_REST,
+                BINDING_NODE_AUTOAPPROVE_ROTATION,
+                BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+            ] {
+                assert!(
+                    remote
+                        .get_typed::<ClusterRoleBindingObj>(
+                            &ctx,
+                            NamespaceScope::Cluster,
+                            b,
+                            &GetOptions::default(),
+                        )
+                        .await
+                        .is_ok(),
+                    "restart after partial binding interruption (missing {missing_binding}) must ensure {b} exists"
+                );
+            }
+            assert_eq!(
+                stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            );
+            h.shutdown().await.unwrap();
+        }
+    }
+
+    /// Astra R4 P1-3: Mutating the target `ClusterRole` (`nodeclient` or
+    /// `selfnodeclient`) between stock-rule verification and binding commit
+    /// (as can happen via concurrent HTTPS admin writes during degraded
+    /// recovery) MUST abort the atomic `batch_txn` (`mod_rev` CAS mismatch),
+    /// re-read and re-verify the target role, and leave the CSR auto-approval
+    /// `ClusterRoleBinding` absent if the role was widened, aggregated, or
+    /// deleted (while still succeeding on a benign metadata-only change).
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r5_p1_3_concurrent_target_role_mutation_aborts_csr_binding_commit() {
+        let dir = TempDir::new().unwrap();
+        let cfg = ServerConfig::for_tests(dir.path());
+        let h = SingleNodeServer::start(cfg).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let ctx = RequestContext::new(Identity::apiserver());
+
+        // Subcase 1: Admin widens `nodeclient` rules between verification and
+        // commit -> CAS fails, retry sees widened rules, binding stays absent.
+        {
+            remote
+                .delete_typed::<ClusterRoleBindingObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+                    &DeleteOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let remote_c = remote.clone();
+            let ctx_c = ctx.clone();
+            let fired_c = Arc::clone(&fired);
+            let calls_c = Arc::clone(&hook_calls);
+
+            Box::pin(ensure_verified_csr_autoapprove_binding_with_hook(
+                h.store(),
+                &node_autoapprove_bootstrap_cluster_role_binding(),
+                move || {
+                    let remote = remote_c.clone();
+                    let ctx = ctx_c.clone();
+                    let fired = Arc::clone(&fired_c);
+                    let calls = Arc::clone(&calls_c);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if !fired.swap(true, Ordering::SeqCst) {
+                            let mut nc = remote
+                                .get_typed::<ClusterRoleObj>(
+                                    &ctx,
+                                    NamespaceScope::Cluster,
+                                    ROLE_NODECLIENT,
+                                    &GetOptions::default(),
+                                )
+                                .await
+                                .unwrap();
+                            nc.0.rules.get_or_insert_with(Vec::new).push(PolicyRule {
+                                verbs: Some(vec!["get".to_owned(), "list".to_owned()]),
+                                api_groups: vec![String::new()],
+                                resources: vec!["secrets".to_owned()],
+                                resource_names: Vec::new(),
+                                non_resource_urls: Vec::new(),
+                            });
+                            remote
+                                .update_typed(&ctx, &nc, &UpdateOptions::default())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                },
+            ))
+            .await
+            .unwrap();
+
+            assert_eq!(
+                hook_calls.load(Ordering::SeqCst),
+                1,
+                "CAS conflict must re-verify and abort before a second commit attempt"
+            );
+            assert!(
+                remote
+                    .get_typed::<ClusterRoleBindingObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .is_err(),
+                "concurrently widened nodeclient ClusterRole must NOT be bound"
+            );
+            assert!(
+                h.store()
+                    .get(
+                        &cluster_role_binding_storage_key(BINDING_NODE_AUTOAPPROVE_BOOTSTRAP),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .0
+                    .is_none(),
+                "binding key must stay absent in RaftStore after concurrent target-role widening"
+            );
+        }
+
+        // Subcase 2: Admin attaches `aggregationRule` to `selfnodeclient`
+        // between verification and commit -> binding stays absent.
+        {
+            remote
+                .delete_typed::<ClusterRoleBindingObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    BINDING_NODE_AUTOAPPROVE_ROTATION,
+                    &DeleteOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let remote_c = remote.clone();
+            let ctx_c = ctx.clone();
+            let fired_c = Arc::clone(&fired);
+
+            Box::pin(ensure_verified_csr_autoapprove_binding_with_hook(
+                h.store(),
+                &node_autoapprove_rotation_cluster_role_binding(),
+                move || {
+                    let remote = remote_c.clone();
+                    let ctx = ctx_c.clone();
+                    let fired = Arc::clone(&fired_c);
+                    async move {
+                        if !fired.swap(true, Ordering::SeqCst) {
+                            let mut snc = remote
+                                .get_typed::<ClusterRoleObj>(
+                                    &ctx,
+                                    NamespaceScope::Cluster,
+                                    ROLE_SELFNODECLIENT,
+                                    &GetOptions::default(),
+                                )
+                                .await
+                                .unwrap();
+                            let mut match_labels = BTreeMap::new();
+                            match_labels
+                                .insert("rbac.example.com/aggregate".to_owned(), "true".to_owned());
+                            snc.0.aggregation_rule = Some(Box::new(AggregationRule {
+                                cluster_role_selectors: vec![LabelSelector {
+                                    match_labels: Some(match_labels),
+                                    match_expressions: Vec::new(),
+                                }],
+                            }));
+                            remote
+                                .update_typed(&ctx, &snc, &UpdateOptions::default())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                },
+            ))
+            .await
+            .unwrap();
+
+            assert!(
+                remote
+                    .get_typed::<ClusterRoleBindingObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        BINDING_NODE_AUTOAPPROVE_ROTATION,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .is_err(),
+                "concurrently aggregated selfnodeclient ClusterRole must NOT be bound"
+            );
+        }
+
+        // Subcase 3: Benign metadata-only annotation update bumps target
+        // `mod_rev` while keeping exact stock rules and absent
+        // `aggregationRule` -> CAS conflicts once, re-verifies at new mod_rev,
+        // and commits a valid API-readable ClusterRoleBinding.
+        {
+            let mut snc = remote
+                .get_typed::<ClusterRoleObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_SELFNODECLIENT,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            snc.0.aggregation_rule = None;
+            remote
+                .update_typed(&ctx, &snc, &UpdateOptions::default())
+                .await
+                .unwrap();
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let remote_c = remote.clone();
+            let ctx_c = ctx.clone();
+            let fired_c = Arc::clone(&fired);
+            let calls_c = Arc::clone(&hook_calls);
+
+            Box::pin(ensure_verified_csr_autoapprove_binding_with_hook(
+                h.store(),
+                &node_autoapprove_rotation_cluster_role_binding(),
+                move || {
+                    let remote = remote_c.clone();
+                    let ctx = ctx_c.clone();
+                    let fired = Arc::clone(&fired_c);
+                    let calls = Arc::clone(&calls_c);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if !fired.swap(true, Ordering::SeqCst) {
+                            let mut snc = remote
+                                .get_typed::<ClusterRoleObj>(
+                                    &ctx,
+                                    NamespaceScope::Cluster,
+                                    ROLE_SELFNODECLIENT,
+                                    &GetOptions::default(),
+                                )
+                                .await
+                                .unwrap();
+                            snc.0
+                                .metadata
+                                .annotations
+                                .get_or_insert_with(BTreeMap::new)
+                                .insert("test.rustkube.io/benign".to_owned(), "1".to_owned());
+                            remote
+                                .update_typed(&ctx, &snc, &UpdateOptions::default())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                },
+            ))
+            .await
+            .unwrap();
+
+            assert_eq!(
+                hook_calls.load(Ordering::SeqCst),
+                2,
+                "benign mod_rev bump must conflict once and succeed on second attempt"
+            );
+            let created = remote
+                .get_typed::<ClusterRoleBindingObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    BINDING_NODE_AUTOAPPROVE_ROTATION,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(!created.0.metadata.uid.is_empty());
+            assert!(!created.0.metadata.resource_version.is_empty());
+            assert_eq!(
+                created.0.role_ref,
+                node_autoapprove_rotation_cluster_role_binding().role_ref
+            );
+            assert_eq!(
+                created.0.subjects,
+                node_autoapprove_rotation_cluster_role_binding().subjects
+            );
+        }
+
+        // Subcase 4: Admin deletes `nodeclient` between verification and commit
+        // -> CAS conflicts, retry sees absent target role, binding stays absent.
+        {
+            let mut nc = remote
+                .get_typed::<ClusterRoleObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_NODECLIENT,
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            nc.0.rules = expected_csr_autoapprove_target_role(ROLE_NODECLIENT)
+                .unwrap()
+                .rules;
+            nc.0.aggregation_rule = None;
+            remote
+                .update_typed(&ctx, &nc, &UpdateOptions::default())
+                .await
+                .unwrap();
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let remote_c = remote.clone();
+            let ctx_c = ctx.clone();
+            let fired_c = Arc::clone(&fired);
+
+            Box::pin(ensure_verified_csr_autoapprove_binding_with_hook(
+                h.store(),
+                &node_autoapprove_bootstrap_cluster_role_binding(),
+                move || {
+                    let remote = remote_c.clone();
+                    let ctx = ctx_c.clone();
+                    let fired = Arc::clone(&fired_c);
+                    async move {
+                        if !fired.swap(true, Ordering::SeqCst) {
+                            remote
+                                .delete_typed::<ClusterRoleObj>(
+                                    &ctx,
+                                    NamespaceScope::Cluster,
+                                    ROLE_NODECLIENT,
+                                    &DeleteOptions::default(),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                    }
+                },
+            ))
+            .await
+            .unwrap();
+
+            assert!(
+                remote
+                    .get_typed::<ClusterRoleBindingObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .is_err(),
+                "concurrently deleted nodeclient ClusterRole must NOT be bound"
+            );
+        }
+
+        h.shutdown().await.unwrap();
     }
 }

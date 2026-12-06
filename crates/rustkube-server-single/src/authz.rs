@@ -221,10 +221,13 @@ pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager-rest"
 /// upgrades an **exact** R1 [`ROLE_CONTROLLER_MANAGER_REST`] role in place
 /// (`resourceVersion`-guarded) to add R2's `endpoints` +
 /// `replicationcontrollers/status` grants (and recovers an interrupted R1
-/// migration), and creates the revocable CSR auto-approval bindings ONLY after
-/// verifying each referenced target `ClusterRole` still carries its exact stock
-/// rules with no `aggregationRule`. Administrator deletions and customizations
-/// are strictly preserved across upgrades and restarts.
+/// migration), and — ONLY on durably pre-`v5` stores — creates the revocable
+/// CSR auto-approval bindings after atomically verifying (`mod_rev`-fenced)
+/// each referenced target `ClusterRole` still carries its exact stock rules
+/// with no `aggregationRule`. Administrator deletions and customizations
+/// (including revoked CSR auto-approval bindings on `v5` stores without
+/// durable pre-grant history) are strictly preserved across upgrades and
+/// restarts.
 pub const MIGRATION_V6_CONTROLLER_MANAGER: &[u8] = b"v6-controllers-rest-rbac";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
