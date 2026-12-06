@@ -446,36 +446,6 @@ fn validate_job_spec(spec: &JobSpec, path: &FieldPath, opts: JobValidationOption
     errs
 }
 
-/// `IsDomainPrefixedPath`.
-fn is_domain_prefixed_path(path: &FieldPath, value: &str) -> ErrorList {
-    if value.is_empty() {
-        return FieldError::required(path, "").into();
-    }
-    let Some((host, rest)) = value
-        .split_once('/')
-        .filter(|(h, r)| !h.is_empty() && !r.is_empty())
-    else {
-        return FieldError::invalid(
-            path,
-            value,
-            "must be a domain-prefixed path (such as \"acme.io/foo\")",
-        )
-        .into();
-    };
-    let mut errs = invalid_each(path, host, is_dns1123_subdomain(host));
-    let ok = rest
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"/-._~%!$&'()*+,;=:".contains(&b));
-    if !ok {
-        errs.push(FieldError::invalid(
-            path,
-            rest,
-            "Invalid path (regex used for validation is '[A-Za-z0-9/\\-._~%!$&'()*+,;=:]+')",
-        ));
-    }
-    errs
-}
-
 /// `validateJobSpec` (shared by Jobs and CronJob templates).
 // One upstream function, kept in upstream order so the two stay comparable.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
