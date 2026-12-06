@@ -796,6 +796,7 @@ impl LocalDriver {
             claim_uid,
             pv_uid: None,
             uncommitted,
+            publish_attempted: false,
         };
         inner.reserve_volume(&rec)?;
         match self.fill_volume(&mut rec, src.as_ref(), native) {
@@ -935,8 +936,9 @@ impl LocalDriver {
                 ));
             }
         }
-        if let Some(existing_claim) = rec.claim_uid.as_deref() {
-            if existing_claim != claim_uid {
+        match rec.claim_uid.as_deref() {
+            Some(existing_claim) if existing_claim == claim_uid => {}
+            Some(existing_claim) => {
                 return Err(error::status(
                     Code::PermissionDenied,
                     format!(
@@ -944,22 +946,81 @@ impl LocalDriver {
                     ),
                 ));
             }
+            None => {
+                return Err(error::status(
+                    Code::PermissionDenied,
+                    format!(
+                        "volume {volume_id} has no recorded claim UID and cannot be bound to PV UID {pv_uid}"
+                    ),
+                ));
+            }
         }
         if rec.pv_uid.as_deref() == Some(pv_uid)
             && rec.claim_uid.as_deref() == Some(claim_uid)
             && !rec.uncommitted
+            && !rec.publish_attempted
         {
             return Ok(());
         }
         rec.pv_uid = Some(pv_uid.to_owned());
         rec.claim_uid = Some(claim_uid.to_owned());
         rec.uncommitted = false;
+        rec.publish_attempted = false;
         self.inner.persist_volume(&rec)
     }
 
+    /// Durably marks an uncommitted provisioned volume as `publish_attempted`
+    /// immediately before sending the PersistentVolume `Create` request to the
+    /// API server. Returns `Ok(true)` if the volume was already marked
+    /// `publish_attempted` (or already committed), and `Ok(false)` when this
+    /// call performed the fresh transition from unpublished to
+    /// `publish_attempted`.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT`, `NOT_FOUND`, `PERMISSION_DENIED`,
+    /// `FAILED_PRECONDITION`, `ABORTED`, or state persistence errors.
+    pub fn mark_volume_publish_attempted(
+        &self,
+        volume_id: &str,
+        claim_uid: &str,
+    ) -> Result<bool, Status> {
+        if volume_id.is_empty() || claim_uid.is_empty() {
+            return Err(error::invalid("volume_id and claim_uid are required"));
+        }
+        let _g = self.inner.begin(&[format!("vol:{volume_id}")])?;
+        let Some(mut rec) = self.volume(volume_id) else {
+            return Err(error::not_found(format!(
+                "volume {volume_id} does not exist"
+            )));
+        };
+        if rec.phase != Phase::Ready {
+            return Err(error::status(
+                Code::FailedPrecondition,
+                format!("volume {volume_id} is not Ready"),
+            ));
+        }
+        if rec.claim_uid.as_deref() != Some(claim_uid) {
+            return Err(error::status(
+                Code::PermissionDenied,
+                format!(
+                    "volume {volume_id} is not owned by claim UID {claim_uid} (recorded {:?})",
+                    rec.claim_uid
+                ),
+            ));
+        }
+        if !rec.uncommitted || rec.pv_uid.is_some() || rec.publish_attempted {
+            return Ok(true);
+        }
+        rec.publish_attempted = true;
+        self.inner.persist_volume(&rec)?;
+        Ok(false)
+    }
+
     /// Removes an uncommitted provisioned volume created for `claim_uid` whose
-    /// PV was never committed. Never deletes an established (`!uncommitted`),
-    /// adopted, or differently-owned volume. Returns `true` when deleted.
+    /// PV was never attempted to be published (or whose rollback deletion is
+    /// already in `Phase::Deleting`). Never deletes a `publish_attempted`,
+    /// committed (`!uncommitted`), adopted, or differently-owned volume.
+    /// Returns `true` when deleted.
     ///
     /// # Errors
     /// `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, or storage errors.
@@ -967,6 +1028,31 @@ impl LocalDriver {
         &self,
         volume_id: &str,
         claim_uid: &str,
+    ) -> Result<bool, Status> {
+        self.delete_uncommitted_inner(volume_id, claim_uid, false)
+    }
+
+    /// Removes an uncommitted provisioned volume whose PV `Create` was
+    /// definitively rejected by the API server before persistence (so the
+    /// caller proved no PV was published despite `publish_attempted` having
+    /// been armed right before the `Create` call). Never deletes committed,
+    /// adopted, or differently-owned volumes.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, or storage errors.
+    pub fn delete_rejected_uncommitted_volume(
+        &self,
+        volume_id: &str,
+        claim_uid: &str,
+    ) -> Result<bool, Status> {
+        self.delete_uncommitted_inner(volume_id, claim_uid, true)
+    }
+
+    fn delete_uncommitted_inner(
+        &self,
+        volume_id: &str,
+        claim_uid: &str,
+        allow_publish_attempted: bool,
     ) -> Result<bool, Status> {
         if volume_id.is_empty() || claim_uid.is_empty() {
             return Err(error::invalid("volume_id and claim_uid are required"));
@@ -982,6 +1068,9 @@ impl LocalDriver {
         {
             return Ok(false);
         }
+        if rec.publish_attempted && rec.phase != Phase::Deleting && !allow_publish_attempted {
+            return Ok(false);
+        }
         let published = self.inner.publications_of(volume_id);
         if let Some(target) = published.first() {
             return Err(error::status(
@@ -995,6 +1084,7 @@ impl LocalDriver {
         if rec.phase == Phase::Ready {
             rec.phase = Phase::Deleting;
         }
+        rec.publish_attempted = false;
         self.inner.persist_volume(&rec)?;
         delete_volume_data(&self.inner, &rec)?;
         self.inner.store.remove_volume(&rec.id)?;
@@ -1004,13 +1094,18 @@ impl LocalDriver {
         Ok(true)
     }
 
-    /// All `Ready` volumes that were created as uncommitted and have not yet
-    /// been bound to a PV UID (for restart orphan reconciliation).
+    /// All `Ready` and `Deleting` volumes that were created as uncommitted and
+    /// have not yet been bound to a PV UID (for restart orphan reconciliation
+    /// and in-process retry of unfinished uncommitted rollback deletions).
     #[must_use]
     pub fn uncommitted_volumes(&self) -> Vec<VolumeRecord> {
         self.volumes()
             .into_iter()
-            .filter(|v| v.phase == Phase::Ready && v.uncommitted && v.pv_uid.is_none())
+            .filter(|v| {
+                matches!(v.phase, Phase::Ready | Phase::Deleting)
+                    && v.uncommitted
+                    && v.pv_uid.is_none()
+            })
             .collect()
     }
 
@@ -1027,8 +1122,9 @@ impl LocalDriver {
             return Ok(DeleteVolumeResponse {});
         };
         if let Some((pv_uid, claim_uid)) = owner {
-            if let Some(owner_pv) = rec.pv_uid.as_deref() {
-                if owner_pv != pv_uid {
+            match rec.pv_uid.as_deref() {
+                Some(owner_pv) if owner_pv == pv_uid => {}
+                Some(owner_pv) => {
                     return Err(error::status(
                         Code::PermissionDenied,
                         format!(
@@ -1037,14 +1133,33 @@ impl LocalDriver {
                         ),
                     ));
                 }
+                None => {
+                    return Err(error::status(
+                        Code::PermissionDenied,
+                        format!(
+                            "refusing to delete volume {}: record has no committed PV UID ownership proof",
+                            req.volume_id
+                        ),
+                    ));
+                }
             }
-            if let Some(owner_claim) = rec.claim_uid.as_deref() {
-                if claim_uid != Some(owner_claim) {
+            match rec.claim_uid.as_deref() {
+                Some(owner_claim) if claim_uid == Some(owner_claim) => {}
+                Some(owner_claim) => {
                     return Err(error::status(
                         Code::PermissionDenied,
                         format!(
                             "refusing to delete volume {}: owned by claim UID {owner_claim}, not {:?}",
                             req.volume_id, claim_uid
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(error::status(
+                        Code::PermissionDenied,
+                        format!(
+                            "refusing to delete volume {}: record has no committed claim UID ownership proof",
+                            req.volume_id
                         ),
                     ));
                 }

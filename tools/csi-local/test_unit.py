@@ -239,10 +239,11 @@ class WorkDirSafetyTest(unittest.TestCase):
         wd = mod.prepare_work_dir(parent)
         try:
             orig_path = wd.path
+            moved = self.base / "orig-moved"
             replacement = self.base / "replacement"
             replacement.mkdir()
             (replacement / "precious").write_text("keep")
-            os.rmdir(orig_path)
+            os.rename(orig_path, moved)
             os.symlink(replacement, orig_path)
             with self.assertRaises(mod.GateError):
                 wd.cleanup()
@@ -250,6 +251,74 @@ class WorkDirSafetyTest(unittest.TestCase):
             os.unlink(orig_path)
         finally:
             wd.close()
+
+    def test_replacement_before_writes_and_server_start_keeps_replacement_untouched(self):
+        """Astra R2 P1-11: replacing the run directory or a pinned subdir after
+        preparation and BEFORE logs, server startup, outside sentinel, or
+        report writes fails closed and leaves the replacement untouched."""
+        parent = self.base / "parent"
+        parent.mkdir()
+        standin = self.base / "standin.sh"
+        standin.write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(standin, 0o755)
+        fake_kubectl = self.base / "kubectl.sh"
+        fake_kubectl.write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(fake_kubectl, 0o755)
+
+        wd = mod.prepare_work_dir(parent)
+        try:
+            orig_path = wd.path
+            moved = self.base / "moved-run"
+            replacement = self.base / "replacement"
+            replacement.mkdir()
+            (replacement / "precious").write_text("must stay untouched\n")
+            before = mod.snapshot_tree(replacement)
+
+            os.rename(orig_path, moved)
+            os.symlink(replacement, orig_path)
+
+            with self.assertRaises(mod.GateError):
+                wd.write_report({"status": "PASS", "checks": []})
+            with self.assertRaises(mod.GateError):
+                wd.open_log("server-1.log")
+            with self.assertRaises(mod.GateError):
+                wd.write_outside_file("sentinel", b"x")
+            srv = mod.Server(standin, wd)
+            with self.assertRaises(mod.GateError):
+                srv.start()
+            with self.assertRaises(mod.GateError):
+                mod.run_gate(standin, fake_kubectl, wd)
+
+            self.assertEqual(mod.snapshot_tree(replacement), before)
+            self.assertEqual((replacement / "precious").read_text(), "must stay untouched\n")
+            os.unlink(orig_path)
+        finally:
+            wd.close()
+
+        # Replacing a pinned subdirectory (e.g. `logs`) after preparation also
+        # fails closed before opening a log file.
+        wd2 = mod.prepare_work_dir(parent)
+        try:
+            sub_replacement = self.base / "sub-replacement"
+            sub_replacement.mkdir()
+            (sub_replacement / "keep").write_text("ok")
+            before2 = mod.snapshot_tree(sub_replacement)
+            os.rename(wd2.log_dir, self.base / "moved-logs")
+            os.symlink(sub_replacement, wd2.log_dir)
+            with self.assertRaises(mod.GateError):
+                wd2.open_log("server-1.log")
+            self.assertEqual(mod.snapshot_tree(sub_replacement), before2)
+            os.unlink(wd2.log_dir)
+        finally:
+            wd2.close()
+
+        # World-writable non-sticky parent directory is refused up front.
+        unsafe_parent = self.base / "world-writable"
+        unsafe_parent.mkdir()
+        os.chmod(unsafe_parent, 0o777)
+        if stat.S_IMODE(os.lstat(unsafe_parent).st_mode) & 0o002:
+            with self.assertRaises(mod.GateError):
+                mod.prepare_work_dir(unsafe_parent)
 
 
 class SignalLifecycleTest(unittest.TestCase):
@@ -332,6 +401,159 @@ class SignalLifecycleTest(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+
+    def test_sigterm_during_restart_stop_escalates_and_kills_process_group(self):
+        """Astra R2 P1-12: SIGTERM arriving while `Server.stop` is waiting
+        during a restart stop on a child that ignores SIGTERM (requiring
+        SIGKILL escalation) must NOT orphan the server or its process group,
+        and `report.json` must record failure."""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            leader_pid_file = base / "leader.pid"
+            grandchild_pid_file = base / "grandchild.pid"
+            in_stop_file = base / "in-stop.flag"
+            work_parent = base / "work"
+            work_parent.mkdir()
+
+            # Stand-in server: creates admin.kubeconfig, spawns a grandchild in
+            # the same process group, and refuses to exit on SIGTERM (touching
+            # `in_stop_file` instead) so SIGKILL escalation is required.
+            standin = base / "stubborn-server.py"
+            standin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, signal, subprocess, sys, time\n"
+                "data_dir = pathlib.Path(sys.argv[sys.argv.index('--data-dir') + 1])\n"
+                "(data_dir / 'admin.kubeconfig').write_text('fake-kubeconfig\\n')\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])\n"
+                f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid))\n"
+                f"pathlib.Path({str(leader_pid_file)!r}).write_text(str(os.getpid()))\n"
+                "def _ignore_term(*_):\n"
+                f"    pathlib.Path({str(in_stop_file)!r}).write_text('stopped')\n"
+                "signal.signal(signal.SIGTERM, _ignore_term)\n"
+                "while True:\n"
+                "    time.sleep(0.1)\n"
+            )
+            os.chmod(standin, 0o755)
+
+            # Fake kubectl: answers /readyz, version, and apply so run_gate
+            # reaches the first check (which triggers a restart stop).
+            fake_kubectl = base / "fake-kubectl.py"
+            fake_kubectl.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '/readyz' in args:\n"
+                "    print('ok')\n"
+                "    sys.exit(0)\n"
+                "if 'version' in args:\n"
+                f"    print(json.dumps({{'clientVersion': {{'gitVersion': {mod.KUBECTL_VERSION!r}}}}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n"
+            )
+            os.chmod(fake_kubectl, 0o755)
+
+            # Wrapper that runs the real `test_csi_local.main()` with the first
+            # check triggering a restart `self.server.stop()`.
+            runner = base / "run-restart-stop.py"
+            runner.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"sys.path.insert(0, {str(TOOLS_DIR)!r})\n"
+                "import test_csi_local as mod\n"
+                "def _trigger_restart_stop(self):\n"
+                "    self.server.stop()\n"
+                "    return 'stopped'\n"
+                "mod.Gate.check_served = _trigger_restart_stop\n"
+                "sys.exit(mod.main())\n"
+            )
+            os.chmod(runner, 0o755)
+
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(runner),
+                    "--server-bin",
+                    str(standin),
+                    "--kubectl-bin",
+                    str(fake_kubectl),
+                    "--work-dir",
+                    str(work_parent),
+                    "--stop-timeout",
+                    "1.5",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            leader_pid = None
+            grandchild_pid = None
+            try:
+                # Wait until the gate has entered the restart `Server.stop()`
+                # and delivered SIGTERM to the stubborn server.
+                deadline = time.monotonic() + 15.0
+                while not in_stop_file.is_file():
+                    if proc.poll() is not None:
+                        out, err = proc.communicate()
+                        self.fail(
+                            f"gate exited before entering restart stop (rc={proc.returncode}): "
+                            f"stdout={out} stderr={err}"
+                        )
+                    if time.monotonic() > deadline:
+                        self.fail("timed out waiting for gate to enter restart Server.stop()")
+                    time.sleep(0.01)
+
+                leader_pid = int(leader_pid_file.read_text().strip())
+                grandchild_pid = int(grandchild_pid_file.read_text().strip())
+
+                # Cancel the gate with SIGTERM right in the middle of Server.stop()!
+                proc.send_signal(signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=15.0)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"expected FAIL exit code; stdout={stdout} stderr={stderr}",
+                )
+
+                # Both leader AND grandchild AND entire process group MUST be gone.
+                for label, pid in (("leader", leader_pid), ("grandchild", grandchild_pid)):
+                    gone = False
+                    for _ in range(40):
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            gone = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(gone, f"{label} pid {pid} survived SIGTERM during restart stop")
+
+                pg_gone = False
+                for _ in range(40):
+                    try:
+                        os.killpg(leader_pid, 0)
+                    except ProcessLookupError:
+                        pg_gone = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(pg_gone, f"process group {leader_pid} survived teardown")
+
+                runs = [p for p in work_parent.iterdir() if p.is_dir()]
+                self.assertEqual(len(runs), 1, f"expected one run dir in {work_parent}: {runs}")
+                report = json.loads((runs[0] / "report.json").read_text())
+                self.assertEqual(report["status"], "FAIL")
+                self.assertTrue(
+                    any(c.get("check") == "signal" and "SIGTERM" in c.get("detail", "") for c in report["checks"]),
+                    f"missing signal failure in report: {report}",
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for pid in (leader_pid, grandchild_pid):
+                    if pid is not None:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
 
 if __name__ == "__main__":

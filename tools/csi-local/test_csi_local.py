@@ -102,13 +102,41 @@ class Cancelled(BaseException):
         super().__init__(f"cancelled by {name}")
 
 
+_cancel_defer_depth = 0
+_deferred_signal: int | None = None
+
+
+@contextlib.contextmanager
+def defer_cancellation() -> Iterator[None]:
+    """Defers raising [`Cancelled`] across non-interruptible bookkeeping (e.g.
+    spawning a child and recording its handle) without mutating the OS signal
+    mask inherited by child processes."""
+    global _cancel_defer_depth, _deferred_signal
+    _cancel_defer_depth += 1
+    try:
+        yield
+    finally:
+        _cancel_defer_depth -= 1
+        if _cancel_defer_depth == 0 and _deferred_signal is not None:
+            sig = _deferred_signal
+            _deferred_signal = None
+            raise Cancelled(sig)
+
+
 @contextlib.contextmanager
 def install_signal_handlers() -> Iterator[None]:
     """Routes SIGTERM and SIGINT through [`Cancelled`] so `finally` runs."""
+    global _deferred_signal
 
     def _handle(signum: int, _frame: object) -> None:
+        global _deferred_signal
+        if _cancel_defer_depth > 0:
+            if _deferred_signal is None:
+                _deferred_signal = signum
+            return
         raise Cancelled(signum)
 
+    _deferred_signal = None
     prev_term = signal.getsignal(signal.SIGTERM)
     prev_int = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGTERM, _handle)
@@ -116,6 +144,7 @@ def install_signal_handlers() -> Iterator[None]:
     try:
         yield
     finally:
+        _deferred_signal = None
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
 
@@ -180,12 +209,50 @@ def _remove_tree_at(dir_fd: int) -> None:
             os.unlink(entry, dir_fd=dir_fd)
 
 
-class WorkDir:
-    """Exclusive private `0700` per-run subdirectory pinned by open FD + `(st_dev, st_ino)`.
+def _verify_parent_dir(parent_fd: int, parent: Path) -> None:
+    """Ensures `parent` cannot be written/renamed by an untrusted non-root user."""
+    st = os.fstat(parent_fd)
+    expect(stat.S_ISDIR(st.st_mode), f"work parent {parent} is not a directory")
+    euid = os.geteuid()
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid not in (0, euid):
+        raise GateError(
+            f"refusing work parent {parent} owned by uid {st.st_uid} (expected {euid} or root)"
+        )
+    if (mode & 0o002) != 0 and (mode & stat.S_ISVTX) == 0:
+        raise GateError(
+            f"refusing world-writable non-sticky work parent {parent} (mode {oct(mode)})"
+        )
+    if st.st_uid == 0 and euid != 0 and (mode & stat.S_ISVTX) == 0:
+        raise GateError(
+            f"refusing root-owned non-sticky work parent {parent} (mode {oct(mode)})"
+        )
 
-    Never deletes a caller-supplied pre-existing parent `--work-dir`; cleanup
-    removes ONLY the newly created run subdirectory after re-verifying its
-    pinned `(st_dev, st_ino)`.
+
+def _create_pinned_subdir(parent_fd: int, name: str) -> tuple[int, tuple[int, int]]:
+    os.mkdir(name, 0o700, dir_fd=parent_fd)
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=parent_fd,
+    )
+    try:
+        st = os.fstat(fd)
+        expect(stat.S_ISDIR(st.st_mode), f"subdir {name!r} is not a directory")
+        return fd, (st.st_dev, st.st_ino)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class WorkDir:
+    """Exclusive private `0700` per-run subdirectory pinned by open FDs + `(st_dev, st_ino)`.
+
+    Never deletes a caller-supplied pre-existing parent `--work-dir`; all gate
+    writes and log opens execute strictly relative to the pinned directory FDs
+    with `O_NOFOLLOW` after verifying directory identity, and cleanup removes
+    ONLY the newly created run subdirectory after re-verifying its pinned
+    `(st_dev, st_ino)`.
     """
 
     def __init__(self, parent_fd: int, run_name: str, run_fd: int, path: Path, identity: tuple[int, int]):
@@ -195,21 +262,142 @@ class WorkDir:
         self.path = path
         self.identity = identity
         self._cleaned = False
+        self._subdirs: dict[str, tuple[int, tuple[int, int]]] = {}
+        try:
+            for sub in ("data", "logs", "home", "outside"):
+                self._subdirs[sub] = _create_pinned_subdir(run_fd, sub)
+            os.mkdir("cache", 0o700, dir_fd=self._subdirs["home"][0])
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def data_dir(self) -> Path:
+        return self.path / "data"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.path / "logs"
+
+    @property
+    def home_dir(self) -> Path:
+        return self.path / "home"
+
+    @property
+    def outside_dir(self) -> Path:
+        return self.path / "outside"
+
+    def verify_identity(self) -> None:
+        """Fails closed if the run directory or any pinned subdir entry was replaced."""
+        if self._parent_fd is None or self._run_fd is None:
+            raise GateError(f"work directory {self.path} is closed")
+        try:
+            st = os.lstat(self.run_name, dir_fd=self._parent_fd)
+            fd_st = os.fstat(self._run_fd)
+        except OSError as e:
+            raise GateError(f"work directory {self.path} is no longer accessible: {e}") from e
+        expect(
+            stat.S_ISDIR(st.st_mode)
+            and (st.st_dev, st.st_ino) == self.identity
+            and (fd_st.st_dev, fd_st.st_ino) == self.identity
+            and fd_st.st_nlink > 0,
+            f"work directory {self.path} changed identity",
+        )
+        for name, (sub_fd, sub_id) in self._subdirs.items():
+            try:
+                sst = os.lstat(name, dir_fd=self._run_fd)
+                sfd_st = os.fstat(sub_fd)
+            except OSError as e:
+                raise GateError(f"work subdirectory {self.path / name} is no longer accessible: {e}") from e
+            expect(
+                stat.S_ISDIR(sst.st_mode)
+                and (sst.st_dev, sst.st_ino) == sub_id
+                and (sfd_st.st_dev, sfd_st.st_ino) == sub_id
+                and sfd_st.st_nlink > 0,
+                f"work subdirectory {self.path / name} changed identity",
+            )
+
+    def _write_atomic_at(self, dir_fd: int, filename: str, data: bytes) -> None:
+        self.verify_identity()
+        expect(
+            bool(filename) and "/" not in filename and filename not in (".", ".."),
+            f"invalid filename {filename!r}",
+        )
+        tmp = f".{filename}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        try:
+            os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+
+    def open_log(self, filename: str) -> int:
+        """Opens a new log file exclusively relative to the pinned `logs` FD."""
+        self.verify_identity()
+        expect(
+            bool(filename) and "/" not in filename and filename not in (".", ".."),
+            f"invalid log filename {filename!r}",
+        )
+        logs_fd = self._subdirs["logs"][0]
+        return os.open(
+            filename,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=logs_fd,
+        )
+
+    def write_outside_file(self, filename: str, data: bytes) -> None:
+        """Atomically writes a file relative to the pinned `outside` FD."""
+        self._write_atomic_at(self._subdirs["outside"][0], filename, data)
+
+    def write_report(self, report: dict) -> Path:
+        """Atomically writes `report.json` relative to the pinned run FD."""
+        assert_fd = self._run_fd
+        if assert_fd is None:
+            raise GateError(f"work directory {self.path} is closed")
+        payload = (json.dumps(report, indent=2) + "\n").encode()
+        self._write_atomic_at(assert_fd, "report.json", payload)
+        return self.path / "report.json"
 
     def cleanup(self) -> None:
         if self._cleaned or self._parent_fd is None or self._run_fd is None:
             return
-        st = os.lstat(self.run_name, dir_fd=self._parent_fd)
-        expect(
-            stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == self.identity,
-            f"work directory {self.path} changed identity before cleanup",
-        )
+        self.verify_identity()
         _remove_tree_at(self._run_fd)
         os.rmdir(self.run_name, dir_fd=self._parent_fd)
         self._cleaned = True
         self.close()
 
     def close(self) -> None:
+        for fd, _ in self._subdirs.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._subdirs.clear()
         if self._run_fd is not None:
             os.close(self._run_fd)
             self._run_fd = None
@@ -235,6 +423,7 @@ def prepare_work_dir(base: str | Path | None = None) -> WorkDir:
         parent = raw
         parent_fd = _open_path_no_symlinks(parent, create=True)
     try:
+        _verify_parent_dir(parent_fd, parent)
         pid = os.getpid()
         for _ in range(64):
             run_name = f"rk-csi-local-{pid}-{secrets.token_hex(6)}"
@@ -456,12 +645,16 @@ def server_argv(server_bin: Path, data_dir: Path, port: int) -> list[str]:
 class Server:
     """The release server as a child process group."""
 
-    def __init__(self, server_bin: Path, data_dir: Path, log_dir: Path):
+    def __init__(self, server_bin: Path, work_dir: WorkDir, *, stop_timeout: float = 60.0):
         self.server_bin = server_bin
-        self.data_dir = data_dir
-        self.log_dir = log_dir
+        self.work_dir = work_dir
+        self.data_dir = work_dir.data_dir
+        self.log_dir = work_dir.log_dir
         self.port = free_port()
+        self.stop_timeout = stop_timeout
         self.proc: subprocess.Popen | None = None
+        self.pgid: int | None = None
+        self._stop_deadline: float | None = None
         self.generation = 0
 
     @property
@@ -469,51 +662,100 @@ class Server:
         return self.data_dir / "admin.kubeconfig"
 
     def start(self) -> None:
-        self.generation += 1
-        log = open(self.log_dir / f"server-{self.generation}.log", "wb")
-        self.proc = subprocess.Popen(
-            server_argv(self.server_bin, self.data_dir, self.port),
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        log.close()
-
-    def stop(self, timeout: float = 60.0) -> int | None:
-        """SIGTERM to the server process group, then wait; returns exit code (`None` if killed)."""
-        p = self.proc
-        if p is None:
-            return 0
-        self.proc = None
-        if p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                p.send_signal(signal.SIGTERM)
+        self.work_dir.verify_identity()
+        next_gen = self.generation + 1
+        log_fd = self.work_dir.open_log(f"server-{next_gen}.log")
         try:
-            return p.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            with defer_cancellation():
+                self.work_dir.verify_identity()
+                proc = subprocess.Popen(
+                    server_argv(self.server_bin, self.data_dir, self.port),
+                    stdout=log_fd,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                self.generation = next_gen
+                self.proc = proc
+                self.pgid = proc.pid
+                self._stop_deadline = None
+        finally:
+            os.close(log_fd)
+
+    def _kill_group(self, pgid: int, sig: int, proc: subprocess.Popen | None) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if proc is not None and proc.poll() is None:
+                proc.send_signal(sig)
+
+    def _ensure_group_gone(self, pgid: int, proc: subprocess.Popen | None) -> None:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        self._kill_group(pgid, signal.SIGKILL, proc)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
             try:
-                os.killpg(p.pid, signal.SIGKILL)
+                os.killpg(pgid, 0)
             except ProcessLookupError:
-                pass
-            p.wait()
-            return None
+                return
+            except PermissionError:
+                return
+            time.sleep(0.05)
+
+    def stop(self, timeout: float | None = None) -> int | None:
+        """SIGTERM to the server process group, then wait (escalating to SIGKILL
+        on timeout); retains `self.proc` / `self.pgid` until the child is reaped
+        and the entire process group is gone so cancellation mid-stop never
+        orphans the server."""
+        p = self.proc
+        pgid = self.pgid
+        if p is None and pgid is None:
+            return 0
+        eff_timeout = self.stop_timeout if timeout is None else timeout
+        if self._stop_deadline is None:
+            self._stop_deadline = time.monotonic() + eff_timeout
+        if pgid is not None and (p is None or p.poll() is None):
+            self._kill_group(pgid, signal.SIGTERM, p)
+        exit_code: int | None = 0
+        if p is not None:
+            remaining = max(0.0, self._stop_deadline - time.monotonic())
+            try:
+                exit_code = p.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                if pgid is not None:
+                    self._kill_group(pgid, signal.SIGKILL, p)
+                else:
+                    p.kill()
+                p.wait()
+                exit_code = None
+        if pgid is not None:
+            self._ensure_group_gone(pgid, p)
+        self.proc = None
+        self.pgid = None
+        self._stop_deadline = None
+        return exit_code
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
 
 class Kubectl:
-    def __init__(self, binary: Path, server: Server, home: Path):
+    def __init__(self, binary: Path, server: Server, work_dir: WorkDir):
         self.binary = binary
         self.server = server
+        self.work_dir = work_dir
+        home = work_dir.home_dir
         self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "KUBECACHEDIR": str(home / "cache")}
 
     def run(self, *args: str, stdin: str | None = None, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess:
+        self.work_dir.verify_identity()
         cmd = [str(self.binary), "--kubeconfig", str(self.server.kubeconfig), "--request-timeout=30s", *args]
         r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=self.env, timeout=timeout)
         if check and r.returncode != 0:
@@ -551,14 +793,14 @@ def wait_for(what: str, fn: Callable[[], object], timeout: float = DEFAULT_TIMEO
 
 
 class Gate:
-    def __init__(self, server: Server, kubectl: Kubectl, work: Path):
+    def __init__(self, server: Server, kubectl: Kubectl, work_dir: WorkDir):
         self.server = server
         self.k = kubectl
-        self.work = work
+        self.work_dir = work_dir
+        self.work = work_dir.path
         self.volumes_root = server.data_dir / "csi-local" / "volumes"
-        self.outside = work / "outside"
-        self.outside.mkdir(parents=True, exist_ok=True)
-        (self.outside / "sentinel").write_text("must stay untouched\n")
+        self.outside = work_dir.outside_dir
+        work_dir.write_outside_file("sentinel", b"must stay untouched\n")
         self.state: dict[str, str] = {}
 
     # -- helpers ---------------------------------------------------------------
@@ -823,15 +1065,11 @@ class Gate:
         return f"Delete volumes removed; only the Retain volume left ({left})"
 
 
-def run_gate(server_bin: Path, kubectl_bin: Path, work: Path) -> dict:
-    data = work / "data"
-    logs = work / "logs"
-    home = work / "home"
-    for d in (data, logs, home):
-        d.mkdir(parents=True, exist_ok=True)
-    server = Server(server_bin, data, logs)
-    k = Kubectl(kubectl_bin, server, home)
-    gate = Gate(server, k, work)
+def run_gate(server_bin: Path, kubectl_bin: Path, work_dir: WorkDir, *, stop_timeout: float = 60.0) -> dict:
+    work_dir.verify_identity()
+    server = Server(server_bin, work_dir, stop_timeout=stop_timeout)
+    k = Kubectl(kubectl_bin, server, work_dir)
+    gate = Gate(server, k, work_dir)
     results: list[dict] = []
     t0 = time.monotonic()
     ok = True
@@ -894,6 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep", action="store_true", help="keep the per-run work subdirectory")
     ap.add_argument("--kubectl-bin", help="pre-fetched kubectl v1.37.3 (default: pinned, sha256-verified)")
     ap.add_argument("--cache-dir", help="pinned binary cache directory")
+    ap.add_argument("--stop-timeout", type=float, default=60.0, help="seconds to wait on SIGTERM before SIGKILL escalation")
     args = ap.parse_args(argv)
 
     server_bin = Path(args.server_bin).resolve()
@@ -916,9 +1155,9 @@ def main(argv: list[str] | None = None) -> int:
     with work_dir:
         work = work_dir.path
         print(f"==> [{GATE}] server={server_bin} kubectl={kubectl_bin} work={work}", flush=True)
-        report = run_gate(server_bin, kubectl_bin, work)
-        (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-        print(f"==> [{GATE}] {report['status']} ({len(report['checks'])} checks, {report['seconds']}s) report={work / 'report.json'}", flush=True)
+        report = run_gate(server_bin, kubectl_bin, work_dir, stop_timeout=args.stop_timeout)
+        report_path = work_dir.write_report(report)
+        print(f"==> [{GATE}] {report['status']} ({len(report['checks'])} checks, {report['seconds']}s) report={report_path}", flush=True)
         if report["status"] == "PASS" and not args.keep:
             work_dir.cleanup()
         return 0 if report["status"] == "PASS" else 1

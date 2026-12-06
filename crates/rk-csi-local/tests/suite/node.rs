@@ -867,3 +867,110 @@ fn legacy_btrfs_record_without_provable_identity_is_abnormal_and_refused() {
         assert_eq!(d.publications(), before);
     }
 }
+
+/// Astra R2 P1-5: Rancher `local-path` adoption always opens the requested
+/// directory beneath an allowed root and verifies its canonical path +
+/// identity against any existing driver record before staging or publishing.
+/// A restored same-name PV pointing to directory B never mounts retained
+/// directory A.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn local_path_adoption_verifies_requested_directory_against_existing_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let lp_root = d.config().local_path_roots[0].canonicalize().unwrap();
+    let dir_a = lp_root.join("pvc-same-handle_default_claim-a");
+    let dir_b = lp_root.join("pvc-same-handle_default_claim-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_a.join("marker.txt"), b"from-directory-A").unwrap();
+    std::fs::write(dir_b.join("marker.txt"), b"from-directory-B").unwrap();
+
+    let ctx_for = |p: &Path| {
+        BTreeMap::from([
+            (
+                rk_csi_local::local_path::CTX_ORIGIN.to_owned(),
+                "local-path".to_owned(),
+            ),
+            (
+                rk_csi_local::local_path::CTX_PATH.to_owned(),
+                p.to_string_lossy().into_owned(),
+            ),
+        ])
+    };
+
+    let k = tmp.path().join("kubelet");
+    let stage_a = k.join("stage-a/globalmount");
+    let target_a = k.join("pod-a/mount");
+    std::fs::create_dir_all(&stage_a).unwrap();
+    std::fs::create_dir_all(target_a.parent().unwrap()).unwrap();
+
+    // First PV with handle "pvc-same-handle" adopts and publishes dir_a.
+    let ctx_a = ctx_for(&dir_a);
+    d.node_stage_volume(&stage_req("pvc-same-handle", &stage_a, &ctx_a))
+        .unwrap();
+    d.node_publish_volume(&publish_req("pvc-same-handle", &stage_a, &target_a, &ctx_a))
+        .unwrap();
+    assert_eq!(ino(&target_a), ino(&dir_a));
+    assert_eq!(
+        std::fs::read(target_a.join("marker.txt")).unwrap(),
+        b"from-directory-A"
+    );
+
+    // Tear down pod A (driver keeps the retained record for "pvc-same-handle").
+    d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "pvc-same-handle".to_owned(),
+        target_path: target_a.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    d.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "pvc-same-handle".to_owned(),
+        staging_target_path: stage_a.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+
+    // Restored same-name PV pointing to dir_b MUST be refused at stage AND
+    // publish (never silently mounting dir_a!).
+    let stage_b = k.join("stage-b/globalmount");
+    let target_b = k.join("pod-b/mount");
+    std::fs::create_dir_all(&stage_b).unwrap();
+    std::fs::create_dir_all(target_b.parent().unwrap()).unwrap();
+    let ctx_b = ctx_for(&dir_b);
+    let stage_err = d
+        .node_stage_volume(&stage_req("pvc-same-handle", &stage_b, &ctx_b))
+        .unwrap_err();
+    assert_eq!(stage_err.code(), Code::FailedPrecondition, "{stage_err}");
+    assert!(d.publications().is_empty());
+
+    // Even if dir_a is staged, publishing with ctx_b MUST still be refused.
+    d.node_stage_volume(&stage_req("pvc-same-handle", &stage_a, &ctx_a))
+        .unwrap();
+    let pub_err = d
+        .node_publish_volume(&publish_req("pvc-same-handle", &stage_a, &target_b, &ctx_b))
+        .unwrap_err();
+    assert_eq!(pub_err.code(), Code::FailedPrecondition, "{pub_err}");
+    assert!(std::fs::symlink_metadata(&target_b).is_err());
+
+    // A requested path outside allowed local-path roots is also refused even
+    // though "pvc-same-handle" already has a Ready record.
+    let outside = tmp.path().join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    let ctx_out = ctx_for(&outside);
+    let out_err = d
+        .node_publish_volume(&publish_req(
+            "pvc-same-handle",
+            &stage_a,
+            &target_b,
+            &ctx_out,
+        ))
+        .unwrap_err();
+    assert_eq!(out_err.code(), Code::PermissionDenied, "{out_err}");
+
+    // Matching ctx_a still succeeds and mounts dir_a.
+    d.node_publish_volume(&publish_req("pvc-same-handle", &stage_a, &target_a, &ctx_a))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(target_a.join("marker.txt")).unwrap(),
+        b"from-directory-A"
+    );
+}

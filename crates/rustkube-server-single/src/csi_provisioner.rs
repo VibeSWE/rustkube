@@ -45,7 +45,7 @@ use rk_api_meta::{Format, ObjectMeta, OwnerReference, Quantity, Time};
 use rk_api_storage::{CSIDriver, CSIDriverSpec, CSINode, CSINodeDriver, StorageClass};
 use rk_client_api::{
     ClientError, CreateOptions, DeleteOptions, GROUP_SYSTEM_AUTHENTICATED, GetOptions, Identity,
-    NamespaceScope, Preconditions, RequestContext, RkClient, UpdateOptions,
+    ListOptions, NamespaceScope, Preconditions, RequestContext, RkClient, UpdateOptions,
 };
 use rk_controller_manager::Kube;
 use rk_csi_local::local_path::{
@@ -53,6 +53,7 @@ use rk_csi_local::local_path::{
     PARAM_UNCOMMITTED, PROVISIONED_BY_ANNOTATION,
 };
 use rk_csi_local::proto::{CreateVolumeRequest, DeleteVolumeRequest, Volume};
+use rk_csi_local::state::Phase;
 use rk_csi_local::{DRIVER_NAME, LocalDriver, TOPOLOGY_KEY};
 use rk_csi_node::csi::{AccessModeKind, CapacityRange, VolumeCapability};
 use rk_informer::{
@@ -90,9 +91,10 @@ pub const ANN_DEFAULT_CLASS: &str = "storageclass.kubernetes.io/is-default-class
 pub const ANN_BETA_DEFAULT_CLASS: &str = "storageclass.beta.kubernetes.io/is-default-class";
 /// Legacy `volume.beta.kubernetes.io/storage-class` PVC annotation.
 pub const ANN_BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-class";
-/// Optimistic RV-guarded reclaim marker written to a `Released`/`Delete` PV
-/// before `DeleteVolume` is invoked (closes stale-cache `Retain` races).
-pub const ANN_RECLAIM_IN_PROGRESS: &str = "local.csi.rustkube.io/reclaim-in-progress";
+/// API-enforced, RV-guarded reclaim transition marker written to a
+/// `Released`/`Delete` PV before `DeleteVolume` is invoked (closes stale-cache
+/// and concurrent `Retain` races).
+pub const ANN_RECLAIM_IN_PROGRESS: &str = rk_apiserver::kind::PV_RECLAIM_IN_PROGRESS_ANNOTATION;
 /// `kubernetes.io/hostname` node label.
 pub const LABEL_HOSTNAME: &str = "kubernetes.io/hostname";
 
@@ -496,13 +498,113 @@ pub enum VolumeDecision {
     Forged(String),
 }
 
-/// Whether a PV's required `nodeAffinity` pins it to `node`, another node,
-/// or specifies no hostname/topology affinity.
+/// Whether a PV's required `nodeAffinity` positively and exclusively pins it
+/// to `node`, strictly excludes `node` (pins to other node(s)), or does not
+/// establish exclusive ownership (missing, empty/contradictory, unbounded, or
+/// multi-node affinity).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeOwnership {
-    Local,
+    ExclusiveLocal,
     OtherNode,
-    Unspecified,
+    NotExclusive,
+}
+
+enum TermNodes<'a> {
+    Empty,
+    Only(BTreeSet<&'a str>),
+    Unbounded { excluded: BTreeSet<&'a str> },
+}
+
+fn term_nodes(term: &NodeSelectorTerm) -> TermNodes<'_> {
+    if term.match_expressions.is_empty() && term.match_fields.is_empty() {
+        return TermNodes::Empty;
+    }
+    let mut allowed: Option<BTreeSet<&str>> = None;
+    let mut excluded: BTreeSet<&str> = BTreeSet::new();
+    let mut absent_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut present_keys: BTreeSet<&str> = BTreeSet::new();
+
+    for req in &term.match_expressions {
+        if req.key != LABEL_HOSTNAME && req.key != TOPOLOGY_KEY {
+            continue;
+        }
+        match req.operator.as_str() {
+            "In" => {
+                if req.values.is_empty() {
+                    return TermNodes::Empty;
+                }
+                present_keys.insert(req.key.as_str());
+                let vals: BTreeSet<&str> = req.values.iter().map(String::as_str).collect();
+                match &mut allowed {
+                    Some(cur) => cur.retain(|v| vals.contains(v)),
+                    None => allowed = Some(vals),
+                }
+            }
+            "NotIn" => {
+                for v in &req.values {
+                    excluded.insert(v.as_str());
+                }
+            }
+            "Exists" | "Gt" | "Lt" => {
+                present_keys.insert(req.key.as_str());
+            }
+            "DoesNotExist" => {
+                if req.key == LABEL_HOSTNAME {
+                    return TermNodes::Empty;
+                }
+                absent_keys.insert(req.key.as_str());
+            }
+            _ => return TermNodes::Empty,
+        }
+    }
+
+    for req in &term.match_fields {
+        if req.key != "metadata.name" {
+            // Only `metadata.name` is populated on Node field selectors; other
+            // keys evaluate as missing (`None`).
+            match req.operator.as_str() {
+                "NotIn" | "DoesNotExist" => continue,
+                _ => return TermNodes::Empty,
+            }
+        }
+        match req.operator.as_str() {
+            "In" => {
+                if req.values.is_empty() {
+                    return TermNodes::Empty;
+                }
+                let vals: BTreeSet<&str> = req.values.iter().map(String::as_str).collect();
+                match &mut allowed {
+                    Some(cur) => cur.retain(|v| vals.contains(v)),
+                    None => allowed = Some(vals),
+                }
+            }
+            "NotIn" => {
+                for v in &req.values {
+                    excluded.insert(v.as_str());
+                }
+            }
+            "Exists" | "Gt" | "Lt" => {}
+            _ => return TermNodes::Empty,
+        }
+    }
+
+    if present_keys.iter().any(|k| absent_keys.contains(k)) {
+        return TermNodes::Empty;
+    }
+
+    match allowed {
+        Some(mut set) => {
+            for ex in &excluded {
+                set.remove(ex);
+            }
+            if set.is_empty() {
+                TermNodes::Empty
+            } else {
+                TermNodes::Only(set)
+            }
+        }
+        None => TermNodes::Unbounded { excluded },
+    }
 }
 
 fn pv_node_ownership(pv: &PersistentVolume, node: &str) -> NodeOwnership {
@@ -513,38 +615,43 @@ fn pv_node_ownership(pv: &PersistentVolume, node: &str) -> NodeOwnership {
         .and_then(|a| a.required.as_deref())
         .and_then(|r| r.node_selector_terms.as_deref());
     let Some(terms) = terms.filter(|t| !t.is_empty()) else {
-        return NodeOwnership::Unspecified;
+        return NodeOwnership::NotExclusive;
     };
-    let mut saw_node_key = false;
+    let mut union: BTreeSet<&str> = BTreeSet::new();
+    let mut has_unbounded = false;
+    let mut any_non_empty = false;
+    let mut all_exclude_node = true;
+
     for term in terms {
-        let mut term_has_key = false;
-        let mut term_matches = true;
-        for req in &term.match_expressions {
-            if req.key != LABEL_HOSTNAME && req.key != TOPOLOGY_KEY {
-                continue;
+        match term_nodes(term) {
+            TermNodes::Empty => {}
+            TermNodes::Only(set) => {
+                any_non_empty = true;
+                if set.contains(node) {
+                    all_exclude_node = false;
+                }
+                union.extend(set);
             }
-            saw_node_key = true;
-            term_has_key = true;
-            let matched = match req.operator.as_str() {
-                "In" => req.values.iter().any(|v| v == node),
-                "NotIn" => req.values.iter().all(|v| v != node),
-                "Exists" => true,
-                // Includes "DoesNotExist" and unknown operators.
-                _ => false,
-            };
-            if !matched {
-                term_matches = false;
-                break;
+            TermNodes::Unbounded { excluded } => {
+                any_non_empty = true;
+                has_unbounded = true;
+                if !excluded.contains(node) {
+                    all_exclude_node = false;
+                }
             }
-        }
-        if term_has_key && term_matches {
-            return NodeOwnership::Local;
         }
     }
-    if saw_node_key {
-        NodeOwnership::OtherNode
+
+    if !any_non_empty {
+        return NodeOwnership::NotExclusive;
+    }
+    if all_exclude_node {
+        return NodeOwnership::OtherNode;
+    }
+    if !has_unbounded && union.len() == 1 && union.contains(node) {
+        NodeOwnership::ExclusiveLocal
     } else {
-        NodeOwnership::Unspecified
+        NodeOwnership::NotExclusive
     }
 }
 
@@ -572,6 +679,21 @@ pub fn decide_volume(pv: &PersistentVolume, node: &str) -> VolumeDecision {
         .any(|f| f == PV_DELETION_FINALIZER);
     let released = pv.status.phase == "Released";
     let delete_policy = pv.spec.persistent_volume_reclaim_policy == "Delete";
+    // Require positive, exclusive node ownership before reclaim OR finalizer removal.
+    if ownership != NodeOwnership::ExclusiveLocal {
+        let only_ours = deleting
+            && has_finalizer
+            && pv
+                .metadata
+                .finalizers
+                .iter()
+                .all(|f| f == PV_DELETION_FINALIZER);
+        return if delete_policy && (released || only_ours) {
+            VolumeDecision::Forged(csi.volume_handle.clone())
+        } else {
+            VolumeDecision::Skip
+        };
+    }
     if !delete_policy {
         return if deleting && has_finalizer {
             VolumeDecision::ReleaseFinalizer
@@ -592,7 +714,7 @@ pub fn decide_volume(pv: &PersistentVolume, node: &str) -> VolumeDecision {
     if !(released || only_ours) {
         return VolumeDecision::Skip;
     }
-    if csi.volume_handle != pv.metadata.name || ownership != NodeOwnership::Local {
+    if csi.volume_handle != pv.metadata.name {
         return if deleting && has_finalizer {
             VolumeDecision::ReleaseFinalizer
         } else {
@@ -640,6 +762,12 @@ type PvObj = Kube<PersistentVolume>;
 type ClassObj = Kube<StorageClass>;
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static RECLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_definite_pre_write_rejection(e: &ClientError) -> bool {
+    e.status()
+        .is_some_and(|s| matches!(s.code, 400 | 401 | 403 | 404 | 422))
+}
 
 fn now() -> Time {
     let secs = std::time::SystemTime::now()
@@ -777,6 +905,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         let pv_names: BTreeSet<String> = pvs.iter().map(|v| v.0.metadata.name.clone()).collect();
         let mut active_keys = BTreeSet::new();
 
+        // Retry unfinished uncommitted rollback deletions and heal pending
+        // owner commits before provisioning so a released ID resumes in the
+        // same pass without waiting for restart.
+        Box::pin(self.reconcile_uncommitted(&mut active_keys)).await;
+
         for pvc in pvcs {
             let pvc = &pvc.0;
             let class = resolve_claim_class(pvc, &classes);
@@ -825,7 +958,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         if pv.status.phase != "Bound" || pv.metadata.uid.is_empty() {
             return;
         }
-        if pv_node_ownership(pv, &self.node) != NodeOwnership::Local {
+        if pv_node_ownership(pv, &self.node) != NodeOwnership::ExclusiveLocal {
             return;
         }
         let Some(csi) = pv.spec.persistent_volume_source.csi.as_deref() else {
@@ -861,70 +994,168 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         }
     }
 
-    /// Reconciles volumes left `uncommitted` after a crash or failed PV
-    /// creation: binds ownership if a matching PV exists, or reaps the
-    /// uncommitted backing volume if no PV exists. Established and retained
-    /// volumes are never uncommitted and are never touched.
-    async fn reconcile_uncommitted(&self) {
+    /// Reconciles volumes left `uncommitted` after a crash, failed PV
+    /// creation, or transient rollback failure:
+    /// * unfinished `Phase::Deleting` rollbacks are retried with backoff and
+    ///   their errors surfaced so allocations are never stranded until restart;
+    /// * `Phase::Ready` uncommitted volumes with a matching exclusively-local
+    ///   PV have ownership committed (propagating errors with backoff);
+    /// * `Phase::Ready` uncommitted volumes with `404 NotFound` are only reaped
+    ///   when `!publish_attempted` — volumes whose PV may have been published
+    ///   (e.g. a `Retain` PV removed after a failed owner commit or lost create
+    ///   acknowledgement) are preserved.
+    async fn reconcile_uncommitted(&mut self, active_keys: &mut BTreeSet<String>) {
         let pending = self.driver.uncommitted_volumes();
         for rec in pending {
             let Some(claim_uid) = rec.claim_uid.clone().filter(|u| !u.is_empty()) else {
                 continue;
             };
-            match self
-                .client
-                .get_typed::<PvObj>(
-                    &self.ctx,
-                    NamespaceScope::Cluster,
-                    &rec.id,
-                    &GetOptions::default(),
-                )
-                .await
-            {
-                Ok(pv) => {
-                    let pv = pv.0;
-                    let matches_pv = pv
+            let u_key = format!("uncommitted/{}", rec.id);
+            active_keys.insert(u_key.clone());
+            if !self.retries.ready(&u_key) {
+                continue;
+            }
+            Box::pin(self.reconcile_one_uncommitted(&rec, &claim_uid, &u_key)).await;
+        }
+    }
+
+    async fn reconcile_one_uncommitted(
+        &mut self,
+        rec: &rk_csi_local::VolumeRecord,
+        claim_uid: &str,
+        u_key: &str,
+    ) {
+        let pv_obj_ref = ObjectReference {
+            kind: "PersistentVolume".to_owned(),
+            api_version: "v1".to_owned(),
+            name: rec.id.clone(),
+            ..ObjectReference::default()
+        };
+        if rec.phase == Phase::Deleting {
+            match self.cleanup_uncommitted(&rec.id, claim_uid, false).await {
+                Ok(_) => self.retries.succeeded(u_key),
+                Err(msg) => {
+                    self.warn(u_key, pv_obj_ref, "ProvisioningFailed", msg)
+                        .await;
+                }
+            }
+            return;
+        }
+        match self
+            .client
+            .get_typed::<PvObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                &rec.id,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(pv) => {
+                let pv = pv.0;
+                let matches_pv = pv_node_ownership(&pv, &self.node)
+                    == NodeOwnership::ExclusiveLocal
+                    && pv
                         .spec
                         .persistent_volume_source
                         .csi
                         .as_deref()
                         .is_some_and(|c| c.driver == DRIVER_NAME && c.volume_handle == rec.id)
-                        && pv
-                            .spec
-                            .claim_ref
-                            .as_deref()
-                            .is_some_and(|r| r.uid == claim_uid);
-                    if matches_pv && !pv.metadata.uid.is_empty() {
-                        let driver = self.driver.clone();
-                        let vol_id = rec.id.clone();
-                        let pv_uid = pv.metadata.uid.clone();
-                        drop(
-                            tokio::task::spawn_blocking(move || {
-                                driver.commit_volume_owner(&vol_id, &pv_uid, &claim_uid)
-                            })
-                            .await,
-                        );
+                    && pv
+                        .spec
+                        .claim_ref
+                        .as_deref()
+                        .is_some_and(|r| r.uid == claim_uid);
+                if matches_pv && !pv.metadata.uid.is_empty() {
+                    match self
+                        .commit_owner(&rec.id, &pv.metadata.uid, claim_uid)
+                        .await
+                    {
+                        Ok(()) => self.retries.succeeded(u_key),
+                        Err(msg) => {
+                            self.warn(u_key, pv_ref(&pv), "ProvisioningFailed", msg)
+                                .await;
+                        }
+                    }
+                } else if !rec.publish_attempted {
+                    match self.cleanup_uncommitted(&rec.id, claim_uid, false).await {
+                        Ok(_) => self.retries.succeeded(u_key),
+                        Err(msg) => {
+                            self.warn(u_key, pv_ref(&pv), "ProvisioningFailed", msg)
+                                .await;
+                        }
                     }
                 }
-                Err(e) if e.is_not_found() => {
-                    self.cleanup_uncommitted(&rec.id, &claim_uid).await;
-                }
-                Err(_) => {}
             }
+            Err(e) if e.is_not_found() => {
+                if !rec.publish_attempted {
+                    match self.cleanup_uncommitted(&rec.id, claim_uid, false).await {
+                        Ok(_) => self.retries.succeeded(u_key),
+                        Err(msg) => {
+                            self.warn(u_key, pv_obj_ref, "ProvisioningFailed", msg)
+                                .await;
+                        }
+                    }
+                }
+            }
+            Err(_) => self.retries.failed(u_key),
         }
     }
 
-    async fn cleanup_uncommitted(&self, volume_id: &str, claim_uid: &str) {
+    async fn cleanup_uncommitted(
+        &self,
+        volume_id: &str,
+        claim_uid: &str,
+        rejected_create: bool,
+    ) -> Result<bool, String> {
         if claim_uid.is_empty() {
-            return;
+            return Ok(false);
         }
         let driver = self.driver.clone();
         let vol_id = volume_id.to_owned();
         let cuid = claim_uid.to_owned();
-        drop(
-            tokio::task::spawn_blocking(move || driver.delete_uncommitted_volume(&vol_id, &cuid))
-                .await,
-        );
+        let res = tokio::task::spawn_blocking(move || {
+            if rejected_create {
+                driver.delete_rejected_uncommitted_volume(&vol_id, &cuid)
+            } else {
+                driver.delete_uncommitted_volume(&vol_id, &cuid)
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(deleted)) => Ok(deleted),
+            Ok(Err(status)) => Err(format!(
+                "rollback uncommitted volume {volume_id}: {:?}: {}",
+                status.code(),
+                status.message()
+            )),
+            Err(e) => Err(format!(
+                "rollback uncommitted volume {volume_id} task failed: {e}"
+            )),
+        }
+    }
+
+    async fn rollback_uncommitted(
+        &mut self,
+        volume_id: &str,
+        claim_uid: &str,
+        rejected_create: bool,
+        involved: ObjectReference,
+    ) -> bool {
+        match self
+            .cleanup_uncommitted(volume_id, claim_uid, rejected_create)
+            .await
+        {
+            Ok(_) => {
+                self.retries.succeeded(&format!("uncommitted/{volume_id}"));
+                true
+            }
+            Err(msg) => {
+                let u_key = format!("uncommitted/{volume_id}");
+                self.warn(&u_key, involved, "ProvisioningFailed", msg).await;
+                false
+            }
+        }
     }
 
     /// Re-verifies and heals this node's `CSINode` registration whenever
@@ -1037,32 +1268,77 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             }
         };
         let Some(volume) = volume.filter(|v| v.volume_id == name) else {
-            self.cleanup_uncommitted(name, &pvc.metadata.uid).await;
+            self.rollback_uncommitted(name, &pvc.metadata.uid, false, involved.clone())
+                .await;
             let msg = format!("CreateVolume for {name} returned an unexpected volume");
             self.warn(&key, involved, "ProvisioningFailed", msg).await;
             return;
         };
 
-        let Some(live_pvc) = self.verify_live_pvc(pvc, class, name, &key).await else {
+        let Some((live_pvc, live_class)) =
+            Box::pin(self.verify_live_pvc(pvc, class, provisioner, name, &key)).await
+        else {
             return;
         };
 
-        let pv = build_pv(&live_pvc, class, &volume, provisioner, &self.node);
+        Box::pin(self.publish_pv(&live_pvc, &live_class, &volume, provisioner, name, &key)).await;
+    }
+
+    async fn publish_pv(
+        &mut self,
+        live_pvc: &PersistentVolumeClaim,
+        live_class: &StorageClass,
+        volume: &Volume,
+        provisioner: &str,
+        name: &str,
+        key: &str,
+    ) {
+        // Durably mark `publish_attempted` BEFORE sending the PV Create RPC so
+        // an ambiguous error or failed owner commit on a `Retain` PV can never
+        // be mistaken for an unpublished allocation and deleted on recovery.
+        let was_already_attempted = match self
+            .mark_publish_attempted(&volume.volume_id, &live_pvc.metadata.uid)
+            .await
+        {
+            Ok(already) => already,
+            Err(msg) => {
+                self.rollback_uncommitted(
+                    &volume.volume_id,
+                    &live_pvc.metadata.uid,
+                    false,
+                    claim_ref(live_pvc),
+                )
+                .await;
+                self.warn(key, claim_ref(live_pvc), "ProvisioningFailed", msg)
+                    .await;
+                return;
+            }
+        };
+
+        let pv = build_pv(live_pvc, live_class, volume, provisioner, &self.node);
         match self
             .client
             .create_typed(&self.ctx, &Kube::new(pv), &CreateOptions::default())
             .await
         {
             Ok(created_pv) => {
-                self.commit_owner(
-                    &volume.volume_id,
-                    &created_pv.0.metadata.uid,
-                    &live_pvc.metadata.uid,
-                )
-                .await;
-                self.retries.succeeded(&key);
+                if let Err(msg) = self
+                    .commit_owner(
+                        &volume.volume_id,
+                        &created_pv.0.metadata.uid,
+                        &live_pvc.metadata.uid,
+                    )
+                    .await
+                {
+                    self.retries
+                        .failed(&format!("uncommitted/{}", volume.volume_id));
+                    self.warn(key, claim_ref(live_pvc), "ProvisioningFailed", msg)
+                        .await;
+                    return;
+                }
+                self.retries.succeeded(key);
                 self.event(
-                    claim_ref(&live_pvc),
+                    claim_ref(live_pvc),
                     "Normal",
                     "ProvisioningSucceeded",
                     format!("Successfully provisioned volume {name}"),
@@ -1070,44 +1346,103 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                 .await;
             }
             Err(e) if e.is_already_exists() => {
-                self.verify_existing_pv(&live_pvc, name, &key).await;
+                Box::pin(self.verify_existing_pv(live_pvc, name, key, was_already_attempted)).await;
             }
-            Err(e) => {
-                self.cleanup_uncommitted(name, &live_pvc.metadata.uid).await;
+            Err(e) if is_definite_pre_write_rejection(&e) => {
+                if !was_already_attempted {
+                    self.rollback_uncommitted(
+                        name,
+                        &live_pvc.metadata.uid,
+                        true,
+                        claim_ref(live_pvc),
+                    )
+                    .await;
+                }
                 let msg = client_msg(&format!("create PersistentVolume {name}"), &e);
-                self.warn(&key, claim_ref(&live_pvc), "ProvisioningFailed", msg)
+                self.warn(key, claim_ref(live_pvc), "ProvisioningFailed", msg)
                     .await;
             }
+            Err(e) => {
+                // Ambiguous create failure (transport / timeout / 5xx):
+                // reconcile live API state first — a lost create
+                // acknowledgement must commit ownership rather than deleting
+                // the backing volume, and a `publish_attempted` volume is
+                // never rolled back without proof that no PV was published.
+                Box::pin(self.reconcile_ambiguous_create(live_pvc, name, key, &e)).await;
+            }
         }
     }
 
-    async fn commit_owner(&self, vol_id: &str, pv_uid: &str, claim_uid: &str) {
-        if pv_uid.is_empty() || claim_uid.is_empty() {
-            return;
+    async fn mark_publish_attempted(&self, vol_id: &str, claim_uid: &str) -> Result<bool, String> {
+        if claim_uid.is_empty() {
+            return Err(format!(
+                "cannot mark volume {vol_id} publish-attempted without claim UID"
+            ));
         }
         let driver = self.driver.clone();
-        let vol_id = vol_id.to_owned();
-        let pv_uid = pv_uid.to_owned();
-        let claim_uid = claim_uid.to_owned();
-        drop(
-            tokio::task::spawn_blocking(move || {
-                driver.commit_volume_owner(&vol_id, &pv_uid, &claim_uid)
-            })
-            .await,
-        );
+        let vol_id_owned = vol_id.to_owned();
+        let claim_uid_owned = claim_uid.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            driver.mark_volume_publish_attempted(&vol_id_owned, &claim_uid_owned)
+        })
+        .await
+        {
+            Ok(Ok(already)) => Ok(already),
+            Ok(Err(status)) => Err(format!(
+                "mark publish-attempted for volume {vol_id}: {:?}: {}",
+                status.code(),
+                status.message()
+            )),
+            Err(e) => Err(format!(
+                "mark publish-attempted task for volume {vol_id} failed: {e}"
+            )),
+        }
     }
 
-    /// Re-verifies the live PVC immediately before publishing the PV: cleans up
-    /// the newly created uncommitted backing volume if the claim vanished,
-    /// changed UID, started deleting, bound elsewhere, or its `selected-node`
-    /// changed/cleared while `CreateVolume` was in flight.
+    async fn commit_owner(
+        &self,
+        vol_id: &str,
+        pv_uid: &str,
+        claim_uid: &str,
+    ) -> Result<(), String> {
+        if pv_uid.is_empty() || claim_uid.is_empty() {
+            return Err(format!(
+                "cannot commit owner for volume {vol_id}: missing PV UID or claim UID"
+            ));
+        }
+        let driver = self.driver.clone();
+        let vol_id_owned = vol_id.to_owned();
+        let pv_uid_owned = pv_uid.to_owned();
+        let claim_uid_owned = claim_uid.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            driver.commit_volume_owner(&vol_id_owned, &pv_uid_owned, &claim_uid_owned)
+        })
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(status)) => Err(format!(
+                "commit owner for volume {vol_id}: {:?}: {}",
+                status.code(),
+                status.message()
+            )),
+            Err(e) => Err(format!("commit owner task for volume {vol_id} failed: {e}")),
+        }
+    }
+
+    /// Re-verifies the live PVC (and its live provisioner handoff + effective
+    /// `StorageClass`) immediately before publishing the PV: cleans up the
+    /// unpublished backing volume if the claim vanished, changed UID, started
+    /// deleting, bound elsewhere, lost or reassigned its storage-provisioner
+    /// handoff, changed effective class, or its `selected-node` changed/cleared
+    /// while `CreateVolume` was in flight.
     async fn verify_live_pvc(
         &mut self,
         pvc: &PersistentVolumeClaim,
         class: &StorageClass,
+        provisioner: &str,
         name: &str,
         key: &str,
-    ) -> Option<PersistentVolumeClaim> {
+    ) -> Option<(PersistentVolumeClaim, StorageClass)> {
         let live_pvc = match self
             .client
             .get_typed::<PvcObj>(
@@ -1120,12 +1455,17 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         {
             Ok(c) => c.0,
             Err(e) if e.is_not_found() => {
-                self.cleanup_uncommitted(name, &pvc.metadata.uid).await;
-                self.retries.succeeded(key);
+                if self
+                    .rollback_uncommitted(name, &pvc.metadata.uid, false, claim_ref(pvc))
+                    .await
+                {
+                    self.retries.succeeded(key);
+                }
                 return None;
             }
             Err(e) => {
-                self.cleanup_uncommitted(name, &pvc.metadata.uid).await;
+                self.rollback_uncommitted(name, &pvc.metadata.uid, false, claim_ref(pvc))
+                    .await;
                 let msg = client_msg(
                     &format!(
                         "re-verify PersistentVolumeClaim {}/{}",
@@ -1138,33 +1478,154 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                 return None;
             }
         };
-        let delayed = class.volume_binding_mode.as_deref() == Some("WaitForFirstConsumer");
+        let live_class = match Box::pin(self.resolve_live_class(&live_pvc)).await {
+            Ok(Some(sc)) => sc,
+            Ok(None) => {
+                if self
+                    .rollback_uncommitted(name, &pvc.metadata.uid, false, claim_ref(&live_pvc))
+                    .await
+                {
+                    self.retries.succeeded(key);
+                }
+                return None;
+            }
+            Err(e) => {
+                self.rollback_uncommitted(name, &pvc.metadata.uid, false, claim_ref(&live_pvc))
+                    .await;
+                let msg = client_msg(
+                    &format!(
+                        "re-verify StorageClass for PersistentVolumeClaim {}/{}",
+                        pvc.metadata.namespace, pvc.metadata.name
+                    ),
+                    &e,
+                );
+                self.warn(key, claim_ref(&live_pvc), "ProvisioningFailed", msg)
+                    .await;
+                return None;
+            }
+        };
+        if !self.live_pvc_eligible(pvc, &live_pvc, class, &live_class, provisioner) {
+            if self
+                .rollback_uncommitted(name, &pvc.metadata.uid, false, claim_ref(&live_pvc))
+                .await
+            {
+                self.retries.succeeded(key);
+            }
+            return None;
+        }
+        Some((live_pvc, live_class))
+    }
+
+    fn live_pvc_eligible(
+        &self,
+        cached_pvc: &PersistentVolumeClaim,
+        live_pvc: &PersistentVolumeClaim,
+        cached_class: &StorageClass,
+        live_class: &StorageClass,
+        provisioner: &str,
+    ) -> bool {
+        let live_handoff_ok = if annotation(&cached_pvc.metadata, ANN_STORAGE_PROVISIONER).is_some()
+        {
+            annotation(&live_pvc.metadata, ANN_STORAGE_PROVISIONER) == Some(provisioner)
+        } else {
+            annotation(&live_pvc.metadata, ANN_STORAGE_PROVISIONER)
+                .or_else(|| annotation(&live_pvc.metadata, ANN_BETA_STORAGE_PROVISIONER))
+                == Some(provisioner)
+        } && is_ours(provisioner);
+        let class_ok = live_class.metadata.name == cached_class.metadata.name
+            && live_class.provisioner == provisioner;
+        let delayed = live_class.volume_binding_mode.as_deref() == Some("WaitForFirstConsumer");
         let selected_ok = match annotation(&live_pvc.metadata, ANN_SELECTED_NODE) {
             Some(n) if n != self.node => false,
             None if delayed => false,
             _ => true,
         };
-        let still_eligible = live_pvc.metadata.uid == pvc.metadata.uid
+        live_pvc.metadata.uid == cached_pvc.metadata.uid
             && live_pvc.metadata.deletion_timestamp.is_none()
             && live_pvc.spec.volume_name.is_empty()
             && live_pvc.status.phase != "Bound"
-            && selected_ok;
-        if !still_eligible {
-            self.cleanup_uncommitted(name, &pvc.metadata.uid).await;
-            self.retries.succeeded(key);
-            return None;
+            && live_pvc.spec.volume_mode.as_deref() != Some("Block")
+            && live_pvc.spec.data_source.is_none()
+            && live_pvc.spec.data_source_ref.is_none()
+            && live_pvc.spec.selector.is_none()
+            && live_handoff_ok
+            && class_ok
+            && selected_ok
+    }
+
+    /// Resolves the live effective `StorageClass` of `live_pvc` directly from
+    /// the API server (beta annotation, explicit `spec.storageClassName`, or
+    /// unique cluster default when omitted; explicit `Some("")` opts out).
+    async fn resolve_live_class(
+        &self,
+        live_pvc: &PersistentVolumeClaim,
+    ) -> Result<Option<StorageClass>, ClientError> {
+        let explicit = if let Some(name) = annotation(&live_pvc.metadata, ANN_BETA_STORAGE_CLASS) {
+            Some(name)
+        } else {
+            live_pvc.spec.storage_class_name.as_deref()
+        };
+        if let Some(name) = explicit {
+            if name.is_empty() {
+                return Ok(None);
+            }
+            return match self
+                .client
+                .get_typed::<ClassObj>(
+                    &self.ctx,
+                    NamespaceScope::Cluster,
+                    name,
+                    &GetOptions::default(),
+                )
+                .await
+            {
+                Ok(sc) => Ok(Some(sc.0)),
+                Err(e) if e.is_not_found() => Ok(None),
+                Err(e) => Err(e),
+            };
         }
-        Some(live_pvc)
+        let list = self
+            .client
+            .list_typed::<ClassObj>(&self.ctx, NamespaceScope::Cluster, &ListOptions::default())
+            .await?;
+        let map: BTreeMap<&str, &StorageClass> = list
+            .items
+            .iter()
+            .map(|c| (c.0.metadata.name.as_str(), &c.0))
+            .collect();
+        Ok(resolve_claim_class(live_pvc, &map).cloned())
+    }
+
+    fn pv_matches_local_claim(
+        &self,
+        epv: &PersistentVolume,
+        live_pvc: &PersistentVolumeClaim,
+        name: &str,
+    ) -> bool {
+        let matches_handle = epv
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_deref()
+            .is_some_and(|c| c.driver == DRIVER_NAME && c.volume_handle == name);
+        let matches_claim = epv.spec.claim_ref.as_deref().is_some_and(|r| {
+            r.uid == live_pvc.metadata.uid
+                && r.name == live_pvc.metadata.name
+                && r.namespace == live_pvc.metadata.namespace
+        });
+        let matches_node = pv_node_ownership(epv, &self.node) == NodeOwnership::ExclusiveLocal;
+        matches_handle && matches_claim && matches_node
     }
 
     /// On `AlreadyExists`, verifies the existing PV actually matches `live_pvc`
-    /// (`claimRef.uid`, namespace/name) and `volumeHandle` before declaring
-    /// success.
+    /// (`claimRef.uid`, namespace/name), `volumeHandle`, and exclusive local
+    /// node ownership before committing ownership and declaring success.
     async fn verify_existing_pv(
         &mut self,
         live_pvc: &PersistentVolumeClaim,
         name: &str,
         key: &str,
+        was_already_attempted: bool,
     ) {
         match self
             .client
@@ -1178,25 +1639,30 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         {
             Ok(existing) => {
                 let epv = existing.0;
-                let matches_handle = epv
-                    .spec
-                    .persistent_volume_source
-                    .csi
-                    .as_deref()
-                    .is_some_and(|c| c.driver == DRIVER_NAME && c.volume_handle == name);
-                let matches_claim = epv.spec.claim_ref.as_deref().is_some_and(|r| {
-                    r.uid == live_pvc.metadata.uid
-                        && r.name == live_pvc.metadata.name
-                        && r.namespace == live_pvc.metadata.namespace
-                });
-                if matches_handle && matches_claim {
-                    self.commit_owner(name, &epv.metadata.uid, &live_pvc.metadata.uid)
-                        .await;
-                    self.retries.succeeded(key);
+                if self.pv_matches_local_claim(&epv, live_pvc, name) {
+                    if let Err(msg) = self
+                        .commit_owner(name, &epv.metadata.uid, &live_pvc.metadata.uid)
+                        .await
+                    {
+                        self.retries.failed(&format!("uncommitted/{name}"));
+                        self.warn(key, claim_ref(live_pvc), "ProvisioningFailed", msg)
+                            .await;
+                    } else {
+                        self.retries.succeeded(key);
+                    }
                 } else {
-                    self.cleanup_uncommitted(name, &live_pvc.metadata.uid).await;
+                    if !was_already_attempted {
+                        self.rollback_uncommitted(
+                            name,
+                            &live_pvc.metadata.uid,
+                            true,
+                            claim_ref(live_pvc),
+                        )
+                        .await;
+                    }
                     let msg = format!(
-                        "PersistentVolume {name} already exists with mismatched claimRef or volumeHandle"
+                        "PersistentVolume {name} already exists with mismatched claimRef, \
+                         volumeHandle, or nodeAffinity"
                     );
                     self.warn(key, claim_ref(live_pvc), "ProvisioningFailed", msg)
                         .await;
@@ -1208,6 +1674,54 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                     .await;
             }
         }
+    }
+
+    /// Reconciles an ambiguous PV `Create` failure (e.g. lost acknowledgement,
+    /// timeout, or 5xx): performs a live `GET` and commits ownership if the
+    /// matching exclusively-local PV was actually written; never rolls back a
+    /// `publish_attempted` volume on an ambiguous error.
+    async fn reconcile_ambiguous_create(
+        &mut self,
+        live_pvc: &PersistentVolumeClaim,
+        name: &str,
+        key: &str,
+        create_err: &ClientError,
+    ) {
+        if let Ok(existing) = self
+            .client
+            .get_typed::<PvObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            let epv = existing.0;
+            if self.pv_matches_local_claim(&epv, live_pvc, name) {
+                if let Err(msg) = self
+                    .commit_owner(name, &epv.metadata.uid, &live_pvc.metadata.uid)
+                    .await
+                {
+                    self.retries.failed(&format!("uncommitted/{name}"));
+                    self.warn(key, claim_ref(live_pvc), "ProvisioningFailed", msg)
+                        .await;
+                } else {
+                    self.retries.succeeded(key);
+                    self.event(
+                        claim_ref(live_pvc),
+                        "Normal",
+                        "ProvisioningSucceeded",
+                        format!("Successfully provisioned volume {name}"),
+                    )
+                    .await;
+                }
+                return;
+            }
+        }
+        let msg = client_msg(&format!("create PersistentVolume {name}"), create_err);
+        self.warn(key, claim_ref(live_pvc), "ProvisioningFailed", msg)
+            .await;
     }
 
     async fn reclaim(&mut self, cached_pv: &PersistentVolume) {
@@ -1260,7 +1774,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                 }
             }
             VolumeDecision::Delete(volume_id) => {
-                self.reclaim_delete(&live_pv, volume_id, &key).await;
+                Box::pin(self.reclaim_delete(&live_pv, volume_id, &key)).await;
             }
         }
     }
@@ -1316,8 +1830,9 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
     }
 
     /// Checks persisted driver ownership (`pv_uid` / `claim_uid`) before
-    /// deleting backing data; refuses replacement PVs reusing a retained PV's
-    /// name/handle.
+    /// deleting backing data: requires positive proof of BOTH committed `pv_uid`
+    /// and `claim_uid` so unverifiable legacy R1 records and replacement PVs
+    /// reusing a retained PV's name/handle never delete backing data.
     async fn check_driver_ownership(
         &mut self,
         live_pv: &PersistentVolume,
@@ -1328,19 +1843,18 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         let Some(rec) = self.driver.volume(volume_id) else {
             return true;
         };
-        let pv_mismatch = rec
-            .pv_uid
-            .as_deref()
-            .is_some_and(|u| u != live_pv.metadata.uid);
-        let claim_mismatch = rec
+        let pv_matches = !live_pv.metadata.uid.is_empty()
+            && rec.pv_uid.as_deref() == Some(live_pv.metadata.uid.as_str());
+        let claim_matches = rec
             .claim_uid
             .as_deref()
-            .is_some_and(|c| claim_uid != Some(c));
-        if !live_pv.metadata.uid.is_empty() && !pv_mismatch && !claim_mismatch {
+            .is_some_and(|c| claim_uid == Some(c));
+        if pv_matches && claim_matches {
             return true;
         }
         let involved = pv_ref(live_pv);
         if live_pv.metadata.deletion_timestamp.is_some()
+            && pv_node_ownership(live_pv, &self.node) == NodeOwnership::ExclusiveLocal
             && live_pv
                 .metadata
                 .finalizers
@@ -1356,30 +1870,44 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         }
         let msg = format!(
             "refusing to delete volume {volume_id:?} of PersistentVolume {}: \
-             driver ownership (pv_uid/claim_uid) does not match this PV",
+             driver record lacks matching committed PV/claim ownership proof",
             live_pv.metadata.name
         );
         self.warn(key, involved, "VolumeFailedDelete", msg).await;
         false
     }
 
-    /// Optimistic RV-guarded reclaim-in-progress stamp: if an administrator
-    /// concurrently changed `reclaimPolicy` to `Retain`, this update conflicts
-    /// before `DeleteVolume` is invoked.
+    /// API-enforced, optimistic RV-guarded reclaim transition: always writes a
+    /// fresh distinct non-empty token to [`ANN_RECLAIM_IN_PROGRESS`] (including
+    /// on retry when a marker is already present) so the API server enforces
+    /// optimistic RV concurrency and freezes `reclaimPolicy` at `Delete` before
+    /// `DeleteVolume` is invoked.
     async fn stamp_reclaim_in_progress(
         &mut self,
         live_pv: &PersistentVolume,
         key: &str,
     ) -> Option<PersistentVolume> {
-        if annotation(&live_pv.metadata, ANN_RECLAIM_IN_PROGRESS) == Some("true") {
-            return Some(live_pv.clone());
+        let prev = annotation(&live_pv.metadata, ANN_RECLAIM_IN_PROGRESS);
+        let mut token = format!(
+            "{}:{}:{}",
+            self.node,
+            std::process::id(),
+            RECLAIM_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        if prev == Some(token.as_str()) {
+            token = format!(
+                "{}:{}:{}",
+                self.node,
+                std::process::id(),
+                RECLAIM_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
         }
         let mut stamped = live_pv.clone();
         stamped
             .metadata
             .annotations
             .get_or_insert_with(BTreeMap::new)
-            .insert(ANN_RECLAIM_IN_PROGRESS.to_owned(), "true".to_owned());
+            .insert(ANN_RECLAIM_IN_PROGRESS.to_owned(), token);
         match self
             .client
             .update_typed(&self.ctx, &Kube::new(stamped), &UpdateOptions::default())
@@ -1566,15 +2094,9 @@ where
         retries: Retries::default(),
         csi_node_next_check: None,
     };
-    // Reconcile any uncommitted volumes left by a previous process crash
-    // before entering the steady-state loop.
-    p.reconcile_uncommitted().await;
     let mut timer_woke = true;
     loop {
         let (_, csi_next) = p.ensure_csi_node(timer_woke).await;
-        if timer_woke {
-            p.reconcile_uncommitted().await;
-        }
         p.pass(
             &sc_inf.lister().snapshot().list_all(),
             &pv_inf.lister().snapshot().list_all(),
@@ -2060,13 +2582,383 @@ mod tests {
         (client, prov)
     }
 
-    /// Astra R1 P1-2: stale cached `Released`/`Delete` PV must NEVER delete
-    /// backing data once live API state is `Retain`, or when the RV-guarded
-    /// reclaim stamp conflicts.
+    /// Verb-aware test wrapper around [`rk_client_api::mock::MockClient`] that
+    /// enforces `rk_apiserver::kind::validate_pv_update` + optimistic RV checks
+    /// on PV updates, stamps synthetic RV/UID on PV writes, and lets tests
+    /// intercept specific verbs (`update`, `create`) without `GET` consuming
+    /// injected errors.
+    #[derive(Clone)]
+    struct HookClient {
+        inner: rk_client_api::mock::MockClient,
+        state: Arc<std::sync::Mutex<HookState>>,
+    }
+
+    type BeforeUpdateFn = Box<dyn FnOnce(&rk_client_api::mock::MockClient) + Send>;
+    type AfterCreateFn =
+        Box<dyn FnOnce(&rk_client_api::mock::MockClient, &mut PersistentVolume) + Send>;
+
+    #[derive(Default)]
+    struct HookState {
+        update_errors: std::collections::VecDeque<ClientError>,
+        before_update: std::collections::VecDeque<BeforeUpdateFn>,
+        after_create: std::collections::VecDeque<AfterCreateFn>,
+        create_after_write_error: Option<ClientError>,
+        pv_update_calls: usize,
+        rv_seq: u64,
+        enforce_pv_api: bool,
+    }
+
+    impl HookClient {
+        fn new(enforce_pv_api: bool) -> Self {
+            Self {
+                inner: rk_client_api::mock::MockClient::with_format(
+                    rk_client_api::ContentFormat::Json,
+                ),
+                state: Arc::new(std::sync::Mutex::new(HookState {
+                    enforce_pv_api,
+                    ..HookState::default()
+                })),
+            }
+        }
+
+        fn next_rv(&self) -> String {
+            let mut g = self.state.lock().expect("lock");
+            g.rv_seq += 1;
+            g.rv_seq.to_string()
+        }
+
+        fn push_update_error(&self, err: ClientError) {
+            self.state
+                .lock()
+                .expect("lock")
+                .update_errors
+                .push_back(err);
+        }
+
+        fn push_before_update(
+            &self,
+            f: impl FnOnce(&rk_client_api::mock::MockClient) + Send + 'static,
+        ) {
+            self.state
+                .lock()
+                .expect("lock")
+                .before_update
+                .push_back(Box::new(f));
+        }
+
+        fn push_after_create(
+            &self,
+            f: impl FnOnce(&rk_client_api::mock::MockClient, &mut PersistentVolume) + Send + 'static,
+        ) {
+            self.state
+                .lock()
+                .expect("lock")
+                .after_create
+                .push_back(Box::new(f));
+        }
+
+        fn set_create_after_write_error(&self, err: ClientError) {
+            self.state.lock().expect("lock").create_after_write_error = Some(err);
+        }
+
+        fn pv_update_calls(&self) -> usize {
+            self.state.lock().expect("lock").pv_update_calls
+        }
+    }
+
+    fn encode_pv_raw(pv: &PersistentVolume, rv: &str) -> rk_client_api::RawObject {
+        use rk_client_api::ResourceObject as _;
+        let mut stamped = pv.clone();
+        stamped.metadata.resource_version = rv.to_owned();
+        let body = Kube::new(stamped)
+            .encode(rk_client_api::ContentFormat::Json)
+            .expect("encode pv");
+        rk_client_api::RawObject::from_body(body).with_resource_version(rv.to_owned())
+    }
+
+    fn decode_pv_body(body: &rk_client_api::EncodedBody) -> PersistentVolume {
+        use rk_client_api::ResourceObject as _;
+        PvObj::decode(body).expect("decode pv").0
+    }
+
+    impl RkClient for HookClient {
+        type Watch = <rk_client_api::mock::MockClient as RkClient>::Watch;
+        type TypedWatch<T: rk_client_api::ResourceObject> =
+            <rk_client_api::mock::MockClient as RkClient>::TypedWatch<T>;
+
+        fn preferred_format(&self) -> rk_client_api::ContentFormat {
+            self.inner.preferred_format()
+        }
+
+        fn get(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            opts: &GetOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            self.inner.get(ctx, target, opts)
+        }
+
+        fn list(
+            &self,
+            ctx: &RequestContext,
+            collection: &rk_client_api::CollectionRef,
+            opts: &ListOptions,
+        ) -> impl core::future::Future<
+            Output = Result<rk_client_api::ListResult<rk_client_api::RawObject>, ClientError>,
+        > + Send {
+            self.inner.list(ctx, collection, opts)
+        }
+
+        fn create(
+            &self,
+            ctx: &RequestContext,
+            collection: &rk_client_api::CollectionRef,
+            body: rk_client_api::EncodedBody,
+            opts: &CreateOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            let this = self.clone();
+            let ctx = ctx.clone();
+            let collection = collection.clone();
+            let opts = opts.clone();
+            async move {
+                if collection.gvr.resource != "persistentvolumes" {
+                    return this.inner.create(&ctx, &collection, body, &opts).await;
+                }
+                let mut pv = decode_pv_body(&body);
+                let rv = this.next_rv();
+                pv.metadata.resource_version.clone_from(&rv);
+                if pv.metadata.uid.is_empty() {
+                    pv.metadata.uid = format!("uid-pv-{rv}");
+                }
+                let encoded = encode_pv_raw(&pv, &rv).body;
+                let res = this.inner.create(&ctx, &collection, encoded, &opts).await;
+                let mut raw = match res {
+                    Ok(r) => r,
+                    Err(e) => return Err(e),
+                };
+                let (hook, err) = {
+                    let mut g = this.state.lock().expect("lock");
+                    (
+                        g.after_create.pop_front(),
+                        g.create_after_write_error.take(),
+                    )
+                };
+                if let Some(h) = hook {
+                    h(&this.inner, &mut pv);
+                    let target = rk_client_api::ObjectRef::cluster(
+                        rk_client_api::GroupVersionResource::core_v1("persistentvolumes"),
+                        &pv.metadata.name,
+                    );
+                    let updated = encode_pv_raw(&pv, &pv.metadata.resource_version);
+                    this.inner
+                        .seed_object(&target, updated.clone())
+                        .expect("re-seed pv after create hook");
+                    raw = updated;
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                Ok(raw)
+            }
+        }
+
+        fn update(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            body: rk_client_api::EncodedBody,
+            opts: &UpdateOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            let this = self.clone();
+            let ctx = ctx.clone();
+            let target = target.clone();
+            let opts = opts.clone();
+            async move {
+                if target.gvr.resource != "persistentvolumes" {
+                    return this.inner.update(&ctx, &target, body, &opts).await;
+                }
+                let (hook, err, enforce) = {
+                    let mut g = this.state.lock().expect("lock");
+                    g.pv_update_calls += 1;
+                    (
+                        g.before_update.pop_front(),
+                        g.update_errors.pop_front(),
+                        g.enforce_pv_api,
+                    )
+                };
+                if let Some(h) = hook {
+                    h(&this.inner);
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                let mut new_pv = decode_pv_body(&body);
+                if enforce {
+                    let old_raw = this
+                        .inner
+                        .get(&ctx, &target, &GetOptions::default())
+                        .await?;
+                    let old_pv = decode_pv_body(&old_raw.body);
+                    if !new_pv.metadata.resource_version.is_empty()
+                        && !old_pv.metadata.resource_version.is_empty()
+                        && new_pv.metadata.resource_version != old_pv.metadata.resource_version
+                    {
+                        return Err(ClientError::from_status(rk_api_meta::Status::failure(
+                            409,
+                            "Conflict",
+                            "resourceVersion conflict",
+                        )));
+                    }
+                    let errs = rk_apiserver::kind::validate_pv_update(&new_pv, &old_pv);
+                    if !errs.is_empty() {
+                        return Err(ClientError::from_status(rk_api_meta::Status::failure(
+                            422,
+                            "Invalid",
+                            format!("{errs:?}"),
+                        )));
+                    }
+                }
+                let rv = this.next_rv();
+                new_pv.metadata.resource_version.clone_from(&rv);
+                let encoded = encode_pv_raw(&new_pv, &rv).body;
+                this.inner.update(&ctx, &target, encoded, &opts).await
+            }
+        }
+
+        fn patch(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            patch: rk_client_api::PatchBody,
+            opts: &rk_client_api::PatchOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            self.inner.patch(ctx, target, patch, opts)
+        }
+
+        fn delete(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            opts: &DeleteOptions,
+        ) -> impl core::future::Future<
+            Output = Result<rk_client_api::DeleteResult<rk_client_api::RawObject>, ClientError>,
+        > + Send {
+            self.inner.delete(ctx, target, opts)
+        }
+
+        fn delete_collection(
+            &self,
+            ctx: &RequestContext,
+            collection: &rk_client_api::CollectionRef,
+            opts: &rk_client_api::DeleteCollectionOptions,
+        ) -> impl core::future::Future<
+            Output = Result<rk_client_api::DeleteCollectionResult, ClientError>,
+        > + Send {
+            self.inner.delete_collection(ctx, collection, opts)
+        }
+
+        fn watch(
+            &self,
+            ctx: &RequestContext,
+            collection: &rk_client_api::CollectionRef,
+            opts: &rk_client_api::WatchOptions,
+        ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+            self.inner.watch(ctx, collection, opts)
+        }
+
+        fn watch_typed<T: rk_client_api::ResourceObject>(
+            &self,
+            ctx: &RequestContext,
+            namespace: rk_client_api::NamespaceScope,
+            opts: &rk_client_api::WatchOptions,
+        ) -> impl core::future::Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send
+        {
+            self.inner.watch_typed(ctx, namespace, opts)
+        }
+
+        fn get_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            opts: &GetOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            self.inner.get_subresource(ctx, target, subresource, opts)
+        }
+
+        fn update_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            body: rk_client_api::EncodedBody,
+            opts: &UpdateOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            self.inner
+                .update_subresource(ctx, target, subresource, body, opts)
+        }
+
+        fn patch_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            patch: rk_client_api::PatchBody,
+            opts: &rk_client_api::PatchOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            self.inner
+                .patch_subresource(ctx, target, subresource, patch, opts)
+        }
+
+        fn create_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            body: rk_client_api::EncodedBody,
+            opts: &CreateOptions,
+        ) -> impl core::future::Future<Output = Result<rk_client_api::RawObject, ClientError>> + Send
+        {
+            self.inner
+                .create_subresource(ctx, target, subresource, body, opts)
+        }
+    }
+
+    fn hook_provisioner(
+        tmp: &tempfile::TempDir,
+        enforce_pv_api: bool,
+    ) -> (HookClient, Provisioner<HookClient>) {
+        let client = HookClient::new(enforce_pv_api);
+        let driver = test_driver(tmp);
+        let prov = Provisioner {
+            client: client.clone(),
+            ctx: RequestContext::new(provisioner_identity()),
+            driver,
+            node: "n1".to_owned(),
+            retries: Retries::default(),
+            csi_node_next_check: None,
+        };
+        (client, prov)
+    }
+
+    /// Astra R1 P1-2 & Astra R2 P1-2: stale cached `Released`/`Delete` PV never
+    /// deletes backing data once live API state is `Retain`; API-enforced
+    /// reclaim transition guarantees either `Retain` wins (preserving data) or
+    /// reclaim wins (rejecting conflicting `Retain` updates), and retries with
+    /// the marker already present STILL issue an RV-guarded UPDATE.
+    #[allow(clippy::too_many_lines)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reclaim_verifies_live_pv_and_rv_before_deleting_backing_data() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (client, mut p) = mock_provisioner(&tmp);
+        let (client, mut p) = hook_provisioner(&tmp, true);
         let mut sc = class("imm", DRIVER_NAME, false);
         sc.mount_options.clear();
         let claim = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
@@ -2093,7 +2985,7 @@ mod tests {
         cached_pv.status.phase = "Released".to_owned();
         cached_pv.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
 
-        // Live API server now has `reclaimPolicy: Retain`.
+        // Case 1: Live API server already has `reclaimPolicy: Retain`.
         let mut live_retain = cached_pv.clone();
         live_retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
         client
@@ -2108,22 +3000,122 @@ mod tests {
         );
         assert!(p.driver.volume(&vol_name).is_some());
 
-        // Switch live PV back to Delete, then inject an API conflict before delete.
-        let mut live_del = cached_pv.clone();
+        // Case 2 (Ordering A — Retain wins concurrently between GET and UPDATE):
+        // Live PV is Delete during GET, then an admin switches it to Retain
+        // before the provisioner's RV-guarded reclaim-stamp UPDATE lands.
+        let mut live_del = client
+            .get_typed::<PvObj>(
+                &p.ctx,
+                NamespaceScope::Cluster,
+                &vol_name,
+                &GetOptions::default(),
+            )
+            .await
+            .expect("get pv")
+            .0;
         live_del.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
-        client
+        let seeded_del = client
             .update_typed(&p.ctx, &Kube::new(live_del), &UpdateOptions::default())
             .await
-            .expect("update delete pv");
-        client.inject_error(
-            format!("/api/v1/persistentvolumes/{vol_name}"),
-            ClientError::from_status(rk_api_meta::Status::failure(409, "Conflict", "rv conflict")),
+            .expect("update delete pv")
+            .0;
+        let pv_ref_obj = rk_client_api::ObjectRef::cluster(
+            rk_client_api::GroupVersionResource::core_v1("persistentvolumes"),
+            &vol_name,
         );
+        let mut concurrent_retain = seeded_del.clone();
+        concurrent_retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        let next_rv = client.next_rv();
+        let retain_raw = encode_pv_raw(&concurrent_retain, &next_rv);
+        let target_clone = pv_ref_obj.clone();
+        client.push_before_update(move |inner| {
+            inner
+                .seed_object(&target_clone, retain_raw)
+                .expect("concurrent admin Retain wins");
+        });
+        let updates_before = client.pv_update_calls();
         Box::pin(p.reclaim(&cached_pv)).await;
+        assert_eq!(
+            client.pv_update_calls(),
+            updates_before + 1,
+            "UPDATE verb must actually be attempted (not skipped on GET)"
+        );
         assert!(
             vol_path.join("precious").is_file(),
-            "API conflict/error must prevent DeleteVolume"
+            "concurrent Retain update winning must preserve backing data"
         );
+        assert!(p.driver.volume(&vol_name).is_some());
+
+        // Case 3 (Ordering B — Reclaim wins, conflicting Retain update rejected,
+        // AND retry with marker already present STILL issues RV-guarded UPDATE):
+        let mut back_to_del = client
+            .get_typed::<PvObj>(
+                &p.ctx,
+                NamespaceScope::Cluster,
+                &vol_name,
+                &GetOptions::default(),
+            )
+            .await
+            .expect("get pv")
+            .0;
+        back_to_del.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+        let del_pv = client
+            .update_typed(&p.ctx, &Kube::new(back_to_del), &UpdateOptions::default())
+            .await
+            .expect("reset to Delete")
+            .0;
+        // Reclaim transitions the PV into reclaim-in-progress via API update.
+        let mut marked = del_pv.clone();
+        marked
+            .metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert(ANN_RECLAIM_IN_PROGRESS.to_owned(), "n1:prior".to_owned());
+        let marked_live = client
+            .update_typed(&p.ctx, &Kube::new(marked), &UpdateOptions::default())
+            .await
+            .expect("reclaim transition succeeds")
+            .0;
+        // Now an admin fetches the latest RV and attempts to flip to Retain -> REJECTED!
+        let mut admin_retain = marked_live.clone();
+        admin_retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        let reject_err = client
+            .update_typed(&p.ctx, &Kube::new(admin_retain), &UpdateOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reject_err.status().map(|s| s.code),
+            Some(422),
+            "API must reject Retain change once reclaim is in progress: {reject_err}"
+        );
+
+        // Retry with marker ALREADY present: inject an UPDATE-only 409 Conflict
+        // (GET succeeds!). Retry MUST attempt the RV-guarded UPDATE (not bypass
+        // it) and MUST NOT delete data when UPDATE conflicts.
+        client.push_update_error(ClientError::from_status(rk_api_meta::Status::failure(
+            409,
+            "Conflict",
+            "retry rv conflict",
+        )));
+        let updates_before_retry = client.pv_update_calls();
+        Box::pin(p.reclaim(&cached_pv)).await;
+        assert_eq!(
+            client.pv_update_calls(),
+            updates_before_retry + 1,
+            "retry with marker already present must still issue RV-guarded UPDATE"
+        );
+        assert!(
+            vol_path.join("precious").is_file(),
+            "UPDATE conflict on retry with existing marker must prevent DeleteVolume"
+        );
+
+        // Once the RV-guarded retry UPDATE succeeds, reclaim completes cleanly.
+        Box::pin(p.reclaim(&cached_pv)).await;
+        assert!(
+            !vol_path.exists(),
+            "reclaim deletes backing directory after RV-guarded transition succeeds"
+        );
+        assert!(p.driver.volume(&vol_name).is_none());
     }
 
     /// Astra R1 P1-9: live PVC re-verification before PV creation cleans up
@@ -2135,6 +3127,10 @@ mod tests {
         let (client, mut p) = mock_provisioner(&tmp);
         let mut sc = class("wffc", DRIVER_NAME, true);
         sc.mount_options.clear();
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
 
         // Case 1: PVC deleted before PV publish (not present in API server).
         let claim = pvc(
@@ -2192,16 +3188,20 @@ mod tests {
         );
     }
 
-    /// Astra R1 P1-10: PV creation failure cleans up uncommitted backing
-    /// volume; `AlreadyExists` with mismatched `claimRef`/`volumeHandle` fails
-    /// cleanly without declaring success; `reconcile_uncommitted` reaps
-    /// uncommitted orphans without touching established volumes.
+    /// Astra R1 P1-10: definite PV creation rejection cleans up uncommitted
+    /// backing volume; `AlreadyExists` with mismatched `claimRef`/`volumeHandle`
+    /// fails cleanly without declaring success; `reconcile_uncommitted` reaps
+    /// unpublished orphans without touching established volumes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provision_pv_failure_and_already_exists_verification() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (client, mut p) = mock_provisioner(&tmp);
         let mut sc = class("imm", DRIVER_NAME, false);
         sc.mount_options.clear();
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
         let claim = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
         let vol_name = volume_name_for(&claim).expect("vol name");
         client
@@ -2209,15 +3209,16 @@ mod tests {
             .await
             .expect("seed pvc");
 
-        // Inject PV creation error -> uncommitted backing volume must be deleted.
+        // Inject definite pre-write PV creation rejection (403 Forbidden) ->
+        // unpublished backing volume must be deleted.
         client.inject_error(
             "/api/v1/persistentvolumes",
-            ClientError::from_status(rk_api_meta::Status::failure(500, "InternalError", "boom")),
+            ClientError::from_status(rk_api_meta::Status::failure(403, "Forbidden", "denied")),
         );
         Box::pin(p.provision(&claim, &sc, DRIVER_NAME, &vol_name)).await;
         assert!(
             p.driver.volume(&vol_name).is_none(),
-            "uncommitted backing volume must be deleted on PV create failure"
+            "unpublished backing volume must be deleted on definite PV create rejection"
         );
 
         // Pre-create a mismatched PV with the same name -> AlreadyExists must NOT declare success.
@@ -2250,7 +3251,7 @@ mod tests {
             "uncommitted volume cleaned up on mismatched AlreadyExists"
         );
 
-        // `reconcile_uncommitted` reaps uncommitted orphan (no PV) while preserving committed volume.
+        // `reconcile_uncommitted` reaps unpublished orphan (no PV) while preserving committed volume.
         let mut kept_req = create_volume_request("pvc-kept", &claim, &sc).expect("kept req");
         kept_req
             .parameters
@@ -2264,7 +3265,7 @@ mod tests {
             .parameters
             .insert(PARAM_CLAIM_UID.to_owned(), "c-orphan".to_owned());
         p.driver.create_volume(&orphan_req).expect("create orphan");
-        p.reconcile_uncommitted().await;
+        p.reconcile_uncommitted(&mut BTreeSet::new()).await;
         assert!(
             p.driver.volume("pvc-orphan").is_none(),
             "uncommitted orphan reaped"
@@ -2272,6 +3273,541 @@ mod tests {
         assert!(
             p.driver.volume("pvc-kept").is_some(),
             "committed volume preserved"
+        );
+    }
+
+    /// Astra R2 P1-1: an actual R1-format volume record (no `pvUid`/`claimUid`)
+    /// survives replacement-PV reclaim through `Provisioner::reclaim`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reclaim_preserves_legacy_r1_record_without_owner_uids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let driver = test_driver(&tmp);
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        let claim = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        let vol_name = volume_name_for(&claim).expect("vol name");
+        let mut req = create_volume_request(&vol_name, &claim, &sc).expect("req");
+        req.parameters.remove(PARAM_CLAIM_UID);
+        req.parameters.remove(PARAM_UNCOMMITTED);
+        driver.create_volume(&req).expect("create vol");
+        let rec = driver.volume(&vol_name).expect("rec");
+        std::fs::write(rec.path.join("legacy.txt"), b"r1-data").expect("write");
+        drop(driver);
+
+        // Write actual R1-format JSON without `claimUid`, `pvUid`, `uncommitted`.
+        let r1_json = serde_json::json!({
+            "id": rec.id,
+            "path": rec.path,
+            "subvolume": rec.subvolume,
+            "origin": { "kind": "provisioned" },
+            "capacityBytes": rec.capacity_bytes,
+            "quotaEnforced": rec.quota_enforced,
+            "source": null,
+            "identity": { "dev": rec.identity.dev, "ino": rec.identity.ino },
+            "fsid": rec.fsid,
+            "phase": "ready",
+            "createdUnix": rec.created_unix
+        });
+        std::fs::write(
+            tmp.path()
+                .join("csi-local/state/volumes")
+                .join(format!("{vol_name}.json")),
+            serde_json::to_vec_pretty(&r1_json).expect("json"),
+        )
+        .expect("write r1");
+
+        let client =
+            rk_client_api::mock::MockClient::with_format(rk_client_api::ContentFormat::Json);
+        let mut p = Provisioner {
+            client: client.clone(),
+            ctx: RequestContext::new(provisioner_identity()),
+            driver: test_driver(&tmp),
+            node: "n1".to_owned(),
+            retries: Retries::default(),
+            csi_node_next_check: None,
+        };
+        let loaded = p.driver.volume(&vol_name).expect("loaded");
+        assert!(loaded.pv_uid.is_none() && loaded.claim_uid.is_none());
+
+        let mut replacement = build_pv(
+            &claim,
+            &sc,
+            &Volume {
+                volume_id: vol_name.clone(),
+                ..Volume::default()
+            },
+            DRIVER_NAME,
+            "n1",
+        );
+        replacement.metadata.uid = "replacement-pv-uid".to_owned();
+        replacement.status.phase = "Released".to_owned();
+        replacement.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+        client
+            .create_typed(
+                &p.ctx,
+                &Kube::new(replacement.clone()),
+                &CreateOptions::default(),
+            )
+            .await
+            .expect("seed replacement pv");
+
+        Box::pin(p.reclaim(&replacement)).await;
+        assert_eq!(
+            std::fs::read(rec.path.join("legacy.txt")).expect("legacy data survived"),
+            b"r1-data"
+        );
+        assert!(p.driver.volume(&vol_name).is_some());
+    }
+
+    /// Astra R2 P1-3: positive, exclusive node ownership check across field-only,
+    /// mixed (`hostname Exists` + `matchFields metadata.name In [other]`), and
+    /// multi-node affinity before reclaim, finalizer removal, and owner commit
+    /// (including `AlreadyExists` and `reconcile_uncommitted` for a matching
+    /// claim+handle PV on another node).
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exclusive_node_ownership_enforced_for_reclaim_finalizer_and_owner_commit() {
+        let with_terms = |terms: Vec<NodeSelectorTerm>| {
+            let mut pv = our_pv("Released", "Delete", "pvc-1");
+            pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+                required: Some(Box::new(NodeSelector {
+                    node_selector_terms: Some(terms),
+                })),
+            }));
+            pv
+        };
+
+        // 1. Field-only affinity: `metadata.name In ["n1"]` exclusively owns n1.
+        let field_only = with_terms(vec![NodeSelectorTerm {
+            match_expressions: Vec::new(),
+            match_fields: vec![NodeSelectorRequirement {
+                key: "metadata.name".to_owned(),
+                operator: "In".to_owned(),
+                values: vec!["n1".to_owned()],
+            }],
+        }]);
+        assert_eq!(
+            decide_volume(&field_only, "n1"),
+            VolumeDecision::Delete("pvc-1".to_owned())
+        );
+        assert_eq!(decide_volume(&field_only, "n2"), VolumeDecision::Skip);
+
+        // 2. Mixed affinity: `hostname Exists` + `matchFields metadata.name In ["n2"]`.
+        // Must be classified as OtherNode on `n1` (Skip — NEVER Delete or ReleaseFinalizer!).
+        let mut mixed = with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![NodeSelectorRequirement {
+                key: LABEL_HOSTNAME.to_owned(),
+                operator: "Exists".to_owned(),
+                values: Vec::new(),
+            }],
+            match_fields: vec![NodeSelectorRequirement {
+                key: "metadata.name".to_owned(),
+                operator: "In".to_owned(),
+                values: vec!["n2".to_owned()],
+            }],
+        }]);
+        assert_eq!(decide_volume(&mixed, "n1"), VolumeDecision::Skip);
+        assert_eq!(
+            decide_volume(&mixed, "n2"),
+            VolumeDecision::Delete("pvc-1".to_owned())
+        );
+        mixed.metadata.deletion_timestamp = Some(now());
+        mixed.metadata.finalizers = vec![PV_DELETION_FINALIZER.to_owned()];
+        assert_eq!(decide_volume(&mixed, "n1"), VolumeDecision::Skip);
+
+        // 3. Multi-node affinity (multiple values in one term, AND multiple ORed terms):
+        // Neither node exclusively owns it -> NEVER Delete and NEVER ReleaseFinalizer!
+        let multi_val = with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![NodeSelectorRequirement {
+                key: LABEL_HOSTNAME.to_owned(),
+                operator: "In".to_owned(),
+                values: vec!["n1".to_owned(), "n2".to_owned()],
+            }],
+            match_fields: Vec::new(),
+        }]);
+        assert_eq!(
+            decide_volume(&multi_val, "n1"),
+            VolumeDecision::Forged("pvc-1".to_owned())
+        );
+        assert_eq!(
+            decide_volume(&multi_val, "n2"),
+            VolumeDecision::Forged("pvc-1".to_owned())
+        );
+        let mut multi_retain_del = multi_val.clone();
+        multi_retain_del.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        multi_retain_del.metadata.deletion_timestamp = Some(now());
+        multi_retain_del.metadata.finalizers = vec![PV_DELETION_FINALIZER.to_owned()];
+        assert_eq!(decide_volume(&multi_retain_del, "n1"), VolumeDecision::Skip);
+
+        let multi_terms = with_terms(vec![
+            NodeSelectorTerm {
+                match_expressions: vec![NodeSelectorRequirement {
+                    key: LABEL_HOSTNAME.to_owned(),
+                    operator: "In".to_owned(),
+                    values: vec!["n1".to_owned()],
+                }],
+                match_fields: Vec::new(),
+            },
+            NodeSelectorTerm {
+                match_expressions: vec![NodeSelectorRequirement {
+                    key: LABEL_HOSTNAME.to_owned(),
+                    operator: "In".to_owned(),
+                    values: vec!["n2".to_owned()],
+                }],
+                match_fields: Vec::new(),
+            },
+        ]);
+        assert_eq!(
+            decide_volume(&multi_terms, "n1"),
+            VolumeDecision::Forged("pvc-1".to_owned())
+        );
+
+        // 4. Matching claimRef + volumeHandle PV pinned to ANOTHER node (`n2`):
+        // Both `AlreadyExists` and `reconcile_uncommitted` on `n1` MUST refuse
+        // to commit ownership to `n2`'s PV.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, mut p) = mock_provisioner(&tmp);
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
+        let claim = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        let vol_name = volume_name_for(&claim).expect("vol name");
+        client
+            .create_typed(&p.ctx, &Kube::new(claim.clone()), &CreateOptions::default())
+            .await
+            .expect("seed pvc");
+        let mut other_node_pv = build_pv(
+            &claim,
+            &sc,
+            &Volume {
+                volume_id: vol_name.clone(),
+                ..Volume::default()
+            },
+            DRIVER_NAME,
+            "n2",
+        );
+        other_node_pv.metadata.uid = "pv-on-n2".to_owned();
+        client
+            .create_typed(&p.ctx, &Kube::new(other_node_pv), &CreateOptions::default())
+            .await
+            .expect("seed n2 pv");
+
+        let key = format!("pvc/{}/{}", claim.metadata.namespace, claim.metadata.name);
+        Box::pin(p.provision(&claim, &sc, DRIVER_NAME, &vol_name)).await;
+        assert!(
+            !p.retries.ready(&key),
+            "AlreadyExists PV owned by n2 must fail on n1, not commit/succeed"
+        );
+        assert!(p.driver.volume(&vol_name).is_none());
+
+        // Restart reconciliation (`reconcile_uncommitted`) with a publish_attempted
+        // record on n1 and matching claim+handle PV on n2: MUST NOT commit owner!
+        let req = create_volume_request(&vol_name, &claim, &sc).expect("req");
+        p.driver.create_volume(&req).expect("create local vol");
+        p.driver
+            .mark_volume_publish_attempted(&vol_name, &claim.metadata.uid)
+            .expect("mark publish attempted");
+        p.reconcile_uncommitted(&mut BTreeSet::new()).await;
+        let rec = p.driver.volume(&vol_name).expect("rec kept");
+        assert!(
+            rec.pv_uid.is_none(),
+            "reconcile_uncommitted must NOT commit ownership to another node's PV"
+        );
+    }
+
+    /// Astra R2 P1-8: live PVC verification re-evaluates provisioner handoff
+    /// and effective StorageClass before publishing a PV; removal or
+    /// reassignment of the handoff during allocation publishes no PV and
+    /// cleans up the unpublished volume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provision_aborts_when_handoff_removed_or_reassigned_during_allocation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, mut p) = mock_provisioner(&tmp);
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
+
+        // Cached claim had handoff to DRIVER_NAME.
+        let cached = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        let vol_name = volume_name_for(&cached).expect("vol name");
+
+        // Case 1: handoff annotation removed on the live PVC.
+        let live_removed = pvc("imm", &[]);
+        client
+            .create_typed(&p.ctx, &Kube::new(live_removed), &CreateOptions::default())
+            .await
+            .expect("seed live pvc without handoff");
+        Box::pin(p.provision(&cached, &sc, DRIVER_NAME, &vol_name)).await;
+        assert!(
+            client
+                .get_typed::<PvObj>(
+                    &p.ctx,
+                    NamespaceScope::Cluster,
+                    &vol_name,
+                    &GetOptions::default()
+                )
+                .await
+                .is_err(),
+            "stale provisioner must publish NO PV after handoff removal"
+        );
+        assert!(p.driver.volume(&vol_name).is_none());
+
+        // Case 2: handoff annotation reassigned to another provisioner on live PVC.
+        let live_reassigned = pvc("imm", &[(ANN_STORAGE_PROVISIONER, "ebs.csi.aws.com")]);
+        client
+            .update_typed(
+                &p.ctx,
+                &Kube::new(live_reassigned),
+                &UpdateOptions::default(),
+            )
+            .await
+            .expect("update reassigned pvc");
+        Box::pin(p.provision(&cached, &sc, DRIVER_NAME, &vol_name)).await;
+        assert!(
+            client
+                .get_typed::<PvObj>(
+                    &p.ctx,
+                    NamespaceScope::Cluster,
+                    &vol_name,
+                    &GetOptions::default()
+                )
+                .await
+                .is_err(),
+            "stale provisioner must publish NO PV after handoff reassignment"
+        );
+        assert!(p.driver.volume(&vol_name).is_none());
+    }
+
+    /// Astra R2 P1-9: lost PV create acknowledgement commits ownership instead
+    /// of rolling back; failed owner commit propagates error (no
+    /// `ProvisioningSucceeded`) and subsequent removal of a `Retain` PV never
+    /// deletes the backing volume during recovery (in-process or across restart).
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provision_handles_lost_create_ack_and_failed_owner_commit_on_retain_pv() {
+        // Part 1: Lost create acknowledgement (PV actually persisted, client gets timeout).
+        let tmp1 = tempfile::tempdir().expect("tempdir");
+        let (client1, mut p1) = hook_provisioner(&tmp1, false);
+        let mut sc = class("imm-retain", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        sc.reclaim_policy = Some("Retain".to_owned());
+        client1
+            .create_typed(&p1.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
+        let claim = pvc("imm-retain", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        let vol_name = volume_name_for(&claim).expect("vol name");
+        client1
+            .create_typed(
+                &p1.ctx,
+                &Kube::new(claim.clone()),
+                &CreateOptions::default(),
+            )
+            .await
+            .expect("seed pvc");
+        // Set a hook to stamp a known PV UID on the persisted PV and then
+        // return an ambiguous timeout error (lost create acknowledgement!).
+        client1.push_after_create(move |_inner, created| {
+            created.metadata.uid = "pv-uid-lost-ack".to_owned();
+        });
+        client1.set_create_after_write_error(ClientError::timeout("lost create ack"));
+        Box::pin(p1.provision(&claim, &sc, DRIVER_NAME, &vol_name)).await;
+        let rec1 = p1
+            .driver
+            .volume(&vol_name)
+            .expect("volume must NOT be rolled back on lost create ack");
+        assert_eq!(rec1.pv_uid.as_deref(), Some("pv-uid-lost-ack"));
+        assert!(!rec1.uncommitted);
+        assert!(!rec1.publish_attempted);
+
+        // Part 2: Failed owner commit followed by removal of a `Retain` PV.
+        let tmp2 = tempfile::tempdir().expect("tempdir");
+        let (client2, mut p2) = hook_provisioner(&tmp2, false);
+        client2
+            .create_typed(&p2.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
+        client2
+            .create_typed(
+                &p2.ctx,
+                &Kube::new(claim.clone()),
+                &CreateOptions::default(),
+            )
+            .await
+            .expect("seed pvc");
+        let state_vols = tmp2.path().join("csi-local/state/volumes");
+        let state_bak = tmp2.path().join("state-volumes-bak");
+        let state_vols_hook = state_vols.clone();
+        let state_bak_hook = state_bak.clone();
+        client2.push_after_create(move |_inner, created| {
+            // Stamp PV UID on the created Retain PV, then back up and remove
+            // `state/volumes` so `commit_volume_owner` fails with ENOENT even as root.
+            created.metadata.uid = "pv-uid-retain-fail".to_owned();
+            std::fs::create_dir_all(&state_bak_hook).expect("bak dir");
+            for entry in std::fs::read_dir(&state_vols_hook).expect("read state vols") {
+                let entry = entry.expect("entry");
+                std::fs::copy(entry.path(), state_bak_hook.join(entry.file_name()))
+                    .expect("copy rec");
+            }
+            std::fs::remove_dir_all(&state_vols_hook).expect("unlink state vols");
+        });
+
+        let key = format!("pvc/{}/{}", claim.metadata.namespace, claim.metadata.name);
+        Box::pin(p2.provision(&claim, &sc, DRIVER_NAME, &vol_name)).await;
+        assert!(
+            !p2.retries.ready(&key),
+            "failed owner commit MUST propagate failure with backoff"
+        );
+        let events = client2
+            .list_typed::<Kube<Event>>(
+                &p2.ctx,
+                NamespaceScope::namespaced(&claim.metadata.namespace),
+                &ListOptions::default(),
+            )
+            .await
+            .expect("list events");
+        assert!(
+            !events
+                .items
+                .iter()
+                .any(|e| e.0.reason == "ProvisioningSucceeded"),
+            "ProvisioningSucceeded MUST NOT be emitted when owner commit fails"
+        );
+        let rec2 = p2.driver.volume(&vol_name).expect("volume kept");
+        assert!(rec2.uncommitted && rec2.publish_attempted && rec2.pv_uid.is_none());
+        std::fs::write(rec2.path.join("precious.txt"), b"retain-must-survive").expect("write");
+
+        // Remove the Retain PV from the API server (GET PV now returns 404).
+        client2
+            .delete_typed::<PvObj>(
+                &p2.ctx,
+                NamespaceScope::Cluster,
+                &vol_name,
+                &DeleteOptions::default(),
+            )
+            .await
+            .expect("delete retain pv");
+
+        // Recovery sees missing PV, MUST NOT delete the `publish_attempted` volume.
+        p2.reconcile_uncommitted(&mut BTreeSet::new()).await;
+        assert_eq!(
+            std::fs::read(rec2.path.join("precious.txt")).expect("data survives in-process"),
+            b"retain-must-survive"
+        );
+        assert!(p2.driver.volume(&vol_name).is_some());
+
+        // Restore persisted state (with `publishAttempted: true`) and reopen driver:
+        // restart recovery MUST ALSO preserve the backing volume on 404!
+        std::fs::rename(&state_bak, &state_vols).expect("restore state vols");
+        drop(p2);
+        let mut p2_restarted = Provisioner {
+            client: client2,
+            ctx: RequestContext::new(provisioner_identity()),
+            driver: test_driver(&tmp2),
+            node: "n1".to_owned(),
+            retries: Retries::default(),
+            csi_node_next_check: None,
+        };
+        let rec_reloaded = p2_restarted
+            .driver
+            .volume(&vol_name)
+            .expect("reloaded record");
+        assert!(rec_reloaded.publish_attempted);
+        p2_restarted
+            .reconcile_uncommitted(&mut BTreeSet::new())
+            .await;
+        assert_eq!(
+            std::fs::read(rec2.path.join("precious.txt")).expect("data survives restart"),
+            b"retain-must-survive"
+        );
+    }
+
+    /// Astra R2 P1-10: a one-time removal failure during uncommitted rollback
+    /// surfaces the error, schedules backoff retry, and in the same process
+    /// `pass()` finishes the deletion, releases the allocation, and resumes
+    /// provisioning without restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_rollback_failure_retries_and_resumes_provisioning_in_same_process() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake = rk_csi_local::testing::FakeBtrfs::new();
+        let mut cfg = rk_csi_local::LocalDriverConfig::new("n1", tmp.path().join("csi-local"));
+        cfg.storage_base = Some(tmp.path().to_path_buf());
+        cfg.allowed_target_roots = vec![tmp.path().join("kubelet/csi")];
+        cfg.local_path_roots.clear();
+        cfg.backend = rk_csi_local::BackendSelection::Btrfs;
+        cfg.require_quota = true;
+        let driver = LocalDriver::open_with_runner(cfg, Arc::new(fake.clone())).expect("open fake");
+
+        let client =
+            rk_client_api::mock::MockClient::with_format(rk_client_api::ContentFormat::Json);
+        let mut p = Provisioner {
+            client: client.clone(),
+            ctx: RequestContext::new(provisioner_identity()),
+            driver,
+            node: "n1".to_owned(),
+            retries: Retries::default(),
+            csi_node_next_check: None,
+        };
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
+        let claim = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        let vol_name = volume_name_for(&claim).expect("vol name");
+        client
+            .create_typed(&p.ctx, &Kube::new(claim.clone()), &CreateOptions::default())
+            .await
+            .expect("seed pvc");
+
+        // Trigger definite PV create rejection + one-time rollback removal failure.
+        client.inject_error(
+            "/api/v1/persistentvolumes",
+            ClientError::from_status(rk_api_meta::Status::failure(403, "Forbidden", "denied")),
+        );
+        fake.fail_next(&["property", "set", "-ts"], 1, "transient removal failure");
+
+        Box::pin(p.provision(&claim, &sc, DRIVER_NAME, &vol_name)).await;
+        let u_key = format!("uncommitted/{vol_name}");
+        assert!(
+            !p.retries.ready(&u_key),
+            "failed rollback must schedule backoff retry for unfinished uncommitted deletion"
+        );
+        assert_eq!(
+            p.driver.volume(&vol_name).expect("still Deleting").phase,
+            Phase::Deleting
+        );
+
+        // Advance past backoff deadline and run `pass()` in the SAME process:
+        // unfinished rollback completes, allocation is released, and provisioning
+        // resumes and creates the PV in the same pass!
+        p.retries.due.clear();
+        let sc_arc = Arc::new(Kube::new(sc));
+        let pvc_arc = Arc::new(Kube::new(claim));
+        Box::pin(p.pass(&[sc_arc], &[], &[pvc_arc])).await;
+
+        assert!(
+            client
+                .get_typed::<PvObj>(
+                    &p.ctx,
+                    NamespaceScope::Cluster,
+                    &vol_name,
+                    &GetOptions::default()
+                )
+                .await
+                .is_ok(),
+            "provisioning must resume and create the PV in the same process once rollback completes"
+        );
+        assert_eq!(
+            p.driver.volume(&vol_name).expect("re-provisioned").phase,
+            Phase::Ready
         );
     }
 

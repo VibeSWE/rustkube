@@ -40,13 +40,14 @@ use crate::attach::volume_attachment_name;
 use crate::claims::{
     annotation, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_request_nanos,
     claim_wants_default_class, is_claim_fully_bound, is_default_storage_class,
-    is_delay_binding_mode, pod_claim_names, pv_capacity_nanos, pv_class, set_annotation,
+    is_delay_binding_mode, is_volume_bound_to_claim, pod_claim_names, pv_capacity_nanos, pv_class,
+    set_annotation,
 };
 use crate::consts::{
-    ANN_SELECTED_NODE, CLAIM_BOUND, CLAIM_LOST, ERR_REASON_BIND_CONFLICT,
-    ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT, ERR_REASON_NOT_ENOUGH_SPACE,
-    ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER, LOCAL_PATH_PROVISIONER,
-    NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, VOLUME_BOUND,
+    ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND, CLAIM_LOST,
+    ERR_REASON_BIND_CONFLICT, ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT,
+    ERR_REASON_NOT_ENOUGH_SPACE, ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER,
+    LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, VOLUME_BOUND,
 };
 use crate::matching::{MatchNode, find_matching_volume};
 use crate::topology::{pv_node_affinity_matches, topology_terms_match};
@@ -586,7 +587,10 @@ impl VolumeBinder {
                     reasons.insert(ConflictReasons::PV_NOT_EXIST);
                     break;
                 }
-                Some(pv) if !pv_node_affinity_matches(pv, node.labels, node.name) => {
+                Some(pv)
+                    if !pv_node_affinity_matches(pv, node.labels, node.name)
+                        || !self.pv_driver_on_node(pv, node) =>
+                {
                     reasons.insert(ConflictReasons::NODE_CONFLICT);
                     break;
                 }
@@ -609,7 +613,13 @@ impl VolumeBinder {
                 None => to_match.push(Arc::clone(pvc)),
             }
         }
-        self.match_static(&mut to_match, node, &mut vols, &mut to_provision);
+        self.match_static(
+            &mut to_match,
+            node,
+            &mut vols,
+            &mut to_provision,
+            &mut reasons,
+        );
         if !to_provision.is_empty() {
             let (satisfied, sufficient) = self.check_provisions(&to_provision, node);
             if !satisfied {
@@ -630,6 +640,7 @@ impl VolumeBinder {
         node: NodeView<'_>,
         vols: &mut PodVolumes,
         unmatched: &mut Vec<Arc<PersistentVolumeClaim>>,
+        reasons: &mut ConflictReasons,
     ) {
         to_match.sort_by_key(|c| claim_request_nanos(c));
         let mut chosen: BTreeSet<String> = BTreeSet::new();
@@ -648,11 +659,14 @@ impl VolumeBinder {
                 &**pvc
             };
             let class = claim_class(match_pvc);
-            let candidates = self
-                .pvs
-                .values()
-                .map(|a| &**a)
-                .filter(|pv| pv_class(pv) == class);
+            // Keep pre-bound PVs in the candidate set so a pre-bound PV whose
+            // CSI driver is absent on `node` blocks scheduling onto `node`
+            // instead of falling through to dynamic provisioning; for general
+            // Available PVs, require the PV's CSI driver to exist on `node`.
+            let candidates = self.pvs.values().map(|a| &**a).filter(|pv| {
+                pv_class(pv) == class
+                    && (is_volume_bound_to_claim(pv, match_pvc) || self.pv_driver_on_node(pv, node))
+            });
             let hit = find_matching_volume(
                 match_pvc,
                 candidates,
@@ -663,6 +677,10 @@ impl VolumeBinder {
             .map(|pv| pv.metadata.name.clone());
             match hit.and_then(|n| self.pvs.get(&n).map(|pv| (n, pv))) {
                 Some((name, pv)) => {
+                    if !self.pv_driver_on_node(pv, node) {
+                        reasons.insert(ConflictReasons::NODE_CONFLICT);
+                        continue;
+                    }
                     vols.static_bindings.push(StaticBinding {
                         pv: Arc::clone(pv),
                         pvc: Arc::clone(pvc),
@@ -703,6 +721,47 @@ impl VolumeBinder {
             LOCAL_CSI_DRIVER
         } else {
             provisioner
+        }
+    }
+
+    /// CSI driver required on `node` to mount `pv` (if any): `spec.csi.driver`
+    /// (mapped through [`Self::effective_csi_driver`]), or `LOCAL_CSI_DRIVER`
+    /// for an adopted `rancher.io/local-path` `hostPath` / `local` PV when the
+    /// built-in local CSI driver is registered.
+    fn pv_csi_driver<'a>(&self, pv: &'a PersistentVolume) -> Option<&'a str> {
+        let src = &pv.spec.persistent_volume_source;
+        if let Some(csi) = src.csi.as_deref().filter(|c| !c.driver.is_empty()) {
+            return Some(self.effective_csi_driver(&csi.driver));
+        }
+        if (src.host_path.is_some() || src.local.is_some())
+            && self.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
+        {
+            let provisioned_by = annotation(&pv.metadata, ANN_DYNAMICALLY_PROVISIONED);
+            let is_local_path = provisioned_by == Some(LOCAL_PATH_PROVISIONER)
+                || pv.spec.storage_class_name == "local-path"
+                || self
+                    .classes
+                    .get(pv_class(pv))
+                    .is_some_and(|sc| sc.provisioner == LOCAL_PATH_PROVISIONER);
+            if is_local_path {
+                return Some(LOCAL_CSI_DRIVER);
+            }
+        }
+        None
+    }
+
+    /// Whether `node` can mount `pv` for the built-in node-local CSI driver
+    /// (`local.csi.rustkube.io` / adopted `rancher.io/local-path` PVs).
+    ///
+    /// Upstream Kubernetes `VolumeBinding` (`checkBoundClaims` /
+    /// `findMatchingVolumes`) checks `nodeAffinity` rather than `CSINode` for
+    /// external CSI drivers, so external drivers (such as attach-only or
+    /// third-party CSI drivers) are not rejected here; only the built-in
+    /// node-local driver requires a matching `CSINode` entry on `node`.
+    fn pv_driver_on_node(&self, pv: &PersistentVolume, node: NodeView<'_>) -> bool {
+        match self.pv_csi_driver(pv) {
+            Some(driver) if driver == LOCAL_CSI_DRIVER => self.csi_driver_on_node(driver, node),
+            _ => true,
         }
     }
 
