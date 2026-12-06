@@ -1107,49 +1107,119 @@ mod tests {
         }
     }
 
-    /// RB1: upstream `ControllerRoles()` / `ControllerRoleBindings()`
-    /// (`testdata/controller-roles.yaml` / `controller-role-bindings.yaml`,
-    /// default gates): 41 roles, 187 rules, each bound to its
-    /// `kube-system` ServiceAccount, all labelled and auto-updated.
+    fn yaml_scalar(s: &str) -> String {
+        if s.is_empty() {
+            "\"\"".to_owned()
+        } else if matches!(s, "true" | "false") {
+            format!("\"{s}\"")
+        } else if s.starts_with('*') {
+            format!("'{s}'")
+        } else {
+            s.to_owned()
+        }
+    }
+
+    fn write_meta_yaml(out: &mut String, meta: &ObjectMeta) {
+        use core::fmt::Write as _;
+        out.push_str("  metadata:\n");
+        if let Some(anns) = &meta.annotations {
+            if !anns.is_empty() {
+                out.push_str("    annotations:\n");
+                for (k, v) in anns {
+                    writeln!(out, "      {k}: {}", yaml_scalar(v)).unwrap();
+                }
+            }
+        }
+        if let Some(labels) = &meta.labels {
+            if !labels.is_empty() {
+                out.push_str("    labels:\n");
+                for (k, v) in labels {
+                    writeln!(out, "      {k}: {}", yaml_scalar(v)).unwrap();
+                }
+            }
+        }
+        writeln!(out, "    name: {}", yaml_scalar(&meta.name)).unwrap();
+    }
+
+    fn render_controller_roles_yaml(mut roles: Vec<ClusterRole>) -> String {
+        use core::fmt::Write as _;
+        roles.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        let mut out = String::from("apiVersion: v1\nitems:\n");
+        for cr in &roles {
+            writeln!(out, "- apiVersion: {}", cr.type_meta.api_version).unwrap();
+            writeln!(out, "  kind: {}", cr.type_meta.kind).unwrap();
+            write_meta_yaml(&mut out, &cr.metadata);
+            out.push_str("  rules:\n");
+            for r in cr.rules.as_deref().unwrap_or_default() {
+                let mut first = true;
+                let mut write_list = |key: &str, items: &[String]| {
+                    if items.is_empty() {
+                        return;
+                    }
+                    let prefix = if first { "  - " } else { "    " };
+                    first = false;
+                    writeln!(out, "{prefix}{key}:").unwrap();
+                    for item in items {
+                        writeln!(out, "    - {}", yaml_scalar(item)).unwrap();
+                    }
+                };
+                write_list("apiGroups", &r.api_groups);
+                write_list("nonResourceURLs", &r.non_resource_urls);
+                write_list("resourceNames", &r.resource_names);
+                write_list("resources", &r.resources);
+                write_list("verbs", r.verbs.as_deref().unwrap_or_default());
+            }
+        }
+        out.push_str("kind: List\nmetadata: {}\n");
+        out
+    }
+
+    fn render_controller_role_bindings_yaml(mut bindings: Vec<ClusterRoleBinding>) -> String {
+        use core::fmt::Write as _;
+        bindings.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        let mut out = String::from("apiVersion: v1\nitems:\n");
+        for crb in &bindings {
+            writeln!(out, "- apiVersion: {}", crb.type_meta.api_version).unwrap();
+            writeln!(out, "  kind: {}", crb.type_meta.kind).unwrap();
+            write_meta_yaml(&mut out, &crb.metadata);
+            out.push_str("  roleRef:\n");
+            writeln!(
+                out,
+                "    apiGroup: {}",
+                yaml_scalar(&crb.role_ref.api_group)
+            )
+            .unwrap();
+            writeln!(out, "    kind: {}", yaml_scalar(&crb.role_ref.kind)).unwrap();
+            writeln!(out, "    name: {}", yaml_scalar(&crb.role_ref.name)).unwrap();
+            out.push_str("  subjects:\n");
+            for s in &crb.subjects {
+                let mut first = true;
+                let mut write_field = |key: &str, val: &str| {
+                    if val.is_empty() {
+                        return;
+                    }
+                    let prefix = if first { "  - " } else { "    " };
+                    first = false;
+                    writeln!(out, "{prefix}{key}: {}", yaml_scalar(val)).unwrap();
+                };
+                write_field("apiGroup", &s.api_group);
+                write_field("kind", &s.kind);
+                write_field("name", &s.name);
+                write_field("namespace", &s.namespace);
+            }
+        }
+        out.push_str("kind: List\nmetadata: {}\n");
+        out
+    }
+
+    /// RB1 (P2-b): byte-for-byte golden comparison of `ControllerRoles()` and
+    /// `ControllerRoleBindings()` against upstream v1.37.3
+    /// `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/testdata/controller-roles.yaml`
+    /// and `controller-role-bindings.yaml` (`policy_test.go:218-248`).
     #[test]
     fn controller_roles_match_upstream_golden() {
         let crs = controller_roles();
-        assert_eq!(crs.len(), 41);
-        assert_eq!(
-            crs.iter()
-                .map(|c| c.rules.as_ref().map_or(0, Vec::len))
-                .sum::<usize>(),
-            187
-        );
         let crbs = controller_role_bindings();
-        assert_eq!(crbs.len(), 41);
-        for (cr, crb) in crs.iter().zip(&crbs) {
-            let name = cr.metadata.name.as_str();
-            assert!(name.starts_with(CONTROLLER_ROLE_PREFIX), "{name}");
-            assert_eq!(crb.metadata.name, name);
-            assert_eq!(crb.role_ref.kind, "ClusterRole");
-            assert_eq!(crb.role_ref.name, name);
-            let sa = &name[CONTROLLER_ROLE_PREFIX.len()..];
-            assert_eq!(crb.subjects, vec![service_account("kube-system", sa)]);
-            for meta in [&cr.metadata, &crb.metadata] {
-                assert_eq!(
-                    meta.labels
-                        .as_ref()
-                        .unwrap()
-                        .get(BOOTSTRAPPING_LABEL)
-                        .map(String::as_str),
-                    Some("rbac-defaults")
-                );
-                assert_eq!(
-                    meta.annotations
-                        .as_ref()
-                        .unwrap()
-                        .get(AUTOUPDATE_ANNOTATION)
-                        .map(String::as_str),
-                    Some("true")
-                );
-            }
-        }
         assert!(
             crs.windows(2)
                 .all(|w| matches!(w, [a, b] if a.metadata.name < b.metadata.name)),
@@ -1161,45 +1231,27 @@ mod tests {
                 .all(|c| !c.metadata.name.starts_with(CONTROLLER_ROLE_PREFIX)),
             "controller roles are not part of ClusterRoles()"
         );
-        let find = |n: &str| {
-            crs.iter()
-                .find(|c| c.metadata.name == format!("{CONTROLLER_ROLE_PREFIX}{n}"))
-                .and_then(|c| c.rules.clone())
-                .unwrap()
-        };
-        // controller_policy.go:322-333 (node-controller).
-        assert_eq!(
-            find("node-controller"),
-            vec![
-                rule(
-                    &["delete", "get", "list", "patch", "update", "watch"],
-                    &[LEGACY],
-                    &["nodes"]
-                ),
-                rule(&["patch", "update"], &[LEGACY], &["nodes/status"]),
-                rule(&["patch", "update"], &[LEGACY], &["pods/status"]),
-                rule(&["delete", "get", "list", "watch"], &[LEGACY], &["pods"]),
-                rule(READ, &[COORDINATION], &["leases"]),
-                events_rule(),
-            ]
-        );
-        // controller_policy.go:84-89 (clusterrole-aggregation-controller).
-        assert_eq!(
-            find("clusterrole-aggregation-controller"),
-            vec![rule(
-                &["escalate", "get", "list", "patch", "update", "watch"],
-                &[RBAC],
-                &["clusterroles"]
-            )]
-        );
-        // controller_policy.go:115-127 (deployment-controller) creates ReplicaSets.
-        assert!(find("deployment-controller").iter().any(|r| {
-            r.resources == sv(&["replicasets"])
-                && r.verbs
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains(&"create".to_owned())
-        }));
+        let got_roles = render_controller_roles_yaml(crs);
+        let want_roles = include_str!("bootstrap/testdata/controller-roles.yaml");
+        if got_roles != want_roles {
+            for (i, (g, w)) in got_roles.lines().zip(want_roles.lines()).enumerate() {
+                assert_eq!(g, w, "controller-roles.yaml mismatch at line {}", i + 1);
+            }
+            assert_eq!(got_roles, want_roles);
+        }
+        let got_bindings = render_controller_role_bindings_yaml(crbs);
+        let want_bindings = include_str!("bootstrap/testdata/controller-role-bindings.yaml");
+        if got_bindings != want_bindings {
+            for (i, (g, w)) in got_bindings.lines().zip(want_bindings.lines()).enumerate() {
+                assert_eq!(
+                    g,
+                    w,
+                    "controller-role-bindings.yaml mismatch at line {}",
+                    i + 1
+                );
+            }
+            assert_eq!(got_bindings, want_bindings);
+        }
     }
 
     #[test]

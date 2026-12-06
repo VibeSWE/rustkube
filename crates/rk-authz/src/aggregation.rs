@@ -166,8 +166,10 @@ pub enum AggregationSync {
     /// No `aggregationRule`: the controller ignores the role.
     NotAggregated,
     /// A selector failed `LabelSelectorAsSelector`: upstream returns the
-    /// error (requeue with backoff) and writes nothing.
-    InvalidSelector,
+    /// error (reported via `utilruntime.HandleError` and requeued with
+    /// rate-limited backoff, `clusterroleaggregation_controller.go:104-107,215-216`)
+    /// and writes nothing.
+    InvalidSelector(String),
     /// The stored rules already equal the aggregate: nothing to write.
     UpToDate,
     /// The rules the controller server-side-applies (field manager
@@ -200,15 +202,15 @@ pub fn sync_cluster_role(roles: &[ClusterRole], target: &ClusterRole) -> Aggrega
     by_name.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     let mut out: Vec<PolicyRule> = Vec::new();
     for selector in &rule.cluster_role_selectors {
-        if selector.validate().is_err() {
-            return AggregationSync::InvalidSelector;
+        if let Err(err) = selector.validate() {
+            return AggregationSync::InvalidSelector(err.to_string());
         }
         for candidate in &by_name {
             let labels = candidate.metadata.labels.as_ref().unwrap_or(&EMPTY_LABELS);
             match selector.matches(labels) {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(_) => return AggregationSync::InvalidSelector,
+                Err(err) => return AggregationSync::InvalidSelector(err.to_string()),
             }
             if candidate.metadata.name == target.metadata.name {
                 continue;
@@ -456,9 +458,12 @@ mod tests {
                 },
             );
         }
-        assert_eq!(
-            sync_cluster_role(&[bad.clone()], &bad),
-            AggregationSync::InvalidSelector
+        assert!(
+            matches!(
+                sync_cluster_role(&[bad.clone()], &bad),
+                AggregationSync::InvalidSelector(msg) if !msg.is_empty()
+            ),
+            "invalid selector must return an error message"
         );
     }
 
